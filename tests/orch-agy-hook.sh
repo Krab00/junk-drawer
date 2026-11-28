@@ -391,7 +391,14 @@ expect_deny() {
         fail "$desc: expected deny containing '$needle', got $res"
 }
 
-# 5a. Root blocked from editing/writing application code; allowed on .orch/tasks/T1.md and brain/scratch
+# 5a. Root coordination tools (including exit_plan_mode & enter_plan_mode) allowed; writing/editing application code blocked
+for ctool in exit_plan_mode enter_plan_mode ExitPlanMode EnterPlanMode; do
+    ctool_res=$(ptu root-conv-1 "$ctool" '{}')
+    jq -e 'keys == ["decision"] and .decision == "allow"' <<<"$ctool_res" >/dev/null ||
+        fail "root $ctool expected exact {\"decision\":\"allow\"}, got $ctool_res"
+done
+expect_allow "root schedule /junkd:orch all" "$(ptu root-conv-1 schedule '{"Prompt":"/junkd:orch all"}')"
+expect_deny "root schedule /junkd:tldr" "/junkd:orch, /junkd:ahandoff" "$(ptu root-conv-1 schedule '{"Prompt":"/junkd:tldr"}')"
 expect_deny "root write src/app.ts" "Orchestrator mode" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Content:"bad"}')")"
 expect_deny "root edit relative src/app.ts" "Orchestrator mode" "$(ptu root-conv-1 edit_file '{"Path":"src/app.ts","Target":"1","Replacement":"2"}')"
 expect_allow "root write .orch/tasks/T1.md" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/.orch/tasks/T1.md" '{Path:$p,Content:"ok"}')")"
@@ -633,4 +640,24 @@ node -e '
 ' "$dash_status_js" || fail "Stop dashboard refresh clobbered numeric order, Verification table, or final agent tokens"
 ok
 
-echo "orch-agy-hook tests passed ($pass_n/8 groups)"
+# ---------------------------------------------------------------- 8. Installed bin/agy-plugin.sh cache-check lookup (skills/junkd:junkd/scripts/cache-check.sh)
+"${base_env[@]}" "$root/bin/agy-plugin.sh" --out "$tmp/agy-plug" --plugin junkd >/dev/null ||
+    fail "agy-plugin.sh build for orch-agy-hook test failed"
+inst_hook="$tmp/agy-plug/junkd/skills/junkd:orch/bin/orch-agy-hook"
+inst_app="$tmp/inst-app"
+inst_jd="$inst_app/junk-drawer"
+mkdir -p "$inst_app/brain/sub-cold-inst/.system_generated/logs" "$inst_jd"
+cat > "$inst_app/brain/sub-cold-inst/.system_generated/logs/transcript.jsonl" <<'JSONL'
+{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-11-28T01:00:00Z","content":"[Message] sender=root-conv-1 content=go"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T01:00:05Z","model":"gemini-pro","input_tokens":8000,"cache_read_tokens":2000,"output_tokens":100}
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T01:00:20Z","model":"gemini-pro","input_tokens":7000,"cache_read_tokens":3000,"output_tokens":100}
+JSONL
+printf '{"core_cache_check_sessions":10}\n' > "$inst_jd/settings.json"
+inst_ss=$(printf '%s\n' "$(jq -cn --arg cwd "$ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"SessionStart"}')" | \
+    "${base_env[@]}" ANTIGRAVITY_APP_DATA_DIR="$inst_app" JD_DATA="$inst_jd" \
+    ANTIGRAVITY_LS_ADDRESS="$ls_addr" ANTIGRAVITY_CSRF_TOKEN="test-csrf-secret" "$inst_hook" session-start)
+jq -e '(.injectSteps | length == 2) and (.injectSteps[1].systemMessage.metadata.user_markdown | contains("send_message"))' \
+    <<<"$inst_ss" >/dev/null || fail "installed orch-agy-hook did not invoke skills/junkd:junkd/scripts/cache-check.sh: $inst_ss"
+ok
+
+echo "orch-agy-hook tests passed ($pass_n/9 groups)"

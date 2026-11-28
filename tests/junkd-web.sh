@@ -183,6 +183,9 @@ tools_txt=$("${noh[@]}" ANTIGRAVITY_CONVERSATION_ID="$root_sid" "$tools_bin" --c
 rg -qF 'Worktrees & Subagents:' <<<"$tools_txt" || fail "junkd-tools terminal output missing worktrees header"
 rg -qF 'Implementer AGY-99' <<<"$tools_txt" || fail "junkd-tools terminal output missing subagent row"
 rg -qF 'read_file' <<<"$tools_txt" || fail "junkd-tools terminal output missing tool call row"
+rg -qF '/junkd:orch' <<<"$tools_txt" || fail "junkd-tools terminal output missing /junkd:orch"
+rg -qF '/junk-drawer:junk-drawer' <<<"$tools_txt" || fail "junkd-tools terminal output missing /junk-drawer:junk-drawer"
+! rg -q '/(junkd|junk-drawer):(junkd|junk-drawer):' <<<"$tools_txt" || fail "junkd-tools terminal output double-prefixed skill name: $tools_txt"
 
 # ---------------------------------------------------------------- 3. Live junkd-web HTTP server & zero external URLs
 port_file="$tmp/web.port"
@@ -502,5 +505,59 @@ auto_out=$("${noh[@]}" PATH="$trap_bin:$PATH" SSH_CONNECTION="1.2.3.4 5555 5.6.7
     fail "--auto over SSH exited non-zero"
 [ ! -e "$sentinel" ] || fail "--auto over SSH invoked browser opener"
 rg -qF 'terminal summary' <<<"$auto_out" || fail "--auto over SSH did not print terminal summary: $auto_out"
+
+# ---------------------------------------------------------------- 5. Installed bin/agy-plugin.sh layout (skills/junkd:* + /junkd:* in junkd-tools & junkd-web)
+agy_inst="$tmp/agy-inst"
+"${noh[@]}" "$root/bin/agy-plugin.sh" --out "$agy_inst" >/dev/null || fail "agy-plugin.sh build for junkd-web test failed"
+inst_tools="$agy_inst/junkd/skills/junkd:tools/bin/junkd-tools"
+inst_web="$agy_inst/junkd/skills/junkd:junkd/bin/junkd-web"
+inst_ctl="$agy_inst/junkd/skills/junkd:ahandoff/bin/ahandoff-ctl"
+
+inst_tools_json=$("${noh[@]}" AGY_PLUGINS_DIR="$agy_inst" ANTIGRAVITY_CONVERSATION_ID="$root_sid" "$inst_tools" --cwd "$repo" --json)
+python3 - "$inst_tools_json" <<'PY' || fail "installed junkd-tools --json verification failed"
+import json, sys
+
+data = json.loads(sys.argv[1])
+skills = data["skills"]
+assert len(skills) == 16, len(skills)
+names = {s["name"] for s in skills}
+assert "junkd:orch" in names, names
+assert "junkd:junkd" in names, names
+assert "junk-drawer:junk-drawer" in names, names
+assert len(data["agents_catalog"]) == 10, len(data["agents_catalog"])
+PY
+
+inst_tools_txt=$("${noh[@]}" AGY_PLUGINS_DIR="$agy_inst" ANTIGRAVITY_CONVERSATION_ID="$root_sid" "$inst_tools" --cwd "$repo" skills)
+rg -qF '/junkd:orch' <<<"$inst_tools_txt" && rg -qF '/junkd:handoff' <<<"$inst_tools_txt" &&
+    rg -qF '/junk-drawer:junk-drawer' <<<"$inst_tools_txt" ||
+    fail "installed junkd-tools skills output missing /junkd:* or /junk-drawer:junk-drawer: $inst_tools_txt"
+! rg -q '/(junkd|junk-drawer):(junkd|junk-drawer):' <<<"$inst_tools_txt" ||
+    fail "installed junkd-tools double-prefixed skill name: $inst_tools_txt"
+
+# Installed junkd-web resolves skills/junkd:tools/bin/junkd-tools, renders /junkd:tldr, and serves /api/tools
+inst_dump=$("${noh[@]}" AGY_PLUGINS_DIR="$agy_inst" "$inst_web" --cwd "$repo" --dump-html)
+rg -qF 'Control /junkd:tldr sentence counts' <<<"$inst_dump" || fail "installed junkd-web HTML missing /junkd:tldr copy"
+! rg -qF 'Control /tldr sentence counts' <<<"$inst_dump" || fail "installed junkd-web HTML still has bare /tldr"
+
+rm -f "$port_file"
+"${noh[@]}" AGY_PLUGINS_DIR="$agy_inst" ANTIGRAVITY_CONVERSATION_ID="$root_sid" \
+    "$inst_web" --web --no-open --once --port 0 --port-file "$port_file" --idle-timeout 15 --cwd "$repo" >"$tmp/inst-web.out" 2>"$tmp/inst-web.err" &
+srv_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$port_file" ] && break
+    sleep 0.1
+done
+[ -s "$port_file" ] || fail "installed junkd-web did not write port file; stderr: $(cat "$tmp/inst-web.err")"
+inst_port=$(cat "$port_file" | tr -d ' \r\n')
+inst_api_tools=$(python3 -c "import urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); print(opener.open('http://127.0.0.1:$inst_port/api/tools', timeout=5).read().decode('utf-8'))") ||
+    fail "installed junkd-web /api/tools GET failed"
+wait "$srv_pid" || fail "installed junkd-web --once exited non-zero"
+srv_pid=""
+jq -e '.ok == true and (.tools.skills | length == 16) and (.tools.agents_catalog | length == 10)' <<<"$inst_api_tools" >/dev/null ||
+    fail "installed junkd-web /api/tools unexpected: $inst_api_tools"
+
+# Installed ahandoff-ctl web resolves skills/junkd:junkd/bin/junkd-web
+"${noh[@]}" "$inst_ctl" --repo "$repo" web --dump-html | rg -qF 'var INITIAL_TAB = "handoff";' ||
+    fail "installed ahandoff-ctl web failed to locate skills/junkd:junkd/bin/junkd-web"
 
 echo "junkd-web tests passed"

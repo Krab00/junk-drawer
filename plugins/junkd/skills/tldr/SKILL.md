@@ -8,7 +8,7 @@ argument-hint: "[N | on | off | status]"
 
 Argument: "$ARGUMENTS"
 
-Interpret the argument (the text after the command; on hosts that do not fill `$ARGUMENTS` above, the text the user gave with the skill). The command is `/junkd:tldr` on Claude Code, `$tldr` on Codex, `/skill:tldr` on Kimi Code, `/tldr` on Antigravity CLI, and `/tldr` on OpenCode (the command wrapper `bin/opencode-commands.sh` generates) or "use the tldr skill".
+Interpret the argument (the text after the command; on hosts that do not fill `$ARGUMENTS` above, the text the user gave with the skill). The command is `/junkd:tldr` on Claude Code, `$tldr` on Codex, `/skill:tldr` on Kimi Code, `/junkd:tldr` on Antigravity CLI, and `/tldr` on OpenCode (the command wrapper `bin/opencode-commands.sh` generates) or "use the tldr skill".
 
 - `on`, `off`, or `status`: run `./bin/tldr-flag <argument>` from this skill directory, report its one-line output, and do nothing else. The helper detects the host (Claude Code, Codex, Kimi Code, OpenCode, Antigravity CLI); if it exits 2 saying it cannot tell, run it again with `JUNK_DRAWER_RUNTIME` set to yours: `claude`, `codex`, `kimi`, `opencode` or `agy`. On Codex, Kimi Code and Antigravity CLI use `./bin` inside this skill. On Claude Code, `${CLAUDE_PLUGIN_ROOT}/bin/tldr-flag` is the same script.
 - A positive integer N: write a TL;DR of your own most recent **substantive** reply in at most N sentences.

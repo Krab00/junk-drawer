@@ -79,6 +79,8 @@ COORDINATION_TOOLS = frozenset(
         "CronDelete",
         "EnterPlanMode",
         "ExitPlanMode",
+        "enter_plan_mode",
+        "exit_plan_mode",
         "PushNotification",
         "RemoteTrigger",
         "ReadNotifications",
@@ -783,7 +785,9 @@ def handle_session_start(
             inject_steps.append({"systemMessage": {"systemMessage": ste_text}})
 
     if settings["cache_enabled"]:
-        cache_script = script_real.parent.parent.parent / "junkd" / "scripts" / "cache-check.sh"
+        cache_script = script_real.parent.parent.parent / "junkd:junkd" / "scripts" / "cache-check.sh"
+        if not cache_script.is_file():
+            cache_script = script_real.parent.parent.parent / "junkd" / "scripts" / "cache-check.sh"
         brain_dir = os.path.join(app_dir, "brain")
         if cache_script.is_file() and os.access(str(cache_script), os.X_OK) and os.path.isdir(brain_dir):
             env = dict(os.environ)
@@ -1574,7 +1578,7 @@ def handle_pre_tool_use(
         first_word = prompt.strip().split()[0] if prompt.strip() else prompt
         return {
             "decision": "deny",
-            "reason": f"{PREFIX} {tool_name} may schedule only /orch, /ahandoff, /loop, or a plain prompt, not {first_word}.",
+            "reason": f"{PREFIX} {tool_name} may schedule only /junkd:orch, /junkd:ahandoff, /loop, or a plain prompt, not {first_word}.",
         }
 
     if tool_name in ("invoke_subagent", "Agent"):

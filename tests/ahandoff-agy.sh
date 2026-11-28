@@ -200,15 +200,16 @@ if scenario == "rotate_300k":
     elif call_idx == 2:
         # Resumed conv-w1-aaaa writes handoff to $JD_DATA/handoffs/
         assert resume_id == "conv-w1-aaaa", f"expected resume conv-w1-aaaa, got {resume_id}"
+        assert "/junkd:handoff" in prompt, f"missing /junkd:handoff in prompt: {prompt}"
         ho_path = os.path.join(jd_data, "handoffs", "2026-11-28T03-15_a1b2c3d4.md")
         os.makedirs(os.path.dirname(ho_path), exist_ok=True)
         with open(ho_path, "w", encoding="utf-8") as hf:
             hf.write("# Wave 1 Handoff\nNext: finish wave 2\n")
         emit_turn("conv-w1-aaaa", "saved - id a1b2c3d4\n", inp=62000, cread=248000)
     elif call_idx == 3:
-        # Fresh worker #2 (NO --resume!) receives /handon a1b2c3d4 and finishes
+        # Fresh worker #2 (NO --resume!) receives /junkd:handon a1b2c3d4 and finishes
         assert resume_id == "", f"expected fresh worker without --resume, got {resume_id}"
-        assert "/handon a1b2c3d4" in prompt, f"missing /handon a1b2c3d4 in prompt: {prompt}"
+        assert "/junkd:handon a1b2c3d4" in prompt, f"missing /junkd:handon a1b2c3d4 in prompt: {prompt}"
         emit_turn("conv-w2-bbbb", "Loaded handoff a1b2c3d4 and finished!\nBACKLOG: DRAINED\n", inp=12000, cread=3000)
     else:
         sys.exit(2)
@@ -234,7 +235,7 @@ elif scenario == "rotate_transcript_midturn":
         emit_turn(cid, "Wrote mid-turn handoff f00dbabe.\n", inp=8000, cread=2000)
     elif call_idx == 2:
         assert resume_id == "", f"expected fresh worker, got {resume_id}"
-        assert "/handon f00dbabe" in prompt, f"missing /handon f00dbabe: {prompt}"
+        assert "/junkd:handon f00dbabe" in prompt, f"missing /junkd:handon f00dbabe: {prompt}"
         emit_turn("conv-tx2-2222", "All remaining tasks blocked.\nBACKLOG: BLOCKED\n", inp=9000, cread=1000)
     else:
         sys.exit(2)
@@ -340,7 +341,7 @@ calls1="$tmp/calls1.jsonl"
 : > "$calls1"
 
 "${dirty_env[@]}" MOCK_SCENARIO="rotate_300k" MOCK_AGY_CALLS="$calls1" \
-    "$run_bin" --repo "$repo1" --foreground --poll-interval 0.05 --prompt "/orch all"
+    "$run_bin" --repo "$repo1" --foreground --poll-interval 0.05 --prompt "/junkd:orch all"
 
 [ ! -e "$repo1/.orch/factory/runner.pid" ] || fail "runner.pid was not cleaned after DRAINED"
 jq -e '
@@ -369,7 +370,7 @@ jq -s -e '
     .[0].resume_id == "" and
     .[1].resume_id == "conv-w1-aaaa" and
     .[2].resume_id == "" and
-    (.[2].prompt | startswith("/handon a1b2c3d4"))
+    (.[2].prompt | startswith("/junkd:handon a1b2c3d4"))
 ' "$calls1" >/dev/null || fail "worker calls failed env-scrubbing or rotation assertions: $(cat "$calls1")"
 
 rg -q '\[HANDOFF_DUE\]' "$repo1/.orch/factory/factory.log" || fail "factory.log missing [HANDOFF_DUE]"
@@ -383,7 +384,7 @@ calls1b="$tmp/calls1b.jsonl"
 : > "$calls1b"
 
 "${dirty_env[@]}" MOCK_SCENARIO="rotate_transcript_midturn" MOCK_AGY_CALLS="$calls1b" \
-    "$run_bin" --repo "$repo1b" --foreground --poll-interval 0.05 --prompt "/orch all"
+    "$run_bin" --repo "$repo1b" --foreground --poll-interval 0.05 --prompt "/junkd:orch all"
 
 [ "$(wc -l < "$calls1b" | tr -d ' ')" = "2" ] || fail "expected 2 calls when handoff already written mid-turn"
 jq -e '
@@ -402,7 +403,7 @@ calls2="$tmp/calls2.jsonl"
 : > "$calls2"
 
 "${dirty_env[@]}" MOCK_SCENARIO="quota_5h" MOCK_AGY_CALLS="$calls2" \
-    "$run_bin" --repo "$repo2" --foreground --poll-interval 0.05 --quota-buffer-sec 0.2 --prompt "/orch all" &
+    "$run_bin" --repo "$repo2" --foreground --poll-interval 0.05 --quota-buffer-sec 0.2 --prompt "/junkd:orch all" &
 sup_q_pid=$!
 
 saw_waiting_quota=0
@@ -437,7 +438,7 @@ calls3a="$tmp/calls3a.jsonl"
 : > "$calls3a"
 
 "${dirty_env[@]}" MOCK_SCENARIO="question_answer" MOCK_AGY_CALLS="$calls3a" \
-    "$run_bin" --repo "$repo3a" --foreground --poll-interval 0.05 --question-timeout-sec 10 --prompt "/orch all" &
+    "$run_bin" --repo "$repo3a" --foreground --poll-interval 0.05 --question-timeout-sec 10 --prompt "/junkd:orch all" &
 sup_h_pid=$!
 
 answered=0
@@ -467,7 +468,7 @@ calls3b="$tmp/calls3b.jsonl"
 : > "$calls3b"
 
 "${dirty_env[@]}" MOCK_SCENARIO="question_night_timeout" MOCK_AGY_CALLS="$calls3b" \
-    "$run_bin" --repo "$repo3b" --foreground --poll-interval 0.05 --question-timeout-sec 0.35 --prompt "/orch all"
+    "$run_bin" --repo "$repo3b" --foreground --poll-interval 0.05 --question-timeout-sec 0.35 --prompt "/junkd:orch all"
 
 jq -e '.phase == "DRAINED" and .worker_conversation_id == "conv-night-4444"' \
     "$repo3b/.orch/factory/state.json" >/dev/null || fail "night timeout run did not drain"
@@ -485,7 +486,7 @@ child_pids="$tmp/stall_children.txt"
 
 set +e
 "${dirty_env[@]}" MOCK_SCENARIO="stall_circuit" MOCK_AGY_CALLS="$calls4a" MOCK_STALL_CHILD_PIDS="$child_pids" \
-    "$run_bin" --repo "$repo4a" --foreground --poll-interval 0.05 --stall-timeout-sec 0.25 --circuit-retries 3 --prompt "/orch all"
+    "$run_bin" --repo "$repo4a" --foreground --poll-interval 0.05 --stall-timeout-sec 0.25 --circuit-retries 3 --prompt "/junkd:orch all"
 rc_stall=$?
 set -e
 [ "$rc_stall" -ne 0 ] || fail "expected non-zero exit when CIRCUIT_OPEN trips"
@@ -510,16 +511,17 @@ rg -q '\[RECOVERING\]' "$repo4a/.orch/factory/factory.log" || fail "factory.log 
 rg -q '\[CIRCUIT_OPEN\]' "$repo4a/.orch/factory/factory.log" || fail "factory.log missing [CIRCUIT_OPEN]"
 ok
 
-# 4b. Transient crash recovers and resets retry_count = 0
+# 4b. Transient crash recovers and resets retry_count = 0 (also checks default prompt /junkd:orch all)
 repo4b=$(new_repo "repo 4b recover")
 calls4b="$tmp/calls4b.jsonl"
 : > "$calls4b"
 
 "${dirty_env[@]}" MOCK_SCENARIO="crash_recover_reset" MOCK_AGY_CALLS="$calls4b" \
-    "$run_bin" --repo "$repo4b" --foreground --poll-interval 0.05 --circuit-retries 3 --prompt "/orch all"
+    "$run_bin" --repo "$repo4b" --foreground --poll-interval 0.05 --circuit-retries 3
 
-jq -e '.phase == "DRAINED" and .retry_count == 0 and .worker_conversation_id == "conv-rec-6666"' \
-    "$repo4b/.orch/factory/state.json" >/dev/null || fail "retry_count was not reset after healthy recovery"
+jq -e '.phase == "DRAINED" and .retry_count == 0 and .worker_conversation_id == "conv-rec-6666" and .prompt == "/junkd:orch all"' \
+    "$repo4b/.orch/factory/state.json" >/dev/null || fail "retry_count was not reset or default prompt != /junkd:orch all"
+jq -s -e '.[0].prompt == "/junkd:orch all"' "$calls4b" >/dev/null || fail "default prompt was not /junkd:orch all"
 ok
 
 # ---------------------------------------------------------------- 7. Detached Cockpit Lifecycle (`ahandoff-ctl`)

@@ -341,7 +341,7 @@ rg -qF 'junkd-cfg, junkd-web, junkd-tools, orch-agy-hook, harness-agy, ahandoff-
 
 # Missing or non-executable ahandoff-run / ahandoff-ctl inside installed $pkg_dir must FAIL helpers even from repo checkout
 for hbin in ahandoff-run ahandoff-ctl; do
-    target_h="$agy_plugins/junkd/skills/ahandoff/bin/$hbin"
+    target_h="$agy_plugins/junkd/skills/junkd:ahandoff/bin/$hbin"
     chmod 0644 "$target_h"
     run_agy
     expect 1 6 1 "agy non-executable $hbin in installed pkg_dir"
@@ -355,6 +355,20 @@ $out"
     mv "$target_h.bak" "$target_h"
     chmod 0755 "$target_h"
 done
+
+# Installed doctor inside skills/junkd:junkd/bin/junkd-doctor also passes all 7 checks
+rc=0
+out=$("${noh[@]}" PATH="$agy_bin:$PATH" HOME="$agy_home" ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
+    AGY_PLUGINS_DIR="$agy_plugins" ANTIGRAVITY_CONVERSATION_ID="$asid" "$agy_plugins/junkd/skills/junkd:junkd/bin/junkd-doctor" --agy 2>&1) || rc=$?
+expect 0 7 0 "agy installed skills/junkd:junkd/bin/junkd-doctor"
+
+# Unprefixed skill folder in installed $pkg_dir/skills/ must FAIL plugin check even when count == 15
+mv "$agy_plugins/junkd/skills/junkd:explain" "$agy_plugins/junkd/skills/explain"
+run_agy
+expect 1 6 1 "agy unprefixed skill folder"
+rg -q '^FAIL +plugin .*unprefixed' <<<"$out" || fail "agy unprefixed skill folder: expected FAIL plugin naming unprefixed:
+$out"
+mv "$agy_plugins/junkd/skills/explain" "$agy_plugins/junkd/skills/junkd:explain"
 
 # Also works via JD_HOST=agy and ANTIGRAVITY_AGENT=1 without --agy flag
 rc=0

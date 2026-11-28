@@ -391,7 +391,7 @@ def cmd_start(repo_root: str, argv: List[str]) -> int:
     pid_str = res.stdout.strip()
     st = read_factory_json(repo_root, "state.json", default_state_snapshot())
     thr = int(st.get("threshold") or 300000) if isinstance(st, dict) else 300000
-    eff_prompt = (st.get("prompt") if isinstance(st, dict) else "") or prompt_str or "/orch all"
+    eff_prompt = (st.get("prompt") if isinstance(st, dict) else "") or prompt_str or "/junkd:orch all"
     sys.stdout.write(
         f"ahandoff started — pid {pid_str} — threshold {fmt_k(thr)} — prompt: {eff_prompt}\n"
     )
@@ -511,7 +511,7 @@ def cmd_resume(repo_root: str, argv: List[str]) -> int:
     if not isinstance(st, dict):
         st = {}
     wid = str(st.get("worker_conversation_id") or "").strip()
-    eff_prompt = prompt_val or str(st.get("prompt") or "").strip() or "/orch all"
+    eff_prompt = prompt_val or str(st.get("prompt") or "").strip() or "/junkd:orch all"
 
     if os.path.exists(os.path.join(repo_root, ".orch", "factory", "inbox.json")):
         atomic_write_factory_json(repo_root, "inbox.json", [])
@@ -664,6 +664,7 @@ def cmd_web(argv: List[str], repo_arg: str = "") -> int:
             candidates.append(pathlib.Path(env_val))
     candidates.extend(
         [
+            real_dir.parent.parent / "junkd:junkd" / "bin" / "junkd-web",
             real_dir.parent.parent / "junkd" / "bin" / "junkd-web",
             invoked_dir / "junkd-web",
         ]

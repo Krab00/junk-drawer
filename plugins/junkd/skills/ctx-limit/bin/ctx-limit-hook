@@ -164,7 +164,7 @@ action=${action:-block}
 case "$action" in
     warn)
         if [ "$JD_HOST" = agy ]; then
-            msg="ctx-limit: context is ${ctx} tokens (limit ${thr}). Consider /handoff or /compact."
+            msg="ctx-limit: context is ${ctx} tokens (limit ${thr}). Consider /junkd:handoff or /compact."
             jq -cn --arg msg "$msg" '{injectSteps:[{systemMessage:{systemMessage:$msg}}]}'
         elif [ "$JD_HOST" != claude ]; then
             echo "ctx-limit: context is ${ctx} tokens (limit ${thr}). Consider compaction or invoke the handoff skill."
@@ -183,7 +183,7 @@ case "$action" in
         ;;
     *)
         if [ "$JD_HOST" = agy ]; then
-            msg="ctx-limit reached: ${ctx} >= ${thr} tokens. Use /handoff to prepare a fresh continuation, /compact, or /ctx-limit off."
+            msg="ctx-limit reached: ${ctx} >= ${thr} tokens. Use /junkd:handoff to prepare a fresh continuation, /compact, or /junkd:ctx-limit off."
             jq -cn --arg msg "$msg" '{terminationBehavior:"terminate", injectSteps:[{errorMessage:{userMessage:$msg}}]}'
         else
             msg="ctx-limit reached: ${ctx} >= ${thr} tokens. Use /junkd:handoff to prepare a fresh continuation, compact, or disable ctx-limit."

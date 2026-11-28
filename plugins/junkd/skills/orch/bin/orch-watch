@@ -98,6 +98,7 @@ while [ -L "$self" ]; do
 done
 real_here=$(cd -P "$(dirname "$self")" && pwd)
 hostlib="$real_here/../../handoff/bin/host-lib"
+[ -f "$hostlib" ] || hostlib="$real_here/../../junkd:handoff/bin/host-lib"
 agy_app="${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}"
 jd_data="${JD_DATA:-$agy_app/junk-drawer}"
 is_agy=0

@@ -8,7 +8,7 @@ argument-hint: "<topic>"
 
 Topic: "$ARGUMENTS"
 
-The topic is the text after the command (on hosts that do not fill `$ARGUMENTS` above, the text the user gave with the skill). The command is `/junkd:explain` on Claude Code, `$explain` on Codex, `/skill:explain` on Kimi Code, `/explain` on Antigravity CLI, and `/explain` on OpenCode (the command wrapper `bin/opencode-commands.sh` generates) or "use the explain skill". Take the facts about the topic from the current repo (read the files; do not guess) or from the conversation. If the topic is empty, ask what to explain, in one question.
+The topic is the text after the command (on hosts that do not fill `$ARGUMENTS` above, the text the user gave with the skill). The command is `/junkd:explain` on Claude Code, `$explain` on Codex, `/skill:explain` on Kimi Code, `/junkd:explain` on Antigravity CLI, and `/explain` on OpenCode (the command wrapper `bin/opencode-commands.sh` generates) or "use the explain skill". Take the facts about the topic from the current repo (read the files; do not guess) or from the conversation. If the topic is empty, ask what to explain, in one question.
 
 ## Pick the route
 

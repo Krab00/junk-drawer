@@ -62,7 +62,7 @@ QUESTION_PREFIX_RE = re.compile(
 )
 
 MAX_HANDOFF_ASKS = 3
-DEFAULT_CONTINUATION_PROMPT = "/orch all"
+DEFAULT_CONTINUATION_PROMPT = "/junkd:orch all"
 
 
 class SymlinkSecurityError(RuntimeError):
@@ -1389,7 +1389,7 @@ class FactorySupervisor:
                             return 1
                         next_resume_id = self.state["worker_conversation_id"]
                         next_prompt = (
-                            "Context threshold reached. Run /handoff immediately (run handoff-path and write the "
+                            "Context threshold reached. Run /junkd:handoff immediately (run handoff-path and write the "
                             "Markdown handoff file to handoffs/<date>_<id>.md capturing task status, active branch, "
                             "worktrees, and exact next steps), then end the turn."
                         )
@@ -1410,7 +1410,7 @@ class FactorySupervisor:
                     self.state["last_handoff_path"] = hpath
                     self.save_state(
                         phase="ROTATING",
-                        message=f"Rotating to fresh worker via /handon {hid}",
+                        message=f"Rotating to fresh worker via /junkd:handon {hid}",
                     )
                     self.log(f"Handoff {hid} saved at {hpath}; rotating to fresh worker")
 
@@ -1419,7 +1419,7 @@ class FactorySupervisor:
                     self.state["used_tokens"] = 0
                     next_resume_id = ""
                     next_prompt = (
-                        f"/handon {hid}\n\n"
+                        f"/junkd:handon {hid}\n\n"
                         f"After loading handoff {hid}, continue immediately without waiting for confirmation: "
                         f"{self.state['prompt']}"
                     )

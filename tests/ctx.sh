@@ -122,7 +122,7 @@ blocked() { # <host> <what>: the hook refused the prompt as that host refuses on
             ;;
         agy)
             [ "$rc" = 0 ] && [ -z "$err" ] &&
-                jq -e '.terminationBehavior == "terminate" and (.injectSteps | length == 1) and (.injectSteps[0].errorMessage.userMessage | test("ctx-limit reached: '"$CTX"' >= "))' <<<"$out" >/dev/null ||
+                jq -e '.terminationBehavior == "terminate" and (.injectSteps | length == 1) and (.injectSteps[0].errorMessage.userMessage | test("ctx-limit reached: '"$CTX"' >= ")) and (.injectSteps[0].errorMessage.userMessage | contains("/junkd:handoff")) and (.injectSteps[0].errorMessage.userMessage | contains("/junkd:ctx-limit off"))' <<<"$out" >/dev/null ||
                 fail "$2: agy did not answer PreInvocation terminate + errorMessage (rc $rc, out $out, err $err)"
             ;;
         *)
@@ -438,7 +438,7 @@ blocked agy "agy fallback via conversationId"
 cli agy action warn
 hook_agy "continue"
 [ "$rc" = 0 ] && [ -z "$err" ] &&
-    jq -e '(.injectSteps | length == 1) and (.injectSteps[0].systemMessage.systemMessage | test("ctx-limit: context is '"$CTX"' tokens \\(limit 100000\\)"))' <<<"$out" >/dev/null ||
+    jq -e '(.injectSteps | length == 1) and (.injectSteps[0].systemMessage.systemMessage | test("ctx-limit: context is '"$CTX"' tokens \\(limit 100000\\)")) and (.injectSteps[0].systemMessage.systemMessage | contains("/junkd:handoff"))' <<<"$out" >/dev/null ||
     fail "agy warn: rc $rc, out $out, err $err"
 
 cli agy cmd 'printf "%s %s" "$CTX_TOKENS" "$CTX_LIMIT" > "'"$tmp/cmd-agy"'"'
@@ -449,13 +449,16 @@ hook_agy "continue"
 [ "$(cat "$tmp/cmd-agy")" = "$CTX 100000" ] || fail "agy cmd did not receive CTX_TOKENS and CTX_LIMIT"
 cli agy action block
 
-# Escape hatches on agy (including /ahandoff and /compact) vs lookalikes
-for p in '/ctx-limit' '/ctx-limit off' '/handoff' '/handoff save' '/handon abc' '/ahandoff' '/ahandoff status' \
-    '/compact' '/compact keep tests' '/clear' '   /ahandoff pause' $'\t/ctx-limit status'; do
+# Escape hatches on agy (both /junkd:* and bare forms, plus /ahandoff, /compact, /clear) vs lookalikes
+for p in '/junkd:ctx-limit' '/junkd:ctx-limit off' '/junkd:handoff' '/junkd:handoff save' '/junkd:handon abc' \
+    '/junkd:ahandoff' '/junkd:ahandoff status' '/ctx-limit' '/ctx-limit off' '/handoff' '/handoff save' \
+    '/handon abc' '/ahandoff' '/ahandoff status' '/compact' '/compact keep tests' '/clear' \
+    '   /junkd:ahandoff pause' $'\t/junkd:ctx-limit status'; do
     hook_agy "$p"
     agy_passed "agy escape '$p'"
 done
-for p in '/ctx-limiter' '/handoffs' '/handonx' '/ahandoffx' '/compaction' 'please /handoff' 'explain /ahandoff'; do
+for p in '/junkd:ctx-limiter' '/junkd:handoffs' '/junkd:handonx' '/junkd:ahandoffx' '/junkd:orch' \
+    '/ctx-limiter' '/handoffs' '/handonx' '/ahandoffx' '/compaction' 'please /junkd:handoff' 'explain /junkd:ahandoff'; do
     hook_agy "$p"
     blocked agy "agy lookalike '$p'"
 done

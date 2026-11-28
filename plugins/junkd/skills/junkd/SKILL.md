@@ -16,13 +16,13 @@ In Claude Code the junkd hooks module opens or closes the pane on this command b
 
 ## Antigravity CLI (Duet UI)
 
-On Antigravity CLI (`agy`), `/junkd` provides a **Duet UI** backed by `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/settings.json` (`core_output_style` defaults to `"off"` so English STE rules are never forced unless enabled):
+On Antigravity CLI (`agy`), `/junkd:junkd` provides a **Duet UI** backed by `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/settings.json` (`core_output_style` defaults to `"off"` so English STE rules are never forced unless enabled):
 
-1. **Direct CLI subcommands (`/junkd list`, `/junkd get <key>`, `/junkd set <key> <val>`, `/junkd reset`, `/junkd doctor`)**:
+1. **Direct CLI subcommands (`/junkd:junkd list`, `/junkd:junkd get <key>`, `/junkd:junkd set <key> <val>`, `/junkd:junkd reset`, `/junkd:junkd doctor`)**:
    - Run `./bin/junkd-cfg` from this skill directory (`./bin/junkd-cfg list`, `./bin/junkd-cfg get <key>`, `./bin/junkd-cfg set <key>=<val>`, or `./bin/junkd-cfg reset [<key>... | --all]`) and report the result concisely.
    - For `doctor`, run `./bin/junkd-doctor --agy` from this skill directory and show its `PASS`/`FAIL`/`INFO` lines.
 
-2. **Default interactive TUI arrow-key menu (`/junkd` with no arguments)**:
+2. **Default interactive TUI arrow-key menu (`/junkd:junkd` with no arguments)**:
    - Works everywhere, including remote SSH sessions without a browser.
    - First read current settings via `./bin/junkd-cfg list`.
    - Present an interactive arrow-key menu with the native `ask_question` tool so the user can pick a settings group or action:
@@ -34,7 +34,7 @@ On Antigravity CLI (`agy`), `/junkd` provides a **Duet UI** backed by `${ANTIGRA
      - `Run junkd-doctor diagnostics`
    - Apply the chosen change via `./bin/junkd-cfg set <key>=<value>` (or `./bin/statusline-setup --agy on|off` when wiring the status line) and confirm the saved value in one line.
 
-3. **6-Tab Localhost Web Panel (`/junkd web` or `/junkd web <tab>`)**:
+3. **6-Tab Localhost Web Panel (`/junkd:junkd web` or `/junkd:junkd web <tab>`)**:
    - Launch `./bin/junkd-web --web --tab <tab>` (default tab `junkd`; tabs: `junkd`, `handoff`, `orch`, `statusline`, `tools`, `egm`) with the user's repository as working directory (`IsDaemon: true` or background task).
    - `junkd-web` binds strictly to `127.0.0.1` with 100% offline HTML/CSS/JS (zero external assets) and edits `settings.json`, `$JD_DATA/egm/models.json`, and `<repo>/.orch/factory/inbox.json` live.
    - **Automatic SSH / Headless fallback**: when `SSH_CONNECTION`, `SSH_TTY`, or headless Linux (empty `DISPLAY` and `WAYLAND_DISPLAY`) is detected, `junkd-web` never calls `open` or `xdg-open`; instead it prints a ready-to-copy `ssh -L <port>:127.0.0.1:<port> <user>@<host>` tunnel command and the `http://127.0.0.1:<port>/#<tab>` URL. Relay both lines verbatim to the user.

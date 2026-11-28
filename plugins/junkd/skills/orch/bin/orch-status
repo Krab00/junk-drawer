@@ -44,8 +44,10 @@ here=$(cd -P "$(dirname "$self")" && pwd)
 dash="$here/../dashboard"
 # A skills-only install copies skills/dashboard/bin (a link to this folder) as a real folder: the page is then the
 # sibling orch skill's.
+[ -d "$dash" ] || dash="$here/../../junkd:orch/dashboard"
 [ -d "$dash" ] || dash="$here/../../orch/dashboard"
-hostlib="$here/../../handoff/bin/host-lib"
+hostlib="$here/../../junkd:handoff/bin/host-lib"
+[ -f "$hostlib" ] || hostlib="$here/../../handoff/bin/host-lib"
 
 cfg="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
 agy_app="${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}"

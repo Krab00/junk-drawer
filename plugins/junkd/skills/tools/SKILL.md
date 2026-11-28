@@ -16,9 +16,9 @@ In Claude Code the junkd hooks module opens, closes or switches the pane on this
 
 ## Antigravity CLI
 
-On Antigravity CLI (`agy`), `/tools` inspects git worktrees, session subagents (`$JD_DATA/orch/_agents/<rootId>/` and live `ConversationService` state when available), tool-call counts and prompt-cache hit ratios from `transcript.jsonl`, and installed `junkd` skills and native `agy` agents:
+On Antigravity CLI (`agy`), `/junkd:tools` inspects git worktrees, session subagents (`$JD_DATA/orch/_agents/<rootId>/` and live `ConversationService` state when available), tool-call counts and prompt-cache hit ratios from `transcript.jsonl`, and installed `junkd` skills and native `agy` agents:
 
-- **Default terminal view (`/tools`, `/tools agents`, `/tools tools`, `/tools mcp`, `/tools skills`)**:
+- **Default terminal view (`/junkd:tools`, `/junkd:tools agents`, `/junkd:tools tools`, `/junkd:tools mcp`, `/junkd:tools skills`)**:
   Run `./bin/junkd-tools [agents|tools|mcp|skills]` from this skill directory with the user's repository as working directory, and show its tree and summary tables directly in the terminal (works cleanly over SSH without a browser; add `--json` when structured output is needed).
-- **Web view (`/tools web`)**:
+- **Web view (`/junkd:tools web`)**:
   Run `./bin/junkd-tools --web` from this skill directory with the user's repository as working directory (`IsDaemon: true` or background task). It opens the 6-tab localhost panel on the **Tools** tab (`127.0.0.1`), automatically printing an `ssh -L <port>:127.0.0.1:<port>` tunnel command instead of launching a browser when running over SSH or headless Linux.

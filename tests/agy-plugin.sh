@@ -65,6 +65,7 @@ jdr_manifest="$out_dir/junk-drawer/.antigravity-plugin/plugin.json"
 [ -f "$jdr_manifest" ] || fail "missing $jdr_manifest"
 [ "$(jq -r .name "$jd_manifest")" = "junkd" ] || fail "junkd manifest name mismatch"
 [ "$(jq -r .version "$jd_manifest")" = "$jd_ver_expected" ] || fail "junkd manifest version != $jd_ver_expected"
+rg -qF '/junkd:junkd' <<<"$(jq -r .description "$jd_manifest")" || fail "junkd manifest description missing /junkd:junkd"
 [ "$(jq -r .name "$jdr_manifest")" = "junk-drawer" ] || fail "junk-drawer manifest name mismatch"
 [ "$(jq -r .version "$jdr_manifest")" = "$jdr_ver_expected" ] || fail "junk-drawer manifest version != $jdr_ver_expected"
 for bad_key in agents userConfig types modules; do
@@ -76,26 +77,34 @@ for leak in .claude-plugin .codex-plugin .kimi-plugin hooks/index.tsx output-sty
 done
 ok
 
-# 4. Skills check: 15 skills in junkd, 1 skill in junk-drawer, exec bits preserved
+# 4. Skills check: 15 skills in junkd (prefixed junkd:*), 1 skill in junk-drawer (junk-drawer:junk-drawer), exec bits preserved
 jd_skill_count=$(find "$out_dir/junkd/skills" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
 [ "$jd_skill_count" = "15" ] || fail "expected 15 skills in junkd/skills, got $jd_skill_count"
 for s in junkd tldr handoff handon ahandoff orch orch-init ctx-limit ctx-tokens statusline tools explain dashboard direction task-draft; do
-    [ -f "$out_dir/junkd/skills/$s/SKILL.md" ] || fail "junkd missing skills/$s/SKILL.md"
+    [ ! -e "$out_dir/junkd/skills/$s" ] || fail "junkd kept unprefixed skills/$s"
+    [ -f "$out_dir/junkd/skills/junkd:$s/SKILL.md" ] || fail "junkd missing skills/junkd:$s/SKILL.md"
+    staged_name=$(awk '/^name:[[:space:]]*/ { sub(/^name:[[:space:]]*/, ""); print; exit }' "$out_dir/junkd/skills/junkd:$s/SKILL.md")
+    [ "$staged_name" = "junkd:$s" ] || fail "junkd/skills/junkd:$s/SKILL.md name=$staged_name, expected junkd:$s"
+    src_name=$(awk '/^name:[[:space:]]*/ { sub(/^name:[[:space:]]*/, ""); print; exit }' "$root/plugins/junkd/skills/$s/SKILL.md")
+    [ "$src_name" = "$s" ] || fail "source plugins/junkd/skills/$s/SKILL.md name mutated to $src_name"
 done
 jdr_skill_count=$(find "$out_dir/junk-drawer/skills" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
 [ "$jdr_skill_count" = "1" ] || fail "expected 1 skill in junk-drawer/skills, got $jdr_skill_count"
-[ -f "$out_dir/junk-drawer/skills/junk-drawer/SKILL.md" ] || fail "junk-drawer missing SKILL.md"
+[ ! -e "$out_dir/junk-drawer/skills/junk-drawer" ] || fail "junk-drawer kept unprefixed skills/junk-drawer"
+[ -f "$out_dir/junk-drawer/skills/junk-drawer:junk-drawer/SKILL.md" ] || fail "junk-drawer missing skills/junk-drawer:junk-drawer/SKILL.md"
+jdr_staged_name=$(awk '/^name:[[:space:]]*/ { sub(/^name:[[:space:]]*/, ""); print; exit }' "$out_dir/junk-drawer/skills/junk-drawer:junk-drawer/SKILL.md")
+[ "$jdr_staged_name" = "junk-drawer:junk-drawer" ] || fail "junk-drawer staged SKILL.md name=$jdr_staged_name"
 
 for exe in \
-    "$out_dir/junkd/skills/tldr/bin/tldr-flag" \
-    "$out_dir/junkd/skills/tldr/bin/tldr-hook" \
-    "$out_dir/junkd/skills/ctx-limit/bin/ctx-limit" \
-    "$out_dir/junkd/skills/ctx-limit/bin/ctx-limit-hook" \
-    "$out_dir/junkd/skills/handoff/bin/handoff-path" \
-    "$out_dir/junkd/skills/orch/bin/orch-state" \
-    "$out_dir/junkd/skills/orch-init/bin/orch-state" \
-    "$out_dir/junkd/skills/junkd/bin/junkd-doctor" \
-    "$out_dir/junk-drawer/skills/junk-drawer/bin/junk-drawer"; do
+    "$out_dir/junkd/skills/junkd:tldr/bin/tldr-flag" \
+    "$out_dir/junkd/skills/junkd:tldr/bin/tldr-hook" \
+    "$out_dir/junkd/skills/junkd:ctx-limit/bin/ctx-limit" \
+    "$out_dir/junkd/skills/junkd:ctx-limit/bin/ctx-limit-hook" \
+    "$out_dir/junkd/skills/junkd:handoff/bin/handoff-path" \
+    "$out_dir/junkd/skills/junkd:orch/bin/orch-state" \
+    "$out_dir/junkd/skills/junkd:orch-init/bin/orch-state" \
+    "$out_dir/junkd/skills/junkd:junkd/bin/junkd-doctor" \
+    "$out_dir/junk-drawer/skills/junk-drawer:junk-drawer/bin/junk-drawer"; do
     [ -f "$exe" ] && [ ! -L "$exe" ] && [ -x "$exe" ] || fail "expected real executable file: $exe"
 done
 ok
@@ -198,26 +207,26 @@ hooks_json="$out_dir/junkd/hooks.json"
 for ev in SessionStart PreInvocation PreToolUse PostToolUse Stop; do
     jq -e --arg ev "$ev" '.junkd | has($ev)' "$hooks_json" >/dev/null || fail "hooks.json missing event $ev"
 done
-jq -e '.junkd.SessionStart | map(.command) | any(contains("orch-agy-hook session-start"))' "$hooks_json" >/dev/null ||
-    fail "SessionStart missing orch-agy-hook session-start"
-jq -e '.junkd.PreInvocation | map(.command) | any(contains("tldr-hook"))' "$hooks_json" >/dev/null ||
-    fail "PreInvocation missing tldr-hook"
-jq -e '.junkd.PreInvocation | map(.command) | any(contains("ctx-limit-hook"))' "$hooks_json" >/dev/null ||
-    fail "PreInvocation missing ctx-limit-hook"
-jq -e '.junkd.PreInvocation | map(.command) | any(contains("orch-agy-hook pre-invocation"))' "$hooks_json" >/dev/null ||
-    fail "PreInvocation missing orch-agy-hook pre-invocation"
-jq -e '[.junkd.PreToolUse[].hooks[].command] | any(contains("orch-agy-hook pre-tool-use"))' "$hooks_json" >/dev/null ||
-    fail "PreToolUse missing orch-agy-hook pre-tool-use"
-jq -e '[.junkd.PostToolUse[].hooks[].command] | any(contains("orch-agy-hook post-tool-use"))' "$hooks_json" >/dev/null ||
-    fail "PostToolUse missing orch-agy-hook post-tool-use"
-jq -e '.junkd.Stop | map(.command) | any(contains("orch-agy-hook stop"))' "$hooks_json" >/dev/null ||
-    fail "Stop missing orch-agy-hook stop"
+jq -e '.junkd.SessionStart | map(.command) | any(. == "./skills/junkd:orch/bin/orch-agy-hook session-start")' "$hooks_json" >/dev/null ||
+    fail "SessionStart missing ./skills/junkd:orch/bin/orch-agy-hook session-start"
+jq -e '.junkd.PreInvocation | map(.command) | any(. == "./skills/junkd:tldr/bin/tldr-hook")' "$hooks_json" >/dev/null ||
+    fail "PreInvocation missing ./skills/junkd:tldr/bin/tldr-hook"
+jq -e '.junkd.PreInvocation | map(.command) | any(. == "./skills/junkd:ctx-limit/bin/ctx-limit-hook")' "$hooks_json" >/dev/null ||
+    fail "PreInvocation missing ./skills/junkd:ctx-limit/bin/ctx-limit-hook"
+jq -e '.junkd.PreInvocation | map(.command) | any(. == "./skills/junkd:orch/bin/orch-agy-hook pre-invocation")' "$hooks_json" >/dev/null ||
+    fail "PreInvocation missing ./skills/junkd:orch/bin/orch-agy-hook pre-invocation"
+jq -e '[.junkd.PreToolUse[].hooks[].command] | any(. == "./skills/junkd:orch/bin/orch-agy-hook pre-tool-use")' "$hooks_json" >/dev/null ||
+    fail "PreToolUse missing ./skills/junkd:orch/bin/orch-agy-hook pre-tool-use"
+jq -e '[.junkd.PostToolUse[].hooks[].command] | any(. == "./skills/junkd:orch/bin/orch-agy-hook post-tool-use")' "$hooks_json" >/dev/null ||
+    fail "PostToolUse missing ./skills/junkd:orch/bin/orch-agy-hook post-tool-use"
+jq -e '.junkd.Stop | map(.command) | any(. == "./skills/junkd:orch/bin/orch-agy-hook stop")' "$hooks_json" >/dev/null ||
+    fail "Stop missing ./skills/junkd:orch/bin/orch-agy-hook stop"
 
-[ -x "$out_dir/junkd/skills/orch/bin/orch-agy-hook" ] || fail "orch-agy-hook missing or not executable in built package"
+[ -x "$out_dir/junkd/skills/junkd:orch/bin/orch-agy-hook" ] || fail "orch-agy-hook missing or not executable in built package"
 # Smoke-test the hook executable on PreToolUse and SessionStart payloads so it never breaks live agy turns
-pre_tool_out=$(printf '{"hookEventName":"PreToolUse"}\n' | "$out_dir/junkd/skills/orch/bin/orch-agy-hook" pre-tool-use)
+pre_tool_out=$(printf '{"hookEventName":"PreToolUse"}\n' | "$out_dir/junkd/skills/junkd:orch/bin/orch-agy-hook" pre-tool-use)
 jq -e '.decision == "allow"' <<<"$pre_tool_out" >/dev/null || fail "orch-agy-hook pre-tool-use did not return allow JSON"
-stop_out=$(printf '{"hookEventName":"Stop"}\n' | "$out_dir/junkd/skills/orch/bin/orch-agy-hook" stop)
+stop_out=$(printf '{"hookEventName":"Stop"}\n' | "$out_dir/junkd/skills/junkd:orch/bin/orch-agy-hook" stop)
 jq -e 'has("decision")' <<<"$stop_out" >/dev/null || fail "orch-agy-hook stop did not return decision JSON"
 ok
 

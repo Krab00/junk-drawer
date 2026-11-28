@@ -145,10 +145,13 @@ if [ "$JD_HOST" = agy ]; then
             fi
         fi
         skill_n=0
+        unprefixed_skills=""
         if [ -d "$pkg_dir/skills" ]; then
             skill_n=$(find "$pkg_dir/skills" -mindepth 2 -maxdepth 2 -name 'SKILL.md' -type f 2>/dev/null | wc -l | tr -d ' ')
+            unprefixed_skills=$(find "$pkg_dir/skills" -mindepth 1 -maxdepth 1 -type d ! -name 'junkd:*' 2>/dev/null | while IFS= read -r sd; do printf '%s ' "${sd##*/}"; done)
         fi
         [ "$skill_n" = "15" ] || pkg_err="${pkg_err:+$pkg_err; }expected 15 skills, found $skill_n"
+        [ -z "$unprefixed_skills" ] || pkg_err="${pkg_err:+$pkg_err; }unprefixed skill folder(s): ${unprefixed_skills% }"
 
         agent_n=0
         if [ -d "$pkg_dir/agents" ]; then
@@ -176,11 +179,12 @@ if [ "$JD_HOST" = agy ]; then
     find_helper() {
         local hname="$1" hskill="$2" cand
         if [ -d "$pkg_dir" ] && [ ! -L "$pkg_dir" ]; then
-            cand="$pkg_dir/skills/$hskill/bin/$hname"
-            [ -f "$cand" ] && [ ! -L "$cand" ] && [ -x "$cand" ] && return 0
+            for cand in "$pkg_dir/skills/junkd:$hskill/bin/$hname" "$pkg_dir/skills/$hskill/bin/$hname"; do
+                [ -f "$cand" ] && [ ! -L "$cand" ] && [ -x "$cand" ] && return 0
+            done
             return 1
         fi
-        for cand in "$here/$hname" "$here_phys/$hname" "$skills_root/$hskill/bin/$hname"; do
+        for cand in "$here/$hname" "$here_phys/$hname" "$skills_root/junkd:$hskill/bin/$hname" "$skills_root/$hskill/bin/$hname"; do
             if [ -f "$cand" ] && [ -x "$cand" ]; then
                 return 0
             fi

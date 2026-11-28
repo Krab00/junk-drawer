@@ -464,7 +464,10 @@ def discover_skills_and_agents(script_file: pathlib.Path) -> Tuple[List[Dict[str
     plugins_root = plugin_root.parent
 
     cand_skill_roots: List[Tuple[str, pathlib.Path]] = []
-    if (plugin_root / ".claude-plugin" / "plugin.json").is_file() and plugins_root.is_dir():
+    if (
+        (plugin_root / ".claude-plugin" / "plugin.json").is_file()
+        or (plugin_root / ".antigravity-plugin" / "plugin.json").is_file()
+    ) and plugins_root.is_dir():
         source_label = str(plugins_root)
         for pkg_name in ("junkd", "junk-drawer"):
             sr = plugins_root / pkg_name / "skills"
@@ -489,7 +492,7 @@ def discover_skills_and_agents(script_file: pathlib.Path) -> Tuple[List[Dict[str
                     }
                 )
 
-    for cand_agents in (plugin_root / "agents", skills_dir / "orch" / "roles"):
+    for cand_agents in (plugin_root / "agents", skills_dir / "junkd:orch" / "roles", skills_dir / "orch" / "roles"):
         if cand_agents.is_dir():
             for amd in sorted(cand_agents.glob("*.md")):
                 fm = parse_frontmatter(amd)
@@ -748,6 +751,16 @@ def fmt_tok(n: int) -> str:
     return str(n)
 
 
+def format_skill_slash(skill: Dict[str, str]) -> str:
+    """Format a skill entry as `/<plugin>:<base>` without double-prefixing."""
+    name = str(skill.get("name") or "").strip()
+    plugin = str(skill.get("plugin") or "").strip()
+    if plugin and plugin != "standalone":
+        base = name.split(":", 1)[1] if ":" in name else name
+        return f"/{plugin}:{base}"
+    return f"/{name}"
+
+
 def render_terminal(inv: Dict[str, Any], route: str = "all") -> str:
     if not inv.get("enabled", True):
         return "junkd: the tools view is off (enable with `junkd-cfg set tools_enabled true`)\n"
@@ -836,7 +849,7 @@ def render_terminal(inv: Dict[str, Any], route: str = "all") -> str:
         lines.append("")
         lines.append(f"Installed Skills ({len(skills)}) & Native Agents ({len(acatalog)}):")
         if skills:
-            s_names = ", ".join(f"/{s['name']}" for s in skills)
+            s_names = ", ".join(format_skill_slash(s) for s in skills)
             lines.append(f"  Skills : {s_names}")
         if acatalog:
             a_names = ", ".join(f"{a['name']}({a['model'] or '-'})" for a in acatalog)
@@ -849,6 +862,7 @@ def find_junkd_web() -> Optional[str]:
     self_path = pathlib.Path(__file__)
     candidates = [
         self_path.parent / "junkd-web",
+        self_path.resolve().parent.parent.parent / "junkd:junkd" / "bin" / "junkd-web",
         self_path.resolve().parent.parent.parent / "junkd" / "bin" / "junkd-web",
     ]
     for cand in candidates:

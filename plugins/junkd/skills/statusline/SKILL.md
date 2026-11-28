@@ -47,7 +47,7 @@ Do not install or invoke `bin/statusline.sh` for Codex. Keep that script for Cla
 
 ## Antigravity CLI
 
-Run the setup script from this skill directory with the argument (`status` when omitted) and report its one-line output:
+Run the setup script from this skill directory for `/junkd:statusline` with the argument (`status` when omitted) and report its one-line output:
 
 ```bash
 ./bin/statusline-setup on|off|status

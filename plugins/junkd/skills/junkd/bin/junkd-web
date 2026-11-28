@@ -85,6 +85,8 @@ if JUNKD_CFG is None:
 
 _tools_cand = SCRIPT_DIR / "junkd-tools"
 if not _tools_cand.exists():
+    _tools_cand = SCRIPT_DIR.parent.parent / "junkd:tools" / "bin" / "junkd-tools"
+if not _tools_cand.exists():
     _tools_cand = SCRIPT_DIR.parent.parent / "tools" / "bin" / "junkd-tools"
 JUNKD_TOOLS = _load_sibling_module("junkd_tools_mod", _tools_cand.resolve()) if _tools_cand.exists() else None
 
@@ -1184,7 +1186,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
     </div>
     <div class="card">
       <h2>TL;DR &amp; Persistent Terse Mode</h2>
-      <p class="sub">Control /tldr sentence counts and per-turn PreInvocation terse injection.</p>
+      <p class="sub">Control /junkd:tldr sentence counts and per-turn PreInvocation terse injection.</p>
       <div id="rows-tldr"></div>
     </div>
     <div class="card">
@@ -1640,7 +1642,16 @@ HTML_DOCUMENT = """<!DOCTYPE html>
     }
 
     var cat = document.getElementById("tools-catalog-box");
-    var sk = (t.skills || []).map(function(s) { return "/" + s.name; }).join(", ");
+    var sk = (t.skills || []).map(function(s) {
+      var name = s.name || "";
+      var plugin = s.plugin || "";
+      if (plugin && plugin !== "standalone") {
+        var colon = name.indexOf(":");
+        var base = colon !== -1 ? name.slice(colon + 1) : name;
+        return "/" + plugin + ":" + base;
+      }
+      return "/" + name;
+    }).join(", ");
     var ag = (t.agents_catalog || []).map(function(a) { return a.name + " (" + (a.model || "-") + ")"; }).join(", ");
     cat.innerHTML = "";
     var p1 = document.createElement("p"); p1.className = "mono"; p1.textContent = "Skills (" + (t.skills || []).length + "): " + (sk || "none");

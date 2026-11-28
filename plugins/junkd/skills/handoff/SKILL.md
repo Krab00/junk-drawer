@@ -20,7 +20,7 @@ Run the helpers from this skill directory as `./bin/handoff-path` and `./bin/han
    - Codex: `$handon <id>`
    - Kimi Code: `/skill:handon <id>`
    - OpenCode: `/handon <id>` (the command wrapper `bin/opencode-commands.sh` generates; without it, "use the handon skill with <id>")
-   - Antigravity CLI: `/handon <id>`
+   - Antigravity CLI: `/junkd:handon <id>`
 
 ## Resume
 
@@ -38,4 +38,4 @@ Handoffs live under the host's data root, one folder per host (nothing is shared
 
 ## panel, auto, off
 
-On Claude Code with the junkd plugin's hooks module loaded, `/junkd:handoff panel` (toggle the handoff pane), `/junkd:handoff auto [prompt]` (arm the auto handoff loop: handoff, `/clear`, `/junkd:handon <id>`, continue) and `/junkd:handoff off` are answered by the module before this text is reached. If the argument is one of these and you are reading this: on Antigravity CLI (`agy`), direct the user in one line to `/ahandoff` (the detached 24/7 factory supervisor) or `/junkd` for settings; on Codex, Kimi Code, OpenCode or any other host that is not Claude Code, say in one line that the pane and the in-session auto loop are a Claude Code mod feature; on Claude Code, the module is not loaded, so tell the user in one line to run `/reload-plugins` after enabling `junkd@junk-drawer`. Do nothing else.
+On Claude Code with the junkd plugin's hooks module loaded, `/junkd:handoff panel` (toggle the handoff pane), `/junkd:handoff auto [prompt]` (arm the auto handoff loop: handoff, `/clear`, `/junkd:handon <id>`, continue) and `/junkd:handoff off` are answered by the module before this text is reached. If the argument is one of these and you are reading this: on Antigravity CLI (`agy`), direct the user in one line to `/junkd:ahandoff` (the detached 24/7 factory supervisor) or `/junkd:junkd` for settings; on Codex, Kimi Code, OpenCode or any other host that is not Claude Code, say in one line that the pane and the in-session auto loop are a Claude Code mod feature; on Claude Code, the module is not loaded, so tell the user in one line to run `/reload-plugins` after enabling `junkd@junk-drawer`. Do nothing else.

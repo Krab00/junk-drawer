@@ -18,13 +18,13 @@ Choose the behavior for the host running this skill:
 
 On Antigravity CLI (`agy`), your interactive TUI stays a lightweight **Cockpit** while the detached supervisor (`./bin/ahandoff-run`, controlled via `./bin/ahandoff-ctl` from this skill directory) drives headless `agy -p --mode auto --output-format stream-json` workers in the background across terminal closures:
 
-- **No argument (`/ahandoff`) — Arrow-key Cockpit menu:**
+- **No argument (`/junkd:ahandoff`) — Arrow-key Cockpit menu:**
   1. Run `./bin/ahandoff-ctl status --json` from this skill directory to inspect the current `phase`, `used_tokens`, `threshold`, `worker_conversation_id`, and any pending `question`.
-  2. Call `ask_question` with concise options matched to the live state (for example: `(Recommended) Show factory status & recent logs`, `Start 24/7 factory (/orch all)`, `Answer pending worker question` when `phase` is `WAITING_HUMAN`, `Pause factory` or `Resume factory`, `Stop factory`, `Change context threshold`, `Open web panel`).
+  2. Call `ask_question` with concise options matched to the live state (for example: `(Recommended) Show factory status & recent logs`, `Start 24/7 factory (/junkd:orch all)`, `Answer pending worker question` when `phase` is `WAITING_HUMAN`, `Pause factory` or `Resume factory`, `Stop factory`, `Change context threshold`, `Open web panel`).
   3. Run the corresponding `./bin/ahandoff-ctl` subcommand and report the result concisely.
 
 - **Direct subcommands (run from this skill directory):**
-  - `./bin/ahandoff-ctl start "<prompt>"` (for example `/ahandoff start "/orch all"` or `/ahandoff /orch all` — treat a bare prompt that is not a subcommand keyword as `start "<prompt>"`): launches `./bin/ahandoff-run --daemon` detached with `setsid` and clean environment (`ANTIGRAVITY_*` session variables scrubbed, `JUNKD_FACTORY_WORKER=1` set). Note: when sandboxed execution prevents spawning detached background `agy` workers with network access, run the `start` or `resume` command outside the sandbox (`BypassSandbox: true`).
+  - `./bin/ahandoff-ctl start "<prompt>"` (for example `/junkd:ahandoff start "/junkd:orch all"` or `/junkd:ahandoff /junkd:orch all` — treat a bare prompt that is not a subcommand keyword as `start "<prompt>"`): launches `./bin/ahandoff-run --daemon` detached with `setsid` and clean environment (`ANTIGRAVITY_*` session variables scrubbed, `JUNKD_FACTORY_WORKER=1` set). Note: when sandboxed execution prevents spawning detached background `agy` workers with network access, run the `start` or `resume` command outside the sandbox (`BypassSandbox: true`).
   - `./bin/ahandoff-ctl status` (or `--json`): prints `phase`, supervisor liveness, `worker_conversation_id`, `used_tokens / threshold`, `handoff_count`, `resume_at`, any pending `question`, and log path.
   - `./bin/ahandoff-ctl answer "<text>"`: queues an answer in `.orch/factory/inbox.json` when `phase` is `WAITING_HUMAN` so the worker resumes immediately; if unanswered past `question_timeout_minutes` (default 10m in unattended night mode), the supervisor instructs the worker to mark the task `blocked` with that question and advance to the next ready task.
   - `./bin/ahandoff-ctl pause` / `./bin/ahandoff-ctl resume`: pauses the active worker cleanly or resumes from `PAUSED` / `STOPPED`.
@@ -42,4 +42,4 @@ On Antigravity CLI (`agy`), your interactive TUI stays a lightweight **Cockpit**
 - **State & safety contract (`.orch/factory/`):**
   - `state.json`: live telemetry (`IDLE`, `RUNNING`, `HANDOFF_DUE`, `ROTATING`, `WAITING_QUOTA`, `WAITING_HUMAN`, `PAUSED`, `RECOVERING`, `CIRCUIT_OPEN`, `DRAINED`, `STOPPED`).
   - `inbox.json`: atomic lock-protected command queue (`pause`, `resume`, `stop`, `answer`, `set_threshold`).
-  - `runner.pid` & `factory.log`: detached supervisor PID and timestamped transition log (`>= 300k` `/handoff` -> fresh 0k `/handon <id>` rotation, 5h quota sleep + `--resume <worker_id>`, stall recovery + 3-retry `CIRCUIT_OPEN`, and `BACKLOG: DRAINED` / `BACKLOG: BLOCKED` completion). Symlinks inside `.orch/factory/` are strictly rejected.
+  - `runner.pid` & `factory.log`: detached supervisor PID and timestamped transition log (`>= 300k` `/junkd:handoff` -> fresh 0k `/junkd:handon <id>` rotation, 5h quota sleep + `--resume <worker_id>`, stall recovery + 3-retry `CIRCUIT_OPEN`, and `BACKLOG: DRAINED` / `BACKLOG: BLOCKED` completion). Symlinks inside `.orch/factory/` are strictly rejected.

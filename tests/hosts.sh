@@ -466,8 +466,9 @@ done
 jd_cat=$("${noh[@]}" JUNK_DRAWER_RUNTIME=agy "$root/plugins/junk-drawer/bin/junk-drawer") || fail "bin/junk-drawer agy failed"
 rg -qF 'Antigravity CLI' <<<"$jd_cat" || fail "bin/junk-drawer agy lacks Antigravity CLI heading"
 rg -qF 'agy-plugin.sh' <<<"$jd_cat" || fail "bin/junk-drawer agy lacks agy-plugin.sh install hint"
-rg -q '^    /orch ' <<<"$jd_cat" && rg -q '^    /handoff' <<<"$jd_cat" || fail "bin/junk-drawer agy lacks /skill syntax: $jd_cat"
-! rg -q '/junk-drawer:junk-drawer' <<<"$jd_cat" || fail "bin/junk-drawer agy leaked Claude-only /junk-drawer:junk-drawer command"
+rg -q '^    /junkd:orch ' <<<"$jd_cat" && rg -q '^    /junkd:handoff' <<<"$jd_cat" && rg -q '^    /junk-drawer:junk-drawer' <<<"$jd_cat" ||
+    fail "bin/junk-drawer agy lacks namespaced /plugin:skill syntax: $jd_cat"
+! rg -q '/(junkd|junk-drawer):(junkd|junk-drawer):' <<<"$jd_cat" || fail "bin/junk-drawer agy double-prefixed a command: $jd_cat"
 jd_auto=$("${noh[@]}" ANTIGRAVITY_AGENT=1 "$root/plugins/junk-drawer/bin/junk-drawer") || fail "bin/junk-drawer auto agy failed"
 [ "$jd_auto" = "$jd_cat" ] || fail "bin/junk-drawer ANTIGRAVITY_AGENT=1 differs from JUNK_DRAWER_RUNTIME=agy"
 # Precedence: standalone .agents/skills copy with ANTIGRAVITY_AGENT=1 detects agy, not opencode.
@@ -482,15 +483,15 @@ jd_agents_oc=$("${noh[@]}" "$tmp/proj/.agents/skills/junk-drawer/bin/junk-drawer
 rg -qF 'OpenCode' <<<"$jd_agents_oc" ||
     fail "bin/junk-drawer under .agents/skills without ANTIGRAVITY_AGENT=1 did not detect opencode: $jd_agents_oc"
 
-# Installed agy plugin bundle layout under ANTIGRAVITY_CONFIG_DIR/plugins/<name>/.antigravity-plugin/plugin.json
-mkdir -p "$tmp/agy-cfg/plugins/junk-drawer/.antigravity-plugin" "$tmp/agy-cfg/plugins/junkd/.antigravity-plugin"
-cp -RL "$root/plugins/junk-drawer/skills" "$tmp/agy-cfg/plugins/junk-drawer/skills"
-cp -RL "$root/plugins/junkd/skills" "$tmp/agy-cfg/plugins/junkd/skills"
-cp "$root/plugins/junk-drawer/.claude-plugin/plugin.json" "$tmp/agy-cfg/plugins/junk-drawer/.antigravity-plugin/plugin.json"
-cp "$root/plugins/junkd/.claude-plugin/plugin.json" "$tmp/agy-cfg/plugins/junkd/.antigravity-plugin/plugin.json"
+# Installed agy plugin bundle layout via bin/agy-plugin.sh (skills/junkd:* + skills/junk-drawer:junk-drawer)
+"${noh[@]}" "$root/bin/agy-plugin.sh" --out "$tmp/agy-cfg/plugins" >/dev/null || fail "agy-plugin.sh build for hosts test failed"
 jd_inst=$("${noh[@]}" ANTIGRAVITY_CONFIG_DIR="$tmp/agy-cfg" \
-    "$tmp/agy-cfg/plugins/junk-drawer/skills/junk-drawer/bin/junk-drawer") || fail "bin/junk-drawer installed agy failed"
-rg -qF 'Antigravity CLI' <<<"$jd_inst" && rg -q '^junkd  v' <<<"$jd_inst" && rg -q '^    /orch ' <<<"$jd_inst" ||
+    "$tmp/agy-cfg/plugins/junk-drawer/skills/junk-drawer:junk-drawer/bin/junk-drawer") || fail "bin/junk-drawer installed agy failed"
+rg -qF 'Antigravity CLI' <<<"$jd_inst" && rg -q '^junkd  v' <<<"$jd_inst" &&
+    rg -q '^    /junkd:orch ' <<<"$jd_inst" && rg -q '^    /junkd:handoff' <<<"$jd_inst" &&
+    rg -q '^    /junk-drawer:junk-drawer' <<<"$jd_inst" ||
     fail "bin/junk-drawer installed agy output unexpected: $jd_inst"
+! rg -q '/(junkd|junk-drawer):(junkd|junk-drawer):' <<<"$jd_inst" ||
+    fail "bin/junk-drawer installed agy double-prefixed a command: $jd_inst"
 
 echo "hosts tests passed"
