@@ -124,7 +124,7 @@ reset; printf '{"type":"user"}\n' >"$proj/s1.jsonl"; run 10; expect_none "no req
 # no jq: only the tools the script needs, none of the dirs it adds (JUNKD_CACHE_PATH_DIRS empty); /usr/bin has a jq
 # on recent macOS, so PATH is a folder of links. With jq linked in too, the line comes: nothing else was missing.
 mkdir -p "$tmp/bin" "$tmp/jqdir"
-for t in bash perl ls grep head find tail sed; do ln -sf "$(command -v "$t")" "$tmp/bin/$t"; done
+for t in bash perl ls grep head find tail sed awk; do ln -sf "$(command -v "$t")" "$tmp/bin/$t"; done
 reset; main s1 0 600
 rc=0; out=$(PATH="$tmp/bin" JUNKD_CACHE_PATH_DIRS= "$script" 10 "$proj") || rc=$?
 expect_none "no jq"
@@ -238,5 +238,85 @@ rc=0; wait "$pid" || rc=$?; t1=$(now)
 [ "$rc" = 142 ] && [ ! -s "$tmp/term.out" ] || fail "TERM: expected exit 142 and nothing, got $rc '$(cat "$tmp/term.out")'"
 perl -e 'exit($ARGV[1] - $ARGV[0] < 10 ? 0 : 1)' "$t0" "$t1" || fail "TERM: the script outlived the TERM ($t0 -> $t1)"
 gone "$(cat "$tmp/jq.pid")" || fail "TERM: the jq of the killed group still runs"
+
+# ================================================================ Antigravity CLI (agy) mode
+agy_app="$tmp/agy-app"
+agy_brain="$agy_app/brain"
+agy_jd="$agy_app/junk-drawer"
+
+reset_agy() { rm -rf "$agy_app"; mkdir -p "$agy_brain" "$agy_jd"; }
+agy_step() { # <conv_id> <step_idx> <offset_s> <input_tokens> <cache_read_tokens> [first_kind]
+    local f="$agy_brain/$1/.system_generated/logs/transcript.jsonl"
+    mkdir -p "${f%/*}"
+    if [ ! -f "$f" ] && [ -n "${6-}" ]; then
+        if [ "$6" = "main" ]; then
+            printf '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"%s","content":"hi"}\n' "$(iso "$3")" >>"$f"
+        elif [ "$6" = "sub" ]; then
+            printf '{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"%s","content":"[Message] sender=root-1 content=task"}\n' "$(iso "$3")" >>"$f"
+        fi
+    fi
+    printf '{"step_index":%d,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"%s","model":"gemini-pro","input_tokens":%d,"cache_read_tokens":%d,"output_tokens":50}\n' \
+        "$2" "$(iso "$3")" "$4" "$5" >>"$f"
+}
+
+run_agy() {
+    rc=0
+    out=$(env -u CLAUDECODE JD_HOST=agy JD_DATA="$agy_jd" ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$script" "$@") || rc=$?
+}
+
+# 1. Low subagent cache hit ratio (< 60%) triggers send_message hint
+reset_agy
+agy_step main-1 1 0 2000 8000 main
+agy_step main-1 2 60 2000 8000
+agy_step sub-1 1 10 6000 4000 sub
+agy_step sub-1 2 70 5000 5000
+run_agy --agy 10 "$agy_brain"
+expect_line "agy subagent low hit (45%)" 'cache, last 2 transcripts: subagent hit 45%, main 80% → reuse implementers via send_message instead of cold-spawning new ones'
+
+# 2. Pure PLANNER_RESPONSE transcripts under <60% hit ratio also trigger hint (via default ANTIGRAVITY_APP_DATA_DIR/brain)
+reset_agy
+agy_step conv-a 1 0 7000 3000
+agy_step conv-a 2 60 6000 4000
+run_agy 10
+expect_line "agy default brain dir low hit (35%)" 'cache, last session: prompt cache hit 35% → reuse implementers via send_message instead of cold-spawning new ones'
+
+# 3. Exactly 60% and high hit ratio (>= 60%) stay completely silent
+reset_agy
+agy_step sub-1 1 0 4000 6000 sub
+agy_step sub-1 2 60 4000 6000
+run_agy --agy 10 "$agy_brain"
+expect_none "agy exactly 60% hit ratio"
+
+reset_agy
+agy_step main-1 1 0 1000 9000 main
+agy_step sub-1 1 10 1500 8500 sub
+agy_step sub-1 2 70 1000 9000
+run_agy --agy 10 "$agy_brain"
+expect_none "agy high hit ratio (87%)"
+
+# 4. 5-60 min request gap does NOT trigger Claude's 1h/5m TTL warning on agy
+reset_agy
+agy_step main-1 1 0 2000 8000 main
+agy_step main-1 2 600 2000 8000
+agy_step main-1 3 1200 2000 8000
+run_agy --agy 10 "$agy_brain"
+expect_none "agy 10 min gaps omit Claude TTL rule"
+
+# 5. Single cold-start turn (1 PLANNER_RESPONSE at 0% cache read) does not false-alarm
+reset_agy
+agy_step main-1 1 0 14000 0 main
+run_agy --agy 10 "$agy_brain"
+expect_none "agy single cold-start turn"
+
+# 6. N=0 or missing brain folder on agy exits 0 silently
+run_agy --agy 0 "$agy_brain"
+expect_none "agy N=0"
+run_agy --agy 10 "$tmp/no-such-brain"
+expect_none "agy missing brain dir"
+
+# 7. Running Claude project check while ANTIGRAVITY_AGENT=1 is set in outer env keeps Claude behavior 100% unchanged
+reset; main s1 0 600
+rc=0; out=$(ANTIGRAVITY_AGENT=1 "$script" 10 "$proj") || rc=$?
+expect_line "Claude dir under ANTIGRAVITY_AGENT=1" "$GAP_LINE"
 
 echo "cache-check tests passed"

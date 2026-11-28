@@ -1,0 +1,523 @@
+#!/usr/bin/env bash
+# Comprehensive tests for plugins/junkd/skills/orch/bin/orch-agy-hook:
+# - Local Python stdlib mock ConversationService HTTP server (GetConversation & ListConversations + CSRF/Connect headers + disk cache + offline fallback)
+# - SessionStart (ORCHESTRATOR.md injection, STE.md off by default vs on when core_output_style=ste, low-cache metadata.user_markdown with empty systemMessage, subagent no-op, strict protojson keys)
+# - PreInvocation watchdog (stalled running subagent > orch_stall_minutes, silent death without Stop record, subagent pass-through)
+# - PreToolUse orchGuard (root edit_file/write_file blocked on src/, allowed on .orch/tasks/T1.md, symlink escape blocked in .orch/, arbitrary run_command blocked, bin/orch-state and read-only git allowed, subagent pass-through, reviewer send_message blocked, implementer <400k allowed and >=400k blocked, fable/always/off guard modes)
+# - PreToolUse mid-turn ahandoff 300k gate (blocks src/ edits & invoke_subagent at >=300k, allows handoff-path & handoffs/*.md, blocks symlink escape in handoffs/, factory worker root vs subagent)
+# - PostToolUse & Stop (records invoke_subagent spawn, writes final token usage on Stop, refreshes open dashboard status.js)
+# Bash 3.2 / BSD portable.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+tmp_raw=$(mktemp -d "${TMPDIR:-/tmp}/orch-agy-hook-$$.XXXXXX")
+tmp=$(cd "$tmp_raw" && pwd -P)
+mock_pid=""
+cleanup() {
+    if [ -n "$mock_pid" ]; then
+        kill "$mock_pid" 2>/dev/null || true
+        wait "$mock_pid" 2>/dev/null || true
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+pass_n=0
+fail() { echo "orch-agy-hook tests: FAIL: $*" >&2; exit 1; }
+ok() { pass_n=$((pass_n + 1)); }
+
+hook="$root/plugins/junkd/skills/orch/bin/orch-agy-hook"
+link_junkd="$root/plugins/junkd/skills/junkd/bin/orch-agy-hook"
+link_root="$root/plugins/junkd/bin/orch-agy-hook"
+
+# ---------------------------------------------------------------- 0. Layout & symlink invariants
+[ -f "$hook" ] && [ ! -L "$hook" ] && [ -x "$hook" ] || fail "skills/orch/bin/orch-agy-hook must be a real executable file"
+[ -L "$link_junkd" ] && [ "$(readlink "$link_junkd")" = "../../orch/bin/orch-agy-hook" ] ||
+    fail "skills/junkd/bin/orch-agy-hook must be a relative symlink to ../../orch/bin/orch-agy-hook"
+[ "$link_root" -ef "$hook" ] || fail "plugins/junkd/bin/orch-agy-hook does not resolve to skills/orch/bin/orch-agy-hook"
+ok
+
+# Base isolated environment stripping all host and Antigravity env vars
+fake_home="$tmp/home with space"
+app_dir="$tmp/agy app"
+jd_data="$app_dir/junk-drawer"
+ws="$tmp/repo with space"
+mkdir -p "$fake_home" "$app_dir/brain" "$jd_data" "$ws/.orch/tasks" "$ws/src" "$ws/bin" "$ws/handoffs"
+ln -s "$root/plugins/junkd/skills/orch/bin/orch-state" "$ws/bin/orch-state"
+printf 'export const x = 1;\n' > "$ws/src/app.ts"
+printf -- '---\nid: T1\ntitle: Demo\nstatus: in_progress\n---\n' > "$ws/.orch/tasks/T1.md"
+
+base_env=(
+    env
+    -u CLAUDECODE -u CLAUDE_CONFIG_DIR -u CLAUDE_PLUGIN_ROOT -u CLAUDE_CODE_SESSION_ID
+    -u CODEX_HOME -u CODEX_THREAD_ID
+    -u KIMI_CODE_HOME -u KIMI_PLUGIN_ROOT
+    -u OPENCODE -u OPENCODE_PID -u JUNK_DRAWER_RUNTIME
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID
+    -u ANTIGRAVITY_APP_DATA_DIR -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CSRF_TOKEN
+    -u ANTIGRAVITY_SOURCE_METADATA -u ANTIGRAVITY_CLI_ALIAS
+    -u PLUGIN_ROOT -u PLUGIN_DATA -u JD_DATA -u JUNKD_FACTORY_WORKER -u ORCH_INJECT_RULES
+    HOME="$fake_home"
+    ANTIGRAVITY_APP_DATA_DIR="$app_dir"
+    JD_DATA="$jd_data"
+)
+
+# ---------------------------------------------------------------- 1. Mock ConversationService HTTP server
+mock_db="$tmp/mock_conversations.json"
+mock_hits="$tmp/mock_hits.log"
+mock_addr_file="$tmp/mock_addr.txt"
+cat > "$mock_db" <<'JSON'
+{
+  "conversations": {
+    "root-conv-1": {
+      "id": "root-conv-1",
+      "metadata": {
+        "createTime": "2026-11-28T01:00:00Z",
+        "parentConversationId": "",
+        "rootConversationId": "root-conv-1",
+        "tags": []
+      },
+      "annotations": {"title": "Main Orchestrator"},
+      "state": {"summary": "Main", "runState": "RUN_STATE_RUNNING", "updateTime": "2026-11-28T01:05:00Z"}
+    },
+    "sub-conv-1": {
+      "id": "sub-conv-1",
+      "metadata": {
+        "createTime": "2026-11-28T01:01:00Z",
+        "parentConversationId": "root-conv-1",
+        "rootConversationId": "root-conv-1",
+        "tags": []
+      },
+      "annotations": {"title": "Implementer T1"},
+      "state": {"summary": "Subagent", "runState": "RUN_STATE_RUNNING", "updateTime": "2026-11-28T01:05:00Z"}
+    },
+    "worker-conv-1": {
+      "id": "worker-conv-1",
+      "metadata": {
+        "createTime": "2026-11-28T01:02:00Z",
+        "parentConversationId": "",
+        "rootConversationId": "worker-conv-1",
+        "tags": []
+      },
+      "annotations": {"title": "Factory Worker"},
+      "state": {"summary": "Worker", "runState": "RUN_STATE_RUNNING", "updateTime": "2026-11-28T01:05:00Z"}
+    },
+    "worker-sub-1": {
+      "id": "worker-sub-1",
+      "metadata": {
+        "createTime": "2026-11-28T01:03:00Z",
+        "parentConversationId": "worker-conv-1",
+        "rootConversationId": "worker-conv-1",
+        "tags": []
+      },
+      "annotations": {"title": "Worker Implementer"},
+      "state": {"summary": "Worker child", "runState": "RUN_STATE_RUNNING", "updateTime": "2026-11-28T01:05:00Z"}
+    }
+  }
+}
+JSON
+: > "$mock_hits"
+
+python3 - "$mock_db" "$mock_hits" "$mock_addr_file" <<'PY' &
+import http.server
+import json
+import sys
+
+db_path, hits_path, addr_path = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+        body = json.loads(raw) if raw.strip() else {}
+        csrf = self.headers.get("x-antigravity-csrf-token", "")
+        proto = self.headers.get("Connect-Protocol-Version", "")
+        with open(hits_path, "a", encoding="utf-8") as hf:
+            hf.write(json.dumps({"path": self.path, "csrf": csrf, "proto": proto, "body": body}) + "\n")
+
+        if csrf != "test-csrf-secret" or proto != "1":
+            self.send_response(403)
+            self.end_headers()
+            self.wfile.write(b'{"code":"permission_denied"}')
+            return
+
+        with open(db_path, "r", encoding="utf-8") as f:
+            convs = json.load(f).get("conversations", {})
+
+        if self.path == "/product.v1.ConversationService/GetConversation":
+            cid = body.get("conversationId", "")
+            if cid in convs:
+                out = json.dumps(convs[cid]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(out)
+            else:
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b'{"code":"not_found"}')
+            return
+
+        if self.path == "/product.v1.ConversationService/ListConversations":
+            parent_filter = body.get("parentConversationId")
+            items = []
+            for c in convs.values():
+                p = c.get("metadata", {}).get("parentConversationId", "")
+                if parent_filter is None or p == parent_filter:
+                    items.append(c)
+            out = json.dumps({"conversations": items}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(out)
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+with open(addr_path, "w", encoding="utf-8") as af:
+    af.write(f"127.0.0.1:{srv.server_port}\n")
+srv.serve_forever()
+PY
+mock_pid=$!
+
+for _ in $(seq 100); do
+    [ -s "$mock_addr_file" ] && break
+    sleep 0.05
+done
+[ -s "$mock_addr_file" ] || fail "mock ConversationService HTTP server failed to bind"
+ls_addr=$(cat "$mock_addr_file" | tr -d '\r\n')
+
+run_hook() { # <subcommand> <stdin_json> [extra_env...]
+    local subcmd="$1" payload="$2"
+    shift 2
+    printf '%s\n' "$payload" | "${base_env[@]}" \
+        ANTIGRAVITY_LS_ADDRESS="$ls_addr" \
+        ANTIGRAVITY_CSRF_TOKEN="test-csrf-secret" \
+        "$@" \
+        "$hook" "$subcmd"
+}
+ok
+
+# ---------------------------------------------------------------- 2. SessionStart + ConversationService caching
+# Root SessionStart: injects ORCHESTRATOR.md, skips STE.md by default (core_output_style="off")
+ss_root=$(run_hook session-start "$(jq -cn --arg cwd "$ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"SessionStart"}')")
+jq -e '
+    (keys == ["injectSteps"]) and
+    (.injectSteps | length == 1) and
+    (.injectSteps[0].systemMessage.systemMessage | contains("Orchestrator mode")) and
+    ((.injectSteps[0].systemMessage.systemMessage | contains("Simplified Technical English")) | not)
+' <<<"$ss_root" >/dev/null || fail "root SessionStart default output unexpected: $ss_root"
+
+# Verify Connect headers and disk cache creation
+[ -f "$jd_data/orch/_conv_cache/root-conv-1.json" ] || fail "missing _conv_cache/root-conv-1.json"
+jq -e '.parentConversationId == "" and .rootConversationId == "root-conv-1"' "$jd_data/orch/_conv_cache/root-conv-1.json" >/dev/null ||
+    fail "bad _conv_cache/root-conv-1.json contents"
+hits_before=$(wc -l < "$mock_hits" | tr -d ' ')
+[ "$hits_before" = "1" ] || fail "expected 1 GetConversation hit, got $hits_before"
+
+# Second call for root-conv-1 uses disk cache (0 new HTTP hits!)
+ss_cached=$(run_hook session-start "$(jq -cn --arg cwd "$ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"SessionStart"}')")
+hits_after=$(wc -l < "$mock_hits" | tr -d ' ')
+[ "$hits_after" = "1" ] || fail "expected disk cache hit without new HTTP call, got $hits_after hits"
+
+# Subagent SessionStart: returns strict empty `{}` and caches parentConversationId
+ss_sub=$(run_hook session-start "$(jq -cn --arg cwd "$ws" '{conversationId:"sub-conv-1",cwd:$cwd,hookEventName:"SessionStart"}')")
+[ "$ss_sub" = "{}" ] || fail "subagent SessionStart must be {}, got: $ss_sub"
+jq -e '.parentConversationId == "root-conv-1"' "$jd_data/orch/_conv_cache/sub-conv-1.json" >/dev/null ||
+    fail "subagent _conv_cache missing parentConversationId"
+
+# Root SessionStart with core_output_style="ste" AND low cache hit ratio (<60%)
+printf '{"core_output_style":"ste","core_cache_check_sessions":10}\n' > "$jd_data/settings.json"
+mkdir -p "$app_dir/brain/sub-cold-1/.system_generated/logs"
+cat > "$app_dir/brain/sub-cold-1/.system_generated/logs/transcript.jsonl" <<'JSONL'
+{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-11-28T01:00:00Z","content":"[Message] sender=root-conv-1 content=go"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T01:00:05Z","model":"gemini-pro","input_tokens":8000,"cache_read_tokens":2000,"output_tokens":100}
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T01:00:20Z","model":"gemini-pro","input_tokens":7000,"cache_read_tokens":3000,"output_tokens":100}
+JSONL
+
+ss_ste_cache=$(run_hook session-start "$(jq -cn --arg cwd "$ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"SessionStart"}')")
+jq -e '
+    (keys == ["injectSteps"]) and
+    (.injectSteps | length == 3) and
+    (.injectSteps[0].systemMessage.systemMessage | contains("Orchestrator mode")) and
+    (.injectSteps[1].systemMessage.systemMessage | contains("Simplified Technical English")) and
+    (.injectSteps[2].systemMessage.systemMessage == "") and
+    (.injectSteps[2].systemMessage.metadata.user_markdown | contains("send_message"))
+' <<<"$ss_ste_cache" >/dev/null || fail "SessionStart with STE + low cache failed: $ss_ste_cache"
+
+# Never reads ~/.claude/settings.json even if one exists with conflicting flags
+mkdir -p "$fake_home/.claude"
+printf '{"pluginConfigs":{"junkd@inline":{"options":{"orch_enabled":false}}}}\n' > "$fake_home/.claude/settings.json"
+rm -f "$jd_data/settings.json"
+rm -rf "$app_dir/brain/sub-cold-1"
+ss_isolated=$(run_hook session-start "$(jq -cn --arg cwd "$ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"SessionStart"}')")
+jq -e '.injectSteps[0].systemMessage.systemMessage | contains("Orchestrator mode")' <<<"$ss_isolated" >/dev/null ||
+    fail "SessionStart leaked ~/.claude/settings.json!"
+ok
+
+# ---------------------------------------------------------------- 3. PostToolUse + Stop + Offline Subagent Fallback
+# Simulate root PostToolUse for invoke_subagent spawning offline-sub-99
+post_payload=$(jq -cn --arg cwd "$ws" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {
+        id: "tc-1",
+        name: "invoke_subagent",
+        args: {TypeName: "implementer", Role: "Implementer T1", Prompt: "Build T1"}
+    },
+    toolResult: {conversationId: "offline-sub-99"}
+}')
+post_out=$(run_hook post-tool-use "$post_payload")
+[ "$post_out" = "{}" ] || fail "PostToolUse must output {}, got: $post_out"
+[ -f "$jd_data/orch/_agents/root-conv-1/offline-sub-99.json" ] || fail "PostToolUse did not create _agents record"
+jq -e '.type == "implementer" and .status == "running"' "$jd_data/orch/_agents/root-conv-1/offline-sub-99.json" >/dev/null ||
+    fail "unexpected initial _agents record"
+
+# Delete _conv_cache for offline-sub-99 and call PreToolUse with unreachable ConversationService:
+# offline-sub-99 must STILL be recognized as a subagent from _agents/root-conv-1/offline-sub-99.json!
+rm -f "$jd_data/orch/_conv_cache/offline-sub-99.json"
+offline_sub_edit=$(printf '%s\n' "$(jq -cn --arg cwd "$ws" --arg p "$ws/src/app.ts" '{
+    conversationId: "offline-sub-99",
+    cwd: $cwd,
+    hookEventName: "PreToolUse",
+    toolCall: {id: "tc-2", name: "edit_file", args: {Path: $p, Target: "1", Replacement: "2"}}
+}')" | "${base_env[@]}" ANTIGRAVITY_LS_ADDRESS="127.0.0.1:1" "$hook" pre-tool-use)
+jq -e 'keys == ["decision"] and .decision == "allow"' <<<"$offline_sub_edit" >/dev/null ||
+    fail "offline subagent fallback did not allow edit_file: $offline_sub_edit"
+
+# Open dashboard marker -> Stop hook writes final token usage AND refreshes status.js
+repo_hash=$(python3 -c 'import hashlib, sys; print(hashlib.sha1(sys.argv[1].encode()).hexdigest()[:8])' "$ws")
+mkdir -p "$jd_data/orch/dashboard/$repo_hash"
+: > "$jd_data/orch/dashboard/$repo_hash/open"
+
+sub_tx="$app_dir/brain/offline-sub-99/.system_generated/logs/transcript.jsonl"
+mkdir -p "${sub_tx%/*}"
+cat > "$sub_tx" <<'JSONL'
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T01:10:00Z","model":"gemini-2.5-pro","input_tokens":25000,"cache_read_tokens":150000,"output_tokens":1200}
+JSONL
+
+stop_out=$(run_hook stop "$(jq -cn --arg cwd "$ws" --arg tp "$sub_tx" '{
+    conversationId: "offline-sub-99",
+    cwd: $cwd,
+    transcriptPath: $tp,
+    hookEventName: "Stop",
+    terminationReason: "NO_TOOL_CALL"
+}')")
+jq -e 'keys == ["decision"] and .decision == "stop"' <<<"$stop_out" >/dev/null || fail "Stop output invalid: $stop_out"
+jq -e '
+    .status == "done" and
+    .input_tokens == 25000 and
+    .cache_read_tokens == 150000 and
+    .output_tokens == 1200 and
+    .used_tokens == 175000 and
+    .tokens == 175000 and
+    .model == "gemini-2.5-pro" and
+    (.stopped_at > 0)
+' "$jd_data/orch/_agents/root-conv-1/offline-sub-99.json" >/dev/null ||
+    fail "Stop record did not capture final tokens: $(cat "$jd_data/orch/_agents/root-conv-1/offline-sub-99.json")"
+[ -f "$jd_data/orch/dashboard/$repo_hash/status.js" ] || fail "Stop did not refresh open dashboard status.js"
+rg -qF '"id": "T1"' "$jd_data/orch/dashboard/$repo_hash/status.js" ||
+    rg -qF '"id":"T1"' "$jd_data/orch/dashboard/$repo_hash/status.js" ||
+    fail "refreshed status.js missing task T1"
+ok
+
+# ---------------------------------------------------------------- 4. PreInvocation (watchdog: stall & silent death)
+python3 - "$mock_db" <<'PY'
+import json, sys
+p = sys.argv[1]
+with open(p, "r", encoding="utf-8") as f:
+    db = json.load(f)
+convs = db.setdefault("conversations", {})
+convs["stalled-sub-1"] = {
+    "id": "stalled-sub-1",
+    "metadata": {"parentConversationId": "root-conv-1", "rootConversationId": "root-conv-1"},
+    "annotations": {"title": "Stalled Implementer"},
+    "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2020-01-01T00:00:00Z"},
+}
+convs["dead-sub-1"] = {
+    "id": "dead-sub-1",
+    "metadata": {"parentConversationId": "root-conv-1", "rootConversationId": "root-conv-1"},
+    "annotations": {"title": "Crashed Verifier"},
+    "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2020-01-01T00:05:00Z"},
+}
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(db, f)
+PY
+mkdir -p "$app_dir/brain/stalled-sub-1/.system_generated/logs"
+printf '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2020-01-01T00:00:00Z","input_tokens":1000,"cache_read_tokens":0}\n' \
+    > "$app_dir/brain/stalled-sub-1/.system_generated/logs/transcript.jsonl"
+touch -t 202001010000 "$app_dir/brain/stalled-sub-1/.system_generated/logs/transcript.jsonl"
+
+printf '{"id":"dead-sub-1","type":"verify-coordinator","role":"Crashed Verifier","status":"running","spawned_at":1577836800000}\n' \
+    > "$jd_data/orch/_agents/root-conv-1/dead-sub-1.json"
+
+wd_out=$(run_hook pre-invocation "$(jq -cn --arg cwd "$ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"PreInvocation"}')")
+jq -e '
+    (keys == ["injectSteps"]) and
+    (.injectSteps[0].systemMessage.systemMessage | startswith("watchdog:")) and
+    (.injectSteps[0].systemMessage.systemMessage | contains("stalled-sub-1")) and
+    (.injectSteps[0].systemMessage.systemMessage | contains("dead-sub-1"))
+' <<<"$wd_out" >/dev/null || fail "watchdog PreInvocation did not report stall + silent death: $wd_out"
+
+# Subagent PreInvocation is a no-op `{}`
+wd_sub=$(run_hook pre-invocation "$(jq -cn --arg cwd "$ws" '{conversationId:"sub-conv-1",cwd:$cwd,hookEventName:"PreInvocation"}')")
+[ "$wd_sub" = "{}" ] || fail "subagent PreInvocation must be {}, got: $wd_sub"
+ok
+
+# ---------------------------------------------------------------- 5. PreToolUse (orchGuard rules & symlink escapes)
+ptu() { # <conv_id> <tool_name> <args_json> [model_name] [extra_env...]
+    local cid="$1" tname="$2" targs="$3" mname="${4:-gemini-4-carbon-medium}"
+    shift $(( $# >= 4 ? 4 : $# ))
+    run_hook pre-tool-use "$(jq -cn \
+        --arg cid "$cid" --arg cwd "$ws" --arg m "$mname" --arg tn "$tname" --argjson ta "$targs" \
+        '{conversationId:$cid,cwd:$cwd,modelName:$m,hookEventName:"PreToolUse",toolCall:{id:"t1",name:$tn,args:$ta}}')" "$@"
+}
+expect_allow() {
+    local desc="$1" res="$2"
+    jq -e '(keys - ["decision","reason","permissionOverrides","overwrite"] == []) and .decision == "allow"' <<<"$res" >/dev/null ||
+        fail "$desc: expected allow, got $res"
+}
+expect_deny() {
+    local desc="$1" needle="$2" res="$3"
+    jq -e --arg n "$needle" '(keys - ["decision","reason","permissionOverrides","overwrite"] == []) and .decision == "deny" and (.reason | contains($n))' <<<"$res" >/dev/null ||
+        fail "$desc: expected deny containing '$needle', got $res"
+}
+
+# 5a. Root blocked from editing/writing application code; allowed on .orch/tasks/T1.md and brain/scratch
+expect_deny "root write src/app.ts" "Orchestrator mode" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Content:"bad"}')")"
+expect_deny "root edit relative src/app.ts" "Orchestrator mode" "$(ptu root-conv-1 edit_file '{"Path":"src/app.ts","Target":"1","Replacement":"2"}')"
+expect_allow "root write .orch/tasks/T1.md" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/.orch/tasks/T1.md" '{Path:$p,Content:"ok"}')")"
+expect_allow "root edit relative .orch/tasks/T1.md" "$(ptu root-conv-1 edit_file '{"Path":".orch/tasks/T1.md","Target":"in_progress","Replacement":"done"}')"
+expect_allow "root write brain artifact" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$app_dir/brain/root-conv-1/scratch/plan.md" '{Path:$p,Content:"plan"}')")"
+expect_deny "root write .system_generated transcript" "Orchestrator mode" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$app_dir/brain/root-conv-1/.system_generated/logs/transcript.jsonl" '{Path:$p,Content:"spoof"}')")"
+expect_deny "root write _agents tamper" "Orchestrator mode" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$jd_data/orch/_agents/root-conv-1/spoof.json" '{Path:$p,Content:"{}"}')" )"
+
+# 5b. Symlink escape inside .orch/ -> ../src/app.ts AND dangling symlink .orch/evil.md -> ../src/new.md MUST BE DENIED!
+ln -s ../src/app.ts "$ws/.orch/escape.ts"
+ln -s ../src/new_evil.md "$ws/.orch/escape.md"
+expect_deny "root write symlink escape .orch/escape.ts" "Orchestrator mode" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/.orch/escape.ts" '{Path:$p,Content:"pwn"}')")"
+expect_deny "root edit symlink escape .orch/escape.ts" "Orchestrator mode" "$(ptu root-conv-1 edit_file '{"Path":".orch/escape.ts","Target":"1","Replacement":"2"}')"
+expect_deny "root write dangling symlink escape .orch/escape.md" "Orchestrator mode" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/.orch/escape.md" '{Path:$p,Content:"pwn"}')")"
+expect_deny "root read symlink escape .orch/escape.ts" "Orchestrator mode" "$(ptu root-conv-1 read_file "$(jq -cn --arg p "$ws/.orch/escape.ts" '{Path:$p}')")"
+expect_deny "root read src/app.ts" "Orchestrator mode" "$(ptu root-conv-1 read_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p}')")"
+expect_allow "root read .orch/tasks/T1.md" "$(ptu root-conv-1 read_file "$(jq -cn --arg p "$ws/.orch/tasks/T1.md" '{Path:$p}')")"
+
+# 5c. run_command guard: blocks npm test & shell redirection/chaining, allows ./bin/orch-state & read-only git
+expect_deny "root run npm test" "Orchestrator mode" "$(ptu root-conv-1 run_command '{"CommandLine":"npm test"}')"
+expect_deny "root shell redirect" "Orchestrator mode" "$(ptu root-conv-1 run_command '{"CommandLine":"echo x > src/a.ts"}')"
+expect_deny "root command chaining after orch-state" "Orchestrator mode" "$(ptu root-conv-1 run_command '{"CommandLine":"./bin/orch-state list; npm test"}')"
+expect_deny "root git commit" "Orchestrator mode" "$(ptu root-conv-1 run_command '{"CommandLine":"git commit -am wip"}')"
+expect_allow "root ./bin/orch-state" "$(ptu root-conv-1 run_command '{"CommandLine":"./bin/orch-state list"}')"
+expect_allow "root cd && ./bin/orch-state" "$(ptu root-conv-1 run_command "$(jq -cn --arg c "cd \"$ws\" && ./bin/orch-state list" '{CommandLine:$c}')")"
+expect_allow "root read-only git status" "$(ptu root-conv-1 run_command '{"CommandLine":"git status --short"}')"
+
+# 5d. Subagent pass-through (parentConversationId != "") allows editing src/app.ts and running tests!
+expect_allow "subagent edit src/app.ts" "$(ptu sub-conv-1 edit_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Target:"1",Replacement:"2"}')")"
+expect_allow "subagent write src/app.ts" "$(ptu sub-conv-1 write_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Content:"export const x = 2;\n"}')")"
+expect_allow "subagent run npm test" "$(ptu sub-conv-1 run_command '{"CommandLine":"npm test"}')"
+
+# 5e. Guard modes (fable | always | off)
+# Default guard="fable": non-fable/non-pro model ("flash") passes, while guard="always" blocks on "flash" too, and guard="off" allows on "fable"
+expect_allow "fable guard on flash model" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Content:"x"}')" "flash")"
+printf '{"orch_guard":"always"}\n' > "$jd_data/settings.json"
+expect_deny "always guard on flash model" "Orchestrator mode" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Content:"x"}')" "flash")"
+printf '{"orch_guard":"off"}\n' > "$jd_data/settings.json"
+expect_allow "off guard on fable model" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Content:"x"}')" "fable")"
+rm -f "$jd_data/settings.json"
+
+# 5f. No resuming reviewers + Implementer 400k cap on send_message
+for rev_role in verify-coordinator ui-reviewer test-planner task-judge task-goldfish; do
+    rid="rev-$rev_role"
+    printf '{"id":"%s","type":"%s","status":"done","used_tokens":50000,"tokens":50000,"stopped_at":1700000000000}\n' "$rid" "$rev_role" \
+        > "$jd_data/orch/_agents/root-conv-1/$rid.json"
+    expect_deny "send_message to $rev_role" "is a reviewer" \
+        "$(ptu root-conv-1 send_message "$(jq -cn --arg r "$rid" '{Recipient:$r,Message:"re-check"}')")"
+done
+
+# Implementer under 400k (175k from offline-sub-99 Stop earlier, and 399,999): allowed!
+expect_allow "send_message to implementer at 175k" \
+    "$(ptu root-conv-1 send_message '{"Recipient":"offline-sub-99","Message":"fix lint"}')"
+
+printf '{"id":"impl-under","type":"implementer","status":"done","used_tokens":399999,"tokens":399999}\n' \
+    > "$jd_data/orch/_agents/root-conv-1/impl-under.json"
+expect_allow "send_message to implementer at 399,999" \
+    "$(ptu root-conv-1 send_message '{"Recipient":"impl-under","Message":"fix round 2"}')"
+
+# Implementer at >= 400k (400,000 via record AND via live transcript): DENIED!
+printf '{"id":"impl-400k","type":"implementer","status":"done","used_tokens":400000,"tokens":400000}\n' \
+    > "$jd_data/orch/_agents/root-conv-1/impl-400k.json"
+expect_deny "send_message to implementer at 400k record" "400k" \
+    "$(ptu root-conv-1 send_message '{"Recipient":"impl-400k","Message":"fix round 3"}')"
+
+mkdir -p "$app_dir/brain/impl-tx-over/.system_generated/logs"
+printf '{"id":"impl-tx-over","type":"lead-implementer","status":"running"}\n' \
+    > "$jd_data/orch/_agents/root-conv-1/impl-tx-over.json"
+printf '{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T01:20:00Z","input_tokens":50000,"cache_read_tokens":360000,"output_tokens":900}\n' \
+    > "$app_dir/brain/impl-tx-over/.system_generated/logs/transcript.jsonl"
+expect_deny "send_message to lead-implementer >= 400k transcript" "400k" \
+    "$(ptu root-conv-1 send_message '{"Recipient":"impl-tx-over","Message":"fix round 3"}')"
+ok
+
+# ---------------------------------------------------------------- 6. Mid-turn ahandoff 300k gate + Factory Worker root vs subagent
+mkdir -p "$ws/.orch/factory"
+cat > "$ws/.orch/factory/state.json" <<'JSON'
+{
+  "phase": "RUNNING",
+  "worker_conversation_id": "worker-conv-1",
+  "threshold": 300
+}
+JSON
+
+worker_tx="$app_dir/brain/worker-conv-1/.system_generated/logs/transcript.jsonl"
+mkdir -p "${worker_tx%/*}"
+# Below 300k (250k): invoke_subagent is allowed
+printf '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T01:25:00Z","model":"gemini-4-carbon-medium","input_tokens":50000,"cache_read_tokens":200000,"output_tokens":500}\n' \
+    > "$worker_tx"
+expect_allow "factory worker invoke_subagent below 300k" \
+    "$(ptu worker-conv-1 invoke_subagent '{"TypeName":"implementer","Role":"Impl","Prompt":"go"}' "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+
+# At >= 300k (305k): blocks edit_file on src/, blocks invoke_subagent, blocks .orch/tasks/T1.md,
+# ALLOWS handoff-path and write_file to handoffs/2026-11-28_abcd1234.md and $JD_DATA/handoffs/...,
+# BLOCKS symlink escape in handoffs/!
+printf '{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T01:26:00Z","model":"gemini-4-carbon-medium","input_tokens":55000,"cache_read_tokens":250000,"output_tokens":500}\n' \
+    >> "$worker_tx"
+
+expect_deny "300k gate blocks edit_file on src/" "ahandoff:" \
+    "$(ptu worker-conv-1 edit_file '{"Path":"src/app.ts","Target":"1","Replacement":"2"}' "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+expect_deny "300k gate blocks invoke_subagent" "ahandoff:" \
+    "$(ptu worker-conv-1 invoke_subagent '{"TypeName":"implementer","Role":"Impl","Prompt":"go"}' "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+expect_deny "300k gate blocks non-handoff .orch write" "ahandoff:" \
+    "$(ptu worker-conv-1 write_file '{"Path":".orch/tasks/T1.md","Content":"nope"}' "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+expect_deny "300k gate blocks chained handoff-path" "ahandoff:" \
+    "$(ptu worker-conv-1 run_command '{"CommandLine":"handoff-path && npm test"}' "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+
+expect_allow "300k gate allows handoff-path" \
+    "$(ptu worker-conv-1 run_command "$(jq -cn --arg c "$root/plugins/junkd/bin/handoff-path" '{CommandLine:$c}')" "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+expect_allow "300k gate allows write_file to workspace handoffs/*.md" \
+    "$(ptu worker-conv-1 write_file '{"Path":"handoffs/2026-11-28_abcd1234.md","Content":"# Handoff\n"}' "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+mkdir -p "$jd_data/handoffs"
+expect_allow "300k gate allows write_file to JD_DATA/handoffs/*.md" \
+    "$(ptu worker-conv-1 write_file "$(jq -cn --arg p "$jd_data/handoffs/2026-11-28_abcd1234.md" '{Path:$p,Content:"# Handoff\n"}')" "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+
+# Symlink escape in handoffs/ -> ../src/app.ts MUST BE DENIED!
+ln -s ../src/app.ts "$ws/handoffs/2026-11-28_evil0000.md"
+ln -s ../src/new_escape.md "$ws/handoffs/2026-11-28_evil0001.md"
+expect_deny "300k gate blocks symlink escape in handoffs/ to existing file" "ahandoff:" \
+    "$(ptu worker-conv-1 write_file '{"Path":"handoffs/2026-11-28_evil0000.md","Content":"pwn"}' "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+expect_deny "300k gate blocks dangling symlink escape in handoffs/" "ahandoff:" \
+    "$(ptu worker-conv-1 write_file '{"Path":"handoffs/2026-11-28_evil0001.md","Content":"pwn"}' "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+
+# Subagent spawned by factory worker (worker-sub-1, parentConversationId == worker-conv-1) STILL passes even when JUNKD_FACTORY_WORKER=1 is inherited!
+expect_allow "factory worker child subagent passes PreToolUse" \
+    "$(ptu worker-sub-1 edit_file '{"Path":"src/app.ts","Target":"1","Replacement":"2"}' "pro" JUNKD_FACTORY_WORKER=1)"
+ok
+
+echo "orch-agy-hook tests passed ($pass_n/7 groups)"

@@ -1,0 +1,2035 @@
+#!/usr/bin/env python3
+"""Antigravity CLI (agy) lifecycle hook runtime for junkd orchestrator mode.
+
+Handles SessionStart, PreInvocation, PreToolUse, PostToolUse, and Stop hooks
+strictly emitting protojson-compatible JSON objects on stdout.
+Uses Python 3 standard library only.
+"""
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+
+PREFIX = "Orchestrator mode (orch):"
+
+PLAIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+AGENT_HEX_ID_RE = re.compile(r"^a[0-9a-f]{15,}$")
+DOTDOT_RE = re.compile(r"(^|/)\.\.(/|$)")
+PLAIN_ASCII_RE = re.compile(r"^[\x20-\x7e]+$")
+
+KNOWN_ROLES = (
+    "verify-coordinator",
+    "ui-reviewer",
+    "test-planner",
+    "task-judge",
+    "task-goldfish",
+    "lead-implementer",
+    "implementer",
+    "orch-ops",
+    "task-egm",
+    "task-elephant",
+)
+ROLE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])("
+    + "|".join(re.escape(r) for r in KNOWN_ROLES)
+    + r")(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+
+REVIEWER_ROLES = frozenset(
+    {
+        "verify-coordinator",
+        "ui-reviewer",
+        "test-planner",
+        "task-judge",
+        "task-goldfish",
+    }
+)
+
+FABLE_PRO_MODEL_RE = re.compile(r"(fable|carbon|\bpro\b|-pro\b)", re.IGNORECASE)
+FABLE_STRICT_RE = re.compile(r"(fable|carbon)", re.IGNORECASE)
+ALLOWED_SUBAGENT_MODELS = frozenset(
+    {"pro", "flash", "flash_lite", "opus", "sonnet", "haiku"}
+)
+
+COORDINATION_TOOLS = frozenset(
+    {
+        "update_steps",
+        "ask_question",
+        "manage_subagents",
+        "manage_task",
+        "ListAgents",
+        "TaskStop",
+        "AskUserQuestion",
+        "ToolSearch",
+        "Skill",
+        "CronList",
+        "CronDelete",
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "PushNotification",
+        "RemoteTrigger",
+        "ReadNotifications",
+    }
+)
+
+ALLOWED_BIN_SCRIPT_RE = re.compile(
+    r"^(orch-[A-Za-z0-9_-]+|task-[A-Za-z0-9_-]+|handoff-[A-Za-z0-9_-]+|"
+    r"ahandoff-[A-Za-z0-9_-]+|junkd-[A-Za-z0-9_-]+|junk-drawer|"
+    r"statusline(-setup|\.sh)?|tldr-[A-Za-z0-9_-]+|ctx-[A-Za-z0-9_-]+|pr-wait)$"
+)
+
+SHELL_META_RE = re.compile(r"[;|&><`$\r\n\x00]")
+
+NEVER_WRITE_RE = re.compile(
+    r"/(junkd|junk-drawer)/orch-(rules-)?off(/|$)|"
+    r"/orch/(_agents|_conv_cache|_watchdog)(/|$)|"
+    r"/settings[^/]*\.json$|"
+    r"/\.system_generated(/|$)|"
+    r"/plugins/(.*/)?(agents|commands|skills|hooks|rules|output-styles)/|"
+    r"/\.(claude|codex|kimi|antigravity)-plugin(/|$)|"
+    r"/\.claude(/|$)|"
+    r"(^|/)(CLAUDE|CLAUDE\.local|AGENTS|SKILL)\.md$|"
+    r"(^|/)hooks\.json$",
+    re.IGNORECASE,
+)
+
+SCRATCHPAD_RE = re.compile(r"^(/private)?/tmp/claude-\d+/[^/]+/[^/]+/scratchpad/")
+MEMORY_REL_RE = re.compile(r"^projects/[^/]+/memory/")
+LOOP_CMD_RE = re.compile(r"^/loop(\s+\d+[smhd])?(\s+|$)")
+ORCH_CMD_RE = re.compile(r"^/(junkd:)?(orch|ahandoff)(\s|$)")
+
+STE_FALLBACK_BODY = """# How to write
+
+Write every reply in Simplified Technical English (ASD-STE100).
+
+- Put one idea in one sentence. A sentence has at most 20 words; a descriptive sentence at most 25.
+- Use the active voice and the present tense.
+- Give an instruction as a command: "Run the tests." Not "The tests should be run."
+- Give one word one meaning. Name a thing the same way each time. Do not change a word for variety.
+- Do not use idioms, metaphors, hedges or filler words.
+- Keep the articles and the relative pronouns ("the", "a", "that"). Do not drop them to save space.
+- Prefer a "that" or "which" clause to an "-ing" clause when it is clearer.
+- Describe actions that follow each other in separate sentences, in their order.
+- Write a procedure as a numbered list, one action per step.
+- Put the condition first in a warning or a limit: "If the file is missing, the hook does nothing."
+- Do not announce what you do next. No "I'll now", no "Let me".
+
+# The summary at the end of a turn
+
+- At most two sentences.
+- Say what changed. Say the next action when there is one.
+- Do not repeat the diff. Do not write "successfully".
+- Example: "settings.json has one new key. Start a new session to use it."
+
+# Where the rules apply
+
+- The rules apply to prose only.
+- Code, logs, command output, file paths and identifiers stay as they are."""
+
+
+def emit(payload: Dict[str, Any]) -> int:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def resolve_app_dir() -> str:
+    app_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or ""
+    if not app_dir:
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        app_dir = os.path.join(home.rstrip("/") or "/", ".gemini", "antigravity-cli")
+    stripped = app_dir.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def resolve_jd_data() -> str:
+    raw = os.environ.get("JD_DATA") or ""
+    if not raw:
+        raw = os.path.join(resolve_app_dir(), "junk-drawer")
+    stripped = raw.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def has_symlink_under(root: str, target: str) -> bool:
+    if os.path.islink(root):
+        return True
+    root_norm = os.path.normpath(root)
+    target_norm = os.path.normpath(target)
+    if target_norm == root_norm:
+        return os.path.islink(target_norm)
+    if not target_norm.startswith(root_norm.rstrip("/") + "/"):
+        return os.path.islink(target_norm)
+    rel = target_norm[len(root_norm.rstrip("/")) + 1 :]
+    cur = root_norm
+    for part in rel.split("/"):
+        if not part:
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+
+def safe_read_json(path: str, root_check: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    try:
+        if root_check and has_symlink_under(root_check, path):
+            return None
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def atomic_write_text(path: str, content: str, root_check: Optional[str] = None, mode: int = 0o600) -> bool:
+    try:
+        parent = os.path.dirname(path)
+        if root_check and os.path.islink(root_check):
+            return False
+        os.makedirs(parent, exist_ok=True)
+        if root_check and has_symlink_under(root_check, path):
+            return False
+        if os.path.islink(path) or (os.path.exists(path) and os.path.isdir(path)):
+            return False
+        tmp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent,
+                prefix="." + os.path.basename(path) + ".",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tmp_path = tf.name
+                os.fchmod(tf.fileno(), mode)
+                tf.write(content)
+                tf.flush()
+                os.fsync(tf.fileno())
+            if (root_check and has_symlink_under(root_check, path)) or os.path.islink(path):
+                return False
+            os.replace(tmp_path, path)
+            tmp_path = None
+            return True
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+    except Exception:
+        return False
+
+
+def atomic_write_json(path: str, data: Dict[str, Any], root_check: Optional[str] = None) -> bool:
+    return atomic_write_text(path, json.dumps(data, ensure_ascii=False) + "\n", root_check=root_check)
+
+
+def _as_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and not isinstance(val, bool):
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "on", "1"):
+            return True
+        if low in ("false", "off", "0"):
+            return False
+    return default
+
+
+def _as_int_clamped(val: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        n = int(str(val).strip()) if isinstance(val, str) else int(val)
+    except (ValueError, TypeError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def load_settings(jd_data: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    settings_path = os.path.join(jd_data, "settings.json")
+    raw = safe_read_json(settings_path, root_check=jd_data) or {}
+
+    style = str(raw.get("core_output_style", "off")).strip().lower()
+    if style not in ("ste", "off"):
+        style = "off"
+
+    guard = str(raw.get("orch_guard", "fable")).strip().lower()
+    if guard not in ("fable", "always", "off"):
+        guard = "fable"
+
+    watchdog_val = raw.get("watchdog_enabled") if "watchdog_enabled" in raw else raw.get("orch_watchdog")
+    cache_enabled = _as_bool(raw.get("cache_enabled"), True)
+    cache_sessions = _as_int_clamped(raw.get("core_cache_check_sessions"), 10, 0, 30)
+
+    max_agent_tokens: Optional[int] = None
+    if "orch_max_agent_tokens" in raw and not isinstance(raw["orch_max_agent_tokens"], bool):
+        try:
+            cand = int(str(raw["orch_max_agent_tokens"]).strip())
+            if cand > 0:
+                max_agent_tokens = cand
+        except (ValueError, TypeError):
+            pass
+
+    eff: Dict[str, Any] = {
+        "core_output_style": style,
+        "core_cache_check_sessions": cache_sessions,
+        "cache_enabled": cache_enabled and cache_sessions > 0,
+        "handoff_enabled": _as_bool(raw.get("handoff_enabled"), True),
+        "handoff_autoOn": _as_bool(raw.get("handoff_autoOn"), False),
+        "handoff_threshold": _as_int_clamped(raw.get("handoff_threshold"), 300, 1, 10000000),
+        "orch_enabled": _as_bool(raw.get("orch_enabled"), True),
+        "orch_guard": guard,
+        "orch_allow_fable_agents": _as_bool(raw.get("orch_allow_fable_agents"), False),
+        "orch_implementer_ctx_k": _as_int_clamped(raw.get("orch_implementer_ctx_k"), 400, 50, 1000),
+        "orch_max_agent_tokens": max_agent_tokens,
+        "orch_inject_rules": _as_bool(raw.get("orch_inject_rules"), True),
+        "orch_watchdog": _as_bool(watchdog_val, True),
+        "orch_idle_stop": _as_bool(raw.get("orch_idle_stop"), True),
+        "orch_idle_stop_minutes": _as_int_clamped(raw.get("orch_idle_stop_minutes"), 10, 1, 120),
+        "orch_stall_minutes": _as_int_clamped(raw.get("orch_stall_minutes"), 15, 1, 120),
+        "orch_dashboard_window_h": _as_int_clamped(raw.get("orch_dashboard_window_h"), 24, 1, 168),
+    }
+    return eff, raw
+
+
+def call_conversation_service(method: str, payload: Dict[str, Any], timeout: float = 1.5) -> Optional[Dict[str, Any]]:
+    addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    if not addr:
+        return None
+    if addr.startswith("http://") or addr.startswith("https://"):
+        base_url = addr.rstrip("/")
+    else:
+        base_url = f"http://{addr.rstrip('/')}"
+    url = f"{base_url}/product.v1.ConversationService/{method}"
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or ""
+    headers = {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrf,
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw_bytes = resp.read()
+            if not raw_bytes:
+                return None
+            parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def normalize_role(type_name: str, role_label: str = "") -> str:
+    t_clean = type_name.strip()
+    t_bare = t_clean.split(":", 1)[-1].lower() if ":" in t_clean else t_clean.lower()
+    if t_bare in KNOWN_ROLES:
+        return t_bare
+    r_clean = role_label.strip()
+    r_bare = r_clean.split(":", 1)[-1].lower() if ":" in r_clean else r_clean.lower()
+    if r_bare in KNOWN_ROLES:
+        return r_bare
+    m = ROLE_TOKEN_RE.search(r_clean)
+    if m:
+        return m.group(1).lower()
+    return t_clean or r_clean
+
+
+def find_agent_record_any_root(jd_data: str, conv_id: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    if not PLAIN_ID_RE.match(conv_id):
+        return None
+    agents_base = os.path.join(jd_data, "orch", "_agents")
+    if not os.path.isdir(agents_base) or os.path.islink(agents_base):
+        return None
+    try:
+        entries = sorted(os.listdir(agents_base))
+    except OSError:
+        return None
+    low_target = conv_id.lower()
+    for root_id in entries:
+        if not PLAIN_ID_RE.match(root_id):
+            continue
+        rdir = os.path.join(agents_base, root_id)
+        if os.path.islink(rdir) or not os.path.isdir(rdir):
+            continue
+        direct = os.path.join(rdir, f"{conv_id}.json")
+        rec = safe_read_json(direct, root_check=jd_data)
+        if rec is not None:
+            return root_id, rec
+        try:
+            for fname in os.listdir(rdir):
+                if fname.lower() == f"{low_target}.json":
+                    rec2 = safe_read_json(os.path.join(rdir, fname), root_check=jd_data)
+                    if rec2 is not None:
+                        return root_id, rec2
+        except OSError:
+            continue
+    return None
+
+
+def find_factory_state_path(cwd: str) -> Optional[str]:
+    if not cwd:
+        return None
+    cur = os.path.abspath(cwd)
+    visited = set()
+    while cur and cur not in visited:
+        visited.add(cur)
+        cand = os.path.join(cur, ".orch", "factory", "state.json")
+        if os.path.isfile(cand) and not os.path.islink(cand):
+            return cand
+        if "/.worktrees/" in cur:
+            cur = cur[: cur.rfind("/.worktrees/")]
+            continue
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def resolve_session_identity(
+    conv_id: str, jd_data: str, cwd: str
+) -> Tuple[bool, str, str]:
+    """Returns (is_subagent, root_conversation_id, role)."""
+    factory_worker_env = os.environ.get("JUNKD_FACTORY_WORKER") == "1"
+    factory_worker_id = ""
+    fstate_path = find_factory_state_path(cwd)
+    if fstate_path:
+        fstate = safe_read_json(fstate_path)
+        if fstate and isinstance(fstate.get("worker_conversation_id"), str):
+            factory_worker_id = fstate["worker_conversation_id"].strip()
+
+    if not conv_id or not PLAIN_ID_RE.match(conv_id):
+        return False, conv_id or "", ""
+
+    if factory_worker_id and conv_id == factory_worker_id:
+        return False, conv_id, ""
+
+    cache_dir = os.path.join(jd_data, "orch", "_conv_cache")
+    cache_path = os.path.join(cache_dir, f"{conv_id}.json")
+    cached = safe_read_json(cache_path, root_check=jd_data)
+
+    existing_agent = find_agent_record_any_root(jd_data, conv_id)
+    fallback_role = ""
+    if existing_agent:
+        fallback_role = str(existing_agent[1].get("type") or existing_agent[1].get("role") or "")
+
+    if cached is not None and isinstance(cached.get("parentConversationId"), str):
+        parent_id = cached["parentConversationId"].strip()
+        root_id = str(cached.get("rootConversationId") or parent_id or conv_id).strip()
+        role = str(cached.get("role") or fallback_role)
+        if parent_id:
+            return True, root_id or parent_id, role
+        return False, conv_id, role
+
+    resp = call_conversation_service("GetConversation", {"conversationId": conv_id}, timeout=1.5)
+    if resp is not None:
+        conv_obj = resp.get("conversation") if isinstance(resp.get("conversation"), dict) else resp
+        meta = conv_obj.get("metadata") if isinstance(conv_obj, dict) else None
+        if isinstance(meta, dict) or (isinstance(conv_obj, dict) and "id" in conv_obj):
+            meta = meta if isinstance(meta, dict) else {}
+            parent_id = str(meta.get("parentConversationId") or "").strip()
+            root_id = str(meta.get("rootConversationId") or parent_id or conv_id).strip()
+            role = fallback_role
+            atomic_write_json(
+                cache_path,
+                {
+                    "conversationId": conv_id,
+                    "parentConversationId": parent_id,
+                    "rootConversationId": root_id,
+                    "role": role,
+                    "cachedAt": int(time.time() * 1000),
+                },
+                root_check=jd_data,
+            )
+            if parent_id:
+                return True, root_id or parent_id, role
+            return False, conv_id, role
+
+    # Offline fallback: check _agents/<rootId>/<convId>.json written on PostToolUse of invoke_subagent.
+    if existing_agent is not None:
+        parent_root, rec = existing_agent
+        if parent_root != conv_id:
+            role = str(rec.get("type") or rec.get("role") or "")
+            return True, parent_root, role
+
+    if factory_worker_env:
+        return False, conv_id, ""
+
+    return False, conv_id, ""
+
+
+def strip_frontmatter(text: str) -> str:
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            return text[end + 5 :].lstrip("\n")
+    return text
+
+
+def read_ste_sheet(script_real: pathlib.Path) -> str:
+    # script_real is .../skills/orch/bin/orch-agy-hook; checkout has ../../../output-styles/STE.md
+    cand = script_real.parent.parent.parent.parent / "output-styles" / "STE.md"
+    try:
+        if cand.is_file() and not cand.is_symlink():
+            return strip_frontmatter(cand.read_text(encoding="utf-8")).strip()
+    except OSError:
+        pass
+    return STE_FALLBACK_BODY
+
+
+def read_orchestrator_sheet(script_real: pathlib.Path) -> str:
+    cand = script_real.parent.parent / "ORCHESTRATOR.md"
+    try:
+        if cand.is_file():
+            return cand.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def parse_rfc3339(ts: str) -> Optional[float]:
+    if not ts or not isinstance(ts, str):
+        return None
+    s = ts.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    # Truncate nanoseconds to microseconds for Python's fromisoformat
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d+)(.*)$", s)
+    if m:
+        frac = m.group(2)[:6].ljust(6, "0")
+        s = f"{m.group(1)}.{frac}{m.group(3)}"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def parse_transcript_summary(transcript_path: str) -> Dict[str, Any]:
+    """Reads latest PLANNER_RESPONSE token usage, model, last timestamp, and send_message presence."""
+    info: Dict[str, Any] = {
+        "exists": False,
+        "has_usage": False,
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+        "used_tokens": 0,
+        "model": "",
+        "last_created_at": None,
+        "mtime": None,
+        "sent_message": False,
+        "last_status": "",
+    }
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return info
+    try:
+        st = os.stat(transcript_path)
+        info["exists"] = True
+        info["mtime"] = st.st_mtime
+        size = st.st_size
+        read_offset = max(0, size - 2 * 1024 * 1024)
+        with open(transcript_path, "rb") as fh:
+            if read_offset > 0:
+                fh.seek(read_offset)
+                fh.readline()  # discard partial line
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return info
+
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ca = parse_rfc3339(str(obj.get("created_at") or ""))
+        if ca is not None:
+            info["last_created_at"] = ca
+        if isinstance(obj.get("status"), str):
+            info["last_status"] = obj["status"]
+        if obj.get("type") == "PLANNER_RESPONSE":
+            tcalls = obj.get("tool_calls")
+            if isinstance(tcalls, list):
+                for tc in tcalls:
+                    if isinstance(tc, dict) and tc.get("name") == "send_message":
+                        info["sent_message"] = True
+            if obj.get("input_tokens") is not None or obj.get("cache_read_tokens") is not None:
+                inp = int(obj.get("input_tokens") or 0)
+                cread = int(obj.get("cache_read_tokens") or 0)
+                out = int(obj.get("output_tokens") or 0)
+                info["has_usage"] = True
+                info["input_tokens"] = inp
+                info["cache_read_tokens"] = cread
+                info["output_tokens"] = out
+                info["used_tokens"] = inp + cread
+                if isinstance(obj.get("model"), str) and obj["model"]:
+                    info["model"] = obj["model"]
+    return info
+
+
+def transcript_path_for(conv_id: str, given_path: str = "", app_dir: str = "") -> str:
+    if given_path and os.path.isfile(given_path):
+        return given_path
+    if conv_id and PLAIN_ID_RE.match(conv_id):
+        base = app_dir or resolve_app_dir()
+        return os.path.join(base, "brain", conv_id, ".system_generated", "logs", "transcript.jsonl")
+    return given_path
+
+
+def find_repo_root(cwd: str) -> str:
+    if not cwd or not os.path.isdir(cwd):
+        return ""
+    cur = os.path.abspath(cwd)
+    # Prefer git toplevel if available
+    try:
+        res = subprocess.run(
+            ["git", "-C", cur, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            top = res.stdout.strip()
+            up = top
+            while not os.path.exists(os.path.join(up, ".orch")) and "/.worktrees/" in up:
+                up = up[: up.rfind("/.worktrees/")]
+            return up if os.path.exists(os.path.join(up, ".orch")) else top
+    except Exception:
+        pass
+    # Fallback walk up for .orch or .git or handoffs in non-git test workspaces
+    walk = cur
+    while True:
+        if (
+            os.path.exists(os.path.join(walk, ".orch"))
+            or os.path.exists(os.path.join(walk, ".git"))
+            or os.path.exists(os.path.join(walk, "handoffs"))
+        ):
+            return walk
+        parent = os.path.dirname(walk)
+        if parent == walk:
+            break
+        walk = parent
+    return cur
+
+
+def resolve_target_paths(raw_path: str, cwd: str) -> Optional[Tuple[str, str]]:
+    """Validates path spelling and resolves (norm_abs_path, real_target_path).
+
+    Returns None if raw_path is invalid, contains '..', or points to a dangling symlink.
+    """
+    if not raw_path or raw_path != raw_path.strip():
+        return None
+    if not PLAIN_ASCII_RE.match(raw_path):
+        return None
+    if raw_path.startswith("~"):
+        return None
+    if DOTDOT_RE.search(raw_path):
+        return None
+
+    if raw_path.startswith("/"):
+        abs_path = os.path.normpath(raw_path)
+    else:
+        if not cwd or not cwd.startswith("/"):
+            return None
+        abs_path = os.path.normpath(os.path.join(cwd, raw_path))
+
+    # Reject dangling symlinks at target or intermediate components
+    if os.path.islink(abs_path) and not os.path.exists(abs_path):
+        return None
+
+    parent_dir = os.path.dirname(abs_path) or "/"
+    # Walk up to deepest existing ancestor to verify no broken symlinks along the path
+    cur = parent_dir
+    tail_parts: List[str] = []
+    while cur and cur != "/" and not os.path.lexists(cur):
+        tail_parts.append(os.path.basename(cur))
+        cur = os.path.dirname(cur)
+    if os.path.islink(cur) and not os.path.exists(cur):
+        return None
+
+    real_anc = os.path.realpath(cur)
+    for part in reversed(tail_parts):
+        real_anc = os.path.join(real_anc, part)
+
+    if os.path.lexists(abs_path):
+        real_target = os.path.realpath(abs_path)
+    else:
+        real_target = os.path.join(real_anc, os.path.basename(abs_path))
+
+    return abs_path, real_target
+
+
+def is_under(path: str, root: str) -> bool:
+    if not root:
+        return False
+    r = root.rstrip("/")
+    if not r:
+        return False
+    return path.lower().startswith((r + "/").lower())
+
+
+def is_valid_handoff_write(raw_path: str, cwd: str, repo: str, jd_data: str) -> bool:
+    resolved = resolve_target_paths(raw_path, cwd)
+    if resolved is None:
+        return False
+    abs_path, real_target = resolved
+
+    # Direct symlink on target file or on the handoffs folder is forbidden
+    if os.path.islink(abs_path):
+        return False
+    parent_abs = os.path.dirname(abs_path)
+    if os.path.islink(parent_abs):
+        return False
+
+    fname = os.path.basename(abs_path)
+    if not fname.lower().endswith(".md") or "/" in fname:
+        return False
+    if NEVER_WRITE_RE.search(abs_path) or NEVER_WRITE_RE.search(real_target):
+        return False
+
+    allowed_handoff_dirs: List[Tuple[str, str]] = []
+    if jd_data and not os.path.islink(jd_data):
+        jd_h = os.path.join(jd_data, "handoffs")
+        if not os.path.islink(jd_h):
+            allowed_handoff_dirs.append((os.path.normpath(jd_h), os.path.join(os.path.realpath(jd_data), "handoffs")))
+    for base in (repo, cwd):
+        if base:
+            b_h = os.path.join(base, "handoffs")
+            if not os.path.islink(b_h):
+                allowed_handoff_dirs.append((os.path.normpath(b_h), os.path.join(os.path.realpath(base), "handoffs")))
+
+    real_parent = os.path.dirname(real_target)
+    for norm_dir, real_dir in allowed_handoff_dirs:
+        if os.path.normpath(parent_abs) == norm_dir and os.path.normpath(real_parent) == os.path.normpath(real_dir):
+            if os.path.basename(real_target) == fname:
+                return True
+    return False
+
+
+def is_handoff_path_command(cmd_line: str) -> bool:
+    s = cmd_line.strip()
+    if not s or SHELL_META_RE.search(s):
+        return False
+    if s.startswith("cd "):
+        return False
+    try:
+        parts = shlex.split(s)
+    except ValueError:
+        return False
+    if len(parts) != 1:
+        return False
+    exe = parts[0]
+    if DOTDOT_RE.search(exe):
+        return False
+    return os.path.basename(exe) == "handoff-path"
+
+
+def handle_session_start(
+    data: Dict[str, Any],
+    is_subagent: bool,
+    settings: Dict[str, Any],
+    script_real: pathlib.Path,
+    app_dir: str,
+) -> Dict[str, Any]:
+    if is_subagent:
+        return {}
+
+    inject_steps: List[Dict[str, Any]] = []
+
+    if (
+        settings["orch_enabled"]
+        and settings["orch_inject_rules"]
+        and os.environ.get("ORCH_INJECT_RULES", "1") != "0"
+    ):
+        orch_text = read_orchestrator_sheet(script_real)
+        if orch_text:
+            inject_steps.append({"systemMessage": {"systemMessage": orch_text}})
+
+    if settings["core_output_style"] == "ste":
+        ste_text = read_ste_sheet(script_real)
+        if ste_text:
+            inject_steps.append({"systemMessage": {"systemMessage": ste_text}})
+
+    if settings["cache_enabled"]:
+        cache_script = script_real.parent.parent.parent / "junkd" / "scripts" / "cache-check.sh"
+        brain_dir = os.path.join(app_dir, "brain")
+        if cache_script.is_file() and os.access(str(cache_script), os.X_OK) and os.path.isdir(brain_dir):
+            env = dict(os.environ)
+            env["JD_HOST"] = "agy"
+            env["ANTIGRAVITY_APP_DATA_DIR"] = app_dir
+            try:
+                res = subprocess.run(
+                    [
+                        str(cache_script),
+                        "--agy",
+                        str(settings["core_cache_check_sessions"]),
+                        brain_dir,
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=3.5,
+                )
+                hint = res.stdout.strip()
+                if res.returncode == 0 and hint:
+                    inject_steps.append(
+                        {
+                            "systemMessage": {
+                                "systemMessage": "",
+                                "metadata": {"user_markdown": hint},
+                            }
+                        }
+                    )
+            except Exception:
+                pass
+
+    if not inject_steps:
+        return {}
+    return {"injectSteps": inject_steps}
+
+
+def handle_pre_invocation(
+    data: Dict[str, Any],
+    is_subagent: bool,
+    root_id: str,
+    jd_data: str,
+    app_dir: str,
+    settings: Dict[str, Any],
+) -> Dict[str, Any]:
+    if is_subagent or not settings["orch_enabled"] or not settings["orch_watchdog"]:
+        return {}
+    if not root_id or not PLAIN_ID_RE.match(root_id):
+        return {}
+
+    now_sec = time.time()
+    stall_sec = settings["orch_stall_minutes"] * 60
+
+    # 1. Load recorded subagents from $JD_DATA/orch/_agents/<root_id>/*.json
+    recorded: Dict[str, Dict[str, Any]] = {}
+    agents_dir = os.path.join(jd_data, "orch", "_agents", root_id)
+    if os.path.isdir(agents_dir) and not os.path.islink(agents_dir):
+        try:
+            for fname in sorted(os.listdir(agents_dir)):
+                if not fname.endswith(".json"):
+                    continue
+                sid = fname[:-5]
+                if not PLAIN_ID_RE.match(sid):
+                    continue
+                rec = safe_read_json(os.path.join(agents_dir, fname), root_check=jd_data)
+                if rec is not None:
+                    recorded[sid] = rec
+        except OSError:
+            pass
+
+    # 2. Query ConversationService/ListConversations for child conversations of root_id
+    listed_map: Optional[Dict[str, Dict[str, Any]]] = None
+    ls_resp = call_conversation_service(
+        "ListConversations",
+        {"parentConversationId": root_id, "pageSize": 100, "includeArchived": True},
+        timeout=1.5,
+    )
+    if ls_resp is not None and isinstance(ls_resp.get("conversations"), list):
+        listed_map = {}
+        for c in ls_resp["conversations"]:
+            if not isinstance(c, dict):
+                continue
+            cid = str(c.get("id") or "").strip()
+            meta = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+            parent = str(meta.get("parentConversationId") or "").strip()
+            if cid and PLAIN_ID_RE.match(cid) and (not parent or parent == root_id):
+                listed_map[cid] = c
+
+    all_ids = sorted(set(recorded.keys()) | set(listed_map.keys() if listed_map is not None else []))
+    if not all_ids:
+        return {}
+
+    watch_dir = os.path.join(jd_data, "orch", "_watchdog")
+    watch_file = os.path.join(watch_dir, f"{root_id}.json")
+    prev_watch = safe_read_json(watch_file, root_check=jd_data) or {}
+    reported = prev_watch.get("reported") if isinstance(prev_watch.get("reported"), dict) else {}
+    seen_running = set(prev_watch.get("seen_running") if isinstance(prev_watch.get("seen_running"), list) else [])
+
+    warnings: List[str] = []
+    new_reported: Dict[str, Any] = dict(reported)
+
+    for sid in all_ids:
+        rec = recorded.get(sid) or {}
+        conv = listed_map.get(sid) if listed_map is not None else None
+
+        state_obj = conv.get("state") if isinstance(conv, dict) and isinstance(conv.get("state"), dict) else {}
+        ann_obj = conv.get("annotations") if isinstance(conv, dict) and isinstance(conv.get("annotations"), dict) else {}
+        meta_obj = conv.get("metadata") if isinstance(conv, dict) and isinstance(conv.get("metadata"), dict) else {}
+
+        run_state = str(state_obj.get("runState") or "")
+        label = (
+            str(rec.get("role") or rec.get("type") or ann_obj.get("title") or state_obj.get("summary") or sid).strip()
+            or sid
+        )
+
+        has_stop_record = bool(
+            rec.get("stopped_at")
+            or rec.get("status") == "done"
+            or ("tokens" in rec and rec.get("status") != "running")
+        )
+
+        tp = transcript_path_for(sid, app_dir=app_dir)
+        tsum = parse_transcript_summary(tp)
+
+        # Determine last activity timestamp in epoch seconds
+        candidates: List[float] = []
+        if tsum["exists"]:
+            if tsum["last_created_at"] is not None and tsum["mtime"] is not None:
+                candidates.append(min(float(tsum["last_created_at"]), float(tsum["mtime"])))
+            elif tsum["last_created_at"] is not None:
+                candidates.append(float(tsum["last_created_at"]))
+            elif tsum["mtime"] is not None:
+                candidates.append(float(tsum["mtime"]))
+        upd_ts = parse_rfc3339(str(state_obj.get("updateTime") or meta_obj.get("createTime") or ""))
+        if upd_ts is not None and not candidates:
+            candidates.append(upd_ts)
+        elif upd_ts is not None and candidates:
+            candidates.append(min(candidates[0], upd_ts))
+        if not candidates and isinstance(rec.get("spawned_at"), (int, float)):
+            candidates.append(float(rec["spawned_at"]) / 1000.0)
+
+        last_act = candidates[0] if candidates else now_sec
+        idle_sec = max(0.0, now_sec - last_act)
+        idle_min = int(idle_sec // 60)
+
+        is_running = False
+        if conv is not None:
+            is_running = run_state == "RUN_STATE_RUNNING"
+        else:
+            is_running = rec.get("status") == "running" and not has_stop_record
+
+        if is_running:
+            seen_running.add(sid)
+            if idle_sec > stall_sec:
+                sig = f"stall:{int(last_act)}"
+                if new_reported.get(sid) != sig:
+                    new_reported[sid] = sig
+                    warnings.append(
+                        f"watchdog: {label} ({sid}) stalled — idle {idle_min} min "
+                        f"(limit {settings['orch_stall_minutes']} min); ping it with send_message or stop/respawn it"
+                    )
+            continue
+
+        # Not running: check for silent death (no Stop record and did not cleanly finish)
+        was_tracked_running = (
+            rec.get("status") == "running"
+            or sid in seen_running
+            or (conv is not None and run_state != "RUN_STATE_RUNNING")
+        )
+        abnormal_conv = run_state in ("RUN_STATE_CANCELLING", "RUN_STATE_FAILED", "RUN_STATE_ERROR")
+        abnormal_tx = tsum["last_status"] in ("ERROR", "FAILED", "CANCELED")
+        missing_from_ls = listed_map is not None and conv is None and rec.get("status") == "running"
+
+        if not has_stop_record and was_tracked_running:
+            if missing_from_ls or abnormal_conv or abnormal_tx or not tsum["sent_message"]:
+                sig = "dead"
+                if new_reported.get(sid) != sig:
+                    new_reported[sid] = sig
+                    warnings.append(
+                        f"watchdog: {label} ({sid}) died silently (no stop record or final report); "
+                        f"resume it with send_message or spawn a fresh subagent"
+                    )
+
+    atomic_write_json(
+        watch_file,
+        {"seen_running": sorted(seen_running), "reported": new_reported, "updated_at": int(now_sec * 1000)},
+        root_check=jd_data,
+    )
+
+    if not warnings:
+        return {}
+
+    joined = "\n".join(warnings)
+    md = "\n".join(f"> ⚠️ **{line}**" for line in warnings)
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": joined,
+                    "metadata": {"user_markdown": md},
+                }
+            }
+        ]
+    }
+
+
+def check_ahandoff_gate(
+    tool_name: str,
+    tool_args: Dict[str, Any],
+    conv_id: str,
+    cwd: str,
+    repo: str,
+    jd_data: str,
+    app_dir: str,
+    transcript_path: str,
+    settings: Dict[str, Any],
+    raw_settings: Dict[str, Any],
+) -> Optional[str]:
+    if not settings["handoff_enabled"]:
+        return None
+
+    fstate_path = find_factory_state_path(cwd)
+    fstate = safe_read_json(fstate_path) if fstate_path else None
+    phase = str((fstate or {}).get("phase") or (fstate or {}).get("state") or "").strip().upper()
+
+    factory_active = phase in ("RUNNING", "HANDOFF_DUE")
+    worker_env = os.environ.get("JUNKD_FACTORY_WORKER") == "1"
+    explicit_handoff_cfg = (
+        settings["handoff_autoOn"]
+        or raw_settings.get("handoff_enabled") is True
+        or "handoff_threshold" in raw_settings
+    )
+
+    if not (factory_active or worker_env or explicit_handoff_cfg):
+        return None
+
+    # Resolve threshold in tokens
+    thr_tokens: int
+    raw_state_thr = (fstate or {}).get("threshold")
+    if isinstance(raw_state_thr, (int, float)) and not isinstance(raw_state_thr, bool) and raw_state_thr > 0:
+        st_n = int(raw_state_thr)
+        if st_n <= 100:
+            thr_tokens = st_n * 10000
+        elif st_n <= 10000:
+            thr_tokens = st_n * 1000
+        else:
+            thr_tokens = st_n
+    else:
+        cfg_thr = int(settings["handoff_threshold"])
+        if cfg_thr <= 100:
+            thr_tokens = cfg_thr * 10000
+        elif cfg_thr <= 10000:
+            thr_tokens = cfg_thr * 1000
+        else:
+            thr_tokens = cfg_thr
+
+    tp = transcript_path_for(conv_id, given_path=transcript_path, app_dir=app_dir)
+    tsum = parse_transcript_summary(tp)
+    used_tokens = int(tsum["used_tokens"]) if tsum["has_usage"] else int((fstate or {}).get("used_tokens") or 0)
+
+    if phase != "HANDOFF_DUE" and used_tokens < thr_tokens:
+        return None
+
+    # Gate triggered (>= threshold or HANDOFF_DUE): allow ONLY handoff-path and handoff markdown write/edit
+    if tool_name in ("run_command", "Bash"):
+        cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        if is_handoff_path_command(cmd):
+            return None
+
+    if tool_name in ("write_file", "edit_file", "Write", "Edit"):
+        raw_p = str(tool_args.get("Path") or tool_args.get("TargetFile") or tool_args.get("file_path") or "")
+        if is_valid_handoff_write(raw_p, cwd, repo, jd_data):
+            return None
+
+    used_k = used_tokens // 1000
+    thr_k = thr_tokens // 1000
+    return (
+        f"ahandoff: context limit reached ({used_k}k >= {thr_k}k tokens). "
+        "Stop current work immediately: run handoff-path, write the handoff file to handoffs/<date>_<id>.md, "
+        "and end the turn. All other tool calls are denied until the handoff is saved."
+    )
+
+
+def guard_is_active(model_name: str, transcript_model: str, settings: Dict[str, Any]) -> bool:
+    if not settings["orch_enabled"]:
+        return False
+    mode = settings["orch_guard"]
+    if mode == "off":
+        return False
+    if mode == "always":
+        return True
+    # mode == "fable": active on Fable / Carbon / Pro (and default "auto" / unset when transcript has no lower model)
+    eff = model_name.strip()
+    if not eff or eff.lower() == "auto":
+        eff = transcript_model.strip() or eff
+    if not eff or eff.lower() == "auto":
+        return True
+    return bool(FABLE_PRO_MODEL_RE.search(eff))
+
+
+def check_allowed_roots_for_write(
+    abs_path: str,
+    real_target: str,
+    repo: str,
+    jd_data: str,
+    app_dir: str,
+    artifact_dir: str,
+    plugin_root: str,
+    cwd: str,
+) -> bool:
+    for p in (abs_path, real_target):
+        if NEVER_WRITE_RE.search(p):
+            return False
+
+    if plugin_root:
+        real_plug = os.path.realpath(plugin_root)
+        if is_under(abs_path, plugin_root) or is_under(real_target, real_plug):
+            return False
+
+    def matches_one_spelling(p: str, r_repo: str, r_jd: str, r_app: str, r_art: str) -> bool:
+        if SCRATCHPAD_RE.search(p):
+            return True
+        if r_art and is_under(p, r_art):
+            return True
+        if r_app and is_under(p, os.path.join(r_app, "brain")):
+            return True
+        if r_jd and is_under(p, r_jd):
+            rel = p[len(r_jd.rstrip("/")) + 1 :]
+            if rel.startswith("orch/") or rel.startswith("handoffs/") or MEMORY_REL_RE.match(rel):
+                return True
+            return False
+        if r_repo and is_under(p, os.path.join(r_repo, "handoffs")) and p.lower().endswith(".md"):
+            rel_h = p[len(os.path.join(r_repo, "handoffs").rstrip("/")) + 1 :]
+            if "/" not in rel_h:
+                return True
+        if r_repo and is_under(p, os.path.join(r_repo, ".orch")):
+            # Inside .orch/: allow .md files (except overwriting an existing .orch/config.md) and factory inbox.json
+            if p.lower() == os.path.join(r_repo, ".orch", "config.md").lower() and os.path.exists(real_target):
+                return False
+            if p.lower().endswith(".md"):
+                return True
+            if p.lower() == os.path.join(r_repo, ".orch", "factory", "inbox.json").lower():
+                return True
+        return False
+
+    real_repo = os.path.realpath(repo) if repo else ""
+    real_jd = os.path.realpath(jd_data) if jd_data else ""
+    real_app = os.path.realpath(app_dir) if app_dir else ""
+    real_art = os.path.realpath(artifact_dir) if artifact_dir else ""
+
+    if is_valid_handoff_write(abs_path, cwd, repo, jd_data):
+        return True
+
+    return matches_one_spelling(abs_path, repo, jd_data, app_dir, artifact_dir) and matches_one_spelling(
+        real_target, real_repo, real_jd, real_app, real_art
+    )
+
+
+def check_allowed_roots_for_read(
+    abs_path: str,
+    real_target: str,
+    repo: str,
+    jd_data: str,
+    app_dir: str,
+    artifact_dir: str,
+    plugin_root: str,
+    allow_dir_itself: bool = False,
+) -> bool:
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+
+    def ok_one(p: str, r_repo: str, r_jd: str, r_app: str, r_art: str, r_plug: str, r_home: str) -> bool:
+        def under_or_eq(cand: str, base: str) -> bool:
+            if not base:
+                return False
+            if allow_dir_itself and cand.rstrip("/").lower() == base.rstrip("/").lower():
+                return True
+            return is_under(cand, base)
+
+        if SCRATCHPAD_RE.search(p):
+            return True
+        if r_art and under_or_eq(p, r_art):
+            return True
+        if r_app and (under_or_eq(p, os.path.join(r_app, "brain")) or under_or_eq(p, os.path.join(r_app, "builtin", "skills"))):
+            return True
+        if r_jd and under_or_eq(p, r_jd):
+            return True
+        if r_repo and (under_or_eq(p, os.path.join(r_repo, ".orch")) or under_or_eq(p, os.path.join(r_repo, "handoffs"))):
+            return True
+        if r_plug and under_or_eq(p, os.path.join(r_plug, "skills")):
+            return True
+        if r_home:
+            for skill_root in (
+                os.path.join(r_home, ".gemini", "config", "plugins"),
+                os.path.join(r_home, ".gemini", "skills"),
+                os.path.join(r_home, ".agents", "skills"),
+            ):
+                if under_or_eq(p, skill_root):
+                    return True
+        return False
+
+    real_repo = os.path.realpath(repo) if repo else ""
+    real_jd = os.path.realpath(jd_data) if jd_data else ""
+    real_app = os.path.realpath(app_dir) if app_dir else ""
+    real_art = os.path.realpath(artifact_dir) if artifact_dir else ""
+    real_plug = os.path.realpath(plugin_root) if plugin_root else ""
+    real_home = os.path.realpath(home) if home else ""
+
+    return ok_one(abs_path, repo, jd_data, app_dir, artifact_dir, plugin_root, home) and ok_one(
+        real_target, real_repo, real_jd, real_app, real_art, real_plug, real_home
+    )
+
+
+def check_run_command_allowed(cmd_line: str, cwd: str, repo: str, plugin_root: str) -> bool:
+    s = cmd_line.strip()
+    if not s:
+        return False
+    if any(ch in s for ch in (";", "|", ">", "<", "`", "$", "\n", "\r", "\x00")):
+        return False
+
+    # Allow optional leading `cd <plain_dir> && <single_command>`
+    if "&&" in s:
+        parts_and = s.split("&&")
+        if len(parts_and) != 2:
+            return False
+        cd_part = parts_and[0].strip()
+        rest_part = parts_and[1].strip()
+        if "&" in cd_part or "&" in rest_part:
+            return False
+        try:
+            cd_tokens = shlex.split(cd_part)
+        except ValueError:
+            return False
+        if len(cd_tokens) != 2 or cd_tokens[0] != "cd" or DOTDOT_RE.search(cd_tokens[1]):
+            return False
+        s = rest_part
+    elif "&" in s:
+        return False
+
+    try:
+        tokens = shlex.split(s)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+
+    exe = tokens[0]
+    if DOTDOT_RE.search(exe):
+        return False
+    base = os.path.basename(exe)
+
+    # 1. Orchestrator / junkd bin scripts
+    if ALLOWED_BIN_SCRIPT_RE.match(base):
+        if "/" not in exe:
+            return True
+        resolved = resolve_target_paths(exe, cwd)
+        if resolved is None:
+            return False
+        abs_exe, real_exe = resolved
+        # Real target basename must also be an allowed bin script (blocks symlink ./bin/orch-state -> /bin/sh)
+        if not ALLOWED_BIN_SCRIPT_RE.match(os.path.basename(real_exe)):
+            return False
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        allowed_bases = [b for b in (plugin_root, repo, cwd) if b]
+        if home:
+            allowed_bases.extend(
+                [
+                    os.path.join(home, ".gemini", "config", "plugins"),
+                    os.path.join(home, ".agents", "skills"),
+                ]
+            )
+        abs_ok = any(is_under(abs_exe, b) for b in allowed_bases)
+        real_ok = any(is_under(real_exe, os.path.realpath(b)) for b in allowed_bases)
+        return abs_ok and real_ok
+
+    # 2. Safe read-only git inspection commands
+    if exe == "git":
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "-C":
+                if idx + 1 >= len(tokens) or DOTDOT_RE.search(tokens[idx + 1]):
+                    return False
+                idx += 2
+                continue
+            if tok in ("--no-pager", "--no-optional-locks"):
+                idx += 1
+                continue
+            if tok.startswith("-"):
+                return False
+            break
+        if idx >= len(tokens):
+            return False
+        sub = tokens[idx]
+        rest = tokens[idx + 1 :]
+        if any(arg.startswith("--output") or arg.startswith("--exec") for arg in rest):
+            return False
+        if sub in ("status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "cat-file", "merge-base", "describe"):
+            return True
+        if sub == "worktree":
+            return len(rest) >= 1 and rest[0] == "list"
+        if sub == "remote":
+            return rest in ([], ["-v"], ["--verbose"])
+        if sub == "symbolic-ref":
+            return not any(arg in ("-d", "--delete") for arg in rest) and len(rest) <= 2
+        if sub == "branch":
+            ro_flags = {"-a", "--all", "-r", "--remotes", "--list", "-l", "--show-current", "-v", "-vv", "--contains", "--merged", "--no-merged"}
+            if not rest:
+                return True
+            if all(arg in ro_flags for arg in rest[:1]) and not any(
+                arg in ("-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy", "-f", "--force", "--set-upstream-to", "-u")
+                for arg in rest
+            ):
+                # Do not allow creating a new branch (`git branch <name>`) without `--list` / `--contains` / `--merged`
+                if rest[0] in ("-a", "--all", "-r", "--remotes", "--show-current", "-v", "-vv") and len(rest) == 1:
+                    return True
+                if rest[0] in ("--list", "-l", "--contains", "--merged", "--no-merged"):
+                    return True
+            return False
+        return False
+
+    return False
+
+
+def clean_recipient(raw: Any) -> str:
+    s = str(raw or "").strip()
+    s = re.sub(r" \[[^\]]*\]$", "", s).strip()
+    return s
+
+
+def check_send_message(
+    tool_args: Dict[str, Any],
+    root_id: str,
+    jd_data: str,
+    app_dir: str,
+    settings: Dict[str, Any],
+) -> Optional[str]:
+    rec_id = clean_recipient(tool_args.get("Recipient") if "Recipient" in tool_args else tool_args.get("to"))
+    if not rec_id:
+        return None
+
+    rec_data: Optional[Dict[str, Any]] = None
+    rec_path = ""
+    if root_id and PLAIN_ID_RE.match(root_id) and PLAIN_ID_RE.match(rec_id):
+        rdir = os.path.join(jd_data, "orch", "_agents", root_id)
+        direct = os.path.join(rdir, f"{rec_id}.json")
+        rec_data = safe_read_json(direct, root_check=jd_data)
+        if rec_data is not None:
+            rec_path = direct
+        elif os.path.isdir(rdir) and not os.path.islink(rdir):
+            low = rec_id.lower()
+            try:
+                for fname in os.listdir(rdir):
+                    if fname.lower() == f"{low}.json":
+                        cand_p = os.path.join(rdir, fname)
+                        rec_data = safe_read_json(cand_p, root_check=jd_data)
+                        if rec_data is not None:
+                            rec_path = cand_p
+                            break
+            except OSError:
+                pass
+
+    if rec_data is None and PLAIN_ID_RE.match(rec_id):
+        found = find_agent_record_any_root(jd_data, rec_id)
+        if found is not None:
+            rec_data = found[1]
+
+    conv_cache: Optional[Dict[str, Any]] = None
+    if PLAIN_ID_RE.match(rec_id):
+        conv_cache = safe_read_json(
+            os.path.join(jd_data, "orch", "_conv_cache", f"{rec_id}.json"),
+            root_check=jd_data,
+        )
+
+    tp = transcript_path_for(rec_id, app_dir=app_dir) if PLAIN_ID_RE.match(rec_id) else ""
+    tsum = parse_transcript_summary(tp)
+
+    known = rec_data is not None or conv_cache is not None or tsum["exists"]
+    if not known:
+        if AGENT_HEX_ID_RE.match(rec_id.lower()):
+            return f'{PREFIX} no agent "{rec_id}" is known (not in the agent list, no Stop record). Spawn a fresh agent.'
+        return None
+
+    raw_type = str((rec_data or {}).get("type") or (conv_cache or {}).get("role") or "")
+    raw_role = str((rec_data or {}).get("role") or "")
+    norm_role = normalize_role(raw_type, raw_role)
+    bare_role = norm_role.split(":", 1)[-1].lower() if ":" in norm_role else norm_role.lower()
+
+    if bare_role in REVIEWER_ROLES:
+        return f"{PREFIX} {bare_role} is a reviewer, and reviewers are always fresh: spawn a new one."
+
+    # Determine token usage from transcript and/or saved _agents record
+    rec_tokens: Optional[int] = None
+    if rec_data is not None:
+        for k in ("used_tokens", "tokens"):
+            v = rec_data.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                rec_tokens = int(v)
+                break
+        if rec_tokens is None and (
+            rec_data.get("input_tokens") is not None or rec_data.get("cache_read_tokens") is not None
+        ):
+            rec_tokens = int(rec_data.get("input_tokens") or 0) + int(rec_data.get("cache_read_tokens") or 0)
+
+    tx_tokens: Optional[int] = int(tsum["used_tokens"]) if tsum["has_usage"] else None
+
+    tokens: Optional[int] = None
+    if tx_tokens is not None and rec_tokens is not None:
+        rec_mtime = 0.0
+        if rec_path:
+            try:
+                rec_mtime = os.path.getmtime(rec_path)
+            except OSError:
+                rec_mtime = 0.0
+        if (tsum["mtime"] or 0.0) >= rec_mtime:
+            tokens = tx_tokens
+        else:
+            tokens = rec_tokens
+    elif tx_tokens is not None:
+        tokens = tx_tokens
+    else:
+        tokens = rec_tokens
+
+    cap_tokens = (
+        int(settings["orch_max_agent_tokens"])
+        if settings["orch_max_agent_tokens"] is not None
+        else int(settings["orch_implementer_ctx_k"]) * 1000
+    )
+
+    if tokens is not None and tokens >= cap_tokens:
+        tok_k = round(tokens / 1000)
+        cap_k = round(cap_tokens / 1000)
+        return (
+            f"{PREFIX} implementer context {tok_k}k reaches/exceeds cap {cap_k}k: "
+            "spawn a fresh implementer, hand it `git diff <base>...<branch>` and why previous rounds failed."
+        )
+
+    return None
+
+
+def scheduled_prompt_ok(prompt: str) -> bool:
+    p = prompt.lstrip()
+    if not p.startswith("/") or ORCH_CMD_RE.match(p):
+        return True
+    m = LOOP_CMD_RE.match(p)
+    return bool(m and scheduled_prompt_ok(p[m.end() :]))
+
+
+def handle_pre_tool_use(
+    data: Dict[str, Any],
+    is_subagent: bool,
+    conv_id: str,
+    root_id: str,
+    jd_data: str,
+    app_dir: str,
+    script_real: pathlib.Path,
+    settings: Dict[str, Any],
+    raw_settings: Dict[str, Any],
+) -> Dict[str, Any]:
+    if is_subagent:
+        return {"decision": "allow"}
+
+    tool_call = data.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return {"decision": "allow"}
+    tool_name = str(tool_call.get("name") or "").strip()
+    if not tool_name:
+        return {"decision": "allow"}
+    tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+
+    ws_paths = data.get("workspacePaths")
+    first_ws = ws_paths[0] if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str) else ""
+    cwd = str(data.get("cwd") or first_ws or os.getcwd())
+    artifact_dir = str(data.get("artifactDirectoryPath") or "")
+    transcript_path = str(data.get("transcriptPath") or "")
+    model_name = str(data.get("modelName") or "")
+
+    repo = find_repo_root(cwd)
+    plugin_root = os.environ.get("PLUGIN_ROOT") or str(script_real.parent.parent.parent.parent)
+
+    # 1. Mid-turn ahandoff 300k gate
+    handoff_deny = check_ahandoff_gate(
+        tool_name=tool_name,
+        tool_args=tool_args,
+        conv_id=conv_id,
+        cwd=cwd,
+        repo=repo,
+        jd_data=jd_data,
+        app_dir=app_dir,
+        transcript_path=transcript_path,
+        settings=settings,
+        raw_settings=raw_settings,
+    )
+    if handoff_deny:
+        return {"decision": "deny", "reason": handoff_deny}
+
+    # 2. orchGuard
+    tp = transcript_path_for(conv_id, given_path=transcript_path, app_dir=app_dir)
+    tx_model = ""
+    if settings["orch_guard"] == "fable" and (not model_name or model_name.strip().lower() == "auto"):
+        tx_model = parse_transcript_summary(tp)["model"]
+
+    if not guard_is_active(model_name, tx_model, settings):
+        return {"decision": "allow"}
+
+    if tool_name in COORDINATION_TOOLS:
+        return {"decision": "allow"}
+
+    if tool_name in ("write_file", "edit_file", "Write", "Edit", "MultiEdit", "replace_file_content", "multi_replace_file_content"):
+        raw_p = str(tool_args.get("Path") or tool_args.get("TargetFile") or tool_args.get("file_path") or "")
+        resolved = resolve_target_paths(raw_p, cwd)
+        if resolved is None:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f'{PREFIX} {tool_name} of "{raw_p}" is denied (invalid path, traversal "..", or dangling symlink). '
+                    "Delegate application edits to a subagent with invoke_subagent."
+                ),
+            }
+        abs_p, real_p = resolved
+        if check_allowed_roots_for_write(abs_p, real_p, repo, jd_data, app_dir, artifact_dir, plugin_root, cwd):
+            return {"decision": "allow"}
+        return {
+            "decision": "deny",
+            "reason": (
+                f"{PREFIX} the main loop may not modify {raw_p} ({real_p}). "
+                "Root session writes are restricted to .orch/**, handoffs/**, $JD_DATA/{orch,handoffs}/**, "
+                "and <appDataDir>/brain/**. Delegate code edits to an implementer subagent via invoke_subagent."
+            ),
+        }
+
+    if tool_name in ("read_file", "view_file", "Read"):
+        raw_p = str(tool_args.get("Path") or tool_args.get("AbsolutePath") or tool_args.get("file_path") or "")
+        resolved = resolve_target_paths(raw_p, cwd)
+        if resolved is None:
+            return {
+                "decision": "deny",
+                "reason": f'{PREFIX} {tool_name} of "{raw_p}" is denied. Delegate codebase reads to a subagent.',
+            }
+        abs_p, real_p = resolved
+        if check_allowed_roots_for_read(abs_p, real_p, repo, jd_data, app_dir, artifact_dir, plugin_root, allow_dir_itself=False):
+            return {"decision": "allow"}
+        return {
+            "decision": "deny",
+            "reason": (
+                f"{PREFIX} the main loop may not read {raw_p} directly. "
+                "Delegate codebase reads to a subagent (flash for reads, pro for implementation) and have it return a concise summary."
+            ),
+        }
+
+    if tool_name in ("grep_search", "find_by_name", "list_dir", "view_file_outline", "view_code_item", "Grep", "Glob"):
+        raw_p = str(
+            tool_args.get("SearchPath")
+            or tool_args.get("SearchDirectory")
+            or tool_args.get("DirectoryPath")
+            or tool_args.get("Path")
+            or tool_args.get("AbsolutePath")
+            or ""
+        )
+        if raw_p:
+            resolved = resolve_target_paths(raw_p, cwd)
+            if resolved is not None:
+                abs_p, real_p = resolved
+                if check_allowed_roots_for_read(
+                    abs_p, real_p, repo, jd_data, app_dir, artifact_dir, plugin_root, allow_dir_itself=True
+                ):
+                    return {"decision": "allow"}
+        return {
+            "decision": "deny",
+            "reason": f"{PREFIX} the main loop may not run {tool_name} on repository code. Delegate search/exploration to a subagent.",
+        }
+
+    if tool_name in ("run_command", "Bash"):
+        cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        if check_run_command_allowed(cmd, cwd, repo, plugin_root):
+            return {"decision": "allow"}
+        return {
+            "decision": "deny",
+            "reason": (
+                f"{PREFIX} the main loop may not run arbitrary shell command `{cmd.strip()[:80]}`. "
+                "Only orchestrator bin scripts (orch-*, task-*, handoff-*, junkd-*, statusline*, tldr-*, ctx-*) "
+                "and read-only git inspection are allowed in the root session. Delegate tests and builds to a subagent."
+            ),
+        }
+
+    if tool_name in ("schedule", "CronCreate", "ScheduleWakeup"):
+        prompt = tool_args.get("Prompt") if "Prompt" in tool_args else tool_args.get("prompt")
+        if not isinstance(prompt, str) or tool_args.get("stop") is True or scheduled_prompt_ok(prompt):
+            return {"decision": "allow"}
+        first_word = prompt.strip().split()[0] if prompt.strip() else prompt
+        return {
+            "decision": "deny",
+            "reason": f"{PREFIX} {tool_name} may schedule only /orch, /ahandoff, /loop, or a plain prompt, not {first_word}.",
+        }
+
+    if tool_name in ("invoke_subagent", "Agent"):
+        type_name = str(tool_args.get("TypeName") or tool_args.get("subagent_type") or "").strip()
+        raw_model = tool_args.get("Model") if "Model" in tool_args else tool_args.get("model")
+        model_s = str(raw_model).strip().lower() if raw_model is not None else ""
+        if type_name.lower() == "fork":
+            return {
+                "decision": "deny",
+                "reason": f"{PREFIX} fork subagents are not permitted in orchestrator mode; specify a role or model tier (pro, flash, flash_lite).",
+            }
+        if model_s and FABLE_STRICT_RE.search(model_s) and not settings["orch_allow_fable_agents"]:
+            return {
+                "decision": "deny",
+                "reason": f"{PREFIX} spawning a subagent on {raw_model} requires orch_allow_fable_agents=true.",
+            }
+        if (
+            model_s
+            and model_s != "inherit"
+            and model_s not in ALLOWED_SUBAGENT_MODELS
+            and not (settings["orch_allow_fable_agents"] and FABLE_STRICT_RE.search(model_s))
+        ):
+            return {
+                "decision": "deny",
+                "reason": f"{PREFIX} unsupported subagent model {raw_model!r}; use pro, flash, or flash_lite.",
+            }
+        return {"decision": "allow"}
+
+    if tool_name in ("send_message", "SendMessage"):
+        deny_reason = check_send_message(tool_args, root_id or conv_id, jd_data, app_dir, settings)
+        if deny_reason:
+            return {"decision": "deny", "reason": deny_reason}
+        return {"decision": "allow"}
+
+    return {
+        "decision": "deny",
+        "reason": f"{PREFIX} the main loop may not run {tool_name}. Delegate it to a subagent via invoke_subagent.",
+    }
+
+
+def extract_subagent_id_from_post_tool(data: Dict[str, Any], transcript_path: str) -> str:
+    tool_call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+    candidates = [
+        data.get("toolResult"),
+        data.get("result"),
+        data.get("output"),
+        data.get("response"),
+        data.get("toolOutput"),
+        data.get("content"),
+        tool_call.get("result"),
+        tool_call.get("output"),
+    ]
+    for cand in candidates:
+        if isinstance(cand, dict):
+            for key in ("conversationId", "agentId", "id"):
+                val = cand.get(key)
+                if isinstance(val, str) and PLAIN_ID_RE.match(val.strip()):
+                    return val.strip()
+        elif isinstance(cand, str) and cand.strip():
+            s = cand.strip()
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    for key in ("conversationId", "agentId", "id"):
+                        val = parsed.get(key)
+                        if isinstance(val, str) and PLAIN_ID_RE.match(val.strip()):
+                            return val.strip()
+            except ValueError:
+                pass
+            m = re.search(r'"conversationId"\s*:\s*"([A-Za-z0-9_-]+)"', s)
+            if m:
+                return m.group(1)
+
+    if transcript_path and os.path.isfile(transcript_path):
+        try:
+            size = os.path.getsize(transcript_path)
+            with open(transcript_path, "rb") as fh:
+                if size > 65536:
+                    fh.seek(size - 65536)
+                    fh.readline()
+                tail = fh.read().decode("utf-8", errors="replace")
+            matches = re.findall(r'"conversationId"\s*:\s*"([A-Za-z0-9_-]+)"', tail)
+            root_cid = str(data.get("conversationId") or "").strip()
+            for cid in reversed(matches):
+                if cid != root_cid and PLAIN_ID_RE.match(cid):
+                    return cid
+        except OSError:
+            pass
+    return ""
+
+
+def parse_task_frontmatter(filename: str, text: str) -> Optional[Dict[str, Any]]:
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if not lines or lines[0].strip() != "---":
+        return None
+    try:
+        close = lines.index("---", 1)
+    except ValueError:
+        return None
+    fm: Dict[str, str] = {}
+    blocks: Dict[str, List[str]] = {}
+    last_key = ""
+    for line in lines[1:close]:
+        m_item = re.match(r"^\s+-\s*(.*)$", line)
+        if m_item and last_key:
+            blocks.setdefault(last_key, []).append(m_item.group(1))
+            continue
+        m_kv = re.match(r"^([A-Za-z_][A-Za-z0-9_]*):(.*)$", line)
+        if m_kv:
+            last_key = m_kv.group(1)
+            val = re.sub(r"\s+#.*$", "", m_kv.group(2))
+            fm[last_key] = val
+
+    def unq(v: str) -> str:
+        s = v.strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+            return s[1:-1]
+        return s
+
+    tid = unq(fm.get("id", "")) or re.sub(r"\.md$", "", filename, flags=re.IGNORECASE)
+    title = unq(fm.get("title", ""))
+    status = unq(fm.get("status", "")) or "todo"
+    inline_deps = fm.get("deps", "").strip()
+    raw_deps = blocks.get("deps", []) if not inline_deps else re.sub(r"^\[|\]$", "", inline_deps).split(",")
+    deps = [unq(d) for d in raw_deps if unq(d)]
+    return {"id": tid, "title": title, "status": status, "deps": deps}
+
+
+def refresh_open_dashboard(cwd: str, root_id: str, jd_data: str, settings: Dict[str, Any]) -> None:
+    """Refreshes status.js if an open dashboard marker exists under $JD_DATA/orch/dashboard/."""
+    try:
+        if not settings["orch_enabled"]:
+            return
+        dash_base = os.path.join(jd_data, "orch", "dashboard")
+        if not os.path.isdir(dash_base) or os.path.islink(dash_base):
+            return
+
+        repo = find_repo_root(cwd)
+        if repo and os.path.exists(os.path.join(repo, ".git")):
+            repo_hash = hashlib.sha1(repo.encode("utf-8")).hexdigest()[:8]
+        elif repo and os.path.exists(os.path.join(repo, ".orch")):
+            repo_hash = hashlib.sha1(repo.encode("utf-8")).hexdigest()[:8]
+        else:
+            repo_hash = "_none"
+
+        target_dirs: List[str] = []
+        cand_dir = os.path.join(dash_base, repo_hash)
+        if os.path.isfile(os.path.join(cand_dir, "open")) and not os.path.islink(cand_dir):
+            target_dirs.append(cand_dir)
+        else:
+            for entry in os.listdir(dash_base):
+                d = os.path.join(dash_base, entry)
+                if os.path.isdir(d) and not os.path.islink(d) and os.path.isfile(os.path.join(d, "open")):
+                    target_dirs.append(d)
+        if not target_dirs:
+            return
+
+        now_ms = int(time.time() * 1000)
+        window_h = int(settings["orch_dashboard_window_h"])
+
+        tasks_out: List[Dict[str, Any]] = []
+        if repo:
+            tasks_dir = os.path.join(repo, ".orch", "tasks")
+            cfg_file = os.path.join(repo, ".orch", "config.md")
+            if os.path.isfile(cfg_file):
+                try:
+                    cfg_txt = pathlib.Path(cfg_file).read_text(encoding="utf-8")
+                    m_td = re.search(r"^tasks_dir:\s*(.+)$", cfg_txt, re.MULTILINE)
+                    if m_td:
+                        td = re.sub(r"\s+#.*$", "", m_td.group(1)).strip().strip("\"'").rstrip("/")
+                        if td.startswith(".orch/") and ".." not in td.split("/"):
+                            tasks_dir = os.path.join(repo, td)
+                except OSError:
+                    pass
+            if os.path.isdir(tasks_dir):
+                for fname in sorted(os.listdir(tasks_dir)):
+                    if not fname.lower().endswith(".md") or fname.startswith("_"):
+                        continue
+                    fpath = os.path.join(tasks_dir, fname)
+                    if not os.path.isfile(fpath):
+                        continue
+                    try:
+                        txt = pathlib.Path(fpath).read_text(encoding="utf-8")
+                    except OSError:
+                        continue
+                    parsed = parse_task_frontmatter(fname, txt)
+                    if not parsed:
+                        continue
+                    col = parsed["status"].strip().lower()
+                    if col not in ("todo", "in_progress", "verify", "done", "blocked"):
+                        col = "todo"
+                    row: Dict[str, Any] = {"id": parsed["id"], "title": parsed["title"], "column": col}
+                    if parsed["deps"]:
+                        row["deps"] = parsed["deps"]
+                    tasks_out.append(row)
+
+        agents_out: List[Dict[str, Any]] = []
+        if root_id and PLAIN_ID_RE.match(root_id):
+            adir = os.path.join(jd_data, "orch", "_agents", root_id)
+            if os.path.isdir(adir) and not os.path.islink(adir):
+                for fname in sorted(os.listdir(adir)):
+                    if not fname.endswith(".json"):
+                        continue
+                    sid = fname[:-5]
+                    rec = safe_read_json(os.path.join(adir, fname), root_check=jd_data)
+                    if not rec:
+                        continue
+                    tok = rec.get("used_tokens") if rec.get("used_tokens") is not None else rec.get("tokens")
+                    ctx_s = "—"
+                    if isinstance(tok, (int, float)) and not isinstance(tok, bool):
+                        ctx_s = str(int(round(tok))) if tok < 1000 else f"{int(round(tok / 1000))}k"
+                    role_s = str(rec.get("type") or rec.get("role") or "—").split(":")[-1] or "—"
+                    st_s = "running" if rec.get("status") == "running" and not rec.get("stopped_at") else "done"
+                    agents_out.append(
+                        {
+                            "id": sid,
+                            "name": str(rec.get("role") or sid),
+                            "role": role_s,
+                            "model": str(rec.get("model") or "—"),
+                            "status": st_s,
+                            "lastCallSec": None,
+                            "ctx": ctx_s,
+                        }
+                    )
+
+        branch = ""
+        if repo:
+            try:
+                bres = subprocess.run(
+                    ["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.0,
+                )
+                if bres.returncode == 0:
+                    branch = bres.stdout.strip()
+            except Exception:
+                pass
+
+        status_obj = {
+            "mock": False,
+            "generatedAt": now_ms,
+            "repo": os.path.basename(repo.rstrip("/")) if repo else "",
+            "branch": branch,
+            "window": {"start": now_ms - window_h * 3600000, "end": now_ms},
+            "tasks": tasks_out,
+            "agents": agents_out,
+            "events": [],
+            "usage": {},
+            "watchdog": {
+                "on": bool(settings["orch_watchdog"]),
+                "minutes": int(settings["orch_stall_minutes"]),
+            },
+        }
+        js_body = f"window.ORCH = {json.dumps(status_obj, ensure_ascii=False)};\n"
+        for d in target_dirs:
+            atomic_write_text(os.path.join(d, "status.js"), js_body, root_check=jd_data, mode=0o644)
+    except Exception:
+        pass
+
+
+def handle_post_tool_use(
+    data: Dict[str, Any],
+    is_subagent: bool,
+    conv_id: str,
+    root_id: str,
+    jd_data: str,
+    app_dir: str,
+    settings: Dict[str, Any],
+) -> Dict[str, Any]:
+    ws_paths = data.get("workspacePaths")
+    first_ws = ws_paths[0] if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str) else ""
+    cwd = str(data.get("cwd") or first_ws or os.getcwd())
+
+    if not is_subagent and not data.get("error"):
+        tool_call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+        tool_name = str(tool_call.get("name") or "").strip()
+        if tool_name in ("invoke_subagent", "Agent"):
+            tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+            type_name = str(tool_args.get("TypeName") or tool_args.get("subagent_type") or "").strip()
+            role_label = str(tool_args.get("Role") or tool_args.get("description") or "").strip()
+            eff_type = normalize_role(type_name, role_label)
+
+            tp = transcript_path_for(conv_id, given_path=str(data.get("transcriptPath") or ""), app_dir=app_dir)
+            sub_id = extract_subagent_id_from_post_tool(data, tp)
+            eff_root = root_id or conv_id
+
+            if sub_id and PLAIN_ID_RE.match(sub_id) and eff_root and PLAIN_ID_RE.match(eff_root):
+                now_ms = int(time.time() * 1000)
+                rec_path = os.path.join(jd_data, "orch", "_agents", eff_root, f"{sub_id}.json")
+                existing = safe_read_json(rec_path, root_check=jd_data) or {}
+                rec = {
+                    **existing,
+                    "id": sub_id,
+                    "type": eff_type,
+                    "typeName": type_name,
+                    "role": role_label,
+                    "status": "running",
+                    "spawned_at": existing.get("spawned_at") or now_ms,
+                }
+                rec.pop("stopped_at", None)
+                atomic_write_json(rec_path, rec, root_check=jd_data)
+
+                cache_path = os.path.join(jd_data, "orch", "_conv_cache", f"{sub_id}.json")
+                atomic_write_json(
+                    cache_path,
+                    {
+                        "conversationId": sub_id,
+                        "parentConversationId": eff_root,
+                        "rootConversationId": eff_root,
+                        "role": eff_type,
+                        "cachedAt": now_ms,
+                    },
+                    root_check=jd_data,
+                )
+
+    refresh_open_dashboard(cwd, root_id or conv_id, jd_data, settings)
+    return {}
+
+
+def handle_stop(
+    data: Dict[str, Any],
+    is_subagent: bool,
+    conv_id: str,
+    root_id: str,
+    role_hint: str,
+    jd_data: str,
+    app_dir: str,
+    settings: Dict[str, Any],
+) -> Dict[str, Any]:
+    ws_paths = data.get("workspacePaths")
+    first_ws = ws_paths[0] if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str) else ""
+    cwd = str(data.get("cwd") or first_ws or os.getcwd())
+
+    if is_subagent and conv_id and PLAIN_ID_RE.match(conv_id) and root_id and PLAIN_ID_RE.match(root_id):
+        tp = transcript_path_for(conv_id, given_path=str(data.get("transcriptPath") or ""), app_dir=app_dir)
+        tsum = parse_transcript_summary(tp)
+        now_ms = int(time.time() * 1000)
+
+        rec_path = os.path.join(jd_data, "orch", "_agents", root_id, f"{conv_id}.json")
+        existing = safe_read_json(rec_path, root_check=jd_data) or {}
+
+        inp = int(tsum["input_tokens"])
+        cread = int(tsum["cache_read_tokens"])
+        out_tok = int(tsum["output_tokens"])
+        used = inp + cread
+        model = str(tsum["model"] or data.get("modelName") or existing.get("model") or "")
+        eff_type = str(existing.get("type") or role_hint or "")
+
+        rec: Dict[str, Any] = {
+            **existing,
+            "id": conv_id,
+            "type": eff_type,
+            "status": "done",
+            "input_tokens": inp,
+            "cache_read_tokens": cread,
+            "output_tokens": out_tok,
+            "used_tokens": used,
+            "tokens": used,
+            "model": model,
+            "stopped_at": now_ms,
+        }
+        if "spawned_at" not in rec:
+            rec["spawned_at"] = now_ms
+        atomic_write_json(rec_path, rec, root_check=jd_data)
+
+    refresh_open_dashboard(cwd, root_id or conv_id, jd_data, settings)
+    return {"decision": "stop"}
+
+
+def infer_event_name(cli_arg: str, data: Dict[str, Any]) -> str:
+    arg = cli_arg.strip().lower()
+    if arg in ("session-start", "sessionstart"):
+        return "session-start"
+    if arg in ("pre-invocation", "preinvocation"):
+        return "pre-invocation"
+    if arg in ("pre-tool-use", "pretooluse"):
+        return "pre-tool-use"
+    if arg in ("post-tool-use", "posttooluse"):
+        return "post-tool-use"
+    if arg == "stop":
+        return "stop"
+    ev = str(data.get("hookEventName") or "").strip().lower()
+    mapping = {
+        "sessionstart": "session-start",
+        "preinvocation": "pre-invocation",
+        "pretooluse": "pre-tool-use",
+        "posttooluse": "post-tool-use",
+        "stop": "stop",
+    }
+    return mapping.get(ev, arg)
+
+
+def main() -> int:
+    cli_event = sys.argv[1] if len(sys.argv) > 1 else ""
+    raw_stdin = ""
+    try:
+        if not sys.stdin.isatty():
+            raw_stdin = sys.stdin.read()
+    except Exception:
+        raw_stdin = ""
+
+    data: Dict[str, Any] = {}
+    if raw_stdin.strip():
+        try:
+            parsed = json.loads(raw_stdin)
+            if isinstance(parsed, dict):
+                data = parsed
+        except ValueError:
+            data = {}
+
+    event = infer_event_name(cli_event, data)
+    try:
+        script_real = pathlib.Path(__file__).resolve()
+        app_dir = resolve_app_dir()
+        jd_data = resolve_jd_data()
+        settings, raw_settings = load_settings(jd_data)
+
+        conv_id = str(data.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+        ws_paths = data.get("workspacePaths")
+        first_ws = ws_paths[0] if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str) else ""
+        cwd = str(data.get("cwd") or first_ws or os.getcwd())
+
+        is_subagent, root_id, role_hint = resolve_session_identity(conv_id, jd_data, cwd)
+
+        if event == "session-start":
+            return emit(handle_session_start(data, is_subagent, settings, script_real, app_dir))
+        if event == "pre-invocation":
+            return emit(handle_pre_invocation(data, is_subagent, root_id or conv_id, jd_data, app_dir, settings))
+        if event == "pre-tool-use":
+            return emit(
+                handle_pre_tool_use(
+                    data,
+                    is_subagent,
+                    conv_id,
+                    root_id or conv_id,
+                    jd_data,
+                    app_dir,
+                    script_real,
+                    settings,
+                    raw_settings,
+                )
+            )
+        if event == "post-tool-use":
+            return emit(handle_post_tool_use(data, is_subagent, conv_id, root_id or conv_id, jd_data, app_dir, settings))
+        if event == "stop":
+            return emit(handle_stop(data, is_subagent, conv_id, root_id or conv_id, role_hint, jd_data, app_dir, settings))
+        return emit({})
+    except Exception:
+        if event == "pre-tool-use":
+            return emit({"decision": "allow"})
+        if event == "stop":
+            return emit({"decision": "stop"})
+        return emit({})
+
+
+if __name__ == "__main__":
+    sys.exit(main())
