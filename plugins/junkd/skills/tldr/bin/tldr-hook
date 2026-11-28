@@ -39,6 +39,77 @@ jd_warn() {
 }
 # <<< jd-rule
 flag="$JD_FLAGS/tldr-on"
+if [ "$JD_HOST" = agy ]; then
+    IFS=: read -ra dirs <<<"${JUNKD_TLDR_PATH_DIRS-/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.local/bin}"
+    for dir in ${dirs[@]+"${dirs[@]}"}; do
+        [ -n "$dir" ] || continue
+        case ":${PATH:-}:" in *":$dir:"*) ;; *) PATH="${PATH:-}${PATH:+:}$dir" ;; esac
+    done
+    hook_in=""
+    if [ ! -t 0 ] && command -v python3 >/dev/null 2>&1; then
+        hook_in=$(python3 -c '
+import os, select, sys
+r, _, _ = select.select([0], [], [], 0.02)
+if r:
+    chunks = []
+    while True:
+        b = os.read(0, 65536)
+        if not b:
+            break
+        chunks.append(b)
+        r2, _, _ = select.select([0], [], [], 0.01)
+        if not r2:
+            break
+    sys.stdout.write(b"".join(chunks).decode("utf-8", "replace"))
+' 2>/dev/null) || hook_in=""
+    fi
+    agy_noop() { [ -n "$hook_in" ] && printf '{}\n'; exit 0; }
+    enabled="on" terse="unset" sentences=""
+    sfile="$JD_DATA/settings.json"
+    if [ -f "$sfile" ] && [ ! -L "$JD_DATA" ] && [ ! -L "$sfile" ] && command -v jq >/dev/null 2>&1; then
+        {
+            IFS= read -r enabled
+            IFS= read -r terse
+            IFS= read -r sentences
+        } < <(jq -r '
+            if type != "object" then "on\nunset\n"
+            else
+              (if .tldr_enabled == null then "on"
+               elif .tldr_enabled == true or .tldr_enabled == "true" or .tldr_enabled == "on" or .tldr_enabled == 1 then "on"
+               else "off" end),
+              (if .tldr_terse == null then "unset"
+               elif .tldr_terse == true or .tldr_terse == "true" or .tldr_terse == "on" or .tldr_terse == 1 then "on"
+               else "off" end),
+              (if (.tldr_sentences | type) == "number" and (.tldr_sentences | floor) == .tldr_sentences and .tldr_sentences >= 1 then (.tldr_sentences | tostring)
+               elif (.tldr_sentences | type) == "string" and (.tldr_sentences | test("^[1-9][0-9]*$")) then .tldr_sentences
+               else "" end)
+            end
+        ' "$sfile" 2>/dev/null) || { enabled="on"; terse="unset"; sentences=""; }
+    fi
+    [ "${enabled:-on}" = on ] || agy_noop
+    active=0
+    case "${terse:-unset}" in
+        on) active=1 ;;
+        off) active=0 ;;
+        *) [ -f "$flag" ] && active=1 ;;
+    esac
+    [ "$active" = 1 ] || agy_noop
+    limit_phrase="a few sentences max"
+    if [ -n "$sentences" ]; then
+        if [ "$sentences" = 1 ]; then
+            limit_phrase="at most 1 sentence"
+        else
+            limit_phrase="at most $sentences sentences"
+        fi
+    fi
+    msg="TL;DR MODE ON: answer as tersely as possible — result first, $limit_phrase, no preamble or filler. Drop tables and multi-section formatting unless explicitly asked."
+    if command -v jq >/dev/null 2>&1; then
+        jq -cn --arg msg "$msg" '{injectSteps:[{systemMessage:{systemMessage:$msg}}]}'
+    else
+        printf '{"injectSteps":[{"systemMessage":{"systemMessage":"%s"}}]}\n' "$msg"
+    fi
+    exit 0
+fi
 if [ "$JD_HOST" = claude ]; then
     cfg=$JD_CFG
     flag="$cfg/junkd/tldr-on" # the same file as $JD_FLAGS/tldr-on, spelled as the junkd hooks module spells it

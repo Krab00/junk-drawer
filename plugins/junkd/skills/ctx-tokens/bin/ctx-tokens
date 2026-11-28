@@ -1,24 +1,34 @@
 #!/usr/bin/env bash
-# Report the latest input-context usage from a Claude Code, Codex, or Kimi Code JSONL transcript.
-# Codex/Kimi transcript parsing is best effort because neither transcript format is a stable API.
-#   ctx-tokens [-h] [--codex|--kimi|--claude] [--cwd <dir>] [<file.jsonl>]
+# Report the latest input-context usage from a Claude Code, Codex, Kimi Code, or Antigravity CLI JSONL transcript.
+# Codex/Kimi/Antigravity transcript parsing is best effort because transcript formats are not stable APIs.
+#   ctx-tokens [-h|--human|--json|--raw] [--codex|--kimi|--claude|--agy|--auto] [--cwd <dir>] [--transcript <file>] [<file.jsonl>]
 # Which host's transcript to look for: the flag when one is given; else, with no file, the host host-lib detects
-# (JUNK_DRAWER_RUNTIME, else what the host exports); else (no host found, or OpenCode, which keeps no transcript
-# this reads) the old guess: the Claude Code project folder, then Codex, then Kimi Code. A file given without a flag
-# is read as its content says.
+# (JUNK_DRAWER_RUNTIME, else what the host exports). When host-lib detects a host with no supported transcript
+# (such as OpenCode), fail cleanly rather than falling back to a stale transcript from another host. Only when no
+# host signal is present (or --auto is given) try Claude Code, then Codex, then Kimi Code, then Antigravity CLI.
+# A file given without a host flag is read as its content says.
 set -u
 
 runtime=auto
-human=0
+explicit_auto=0
+mode=raw
 file=""
 target_cwd="$PWD"
+cwd_given=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --codex) runtime=codex ;;
-        --claude) runtime=claude ;;
-        --kimi) runtime=kimi ;;
-        --cwd) shift; target_cwd="${1:?--cwd requires a directory}" ;;
-        -h|--human) human=1 ;;
+        --codex) runtime=codex; explicit_auto=0 ;;
+        --claude) runtime=claude; explicit_auto=0 ;;
+        --kimi) runtime=kimi; explicit_auto=0 ;;
+        --agy) runtime=agy; explicit_auto=0 ;;
+        --auto) runtime=auto; explicit_auto=1 ;;
+        --transcript) shift; file="${1:?--transcript requires a file}" ;;
+        --transcript=*) file="${1#--transcript=}" ;;
+        --cwd) shift; target_cwd="${1:?--cwd requires a directory}"; cwd_given=1 ;;
+        --cwd=*) target_cwd="${1#--cwd=}"; cwd_given=1 ;;
+        -h|--human) mode=human ;;
+        --json) mode=json ;;
+        --raw) mode=raw ;;
         *) file="$1" ;;
     esac
     shift
@@ -46,7 +56,7 @@ find_codex_transcript() {
                 printf '%s\n' "$candidate"
                 return 0
             fi
-        done < <(ls -t "${hits[@]}" 2>/dev/null)
+        done < <(ls -1t "${hits[@]}" 2>/dev/null)
     done
     return 1
 }
@@ -64,38 +74,105 @@ find_kimi_transcript() {
             printf '%s\n' "$candidate/agents/main/wire.jsonl"
             return 0
         fi
-    done < <(ls -td "$root"/*/session_* 2>/dev/null)
+    done < <(ls -1td "$root"/*/session_* 2>/dev/null)
     return 1
 }
 
-if [ -z "$file" ] && [ "$runtime" = auto ]; then
+find_agy_transcript() {
+    local app_dir direct cand
+    local -a candidates=() sorted=()
+    app_dir="${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}"
+    app_dir="${app_dir%/}"
+    if [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
+        direct="$app_dir/brain/${ANTIGRAVITY_CONVERSATION_ID}/.system_generated/logs/transcript.jsonl"
+        if [ -f "$direct" ]; then
+            printf '%s\n' "$direct"
+            return 0
+        fi
+    fi
+    [ -d "$app_dir/brain" ] || return 1
+    for cand in "$app_dir"/brain/*/.system_generated/logs/transcript.jsonl; do
+        [ -f "$cand" ] && candidates+=("$cand")
+    done
+    [ "${#candidates[@]}" -gt 0 ] || return 1
+    while IFS= read -r cand; do
+        [ -f "$cand" ] && sorted+=("$cand")
+    done < <(ls -1t "${candidates[@]}" 2>/dev/null)
+    [ "${#sorted[@]}" -gt 0 ] || return 1
+
+    # Prefer newest transcript mentioning target_cwd.
+    if [ -n "$target_cwd" ]; then
+        for cand in "${sorted[@]}"; do
+            if grep -Fq -- "$target_cwd" "$cand" 2>/dev/null; then
+                printf '%s\n' "$cand"
+                return 0
+            fi
+        done
+    fi
+
+    # When --cwd was explicitly requested and no transcript matched target_cwd, only fall back to a transcript that
+    # carries no workspace metadata of another directory (e.g. minimal PLANNER_RESPONSE fixtures).
+    if [ "$cwd_given" = 1 ]; then
+        for cand in "${sorted[@]}"; do
+            if ! grep -Eq '"cwd"|"workspacePaths"|Active Workspaces:' "$cand" 2>/dev/null; then
+                printf '%s\n' "$cand"
+                return 0
+            fi
+        done
+        return 1
+    fi
+
+    printf '%s\n' "${sorted[0]}"
+    return 0
+}
+
+if [ -z "$file" ] && [ "$runtime" = auto ] && [ "$explicit_auto" = 0 ]; then
     case "$0" in */*) here=${0%/*} ;; *) here=. ;; esac
     if . "$here/host-lib" 2>/dev/null && jd_host 2>/dev/null; then
-        case "$JD_HOST" in claude | codex | kimi) runtime=$JD_HOST ;; esac
+        runtime=$JD_HOST
     fi
 fi
 
 if [ -z "$file" ]; then
-    if [ "$runtime" = codex ]; then
-        file=$(find_codex_transcript)
-    elif [ "$runtime" = kimi ]; then
-        file=$(find_kimi_transcript)
-    else
-        claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(printf '%s' "$target_cwd" | sed 's/[^A-Za-z0-9]/-/g')"
-        file=$(ls -t "$claude_dir"/*.jsonl 2>/dev/null | head -1)
-        if [ -z "$file" ] && [ "$runtime" = auto ]; then
-            file=$(find_codex_transcript) && runtime=codex
-        fi
-        if [ -z "$file" ] && [ "$runtime" = auto ]; then
-            file=$(find_kimi_transcript) && runtime=kimi
-        fi
-    fi
+    case "$runtime" in
+        codex)
+            file=$(find_codex_transcript)
+            ;;
+        kimi)
+            file=$(find_kimi_transcript)
+            ;;
+        agy)
+            file=$(find_agy_transcript)
+            ;;
+        claude)
+            claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(printf '%s' "$target_cwd" | sed 's/[^A-Za-z0-9]/-/g')"
+            file=$(ls -1t "$claude_dir"/*.jsonl 2>/dev/null | head -1)
+            ;;
+        auto)
+            claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(printf '%s' "$target_cwd" | sed 's/[^A-Za-z0-9]/-/g')"
+            file=$(ls -1t "$claude_dir"/*.jsonl 2>/dev/null | head -1)
+            if [ -n "$file" ]; then
+                runtime=claude
+            elif file=$(find_codex_transcript); then
+                runtime=codex
+            elif file=$(find_kimi_transcript); then
+                runtime=kimi
+            elif file=$(find_agy_transcript); then
+                runtime=agy
+            fi
+            ;;
+        *)
+            # Detected host (e.g. opencode) does not maintain a supported JSONL transcript: never read another host's.
+            file=""
+            ;;
+    esac
 fi
 [ -n "$file" ] && [ -f "$file" ] || { echo "no transcript" >&2; exit 1; }
 
 if [ "$runtime" = auto ]; then
     if jq -e 'select(.type == "session_meta")' "$file" >/dev/null 2>&1; then runtime=codex
     elif head -n1 "$file" | jq -e 'select(.type == "metadata" and has("protocol_version"))' >/dev/null 2>&1; then runtime=kimi
+    elif jq -e 'select(.type == "PLANNER_RESPONSE" or (.step_index != null and .source != null))' "$file" >/dev/null 2>&1; then runtime=agy
     else runtime=claude; fi
 fi
 
@@ -119,6 +196,13 @@ elif [ "$runtime" = kimi ]; then
             | @tsv
           end
     ' "$file" 2>/dev/null | tr '\t' ' ')
+elif [ "$runtime" = agy ]; then
+    read -r ctx out window < <(grep 'PLANNER_RESPONSE' "$file" 2>/dev/null | jq -rs '
+        [ .[] | select(.type == "PLANNER_RESPONSE" and (.input_tokens != null or .cache_read_tokens != null)) ][-1]
+        | if . == null then empty
+          else "\((.input_tokens // 0) + (.cache_read_tokens // 0)) \(.output_tokens // 0) 1000000"
+          end
+    ' 2>/dev/null)
 else
     read -r ctx out < <(grep '"usage"' "$file" | tail -n1 | jq -r '
         (.message.usage // .usage) as $u
@@ -127,7 +211,16 @@ else
 fi
 case "${ctx:-}" in ''|*[!0-9]*) echo "no supported usage record in transcript" >&2; exit 1 ;; esac
 
-if [ "$human" = 1 ]; then
+if [ "$mode" = json ]; then
+    if [ "${window:-0}" -gt 0 ]; then
+        remaining=$((window - ctx)); [ "$remaining" -lt 0 ] && remaining=0
+        jq -cn --argjson ctx "$ctx" --argjson out "${out:-0}" --argjson window "$window" --argjson rem "$remaining" \
+            '{context_tokens: $ctx, input_tokens: $ctx, output_tokens: $out, context_window: $window, remaining_tokens: $rem}'
+    else
+        jq -cn --argjson ctx "$ctx" --argjson out "${out:-0}" \
+            '{context_tokens: $ctx, input_tokens: $ctx, output_tokens: $out}'
+    fi
+elif [ "$mode" = human ]; then
     if [ "${window:-0}" -gt 0 ]; then
         remaining=$((window - ctx)); [ "$remaining" -lt 0 ] && remaining=0
         printf 'ctx %dk (%d) | remaining %dk (%d) | window %d | out %d\n' "$((ctx / 1000))" "$ctx" "$((remaining / 1000))" "$remaining" "$window" "${out:-0}"

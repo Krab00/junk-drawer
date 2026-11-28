@@ -9,7 +9,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 plugin="$root/plugins/junkd"
 flagbin="$plugin/bin/tldr-flag"
 hookbin="$plugin/bin/tldr-hook"
-tmp=$(mktemp -d)
+tmp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 cfg="$tmp/cfg"
 settings="$cfg/settings.json"
@@ -249,5 +249,93 @@ expect silent "tldr-flag on, then tldr_enabled false"
 cfgjson "$(enabled_is true)"
 claude "$flagbin" off >/dev/null
 expect silent "after tldr-flag off"
+
+# ---------------------------------------------------------------- Antigravity CLI (agy): tldr-flag, PreInvocation JSON, settings.json sync
+cfgbin="$plugin/skills/junkd/bin/junkd-cfg"
+acfg="$tmp/agy-app"
+ajunk="$acfg/junk-drawer"
+aflag="$ajunk/tldr-on"
+asettings="$ajunk/settings.json"
+agy() { "${noh[@]}" ANTIGRAVITY_AGENT=1 ANTIGRAVITY_APP_DATA_DIR="$acfg" "$@" 2>&1; }
+agy_hook() { printf '{"hookEventName":"PreInvocation","conversationId":"c1"}\n' | "${noh[@]}" ANTIGRAVITY_AGENT=1 ANTIGRAVITY_APP_DATA_DIR="$acfg" "$hookbin" 2>&1; }
+agy_cfg() { "${noh[@]}" ANTIGRAVITY_AGENT=1 ANTIGRAVITY_APP_DATA_DIR="$acfg" "$cfgbin" "$@"; }
+
+# Inactive by default: status is OFF, PreInvocation hook outputs `{}` (and bare empty-stdin call stays silent for hosts.sh), creates nothing.
+out=$(agy "$flagbin" status) || fail "agy status initial: exited non-zero"
+[ "$out" = "TL;DR mode: OFF" ] || fail "agy status initial: got $out"
+out=$(agy_hook) || fail "agy hook initial: exited non-zero"
+jq -e '. == {}' <<<"$out" >/dev/null || fail "agy hook inactive must emit {}, got: $out"
+[ -z "$(agy "$hookbin" </dev/null)" ] || fail "agy bare hook with empty stdin should be silent"
+[ ! -e "$ajunk" ] || fail "agy status/inactive hook created $ajunk"
+
+# tldr-flag on -> PreInvocation injectSteps JSON; tldr-flag off -> `{}`
+out=$(agy "$flagbin" on) || fail "agy on: exited non-zero"
+rg -q '^TL;DR mode ON' <<<"$out" || fail "agy on output: got $out"
+[ -f "$aflag" ] || fail "agy on did not create $aflag"
+[ ! -e "$asettings" ] || fail "agy tldr-flag on created settings.json uninvited"
+[ "$(agy "$flagbin" status)" = "TL;DR mode: ON" ] || fail "agy status after on"
+out=$(agy_hook) || fail "agy hook active: exited non-zero"
+jq -e '(.injectSteps | length == 1) and (.injectSteps[0].systemMessage.systemMessage | test("^TL;DR MODE ON: .*a few sentences max"))' <<<"$out" >/dev/null ||
+    fail "agy hook active PreInvocation JSON invalid: $out"
+
+out=$(agy "$flagbin" off) || fail "agy off: exited non-zero"
+[ "$out" = "TL;DR mode OFF." ] && [ ! -e "$aflag" ] || fail "agy off failed: $out"
+out=$(agy_hook) || fail "agy hook after off: exited non-zero"
+jq -e '. == {}' <<<"$out" >/dev/null || fail "agy hook after off must emit {}, got: $out"
+
+# junkd-cfg settings.json integration: tldr_terse, tldr_enabled, tldr_sentences, and bidirectional sync with tldr-flag.
+agy_cfg set tldr_terse=true >/dev/null
+[ "$(agy "$flagbin" status)" = "TL;DR mode: ON" ] || fail "agy status with tldr_terse=true in settings.json"
+out=$(agy_hook) || fail "agy hook with tldr_terse=true: exited non-zero"
+jq -e '.injectSteps[0].systemMessage.systemMessage | test("^TL;DR MODE ON:")' <<<"$out" >/dev/null ||
+    fail "agy hook did not honor tldr_terse=true: $out"
+
+# tldr_sentences customizes the sentence limit in the injected systemMessage
+agy_cfg set tldr_sentences=2 >/dev/null
+out=$(agy_hook) || fail "agy hook with tldr_sentences=2: exited non-zero"
+jq -e '.injectSteps[0].systemMessage.systemMessage | test("at most 2 sentences")' <<<"$out" >/dev/null ||
+    fail "agy hook did not honor tldr_sentences=2: $out"
+agy_cfg set tldr_sentences=1 >/dev/null
+out=$(agy_hook) || fail "agy hook with tldr_sentences=1: exited non-zero"
+jq -e '.injectSteps[0].systemMessage.systemMessage | test("at most 1 sentence,")' <<<"$out" >/dev/null ||
+    fail "agy hook did not honor tldr_sentences=1: $out"
+
+# tldr_enabled=false gates the hook off even when terse is on; tldr_enabled=true re-enables cleanly
+agy_cfg set tldr_enabled=false >/dev/null
+[ "$(agy "$flagbin" status)" = "TL;DR mode: ON" ] || fail "agy status should still report terse mode ON when tldr_enabled=false"
+out=$(agy_hook) || fail "agy hook with tldr_enabled=false: exited non-zero"
+jq -e '. == {}' <<<"$out" >/dev/null || fail "agy hook should emit {} when tldr_enabled=false, got: $out"
+agy_cfg set tldr_enabled=true >/dev/null
+out=$(agy_hook) || fail "agy hook with tldr_enabled=true: exited non-zero"
+jq -e '.injectSteps[0].systemMessage.systemMessage | test("^TL;DR MODE ON:")' <<<"$out" >/dev/null ||
+    fail "agy hook did not honor tldr_enabled=true: $out"
+
+# tldr-flag off updates tldr_terse=false in existing settings.json while preserving tldr_enabled and tldr_sentences
+agy "$flagbin" off >/dev/null
+[ "$(agy_cfg get tldr_terse)" = "false" ] || fail "tldr-flag off did not sync tldr_terse=false in settings.json"
+[ "$(agy_cfg get tldr_enabled)" = "true" ] && [ "$(agy_cfg get tldr_sentences)" = "1" ] ||
+    fail "tldr-flag off clobbered other settings in settings.json"
+[ "$(agy "$flagbin" status)" = "TL;DR mode: OFF" ] || fail "agy status after synced off"
+jq -e '. == {}' <<<"$(agy_hook)" >/dev/null || fail "agy hook after synced off must emit {}"
+
+# tldr-flag on updates tldr_terse=true in existing settings.json; junkd-cfg set tldr_terse=false overrides tldr-on file
+agy "$flagbin" on >/dev/null
+[ "$(agy_cfg get tldr_terse)" = "true" ] || fail "tldr-flag on did not sync tldr_terse=true in settings.json"
+jq -e '.injectSteps | length == 1' <<<"$(agy_hook)" >/dev/null || fail "agy hook after synced on"
+agy_cfg set tldr_terse=false >/dev/null
+[ -f "$aflag" ] || fail "tldr-on file unexpectedly removed"
+[ "$(agy "$flagbin" status)" = "TL;DR mode: OFF" ] || fail "agy status did not respect tldr_terse=false override"
+jq -e '. == {}' <<<"$(agy_hook)" >/dev/null || fail "agy hook did not respect tldr_terse=false override"
+
+# Host isolation: Claude settings never silence agy, and agy never writes to Claude's folder
+rm -rf "$cfg" "$acfg"
+agy "$flagbin" on >/dev/null
+mkdir -p "$cfg/junkd" && : > "$off"
+cfgjson "$(enabled_is false)"
+out=$("${noh[@]}" ANTIGRAVITY_CONVERSATION_ID="12345678-1111-4111-8111-111111111111" ANTIGRAVITY_APP_DATA_DIR="$acfg" CLAUDE_CONFIG_DIR="$cfg" "$hookbin") ||
+    fail "agy hook with CLAUDE_CONFIG_DIR set: exited non-zero"
+jq -e '.injectSteps[0].systemMessage.systemMessage | test("^TL;DR MODE ON:")' <<<"$out" >/dev/null ||
+    fail "Claude settings silenced agy hook: $out"
+[ ! -e "$on" ] || fail "agy wrote into Claude's tldr-on"
 
 echo "tldr tests passed"

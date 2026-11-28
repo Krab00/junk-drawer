@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Configure the per-session context-size limit the UserPromptSubmit hook (ctx-limit-hook) enforces. The state is
-# three files the hook reads fresh each turn, so a change is live (no new session):
+# Configure the per-session context-size limit the UserPromptSubmit / PreInvocation hook (ctx-limit-hook) enforces.
+# The state is three files the hook reads fresh each turn, so a change is live (no new session):
 #   ctx-limit-threshold  the limit in tokens; no file = off
 #   ctx-limit-action     block (the default), warn or cmd
 #   ctx-limit-cmd        the shell command of action cmd
 # They live in the host's junkd folder (host-lib picks the host: JUNK_DRAWER_RUNTIME, else auto-detected; an unknown
 # host exits 2 and writes nothing): Claude Code ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/junkd/ (the junkd hooks module
 # spells it the same), Codex ${CODEX_HOME:-$HOME/.codex}/junk-drawer/junkd/, Kimi Code
-# ${KIMI_CODE_HOME:-$HOME/.kimi-code}/junk-drawer/junkd/, OpenCode ${XDG_DATA_HOME:-$HOME/.local/share}/opencode/
-# junk-drawer/junkd/ (OpenCode runs no hook: there the files are only recorded).
+# ${KIMI_CODE_HOME:-$HOME/.kimi-code}/junk-drawer/junkd/, Antigravity CLI
+# ${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/junkd/ (synced with settings.json ctx_* when
+# settings.json exists), OpenCode ${XDG_DATA_HOME:-$HOME/.local/share}/opencode/junk-drawer/junkd/ (OpenCode runs no
+# hook: there the files are only recorded).
 #   ctx-limit | ctx-limit status    -> show status
-#   ctx-limit on                    -> enable at the default (300000 on Claude Code, 200000 elsewhere) if no threshold set yet
+#   ctx-limit on                    -> enable at the default (300000 on Claude Code and Antigravity CLI, 200000 elsewhere) if no threshold set yet
 #   ctx-limit <number>              -> set threshold and enable; accepts 300000, 300k, 1m
 #   ctx-limit off | reset           -> disable
 #   ctx-limit action <block|warn|cmd>
@@ -19,6 +21,7 @@ case "$0" in */*) here=${0%/*} ;; *) here=. ;; esac
 . "$here/host-lib" || exit 2
 jd_host || exit 2
 if [ "$JD_HOST" = claude ]; then cfg="$JD_CFG/junkd"; def=300000; else cfg="$JD_FLAGS/junkd"; def=200000; fi
+[ "$JD_HOST" = agy ] && def=300000
 thrf="$cfg/ctx-limit-threshold"; actf="$cfg/ctx-limit-action"; cmdf="$cfg/ctx-limit-cmd"
 
 # Parse a token count with optional k/m suffix (case-insensitive) into a plain integer. Fails on junk.
@@ -31,27 +34,136 @@ parse_tokens() {
     case "$v" in ''|*[!0-9]*) return 1 ;; esac
     echo $((v * mult))
 }
+
+add_agy_path() {
+    local dir
+    for dir in /opt/homebrew/bin /usr/local/bin "${HOME:-}/.local/bin"; do
+        [ -n "$dir" ] || continue
+        case ":${PATH:-}:" in *":$dir:"*) ;; *) PATH="${PATH:-}${PATH:+:}$dir" ;; esac
+    done
+}
+
+sync_agy_settings() { # <jq args...>
+    [ "$JD_HOST" = agy ] || return 0
+    local sfile="$JD_DATA/settings.json" tmpf
+    if [ -L "$JD_DATA" ] || [ -L "$sfile" ]; then
+        echo "ctx-limit: refusing symlinked settings path: $sfile" >&2
+        exit 1
+    fi
+    [ -f "$sfile" ] || return 0
+    add_agy_path
+    command -v jq >/dev/null 2>&1 || return 0
+    jq -e 'type == "object"' "$sfile" >/dev/null 2>&1 || return 0
+    tmpf=$(mktemp "$JD_DATA/.settings.json.XXXXXX") || return 0
+    chmod 600 "$tmpf" 2>/dev/null || true
+    if jq "$@" "$sfile" > "$tmpf" 2>/dev/null && [ -s "$tmpf" ]; then
+        mv -f "$tmpf" "$sfile"
+    else
+        rm -f "$tmpf"
+    fi
+}
+
+agy_ctx_state() {
+    agy_en=unset agy_thr="" agy_act="" agy_cmd="" agy_has_cmd=0
+    [ "$JD_HOST" = agy ] || return 0
+    local sfile="$JD_DATA/settings.json" raw_thr="" parsed_thr=""
+    [ -f "$sfile" ] && [ ! -L "$JD_DATA" ] && [ ! -L "$sfile" ] || return 0
+    add_agy_path
+    command -v jq >/dev/null 2>&1 || return 0
+    {
+        IFS= read -r agy_en
+        IFS= read -r raw_thr
+        IFS= read -r agy_act
+        IFS= read -r agy_has_cmd
+        IFS= read -r agy_cmd
+    } < <(jq -r '
+        if type != "object" then "unset\n\n\n0\n"
+        else
+          (if .ctx_enabled == null then "unset"
+           elif .ctx_enabled == true or .ctx_enabled == "true" or .ctx_enabled == "on" or .ctx_enabled == 1 then "on"
+           else "off" end),
+          (if .ctx_threshold == null or (.ctx_threshold | type) == "boolean" or (.ctx_threshold | type) == "object" or (.ctx_threshold | type) == "array" then ""
+           else (.ctx_threshold | tostring) end),
+          (if (.ctx_action | type) == "string" then (.ctx_action | ascii_downcase | gsub("^\\s+|\\s+$"; "")) else "" end),
+          (if has("ctx_cmd") and (.ctx_cmd | type) == "string" then "1" else "0" end),
+          (if (.ctx_cmd | type) == "string" then (.ctx_cmd | gsub("[\r\n]+"; " ")) else "" end)
+        end
+    ' "$sfile" 2>/dev/null) || { agy_en=unset; raw_thr=""; agy_act=""; agy_has_cmd=0; agy_cmd=""; }
+    if [ -n "$raw_thr" ]; then
+        parsed_thr=$(parse_tokens "$raw_thr" 2>/dev/null) || parsed_thr=""
+        if [ -n "$parsed_thr" ] && [ "$parsed_thr" -ge 1000 ] 2>/dev/null; then
+            agy_thr=$parsed_thr
+        fi
+    fi
+    case "$agy_act" in block|warn|cmd) ;; *) agy_act="" ;; esac
+}
+
 # Only a write creates the folder: status and off leave a host that never used the guard as it was.
 mkcfg() { mkdir -p "$cfg" || exit 1; }
 case "${1:-status}" in
     status)
-        if [ -f "$thrf" ]; then state="ON @ $(cat "$thrf") tokens"; else state="OFF"; fi
-        act=$(cat "$actf" 2>/dev/null); act=${act:-block}
+        agy_ctx_state
+        is_on=0 thr_val=""
+        if [ -n "$agy_thr" ]; then thr_val=$agy_thr; elif [ -f "$thrf" ]; then thr_val=$(cat "$thrf"); else thr_val=$def; fi
+        case "$agy_en" in
+            on) is_on=1 ;;
+            off) is_on=0 ;;
+            *) [ -f "$thrf" ] && is_on=1 ;;
+        esac
+        if [ "$is_on" = 1 ]; then state="ON @ $thr_val tokens"; else state="OFF"; fi
+        if [ -n "$agy_act" ]; then act=$agy_act; else act=$(cat "$actf" 2>/dev/null); act=${act:-block}; fi
         echo "ctx-limit: $state — action: $act"
-        [ "$act" = cmd ] && echo "  cmd: $(cat "$cmdf" 2>/dev/null)"
+        if [ "$act" = cmd ]; then
+            if [ "$agy_has_cmd" = 1 ]; then cval=$agy_cmd; else cval=$(cat "$cmdf" 2>/dev/null); fi
+            echo "  cmd: $cval"
+        fi
         [ "$JD_HOST" != opencode ] || echo "  (OpenCode runs no hook: the limit is recorded, not enforced)"
         ;;
-    on) mkcfg; [ -f "$thrf" ] || echo "$def" > "$thrf"; echo "ctx-limit ON @ $(cat "$thrf") tokens." ;;
-    off|reset) rm -f "$thrf"; echo "ctx-limit OFF." ;;
+    on)
+        agy_ctx_state
+        mkcfg
+        if [ -n "$agy_thr" ]; then
+            echo "$agy_thr" > "$thrf"
+        elif [ ! -f "$thrf" ]; then
+            echo "$def" > "$thrf"
+        fi
+        cur_thr=$(cat "$thrf")
+        if [ "$cur_thr" -ge 1000 ] 2>/dev/null; then
+            sync_agy_settings --argjson t "$cur_thr" '.ctx_enabled = true | .ctx_threshold = $t'
+        else
+            sync_agy_settings '.ctx_enabled = true'
+        fi
+        echo "ctx-limit ON @ $cur_thr tokens."
+        ;;
+    off|reset)
+        rm -f "$thrf"
+        sync_agy_settings '.ctx_enabled = false'
+        echo "ctx-limit OFF."
+        ;;
     action)
         case "${2:-}" in
-            block|warn|cmd) mkcfg; echo "$2" > "$actf"; echo "ctx-limit action: $2." ;;
+            block|warn|cmd)
+                mkcfg
+                echo "$2" > "$actf"
+                sync_agy_settings --arg a "$2" '.ctx_action = $a'
+                echo "ctx-limit action: $2."
+                ;;
             *) echo "usage: ctx-limit action <block|warn|cmd>" >&2; exit 1 ;;
         esac ;;
     cmd)
         shift; [ -n "${1:-}" ] || { echo "usage: ctx-limit cmd <shell command>" >&2; exit 1; }
-        mkcfg; printf '%s\n' "$*" > "$cmdf"; echo cmd > "$actf"
+        mkcfg
+        printf '%s\n' "$*" > "$cmdf"
+        echo cmd > "$actf"
+        sync_agy_settings --arg c "$*" '.ctx_cmd = $c | .ctx_action = "cmd"'
         echo "ctx-limit cmd set; action switched to cmd." ;;
     *)  n=$(parse_tokens "$1") || { echo "usage: ctx-limit [<number>[k|m]|on|off|reset|status|action <mode>|cmd <shell>]" >&2; exit 1; }
-        mkcfg; echo "$n" > "$thrf"; echo "ctx-limit ON @ $n tokens (takes effect next prompt)." ;;
+        mkcfg
+        echo "$n" > "$thrf"
+        if [ "$n" -ge 1000 ] 2>/dev/null; then
+            sync_agy_settings --argjson t "$n" '.ctx_enabled = true | .ctx_threshold = $t'
+        else
+            sync_agy_settings '.ctx_enabled = true'
+        fi
+        echo "ctx-limit ON @ $n tokens (takes effect next prompt)." ;;
 esac
