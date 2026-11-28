@@ -8,7 +8,7 @@
 
 export const CLASSES = ['A', 'B', 'C', 'F'] as const
 export const RESERVED = ['D', 'E'] as const
-export const HARNESSES = ['claude', 'omp', 'opencode', 'codex', 'kimi'] as const
+export const HARNESSES = ['claude', 'omp', 'opencode', 'codex', 'kimi', 'agy'] as const
 export const EFFORTS = ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 export const LEVELS = ['-', 'off', 'on', 'low', 'medium', 'high'] as const
 export const PASSES = ['suffix', 'param'] as const

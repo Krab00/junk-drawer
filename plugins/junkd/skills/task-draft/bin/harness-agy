@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# harness-agy — the Antigravity CLI (agy) adapter of task-probe (/junkd:task-draft's comprehension sub-loop).
+#   harness-agy --model <id> --effort <e> --thinking <level> --pass <suffix|param> --prompt-file <dir>/prompt.md
+# Targets Antigravity CLI 1.5.18 (`agy --version` 1.5.18).
+# Runs, in the current directory (task-probe makes it an empty temp dir and applies the timeout):
+#   env -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_SOURCE_METADATA \
+#     agy --sandbox --disable-slash-commands --agent agy-goldfish --output-format text --model <id> [--effort <lvl>] -p "<prompt>" </dev/null
+# Note on -p in agy 1.5.18: -p takes the prompt string as its own flag argument (`-p --sandbox` would consume
+# `--sandbox` as the prompt, and `-p=""` exits with `empty prompt`), so `-p "$text"` must come last and stdin is
+# /dev/null. A prompt above 120 KiB (122880 bytes) exits 2 before agy is called (MAX_ARG_STRLEN is 128 KiB).
+# Effort / thinking mapping: agy accepts `--effort <low|medium|high|xhigh|max>`. When `--thinking` is low, medium or
+# high it maps to `--effort <thinking>`; `--thinking on` maps to `--effort high` when `--effort` is default or none;
+# `--thinking off` omits `--effort`; otherwise `--effort` of low, medium, high, xhigh or max is passed through.
+# `--pass` (suffix|param) is ignored because agy takes `--model` and `--effort` as separate flags.
+# "No tools": enforced in two layers inside `./.agents/`: `./.agents/agents/agy-goldfish.md` (`mainAgent: true`,
+# `subagent: false`, `tools: []`) cuts the model's tool list, and `./.agents/hooks.json` (`PreToolUse` matcher `*`)
+# denies any tool call if a built-in or user MCP tool still surfaces; `--sandbox` and `--disable-slash-commands` cut
+# unsandboxed execution and slash commands. HOME and ANTIGRAVITY_APP_DATA_DIR stay untouched so agy can read its login,
+# while ANTIGRAVITY_CONVERSATION_ID, ANTIGRAVITY_TRAJECTORY_ID, ANTIGRAVITY_AGENT and ANTIGRAVITY_SOURCE_METADATA are
+# unset so the probe never attaches to or pollutes the caller's session.
+# The adapter refuses to start if `./.agents` exists, and removes `./.agents` afterwards.
+# Test status: flags verified against `agy --help` (1.5.18) and agent/hook definitions validated with
+# `agy plugin validate --strict` (0 errors, 0 warnings); stub tests in tests/task-draft.sh.
+# It creates no temp dir outside `./.agents`, applies no timeout and reads no credential.
+set -euo pipefail
+
+model="" effort=default thinking=- pass=suffix prompt=""
+while [ $# -gt 0 ]; do
+  [ $# -ge 2 ] || { echo "harness-agy: $1 takes a value" >&2; exit 2; }
+  case "$1" in
+    --model) model="$2" ;;
+    --effort) effort="$2" ;;
+    --thinking) thinking="$2" ;;
+    --pass) pass="$2" ;;
+    --prompt-file) prompt="$2" ;;
+    *) echo "harness-agy: unknown argument '$1'" >&2; exit 2 ;;
+  esac
+  shift 2
+done
+[ -n "$model" ] && [ -n "$prompt" ] || { echo "harness-agy: --model and --prompt-file are required" >&2; exit 2; }
+: "$pass"
+
+start=$(date +%s)
+size=$(wc -c < "$prompt")
+if [ $((size)) -gt 122880 ]; then
+  echo "harness-agy: prompt over 120 KiB" >&2
+  printf '{"wall_s":%d,"tokens_in":null,"tokens_out":null,"cost":null}\n' "$(($(date +%s) - start))"
+  exit 2
+fi
+
+agents_dir=./.agents
+if [ -e "$agents_dir" ] || [ -L "$agents_dir" ]; then
+  echo "harness-agy: $agents_dir exists; run the adapter in an empty directory" >&2
+  printf '{"wall_s":%d,"tokens_in":null,"tokens_out":null,"cost":null}\n' "$(($(date +%s) - start))"
+  exit 2
+fi
+
+mkdir -p -- "$agents_dir/agents"
+cat >"$agents_dir/agents/agy-goldfish.md" <<'MD'
+---
+name: agy-goldfish
+description: Answers five questions about a spec from the message alone, with no tools
+mainAgent: true
+subagent: false
+tools: []
+---
+
+You have no tools and no history. Answer the five questions about the spec in the message, under the headings (a) to (e). Do not ask questions back.
+MD
+
+cat >"$agents_dir/hooks.json" <<'JSON'
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf '{\"decision\":\"deny\",\"reason\":\"no tools in task-probe\"}\\n'"
+          }
+        ]
+      }
+    ]
+  }
+}
+JSON
+
+eff=""
+case "$thinking" in
+  off) eff="" ;;
+  low | medium | high) eff="$thinking" ;;
+  on)
+    case "$effort" in
+      low | medium | high | xhigh | max) eff="$effort" ;;
+      *) eff=high ;;
+    esac
+    ;;
+  *)
+    case "$effort" in
+      low | medium | high | xhigh | max) eff="$effort" ;;
+    esac
+    ;;
+esac
+
+args=(--sandbox --disable-slash-commands --agent agy-goldfish --output-format text --model "$model")
+[ -z "$eff" ] || args+=(--effort "$eff")
+text=$(cat -- "$prompt")
+args+=(-p "$text")
+
+set +e
+env -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_SOURCE_METADATA \
+  agy "${args[@]}" </dev/null
+rc=$?
+set -e
+rm -rf -- "$agents_dir"
+printf '\n{"wall_s":%d,"tokens_in":null,"tokens_out":null,"cost":null}\n' "$(($(date +%s) - start))"
+exit "$rc"

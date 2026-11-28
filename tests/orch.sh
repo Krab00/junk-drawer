@@ -13,6 +13,9 @@ trap 'rm -rf "$tmp"' EXIT
 # The hook reads the orch_enabled and orch_inject_rules flag files under the config dir: point it at a fresh one so
 # a real ~/.claude/junkd/orch-off or orch-rules-off never decides a test.
 export CLAUDE_CONFIG_DIR="$tmp/cfg"
+unset JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+  ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
+  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA
 
 fail() { echo "orch tests: $*" >&2; exit 1; }
 
@@ -419,6 +422,9 @@ rm -rf "$rcfg"
 stop_event '"s1"' '"j1"' "$tr_dir/plain.jsonl" | PATH="$tmp/nojq-stop" "$stop" || fail "no jq: exited non-zero"
 [ -z "$(records)" ] || fail "no jq: wrote $(records)"
 export CLAUDE_CONFIG_DIR="$tmp/cfg"
+unset JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+  ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
+  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA
 
 # ---------------------------------------------------------------- agents (AC1)
 for agent in implementer verify-coordinator ui-reviewer orch-ops lead-implementer test-planner; do
@@ -973,6 +979,42 @@ if command -v plutil >/dev/null; then
 fi
 export HOME="$HOME_SAVED"
 if "$bin/orch-deps" reap --bogus 2>/dev/null; then fail "reap: unknown flag accepted"; fi
+# orch-deps reap also covers <main>/.worktrees/* and keeps worktrees with live agy / language_server / opencode processes
+g -C "$dp" worktree add -q "$dp/.worktrees/AGY-live" -b task/AGY-live main
+g -C "$dp" push -q origin task/AGY-live
+g -C "$dp" worktree add -q "$dp/.worktrees/AGY-ls" -b task/AGY-ls main
+g -C "$dp" push -q origin task/AGY-ls
+g -C "$dp" worktree add -q "$dp/.worktrees/AGY-done" -b task/AGY-done main
+g -C "$dp" push -q origin task/AGY-done
+printf 'AGY-live 0\nAGY-done 1\n' > "$dp/.worktrees/.orch-slots"
+deps_stubs="$tmp/deps/stubs"
+mkdir -p "$deps_stubs"
+cat > "$deps_stubs/ps" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = -p ]; then exit 1; fi
+cat <<'LIST'
+  701 /usr/local/bin/agy -p implement
+  702 /opt/antigravity/language_server_macos_arm --antigravity
+LIST
+EOF
+cat > "$deps_stubs/lsof" <<EOF
+#!/usr/bin/env bash
+pid=''
+while [ \$# -gt 0 ]; do [ "\$1" = -p ] && pid=\$2; shift; done
+case "\$pid" in
+  701) printf 'p701\nfcwd\nn%s\n' "$dp/.worktrees/AGY-live" ;;
+  702) printf 'p702\nfcwd\nn%s\n' "$dp/.worktrees/AGY-ls/sub" ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$deps_stubs/ps" "$deps_stubs/lsof"
+agy_dry=$(cd "$dp" && PATH="$deps_stubs:$PATH" "$bin/orch-deps" reap)
+rg -qx "keep $dp/\.worktrees/AGY-live: active agy process \(pid 701\)" <<<"$agy_dry" || fail "reap: active agy process not kept: $agy_dry"
+rg -qx "keep $dp/\.worktrees/AGY-ls: active agy process \(pid 702\)" <<<"$agy_dry" || fail "reap: active antigravity language_server not kept: $agy_dry"
+rg -qx "remove $dp/\.worktrees/AGY-done" <<<"$agy_dry" || fail "reap: finished .worktrees/AGY-done not removable: $agy_dry"
+(cd "$dp" && PATH="$deps_stubs:$PATH" "$bin/orch-deps" reap --apply) >/dev/null
+[ -d "$dp/.worktrees/AGY-live" ] && [ -d "$dp/.worktrees/AGY-ls" ] && [ ! -e "$dp/.worktrees/AGY-done" ] || fail "reap --apply: wrong .worktrees state"
+! rg -q '^AGY-done ' "$dp/.worktrees/.orch-slots" && rg -q '^AGY-live 0$' "$dp/.worktrees/.orch-slots" || fail "reap --apply: .orch-slots not cleaned"
 
 # ---------------------------------------------------------------- pr-wait: monitor-pr's watcher (tstack, MIT)
 # A real file in the skill (Codex drops symlinks), linked from skills/junkd/bin; bad input exits 2 before any gh call.

@@ -17,7 +17,9 @@ command -v jq >/dev/null || { echo "orch-status tests: jq is needed"; exit 1; }
 tmp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/cfg" ORCH_STATUS_NO_USAGE=1 ORCH_NOW_MS=1800000000000
-unset ORCH_SESSION ORCH_DASHBOARD_WINDOW_H
+unset ORCH_SESSION ORCH_DASHBOARD_WINDOW_H JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+  ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
+  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA SSH_CONNECTION SSH_TTY
 mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR"
 
 pass=0 fails=0
@@ -371,6 +373,41 @@ err=$(cd "$proj" && PATH="$stub:$PATH" "$inst/dashboard/bin/orch-status" --open 
 expect "$tmp/outi2/status.js" 'S.tasks.length > 0' "no page to copy: status.js written all the same"
 err=$(cd "$proj" && "$inst/dashboard/bin/orch-status" --sample --out "$tmp/outi3" 2>&1 >/dev/null); rc=$?
 [ "$rc" = 1 ] && [[ "$err" == *"status.sample.js"* ]] && [ ! -e "$tmp/outi3/status.js" ]; ok $? "no sample: exit 1, said, nothing written ($err)"
+
+# ---------------------------------------------------------------- Antigravity CLI (agy) isolation, _agents & SSH safety
+agy_app="$tmp/agy-app"
+agy_jd="$agy_app/junk-drawer"
+forbid_claude="$tmp/forbid-claude"
+mkdir -p "$agy_jd/orch/_agents/root-1" "$agy_app/brain/conv-tr/.system_generated/logs"
+printf '{"orch_dashboard_window_h":8}\n' >"$agy_jd/settings.json"
+printf '{"name":"impl-AGY-6","role":"implementer","model":"pro","status":"running","lastCallSec":12,"tokens":42000}\n' >"$agy_jd/orch/_agents/root-1/conv-1.json"
+printf '{"type":"verify-coordinator","tokens":null}\n' >"$agy_jd/orch/_agents/conv-tr.json"
+printf '{"type":"PLANNER_RESPONSE","plannerResponse":{"tokenUsage":{"inputTokens":12000,"cacheReadTokens":3000}}}\n' \
+  >"$agy_app/brain/conv-tr/.system_generated/logs/transcript.jsonl"
+rm -f "$tmp/curl.argv"
+agy_spy="$tmp/agy-spy"
+mkdir -p "$agy_spy"
+printf '#!/bin/sh\necho Darwin\n' >"$agy_spy/uname"
+printf '#!/bin/sh\n: >"%s/keychain.touched"\nexit 0\n' "$tmp" >"$agy_spy/security"
+printf '#!/bin/sh\n: >"%s/curl.touched"\nexit 0\n' "$tmp" >"$agy_spy/curl"
+chmod +x "$agy_spy"/*
+agy_printed=$(cd "$proj" && env -u ORCH_STATUS_NO_USAGE -u CLAUDE_CONFIG_DIR HOME="$tmp/forbid-home" \
+  CLAUDE_CONFIG_DIR="$forbid_claude" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JUNK_DRAWER_RUNTIME=agy \
+  PATH="$agy_spy:$PATH" "$bin" --no-open 2>"$tmp/agy.err"); rc=$?
+ok "$rc" "agy: exit 0 with --no-open"
+[ "$agy_printed" = "$agy_jd/orch/dashboard/$hash/status.js" ] && [ -f "$agy_printed" ]; ok $? "agy: writes under \$JD_DATA/orch/dashboard/<hash>/ ($agy_printed)"
+[ ! -e "$forbid_claude" ] && [ ! -e "$tmp/forbid-home/.claude" ] && [ ! -e "$tmp/keychain.touched" ] && [ ! -e "$tmp/curl.touched" ]; ok $? "agy: never touches ~/.claude, macOS keychain, or Claude OAuth usage"
+[ ! -e "$agy_jd/orch/dashboard/$hash/index.html" ]; ok $? "agy: --no-open writes status.js only"
+expect "$agy_printed" 'S.window.end - S.window.start === 8 * 3600000' "agy: reads orch_dashboard_window_h from \$JD_DATA/settings.json"
+expect "$agy_printed" 'JSON.stringify(S.usage) === "{}"' "agy: usage is {}"
+expect "$agy_printed" 'S.agents.some(a => a.name === "impl-AGY-6" && a.role === "implementer" && a.model === "pro" && a.status === "running" && a.lastCallSec === 12 && a.ctx === "42k")' "agy: reads nested _agents/<rootId>/<convId>.json"
+expect "$agy_printed" 'S.agents.some(a => a.name === "conv-tr" && a.role === "verify-coordinator" && a.ctx === "15k")' "agy: reads flat _agents/<convId>.json and transcript.jsonl token fallback"
+# SSH / headless safety on --open
+rm -f "$tmp/open.log" "$tmp/xdg-open.log"
+ssh_err=$(cd "$proj" && PATH="$stub:$PATH" SSH_CONNECTION="10.0.0.1 5555 10.0.0.2 22" JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$bin" --open --out "$tmp/out-ssh" 2>&1 >/dev/null); rc=$?
+[ "$rc" = 0 ] && [ ! -e "$tmp/open.log" ] && [[ "$ssh_err" == *"$tmp/out-ssh/index.html"* ]]; ok $? "SSH_CONNECTION skips open and prints path ($ssh_err)"
+hl_err=$(cd "$proj" && env -u DISPLAY -u WAYLAND_DISPLAY PATH="$stub:$PATH" STUB_OS=Linux JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$bin" --open --out "$tmp/out-hl" 2>&1 >/dev/null); rc=$?
+[ "$rc" = 0 ] && [ ! -e "$tmp/xdg-open.log" ] && [[ "$hl_err" == *"$tmp/out-hl/index.html"* ]]; ok $? "headless Linux on agy skips xdg-open and prints path ($hl_err)"
 
 # ---------------------------------------------------------------- the layout
 [ -f "$junkd/skills/orch/bin/orch-status" ] && [ ! -L "$junkd/skills/orch/bin/orch-status" ] && [ -x "$junkd/skills/orch/bin/orch-status" ]; ok $? "a real executable in skills/orch/bin"

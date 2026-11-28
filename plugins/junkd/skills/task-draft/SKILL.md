@@ -15,9 +15,10 @@ Unless `egm_answers` is `auto`, never answer a question for the user and never t
 
 ## Hosts
 
-The skill runs on Claude Code, Codex, Kimi Code and OpenCode. It runs in the main loop: it runs the helpers, dispatches the roles, asks the user, and writes nothing itself except through the helpers. The helpers are `task-draft-state`, `task-probe` and `task-from-spec` (`task-probe` runs the harness adapters itself), run with the repository root as the working directory.
+The skill runs on Claude Code, Codex, Kimi Code, OpenCode and Antigravity CLI (`agy`). It runs in the main loop: it runs the helpers, dispatches the roles, asks the user, and writes nothing itself except through the helpers. The helpers are `task-draft-state`, `task-probe` and `task-from-spec` (`task-probe` runs the harness adapters itself, including `./bin/harness-agy`), run with the repository root as the working directory.
 
-- Codex, Kimi Code, OpenCode or any other host that is not Claude Code: the helpers are `./bin/<name>` inside this skill folder (for example `./bin/task-draft-state`). The roles are the files `./roles/task-egm.md`, `./roles/task-elephant.md`, `./roles/task-judge.md` and `./roles/task-goldfish.md`: read the file and inline its text (without the frontmatter) into a generic subagent; with no subagents, follow the role in your own thread. Ask a question as one plain question. The `egm_enabled` gate is skipped (an explicit run), `models=true` only with `JUNKD_EGM_MODELS=1`, and `answers=auto` only with `JUNKD_EGM_ANSWERS=auto`. The final orch command is `$orch <id>` on Codex, `/skill:orch <id>` on Kimi Code and `/orch <id>` on OpenCode.
+- Codex, Kimi Code, OpenCode or any other host that is not Claude Code or Antigravity CLI: the helpers are `./bin/<name>` inside this skill folder (for example `./bin/task-draft-state`). The roles are the files `./roles/task-egm.md`, `./roles/task-elephant.md`, `./roles/task-judge.md` and `./roles/task-goldfish.md`: read the file and inline its text (without the frontmatter) into a generic subagent; with no subagents, follow the role in your own thread. Ask a question as one plain question. The `egm_enabled` gate is skipped (an explicit run), `models=true` only with `JUNKD_EGM_MODELS=1`, and `answers=auto` only with `JUNKD_EGM_ANSWERS=auto`. The final orch command is `$orch <id>` on Codex, `/skill:orch <id>` on Kimi Code and `/orch <id>` on OpenCode.
+- Antigravity CLI (`agy`): the helpers are `./bin/<name>` inside this skill folder (`./bin/task-draft-state`, `./bin/task-probe`, `./bin/task-from-spec`, and `./bin/harness-agy`). Dispatch roles via `invoke_subagent` (`TypeName: "task-egm"`, `"task-elephant"`, `"task-judge"`, `"task-goldfish"` when installed by `bin/agy-plugin.sh`, else `TypeName: "self"` with `./roles/` inlined) and continue a waiting `task-egm` or `task-elephant` role via `send_message(Recipient="<conversationId>", Message="...")`. Ask multiple-choice questions with the native `ask_question` tool (`is_multi_select: false`, first option prefixed with `(Recommended) `; ask `(free text)` blocks in plain text). `task-draft-state` reads `egm_enabled`, `egm_models` and `egm_answers` from `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/junk-drawer/settings.json` (set via `junkd-cfg`, with `JUNKD_EGM_MODELS=1` / `JUNKD_EGM_ANSWERS=auto` env overrides) and the ladder from `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/junk-drawer/egm/models.json`. The final orch command is `/orch <id>`.
 - Claude Code: the helpers are `${CLAUDE_PLUGIN_ROOT}/bin/<name>`. The roles are the agent types `junkd:task-egm`, `junkd:task-elephant`, `junkd:task-judge` and `junkd:task-goldfish`, dispatched with the Agent tool (no `model`, except the goldfish's). Ask a question with AskUserQuestion and continue a role with SendMessage. Never call an EGM skill through the Skill tool: EGM's skills refuse it, and `junkd:task-egm` reads them from disk. The final orch command is `/junkd:orch <id>`.
 
 Never read, print or pass a credential file (for example `~/.config/<tool>/token`); `task-probe` inlines only tracked, non-ignored repo files and never one whose name looks like a secret.
@@ -66,7 +67,9 @@ question per reply. The main loop handles a reply that ends with
         `Other` itself.
 
     A `(free text)` block has no options: ask it as one plain question after
-    the AskUserQuestion calls. On a host without AskUserQuestion, ask the
+    the AskUserQuestion calls. On Antigravity CLI (`agy`), use `ask_question`
+    for option blocks (`is_multi_select: false`, first option prefixed with
+    `(Recommended) `) and plain text for `(free text)` blocks. On a host without AskUserQuestion or `ask_question`, ask the
     same questions in the same order, one plain question per block, with
     its options listed and the first one marked `(Recommended)`.
     The answer to a question is the OPTIONS entry of the picked label
@@ -81,9 +84,9 @@ question per reply. The main loop handles a reply that ends with
     (it appends them to `.orch/decisions.md`; never for the skill's own step
     4 question). Give the helper plain arguments only: the orch guard refuses
     a pipe or a `<` into it.
-    Then send one SendMessage to the same role, one line
+    Then send one SendMessage (or `send_message` on Antigravity CLI) to the same role, one line
     per question, `A<n>: <answer>`, in block order. On a host without
-    SendMessage, dispatch a fresh role of the same kind with the answers in
+    SendMessage or `send_message`, dispatch a fresh role of the same kind with the answers in
     its `answers:` lines.
 *   With `--unattended`: write the blocks to `<out>/blocks.md` with the
     Write tool and run
@@ -193,8 +196,8 @@ All the paths below are relative to the repo root. `<out>` is `.orch/taskdraft/<
 1.  **Gate.**
     *   Run `task-draft-state settings`. It prints four lines,
         `enabled=<bool>`, `models=<bool>`, `answers=<manual|auto>` and
-        `host=<claude|codex|kimi|opencode>`. Keep `answers` as `<mode>`
-        (on another host it is `auto` only with `JUNKD_EGM_ANSWERS=auto`).
+        `host=<claude|codex|kimi|opencode|agy>`. Keep `answers` as `<mode>`
+        (on `agy` it comes from `settings.json` or `JUNKD_EGM_ANSWERS=auto`; on another non-Claude host it is `auto` only with `JUNKD_EGM_ANSWERS=auto`).
         With `host=claude` and `enabled=false`, print
         `task-draft is off: turn on egm_enabled in the /junkd pane (Settings, egm) or /config`
         and stop. With any other host the `enabled` gate is skipped: the
@@ -286,7 +289,7 @@ All the paths below are relative to the repo root. `<out>` is `.orch/taskdraft/<
         ladder.
     *   Dispatch one `junkd:task-elephant` with the lines `id: <id>`,
         `spec: <spec>`, `out: <out>`, `ladder:` followed by the ladder lines,
-        `host: <claude|codex|kimi|opencode>`, `source: <task source or adhoc>`,
+        `host: <claude|codex|kimi|opencode|agy>`, `source: <task source or adhoc>`,
         `egm_answers: <mode>` and `answers: none` (on resume with role `task-elephant`, `answers:`
         followed by the `<answers>` lines). A reply that ends with
         `WAITING <N>` is handled as in "Questions".
@@ -311,8 +314,8 @@ All the paths below are relative to the repo root. `<out>` is `.orch/taskdraft/<
     with one line per task file,
     `task-draft <id>: <understood N/M on class X | EGM only> -> <task file>`,
     then one line naming the orch command of the host: `/junkd:orch <id>`
-    (Claude Code), `$orch <id>` (Codex), `/skill:orch <id>` (Kimi Code), or
-    `/orch <id>` (OpenCode).
+    (Claude Code), `$orch <id>` (Codex), `/skill:orch <id>` (Kimi Code),
+    `/orch <id>` (OpenCode), or `/orch <id>` (Antigravity CLI).
 6.  **Auto answers.** Under `auto`, when any answer was taken without the
     user (the roles' `ANSWER:` blocks and the step 4 `skip non-local`), the closing
     reply goes on, after the lines of step 5 or after the line of any stop

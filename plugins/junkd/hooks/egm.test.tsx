@@ -55,7 +55,7 @@ test('parseEntry: every row of the validation table, in order, as the note text 
     ['{"class":"a","id":"x","harness":"omp"}', 'JSON: class musi być A, B, C albo F, jest "a"'],
     ['{"class":5,"id":"x","harness":"omp"}', 'JSON: class musi być A, B, C albo F, jest 5'],
     ['{"class":"A","id":7,"harness":"omp"}', 'JSON: id musi być tekstem'],
-    ['{"class":"A","id":"x","harness":"ollama"}', 'JSON: harness spoza listy: claude, omp, opencode, codex, kimi'],
+    ['{"class":"A","id":"x","harness":"ollama"}', 'JSON: harness spoza listy: claude, omp, opencode, codex, kimi, agy'],
     ['{"class":"A","id":"x","harness":"omp","effort":"huge"}', 'JSON: effort spoza listy: default, none, low, medium, high, xhigh, max'],
     ['{"class":"A","id":"x","harness":"omp","effort":null}', 'JSON: effort spoza listy: default, none, low, medium, high, xhigh, max'],
     ['{"class":"A","id":"x","harness":"omp","thinking":"adaptive"}', 'JSON: thinking.level spoza listy: -, off, on, low, medium, high'],
@@ -123,7 +123,7 @@ test('the list cells: thinking - is a dash, off itself, a level with (:level) or
   expect(effortLabel(e('A', 'x', { effort: 'max' }))).toBe('max')
   for (const on of [true, 'true', 'on']) expect(coerce(on), String(on)).toBe(true)
   for (const off of [false, 'false', 'off', 'yes', 1, undefined, null, 'TRUE']) expect(coerce(off), String(off)).toBe(false)
-  expect([CLASSES, HARNESSES, EFFORTS, LEVELS, PASSES].map(l => l.join(' '))).toEqual(['A B C F', 'claude omp opencode codex kimi', 'default none low medium high xhigh max', '- off on low medium high', 'suffix param'])
+  expect([CLASSES, HARNESSES, EFFORTS, LEVELS, PASSES].map(l => l.join(' '))).toEqual(['A B C F', 'claude omp opencode codex kimi agy', 'default none low medium high xhigh max', '- off on low medium high', 'suffix param'])
 })
 
 // the module --------------------------------------------------------------------------------------------------------
@@ -744,7 +744,7 @@ test('add via JSON: class D is refused with ✗ JSON: class D to rezerwa, użyj 
     ['{"class":"E","id":"x","harness":"omp"}', '✗ JSON: class E to rezerwa, użyj A, B, C albo F'],
     ['{"class":"Z","id":"x","harness":"omp"}', '✗ JSON: class musi być A, B, C albo F, jest "Z"'],
     ['{"class":"A","id":3,"harness":"omp"}', '✗ JSON: id musi być tekstem'],
-    ['{"class":"A","id":"x","harness":"vim"}', '✗ JSON: harness spoza listy: claude, omp, opencode, codex, kimi'],
+    ['{"class":"A","id":"x","harness":"vim"}', '✗ JSON: harness spoza listy: claude, omp, opencode, codex, kimi, agy'],
     ['{"class":"A","id":"x","harness":"omp","effort":"ultra"}', '✗ JSON: effort spoza listy: default, none, low, medium, high, xhigh, max'],
     ['{"class":"A","id":"x","harness":"omp","thinking":"adaptive"}', '✗ JSON: thinking.level spoza listy: -, off, on, low, medium, high'],
     ['{"class":"A","id":"x","harness":"omp","thinking":{"level":"on","pass":"header"}}', '✗ JSON: thinking.pass musi być suffix albo param'],

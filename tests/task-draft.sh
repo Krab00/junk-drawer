@@ -45,7 +45,7 @@ fmode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 
 # ---------------------------------------------------------------- syntax
 case_ "syntax"
-for f in task-draft-state harness-omp harness-opencode harness-codex harness-kimi; do
+for f in task-draft-state harness-omp harness-opencode harness-codex harness-kimi harness-agy; do
     bash -n "$skill/bin/$f" || fail "bash -n $f"
     [ "$(head -1 "$skill/bin/$f")" = '#!/usr/bin/env bash' ] || fail "$f is not a bash script"
     grep -qx 'set -euo pipefail' "$skill/bin/$f" || fail "$f lacks set -euo pipefail"
@@ -57,16 +57,17 @@ done
 
 # ---------------------------------------------------------------- bin links
 case_ "bin links"
-for n in task-draft-state task-probe task-from-spec harness-omp harness-opencode harness-codex harness-kimi; do
+for n in task-draft-state task-probe task-from-spec harness-omp harness-opencode harness-codex harness-kimi harness-agy; do
     real="$skill/bin/$n"
     [ -f "$real" ] && [ ! -L "$real" ] && [ -x "$real" ] || fail "skills/task-draft/bin/$n is not a real executable"
     [ -L "$plugin/skills/junkd/bin/$n" ] && [ "$(readlink "$plugin/skills/junkd/bin/$n")" = "../../task-draft/bin/$n" ] ||
         fail "skills/junkd/bin/$n is not a link to ../../task-draft/bin/$n"
     [ "$plugin/bin/$n" -ef "$real" ] || fail "bin/$n does not reach skills/task-draft/bin/$n"
 done
-for n in harness-omp harness-opencode harness-codex harness-kimi; do
-    # the mode git records (100755); on disk only the executable bits, since a checkout's mode follows the umask
-    [ "$(git -C "$root" ls-files -s -- "plugins/junkd/skills/task-draft/bin/$n" | cut -d' ' -f1)" = 100755 ] || fail "$n is not tracked as mode 100755"
+for n in harness-omp harness-opencode harness-codex harness-kimi harness-agy; do
+    # the mode git records (100755 when tracked); on disk only the executable bits, since a checkout's mode follows the umask
+    idx_mode=$(git -C "$root" ls-files -s -- "plugins/junkd/skills/task-draft/bin/$n" | cut -d' ' -f1)
+    [ -z "$idx_mode" ] || [ "$idx_mode" = 100755 ] || fail "$n is not tracked as mode 100755"
     [ $(( 8#$(fmode "$skill/bin/$n") & 8#111 )) = $(( 8#111 )) ] || fail "$n is not executable by user, group and other"
     grep -q '^# Test status: ' "$skill/bin/$n" && grep -q '"No tools": ' "$skill/bin/$n" || fail "$n's header lacks its test or no-tools status"
 done
@@ -113,7 +114,7 @@ skill_md="$skill/SKILL.md"
 grep -qxF 'allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/task-draft-state:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/task-probe:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/task-from-spec:*), Agent, Read, Write, AskUserQuestion, SendMessage' "$skill_md" ||
     fail "SKILL.md allowed-tools line"
 grep -qxF 'argument-hint: "<task-id> [input] [--unattended]"' "$skill_md" || fail "SKILL.md argument-hint"
-for host in 'Claude Code' 'Codex' 'Kimi Code' 'OpenCode'; do grep -qF "$host" "$skill_md" || fail "SKILL.md does not name $host"; done
+for host in 'Claude Code' 'Codex' 'Kimi Code' 'OpenCode' 'Antigravity CLI'; do grep -qF "$host" "$skill_md" || fail "SKILL.md does not name $host"; done
 if grep -qF '../' "$skill_md"; then fail "SKILL.md contains ../"; fi
 if grep -qE 'taskdraft_|--worker-model|rung' "$skill_md"; then fail "SKILL.md keeps the removed wording"; fi
 grep -qF 'Unless `egm_answers` is `auto`, never answer a question for the user and never take a default. Only the decisions register answers a question without the user: the spec'"'"'s `## Decisions`, then `.orch/decisions.md`.' "$skill_md" ||
@@ -219,11 +220,20 @@ case_ "settings other host"
 [ "$(JUNK_DRAWER_RUNTIME=kimi CODEX_THREAD_ID=x "$state" settings | tail -1)" = 'host=kimi' ] || fail "JUNK_DRAWER_RUNTIME does not win over CODEX_THREAD_ID"
 [ "$(CODEX_THREAD_ID=x KIMI_PLUGIN_ROOT=x "$state" settings | tail -1)" = 'host=codex' ] || fail "CODEX_THREAD_ID does not win over KIMI_PLUGIN_ROOT"
 [ "$(JUNK_DRAWER_RUNTIME=codex "$state" settings --host claude | tail -1)" = 'host=claude' ] || fail "--host does not win over JUNK_DRAWER_RUNTIME"
+[ "$(ANTIGRAVITY_AGENT=1 OPENCODE=1 "$state" settings | tail -1)" = 'host=agy' ] || fail "ANTIGRAVITY_AGENT does not win over OPENCODE"
+[ "$(PLUGIN_DATA="$tmp/pd" "$state" settings | tail -1)" = 'host=agy' ] || fail "PLUGIN_DATA is not agy"
+agy_data="$tmp/agy-data"
+mkdir -p "$agy_data/egm"
+printf '{"egm_enabled":true,"egm_models":true,"egm_answers":"auto"}\n' > "$agy_data/settings.json"
+[ "$(JD_DATA="$agy_data" "$state" settings --host agy)" = $'enabled=true\nmodels=true\nanswers=auto\nhost=agy' ] || fail "agy settings from JD_DATA/settings.json"
+printf '{"egm_enabled":false,"egm_models":true}\n' > "$agy_data/settings.json"
+[ "$(JD_DATA="$agy_data" "$state" settings --host agy)" = $'enabled=false\nmodels=false\nanswers=manual\nhost=agy' ] || fail "agy egm_models without egm_enabled"
+[ "$(JD_DATA="$agy_data" JUNKD_EGM_MODELS=1 JUNKD_EGM_ANSWERS=AUTO "$state" settings --host agy)" = $'enabled=false\nmodels=true\nanswers=auto\nhost=agy' ] || fail "agy JUNKD_EGM_* env overrides"
 case_ "unknown host"
 run "$state" settings --host nope
-[ "$rc" = 2 ] && [ -z "$out" ] && [ "$err" = "task-draft-state: unknown host 'nope' (claude, codex, kimi or opencode)" ] || fail "settings --host nope: $rc $out $err"
+[ "$rc" = 2 ] && [ -z "$out" ] && [ "$err" = "task-draft-state: unknown host 'nope' (claude, codex, kimi, opencode or agy)" ] || fail "settings --host nope: $rc $out $err"
 run env JUNK_DRAWER_RUNTIME=vim "$state" egm
-[ "$rc" = 2 ] && [ "$err" = "task-draft-state: unknown host 'vim' (claude, codex, kimi or opencode)" ] || fail "egm with JUNK_DRAWER_RUNTIME=vim: $rc $err"
+[ "$rc" = 2 ] && [ "$err" = "task-draft-state: unknown host 'vim' (claude, codex, kimi, opencode or agy)" ] || fail "egm with JUNK_DRAWER_RUNTIME=vim: $rc $err"
 run "$state" settings --bogus
 [ "$rc" = 2 ] || fail "settings --bogus exited $rc"
 run "$state" nonsense
@@ -272,6 +282,10 @@ expect_hint claude 'egm is not installed: claude plugin marketplace add google/e
 expect_hint codex 'egm is not installed: codex plugin marketplace add google/elephant-goldfish-model && codex plugin add egm@egm, then set EGM_ROOT to the folder that holds skills/egm-draft/SKILL.md'
 expect_hint kimi 'junkd: egm has no Kimi package; set EGM_ROOT to an EGM checkout (git clone https://github.com/google/elephant-goldfish-model)'
 expect_hint opencode 'junkd: egm has no OpenCode package; set EGM_ROOT to an EGM checkout (git clone https://github.com/google/elephant-goldfish-model)'
+expect_hint agy 'egm is not installed: agy plugin install https://github.com/google/elephant-goldfish-model (or git clone it and set EGM_ROOT to the folder that holds skills/egm-draft/SKILL.md)'
+fake_egm "$tmp/agy-plugins/egm"
+run env AGY_PLUGINS_DIR="$tmp/agy-plugins" "$state" egm --host agy
+[ "$rc" = 0 ] && [ "$out" = $'egm: installed\nroot='"$tmp/agy-plugins/egm" ] || fail "egm installed in AGY_PLUGINS_DIR: $rc $out"
 run env OPENCODE_PID=3 "$state" egm
 [ "$out" = 'junkd: egm has no OpenCode package; set EGM_ROOT to an EGM checkout (git clone https://github.com/google/elephant-goldfish-model)' ] || fail "egm hint from the env host"
 
@@ -323,6 +337,10 @@ printf '[{' > "$models"
 run "$state" models
 [ "$rc" = 1 ] && [[ "$err" == 'task-draft-state: models.json: does not parse ('* ]] || fail "models with broken JSON: $rc $err"
 rm -f "$models"
+printf '[{"class":"A","id":"flash-lite","harness":"agy"},{"class":"C","id":"pro","harness":"agy"}]\n' > "$agy_data/egm/models.json"
+run env JD_DATA="$agy_data" "$state" models --host agy
+[ "$rc" = 0 ] && [ "$out" = $'{"class":"A","id":"flash-lite","harness":"agy"}\n{"class":"C","id":"pro","harness":"agy"}' ] || fail "agy models from JD_DATA/egm/models.json: $rc $out $err"
+rm -f "$agy_data/egm/models.json"
 
 # ---------------------------------------------------------------- a fixture repo with a spec
 repo="$tmp/repo"
@@ -419,6 +437,8 @@ for a in "$@"; do
   if [ "$prev" = --agent-file ]; then
     cp "$a" "$STUB_LOG/$name.agent"
     mkdir -p "$STUB_LOG/$name.agentdir" && cp -R "${a%/*}/." "$STUB_LOG/$name.agentdir/"
+  elif [ "$prev" = --agent ] && [ -d ./.agents ]; then
+    mkdir -p "$STUB_LOG/$name.agents" && cp -R ./.agents/. "$STUB_LOG/$name.agents/"
   fi
   prev="$a"
 done
@@ -436,10 +456,10 @@ echo "### (a) What I change"
 echo "- AC1 from $name"
 STUB
 chmod +x "$stub/fake-cli"
-for n in omp opencode codex kimi; do ln -s fake-cli "$stub/$n"; done
+for n in omp opencode codex kimi agy; do ln -s fake-cli "$stub/$n"; done
 safe_path="$stub:$minbin"
 nocli_path="$minbin"
-for n in omp opencode codex kimi; do
+for n in omp opencode codex kimi agy; do
     [ -z "$(PATH="$nocli_path" command -v "$n" 2>/dev/null)" ] || fail "fixture: the bare PATH still has $n"
     [ "$(PATH="$safe_path" command -v "$n")" = "$stub/$n" ] || fail "fixture: the stub $n does not come first"
 done
@@ -569,7 +589,7 @@ bad_entry '{"class":"D","id":"x","harness":"omp"}' 'JSON: class D to rezerwa, u�
 bad_entry '{"class":"E","id":"x","harness":"omp"}' 'JSON: class E to rezerwa, użyj A, B, C albo F'
 bad_entry '{"class":"Z","id":"x","harness":"omp"}' 'JSON: class musi być A, B, C albo F, jest "Z"'
 bad_entry '{"class":"A","id":5,"harness":"omp"}' 'JSON: id musi być tekstem'
-bad_entry '{"class":"A","id":"x","harness":"vim"}' 'JSON: harness spoza listy: claude, omp, opencode, codex, kimi'
+bad_entry '{"class":"A","id":"x","harness":"vim"}' 'JSON: harness spoza listy: claude, omp, opencode, codex, kimi, agy'
 bad_entry '{"class":"A","id":"x","harness":"omp","effort":"huge"}' 'JSON: effort spoza listy: default, none, low, medium, high, xhigh, max'
 bad_entry '{"class":"A","id":"x","harness":"omp","thinking":{"level":"max"}}' 'JSON: thinking.level spoza listy: -, off, on, low, medium, high'
 bad_entry '{"class":"A","id":"x","harness":"omp","thinking":"max"}' 'JSON: thinking.level spoza listy: -, off, on, low, medium, high'
@@ -984,6 +1004,45 @@ adapter kimi default - suffix
 [ "$rc" = 2 ] && [ "$err" = 'harness-kimi: ./kimi-skills exists; run the adapter in an empty directory' ] && [ ! -e "$STUB_LOG/kimi.argv" ] &&
     [ "$(cat "$adir/kimi-skills/SKILL.md")" = mine ] && [ ! -e "$adir/kimi-goldfish.md" ] || fail "kimi with an existing kimi-skills dir: $rc $err"
 rm -rf "${adir:?}/kimi-skills"
+case_ "agy mapping and no tools"
+adapter agy default on suffix < "$adir/prompt.md"
+[ "$rc" = 0 ] && json_last || fail "agy adapter: $rc $out $err"
+[ "$(cat "$STUB_LOG/agy.argv")" = $'--sandbox\n--disable-slash-commands\n--agent\nagy-goldfish\n--output-format\ntext\n--model\nthe-model\n--effort\nhigh\n-p\nthe prompt' ] ||
+    fail "agy argv (thinking on -> effort high, -p last): $(cat "$STUB_LOG/agy.argv")"
+[ -f "$STUB_LOG/agy.stdin" ] && [ ! -s "$STUB_LOG/agy.stdin" ] || fail "agy got stdin: $(cat "$STUB_LOG/agy.stdin")"
+[ ! -e "$adir/.agents" ] || fail "agy left .agents behind"
+[ -f "$STUB_LOG/agy.agents/agents/agy-goldfish.md" ] && [ -f "$STUB_LOG/agy.agents/hooks.json" ] || fail "agy did not write .agents/agents/agy-goldfish.md and .agents/hooks.json"
+grep -qx 'tools: \[\]' "$STUB_LOG/agy.agents/agents/agy-goldfish.md" && grep -qx 'mainAgent: true' "$STUB_LOG/agy.agents/agents/agy-goldfish.md" &&
+    grep -qx 'subagent: false' "$STUB_LOG/agy.agents/agents/agy-goldfish.md" || fail "agy agent frontmatter"
+jq -e '.hooks.PreToolUse[0].matcher == "*" and (.hooks.PreToolUse[0].hooks[0].command | contains("\"decision\":\"deny\""))' "$STUB_LOG/agy.agents/hooks.json" >/dev/null ||
+    fail "agy PreToolUse deny hook"
+adapter agy xhigh off suffix
+argv_lacks agy '--effort' || fail "agy thinking off did not omit --effort"
+adapter agy max - suffix
+[ "$(grep -A1 -x -- '--effort' "$STUB_LOG/agy.argv" | tail -1)" = max ] || fail "agy effort max"
+adapter agy xhigh low param
+[ "$(grep -A1 -x -- '--effort' "$STUB_LOG/agy.argv" | tail -1)" = low ] || fail "agy thinking low did not override effort"
+# session env vars are scrubbed while HOME and ANTIGRAVITY_APP_DATA_DIR stay
+clear_log
+run at "$adir" env PATH="$safe_path" ANTIGRAVITY_CONVERSATION_ID=leak ANTIGRAVITY_TRAJECTORY_ID=leak ANTIGRAVITY_AGENT=1 ANTIGRAVITY_SOURCE_METADATA=leak \
+    ANTIGRAVITY_APP_DATA_DIR="$tmp/agy-keep" "$skill/bin/harness-agy" --model pro --prompt-file prompt.md
+[ "$rc" = 0 ] || fail "agy env scrub run: $rc $err"
+if grep -E '^ANTIGRAVITY_(CONVERSATION_ID|TRAJECTORY_ID|AGENT|SOURCE_METADATA)=' "$STUB_LOG/agy.env"; then fail "agy leaked session env vars"; fi
+grep -qx "ANTIGRAVITY_APP_DATA_DIR=$tmp/agy-keep" "$STUB_LOG/agy.env" && grep -qx "HOME=$HOME" "$STUB_LOG/agy.env" || fail "agy dropped HOME or ANTIGRAVITY_APP_DATA_DIR"
+# existing .agents refused; 120 KiB cap enforced; task-probe end-to-end works
+mkdir "$adir/.agents" && printf 'keep\n' > "$adir/.agents/mine"
+adapter agy default - suffix
+[ "$rc" = 2 ] && [ "$err" = 'harness-agy: ./.agents exists; run the adapter in an empty directory' ] && [ ! -e "$STUB_LOG/agy.argv" ] &&
+    [ "$(cat "$adir/.agents/mine")" = keep ] && json_last || fail "agy with existing .agents: $rc $err"
+rm -rf "${adir:?}/.agents"
+head -c 122881 /dev/zero | tr '\0' 'a' > "$adir/prompt.md"
+adapter agy default - suffix
+[ "$rc" = 2 ] && [ "$err" = 'harness-agy: prompt over 120 KiB' ] && [ ! -e "$STUB_LOG/agy.argv" ] && json_last || fail "agy over 120 KiB: $rc $err"
+printf 'the prompt\n' > "$adir/prompt.md"
+clear_log
+run probe -- "$spec" --entry '{"class":"B","id":"flash","harness":"agy","effort":"medium"}' --round 1 --out "$out_dir"
+[ "$rc" = 0 ] && [ "$out" = "$out_dir/probe-r1-B-flash.md" ] && [ "$(cat "$out_dir/probe-r1-B-flash.md")" = $'### (a) What I change\n- AC1 from agy' ] ||
+    fail "probe with harness agy: $rc $out $err"
 case_ "adapter arguments"
 run at "$adir" env PATH="$safe_path" "$skill/bin/harness-omp" --model m
 [ "$rc" = 2 ] || fail "an adapter with no --prompt-file exited $rc"

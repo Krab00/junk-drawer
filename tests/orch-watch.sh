@@ -25,6 +25,9 @@ wt="$repo/.worktrees"
 # The records of session s1 as orch-agent-stop.sh writes them; the times by touch (OLD = 2020, an hour of idle and
 # more; the rest now).
 export CLAUDE_CONFIG_DIR="$tmp/cfg"
+unset JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+  ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
+  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA
 recs="$CLAUDE_CONFIG_DIR/junkd/orch/_agents/s1"
 mkdir -p "$recs"
 rec() { printf '%s\n' "$2" >"$recs/$1.json"; [ -z "${3:-}" ] || touch -t "$3" "$recs/$1.json"; }
@@ -350,5 +353,57 @@ mkdir -p "$nojq"
 ln -s "$(command -v dirname)" "$nojq/dirname"
 out=$(cd "$repo" && PATH="$nojq" "$(command -v bash)" "$watch" --once) || fail "no jq exited non-zero"
 [ "$out" = 'orch-watch: needs jq (brew install jq, apt install jq); nothing checked' ] || fail "no jq: $out"
+
+# Antigravity CLI (agy): $JD_DATA isolation, agy/opencode/language_server process matching, AGY-<n> task ids, and ConversationService enrichment
+agy_app="$tmp/agy-app"
+agy_jd="$agy_app/junk-drawer"
+mkdir -p "$agy_jd/orch/_agents/root-conv"
+printf '{"orch_idle_stop_minutes":6}\n' >"$agy_jd/settings.json"
+printf -- '---\nid: AGY-1\nstatus: in_progress\n---\n' >"$repo/.orch/tasks/AGY-1.md"
+printf -- '---\nid: AGY-2\nstatus: done\n---\n' >"$repo/.orch/tasks/AGY-2.md"
+printf '{"role":"implementer","tokens":2000}\n' >"$agy_jd/orch/_agents/root-conv/impl-AGY-1.json"
+printf '{"type":"implementer","tokens":1500}\n' >"$agy_jd/orch/_agents/root-conv/impl-AGY-2.json"
+touch -t "$OLD" "$agy_jd/orch/_agents/root-conv/impl-AGY-2.json"
+cat >"$stubs/ps" <<'EOF'
+#!/usr/bin/env bash
+cat <<'LIST'
+  501 /usr/local/bin/agy -p work
+  502 /Applications/Antigravity/language_server_macos_arm --antigravity --port 9999
+  503 opencode run
+LIST
+EOF
+cat >"$stubs/lsof" <<EOF
+#!/usr/bin/env bash
+pid=''
+while [ \$# -gt 0 ]; do [ "\$1" = -p ] && pid=\$2; shift; done
+case "\$pid" in
+  501) d="$wt/AGY-1" ;;
+  502) d="$wt/AGY-2" ;;
+  503) d="$wt/AGY-3" ;;
+  *) exit 1 ;;
+esac
+printf 'p%s\nfcwd\nn%s\n' "\$pid" "\$d"
+EOF
+cat >"$stubs/curl" <<'EOF'
+#!/usr/bin/env bash
+[ "${STUB_LS_OFFLINE:-}" = 1 ] && exit 7
+printf '{"conversations":[{"conversationId":"child-run","title":"verify-AGY-1","state":{"runState":"RUN_STATE_RUNNING"}},{"conversationId":"child-idle","title":"helper-AGY-1","state":{"runState":"RUN_STATE_IDLE"}}]}\n'
+EOF
+chmod +x "$stubs/ps" "$stubs/lsof" "$stubs/curl"
+out=$(cd "$repo" && CLAUDE_CONFIG_DIR="$tmp/forbid-claude" ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
+  ANTIGRAVITY_CONVERSATION_ID=root-conv ANTIGRAVITY_LS_ADDRESS=127.0.0.1:9999 JUNK_DRAWER_RUNTIME=agy \
+  "$watch" --once) || fail "agy orch-watch exited non-zero"
+[ ! -e "$tmp/forbid-claude" ] || fail "agy orch-watch touched CLAUDE_CONFIG_DIR"
+head -n1 <<<"$out" | grep -qF 'orch-watch · session root-conv · idle stop after 6 min' || fail "agy header: $(head -n1 <<<"$out")"
+row impl-AGY-1 | grep -qE '^impl-AGY-1\|implementer\|idle \(pid 501\)\|[0-9]+m\|kept \(AGY-1 in progress\)$' || fail "agy impl-AGY-1: $(row impl-AGY-1)"
+row impl-AGY-2 | grep -qE '^impl-AGY-2\|implementer\|idle \(pid 502\)\|[0-9]+m\|stop, report only \(AGY-2 is done\)$' || fail "agy impl-AGY-2 (language_server): $(row impl-AGY-2)"
+row 'opencode:503' | grep -qE '^opencode:503 \(AGY-3\)\|-\|running\|-\|ok$' || fail "agy opencode:503: $(row 'opencode:503')"
+row verify-AGY-1 | grep -qE '^verify-AGY-1\|subagent\|running\|-\|ok$' || fail "agy ConversationService running child: $out"
+[ "$(tail -n1 <<<"$out")" = '1 finished' ] || fail "agy ConversationService idle child counted in footer: $(tail -n1 <<<"$out")"
+# Offline ConversationService fails open cleanly
+out_off=$(cd "$repo" && STUB_LS_OFFLINE=1 ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
+  ANTIGRAVITY_CONVERSATION_ID=root-conv ANTIGRAVITY_LS_ADDRESS=127.0.0.1:9999 JUNK_DRAWER_RUNTIME=agy \
+  "$watch" --once) || fail "agy offline ConversationService failed"
+grep -q '^impl-AGY-1 ' <<<"$out_off" && ! grep -q '^verify-AGY-1 ' <<<"$out_off" || fail "agy offline fallback: $out_off"
 
 echo "orch-watch tests: ok"
