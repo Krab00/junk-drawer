@@ -19,7 +19,8 @@ tmp=$(cd "$(mktemp -d)" && pwd -P) # the physical path: a TMPDIR ending in `/` g
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/cfg"
 # A caller's agent id would make setup.sh exit before it reads anything; an EGM_ROOT would make egm look installed.
-unset CLAUDE_AGENT_ID EGM_ROOT JUNK_DRAWER_RUNTIME
+unset CLAUDE_AGENT_ID EGM_ROOT JUNK_DRAWER_RUNTIME \
+    ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA
 mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR"
 
 fail() { echo "egm-dep tests: $*" >&2; exit 1; }

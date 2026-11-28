@@ -25,6 +25,9 @@ wt="$repo/.worktrees"
 # The records of session s1 as orch-agent-stop.sh writes them; the times by touch (OLD = 2020, an hour of idle and
 # more; the rest now).
 export CLAUDE_CONFIG_DIR="$tmp/cfg"
+unset JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+  ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
+  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA
 recs="$CLAUDE_CONFIG_DIR/junkd/orch/_agents/s1"
 mkdir -p "$recs"
 rec() { printf '%s\n' "$2" >"$recs/$1.json"; [ -z "${3:-}" ] || touch -t "$3" "$recs/$1.json"; }
@@ -350,5 +353,114 @@ mkdir -p "$nojq"
 ln -s "$(command -v dirname)" "$nojq/dirname"
 out=$(cd "$repo" && PATH="$nojq" "$(command -v bash)" "$watch" --once) || fail "no jq exited non-zero"
 [ "$out" = 'orch-watch: needs jq (brew install jq, apt install jq); nothing checked' ] || fail "no jq: $out"
+
+# Antigravity CLI (agy): $JD_DATA isolation, agy/opencode/language_server process matching, AGY-<n> task ids, and ConversationService enrichment
+agy_app="$tmp/agy-app"
+agy_jd="$agy_app/junk-drawer"
+mkdir -p "$agy_jd/orch/_agents/root-conv"
+printf '{"orch_idle_stop_minutes":6}\n' >"$agy_jd/settings.json"
+printf -- '---\nid: AGY-1\nstatus: in_progress\n---\n' >"$repo/.orch/tasks/AGY-1.md"
+printf -- '---\nid: AGY-2\nstatus: done\n---\n' >"$repo/.orch/tasks/AGY-2.md"
+printf '{"role":"implementer","tokens":2000}\n' >"$agy_jd/orch/_agents/root-conv/impl-AGY-1.json"
+printf '{"type":"implementer","tokens":1500}\n' >"$agy_jd/orch/_agents/root-conv/impl-AGY-2.json"
+touch -t "$OLD" "$agy_jd/orch/_agents/root-conv/impl-AGY-2.json"
+cat >"$stubs/ps" <<'EOF'
+#!/usr/bin/env bash
+cat <<'LIST'
+  501 /usr/local/bin/agy -p work
+  502 /Applications/Antigravity/language_server_macos_arm --antigravity --port 9999
+  503 opencode run
+LIST
+EOF
+cat >"$stubs/lsof" <<EOF
+#!/usr/bin/env bash
+pid=''
+while [ \$# -gt 0 ]; do [ "\$1" = -p ] && pid=\$2; shift; done
+case "\$pid" in
+  501) d="$wt/AGY-1" ;;
+  502) d="$wt/AGY-2" ;;
+  503) d="$wt/AGY-3" ;;
+  *) exit 1 ;;
+esac
+printf 'p%s\nfcwd\nn%s\n' "\$pid" "\$d"
+EOF
+cat >"$stubs/curl" <<'EOF'
+#!/usr/bin/env bash
+[ "${STUB_LS_OFFLINE:-}" = 1 ] && exit 7
+printf '{"conversations":[{"conversationId":"child-run","title":"verify-AGY-1","state":{"runState":"RUN_STATE_RUNNING"}},{"conversationId":"child-idle","title":"helper-AGY-1","state":{"runState":"RUN_STATE_IDLE"}}]}\n'
+EOF
+chmod +x "$stubs/ps" "$stubs/lsof" "$stubs/curl"
+out=$(cd "$repo" && CLAUDE_CONFIG_DIR="$tmp/forbid-claude" ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
+  ANTIGRAVITY_CONVERSATION_ID=root-conv ANTIGRAVITY_LS_ADDRESS=127.0.0.1:9999 JUNK_DRAWER_RUNTIME=agy \
+  "$watch" --once) || fail "agy orch-watch exited non-zero"
+[ ! -e "$tmp/forbid-claude" ] || fail "agy orch-watch touched CLAUDE_CONFIG_DIR"
+head -n1 <<<"$out" | grep -qF 'orch-watch · session root-conv · idle stop after 6 min' || fail "agy header: $(head -n1 <<<"$out")"
+row impl-AGY-1 | grep -qE '^impl-AGY-1\|implementer\|idle \(pid 501\)\|[0-9]+m\|kept \(AGY-1 in progress\)$' || fail "agy impl-AGY-1: $(row impl-AGY-1)"
+row impl-AGY-2 | grep -qE '^impl-AGY-2\|implementer\|idle \(pid 502\)\|[0-9]+m\|stop, report only \(AGY-2 is done\)$' || fail "agy impl-AGY-2 (language_server): $(row impl-AGY-2)"
+row 'opencode:503' | grep -qE '^opencode:503 \(AGY-3\)\|-\|running\|-\|ok$' || fail "agy opencode:503: $(row 'opencode:503')"
+row verify-AGY-1 | grep -qE '^verify-AGY-1\|subagent\|running\|-\|ok$' || fail "agy ConversationService running child: $out"
+[ "$(tail -n1 <<<"$out")" = '1 finished' ] || fail "agy ConversationService idle child counted in footer: $(tail -n1 <<<"$out")"
+# Offline ConversationService fails open cleanly
+out_off=$(cd "$repo" && STUB_LS_OFFLINE=1 ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
+  ANTIGRAVITY_CONVERSATION_ID=root-conv ANTIGRAVITY_LS_ADDRESS=127.0.0.1:9999 JUNK_DRAWER_RUNTIME=agy \
+  "$watch" --once) || fail "agy offline ConversationService failed"
+grep -q '^impl-AGY-1 ' <<<"$out_off" && ! grep -q '^verify-AGY-1 ' <<<"$out_off" || fail "agy offline fallback: $out_off"
+
+# E2E cross-integration: real orch-agy-hook post-tool-use (invoke_subagent) -> orch-watch --once (running!) -> orch-agy-hook stop -> orch-watch --once (finished!)
+hook="$root/plugins/junkd/skills/orch/bin/orch-agy-hook"
+e2e_app="$tmp/agy-e2e-app"
+e2e_jd="$e2e_app/junk-drawer"
+mkdir -p "$e2e_app/brain/sub-e2e-10/.system_generated/logs" "$e2e_jd"
+printf '#!/usr/bin/env bash\n' >"$stubs/ps"
+cat >"$stubs/curl" <<'EOF'
+#!/usr/bin/env bash
+[ "${STUB_LS_OFFLINE:-}" = 1 ] && exit 7
+case "$*" in
+  *GetConversation*)
+    if [ "${STUB_E2E_WHO:-}" = sub ]; then
+      printf '{"id":"sub-e2e-10","metadata":{"parentConversationId":"root-e2e","rootConversationId":"root-e2e"}}\n'
+    else
+      printf '{"id":"root-e2e","metadata":{"parentConversationId":"","rootConversationId":"root-e2e"}}\n'
+    fi
+    ;;
+  *ListConversations*)
+    printf '{"conversations":[{"id":"sub-e2e-10","annotations":{"title":"Implementer T17"},"state":{"runState":"%s"}}]}\n' "${STUB_E2E_RUNSTATE:-RUN_STATE_RUNNING}"
+    ;;
+esac
+EOF
+chmod +x "$stubs/ps" "$stubs/curl"
+printf '{"conversationId":"root-e2e","cwd":"%s","hookEventName":"PostToolUse","toolCall":{"id":"tc-1","name":"invoke_subagent","args":{"TypeName":"implementer","Role":"Implementer T17","Prompt":"Build T17"}},"toolResult":{"conversationId":"sub-e2e-10"}}\n' "$repo" |
+  env -u CLAUDECODE -u CLAUDE_CONFIG_DIR HOME="$tmp" ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" "$hook" post-tool-use >/dev/null
+jq -e '.name == "Implementer T17" and .status == "running"' "$e2e_jd/orch/_agents/root-e2e/sub-e2e-10.json" >/dev/null ||
+  fail "orch-agy-hook post-tool-use did not write name + running status"
+
+# While running (both with ConversationService RUN_STATE_RUNNING and offline): orch-watch reports running, NOT finished!
+out_run_ls=$(cd "$repo" && STUB_E2E_RUNSTATE=RUN_STATE_RUNNING ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" \
+  ANTIGRAVITY_CONVERSATION_ID=root-e2e ANTIGRAVITY_LS_ADDRESS=127.0.0.1:9999 JUNK_DRAWER_RUNTIME=agy "$watch" --once)
+grep -E '^Implementer T17 ' <<<"$out_run_ls" | sed -E 's/  +/|/g' | grep -qE '^Implementer T17\|implementer\|running\|-\|ok$' ||
+  fail "e2e running (with LS) was not reported as running: $out_run_ls"
+! grep -q 'finished' <<<"$out_run_ls" || fail "e2e running (with LS) was miscounted as finished: $out_run_ls"
+
+out_run_off=$(cd "$repo" && STUB_LS_OFFLINE=1 ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" \
+  ANTIGRAVITY_CONVERSATION_ID=root-e2e JUNK_DRAWER_RUNTIME=agy "$watch" --once)
+grep -E '^Implementer T17 ' <<<"$out_run_off" | sed -E 's/  +/|/g' | grep -qE '^Implementer T17\|implementer\|running\|-\|ok$' ||
+  fail "e2e running (offline) was not reported as running: $out_run_off"
+! grep -q 'finished' <<<"$out_run_off" || fail "e2e running (offline) was miscounted as finished: $out_run_off"
+
+# Now fire real orch-agy-hook stop for sub-e2e-10 -> orch-watch reports finished!
+printf '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-2.5-pro","input_tokens":14000,"cache_read_tokens":6000,"output_tokens":300}\n' \
+  >"$e2e_app/brain/sub-e2e-10/.system_generated/logs/transcript.jsonl"
+printf '{"conversationId":"sub-e2e-10","cwd":"%s","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL"}\n' "$repo" |
+  env -u CLAUDECODE -u CLAUDE_CONFIG_DIR HOME="$tmp" ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" "$hook" stop >/dev/null
+
+out_stopped=$(cd "$repo" && STUB_E2E_RUNSTATE=RUN_STATE_IDLE ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" \
+  ANTIGRAVITY_CONVERSATION_ID=root-e2e ANTIGRAVITY_LS_ADDRESS=127.0.0.1:9999 JUNK_DRAWER_RUNTIME=agy "$watch" --once)
+! grep -q '^Implementer T17 ' <<<"$out_stopped" && [ "$(tail -n1 <<<"$out_stopped")" = '1 finished' ] ||
+  fail "e2e stopped was not counted as finished: $out_stopped"
+
+out_stopped_all=$(cd "$repo" && STUB_E2E_RUNSTATE=RUN_STATE_IDLE ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" \
+  ANTIGRAVITY_CONVERSATION_ID=root-e2e ANTIGRAVITY_LS_ADDRESS=127.0.0.1:9999 JUNK_DRAWER_RUNTIME=agy "$watch" --once --all)
+grep -E '^Implementer T17 ' <<<"$out_stopped_all" | sed -E 's/  +/|/g' | grep -qE '^Implementer T17\|implementer\|done\|[0-9]+m\|done$' ||
+  fail "e2e stopped --all did not show done row: $out_stopped_all"
 
 echo "orch-watch tests: ok"

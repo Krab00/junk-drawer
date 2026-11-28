@@ -17,7 +17,9 @@ command -v jq >/dev/null || { echo "orch-status tests: jq is needed"; exit 1; }
 tmp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/cfg" ORCH_STATUS_NO_USAGE=1 ORCH_NOW_MS=1800000000000
-unset ORCH_SESSION ORCH_DASHBOARD_WINDOW_H
+unset ORCH_SESSION ORCH_DASHBOARD_WINDOW_H JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+  ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
+  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA SSH_CONNECTION SSH_TTY
 mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR"
 
 pass=0 fails=0
@@ -371,6 +373,58 @@ err=$(cd "$proj" && PATH="$stub:$PATH" "$inst/dashboard/bin/orch-status" --open 
 expect "$tmp/outi2/status.js" 'S.tasks.length > 0' "no page to copy: status.js written all the same"
 err=$(cd "$proj" && "$inst/dashboard/bin/orch-status" --sample --out "$tmp/outi3" 2>&1 >/dev/null); rc=$?
 [ "$rc" = 1 ] && [[ "$err" == *"status.sample.js"* ]] && [ ! -e "$tmp/outi3/status.js" ]; ok $? "no sample: exit 1, said, nothing written ($err)"
+
+# ---------------------------------------------------------------- Antigravity CLI (agy) isolation, _agents & SSH safety
+agy_app="$tmp/agy-app"
+agy_jd="$agy_app/junk-drawer"
+forbid_claude="$tmp/forbid-claude"
+mkdir -p "$agy_jd/orch/_agents/root-1" "$agy_app/brain/conv-tr/.system_generated/logs"
+printf '{"orch_dashboard_window_h":8}\n' >"$agy_jd/settings.json"
+printf '{"name":"impl-AGY-6","role":"implementer","model":"pro","status":"running","lastCallSec":12,"tokens":42000}\n' >"$agy_jd/orch/_agents/root-1/conv-1.json"
+printf '{"type":"verify-coordinator","tokens":null}\n' >"$agy_jd/orch/_agents/conv-tr.json"
+printf '{"type":"PLANNER_RESPONSE","plannerResponse":{"tokenUsage":{"inputTokens":12000,"cacheReadTokens":3000}}}\n' \
+  >"$agy_app/brain/conv-tr/.system_generated/logs/transcript.jsonl"
+rm -f "$tmp/curl.argv"
+agy_spy="$tmp/agy-spy"
+mkdir -p "$agy_spy"
+printf '#!/bin/sh\necho Darwin\n' >"$agy_spy/uname"
+printf '#!/bin/sh\n: >"%s/keychain.touched"\nexit 0\n' "$tmp" >"$agy_spy/security"
+printf '#!/bin/sh\n: >"%s/curl.touched"\nexit 0\n' "$tmp" >"$agy_spy/curl"
+chmod +x "$agy_spy"/*
+agy_printed=$(cd "$proj" && env -u ORCH_STATUS_NO_USAGE -u CLAUDE_CONFIG_DIR HOME="$tmp/forbid-home" \
+  CLAUDE_CONFIG_DIR="$forbid_claude" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JUNK_DRAWER_RUNTIME=agy \
+  PATH="$agy_spy:$PATH" "$bin" --no-open 2>"$tmp/agy.err"); rc=$?
+ok "$rc" "agy: exit 0 with --no-open"
+[ "$agy_printed" = "$agy_jd/orch/dashboard/$hash/status.js" ] && [ -f "$agy_printed" ]; ok $? "agy: writes under \$JD_DATA/orch/dashboard/<hash>/ ($agy_printed)"
+[ ! -e "$forbid_claude" ] && [ ! -e "$tmp/forbid-home/.claude" ] && [ ! -e "$tmp/keychain.touched" ] && [ ! -e "$tmp/curl.touched" ]; ok $? "agy: never touches ~/.claude, macOS keychain, or Claude OAuth usage"
+[ ! -e "$agy_jd/orch/dashboard/$hash/index.html" ]; ok $? "agy: --no-open writes status.js only"
+expect "$agy_printed" 'S.window.end - S.window.start === 8 * 3600000' "agy: reads orch_dashboard_window_h from \$JD_DATA/settings.json"
+expect "$agy_printed" 'JSON.stringify(S.usage) === "{}"' "agy: usage is {}"
+expect "$agy_printed" 'S.agents.some(a => a.name === "impl-AGY-6" && a.role === "implementer" && a.model === "pro" && a.status === "running" && a.lastCallSec === 12 && a.ctx === "42k")' "agy: reads nested _agents/<rootId>/<convId>.json"
+expect "$agy_printed" 'S.agents.some(a => a.name === "conv-tr" && a.role === "verify-coordinator" && a.ctx === "15k")' "agy: reads flat _agents/<convId>.json and transcript.jsonl token fallback"
+# SSH / headless safety on --open
+rm -f "$tmp/open.log" "$tmp/xdg-open.log"
+ssh_err=$(cd "$proj" && PATH="$stub:$PATH" SSH_CONNECTION="10.0.0.1 5555 10.0.0.2 22" JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$bin" --open --out "$tmp/out-ssh" 2>&1 >/dev/null); rc=$?
+[ "$rc" = 0 ] && [ ! -e "$tmp/open.log" ] && [[ "$ssh_err" == *"$tmp/out-ssh/index.html"* ]]; ok $? "SSH_CONNECTION skips open and prints path ($ssh_err)"
+hl_err=$(cd "$proj" && env -u DISPLAY -u WAYLAND_DISPLAY PATH="$stub:$PATH" STUB_OS=Linux JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$bin" --open --out "$tmp/out-hl" 2>&1 >/dev/null); rc=$?
+[ "$rc" = 0 ] && [ ! -e "$tmp/xdg-open.log" ] && [[ "$hl_err" == *"$tmp/out-hl/index.html"* ]]; ok $? "headless Linux on agy skips xdg-open and prints path ($hl_err)"
+# Fresh $JD_DATA with NO settings.json on disk: non-empty tasks & agents (including running + live transcript tokens), 0 stderr warnings
+fresh_agy_app="$tmp/fresh-agy-app"
+fresh_agy_jd="$fresh_agy_app/junk-drawer"
+mkdir -p "$fresh_agy_jd/orch/_agents/root-fresh" "$fresh_agy_app/brain/sub-live-1/.system_generated/logs"
+[ ! -e "$fresh_agy_jd/settings.json" ]; ok $? "fresh agy JD_DATA has no settings.json"
+printf '{"id":"sub-live-1","type":"implementer","role":"Implementer T10","status":"running","spawned_at":1800000000000}\n' \
+  >"$fresh_agy_jd/orch/_agents/root-fresh/sub-live-1.json"
+printf '{"type":"PLANNER_RESPONSE","model":"gemini-2.5-pro","input_tokens":18000,"cache_read_tokens":9000}\n' \
+  >"$fresh_agy_app/brain/sub-live-1/.system_generated/logs/transcript.jsonl"
+fresh_printed=$(cd "$proj" && env -u ORCH_STATUS_NO_USAGE -u CLAUDE_CONFIG_DIR -u ORCH_DASHBOARD_WINDOW_H \
+  HOME="$tmp/forbid-home" CLAUDE_CONFIG_DIR="$forbid_claude" ANTIGRAVITY_APP_DATA_DIR="$fresh_agy_app" \
+  JD_DATA="$fresh_agy_jd" JUNK_DRAWER_RUNTIME=agy PATH="$agy_spy:$PATH" "$bin" --no-open 2>"$tmp/fresh-agy.err"); rc=$?
+ok "$rc" "agy without settings.json: exit 0"
+[ ! -s "$tmp/fresh-agy.err" ]; ok $? "agy without settings.json: 0 stderr warnings ($(cat "$tmp/fresh-agy.err" 2>/dev/null))"
+expect "$fresh_printed" 'S.window.end - S.window.start === 24 * 3600000' "agy without settings.json: defaults to 24h window"
+expect "$fresh_printed" 'S.tasks.length >= 3 && S.tasks[1].id === "T2" && S.tasks[2].id === "T10" && S.tasks[2].round === 2' "agy without settings.json: renders non-empty tasks with verification rounds"
+expect "$fresh_printed" 'S.agents.length === 1 && S.agents[0].name === "Implementer T10" && S.agents[0].role === "implementer" && S.agents[0].model === "gemini-2.5-pro" && S.agents[0].status === "running" && S.agents[0].ctx === "27k"' "agy without settings.json: renders running agent with role label and live transcript tokens"
 
 # ---------------------------------------------------------------- the layout
 [ -f "$junkd/skills/orch/bin/orch-status" ] && [ ! -L "$junkd/skills/orch/bin/orch-status" ] && [ -x "$junkd/skills/orch/bin/orch-status" ]; ok $? "a real executable in skills/orch/bin"

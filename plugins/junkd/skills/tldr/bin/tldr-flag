@@ -1,25 +1,82 @@
 #!/usr/bin/env bash
-# Toggle global TL;DR mode by presence of a flag file. Read by the UserPromptSubmit hook (tldr-hook) each turn.
+# Toggle global TL;DR mode by presence of a flag file. Read by the UserPromptSubmit / PreInvocation hook (tldr-hook) each turn.
 #   tldr-flag on | off | status
 # Each host keeps its own flag (host-lib picks the host: JUNK_DRAWER_RUNTIME, else auto-detected; an unknown host
 # exits 2 and writes nothing): Claude Code ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/junkd/tldr-on (the junkd hooks module
-# spells it the same), Codex and Kimi Code <home>/junk-drawer/tldr-on, OpenCode
-# ${XDG_DATA_HOME:-$HOME/.local/share}/opencode/junk-drawer/tldr-on. OpenCode runs no hook: there `on` only records it.
+# spells it the same), Codex and Kimi Code <home>/junk-drawer/tldr-on, Antigravity CLI
+# ${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/tldr-on (synced with settings.json tldr_terse
+# when settings.json exists), OpenCode ${XDG_DATA_HOME:-$HOME/.local/share}/opencode/junk-drawer/tldr-on.
+# OpenCode runs no hook: there `on` only records it.
 case "$0" in */*) here=${0%/*} ;; *) here=. ;; esac # no dirname: a hook may run with a bare PATH
 . "$here/host-lib" || exit 2
 jd_host || exit 2
 cfg=$JD_FLAGS
 flag="$cfg/tldr-on"
+
+add_agy_path() {
+    local dir
+    local -a dirs=()
+    IFS=: read -ra dirs <<<"${JUNKD_TLDR_PATH_DIRS-/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.local/bin}"
+    for dir in ${dirs[@]+"${dirs[@]}"}; do
+        [ -n "$dir" ] || continue
+        case ":${PATH:-}:" in *":$dir:"*) ;; *) PATH="${PATH:-}${PATH:+:}$dir" ;; esac
+    done
+}
+
+sync_agy_terse() { # <true|false>
+    [ "$JD_HOST" = agy ] || return 0
+    local sfile="$JD_DATA/settings.json" tmpf
+    if [ -L "$JD_DATA" ] || [ -L "$sfile" ]; then
+        echo "tldr-flag: refusing symlinked settings path: $sfile" >&2
+        exit 1
+    fi
+    [ -f "$sfile" ] || return 0
+    add_agy_path
+    command -v jq >/dev/null 2>&1 || return 0
+    jq -e 'type == "object"' "$sfile" >/dev/null 2>&1 || return 0
+    tmpf=$(mktemp "$JD_DATA/.settings.json.XXXXXX") || return 0
+    chmod 600 "$tmpf" 2>/dev/null || true
+    if jq --argjson v "$1" '.tldr_terse = $v' "$sfile" > "$tmpf" 2>/dev/null && [ -s "$tmpf" ]; then
+        mv -f "$tmpf" "$sfile"
+    else
+        rm -f "$tmpf"
+    fi
+}
+
+is_terse_on() {
+    if [ "$JD_HOST" = agy ] && [ -f "$JD_DATA/settings.json" ] && [ ! -L "$JD_DATA" ] && [ ! -L "$JD_DATA/settings.json" ]; then
+        add_agy_path
+        if command -v jq >/dev/null 2>&1; then
+            local tv=""
+            tv=$(jq -r '
+                if type != "object" or .tldr_terse == null then "unset"
+                elif .tldr_terse == true or .tldr_terse == "true" or .tldr_terse == "on" or .tldr_terse == 1 then "on"
+                else "off" end
+            ' "$JD_DATA/settings.json" 2>/dev/null) || tv="unset"
+            case "$tv" in
+                on) return 0 ;;
+                off) return 1 ;;
+            esac
+        fi
+    fi
+    [ -f "$flag" ]
+}
+
 case "${1:-status}" in
     on)
         mkdir -p "$cfg" || exit 1
         : > "$flag"
+        sync_agy_terse true
         if [ "$JD_HOST" = opencode ]; then
             echo "TL;DR mode ON (flag recorded; OpenCode runs no hook, so replies are not changed). Use tldr off to stop."
         else
             echo "TL;DR mode ON (all sessions with the plugin). Use tldr off to stop."
         fi
         ;;
-    off) rm -f "$flag"; echo "TL;DR mode OFF." ;;
-    *)   [ -f "$flag" ] && echo "TL;DR mode: ON" || echo "TL;DR mode: OFF" ;;
+    off)
+        rm -f "$flag"
+        sync_agy_terse false
+        echo "TL;DR mode OFF."
+        ;;
+    *)   is_terse_on && echo "TL;DR mode: ON" || echo "TL;DR mode: OFF" ;;
 esac

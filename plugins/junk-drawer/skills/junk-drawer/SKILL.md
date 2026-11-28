@@ -5,7 +5,7 @@ description: Show a runtime catalog of the junk-drawer marketplace, including in
 
 # Junk drawer catalog
 
-From this skill directory run (set the runtime to your host: `codex`, `kimi`, or omit on Claude Code):
+From this skill directory run (invoked as `/junk-drawer:junk-drawer` on Claude Code and Antigravity CLI; set the runtime to your host: `codex`, `kimi`, `opencode`, `agy` on Antigravity CLI, or omit when auto-detected or on Claude Code):
 
 ```bash
 JUNK_DRAWER_RUNTIME=<host> ./bin/junk-drawer

@@ -8,7 +8,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 skills="$root/plugins/junkd/skills"
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/T15-hosts-$$.XXXXXX")
+tmp=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/T15-hosts-$$.XXXXXX")" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 H="$tmp/home"
 TERSE='TL;DR MODE ON'
@@ -20,7 +20,9 @@ printf '#!/bin/sh\ncat >/dev/null\n' > "$tmp/stub/pbcopy" && chmod +x "$tmp/stub
 # No host signal at all; each call adds the ones the host it plays sets.
 noh=(env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID
     -u CODEX_HOME -u PLUGIN_ROOT -u KIMI_PLUGIN_ROOT -u KIMI_CODE_HOME -u KIMI_SESSION_ID -u OPENCODE -u OPENCODE_PID
-    -u XDG_DATA_HOME -u JUNK_DRAWER_RUNTIME HOME="$H" PATH="$tmp/stub:$PATH")
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA
+    -u ANTIGRAVITY_CONFIG_DIR -u JD_DATA -u XDG_DATA_HOME -u JUNK_DRAWER_RUNTIME HOME="$H" PATH="$tmp/stub:$PATH")
 
 # The helpers as an installed copy at <dir>/skills/<skill>/bin (what a host's $0 shows), real files as installers
 # leave them.
@@ -67,12 +69,14 @@ claude_h="$H/.claude/handoffs" claude_f="$H/.claude/junkd"
 codex_h="$H/.codex/junk-drawer/handoffs" codex_f="$H/.codex/junk-drawer"
 kimi_h="$H/.kimi-code/junk-drawer/handoffs" kimi_f="$H/.kimi-code/junk-drawer"
 oc_h="$H/.local/share/opencode/junk-drawer/handoffs" oc_f="$H/.local/share/opencode/junk-drawer"
+agy_h="$H/.gemini/antigravity-cli/junk-drawer/handoffs" agy_f="$H/.gemini/antigravity-cli/junk-drawer"
 
 # explicit runtime, each value, and over a contrary signal
 probe "runtime claude" "$claude_h" "$claude_f" "$repo" JUNK_DRAWER_RUNTIME=claude
 probe "runtime codex" "$codex_h" "$codex_f" "$repo" JUNK_DRAWER_RUNTIME=codex CLAUDECODE=1
 probe "runtime kimi" "$kimi_h" "$kimi_f" "$repo" JUNK_DRAWER_RUNTIME=kimi CLAUDECODE=1
 probe "runtime opencode" "$oc_h" "$oc_f" "$repo" JUNK_DRAWER_RUNTIME=opencode CLAUDECODE=1
+probe "runtime agy" "$agy_h" "$agy_f" "$repo" JUNK_DRAWER_RUNTIME=agy CLAUDECODE=1
 # Claude Code
 probe "CLAUDECODE" "$claude_h" "$claude_f" "$repo" CLAUDECODE=1
 probe "CLAUDECODE over CODEX_THREAD_ID" "$claude_h" "$claude_f" "$repo" CLAUDECODE=1 CODEX_THREAD_ID=x
@@ -135,11 +139,33 @@ probe "\$0 under .agents/skills" "$oc_h" "$oc_f" "$tmp/proj/.agents/skills" CLAU
 install_at "$tmp/proj2/.opencode"
 probe "\$0 under .opencode" "$oc_h" "$oc_f" "$tmp/proj2/.opencode/skills"
 
+# Antigravity CLI (agy): ANTIGRAVITY_AGENT, ANTIGRAVITY_CONVERSATION_ID, ANTIGRAVITY_LS_ADDRESS, PLUGIN_DATA,
+# PLUGIN_ROOT / $0 under .gemini/config/plugins or .antigravity-plugin, and ANTIGRAVITY_APP_DATA_DIR override.
+# CRITICAL PRECEDENCE: ANTIGRAVITY_* / PLUGIN_DATA must beat .agents/skills (which agy also scans) and OPENCODE.
+probe "ANTIGRAVITY_AGENT" "$agy_h" "$agy_f" "$repo" ANTIGRAVITY_AGENT=1
+probe "ANTIGRAVITY_CONVERSATION_ID" "$agy_h" "$agy_f" "$repo" ANTIGRAVITY_CONVERSATION_ID=5ff1a676-1436-43ba-aa10-c5913ffe20cd
+probe "ANTIGRAVITY_LS_ADDRESS" "$agy_h" "$agy_f" "$repo" ANTIGRAVITY_LS_ADDRESS=127.0.0.1:42424
+probe "PLUGIN_DATA" "$agy_h" "$agy_f" "$repo" PLUGIN_DATA="$tmp/pdata"
+probe "ANTIGRAVITY_AGENT with ANTIGRAVITY_APP_DATA_DIR" "$tmp/agy-app/junk-drawer/handoffs" "$tmp/agy-app/junk-drawer" "$repo" \
+    ANTIGRAVITY_AGENT=1 ANTIGRAVITY_APP_DATA_DIR="$tmp/agy-app" CLAUDE_CONFIG_DIR="$tmp/cc"
+probe "ANTIGRAVITY_APP_DATA_DIR alone" "$tmp/agy-app/junk-drawer/handoffs" "$tmp/agy-app/junk-drawer" "$repo" \
+    ANTIGRAVITY_APP_DATA_DIR="$tmp/agy-app"
+probe "ANTIGRAVITY_AGENT over .agents/skills" "$agy_h" "$agy_f" "$tmp/proj/.agents/skills" ANTIGRAVITY_AGENT=1
+probe "ANTIGRAVITY_CONVERSATION_ID over .agents/skills" "$agy_h" "$agy_f" "$tmp/proj/.agents/skills" \
+    ANTIGRAVITY_CONVERSATION_ID=5ff1a676-1436-43ba-aa10-c5913ffe20cd
+probe "ANTIGRAVITY_LS_ADDRESS over .agents/skills" "$agy_h" "$agy_f" "$tmp/proj/.agents/skills" \
+    ANTIGRAVITY_LS_ADDRESS=127.0.0.1:42424
+probe "PLUGIN_DATA over .agents/skills" "$agy_h" "$agy_f" "$tmp/proj/.agents/skills" PLUGIN_DATA="$tmp/pdata"
+install_at "$tmp/gcfg/.gemini/config/plugins/junkd"
+probe "\$0 under .gemini/config/plugins" "$agy_h" "$agy_f" "$tmp/gcfg/.gemini/config/plugins/junkd/skills" OPENCODE=1
+probe "PLUGIN_ROOT under .gemini/config/plugins" "$agy_h" "$agy_f" "$repo" \
+    PLUGIN_ROOT="$H/.gemini/config/plugins/junkd"
+
 # OpenCode runs no hook: `on` says it only records the flag; the hosts with a hook do not say so
 rm -rf "$H" && mkdir -p "$H"
 out=$("${noh[@]}" OPENCODE=1 "$repo/tldr/bin/tldr-flag" on) || fail "opencode on: exited non-zero"
 rg -qF 'OpenCode runs no hook' <<<"$out" || fail "opencode on: does not say OpenCode runs no hook, got: $out"
-for host in claude codex kimi; do
+for host in claude codex kimi agy; do
     out=$("${noh[@]}" JUNK_DRAWER_RUNTIME=$host "$repo/tldr/bin/tldr-flag" on) || fail "$host on: exited non-zero"
     [ "$out" = "TL;DR mode ON (all sessions with the plugin). Use tldr off to stop." ] || fail "$host on: got $out"
 done
@@ -150,8 +176,9 @@ for helper in handoff/bin/handoff-path handoff/bin/handoff-load handon/bin/hando
     for dir in "$repo" "$tmp/proj-none"; do
         rm -rf "$H" && mkdir -p "$H"
         [ "$dir" = "$repo" ] || { rm -rf "$dir"; install_at "$dir"; dir="$dir/skills"; }
+        hbin=${helper%% *}; harg=${helper#"$hbin"}; harg=${harg# }
         set +e
-        out=$("${noh[@]}" $dir/$helper 2>&1)
+        out=$("${noh[@]}" "$dir/$hbin" ${harg:+$harg} 2>&1)
         rc=$?
         set -e
         [ "$rc" = 2 ] || fail "no signal: $helper exited $rc, expected 2 ($out)"
@@ -169,7 +196,7 @@ set -e
 [ ! -e "$H/.claude" ] || fail "JUNK_DRAWER_RUNTIME=cursor: wrote under \$HOME/.claude"
 
 # ---------------------------------------------------------------- status and off create nothing
-for host in claude codex kimi opencode; do
+for host in claude codex kimi opencode agy; do
     for arg in status off; do
         rm -rf "$H" && mkdir -p "$H"
         out=$("${noh[@]}" JUNK_DRAWER_RUNTIME=$host "$repo/tldr/bin/tldr-flag" $arg) || fail "$host $arg: exited non-zero"
@@ -226,6 +253,16 @@ k=$(path_id JUNK_DRAWER_RUNTIME=kimi KIMI_SESSION_ID=session_a9cdb046-fa37-4906-
 c1=$(path_id CLAUDECODE=1)
 c2=$(path_id CLAUDECODE=1)
 is_hex8 "$c1" && [ "$c1" != "$c2" ] || fail "claude without a session id: ids $c1 $c2"
+# Antigravity CLI: UUIDv4 conversation id uses its first 8 hex chars (lowercased); non-hex or empty hashes cleanly
+[ "$(path_id ANTIGRAVITY_AGENT=1 ANTIGRAVITY_CONVERSATION_ID=5ff1a676-1436-43ba-aa10-c5913ffe20cd)" = 5ff1a676 ] ||
+    fail "agy: the id is not ANTIGRAVITY_CONVERSATION_ID's first 8 chars"
+[ "$(path_id ANTIGRAVITY_AGENT=1 ANTIGRAVITY_CONVERSATION_ID=5FF1A676-1436-43BA-AA10-C5913FFE20CD)" = 5ff1a676 ] ||
+    fail "agy: uppercase UUIDv4 conversation id was not lowercased to 5ff1a676"
+agy_bad=$(path_id ANTIGRAVITY_AGENT=1 "ANTIGRAVITY_CONVERSATION_ID=../evil")
+is_hex8 "$agy_bad" || fail "agy: non-UUID conversation id did not sanitize to 8 hex chars: $agy_bad"
+g1=$(path_id ANTIGRAVITY_AGENT=1)
+g2=$(path_id ANTIGRAVITY_AGENT=1)
+is_hex8 "$g1" && is_hex8 "$g2" && [ "$g1" != "$g2" ] || fail "agy without a conversation id: ids $g1 $g2"
 
 # no shasum: md5sum, else md5 -q, hashes the id (stubs that print the real MD5, so the fallback is pinned on any
 # platform); no hash tool at all: exit 1, no path, no folder
@@ -300,10 +337,161 @@ out=$("${noh[@]}" JUNK_DRAWER_RUNTIME=codex "$repo/handoff/bin/handoff-load" 202
 rg -qF '# exact' <<<"$out" || fail "exact over date: did not load the exact id, got: $out"
 
 # ---------------------------------------------------------------- the copies stay one file
-for copy in tldr/bin/host-lib handon/bin/host-lib; do
+for copy in tldr/bin/host-lib handon/bin/host-lib ctx-limit/bin/host-lib ctx-tokens/bin/host-lib; do
+    [ -f "$skills/$copy" ] && [ ! -L "$skills/$copy" ] || fail "skills/$copy is not a physical file"
     cmp -s "$skills/handoff/bin/host-lib" "$skills/$copy" || fail "skills/$copy differs from skills/handoff/bin/host-lib"
 done
 cmp -s "$skills/handoff/bin/handoff-load" "$skills/handon/bin/handoff-load" ||
     fail "skills/handon/bin/handoff-load differs from skills/handoff/bin/handoff-load"
+
+# ---------------------------------------------------------------- junkd-cfg: central settings store
+jcfg_real="$skills/junkd/bin/junkd-cfg"
+jcfg_link="$root/plugins/junkd/bin/junkd-cfg"
+[ -f "$jcfg_real" ] && [ ! -L "$jcfg_real" ] && [ -x "$jcfg_real" ] || fail "skills/junkd/bin/junkd-cfg is not a physical executable"
+[ "$jcfg_link" -ef "$jcfg_real" ] || fail "plugins/junkd/bin/junkd-cfg does not reach skills/junkd/bin/junkd-cfg"
+
+rm -rf "$H" && mkdir -p "$H"
+[ "$("${noh[@]}" "$jcfg_link" path)" = "$agy_f/settings.json" ] || fail "junkd-cfg default path is not $agy_f/settings.json"
+[ "$("${noh[@]}" ANTIGRAVITY_APP_DATA_DIR="$tmp/agy-app" "$jcfg_link" path)" = "$tmp/agy-app/junk-drawer/settings.json" ] ||
+    fail "junkd-cfg path did not follow ANTIGRAVITY_APP_DATA_DIR"
+[ "$("${noh[@]}" JD_DATA="$tmp/jdd" "$jcfg_link" path)" = "$tmp/jdd/settings.json" ] || fail "junkd-cfg path did not follow JD_DATA"
+[ "$("${noh[@]}" JD_DATA="$tmp/jdd" "$jcfg_link" --data-dir "$tmp/jdd2" path)" = "$tmp/jdd2/settings.json" ] ||
+    fail "junkd-cfg --data-dir did not override JD_DATA"
+
+cfgd="$tmp/cfg-store"
+# Read-only commands check critical agy defaults and create nothing on disk.
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get core_output_style)" = "off" ] || fail "junkd-cfg default core_output_style is not off"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get handoff_threshold)" = "300" ] || fail "junkd-cfg default handoff_threshold is not 300"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get ctx_threshold)" = "300000" ] || fail "junkd-cfg default ctx_threshold is not 300000"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get handoff_question_timeout)" = "10" ] || fail "junkd-cfg default handoff_question_timeout is not 10"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get handoff_stall_minutes)" = "15" ] || fail "junkd-cfg default handoff_stall_minutes is not 15"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get handoff_circuit_retries)" = "3" ] || fail "junkd-cfg default handoff_circuit_retries is not 3"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get statusline_ctx)" = "true" ] || fail "junkd-cfg default statusline_ctx is not true"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get egm_enabled)" = "false" ] || fail "junkd-cfg default egm_enabled is not false"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get unknown_future_key --default fallback)" = "fallback" ] ||
+    fail "junkd-cfg get --default did not return fallback for unknown key"
+[ ! -e "$cfgd" ] || fail "junkd-cfg read-only commands created $cfgd"
+
+set +e
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get unknown_future_key >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" != 0 ] || fail "junkd-cfg get without --default succeeded on unknown key"
+
+# Schema metadata covers all groups/tabs and agy defaults.
+schema_json=$("${noh[@]}" "$jcfg_link" schema)
+list_schema_json=$("${noh[@]}" "$jcfg_link" list --schema)
+[ "$schema_json" = "$list_schema_json" ] || fail "junkd-cfg schema and list --schema differ"
+jq -e '
+    type == "array" and length >= 47
+    and (map(.group) | unique | sort) == ["core","ctx","egm","handoff","orch","statusline","tldr","tools"]
+    and (map(.tab) | unique | sort) == ["egm","handoff","junkd","orch","statusline","tools"]
+    and (.[] | select(.key == "core_output_style") | .default == "off" and .options == ["ste","off"])
+    and (.[] | select(.key == "handoff_threshold") | .default == 300 and .unit == "k_tokens")
+    and (.[] | select(.key == "ctx_threshold") | .default == 300000 and .unit == "tokens")
+' <<<"$schema_json" >/dev/null || fail "junkd-cfg schema missing expected metadata"
+
+# Set (<key>=<val> and <key> <val>), list --json, unset, reset.
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" set core_output_style=ste handoff_threshold 250 tldr_terse=on ctx_threshold=400k
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" set ctx_cmd "FOO=1 notify --urgent"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get core_output_style)" = "ste" ] || fail "junkd-cfg set core_output_style=ste failed"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get handoff_threshold)" = "250" ] || fail "junkd-cfg set handoff_threshold 250 failed"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get tldr_terse)" = "true" ] || fail "junkd-cfg set tldr_terse=on failed"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get ctx_threshold)" = "400000" ] || fail "junkd-cfg set ctx_threshold=400k failed"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get ctx_cmd)" = "FOO=1 notify --urgent" ] || fail "junkd-cfg set ctx_cmd failed"
+[ -z "$(find "$cfgd" -name '*.tmp')" ] || fail "junkd-cfg left temporary file in $cfgd"
+
+eff_json=$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" list --json)
+jq -e '.core_output_style == "ste" and .handoff_threshold == 250 and .tldr_terse == true and .ctx_threshold == 400000 and .orch_enabled == true' \
+    <<<"$eff_json" >/dev/null || fail "junkd-cfg list --json mismatch: $eff_json"
+
+# Invalid value rejection leaves settings.json untouched.
+cp "$cfgd/settings.json" "$tmp/settings.before"
+for bad_args in \
+    "set bogus_key=1" \
+    "set core_output_style=markdown" \
+    "set handoff_threshold -5" \
+    "set core_cache_check_sessions=99" \
+    "set ctx_threshold=500" \
+    "set handoff_enabled=maybe" \
+    "set egm_models=true"; do
+    set +e
+    # shellcheck disable=SC2086
+    err_out=$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" $bad_args 2>&1)
+    rc=$?
+    set -e
+    [ "$rc" != 0 ] && [ -n "$err_out" ] || fail "junkd-cfg accepted invalid '$bad_args' (rc=$rc)"
+    cmp -s "$cfgd/settings.json" "$tmp/settings.before" || fail "junkd-cfg modified settings.json on rejected '$bad_args'"
+done
+
+# Cross-field constraint: egm_enabled=true + egm_models=true together succeeds.
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" set egm_enabled=true egm_models=true
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get egm_models)" = "true" ] || fail "junkd-cfg egm_models=true with egm_enabled=true failed"
+
+# unset / reset key / reset --all
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" unset core_output_style
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get core_output_style)" = "off" ] || fail "junkd-cfg unset core_output_style did not restore off"
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" reset handoff_threshold
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get handoff_threshold)" = "300" ] || fail "junkd-cfg reset handoff_threshold did not restore 300"
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" reset --all
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get tldr_terse)" = "false" ] &&
+    [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get egm_enabled)" = "false" ] || fail "junkd-cfg reset --all did not restore defaults"
+
+# Symlink protection: refuse symlinked $JD_DATA and symlinked $JD_DATA/settings.json.
+mkdir -p "$tmp/real-jd"
+printf '{"core_output_style":"ste"}\n' > "$tmp/real-jd/target.json"
+ln -s "$tmp/real-jd" "$tmp/link-jd"
+for sub in "get core_output_style" "set core_output_style=ste" "list" "reset --all" "path"; do
+    set +e
+    # shellcheck disable=SC2086
+    err_out=$("${noh[@]}" "$jcfg_link" --data-dir "$tmp/link-jd" $sub 2>&1)
+    rc=$?
+    set -e
+    [ "$rc" != 0 ] && rg -qi 'symlink' <<<"$err_out" || fail "junkd-cfg did not reject symlinked JD_DATA on '$sub' (rc=$rc, out=$err_out)"
+done
+
+mkdir -p "$tmp/dir-with-link"
+ln -s "$tmp/real-jd/target.json" "$tmp/dir-with-link/settings.json"
+for sub in "get core_output_style" "set core_output_style=off" "list" "reset --all" "path"; do
+    set +e
+    # shellcheck disable=SC2086
+    err_out=$("${noh[@]}" "$jcfg_link" --data-dir "$tmp/dir-with-link" $sub 2>&1)
+    rc=$?
+    set -e
+    [ "$rc" != 0 ] && rg -qi 'symlink' <<<"$err_out" || fail "junkd-cfg did not reject symlinked settings.json on '$sub' (rc=$rc, out=$err_out)"
+done
+[ "$(jq -r .core_output_style "$tmp/real-jd/target.json")" = "ste" ] || fail "symlink target was modified"
+
+# ---------------------------------------------------------------- bin/junk-drawer catalog on agy
+jd_cat=$("${noh[@]}" JUNK_DRAWER_RUNTIME=agy "$root/plugins/junk-drawer/bin/junk-drawer") || fail "bin/junk-drawer agy failed"
+rg -qF 'Antigravity CLI' <<<"$jd_cat" || fail "bin/junk-drawer agy lacks Antigravity CLI heading"
+rg -qF 'agy-plugin.sh' <<<"$jd_cat" || fail "bin/junk-drawer agy lacks agy-plugin.sh install hint"
+rg -q '^    /junkd:orch ' <<<"$jd_cat" && rg -q '^    /junkd:handoff' <<<"$jd_cat" && rg -q '^    /junk-drawer:junk-drawer' <<<"$jd_cat" ||
+    fail "bin/junk-drawer agy lacks namespaced /plugin:skill syntax: $jd_cat"
+! rg -q '/(junkd|junk-drawer):(junkd|junk-drawer):' <<<"$jd_cat" || fail "bin/junk-drawer agy double-prefixed a command: $jd_cat"
+jd_auto=$("${noh[@]}" ANTIGRAVITY_AGENT=1 "$root/plugins/junk-drawer/bin/junk-drawer") || fail "bin/junk-drawer auto agy failed"
+[ "$jd_auto" = "$jd_cat" ] || fail "bin/junk-drawer ANTIGRAVITY_AGENT=1 differs from JUNK_DRAWER_RUNTIME=agy"
+# Precedence: standalone .agents/skills copy with ANTIGRAVITY_AGENT=1 detects agy, not opencode.
+mkdir -p "$tmp/proj/.agents/skills"
+cp -RL "$root/plugins/junk-drawer/skills/junk-drawer" "$tmp/proj/.agents/skills/junk-drawer"
+jd_agents_agy=$("${noh[@]}" ANTIGRAVITY_AGENT=1 "$tmp/proj/.agents/skills/junk-drawer/bin/junk-drawer") ||
+    fail "bin/junk-drawer under .agents/skills with ANTIGRAVITY_AGENT=1 failed"
+rg -qF 'Antigravity CLI' <<<"$jd_agents_agy" ||
+    fail "bin/junk-drawer under .agents/skills with ANTIGRAVITY_AGENT=1 did not detect agy: $jd_agents_agy"
+jd_agents_oc=$("${noh[@]}" "$tmp/proj/.agents/skills/junk-drawer/bin/junk-drawer") ||
+    fail "bin/junk-drawer under .agents/skills without ANTIGRAVITY_AGENT=1 failed"
+rg -qF 'OpenCode' <<<"$jd_agents_oc" ||
+    fail "bin/junk-drawer under .agents/skills without ANTIGRAVITY_AGENT=1 did not detect opencode: $jd_agents_oc"
+
+# Installed agy plugin bundle layout via bin/agy-plugin.sh (skills/junkd:* + skills/junk-drawer:junk-drawer)
+"${noh[@]}" "$root/bin/agy-plugin.sh" --out "$tmp/agy-cfg/plugins" >/dev/null || fail "agy-plugin.sh build for hosts test failed"
+jd_inst=$("${noh[@]}" ANTIGRAVITY_CONFIG_DIR="$tmp/agy-cfg" \
+    "$tmp/agy-cfg/plugins/junk-drawer/skills/junk-drawer:junk-drawer/bin/junk-drawer") || fail "bin/junk-drawer installed agy failed"
+rg -qF 'Antigravity CLI' <<<"$jd_inst" && rg -q '^junkd  v' <<<"$jd_inst" &&
+    rg -q '^    /junkd:orch ' <<<"$jd_inst" && rg -q '^    /junkd:handoff' <<<"$jd_inst" &&
+    rg -q '^    /junk-drawer:junk-drawer' <<<"$jd_inst" ||
+    fail "bin/junk-drawer installed agy output unexpected: $jd_inst"
+! rg -q '/(junkd|junk-drawer):(junkd|junk-drawer):' <<<"$jd_inst" ||
+    fail "bin/junk-drawer installed agy double-prefixed a command: $jd_inst"
 
 echo "hosts tests passed"

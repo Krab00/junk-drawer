@@ -38,7 +38,7 @@ import time
 
 CLASSES = ['A', 'B', 'C', 'F']
 RESERVED = ['D', 'E']
-HARNESSES = ['claude', 'omp', 'opencode', 'codex', 'kimi']
+HARNESSES = ['claude', 'omp', 'opencode', 'codex', 'kimi', 'agy']
 EFFORTS = ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max']
 LEVELS = ['-', 'off', 'on', 'low', 'medium', 'high']
 PASSES = ['suffix', 'param']

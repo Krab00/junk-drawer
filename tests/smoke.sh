@@ -101,7 +101,7 @@ bash "$root/tests/ctx.sh" >/dev/null 2>&1 || { echo "tests/ctx.sh failed; run it
 bash "$root/tests/statusline.sh" >/dev/null 2>&1 || { echo "tests/statusline.sh failed; run it alone for the reason"; exit 1; }
 # Again with a TMPDIR that ends in `/`, as stock macOS sets it: no path a test derives may carry a `//`.
 mkdir -p "$tmp/slash"
-for t in ctx statusline doctor; do
+for t in ctx statusline doctor junkd-web; do
     TMPDIR="$tmp/slash/" bash "$root/tests/$t.sh" >/dev/null 2>&1 ||
         { echo "tests/$t.sh failed with TMPDIR ending in /; run it alone with TMPDIR=\$TMPDIR/ for the reason"; exit 1; }
 done
@@ -113,7 +113,10 @@ CODEX_HOME="$runtime" JUNK_DRAWER_RUNTIME=codex "$junkd/bin/tldr-flag" on >/dev/
 # As a Codex hook runs it: PLUGIN_ROOT and CLAUDE_PLUGIN_ROOT name the installed plugin under $CODEX_HOME, and no
 # Claude Code signal of the shell that runs these tests leaks in.
 codex_plugin="$runtime/plugins/cache/junk-drawer/junkd/0.5.0"
-tldr_hook=$(env -u CLAUDECODE -u CLAUDE_CONFIG_DIR -u JUNK_DRAWER_RUNTIME CODEX_HOME="$runtime" PLUGIN_ROOT="$codex_plugin" \
+tldr_hook=$(env -u CLAUDECODE -u CLAUDE_CONFIG_DIR -u JUNK_DRAWER_RUNTIME \
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR \
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA \
+    CODEX_HOME="$runtime" PLUGIN_ROOT="$codex_plugin" \
     CLAUDE_PLUGIN_ROOT="$codex_plugin" "$junkd/skills/tldr/bin/tldr-hook")
 rg -q 'TL;DR MODE ON' <<<"$tldr_hook"
 CODEX_HOME="$runtime" JUNK_DRAWER_RUNTIME=codex "$junkd/bin/tldr-flag" off >/dev/null
@@ -395,12 +398,16 @@ rg -qF '\/junkd\/orch\/_agents(\/|$)' "$junkd/hooks/orch-lib.ts" ||
 rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/core.ts" && rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/orch.tsx" && rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/tldr.tsx" ||
     { echo "junkd: a module file that writes a flag does not follow CLAUDE_CONFIG_DIR"; exit 1; }
 tldr_cfg="$tmp/tldr-cfg"
-CLAUDE_CONFIG_DIR="$tldr_cfg" "$junkd/bin/tldr-flag" on >/dev/null
+tldr_clean=(env -u CODEX_THREAD_ID -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA
+    -u JUNK_DRAWER_RUNTIME CLAUDE_CONFIG_DIR="$tldr_cfg")
+"${tldr_clean[@]}" "$junkd/bin/tldr-flag" on >/dev/null
 [ -f "$tldr_cfg/junkd/tldr-on" ] || { echo "tldr-flag on did not create \$CLAUDE_CONFIG_DIR/junkd/tldr-on"; exit 1; }
-CLAUDE_CONFIG_DIR="$tldr_cfg" "$junkd/bin/tldr-hook" | rg -q 'TL;DR MODE ON'
-CLAUDE_CONFIG_DIR="$tldr_cfg" "$junkd/bin/tldr-flag" off >/dev/null
+"${tldr_clean[@]}" "$junkd/bin/tldr-hook" | rg -q 'TL;DR MODE ON'
+"${tldr_clean[@]}" "$junkd/bin/tldr-flag" off >/dev/null
 [ ! -e "$tldr_cfg/junkd/tldr-on" ] || { echo "tldr-flag off left the flag file"; exit 1; }
-[ -z "$(CLAUDE_CONFIG_DIR="$tldr_cfg" "$junkd/bin/tldr-hook")" ]
+[ -z "$("${tldr_clean[@]}" "$junkd/bin/tldr-hook")" ]
 
 # The pane reads the two files Claude Code lays out: the user settings.json and the marketplace's manifest.
 panel="$junkd/hooks/panel.tsx"
@@ -466,7 +473,7 @@ for r in task-egm task-elephant task-judge task-goldfish; do
 done
 # The helpers of ctx-limit, ctx-tokens and statusline: real executables in their skill, reached from the plugin root
 # through bin -> skills/junkd/bin -> ../../<skill>/bin (the hooks and /junkd's module call them there).
-for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi; do
+for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi task-draft:harness-agy orch:orch-agy-hook tools:junkd-tools ahandoff:ahandoff-run ahandoff:ahandoff-ctl; do
     skill=${pair%%:*} name=${pair#*:}
     real="$junkd/skills/$skill/bin/$name"
     [ -f "$real" ] && [ ! -L "$real" ] && [ -x "$real" ] || { echo "junkd: skills/$skill/bin/$name is not a real executable"; exit 1; }
@@ -573,10 +580,8 @@ for skill_md in "$installed"/*/SKILL.md; do
     if rg -q '\.\./' "$skill_md"; then
         echo "escapes skill dir with ../ : $skill_md"; exit 1
     fi
-    # junkd, ahandoff and tools reference no skill-local path at all: their text is only the fallback for a host or
-    # session where the hooks module did not answer the command, and it runs nothing. explain is the same case for a
-    # different reason: it runs no helper (its text only tells the model how to answer), so it has no ./bin to resolve.
-    case "$(basename "$skill_dir")" in junkd | ahandoff | tools | explain) continue ;; esac
+    # explain runs no helper (its text only tells the model how to answer), so it has no ./bin to resolve.
+    case "$(basename "$skill_dir")" in explain) continue ;; esac
     # Every skill-local path it does reference must exist after the copy. No look-around
     # here -- ripgrep's default engine rejects it and would exit 2, silently checking
     # nothing. A `../../bin/x` would also match this pattern, but the ../ check above
@@ -593,7 +598,10 @@ done
 [ -x "$installed/handoff/bin/handoff-path" ]
 home="$tmp/home"
 mkdir -p "$home/.claude"
-(cd "$installed/tldr" && [ "$(HOME=$home CLAUDE_CONFIG_DIR=$home/.claude ./bin/tldr-flag status)" = "TL;DR mode: OFF" ])
+(cd "$installed/tldr" && [ "$(env -u CLAUDECODE -u CODEX_THREAD_ID -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID \
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR \
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA \
+    -u JUNK_DRAWER_RUNTIME HOME="$home" CLAUDE_CONFIG_DIR="$home/.claude" ./bin/tldr-flag status)" = "TL;DR mode: OFF" ])
 (cd "$installed/orch" && [ "$(wc -l < ./commands/orch.md)" -gt 100 ] && [ -e ./roles/implementer.md ])
 
 # orch owns the real bin/ and commands/ (both orch.md and init.md); orch-init reaches them
@@ -652,7 +660,7 @@ rg -qF 'The skill never writes into the repo.' "$explain_md" || { echo "junkd: s
 rg -qF -e '- Claude Code: when the Artifact tool exists' "$explain_md" || { echo "junkd: skills/explain/SKILL.md lost the Claude Code Artifact line"; exit 1; }
 
 # The catalog degrades to listing sibling skills instead of claiming the marketplace is empty.
-standalone_catalog=$(cd "$installed/junk-drawer" && HOME=$home ./bin/junk-drawer)
+standalone_catalog=$(cd "$installed/junk-drawer" && env -u ANTIGRAVITY_CONFIG_DIR HOME="$home" ./bin/junk-drawer)
 rg -q 'standalone skills' <<<"$standalone_catalog"
 rg -q '\$orch' <<<"$standalone_catalog"
 
@@ -671,6 +679,12 @@ done
 
 # The prompt-cache check: scripts/cache-check.sh over fixture transcripts in a temp project folder.
 bash "$root/tests/cache-check.sh" >/dev/null 2>&1 || { echo "tests/cache-check.sh failed; run it alone for the reason"; exit 1; }
+
+# Antigravity CLI (agy) package builder, lifecycle hooks, Duet web panel/tools, and optional 24/7 factory suite.
+bash "$root/tests/agy-plugin.sh" >/dev/null 2>&1 || { echo "tests/agy-plugin.sh failed; run it alone for the reason"; exit 1; }
+bash "$root/tests/orch-agy-hook.sh" >/dev/null 2>&1 || { echo "tests/orch-agy-hook.sh failed; run it alone for the reason"; exit 1; }
+bash "$root/tests/junkd-web.sh" >/dev/null 2>&1 || { echo "tests/junkd-web.sh failed; run it alone for the reason"; exit 1; }
+bash "$root/tests/ahandoff-agy.sh" >/dev/null 2>&1 || { echo "tests/ahandoff-agy.sh failed; run it alone for the reason"; exit 1; }
 
 # Ported behaviour is written in junk-drawer's own words: the name of the code it was ported from appears in no file
 # of the repo (tracked or new; .git, the local plans and the orchestrator's store aside). The name is spelled here by

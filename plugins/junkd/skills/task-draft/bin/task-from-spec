@@ -129,7 +129,12 @@ def summary_of(lines, heads):
 
 def tasks_dir(root):
     here = os.path.dirname(os.path.realpath(__file__))
-    for cand in (os.environ.get("ORCH_STATE"), os.path.join(here, "..", "..", "orch", "bin", "orch-state"), os.path.join(here, "orch-state")):
+    for cand in (
+        os.environ.get("ORCH_STATE"),
+        os.path.join(here, "..", "..", "junkd:orch", "bin", "orch-state"),
+        os.path.join(here, "..", "..", "orch", "bin", "orch-state"),
+        os.path.join(here, "orch-state"),
+    ):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             r = subprocess.run([cand, "tasks-dir"], cwd=root, capture_output=True, text=True, check=False)
             if r.returncode == 0 and r.stdout.strip():

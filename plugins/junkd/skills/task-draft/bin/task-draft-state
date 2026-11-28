@@ -37,20 +37,63 @@ ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 
 die() { echo "task-draft-state: $*" >&2; exit 2; }
 
-# _host [<explicit>]: the host name, checked against the four.
+# _under <path> <dir>: is path inside dir (dir non-empty)?
+_under() {
+  [ -n "$2" ] || return 1
+  case "${1%/}/" in "${2%/}"/*) return 0 ;; esac
+  return 1
+}
+
+_agy_data() {
+  printf '%s' "${JD_DATA:-${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}/junk-drawer}"
+}
+
+# _host [<explicit>]: the host name, checked against the five (matching host-lib precedence).
 _host() {
-  local h="${1:-}"
+  local h="${1:-}" self
   if [ -z "$h" ]; then
+    case "$0" in */*) self=${0%/*} ;; *) self=. ;; esac
+    self="$(cd "$self" 2>/dev/null && pwd -L || printf '%s' "$self")/"
     if [ -n "${JUNK_DRAWER_RUNTIME:-}" ]; then h="$JUNK_DRAWER_RUNTIME"
+    elif [ -n "${JD_HOST:-}" ]; then h="$JD_HOST"
+    elif [ -n "${CLAUDECODE:-}" ]; then h=claude
     elif [ -n "${CODEX_THREAD_ID:-}" ]; then h=codex
+    elif [ -n "${PLUGIN_ROOT:-}" ] && { case "${PLUGIN_ROOT%/}/" in */.codex/*) true ;; *) false ;; esac ||
+      _under "$PLUGIN_ROOT" "${CODEX_HOME:-}"; }; then h=codex
+    elif [ -n "${PLUGIN_ROOT:-}" ] && { case "${PLUGIN_ROOT%/}/" in */.gemini/config/plugins/* | */.antigravity-plugin/* | */antigravity-cli/*) true ;; *) false ;; esac ||
+      _under "$PLUGIN_ROOT" "${ANTIGRAVITY_APP_DATA_DIR:-}"; }; then h=agy
+    elif [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then h=claude
     elif [ -n "${KIMI_PLUGIN_ROOT:-}" ]; then h=kimi
-    elif [ -n "${OPENCODE:-}${OPENCODE_PID:-}" ]; then h=opencode
-    else h=claude
+    else
+      case "$self" in
+        */plugins/managed/*) h=kimi ;;
+        */.gemini/config/plugins/* | */.antigravity-plugin/* | */antigravity-cli/*) h=agy ;;
+        *)
+          if [ -n "${ANTIGRAVITY_AGENT:-}" ] || [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] ||
+            [ -n "${ANTIGRAVITY_LS_ADDRESS:-}" ] || [ -n "${PLUGIN_DATA:-}" ]; then
+            h=agy
+          elif [ -n "${OPENCODE:-}${OPENCODE_PID:-}" ]; then
+            h=opencode
+          else
+            case "$self" in
+              */.agents/skills/* | */.opencode/*) h=opencode ;;
+              *)
+                if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then h=claude
+                elif [ -n "${CODEX_HOME:-}" ]; then h=codex
+                elif [ -n "${KIMI_CODE_HOME:-}" ]; then h=kimi
+                elif [ -n "${ANTIGRAVITY_APP_DATA_DIR:-}" ]; then h=agy
+                else h=claude
+                fi
+                ;;
+            esac
+          fi
+          ;;
+      esac
     fi
   fi
   case "$h" in
-    claude | codex | kimi | opencode) echo "$h" ;;
-    *) die "unknown host '$h' (claude, codex, kimi or opencode)" ;;
+    claude | codex | kimi | opencode | agy) echo "$h" ;;
+    *) die "unknown host '$h' (claude, codex, kimi, opencode or agy)" ;;
   esac
 }
 
@@ -96,9 +139,31 @@ jd_warn() {
 # <<< jd-rule
 
 _settings() {
-  local explicit host out answers
+  local explicit host out answers agy_s
   explicit=$(_host_arg settings "$@")
   host=$(_host "$explicit")
+  if [ "$host" = agy ]; then
+    agy_s="$(_agy_data)/settings.json"
+    out=$(jq -rs --arg m_env "${JUNKD_EGM_MODELS:-}" --arg a_env "${JUNKD_EGM_ANSWERS:-}" --arg mk "$jd_mk" "$jd_rule"'
+      def sw($k): .[$k] == true or .[$k] == "true" or .[$k] == "on";
+      (if length == 1 and (.[0] | type) == "object" then
+        (((((.[0].pluginConfigs? | objects) // {}) | jd_opts($mk)) // {}) * (.[0] | del(.pluginConfigs)))
+       else {} end) as $o
+      | ($o | sw("egm_enabled")) as $e
+      | (($e and ($o | sw("egm_models"))) or $m_env == "1") as $m
+      | (if ($a_env | ascii_downcase | gsub("^\\s+|\\s+$"; "")) == "auto" then "auto"
+         elif ($o.egm_answers | type) == "string" and ($o.egm_answers | ascii_downcase | gsub("^\\s+|\\s+$"; "")) == "auto" then "auto"
+         else "manual" end) as $a
+      | "enabled=\($e)", "models=\($m)", "answers=\($a)"
+    ' "$agy_s" 2>/dev/null) || {
+      if [ "${JUNKD_EGM_MODELS:-}" = 1 ]; then out=$'enabled=false\nmodels=true'; else out=$'enabled=false\nmodels=false'; fi
+      answers=manual
+      if [ "$(printf '%s' "${JUNKD_EGM_ANSWERS:-}" | tr '[:upper:]' '[:lower:]')" = auto ]; then answers=auto; fi
+      out="$out"$'\n'"answers=$answers"
+    }
+    printf '%s\nhost=%s\n' "$out" "$host"
+    return 0
+  fi
   if [ "$host" != claude ]; then
     if [ "${JUNKD_EGM_MODELS:-}" = 1 ]; then out=$'enabled=false\nmodels=true'; else out=$'enabled=false\nmodels=false'; fi
     answers=manual
@@ -119,13 +184,19 @@ _settings() {
 }
 
 _egm() {
-  local explicit host root="" f="$CFG/plugins/installed_plugins.json"
+  local explicit host root="" f="$CFG/plugins/installed_plugins.json" cand
   explicit=$(_host_arg egm "$@")
   host=$(_host "$explicit")
-  root=$(jq -r '.plugins["egm@egm"] // [] | (map(select(.scope == "user")) + .)[0].installPath // empty' "$f" 2>/dev/null) || root=""
-  if [ -z "$root" ] || [ ! -f "$root/skills/egm-draft/SKILL.md" ]; then
-    root=""
-    if [ -n "${EGM_ROOT:-}" ] && [ -f "$EGM_ROOT/skills/egm-draft/SKILL.md" ]; then root="$EGM_ROOT"; fi
+  if [ "$host" = agy ]; then
+    for cand in "${EGM_ROOT:-}" "${AGY_PLUGINS_DIR:-${HOME:-}/.gemini/config/plugins}/egm" "${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}/plugins/egm"; do
+      if [ -n "$cand" ] && [ -f "$cand/skills/egm-draft/SKILL.md" ]; then root="$cand"; break; fi
+    done
+  else
+    root=$(jq -r '.plugins["egm@egm"] // [] | (map(select(.scope == "user")) + .)[0].installPath // empty' "$f" 2>/dev/null) || root=""
+    if [ -z "$root" ] || [ ! -f "$root/skills/egm-draft/SKILL.md" ]; then
+      root=""
+      if [ -n "${EGM_ROOT:-}" ] && [ -f "$EGM_ROOT/skills/egm-draft/SKILL.md" ]; then root="$EGM_ROOT"; fi
+    fi
   fi
   if [ -n "$root" ]; then
     echo "egm: installed"
@@ -137,14 +208,24 @@ _egm() {
     codex) echo 'egm is not installed: codex plugin marketplace add google/elephant-goldfish-model && codex plugin add egm@egm, then set EGM_ROOT to the folder that holds skills/egm-draft/SKILL.md' ;;
     kimi) echo 'junkd: egm has no Kimi package; set EGM_ROOT to an EGM checkout (git clone https://github.com/google/elephant-goldfish-model)' ;;
     opencode) echo 'junkd: egm has no OpenCode package; set EGM_ROOT to an EGM checkout (git clone https://github.com/google/elephant-goldfish-model)' ;;
+    agy) echo 'egm is not installed: agy plugin install https://github.com/google/elephant-goldfish-model (or git clone it and set EGM_ROOT to the folder that holds skills/egm-draft/SKILL.md)' ;;
   esac
   return 1
 }
 
 _models() {
-  local f="$CFG/junkd/models.json" out
-  [ $# -eq 0 ] || die "models: unknown argument '$1'"
-  [ -e "$f" ] || return 0
+  local explicit host f="" cand out
+  explicit=$(_host_arg models "$@")
+  host=$(_host "$explicit")
+  if [ "$host" = agy ]; then
+    for cand in "$(_agy_data)/egm/models.json" "$(_agy_data)/models.json" "$(_agy_data)/junkd/models.json"; do
+      if [ -e "$cand" ]; then f="$cand"; break; fi
+    done
+    [ -n "$f" ] || return 0
+  else
+    f="$CFG/junkd/models.json"
+    [ -e "$f" ] || return 0
+  fi
   if ! out=$(jq -c '
       def bad($m): error($m);
       if type != "array" then bad("not an array")

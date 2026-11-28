@@ -40,6 +40,7 @@ Each comes with its title and its task file path.
 ## 3. One pass per spec file
 
 Spawn one read-only agent per spec file, all in parallel. On Claude Code it is a fresh `Explore`-class agent with `model: sonnet`; never `junkd:implementer` or another role that writes.
+On Antigravity CLI (`agy`), call `invoke_subagent(TypeName="research", Model="flash")` per pass; never an editing role.
 Brief each one with: the spec file's path, the repo root, `<since>` and `<head>`, the output of `git log --oneline <since>..<head>`, the done tasks (id, title, task file path), and these rules:
 
 - A **requirement** is a heading or a numbered item of the spec file that states something the product does, has or must not do.

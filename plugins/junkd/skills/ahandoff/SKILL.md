@@ -1,14 +1,45 @@
 ---
 name: ahandoff
-description: Arm the auto handoff loop (at a context threshold - handoff, /clear, /junkd:handon, continue; and resume after the 5h rate limit), optionally running a prompt now; off disarms it, panel toggles its pane, status shows the last measurement and the log path. A Claude Code mod feature of the junkd plugin.
-argument-hint: "[prompt] | off | panel | status"
+description: Arm and control the 24/7 auto handoff loop (context-threshold rotation via handoff and handon, 5h rate-limit sleep and resume, question handling, and stall recovery): detached supervisor cockpit on Antigravity CLI (agy) and hooks module pane on Claude Code.
+argument-hint: "[start [prompt] | status | answer <text> | pause | resume | stop | off | threshold <tokens> | logs | web | panel]"
 ---
 
 # Auto handoff
 
-On Claude Code the junkd plugin's hooks module answers `/junkd:ahandoff` before this text is reached: a prompt (or nothing) arms the loop and runs the prompt, `off` disarms it, `panel` toggles the handoff pane, `status` prints the loop's state, the last measurement and the log path.
+Argument: "$ARGUMENTS"
 
-If you are reading this, the module did not answer. Do nothing except tell the user in one line:
+Choose the behavior for the host running this skill:
 
-- Codex, Kimi Code, OpenCode or any other host that is not Claude Code: the auto handoff loop is a Claude Code mod feature; the `handoff` and `handon` skills save and resume handoffs by hand.
-- Claude Code: the junkd hooks module is not loaded; run `/reload-plugins` after enabling `junkd@junk-drawer`.
+- Codex, Kimi Code, OpenCode or any other host that is not Claude Code or Antigravity CLI: tell the user in one line that the auto handoff loop requires Antigravity CLI (`agy`) or Claude Code, and that the `handoff` and `handon` skills save and resume handoffs by hand; do nothing else.
+- Antigravity CLI: follow the **Antigravity CLI** cockpit instructions below using `./bin/ahandoff-ctl` (and `./bin/ahandoff-run`).
+- Claude Code: the junkd plugin's hooks module answers `/junkd:ahandoff` before this text is reached (a prompt or nothing arms the loop and runs the prompt, `off` disarms it, `panel` toggles the handoff pane, `status` prints the loop's state, the last measurement and the log path). If you read this on Claude Code, the hooks module is not loaded: tell the user in one line to run `/reload-plugins` after enabling `junkd@junk-drawer`, and do nothing else.
+
+## Antigravity CLI
+
+On Antigravity CLI (`agy`), your interactive TUI stays a lightweight **Cockpit** while the detached supervisor (`./bin/ahandoff-run`, controlled via `./bin/ahandoff-ctl` from this skill directory) drives headless `agy -p --mode auto --output-format stream-json` workers in the background across terminal closures:
+
+- **No argument (`/junkd:ahandoff`) — Arrow-key Cockpit menu:**
+  1. Run `./bin/ahandoff-ctl status --json` from this skill directory to inspect the current `phase`, `used_tokens`, `threshold`, `worker_conversation_id`, and any pending `question`.
+  2. Call `ask_question` with concise options matched to the live state (for example: `(Recommended) Show factory status & recent logs`, `Start 24/7 factory (/junkd:orch all)`, `Answer pending worker question` when `phase` is `WAITING_HUMAN`, `Pause factory` or `Resume factory`, `Stop factory`, `Change context threshold`, `Open web panel`).
+  3. Run the corresponding `./bin/ahandoff-ctl` subcommand and report the result concisely.
+
+- **Direct subcommands (run from this skill directory):**
+  - `./bin/ahandoff-ctl start "<prompt>"` (for example `/junkd:ahandoff start "/junkd:orch all"` or `/junkd:ahandoff /junkd:orch all` — treat a bare prompt that is not a subcommand keyword as `start "<prompt>"`): launches `./bin/ahandoff-run --daemon` detached with `setsid` and clean environment (`ANTIGRAVITY_*` session variables scrubbed, `JUNKD_FACTORY_WORKER=1` set). Note: when sandboxed execution prevents spawning detached background `agy` workers with network access, run the `start` or `resume` command outside the sandbox (`BypassSandbox: true`).
+  - `./bin/ahandoff-ctl status` (or `--json`): prints `phase`, supervisor liveness, `worker_conversation_id`, `used_tokens / threshold`, `handoff_count`, `resume_at`, any pending `question`, and log path.
+  - `./bin/ahandoff-ctl answer "<text>"`: queues an answer in `.orch/factory/inbox.json` when `phase` is `WAITING_HUMAN` so the worker resumes immediately; if unanswered past `question_timeout_minutes` (default 10m in unattended night mode), the supervisor instructs the worker to mark the task `blocked` with that question and advance to the next ready task.
+  - `./bin/ahandoff-ctl pause` / `./bin/ahandoff-ctl resume`: pauses the active worker cleanly or resumes from `PAUSED` / `STOPPED`.
+  - `./bin/ahandoff-ctl stop` (alias `off`): stops the supervisor and active worker cleanly and removes `.orch/factory/runner.pid`.
+  - `./bin/ahandoff-ctl threshold <tokens>`: updates the context rotation threshold live (default `300k` = `300000` tokens for the 1M window; accepts `250k` or `250000`).
+  - `./bin/ahandoff-ctl logs -n 50`: tails `.orch/factory/factory.log`.
+  - `./bin/ahandoff-ctl web`: opens the local Handoff / 24/7 Factory tab in `junkd-web` (with automatic terminal/SSH tunnel fallback when headless).
+
+- **Manual takeover & handback:**
+  1. Stop the supervisor: `./bin/ahandoff-ctl stop`
+  2. Enter the live interactive worker session directly in your terminal:
+     `agy --resume "$(jq -r .worker_conversation_id .orch/factory/state.json)"`
+  3. Hand control back when ready: `./bin/ahandoff-ctl resume`
+
+- **State & safety contract (`.orch/factory/`):**
+  - `state.json`: live telemetry (`IDLE`, `RUNNING`, `HANDOFF_DUE`, `ROTATING`, `WAITING_QUOTA`, `WAITING_HUMAN`, `PAUSED`, `RECOVERING`, `CIRCUIT_OPEN`, `DRAINED`, `STOPPED`).
+  - `inbox.json`: atomic lock-protected command queue (`pause`, `resume`, `stop`, `answer`, `set_threshold`).
+  - `runner.pid` & `factory.log`: detached supervisor PID and timestamped transition log (`>= 300k` `/junkd:handoff` -> fresh 0k `/junkd:handon <id>` rotation, 5h quota sleep + `--resume <worker_id>`, stall recovery + 3-retry `CIRCUIT_OPEN`, and `BACKLOG: DRAINED` / `BACKLOG: BLOCKED` completion). Symlinks inside `.orch/factory/` are strictly rejected.

@@ -24,16 +24,22 @@ ccfg="$tmp/claude"           # CLAUDE_CONFIG_DIR
 xhome="$tmp/codex"           # CODEX_HOME
 khome="$tmp/kimi"            # KIMI_CODE_HOME
 xdg="$tmp/xdg"               # XDG_DATA_HOME
+ahome="$tmp/agy"             # ANTIGRAVITY_APP_DATA_DIR
 cdir="$ccfg/junkd"
 xdir="$xhome/junk-drawer/junkd"
 kdir="$khome/junk-drawer/junkd"
 odir="$xdg/opencode/junk-drawer/junkd"
+adir="$ahome/junk-drawer/junkd"
+agy_cid="a1b2c3d4-1111-4111-8111-222222222222"
+cfgbin="$plugin/skills/junkd/bin/junkd-cfg"
 mkdir -p "$home"
 
 # No host signal at all (see skills/handoff/bin/host-lib); each host adds what it sets. HOME is the temp home, so a
 # helper that fell back to $HOME would land in it (checked at the end: it stays empty).
 noh=(env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT -u CLAUDE_CONFIG_DIR -u CODEX_THREAD_ID -u CODEX_HOME -u PLUGIN_ROOT
     -u KIMI_PLUGIN_ROOT -u KIMI_CODE_HOME -u KIMI_SESSION_ID -u OPENCODE -u OPENCODE_PID -u JUNK_DRAWER_RUNTIME
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA
     -u XDG_DATA_HOME HOME="$home")
 # The variables each host exports to a skill's Bash call and to its hooks.
 on_claude=(CLAUDECODE=1 CLAUDE_CONFIG_DIR="$ccfg")
@@ -42,6 +48,7 @@ codex_root="$xhome/plugins/cache/junk-drawer/junkd/0.5.0"
 on_codex_hook=(CODEX_HOME="$xhome" PLUGIN_ROOT="$codex_root" CLAUDE_PLUGIN_ROOT="$codex_root")
 on_kimi=(KIMI_CODE_HOME="$khome" KIMI_PLUGIN_ROOT="$tmp/kimi-plugin")
 on_opencode=(XDG_DATA_HOME="$xdg" OPENCODE=1)
+on_agy=(ANTIGRAVITY_APP_DATA_DIR="$ahome" ANTIGRAVITY_AGENT=1 ANTIGRAVITY_CONVERSATION_ID="$agy_cid")
 
 # ---------------------------------------------------------------- fixtures: 150000 context tokens on every host
 CTX=150000
@@ -60,10 +67,18 @@ cat > "$tmp/kimi.jsonl" <<'JSONL'
 {"type":"context.append_loop_event","event":{"type":"step.end","usage":{"inputOther":1,"inputCacheRead":2,"inputCacheCreation":3,"output":4}}}
 {"type":"context.append_loop_event","event":{"type":"step.end","usage":{"inputOther":50000,"inputCacheRead":90000,"inputCacheCreation":10000,"output":7}}}
 JSONL
+cat > "$tmp/agy.jsonl" <<JSONL
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Active Workspaces:\n- $tmp/proj"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-medium","input_tokens":12000,"cache_read_tokens":0,"output_tokens":11}
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-medium","input_tokens":100000,"cache_read_tokens":50000,"output_tokens":45}
+{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":"tool output after planner response"}
+JSONL
 printf '{"type":"assistant"}\n' > "$tmp/nousage.jsonl"
+printf '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hello"}\n' > "$tmp/agy-nousage.jsonl"
 
 # A hook's stdin: the prompt and the transcript.
 input() { jq -cn --arg p "$1" --arg t "$2" '{prompt: $p, transcript_path: $t, session_id: "s1"}'; }
+agy_input() { jq -cn --arg p "$1" --arg t "$2" --arg c "${3:-$agy_cid}" '{lastUserInput: $p, transcriptPath: $t, conversationId: $c, hookEventName: "PreInvocation"}'; }
 # hook_<host> <prompt> [transcript]: run the hook as that host runs it; sets out (stdout), err (stderr), rc.
 run_hook() { # <stdin> <cmd...>
     local in=$1
@@ -77,6 +92,7 @@ run_hook() { # <stdin> <cmd...>
 hook_claude() { run_hook "$(input "$1" "${2:-$tmp/claude.jsonl}")" "${noh[@]}" "${on_claude[@]}" CLAUDE_PLUGIN_ROOT="$plugin" "$hookbin"; }
 hook_codex() { run_hook "$(input "$1" "${2:-$tmp/codex.jsonl}")" "${noh[@]}" "${on_codex_hook[@]}" bash "$skillhook"; }
 hook_kimi() { run_hook "$(input "$1" "${2:-$tmp/kimi.jsonl}")" "${noh[@]}" "${on_kimi[@]}" bash "$skillhook"; }
+hook_agy() { run_hook "$(agy_input "$1" "${2:-$tmp/agy.jsonl}")" "${noh[@]}" "${on_agy[@]}" bash "$skillhook"; }
 # The CLI as each host's skill runs it.
 cli() { # <host> <args...>; sets out, err, rc
     local host=$1
@@ -87,6 +103,7 @@ cli() { # <host> <args...>; sets out, err, rc
         codex) vars=("${on_codex[@]}") ;;
         kimi) vars=("${on_kimi[@]}") ;;
         opencode) vars=("${on_opencode[@]}") ;;
+        agy) vars=("${on_agy[@]}") ;;
         none) vars=() ;;
     esac
     set +e
@@ -95,13 +112,18 @@ cli() { # <host> <args...>; sets out, err, rc
     set -e
     err=$(cat "$tmp/err")
 }
-dir_of() { case "$1" in claude) echo "$cdir" ;; codex) echo "$xdir" ;; kimi) echo "$kdir" ;; opencode) echo "$odir" ;; esac; }
-reset() { rm -rf "$ccfg" "$xhome" "$khome" "$xdg"; }
+dir_of() { case "$1" in claude) echo "$cdir" ;; codex) echo "$xdir" ;; kimi) echo "$kdir" ;; opencode) echo "$odir" ;; agy) echo "$adir" ;; esac; }
+reset() { rm -rf "$ccfg" "$xhome" "$khome" "$xdg" "$ahome"; }
 blocked() { # <host> <what>: the hook refused the prompt as that host refuses one
     case "$1" in
         codex)
             [ "$rc" = 0 ] && jq -e '.continue == false and (.stopReason | test("ctx-limit reached")) and (.systemMessage | length > 0)' <<<"$out" >/dev/null ||
                 fail "$2: codex did not answer continue:false (rc $rc, out $out, err $err)"
+            ;;
+        agy)
+            [ "$rc" = 0 ] && [ -z "$err" ] &&
+                jq -e '.terminationBehavior == "terminate" and (.injectSteps | length == 1) and (.injectSteps[0].errorMessage.userMessage | test("ctx-limit reached: '"$CTX"' >= ")) and (.injectSteps[0].errorMessage.userMessage | contains("/junkd:handoff")) and (.injectSteps[0].errorMessage.userMessage | contains("/junkd:ctx-limit off"))' <<<"$out" >/dev/null ||
+                fail "$2: agy did not answer PreInvocation terminate + errorMessage (rc $rc, out $out, err $err)"
             ;;
         *)
             [ "$rc" = 2 ] && rg -qF "ctx-limit reached: $CTX >= " <<<"$err" && [ -z "$out" ] ||
@@ -111,6 +133,10 @@ blocked() { # <host> <what>: the hook refused the prompt as that host refuses on
 }
 passed() { # <what>: the hook let the prompt through without a word
     [ "$rc" = 0 ] && [ -z "$out" ] && [ -z "$err" ] || fail "$1: expected a silent pass (rc $rc, out $out, err $err)"
+}
+agy_passed() { # <what>: on agy, a no-op hook emits {} and exits 0
+    [ "$rc" = 0 ] && [ -z "$err" ] && jq -e '. == {}' <<<"$out" >/dev/null ||
+        fail "$1: expected agy {} pass (rc $rc, out $out, err $err)"
 }
 
 # ---------------------------------------------------------------- the links reach the real scripts
@@ -122,7 +148,7 @@ done
 [ "$(readlink -f "$tokens")" = "$(readlink -f "$plugin/skills/ctx-tokens/bin/ctx-tokens")" ] || fail "bin/ctx-tokens does not reach skills/ctx-tokens"
 
 # ---------------------------------------------------------------- the CLI on every host: its own junkd folder only
-for host in claude codex kimi opencode; do
+for host in claude codex kimi opencode agy; do
     reset
     d=$(dir_of "$host")
     cli "$host" status
@@ -159,7 +185,7 @@ for host in claude codex kimi opencode; do
     [ ! -e "$d/ctx-limit-threshold" ] && [ "$out" = "ctx-limit OFF." ] || fail "$host off left the threshold"
     cli "$host" on
     want=200000
-    [ "$host" = claude ] && want=300000
+    if [ "$host" = claude ] || [ "$host" = agy ]; then want=300000; fi
     [ "$(cat "$d/ctx-limit-threshold")" = $want ] || fail "$host on: default is not $want"
     cli "$host" reset
     [ ! -e "$d/ctx-limit-threshold" ] || fail "$host reset left the threshold"
@@ -178,7 +204,7 @@ for host in claude codex kimi opencode; do
     rg -qF 'action: cmd' <<<"$out" && rg -qF '  cmd: say hi there' <<<"$out" || fail "$host status with cmd: $out"
 
     # never another host's folder
-    for other in claude codex kimi opencode; do
+    for other in claude codex kimi opencode agy; do
         [ "$other" = "$host" ] && continue
         [ ! -e "$(dir_of "$other")" ] || fail "$host wrote into $other's folder $(dir_of "$other")"
     done
@@ -381,8 +407,146 @@ tok "${on_kimi[@]}" "$tokens" --cwd "$tmp/elsewhere"
 # no host signal: the old guess, the Claude Code folder under $HOME first, then Codex, then Kimi Code
 tok CODEX_HOME="$xhome" "$tokens" --cwd "$proj" -h
 rg -qF 'remaining 108k' <<<"$out" || fail "ctx-tokens with no host signal does not fall back to Codex: rc $rc $out $err"
+
+# ---------------------------------------------------------------- Antigravity CLI (agy): ctx-limit-hook, settings.json sync, ctx-tokens & opencode fix
 reset
-rm -rf "$home/.claude" "$home/.codex" "$home/.kimi-code"
+hook_agy "continue"
+agy_passed "agy off (no threshold file)"
+cli agy 100k
+hook_agy "continue"
+blocked agy "agy past the limit"
+cli agy 150000
+hook_agy "continue"
+blocked agy "agy at the limit"
+cli agy 150001
+hook_agy "continue"
+agy_passed "agy one under the limit"
+cli agy 100k
+hook_agy "continue" "$tmp/agy-nousage.jsonl"
+agy_passed "agy transcript with no usage"
+hook_agy "continue" "$tmp/missing.jsonl"
+agy_passed "agy missing transcript"
+
+# Fallback to brain/<conversationId>/.system_generated/logs/transcript.jsonl when transcriptPath is omitted
+mkdir -p "$ahome/brain/$agy_cid/.system_generated/logs"
+cp "$tmp/agy.jsonl" "$ahome/brain/$agy_cid/.system_generated/logs/transcript.jsonl"
+run_hook "$(jq -cn --arg c "$agy_cid" '{lastUserInput: "continue", conversationId: $c, hookEventName: "PreInvocation"}')" \
+    "${noh[@]}" "${on_agy[@]}" bash "$skillhook"
+blocked agy "agy fallback via conversationId"
+
+# Warn and cmd actions on agy output valid PreInvocation injectSteps JSON
+cli agy action warn
+hook_agy "continue"
+[ "$rc" = 0 ] && [ -z "$err" ] &&
+    jq -e '(.injectSteps | length == 1) and (.injectSteps[0].systemMessage.systemMessage | test("ctx-limit: context is '"$CTX"' tokens \\(limit 100000\\)")) and (.injectSteps[0].systemMessage.systemMessage | contains("/junkd:handoff"))' <<<"$out" >/dev/null ||
+    fail "agy warn: rc $rc, out $out, err $err"
+
+cli agy cmd 'printf "%s %s" "$CTX_TOKENS" "$CTX_LIMIT" > "'"$tmp/cmd-agy"'"'
+hook_agy "continue"
+[ "$rc" = 0 ] && [ -z "$err" ] &&
+    jq -e '(.injectSteps | length == 1) and (.injectSteps[0].systemMessage.systemMessage | test("ctx-limit: context is '"$CTX"' tokens"))' <<<"$out" >/dev/null ||
+    fail "agy cmd hook output: rc $rc, out $out, err $err"
+[ "$(cat "$tmp/cmd-agy")" = "$CTX 100000" ] || fail "agy cmd did not receive CTX_TOKENS and CTX_LIMIT"
+cli agy action block
+
+# Escape hatches on agy (both /junkd:* and bare forms, plus /ahandoff, /compact, /clear) vs lookalikes
+for p in '/junkd:ctx-limit' '/junkd:ctx-limit off' '/junkd:handoff' '/junkd:handoff save' '/junkd:handon abc' \
+    '/junkd:ahandoff' '/junkd:ahandoff status' '/ctx-limit' '/ctx-limit off' '/handoff' '/handoff save' \
+    '/handon abc' '/ahandoff' '/ahandoff status' '/compact' '/compact keep tests' '/clear' \
+    '   /junkd:ahandoff pause' $'\t/junkd:ctx-limit status'; do
+    hook_agy "$p"
+    agy_passed "agy escape '$p'"
+done
+for p in '/junkd:ctx-limiter' '/junkd:handoffs' '/junkd:handonx' '/junkd:ahandoffx' '/junkd:orch' \
+    '/ctx-limiter' '/handoffs' '/handonx' '/ahandoffx' '/compaction' 'please /junkd:handoff' 'explain /junkd:ahandoff'; do
+    hook_agy "$p"
+    blocked agy "agy lookalike '$p'"
+done
+
+# settings.json (junkd-cfg) bidirectional sync with ctx-limit and ctx-limit-hook on agy
+reset
+agy_cfg() { "${noh[@]}" "${on_agy[@]}" "$cfgbin" "$@"; }
+agy_cfg set ctx_enabled=true >/dev/null
+cli agy status
+rg -qF 'ON @ 300000 tokens — action: block' <<<"$out" || fail "agy status from junkd-cfg default 300k: $out"
+agy_cfg set ctx_threshold=120k ctx_action=warn >/dev/null
+cli agy status
+rg -qF 'ON @ 120000 tokens — action: warn' <<<"$out" || fail "agy status from junkd-cfg 120k warn: $out"
+hook_agy "continue"
+jq -e '.injectSteps[0].systemMessage.systemMessage | test("limit 120000")' <<<"$out" >/dev/null ||
+    fail "agy hook did not honor junkd-cfg 120k warn: $out"
+cli agy 140k
+[ "$(agy_cfg get ctx_threshold)" = "140000" ] && [ "$(agy_cfg get ctx_enabled)" = "true" ] ||
+    fail "ctx-limit 140k did not sync settings.json"
+cli agy action block
+[ "$(agy_cfg get ctx_action)" = "block" ] || fail "ctx-limit action block did not sync settings.json"
+hook_agy "continue"
+blocked agy "agy after synced 140k block"
+cli agy off
+[ "$(agy_cfg get ctx_enabled)" = "false" ] || fail "ctx-limit off did not sync ctx_enabled=false"
+hook_agy "continue"
+agy_passed "agy after synced off"
+cli agy on
+[ "$(agy_cfg get ctx_enabled)" = "true" ] && [ "$(agy_cfg get ctx_threshold)" = "140000" ] ||
+    fail "ctx-limit on did not re-enable with stored 140000 threshold"
+
+# ctx-tokens on agy: explicit file, auto-detect, --agy, --json, --raw, --transcript, conversationId, and --cwd scan
+reset
+tok "$tokens" --agy "$tmp/agy.jsonl"
+[ "$out" = $CTX ] || fail "ctx-tokens --agy <file>: $out $err"
+tok "$tokens" "$tmp/agy.jsonl"
+[ "$out" = $CTX ] || fail "ctx-tokens <agy file> auto-detect: $out $err"
+tok "$tokens" --agy -h "$tmp/agy.jsonl"
+[ "$out" = "ctx 150k ($CTX) | remaining 850k (850000) | window 1000000 | out 45" ] || fail "ctx-tokens --agy -h: $out"
+tok "$tokens" --agy --raw "$tmp/agy.jsonl"
+[ "$out" = $CTX ] || fail "ctx-tokens --agy --raw: $out"
+tok "$tokens" --agy --json --transcript "$tmp/agy.jsonl"
+jq -e --argjson c "$CTX" '.context_tokens == $c and .input_tokens == $c and .output_tokens == 45 and .context_window == 1000000 and .remaining_tokens == 850000' <<<"$out" >/dev/null ||
+    fail "ctx-tokens --agy --json: $out"
+tok "$tokens" "$tmp/agy-nousage.jsonl"
+[ "$rc" = 1 ] && rg -qF 'no supported usage record' <<<"$err" || fail "ctx-tokens agy no usage: rc $rc $err"
+
+# JD_HOST=agy via ANTIGRAVITY_CONVERSATION_ID
+mkdir -p "$ahome/brain/$agy_cid/.system_generated/logs"
+cp "$tmp/agy.jsonl" "$ahome/brain/$agy_cid/.system_generated/logs/transcript.jsonl"
+tok "${on_agy[@]}" "$tokens"
+[ "$out" = $CTX ] || fail "ctx-tokens on agy via ANTIGRAVITY_CONVERSATION_ID: rc $rc $out $err"
+
+# --agy --cwd <dir> when ANTIGRAVITY_CONVERSATION_ID is unset (including spaces in workspace and app_data paths!)
+space_app="$tmp/agy app space"
+space_proj="$tmp/proj with space"
+mkdir -p "$space_app/brain/conv-old/.system_generated/logs" "$space_app/brain/conv-other/.system_generated/logs" "$space_proj"
+cat > "$space_app/brain/conv-old/.system_generated/logs/transcript.jsonl" <<JSONL
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Active Workspaces:\n- $space_proj"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","input_tokens":120000,"cache_read_tokens":30000,"output_tokens":12}
+JSONL
+sleep 1
+cat > "$space_app/brain/conv-other/.system_generated/logs/transcript.jsonl" <<JSONL
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Active Workspaces:\n- $tmp/other-proj"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","input_tokens":999000,"cache_read_tokens":0,"output_tokens":1}
+JSONL
+tok ANTIGRAVITY_APP_DATA_DIR="$space_app" "$tokens" --agy --cwd "$space_proj"
+[ "$out" = $CTX ] || fail "ctx-tokens --agy --cwd with spaces picked wrong transcript: rc $rc $out $err"
+tok ANTIGRAVITY_APP_DATA_DIR="$space_app" "$tokens" --agy --cwd "$tmp/nonexistent-proj"
+[ "$rc" = 1 ] && [ "$err" = "no transcript" ] || fail "ctx-tokens --agy --cwd unmatched workspace should fail: rc $rc $out $err"
+
+# OpenCode non-fallback fix: when JD_HOST=opencode, never silently read stale Claude/Codex/Kimi/Agy transcripts!
+mkdir -p "$ccfg/projects/$(printf '%s' "$proj" | sed 's/[^A-Za-z0-9]/-/g')" "$xhome/sessions/2026/10/19" "$khome/sessions/p/session_1/agents/main"
+cp "$tmp/claude.jsonl" "$ccfg/projects/$(printf '%s' "$proj" | sed 's/[^A-Za-z0-9]/-/g')/sess.jsonl"
+cp "$tmp/codex.jsonl" "$xhome/sessions/2026/10/19/rollout-1.jsonl"
+jq -cn --arg d "$proj" '{workDir: $d}' > "$khome/sessions/p/session_1/state.json"
+cp "$tmp/kimi.jsonl" "$khome/sessions/p/session_1/agents/main/wire.jsonl"
+tok "${on_opencode[@]}" CLAUDE_CONFIG_DIR="$ccfg" CODEX_HOME="$xhome" KIMI_CODE_HOME="$khome" ANTIGRAVITY_APP_DATA_DIR="$ahome" "$tokens" --cwd "$proj"
+[ "$rc" = 1 ] && [ "$err" = "no transcript" ] ||
+    fail "ctx-tokens on OpenCode fell back to another host's stale transcript: rc $rc, out $out, err $err"
+# Explicit --auto or explicit host flag still works even on OpenCode
+tok "${on_opencode[@]}" CODEX_HOME="$xhome" "$tokens" --auto --cwd "$proj"
+[ "$out" = $CTX ] || fail "ctx-tokens --auto on OpenCode did not search transcripts: rc $rc $out $err"
+tok "${on_opencode[@]}" ANTIGRAVITY_APP_DATA_DIR="$ahome" "$tokens" --agy --cwd "$proj"
+[ "$out" = $CTX ] || fail "ctx-tokens --agy on OpenCode failed: rc $rc $out $err"
+
+reset
+rm -rf "$home/.claude" "$home/.codex" "$home/.kimi-code" "$home/.gemini"
 
 # Nothing ever landed in the temp home but what a test put there and took away.
 [ -z "$(ls -A "$home")" ] || fail "something was written under HOME: $(ls -A "$home")"

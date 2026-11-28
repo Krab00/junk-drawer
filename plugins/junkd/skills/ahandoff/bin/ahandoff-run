@@ -1,0 +1,1634 @@
+#!/usr/bin/env python3
+"""Detached 24/7 factory supervisor for Antigravity CLI (agy).
+
+Drives child `agy -p --mode auto --output-format stream-json` workers through:
+  1. Context threshold rotation (>= threshold -> /handoff -> fresh /handon <id>)
+  2. 5h quota / rate-limit sleep and same-session --resume
+  3. Human question handling (inbox answer or unattended night-mode auto-block)
+  4. Inactivity stall / crash recovery and circuit breaker
+  5. Backlog completion (BACKLOG: DRAINED / BACKLOG: BLOCKED) and inbox controls
+
+Python 3 standard library only.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import errno
+import fcntl
+import json
+import os
+import pathlib
+import queue
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+SCRUBBED_ENV_KEYS = (
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_SOURCE_METADATA",
+)
+
+PLAIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+TOKEN_SUFFIX_RE = re.compile(r"^(\d+)([kKmM]?)$")
+BACKLOG_DONE_RE = re.compile(r"\bBACKLOG:\s*(DRAINED|BLOCKED)\b")
+QUOTA_HINT_RE = re.compile(
+    r"(RESOURCE_EXHAUSTED|\b429\b|rate[-_ ]limit|quota|too many requests|"
+    r"5h[-_ ]limit|five_hour|reset_in_seconds|retry[-_ ]?after)",
+    re.IGNORECASE,
+)
+RESET_KV_RE = re.compile(
+    r"(?:reset_in_seconds|resetInSeconds|retry[-_ ]?after(?:[-_ ]?seconds)?|retryAfterSeconds)"
+    r"\s*[:= ]\s*(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+RESET_HM_RE = re.compile(
+    r"(\d+)\s*h(?:ours?)?\s*(?:(\d+)\s*m(?:in(?:ute)?s?)?)?",
+    re.IGNORECASE,
+)
+RESET_SEC_PROSE_RE = re.compile(
+    r"(?:reset|retry|try again|wait)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds)\b",
+    re.IGNORECASE,
+)
+QUESTION_PREFIX_RE = re.compile(
+    r"(?mi)^\s*(?:QUESTION|ASK_HUMAN|WAITING_FOR_USER)\s*:\s*(.+)$"
+)
+
+MAX_HANDOFF_ASKS = 3
+DEFAULT_CONTINUATION_PROMPT = "/junkd:orch all"
+
+
+class SymlinkSecurityError(RuntimeError):
+    """Raised when any path in .orch/factory or settings is a symlink."""
+
+
+def utc_now_iso(ts: Optional[float] = None) -> str:
+    dt = datetime.fromtimestamp(ts if ts is not None else time.time(), tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def resolve_app_dir() -> str:
+    app_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or ""
+    if not app_dir:
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        app_dir = os.path.join(home.rstrip("/") or "/", ".gemini", "antigravity-cli")
+    stripped = app_dir.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def resolve_jd_data() -> str:
+    raw = os.environ.get("JD_DATA") or ""
+    if not raw:
+        raw = os.path.join(resolve_app_dir(), "junk-drawer")
+    stripped = raw.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def find_repo_root(start_dir: str) -> str:
+    cur = os.path.abspath(start_dir or os.getcwd())
+    try:
+        res = subprocess.run(
+            ["git", "-C", cur, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            top = res.stdout.strip()
+            up = top
+            while not os.path.exists(os.path.join(up, ".orch")) and "/.worktrees/" in up:
+                up = up[: up.rfind("/.worktrees/")]
+            return up if os.path.exists(os.path.join(up, ".orch")) else top
+    except Exception:
+        pass
+
+    walk = cur
+    while True:
+        if (
+            os.path.lexists(os.path.join(walk, ".orch"))
+            or os.path.lexists(os.path.join(walk, ".git"))
+        ):
+            return walk
+        if "/.worktrees/" in walk:
+            walk = walk[: walk.rfind("/.worktrees/")]
+            continue
+        parent = os.path.dirname(walk)
+        if parent == walk:
+            break
+        walk = parent
+    return cur
+
+
+def check_factory_no_symlinks(repo_root: str, extra_files: Tuple[str, ...] = ()) -> str:
+    if os.path.islink(repo_root):
+        raise SymlinkSecurityError(f"refusing symlinked repo root: {repo_root}")
+    orch_dir = os.path.join(repo_root, ".orch")
+    if os.path.islink(orch_dir):
+        raise SymlinkSecurityError(f"refusing symlinked .orch directory: {orch_dir}")
+    if os.path.exists(orch_dir) and not os.path.isdir(orch_dir):
+        raise SymlinkSecurityError(f".orch exists and is not a directory: {orch_dir}")
+
+    factory_dir = os.path.join(orch_dir, "factory")
+    if os.path.islink(factory_dir):
+        raise SymlinkSecurityError(f"refusing symlinked .orch/factory directory: {factory_dir}")
+    if os.path.exists(factory_dir) and not os.path.isdir(factory_dir):
+        raise SymlinkSecurityError(f".orch/factory exists and is not a directory: {factory_dir}")
+
+    names = ("state.json", "inbox.json", "runner.pid", "factory.log", ".inbox.lock") + extra_files
+    for name in names:
+        fp = os.path.join(factory_dir, name)
+        if os.path.islink(fp):
+            raise SymlinkSecurityError(f"refusing symlinked factory file: {fp}")
+        if os.path.exists(fp) and os.path.isdir(fp):
+            raise SymlinkSecurityError(f"factory file path is a directory: {fp}")
+    return factory_dir
+
+
+def ensure_factory_dir(repo_root: str) -> str:
+    factory_dir = check_factory_no_symlinks(repo_root)
+    os.makedirs(factory_dir, mode=0o700, exist_ok=True)
+    return check_factory_no_symlinks(repo_root)
+
+
+def atomic_write_factory_text(repo_root: str, filename: str, content: str, mode: int = 0o600) -> None:
+    factory_dir = ensure_factory_dir(repo_root)
+    target = os.path.join(factory_dir, filename)
+    if os.path.islink(target):
+        raise SymlinkSecurityError(f"refusing symlinked factory file: {target}")
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=factory_dir,
+            prefix=f".{filename}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            os.fchmod(tf.fileno(), mode)
+            tf.write(content)
+            tf.flush()
+            os.fsync(tf.fileno())
+        check_factory_no_symlinks(repo_root, (filename,))
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def atomic_write_factory_json(repo_root: str, filename: str, data: Any) -> None:
+    atomic_write_factory_text(repo_root, filename, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def read_factory_json(repo_root: str, filename: str, default: Any) -> Any:
+    factory_dir = check_factory_no_symlinks(repo_root, (filename,))
+    target = os.path.join(factory_dir, filename)
+    if not os.path.exists(target):
+        return default
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SymlinkSecurityError(f"refusing symlinked factory file: {target}") from exc
+        return default
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    except Exception:
+        return default
+    if not raw.strip():
+        return default
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return default
+
+
+def append_factory_log(repo_root: str, phase: str, message: str) -> None:
+    factory_dir = ensure_factory_dir(repo_root)
+    log_path = os.path.join(factory_dir, "factory.log")
+    if os.path.islink(log_path):
+        raise SymlinkSecurityError(f"refusing symlinked factory.log: {log_path}")
+    clean_msg = message.replace("\r", " ").replace("\n", " ").strip()
+    line = f"{utc_now_iso()} [{phase}] {clean_msg}\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(log_path, flags, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8", errors="replace"))
+    finally:
+        os.close(fd)
+
+
+def drain_inbox(repo_root: str) -> List[Dict[str, Any]]:
+    factory_dir = ensure_factory_dir(repo_root)
+    lock_path = os.path.join(factory_dir, ".inbox.lock")
+    inbox_path = os.path.join(factory_dir, "inbox.json")
+    if os.path.islink(lock_path) or os.path.islink(inbox_path):
+        raise SymlinkSecurityError(f"refusing symlink in factory inbox: {inbox_path}")
+    if not os.path.exists(inbox_path):
+        return []
+
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(lock_path, flags, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        items = read_factory_json(repo_root, "inbox.json", [])
+        if not isinstance(items, list) or not items:
+            return []
+        atomic_write_factory_json(repo_root, "inbox.json", [])
+        return [x for x in items if isinstance(x, dict)]
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError as exc:
+        return exc.errno == errno.EPERM
+
+
+def normalize_threshold_tokens(raw: Any, default_tokens: int = 300000) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default_tokens
+    if isinstance(raw, (int, float)):
+        n = int(raw)
+        if n <= 0:
+            raise ValueError(f"threshold must be positive, got {raw!r}")
+        if n <= 100:
+            return n * 10000
+        if n <= 1000:
+            return n * 1000
+        return n
+    if isinstance(raw, str):
+        s = raw.strip()
+        m = TOKEN_SUFFIX_RE.match(s)
+        if not m:
+            raise ValueError(f"invalid threshold {raw!r}")
+        base = int(m.group(1))
+        suf = m.group(2).lower()
+        if base <= 0:
+            raise ValueError(f"threshold must be positive, got {raw!r}")
+        if suf == "k":
+            return base * 1000
+        if suf == "m":
+            return base * 1000000
+        if base <= 100:
+            return base * 10000
+        if base <= 1000:
+            return base * 1000
+        return base
+    raise ValueError(f"invalid threshold {raw!r}")
+
+
+def _as_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "on", "1"):
+            return True
+        if low in ("false", "off", "0"):
+            return False
+    return default
+
+
+def _as_int(val: Any, default: int, lo: int, hi: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        n = int(str(val).strip()) if isinstance(val, str) else int(val)
+    except (ValueError, TypeError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def load_handoff_settings(jd_data: str) -> Dict[str, Any]:
+    raw: Dict[str, Any] = {}
+    if jd_data and not os.path.islink(jd_data):
+        sp = os.path.join(jd_data, "settings.json")
+        if os.path.isfile(sp) and not os.path.islink(sp):
+            try:
+                with open(sp, "r", encoding="utf-8") as fh:
+                    parsed = json.load(fh)
+                if isinstance(parsed, dict):
+                    raw = parsed
+            except Exception:
+                raw = {}
+
+    cfg_thr = _as_int(raw.get("handoff_threshold"), 300, 1, 10000)
+    thr_tokens = cfg_thr * 10000 if cfg_thr <= 100 else cfg_thr * 1000
+
+    return {
+        "handoff_enabled": _as_bool(raw.get("handoff_enabled"), True),
+        "handoff_resumeAfterLimit": _as_bool(raw.get("handoff_resumeAfterLimit"), True),
+        "threshold_tokens": thr_tokens,
+        "question_timeout_minutes": _as_int(raw.get("handoff_question_timeout"), 10, 1, 1440),
+        "stall_minutes": _as_int(raw.get("handoff_stall_minutes"), 15, 1, 120),
+        "circuit_retries": _as_int(raw.get("handoff_circuit_retries"), 3, 1, 20),
+    }
+
+
+def read_transcript_tokens(app_dir: str, conv_id: str) -> Tuple[int, float]:
+    """Returns (latest_used_tokens, mtime) from worker's transcript.jsonl if available."""
+    if not conv_id or not PLAIN_ID_RE.match(conv_id) or not app_dir or os.path.islink(app_dir):
+        return 0, 0.0
+    brain_dir = os.path.join(app_dir, "brain")
+    conv_dir = os.path.join(brain_dir, conv_id)
+    tx_path = os.path.join(conv_dir, ".system_generated", "logs", "transcript.jsonl")
+    for p in (brain_dir, conv_dir, tx_path):
+        if os.path.islink(p):
+            return 0, 0.0
+    if not os.path.isfile(tx_path):
+        return 0, 0.0
+    try:
+        st = os.stat(tx_path)
+        size = st.st_size
+        offset = max(0, size - 1024 * 1024)
+        with open(tx_path, "rb") as fh:
+            if offset > 0:
+                fh.seek(offset)
+                fh.readline()
+            content = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return 0, 0.0
+
+    used = 0
+    for line in content.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("type") == "PLANNER_RESPONSE" or "usage" in obj or "input_tokens" in obj:
+            usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else obj
+            if usage.get("input_tokens") is not None or usage.get("cache_read_tokens") is not None:
+                inp = int(usage.get("input_tokens") or 0)
+                cread = int(usage.get("cache_read_tokens") or 0)
+                cand = inp + cread
+                if cand > 0:
+                    used = cand
+    return used, st.st_mtime
+
+
+def handoff_id_from_path(path: str) -> str:
+    stem = os.path.basename(path)
+    if stem.lower().endswith(".md"):
+        stem = stem[:-3]
+    if "_" in stem:
+        return stem.rsplit("_", 1)[1]
+    return stem
+
+
+def scan_handoff_files(repo_root: str, jd_data: str) -> Dict[str, int]:
+    """Maps real file path -> mtime_ns for valid non-symlink handoff markdown files."""
+    found: Dict[str, int] = {}
+    cand_dirs: List[str] = []
+    if jd_data and not os.path.islink(jd_data):
+        cand_dirs.append(os.path.join(jd_data, "handoffs"))
+    if repo_root and not os.path.islink(repo_root):
+        cand_dirs.append(os.path.join(repo_root, "handoffs"))
+
+    for d in cand_dirs:
+        if os.path.islink(d) or not os.path.isdir(d):
+            continue
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        for name in entries:
+            if not name.lower().endswith(".md") or name.startswith("."):
+                continue
+            fp = os.path.join(d, name)
+            if os.path.islink(fp) or not os.path.isfile(fp):
+                continue
+            try:
+                st = os.lstat(fp)
+            except OSError:
+                continue
+            if not os.path.isfile(fp):
+                continue
+            hid = handoff_id_from_path(fp)
+            if not hid:
+                continue
+            found[os.path.abspath(fp)] = st.st_mtime_ns
+    return found
+
+
+def find_newest_new_handoff(before: Dict[str, int], after: Dict[str, int]) -> Optional[Tuple[str, str]]:
+    """Returns (handoff_id, path) of newest created/modified handoff file since `before`."""
+    candidates: List[Tuple[int, str]] = []
+    for path, mtime_ns in after.items():
+        prev_ns = before.get(path)
+        if prev_ns is None or mtime_ns > prev_ns:
+            candidates.append((mtime_ns, path))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    best_path = candidates[0][1]
+    return handoff_id_from_path(best_path), best_path
+
+
+def extract_quota_wait_seconds(
+    event_objs: List[Dict[str, Any]],
+    error_blob: str,
+    default_wait_sec: float,
+) -> float:
+    keys = (
+        "reset_in_seconds",
+        "resetInSeconds",
+        "retry_after_seconds",
+        "retryAfterSeconds",
+        "retry_after",
+    )
+    for obj in reversed(event_objs):
+        scopes: List[Dict[str, Any]] = [obj]
+        res = obj.get("result")
+        if isinstance(res, dict):
+            scopes.insert(0, res)
+            err_dict = res.get("error")
+            if isinstance(err_dict, dict):
+                scopes.insert(0, err_dict)
+        top_err = obj.get("error")
+        if isinstance(top_err, dict):
+            scopes.insert(0, top_err)
+        for sc in scopes:
+            for k in keys:
+                val = sc.get(k)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                    return float(val)
+                if isinstance(val, str):
+                    try:
+                        fval = float(val.strip())
+                        if fval >= 0:
+                            return fval
+                    except ValueError:
+                        pass
+
+    m_kv = RESET_KV_RE.search(error_blob)
+    if m_kv:
+        return float(m_kv.group(1))
+
+    m_sec = RESET_SEC_PROSE_RE.search(error_blob)
+    if m_sec:
+        return float(m_sec.group(1))
+
+    # Avoid matching plain "5h rate limit" as 5h0m unless minutes are given or explicit "in Xh Ym"
+    m_in_hm = re.search(
+        r"(?:in|after|resets?\s+in)\s+(\d+)\s*h(?:ours?)?\s*(?:(\d+)\s*m(?:in(?:ute)?s?)?)?",
+        error_blob,
+        re.IGNORECASE,
+    )
+    if m_in_hm:
+        hours = int(m_in_hm.group(1))
+        mins = int(m_in_hm.group(2) or "0")
+        return float(hours * 3600 + mins * 60)
+
+    m_hm = re.search(r"(\d+)\s*h(?:ours?)?\s+(\d+)\s*m(?:in(?:ute)?s?)?", error_blob, re.IGNORECASE)
+    if m_hm:
+        return float(int(m_hm.group(1)) * 3600 + int(m_hm.group(2)) * 60)
+
+    return float(default_wait_sec)
+
+
+def extract_question_from_step(su: Dict[str, Any]) -> Optional[str]:
+    tool_name = str(su.get("tool_name") or su.get("name") or "").strip()
+    step_type = str(su.get("step_type") or "").strip()
+    tc = su.get("tool_call") if isinstance(su.get("tool_call"), dict) else {}
+    tc_name = str(tc.get("name") or "").strip()
+
+    is_ask_tool = any(
+        n in ("ask_question", "AskUserQuestion")
+        for n in (tool_name, step_type, tc_name)
+    )
+    if not is_ask_tool:
+        return None
+
+    for container in (su, su.get("args"), tc.get("args"), su.get("input")):
+        if not isinstance(container, dict):
+            continue
+        qs = container.get("questions")
+        if isinstance(qs, list) and qs:
+            parts: List[str] = []
+            for q in qs:
+                if isinstance(q, dict) and isinstance(q.get("question"), str) and q["question"].strip():
+                    qtxt = q["question"].strip()
+                    opts = q.get("options")
+                    if isinstance(opts, list) and opts:
+                        opt_str = ", ".join(str(o) for o in opts if str(o).strip())
+                        if opt_str:
+                            qtxt = f"{qtxt} [{opt_str}]"
+                    parts.append(qtxt)
+                elif isinstance(q, str) and q.strip():
+                    parts.append(q.strip())
+            if parts:
+                return " | ".join(parts)
+        q_single = container.get("question")
+        if isinstance(q_single, str) and q_single.strip():
+            return q_single.strip()
+
+    delta = str(su.get("text_delta") or "").strip()
+    return delta or "Agent requested user input via ask_question."
+
+
+def detect_question_in_response(response_text: str) -> Optional[str]:
+    s = response_text.strip()
+    if not s:
+        return None
+    m_pref = QUESTION_PREFIX_RE.search(s)
+    if m_pref:
+        return m_pref.group(1).strip()
+
+    # Strip fenced code blocks before checking trailing question mark
+    stripped_fences = re.sub(r"```[\s\S]*?```", "", s).strip()
+    lines = [ln.strip() for ln in stripped_fences.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    last_line = lines[-1]
+    if last_line.endswith("?"):
+        # Return trailing paragraph containing the question
+        paras = [p.strip() for p in re.split(r"\n\s*\n", stripped_fences) if p.strip()]
+        q = paras[-1] if paras else last_line
+        return q[:1000]
+    return None
+
+
+def build_worker_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    for k in SCRUBBED_ENV_KEYS:
+        env.pop(k, None)
+    env["JUNKD_FACTORY_WORKER"] = "1"
+    return env
+
+
+def terminate_worker_group(proc: subprocess.Popen) -> None:  # type: ignore[type-arg]
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+class TurnOutcome:
+    def __init__(self) -> None:
+        self.returncode: int = 0
+        self.conversation_id: str = ""
+        self.used_tokens: int = 0
+        self.result_status: str = ""
+        self.result_error: str = ""
+        self.response_text: str = ""
+        self.stderr_text: str = ""
+        self.non_json_stdout: List[str] = []
+        self.event_objs: List[Dict[str, Any]] = []
+        self.saw_result: bool = False
+        self.ask_question_text: Optional[str] = None
+        self.stalled: bool = False
+        self.interrupted_by: str = ""  # "stop" | "pause" | "signal"
+
+
+class FactorySupervisor:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.repo_root = find_repo_root(args.repo)
+        self.app_dir = resolve_app_dir()
+        self.jd_data = resolve_jd_data()
+        self.cfg = load_handoff_settings(self.jd_data)
+
+        if not self.cfg["handoff_enabled"]:
+            raise RuntimeError("auto handoff is disabled (handoff_enabled=false)")
+
+        check_factory_no_symlinks(self.repo_root)
+
+        self.agy_bin: str = args.agy_bin or os.environ.get("AHANDOFF_AGY_BIN") or "agy"
+        self.poll_interval: float = max(0.02, float(args.poll_interval))
+        self.quota_buffer_sec: float = max(0.0, float(args.quota_buffer_sec))
+        self.default_quota_wait_sec: float = max(0.0, float(args.default_quota_wait_sec))
+
+        self.stall_minutes: int = int(self.cfg["stall_minutes"])
+        self.stall_timeout_sec: float = (
+            max(0.1, float(args.stall_timeout_sec))
+            if args.stall_timeout_sec is not None
+            else float(self.stall_minutes * 60)
+        )
+
+        self.question_timeout_minutes: int = int(self.cfg["question_timeout_minutes"])
+        self.question_timeout_sec: float = (
+            max(0.1, float(args.question_timeout_sec))
+            if args.question_timeout_sec is not None
+            else float(self.question_timeout_minutes * 60)
+        )
+
+        self.circuit_retries: int = (
+            max(1, int(args.circuit_retries))
+            if args.circuit_retries is not None
+            else int(self.cfg["circuit_retries"])
+        )
+
+        existing = read_factory_json(self.repo_root, "state.json", {})
+        if not isinstance(existing, dict):
+            existing = {}
+
+        if args.threshold is not None:
+            threshold = normalize_threshold_tokens(args.threshold, self.cfg["threshold_tokens"])
+        elif isinstance(existing.get("threshold"), int) and existing["threshold"] > 0 and args.resume_worker:
+            threshold = normalize_threshold_tokens(existing["threshold"], self.cfg["threshold_tokens"])
+        else:
+            threshold = int(self.cfg["threshold_tokens"])
+
+        prompt_arg = (args.prompt or "").strip()
+        if prompt_arg:
+            prompt = prompt_arg
+        elif isinstance(existing.get("prompt"), str) and existing["prompt"].strip():
+            prompt = existing["prompt"].strip()
+        else:
+            prompt = DEFAULT_CONTINUATION_PROMPT
+
+        resume_worker = (args.resume_worker or "").strip()
+        handoff_count = int(existing.get("handoff_count") or 0) if resume_worker else 0
+        last_handoff_id = str(existing.get("last_handoff_id") or "") if resume_worker else ""
+        last_handoff_path = str(existing.get("last_handoff_path") or "") if resume_worker else ""
+
+        self.stop_signal_received = False
+        self.active_proc: Optional[subprocess.Popen] = None  # type: ignore[type-arg]
+
+        self.state: Dict[str, Any] = {
+            "phase": "IDLE",
+            "prompt": prompt,
+            "worker_conversation_id": resume_worker,
+            "worker_pid": 0,
+            "supervisor_pid": os.getpid(),
+            "used_tokens": int(existing.get("used_tokens") or 0) if resume_worker else 0,
+            "threshold": threshold,
+            "handoff_count": handoff_count,
+            "last_handoff_id": last_handoff_id,
+            "last_handoff_path": last_handoff_path,
+            "retry_count": 0,
+            "circuit_retries": self.circuit_retries,
+            "stall_minutes": self.stall_minutes,
+            "question_timeout_minutes": self.question_timeout_minutes,
+            "resume_at": "",
+            "question": None,
+            "question_asked_at": "",
+            "question_deadline_at": "",
+            "updated_at": utc_now_iso(),
+            "last_message": "",
+        }
+
+    def save_state(self, phase: Optional[str] = None, message: Optional[str] = None) -> None:
+        if phase is not None:
+            self.state["phase"] = phase
+        if message is not None:
+            self.state["last_message"] = message
+        self.state["supervisor_pid"] = os.getpid()
+        self.state["updated_at"] = utc_now_iso()
+        atomic_write_factory_json(self.repo_root, "state.json", self.state)
+
+    def log(self, message: str, phase: Optional[str] = None) -> None:
+        eff_phase = phase or str(self.state.get("phase") or "IDLE")
+        append_factory_log(self.repo_root, eff_phase, message)
+
+    def write_pid(self) -> None:
+        atomic_write_factory_text(self.repo_root, "runner.pid", f"{os.getpid()}\n")
+
+    def remove_pid(self) -> None:
+        try:
+            factory_dir = check_factory_no_symlinks(self.repo_root)
+            pid_path = os.path.join(factory_dir, "runner.pid")
+            if os.path.isfile(pid_path) and not os.path.islink(pid_path):
+                content = read_runner_pid_raw(pid_path)
+                if content is None or content == os.getpid():
+                    os.unlink(pid_path)
+        except Exception:
+            pass
+
+    def install_signal_handlers(self, ignore_sighup: bool) -> None:
+        if ignore_sighup and hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+        def _handle_stop(signum: int, _frame: Any) -> None:
+            self.stop_signal_received = True
+
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
+
+    def apply_common_inbox_item(self, item: Dict[str, Any]) -> Optional[str]:
+        """Applies set_threshold immediately; returns cmd string for control commands."""
+        cmd = str(item.get("cmd") or "").strip().lower()
+        if cmd == "off":
+            cmd = "stop"
+        if cmd == "set_threshold":
+            try:
+                new_thr = normalize_threshold_tokens(item.get("value"), self.state["threshold"])
+                self.state["threshold"] = new_thr
+                self.save_state(message=f"Threshold updated to {new_thr} tokens")
+                self.log(f"Updated threshold to {new_thr} tokens")
+            except ValueError as exc:
+                self.log(f"Ignored invalid set_threshold value {item.get('value')!r}: {exc}")
+            return None
+        if cmd in ("stop", "pause", "resume", "answer"):
+            return cmd
+        return None
+
+    def wait_while_paused(self) -> Optional[str]:
+        """Blocks in PAUSED until `resume` or `stop` arrives. Returns optional new prompt on resume, or 'STOP'."""
+        self.state["worker_pid"] = 0
+        self.state["resume_at"] = ""
+        self.save_state(phase="PAUSED", message="Paused via inbox command")
+        self.log("Supervisor paused")
+
+        step = min(self.poll_interval, 0.2)
+        while not self.stop_signal_received:
+            for item in drain_inbox(self.repo_root):
+                cmd = self.apply_common_inbox_item(item)
+                if cmd == "stop":
+                    return "STOP"
+                if cmd == "resume":
+                    val = item.get("value")
+                    if isinstance(val, str) and val.strip():
+                        self.state["prompt"] = val.strip()
+                    self.log("Resuming supervisor from PAUSED")
+                    return "RESUME"
+            time.sleep(step)
+        return "STOP"
+
+    def run_worker_turn(self, prompt_text: str, resume_id: str) -> TurnOutcome:
+        outcome = TurnOutcome()
+        outcome.conversation_id = resume_id
+
+        cmd: List[str] = [self.agy_bin]
+        if resume_id:
+            cmd.extend(["--resume", resume_id])
+        cmd.extend(["--mode", "auto", "--output-format", "stream-json", "-p", prompt_text])
+
+        worker_env = build_worker_env()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=self.repo_root,
+            env=worker_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            errors="replace",
+            start_new_session=True,
+        )
+        self.active_proc = proc
+        self.state["worker_pid"] = proc.pid
+        self.save_state()
+
+        q: "queue.Queue[Tuple[str, str]]" = queue.Queue()
+
+        def _reader(stream: Any, tag: str) -> None:
+            try:
+                for line in iter(stream.readline, ""):
+                    q.put((tag, line))
+            except Exception:
+                pass
+            finally:
+                q.put((f"{tag}_eof", ""))
+
+        t_out = threading.Thread(target=_reader, args=(proc.stdout, "stdout"), daemon=True)
+        t_err = threading.Thread(target=_reader, args=(proc.stderr, "stderr"), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        stdout_eof = False
+        stderr_eof = False
+        last_activity = time.monotonic()
+        last_tx_mtime = 0.0
+        step_deltas: List[str] = []
+        stderr_chunks: List[str] = []
+
+        wait_slice = min(self.poll_interval, 0.1)
+
+        try:
+            while not (stdout_eof and stderr_eof):
+                if self.stop_signal_received:
+                    outcome.interrupted_by = "signal"
+                    terminate_worker_group(proc)
+                    break
+
+                # Poll inbox while worker is active
+                for item in drain_inbox(self.repo_root):
+                    icmd = self.apply_common_inbox_item(item)
+                    if icmd == "stop":
+                        outcome.interrupted_by = "stop"
+                        terminate_worker_group(proc)
+                        break
+                    if icmd == "pause":
+                        outcome.interrupted_by = "pause"
+                        terminate_worker_group(proc)
+                        break
+                    # Check if dynamic threshold change pushed current worker into HANDOFF_DUE
+                    if (
+                        self.state["phase"] == "RUNNING"
+                        and self.state["used_tokens"] >= self.state["threshold"]
+                    ):
+                        self.save_state(
+                            phase="HANDOFF_DUE",
+                            message=f"Context threshold reached ({self.state['used_tokens']} >= {self.state['threshold']})",
+                        )
+                        self.log(
+                            f"Context threshold reached mid-turn ({self.state['used_tokens']} >= {self.state['threshold']})"
+                        )
+                if outcome.interrupted_by:
+                    break
+
+                # Drain available stream lines
+                got_any = False
+                while True:
+                    try:
+                        tag, line = q.get(timeout=wait_slice if not got_any else 0.0)
+                        got_any = True
+                    except queue.Empty:
+                        break
+
+                    if tag == "stdout_eof":
+                        stdout_eof = True
+                        continue
+                    if tag == "stderr_eof":
+                        stderr_eof = True
+                        continue
+
+                    last_activity = time.monotonic()
+
+                    if tag == "stderr":
+                        stderr_chunks.append(line)
+                        continue
+
+                    # tag == "stdout"
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        ev_obj = json.loads(stripped)
+                    except ValueError:
+                        outcome.non_json_stdout.append(stripped)
+                        continue
+                    if not isinstance(ev_obj, dict):
+                        outcome.non_json_stdout.append(stripped)
+                        continue
+
+                    outcome.event_objs.append(ev_obj)
+                    self._process_stream_event(ev_obj, outcome, step_deltas)
+
+                # Also check worker transcript.jsonl for token usage and liveness
+                eff_cid = outcome.conversation_id or self.state["worker_conversation_id"]
+                if eff_cid:
+                    tx_used, tx_mtime = read_transcript_tokens(self.app_dir, eff_cid)
+                    if tx_mtime > last_tx_mtime:
+                        if last_tx_mtime > 0.0:
+                            last_activity = time.monotonic()
+                        last_tx_mtime = tx_mtime
+                    if tx_used > outcome.used_tokens:
+                        outcome.used_tokens = tx_used
+                        self._update_used_tokens(tx_used)
+
+                if not (stdout_eof and stderr_eof):
+                    if time.monotonic() - last_activity > self.stall_timeout_sec:
+                        outcome.stalled = True
+                        self.log(
+                            f"Worker pid={proc.pid} stalled (> {self.stall_timeout_sec:.1f}s without activity); killing process group"
+                        )
+                        terminate_worker_group(proc)
+                        break
+
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                terminate_worker_group(proc)
+
+            t_out.join(timeout=0.5)
+            t_err.join(timeout=0.5)
+            # Drain any residual lines placed on queue right before EOF
+            while True:
+                try:
+                    tag, line = q.get_nowait()
+                except queue.Empty:
+                    break
+                if tag == "stderr":
+                    stderr_chunks.append(line)
+                elif tag == "stdout":
+                    stripped = line.strip()
+                    if stripped:
+                        try:
+                            ev_obj = json.loads(stripped)
+                            if isinstance(ev_obj, dict):
+                                outcome.event_objs.append(ev_obj)
+                                self._process_stream_event(ev_obj, outcome, step_deltas)
+                            else:
+                                outcome.non_json_stdout.append(stripped)
+                        except ValueError:
+                            outcome.non_json_stdout.append(stripped)
+        finally:
+            if proc.stdout:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if proc.stderr:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+            self.active_proc = None
+            self.state["worker_pid"] = 0
+
+        outcome.returncode = proc.returncode if proc.returncode is not None else -1
+        outcome.stderr_text = "".join(stderr_chunks)
+        if not outcome.response_text and step_deltas:
+            outcome.response_text = "".join(step_deltas)
+
+        eff_cid = outcome.conversation_id or self.state["worker_conversation_id"]
+        if eff_cid:
+            tx_used, _ = read_transcript_tokens(self.app_dir, eff_cid)
+            if tx_used > outcome.used_tokens:
+                outcome.used_tokens = tx_used
+                self._update_used_tokens(tx_used)
+
+        return outcome
+
+    def _update_used_tokens(self, tokens: int) -> None:
+        if tokens <= 0:
+            return
+        changed = tokens != self.state["used_tokens"]
+        self.state["used_tokens"] = tokens
+        if self.state["phase"] == "RUNNING" and tokens >= self.state["threshold"]:
+            self.save_state(
+                phase="HANDOFF_DUE",
+                message=f"Context threshold reached ({tokens} >= {self.state['threshold']})",
+            )
+            self.log(f"Context threshold reached ({tokens} >= {self.state['threshold']})")
+        elif changed:
+            self.save_state()
+
+    def _process_stream_event(
+        self,
+        ev_obj: Dict[str, Any],
+        outcome: TurnOutcome,
+        step_deltas: List[str],
+    ) -> None:
+        ev_type = str(ev_obj.get("event") or "").strip()
+
+        top_cid = str(ev_obj.get("conversation_id") or "").strip()
+        if top_cid:
+            self._set_worker_cid(top_cid, outcome)
+
+        if ev_type == "init":
+            init_d = ev_obj.get("init") if isinstance(ev_obj.get("init"), dict) else {}
+            cid = str(init_d.get("conversation_id") or top_cid or "").strip()
+            if cid:
+                self._set_worker_cid(cid, outcome)
+            return
+
+        if ev_type == "step_update":
+            su = ev_obj.get("step_update") if isinstance(ev_obj.get("step_update"), dict) else ev_obj
+            cid = str(su.get("conversation_id") or "").strip()
+            if cid:
+                self._set_worker_cid(cid, outcome)
+            if str(su.get("step_type") or "") == "agent_response":
+                delta = su.get("text_delta")
+                if isinstance(delta, str) and delta:
+                    step_deltas.append(delta)
+            ask_q = extract_question_from_step(su)
+            if ask_q:
+                outcome.ask_question_text = ask_q
+            usage = su.get("usage")
+            if isinstance(usage, dict) and (
+                usage.get("input_tokens") is not None or usage.get("cache_read_tokens") is not None
+            ):
+                used = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)
+                if used > 0:
+                    outcome.used_tokens = used
+                    self._update_used_tokens(used)
+            return
+
+        if ev_type == "result":
+            outcome.saw_result = True
+            res = ev_obj.get("result") if isinstance(ev_obj.get("result"), dict) else ev_obj
+            cid = str(res.get("conversation_id") or "").strip()
+            if cid:
+                self._set_worker_cid(cid, outcome)
+            outcome.result_status = str(res.get("status") or "").strip().upper()
+            err_val = res.get("error")
+            if isinstance(err_val, str):
+                outcome.result_error = err_val
+            elif err_val is not None:
+                outcome.result_error = json.dumps(err_val, ensure_ascii=False)
+            resp_val = res.get("response")
+            if isinstance(resp_val, str) and resp_val:
+                outcome.response_text = resp_val
+            usage = res.get("usage")
+            if isinstance(usage, dict) and (
+                usage.get("input_tokens") is not None or usage.get("cache_read_tokens") is not None
+            ):
+                used = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)
+                if used > 0:
+                    outcome.used_tokens = used
+                    self._update_used_tokens(used)
+
+    def _set_worker_cid(self, cid: str, outcome: TurnOutcome) -> None:
+        outcome.conversation_id = cid
+        if self.state["worker_conversation_id"] != cid:
+            self.state["worker_conversation_id"] = cid
+            self.save_state()
+
+    def sleep_for_quota(self, wait_sec: float) -> str:
+        """Sleeps for quota reset while polling inbox. Returns 'CONTINUE', 'PAUSED', or 'STOP'."""
+        resume_epoch = time.time() + wait_sec
+        resume_iso = utc_now_iso(resume_epoch)
+        self.state["worker_pid"] = 0
+        self.state["resume_at"] = resume_iso
+        self.save_state(
+            phase="WAITING_QUOTA",
+            message=f"Rate limit hit; sleeping {int(round(wait_sec))}s until {resume_iso}",
+        )
+        self.log(f"Quota exhausted; sleeping {wait_sec:.1f}s until {resume_iso}")
+
+        deadline = time.monotonic() + wait_sec
+        step = min(self.poll_interval, 0.2)
+        while not self.stop_signal_received:
+            for item in drain_inbox(self.repo_root):
+                cmd = self.apply_common_inbox_item(item)
+                if cmd == "stop":
+                    return "STOP"
+                if cmd == "pause":
+                    return "PAUSED"
+                if cmd == "resume":
+                    self.state["resume_at"] = ""
+                    return "CONTINUE"
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(step, rem))
+
+        if self.stop_signal_received:
+            return "STOP"
+        self.state["resume_at"] = ""
+        return "CONTINUE"
+
+    def wait_for_human_answer(self, question_text: str) -> Tuple[str, str]:
+        """Waits in WAITING_HUMAN up to question_timeout_sec.
+
+        Returns:
+          ("ANSWER", answer_text)
+          ("TIMEOUT", question_text)
+          ("PAUSED", "")
+          ("STOP", "")
+        """
+        now_epoch = time.time()
+        asked_iso = utc_now_iso(now_epoch)
+        deadline_iso = utc_now_iso(now_epoch + self.question_timeout_sec)
+
+        self.state["worker_pid"] = 0
+        self.state["question"] = question_text
+        self.state["question_asked_at"] = asked_iso
+        self.state["question_deadline_at"] = deadline_iso
+        self.save_state(
+            phase="WAITING_HUMAN",
+            message=f"Waiting for answer (deadline {deadline_iso}): {question_text[:120]}",
+        )
+        self.log(f"Worker asked question (deadline {deadline_iso}): {question_text}")
+
+        mono_deadline = time.monotonic() + self.question_timeout_sec
+        step = min(self.poll_interval, 0.2)
+
+        while not self.stop_signal_received:
+            for item in drain_inbox(self.repo_root):
+                cmd = self.apply_common_inbox_item(item)
+                if cmd == "stop":
+                    return "STOP", ""
+                if cmd == "pause":
+                    return "PAUSED", ""
+                if cmd == "answer":
+                    ans = str(item.get("value") or "").strip()
+                    self._clear_question_fields()
+                    return "ANSWER", ans
+            rem = mono_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(step, rem))
+
+        if self.stop_signal_received:
+            return "STOP", ""
+        self._clear_question_fields()
+        return "TIMEOUT", question_text
+
+    def _clear_question_fields(self) -> None:
+        self.state["question"] = None
+        self.state["question_asked_at"] = ""
+        self.state["question_deadline_at"] = ""
+
+    def run(self) -> int:
+        self.write_pid()
+        handoff_snapshot = scan_handoff_files(self.repo_root, self.jd_data)
+        handoff_asks = 0
+        next_prompt: str = self.state["prompt"]
+        next_resume_id: str = self.state["worker_conversation_id"]
+        if next_resume_id:
+            next_prompt = f"Continue working on the current task: {self.state['prompt']}"
+
+        self.save_state(phase="RUNNING", message=f"Starting factory worker ({self.state['prompt']})")
+        self.log(f"Supervisor started (pid={os.getpid()}, threshold={self.state['threshold']})")
+
+        try:
+            while not self.stop_signal_received:
+                # Drain any queued inbox commands before spawning turn
+                pending_ctrl: Optional[str] = None
+                pending_answer: Optional[str] = None
+                for item in drain_inbox(self.repo_root):
+                    icmd = self.apply_common_inbox_item(item)
+                    if icmd == "stop":
+                        pending_ctrl = "stop"
+                        break
+                    if icmd == "pause":
+                        pending_ctrl = "pause"
+                    elif icmd == "resume" and pending_ctrl == "pause":
+                        pending_ctrl = None
+                    elif icmd == "answer":
+                        pending_answer = str(item.get("value") or "").strip()
+
+                if pending_ctrl == "stop":
+                    self.save_state(phase="STOPPED", message="Stopped via inbox command")
+                    self.log("Supervisor stopped via inbox command")
+                    return 0
+
+                if pending_ctrl == "pause":
+                    res_pause = self.wait_while_paused()
+                    if res_pause == "STOP":
+                        self.save_state(phase="STOPPED", message="Stopped while paused")
+                        self.log("Supervisor stopped while paused")
+                        return 0
+                    next_resume_id = self.state["worker_conversation_id"]
+                    next_prompt = (
+                        f"Continue working on the current task: {self.state['prompt']}"
+                        if next_resume_id
+                        else self.state["prompt"]
+                    )
+                    self.save_state(phase="RUNNING", message="Resumed factory worker")
+
+                if pending_answer and self.state["worker_conversation_id"]:
+                    next_resume_id = self.state["worker_conversation_id"]
+                    next_prompt = f"User answer: {pending_answer}\n\nContinue: {self.state['prompt']}"
+
+                if self.state["phase"] not in ("RUNNING", "HANDOFF_DUE"):
+                    self.save_state(phase="RUNNING")
+
+                self.log(
+                    f"Spawning agy ({'resume=' + next_resume_id if next_resume_id else 'fresh 0k'})"
+                )
+                outcome = self.run_worker_turn(next_prompt, next_resume_id)
+
+                # Interrupted by stop / pause / signal
+                if outcome.interrupted_by in ("stop", "signal"):
+                    self.save_state(phase="STOPPED", message="Stopped")
+                    self.log("Supervisor stopped")
+                    return 0
+
+                if outcome.interrupted_by == "pause":
+                    res_pause = self.wait_while_paused()
+                    if res_pause == "STOP":
+                        self.save_state(phase="STOPPED", message="Stopped while paused")
+                        self.log("Supervisor stopped while paused")
+                        return 0
+                    next_resume_id = self.state["worker_conversation_id"]
+                    next_prompt = (
+                        f"Continue working on the current task: {self.state['prompt']}"
+                        if next_resume_id
+                        else self.state["prompt"]
+                    )
+                    self.save_state(phase="RUNNING", message="Resumed factory worker")
+                    continue
+
+                # Check for quota / rate-limit error BEFORE generic crash handling
+                error_blob = "\n".join(
+                    p
+                    for p in (
+                        outcome.result_error,
+                        outcome.stderr_text,
+                        "\n".join(outcome.non_json_stdout),
+                        outcome.response_text if outcome.result_status == "ERROR" else "",
+                    )
+                    if p
+                )
+                is_error_turn = (
+                    outcome.stalled
+                    or outcome.returncode != 0
+                    or outcome.result_status in ("ERROR", "FAILED", "CANCELED")
+                    or not outcome.saw_result
+                )
+
+                if (
+                    not outcome.stalled
+                    and is_error_turn
+                    and QUOTA_HINT_RE.search(error_blob)
+                ):
+                    if not self.cfg["handoff_resumeAfterLimit"]:
+                        self.save_state(
+                            phase="STOPPED",
+                            message="Rate limit hit and handoff_resumeAfterLimit is false",
+                        )
+                        self.log("Rate limit hit; stopping because handoff_resumeAfterLimit=false")
+                        return 0
+
+                    raw_wait = extract_quota_wait_seconds(
+                        outcome.event_objs, error_blob, self.default_quota_wait_sec
+                    )
+                    wait_sec = raw_wait + self.quota_buffer_sec
+                    qres = self.sleep_for_quota(wait_sec)
+                    if qres == "STOP":
+                        self.save_state(phase="STOPPED", message="Stopped during quota wait")
+                        self.log("Supervisor stopped during quota wait")
+                        return 0
+                    if qres == "PAUSED":
+                        res_pause = self.wait_while_paused()
+                        if res_pause == "STOP":
+                            self.save_state(phase="STOPPED", message="Stopped while paused")
+                            self.log("Supervisor stopped while paused")
+                            return 0
+                    next_resume_id = self.state["worker_conversation_id"]
+                    next_prompt = (
+                        f"Continue from where you left off before the rate limit: {self.state['prompt']}"
+                        if next_resume_id
+                        else self.state["prompt"]
+                    )
+                    self.save_state(
+                        phase="RUNNING",
+                        message=f"Resuming worker {next_resume_id or '(fresh)'} after quota reset",
+                    )
+                    self.log(f"Resuming worker {next_resume_id or '(fresh)'} after quota reset")
+                    continue
+
+                # Stall or crash recovery + circuit breaker
+                if is_error_turn:
+                    self.state["retry_count"] = int(self.state["retry_count"]) + 1
+                    rcount = self.state["retry_count"]
+                    reason = (
+                        f"stall > {self.stall_timeout_sec:.1f}s"
+                        if outcome.stalled
+                        else (outcome.result_error or outcome.stderr_text.strip() or f"exit {outcome.returncode}")
+                    )
+                    reason_short = reason.replace("\n", " ").strip()[:160]
+
+                    if rcount > self.circuit_retries:
+                        self.save_state(
+                            phase="CIRCUIT_OPEN",
+                            message=f"Circuit breaker open after {self.circuit_retries} retries ({reason_short})",
+                        )
+                        self.log(
+                            f"Circuit breaker opened (retry_count={rcount} > circuit_retries={self.circuit_retries}): {reason_short}"
+                        )
+                        return 1
+
+                    self.save_state(
+                        phase="RECOVERING",
+                        message=f"Retry {rcount}/{self.circuit_retries} after {reason_short}",
+                    )
+                    self.log(f"Recovering ({rcount}/{self.circuit_retries}) after: {reason_short}")
+                    time.sleep(min(self.poll_interval, 0.2))
+                    next_resume_id = self.state["worker_conversation_id"]
+                    next_prompt = (
+                        f"Continue from where you left off before the interruption: {self.state['prompt']}"
+                        if next_resume_id
+                        else self.state["prompt"]
+                    )
+                    self.save_state(phase="RUNNING", message=f"Retrying worker ({rcount}/{self.circuit_retries})")
+                    continue
+
+                # Healthy turn completed! Reset retry_count = 0.
+                if self.state["retry_count"] != 0:
+                    self.state["retry_count"] = 0
+                    self.save_state()
+
+                # Transition 5: Backlog completion (BACKLOG: DRAINED or BACKLOG: BLOCKED)
+                m_done = BACKLOG_DONE_RE.search(outcome.response_text or "")
+                if m_done:
+                    verdict = m_done.group(1).upper()
+                    self.save_state(
+                        phase="DRAINED",
+                        message=f"Completed with BACKLOG: {verdict}",
+                    )
+                    self.log(f"Factory finished cleanly: BACKLOG: {verdict}")
+                    return 0
+
+                # Transition 1: Context threshold rotation (>= threshold or HANDOFF_DUE)
+                if (
+                    self.state["phase"] == "HANDOFF_DUE"
+                    or self.state["used_tokens"] >= self.state["threshold"]
+                ):
+                    if self.state["phase"] != "HANDOFF_DUE":
+                        self.save_state(
+                            phase="HANDOFF_DUE",
+                            message=f"Context threshold reached ({self.state['used_tokens']} >= {self.state['threshold']})",
+                        )
+                        self.log(
+                            f"Context threshold reached ({self.state['used_tokens']} >= {self.state['threshold']})"
+                        )
+
+                    current_handoffs = scan_handoff_files(self.repo_root, self.jd_data)
+                    new_ho = find_newest_new_handoff(handoff_snapshot, current_handoffs)
+
+                    if new_ho is None:
+                        handoff_asks += 1
+                        if handoff_asks > MAX_HANDOFF_ASKS:
+                            self.save_state(
+                                phase="CIRCUIT_OPEN",
+                                message=f"Worker did not write handoff file after {MAX_HANDOFF_ASKS} requests",
+                            )
+                            self.log(
+                                f"Circuit breaker opened: no handoff file written after {MAX_HANDOFF_ASKS} attempts"
+                            )
+                            return 1
+                        next_resume_id = self.state["worker_conversation_id"]
+                        next_prompt = (
+                            "Context threshold reached. Run /junkd:handoff immediately (run handoff-path and write the "
+                            "Markdown handoff file to handoffs/<date>_<id>.md capturing task status, active branch, "
+                            "worktrees, and exact next steps), then end the turn."
+                        )
+                        self.save_state(
+                            phase="HANDOFF_DUE",
+                            message=f"Requesting worker {next_resume_id} to write handoff ({handoff_asks}/{MAX_HANDOFF_ASKS})",
+                        )
+                        self.log(
+                            f"Requesting handoff from worker {next_resume_id} (attempt {handoff_asks}/{MAX_HANDOFF_ASKS})"
+                        )
+                        continue
+
+                    # Handoff written! Transition HANDOFF_DUE -> ROTATING -> RUNNING with fresh 0k worker.
+                    hid, hpath = new_ho
+                    handoff_asks = 0
+                    self.state["handoff_count"] = int(self.state["handoff_count"]) + 1
+                    self.state["last_handoff_id"] = hid
+                    self.state["last_handoff_path"] = hpath
+                    self.save_state(
+                        phase="ROTATING",
+                        message=f"Rotating to fresh worker via /junkd:handon {hid}",
+                    )
+                    self.log(f"Handoff {hid} saved at {hpath}; rotating to fresh worker")
+
+                    handoff_snapshot = scan_handoff_files(self.repo_root, self.jd_data)
+                    self.state["worker_conversation_id"] = ""
+                    self.state["used_tokens"] = 0
+                    next_resume_id = ""
+                    next_prompt = (
+                        f"/junkd:handon {hid}\n\n"
+                        f"After loading handoff {hid}, continue immediately without waiting for confirmation: "
+                        f"{self.state['prompt']}"
+                    )
+                    self.save_state(
+                        phase="RUNNING",
+                        message=f"Spawned fresh worker from handoff {hid}",
+                    )
+                    continue
+
+                # Transition 3: Agent Questions (WAITING_HUMAN + Answer or Night Timeout)
+                question_text = outcome.ask_question_text or detect_question_in_response(
+                    outcome.response_text or ""
+                )
+                if question_text:
+                    q_status, q_payload = self.wait_for_human_answer(question_text)
+                    if q_status == "STOP":
+                        self.save_state(phase="STOPPED", message="Stopped while waiting for human answer")
+                        self.log("Supervisor stopped while waiting for human answer")
+                        return 0
+                    if q_status == "PAUSED":
+                        res_pause = self.wait_while_paused()
+                        if res_pause == "STOP":
+                            self.save_state(phase="STOPPED", message="Stopped while paused")
+                            self.log("Supervisor stopped while paused")
+                            return 0
+                        next_resume_id = self.state["worker_conversation_id"]
+                        next_prompt = (
+                            f"Continue working on the current task: {self.state['prompt']}"
+                            if next_resume_id
+                            else self.state["prompt"]
+                        )
+                        self.save_state(phase="RUNNING", message="Resumed factory worker")
+                        continue
+
+                    next_resume_id = self.state["worker_conversation_id"]
+                    if q_status == "ANSWER":
+                        next_prompt = f"Answer from user: {q_payload}\n\nContinue: {self.state['prompt']}"
+                        self.save_state(
+                            phase="RUNNING",
+                            message=f"Resuming worker {next_resume_id} with user answer",
+                        )
+                        self.log(f"Received human answer; resuming worker {next_resume_id}")
+                    else:
+                        next_prompt = (
+                            "No human answer arrived before the question timeout (unattended night mode). "
+                            "Do NOT guess: mark the current task as blocked (`orch-state set <TASK_ID> blocked`) "
+                            f"recording the unanswered question ({q_payload!r}), and immediately proceed to the "
+                            f"next ready unblocked task until BACKLOG: DRAINED or BACKLOG: BLOCKED. ({self.state['prompt']})"
+                        )
+                        self.save_state(
+                            phase="RUNNING",
+                            message=f"Question timed out; instructing worker {next_resume_id} to mark task blocked and advance",
+                        )
+                        self.log(
+                            f"Question timeout expired; resuming worker {next_resume_id} to mark task blocked and advance"
+                        )
+                    continue
+
+                # Worker finished turn cleanly with no BACKLOG marker, below threshold, and no question:
+                # continue driving the worker in the same conversation toward completion.
+                next_resume_id = self.state["worker_conversation_id"]
+                next_prompt = (
+                    f"Continue until all ready tasks finish and report BACKLOG: DRAINED or BACKLOG: BLOCKED: "
+                    f"{self.state['prompt']}"
+                )
+                self.save_state(
+                    phase="RUNNING",
+                    message=f"Continuing worker {next_resume_id}",
+                )
+
+            self.save_state(phase="STOPPED", message="Stopped by signal")
+            self.log("Supervisor stopped by signal")
+            return 0
+        finally:
+            if self.active_proc is not None:
+                terminate_worker_group(self.active_proc)
+                self.active_proc = None
+            self.state["worker_pid"] = 0
+            try:
+                self.save_state()
+            except Exception:
+                pass
+            self.remove_pid()
+
+
+def read_runner_pid_raw(pid_path: str) -> Optional[int]:
+    try:
+        if os.path.islink(pid_path) or not os.path.isfile(pid_path):
+            return None
+        with open(pid_path, "r", encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except Exception:
+        return None
+
+
+def spawn_detached_daemon(raw_argv: List[str], repo_root: str) -> int:
+    factory_dir = ensure_factory_dir(repo_root)
+    pid_path = os.path.join(factory_dir, "runner.pid")
+    existing_pid = read_runner_pid_raw(pid_path)
+    if existing_pid is not None and pid_is_alive(existing_pid):
+        sys.stderr.write(f"ahandoff-run: supervisor already running (pid {existing_pid})\n")
+        return 1
+
+    # Check handoff_enabled up front so caller gets immediate error
+    cfg = load_handoff_settings(resolve_jd_data())
+    if not cfg["handoff_enabled"]:
+        sys.stderr.write("ahandoff-run: auto handoff is disabled (handoff_enabled=false)\n")
+        return 1
+
+    child_argv: List[str] = [sys.executable, os.path.abspath(__file__)]
+    for arg in raw_argv:
+        if arg == "--daemon":
+            continue
+        child_argv.append(arg)
+    if "--_daemon-child" not in child_argv:
+        child_argv.append("--_daemon-child")
+
+    proc = subprocess.Popen(
+        child_argv,
+        cwd=repo_root,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        written_pid = read_runner_pid_raw(pid_path)
+        if written_pid == proc.pid:
+            sys.stdout.write(f"{proc.pid}\n")
+            sys.stdout.flush()
+            return 0
+        if rc is not None:
+            st = read_factory_json(repo_root, "state.json", {})
+            if isinstance(st, dict) and st.get("phase") in ("DRAINED", "STOPPED", "CIRCUIT_OPEN"):
+                sys.stdout.write(f"{proc.pid}\n")
+                sys.stdout.flush()
+                return 0 if rc == 0 else rc
+            sys.stderr.write(f"ahandoff-run: daemon exited early with status {rc}\n")
+            return rc if rc != 0 else 1
+        time.sleep(0.02)
+
+    sys.stdout.write(f"{proc.pid}\n")
+    sys.stdout.flush()
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ahandoff-run",
+        description="Detached 24/7 factory supervisor for Antigravity CLI (agy).",
+    )
+    p.add_argument("pos_prompt", nargs="*", help="Optional task / continuation prompt")
+    p.add_argument("--prompt", dest="opt_prompt", default="", help="Continuation / task prompt")
+    p.add_argument("--repo", default="", help="Target repository root (auto-detected when omitted)")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--daemon", action="store_true", help="Detach supervisor with setsid")
+    mode.add_argument("--foreground", action="store_true", help="Run synchronously in foreground")
+    p.add_argument("--_daemon-child", dest="daemon_child", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--agy-bin", default="", help="Path to agy executable (or AHANDOFF_AGY_BIN)")
+    p.add_argument("--poll-interval", type=float, default=0.5, help="Inbox/liveness poll interval in seconds")
+    p.add_argument("--quota-buffer-sec", type=float, default=120.0, help="Buffer seconds added to quota reset")
+    p.add_argument("--default-quota-wait-sec", type=float, default=18000.0, help="Fallback quota sleep seconds (5h)")
+    p.add_argument("--question-timeout-sec", type=float, default=None, help="Question timeout in seconds")
+    p.add_argument("--stall-timeout-sec", type=float, default=None, help="Worker inactivity stall timeout in seconds")
+    p.add_argument("--circuit-retries", type=int, default=None, help="Max consecutive stall/crash retries")
+    p.add_argument("--threshold", default=None, help="Context threshold in tokens or k/m (e.g. 300000 or 300k)")
+    p.add_argument("--resume-worker", default="", help="Existing worker conversation ID to resume")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(raw_argv)
+
+    joined_pos = " ".join(args.pos_prompt).strip()
+    args.prompt = (args.opt_prompt or joined_pos).strip()
+
+    try:
+        repo_root = find_repo_root(args.repo)
+        check_factory_no_symlinks(repo_root)
+        if args.threshold is not None:
+            normalize_threshold_tokens(args.threshold)
+    except (SymlinkSecurityError, ValueError) as exc:
+        sys.stderr.write(f"ahandoff-run: {exc}\n")
+        return 2
+
+    if args.daemon and not args.daemon_child:
+        try:
+            return spawn_detached_daemon(raw_argv, repo_root)
+        except SymlinkSecurityError as exc:
+            sys.stderr.write(f"ahandoff-run: {exc}\n")
+            return 2
+
+    try:
+        sup = FactorySupervisor(args)
+        sup.install_signal_handlers(ignore_sighup=bool(args.daemon_child))
+        return sup.run()
+    except SymlinkSecurityError as exc:
+        sys.stderr.write(f"ahandoff-run: {exc}\n")
+        return 2
+    except RuntimeError as exc:
+        sys.stderr.write(f"ahandoff-run: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

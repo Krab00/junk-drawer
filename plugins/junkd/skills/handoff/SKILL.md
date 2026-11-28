@@ -8,7 +8,7 @@ argument-hint: "[panel | auto [prompt] | off]"
 
 Choose `save` or `resume` from the request. Default to `save` when the user asks to hand work off, and to `resume` when they provide an id or ask to pick work up.
 
-Run the helpers from this skill directory as `./bin/handoff-path` and `./bin/handoff-load`. They detect the host themselves (Claude Code, Codex, Kimi Code, OpenCode). If one exits 2 saying it cannot tell the host, run it again with `JUNK_DRAWER_RUNTIME` set to yours: `claude`, `codex`, `kimi` or `opencode`. On Codex and Kimi Code the plugin root has no `bin/` (their installers drop or rewrite its symlinks), so always use `./bin` inside this skill; on Claude Code, `${CLAUDE_PLUGIN_ROOT}/bin/` holds the same scripts.
+Run the helpers from this skill directory as `./bin/handoff-path` and `./bin/handoff-load`. They detect the host themselves (Claude Code, Codex, Kimi Code, OpenCode, Antigravity CLI). If one exits 2 saying it cannot tell the host, run it again with `JUNK_DRAWER_RUNTIME` set to yours: `claude`, `codex`, `kimi`, `opencode` or `agy`. On Codex, Kimi Code and Antigravity CLI (`agy`) the skill carries its own real `./bin/` helpers, so always use `./bin` inside this skill; on Claude Code, `${CLAUDE_PLUGIN_ROOT}/bin/` holds the same scripts.
 
 ## Save
 
@@ -20,6 +20,7 @@ Run the helpers from this skill directory as `./bin/handoff-path` and `./bin/han
    - Codex: `$handon <id>`
    - Kimi Code: `/skill:handon <id>`
    - OpenCode: `/handon <id>` (the command wrapper `bin/opencode-commands.sh` generates; without it, "use the handon skill with <id>")
+   - Antigravity CLI: `/junkd:handon <id>`
 
 ## Resume
 
@@ -33,7 +34,8 @@ Handoffs live under the host's data root, one folder per host (nothing is shared
 - Codex: `${CODEX_HOME:-$HOME/.codex}/junk-drawer/handoffs/`
 - Kimi Code: `${KIMI_CODE_HOME:-$HOME/.kimi-code}/junk-drawer/handoffs/`
 - OpenCode: `${XDG_DATA_HOME:-$HOME/.local/share}/opencode/junk-drawer/handoffs/`
+- Antigravity CLI: `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/handoffs/` (short id derived from the first 8 hex characters of `ANTIGRAVITY_CONVERSATION_ID`)
 
 ## panel, auto, off
 
-On Claude Code with the junkd plugin's hooks module loaded, `/junkd:handoff panel` (toggle the handoff pane), `/junkd:handoff auto [prompt]` (arm the auto handoff loop: handoff, `/clear`, `/junkd:handon <id>`, continue) and `/junkd:handoff off` are answered by the module before this text is reached. If the argument is one of these and you are reading this: on Codex, Kimi Code, OpenCode or any other host that is not Claude Code, say in one line that the pane and the auto loop are a Claude Code mod feature; on Claude Code, the module is not loaded, so tell the user in one line to run `/reload-plugins` after enabling `junkd@junk-drawer`. Do nothing else.
+On Claude Code with the junkd plugin's hooks module loaded, `/junkd:handoff panel` (toggle the handoff pane), `/junkd:handoff auto [prompt]` (arm the auto handoff loop: handoff, `/clear`, `/junkd:handon <id>`, continue) and `/junkd:handoff off` are answered by the module before this text is reached. If the argument is one of these and you are reading this: on Antigravity CLI (`agy`), direct the user in one line to `/junkd:ahandoff` (the detached 24/7 factory supervisor) or `/junkd:junkd` for settings; on Codex, Kimi Code, OpenCode or any other host that is not Claude Code, say in one line that the pane and the in-session auto loop are a Claude Code mod feature; on Claude Code, the module is not loaded, so tell the user in one line to run `/reload-plugins` after enabling `junkd@junk-drawer`. Do nothing else.

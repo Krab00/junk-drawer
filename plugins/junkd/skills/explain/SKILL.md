@@ -1,6 +1,6 @@
 ---
 name: explain
-description: Explain a topic from the current repo or conversation in the format that fits it - a self-contained HTML page with a slider per parameter, a Mermaid diagram for structure or flow, or short STE text. Works the same on Codex, Kimi Code, OpenCode and Claude Code. Use when the user runs /junkd:explain or asks how a setting, a formula, a flow or a concept works.
+description: Explain a topic from the current repo or conversation in the format that fits it - a self-contained HTML page with a slider per parameter, a Mermaid diagram for structure or flow, or short STE text. Works the same on Codex, Kimi Code, OpenCode, Antigravity CLI and Claude Code. Use when the user runs /junkd:explain or asks how a setting, a formula, a flow or a concept works.
 argument-hint: "<topic>"
 ---
 
@@ -8,7 +8,7 @@ argument-hint: "<topic>"
 
 Topic: "$ARGUMENTS"
 
-The topic is the text after the command (on hosts that do not fill `$ARGUMENTS` above, the text the user gave with the skill). The command is `/junkd:explain` on Claude Code, `$explain` on Codex, `/skill:explain` on Kimi Code, and `/explain` on OpenCode (the command wrapper `bin/opencode-commands.sh` generates) or "use the explain skill". Take the facts about the topic from the current repo (read the files; do not guess) or from the conversation. If the topic is empty, ask what to explain, in one question.
+The topic is the text after the command (on hosts that do not fill `$ARGUMENTS` above, the text the user gave with the skill). The command is `/junkd:explain` on Claude Code, `$explain` on Codex, `/skill:explain` on Kimi Code, `/junkd:explain` on Antigravity CLI, and `/explain` on OpenCode (the command wrapper `bin/opencode-commands.sh` generates) or "use the explain skill". Take the facts about the topic from the current repo (read the files; do not guess) or from the conversation. If the topic is empty, ask what to explain, in one question.
 
 ## Pick the route
 
@@ -29,16 +29,17 @@ Write ONE self-contained HTML file with a slider per parameter and a live readou
 - The readout recomputes on `input`. It uses the real formula from the repo, copied into the page, not a made-up one.
 - It works at phone width and in light and dark.
 
-Save it under the session scratchpad: `$CLAUDE_SCRATCHPAD` or the scratchpad path the host names; elsewhere `${TMPDIR:-/tmp}/junkd-explain/` (create the folder). Use a file name from the topic, such as `orch-watchdog-stall.html`. Never write into the repo.
+Save it under the session scratchpad: `<appDataDir>/brain/<conversation-id>/scratch/` on Antigravity CLI, `$CLAUDE_SCRATCHPAD` or the scratchpad path the host names; elsewhere `${TMPDIR:-/tmp}/junkd-explain/` (create the folder). Use a file name from the topic, such as `orch-watchdog-stall.html`. Never write into the repo.
 
 The reply is the absolute path of the file plus two sentences: what the sliders move, and what to look at.
 
 - Codex, Kimi Code, OpenCode or any other host that is not Claude Code: stop at the path and the two sentences. The user opens the file in a browser.
+- Antigravity CLI: save the HTML file under `<appDataDir>/brain/<conversation-id>/scratch/` and give a clickable `file://` link to the absolute path plus the two sentences.
 - Claude Code: when the Artifact tool exists, also publish the page as an Artifact and give its link next to the path. This line is Claude Code specific; no other host has an Artifact tool.
 
 ## Route 2: mermaid
 
-Put one inline Mermaid block in the reply (a fenced block tagged `mermaid`). At most 25 nodes: group the rest into one node each. Use `flowchart` for modules and flows, `stateDiagram-v2` for states, `sequenceDiagram` for a request path. Name nodes after real files, functions or states in the repo. Add two sentences after the block. Write no file.
+Put one inline Mermaid block in the reply (a fenced block tagged `mermaid`). At most 25 nodes: group the rest into one node each. Use `flowchart` for modules and flows, `stateDiagram-v2` for states, `sequenceDiagram` for a request path (all three render natively in Antigravity CLI Markdown artifacts as well). Name nodes after real files, functions or states in the repo. Add two sentences after the block. Write no file.
 
 ## Route 3: STE text
 

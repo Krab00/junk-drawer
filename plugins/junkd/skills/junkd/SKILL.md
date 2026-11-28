@@ -1,11 +1,40 @@
 ---
 name: junkd
-description: Toggle the junkd pane, a Claude Code mod with the marketplace's plugins, every junkd setting group (core, handoff, orch, tldr, ctx, statusline) and the commands, opened beside the handoff, orch and statusline tabs. Use when the user runs /junkd:junkd or asks to open or close the junkd pane.
+description: Configure junkd settings across core, handoff, orch, tldr, ctx-limit, statusline, tools and EGM, open the 6-tab control panel, or run junkd-doctor diagnostics. Use when the user runs /junkd or /junkd:junkd, asks to view or change junkd settings, or opens the junkd web panel.
+argument-hint: "[web | list | get <key> | set <key> <value> | reset | doctor]"
 ---
 
 # junkd
 
-In Claude Code the junkd hooks module opens or closes the pane on this command before this text is reached. If you read this, the module did not answer:
+Arguments: "$ARGUMENTS"
 
-- Codex, Kimi Code, OpenCode or any other host that is not Claude Code: tell the user in one line that the junkd pane is a Claude Code mod and this host has none, and do nothing else.
+In Claude Code the junkd hooks module opens or closes the pane on this command before this text is reached. If you read this, follow the section for the user's host:
+
+- Codex, Kimi Code, OpenCode or any other host that is not Claude Code or Antigravity CLI: tell the user in one line that the junkd pane is a Claude Code and Antigravity CLI feature and this host has none, and do nothing else.
+- Antigravity CLI (`agy`): follow **Antigravity CLI (Duet UI)** below.
 - Claude Code: the hooks module is not loaded (a mod needs function hooks). Tell the user in one line to run `/reload-plugins` after enabling `junkd@junk-drawer`, and do nothing else.
+
+## Antigravity CLI (Duet UI)
+
+On Antigravity CLI (`agy`), `/junkd:junkd` provides a **Duet UI** backed by `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/settings.json` (`core_output_style` defaults to `"off"` so English STE rules are never forced unless enabled):
+
+1. **Direct CLI subcommands (`/junkd:junkd list`, `/junkd:junkd get <key>`, `/junkd:junkd set <key> <val>`, `/junkd:junkd reset`, `/junkd:junkd doctor`)**:
+   - Run `./bin/junkd-cfg` from this skill directory (`./bin/junkd-cfg list`, `./bin/junkd-cfg get <key>`, `./bin/junkd-cfg set <key>=<val>`, or `./bin/junkd-cfg reset [<key>... | --all]`) and report the result concisely.
+   - For `doctor`, run `./bin/junkd-doctor --agy` from this skill directory and show its `PASS`/`FAIL`/`INFO` lines.
+
+2. **Default interactive TUI arrow-key menu (`/junkd:junkd` with no arguments)**:
+   - Works everywhere, including remote SSH sessions without a browser.
+   - First read current settings via `./bin/junkd-cfg list`.
+   - Present an interactive arrow-key menu with the native `ask_question` tool so the user can pick a settings group or action:
+     - `(Recommended) Quick toggles (Output style, TL;DR terse, Context limit, Auto-handoff threshold)`
+     - `Orchestrator & Watchdog (orch_enabled, orch_guard, implementer cap, stall minutes)`
+     - `Statusline segments (wire on/off or toggle ctx, branch, worktree, model, effort, limits)`
+     - `EGM & Task-Draft (egm_enabled, egm_models, egm_answers)`
+     - `Open 6-tab Web Control Panel (junkd-web on 127.0.0.1)`
+     - `Run junkd-doctor diagnostics`
+   - Apply the chosen change via `./bin/junkd-cfg set <key>=<value>` (or `./bin/statusline-setup --agy on|off` when wiring the status line) and confirm the saved value in one line.
+
+3. **6-Tab Localhost Web Panel (`/junkd:junkd web` or `/junkd:junkd web <tab>`)**:
+   - Launch `./bin/junkd-web --web --tab <tab>` (default tab `junkd`; tabs: `junkd`, `handoff`, `orch`, `statusline`, `tools`, `egm`) with the user's repository as working directory (`IsDaemon: true` or background task).
+   - `junkd-web` binds strictly to `127.0.0.1` with 100% offline HTML/CSS/JS (zero external assets) and edits `settings.json`, `$JD_DATA/egm/models.json`, and `<repo>/.orch/factory/inbox.json` live.
+   - **Automatic SSH / Headless fallback**: when `SSH_CONNECTION`, `SSH_TTY`, or headless Linux (empty `DISPLAY` and `WAYLAND_DISPLAY`) is detected, `junkd-web` never calls `open` or `xdg-open`; instead it prints a ready-to-copy `ssh -L <port>:127.0.0.1:<port> <user>@<host>` tunnel command and the `http://127.0.0.1:<port>/#<tab>` URL. Relay both lines verbatim to the user.

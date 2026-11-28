@@ -91,20 +91,50 @@ jd_warn() {
     case "$w" in "junkd: "*) printf '%s\n' "$w" >&2 ;; esac
 }
 # <<< jd-rule
-agents_root="$cfg/junkd/orch/_agents"
+self="$0"
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+real_here=$(cd -P "$(dirname "$self")" && pwd)
+hostlib="$real_here/../../handoff/bin/host-lib"
+[ -f "$hostlib" ] || hostlib="$real_here/../../junkd:handoff/bin/host-lib"
+agy_app="${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}"
+jd_data="${JD_DATA:-$agy_app/junk-drawer}"
+is_agy=0
+if [ "${JD_HOST:-}" = agy ] || [ "${JUNK_DRAWER_RUNTIME:-}" = agy ]; then
+  is_agy=1
+elif [ -z "${JD_HOST:-}" ] && [ -z "${JUNK_DRAWER_RUNTIME:-}" ] && [ -z "${CLAUDECODE:-}" ] && [ -z "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+  if ( . "$hostlib" 2>/dev/null && jd_host 2>/dev/null && [ "${JD_HOST:-}" = agy ] ); then is_agy=1; fi
+fi
+if [ "$is_agy" = 1 ]; then
+  agents_root="$jd_data/orch/_agents"
+else
+  agents_root="$cfg/junkd/orch/_agents"
+fi
 
-# The idle minutes when not given: orch_idle_stop_minutes of the jd-rule options of settings.json, rounded and
-# clamped 1-120 as orch-lib.ts does; 10 when missing or unreadable.
+# The idle minutes when not given: orch_idle_stop_minutes of the jd-rule options of settings.json (or $JD_DATA/settings.json
+# on agy), rounded and clamped 1-120 as orch-lib.ts does; 10 when missing or unreadable.
 if [ -z "$idle_minutes" ]; then
-  jd_warn "$cfg/settings.json"
-  idle_minutes=$(jq -rs --arg mk "$jd_mk" "$jd_rule"'
-    (if length == 1 then .[0] else error end).pluginConfigs
-    | jd_opts($mk) // {}
-    | .orch_idle_stop_minutes as $x
-    | (if ($x | type) == "number" then $x
-       elif ($x | type) == "string" then ($x | gsub("^\\s+|\\s+$"; "") | try tonumber catch null) else null end) as $n
-    | if $n == null or ($n | isinfinite) or ($n | isnan) then 10 else [120, ([1, ($n | round)] | max)] | min end
-  ' "$cfg/settings.json" 2>/dev/null) || idle_minutes=10
+  if [ "$is_agy" = 1 ]; then
+    idle_minutes=$(jq -rs --arg mk "$jd_mk" "$jd_rule"'
+      (if length == 1 and (.[0] | type) == "object" then .[0] else error end)
+      | (.orch_idle_stop_minutes // ((((.pluginConfigs? | objects) // {}) | jd_opts($mk) // {}).orch_idle_stop_minutes)) as $x
+      | (if ($x | type) == "number" then $x
+         elif ($x | type) == "string" then ($x | gsub("^\\s+|\\s+$"; "") | try tonumber catch null) else null end) as $n
+      | if $n == null or ($n | isinfinite) or ($n | isnan) then 10 else [120, ([1, ($n | round)] | max)] | min end
+    ' "$jd_data/settings.json" 2>/dev/null) || idle_minutes=10
+  else
+    jd_warn "$cfg/settings.json"
+    idle_minutes=$(jq -rs --arg mk "$jd_mk" "$jd_rule"'
+      (if length == 1 then .[0] else error end).pluginConfigs
+      | jd_opts($mk) // {}
+      | .orch_idle_stop_minutes as $x
+      | (if ($x | type) == "number" then $x
+         elif ($x | type) == "string" then ($x | gsub("^\\s+|\\s+$"; "") | try tonumber catch null) else null end) as $n
+      | if $n == null or ($n | isinfinite) or ($n | isnan) then 10 else [120, ([1, ($n | round)] | max)] | min end
+    ' "$cfg/settings.json" 2>/dev/null) || idle_minutes=10
+  fi
   [[ "$idle_minutes" =~ ^[0-9]+$ ]] || idle_minutes=10
 fi
 
@@ -124,11 +154,18 @@ cwd_of() {
   readlink "/proc/$1/cwd" 2>/dev/null
 }
 
-# task_of <name> [cwd]: the T<n> in the name, else in the cwd's .worktrees/T<n> segment (watchdog.ts's taskOf).
+# task_of <name> [cwd]: the T<n> or PREFIX-<n> in the name, else in the cwd's .worktrees/<id> segment.
 task_of() {
-  local t
-  t=$(grep -oE '(^|[^A-Za-z0-9])T[0-9]+($|[^0-9])' <<<"$1" | head -n1 | grep -oE 'T[0-9]+')
-  [ -n "$t" ] || t=$(grep -oE '/\.worktrees/T[0-9]+(/|$)' <<<"${2:-}" | tail -n1 | grep -oE 'T[0-9]+')
+  local t="" seg=""
+  t=$(grep -oE '(^|[^A-Za-z0-9])(T[0-9]+|[A-Z][A-Z0-9]*-[0-9]+)($|[^0-9])' <<<"$1" | head -n1 | grep -oE '(T[0-9]+|[A-Z][A-Z0-9]*-[0-9]+)') || t=""
+  if [ -z "$t" ] && [[ "${2:-}" == */.worktrees/* ]]; then
+    seg="${2##*/.worktrees/}"
+    seg="${seg%%/*}"
+    case "$seg" in
+      "" | orch | orchrun | _* | *..*) ;;
+      [A-Za-z0-9]*) t="$seg" ;;
+    esac
+  fi
   echo "$t"
 }
 
@@ -163,6 +200,12 @@ penc=${proj//[^A-Za-z0-9]/-}
 # `/.worktrees`); no transcript found, no way to tell: this project's.
 session_here() {
   local f d
+  if [ "$is_agy" = 1 ]; then
+    f="$agy_app/brain/$1/.system_generated/logs/transcript.jsonl"
+    [ -f "$f" ] || return 0
+    grep -qF "$proj" "$f" 2>/dev/null
+    return $?
+  fi
   f=$(ls -d "$cfg"/projects/*/"$1.jsonl" 2>/dev/null | head -n1)
   [ -n "$f" ] || return 0
   d=$(basename "$(dirname "$f")")
@@ -173,6 +216,10 @@ table() {
   local now dir sid f stem body key at prev rows='' procs='' pid args cmd cwd task fin=0 other=0
   now=$(date +%s)
   sid=$session
+  if [ -z "$sid" ] && [ "$is_agy" = 1 ] && [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] &&
+    [[ "${ANTIGRAVITY_CONVERSATION_ID}" =~ ^[A-Za-z0-9_-]+$ ]] && [ -d "$agents_root/$ANTIGRAVITY_CONVERSATION_ID" ]; then
+    sid="$ANTIGRAVITY_CONVERSATION_ID"
+  fi
   if [ -z "$sid" ] && [ -d "$agents_root" ]; then
     # the newest session folder by mtime
     sid=$(ls -1t "$agents_root" 2>/dev/null | while IFS= read -r d; do [[ "$d" =~ ^[A-Za-z0-9_-]+$ ]] && [ -d "$agents_root/$d" ] && { [ $all = 1 ] || session_here "$d"; } && { echo "$d"; break; }; done)
@@ -184,7 +231,13 @@ table() {
     [ -n "$pid" ] || continue
     cmd=${args%% *}
     cmd=${cmd##*/}
-    case "$cmd" in claude|codex|kimi) ;; *) continue ;; esac
+    case "$cmd" in
+      claude|codex|kimi|opencode|agy|antigravity-cli) ;;
+      language_server*)
+        case "$args" in *antigravity*|*agy*) cmd=agy ;; *) continue ;; esac
+        ;;
+      *) continue ;;
+    esac
     cwd=$(cwd_of "$pid")
     if [ -z "$cwd" ]; then
       procs+="$pid	$cmd		"$'\n'
@@ -208,6 +261,17 @@ table() {
       [ -n "$body" ] || continue
       lines+="$(mtime "$f")	$body	$stem"$'\n'
     done
+  elif [ "$is_agy" = 1 ] && [ -z "$session" ] && [ -d "$agents_root" ]; then
+    for f in "$agents_root"/*.json; do
+      [ -f "$f" ] || continue
+      stem=$(basename "$f" .json)
+      [[ "$stem" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+      body=$(jq -c '.' "$f" 2>/dev/null) || continue
+      [ -n "$body" ] || continue
+      lines+="$(mtime "$f")	$body	$stem"$'\n'
+    done
+  fi
+  if [ -n "$lines" ]; then
     # one row per agent: an id file (`a` + hex) with a name file of the same time and text is that name's twin and
     # folds into it; two names never fold, nor two ids
     recs=$(printf '%s' "$lines" | awk -F'\t' '
@@ -215,33 +279,102 @@ table() {
       END { for (i = 1; i <= n; i++) if (!(isid[i] && (k[i] in named))) print st[i] "\t" at[i] "\t" bd[i] }' | sort -t$'\t' -k2,2nr -k1,1)
   fi
 
+  local ls_ok=0 ls_rows=''
+  if [ "$is_agy" = 1 ] && [ -n "${ANTIGRAVITY_LS_ADDRESS:-}" ] && [ -n "$sid" ] && command -v curl >/dev/null 2>&1; then
+    local ls_resp
+    ls_resp=$(curl -s --max-time 2 -X POST "http://${ANTIGRAVITY_LS_ADDRESS#http://}/product.v1.ConversationService/ListConversations" \
+      -H "Content-Type: application/json" -H "Connect-Protocol-Version: 1" \
+      -H "x-antigravity-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN:-}" \
+      -d "{\"parentConversationId\":\"$sid\",\"pageSize\":100}" 2>/dev/null) || ls_resp=""
+    if [ -n "$ls_resp" ] && jq -e 'type == "object" and (.conversations == null or (.conversations | type) == "array")' <<<"$ls_resp" >/dev/null 2>&1; then
+      ls_ok=1
+      ls_rows=$(jq -r '
+        (.conversations? // [])[]
+        | ((.conversationId // .id // "") | gsub("[\t\r\n]"; "")) as $id
+        | select($id != "")
+        | ((.state.runState // .runState // "") | tostring) as $st
+        | (((.title // .annotations.title // .state.summary // $id) | tostring | gsub("[\t\r\n]+"; " ") | gsub("^ +| +$"; ""))) as $lbl
+        | "\($id)\t\($st)\t\(if $lbl == "" then $id else $lbl end)"
+      ' <<<"$ls_resp" 2>/dev/null) || ls_rows=""
+    fi
+  fi
+
   local out='agent	role	status	idle	verdict' name type note role cls idle st verdict alive t
   local -a used=()
   # The tasks with a live-looking implementer record: a process in such a task worktree is the implementer's, never
   # a newer reviewer's record (a fix round resumes the implementer after verify-T<n> reported).
   # ponytail: a reviewer whose own process sits in that worktree is not told apart from the implementer's.
-  local impl_tasks=' ' rname rat rbody rtype
+  local impl_tasks=' ' rname rat rbody rtype rdisp rid seen_ids=' '
   while IFS=$'\t' read -r rname rat rbody; do
     [ -n "$rname" ] || continue
+    seen_ids+="$rname "
+    if [ "$is_agy" = 1 ]; then
+      rid=$(jq -r '.id | strings' <<<"$rbody")
+      if [ -n "$rid" ] && [[ "$rid" =~ ^[A-Za-z0-9_-]+$ ]]; then seen_ids+="$rid "; fi
+    fi
     [ -z "$(jq -r '.deadNote | strings' <<<"$rbody")" ] || continue
-    rtype=$(jq -r '.type | strings' <<<"$rbody")
-    [ "$(class_of "$rtype" "$rname")" = implementer ] || continue
-    t=$(task_of "$rname")
+    rtype=$(jq -r '(.type // .role) | strings' <<<"$rbody")
+    rdisp="$rname"
+    if [ "$is_agy" = 1 ]; then
+      rdisp=$(jq -r '
+        (if (.name? | type) == "string" and .name != "" then .name
+         elif (.role? | type) == "string" and .role != "" and (((.type? | type) == "string" and .type != "") or .status == "running" or .id != null) then .role
+         else "" end) | gsub("[\t\r\n]+"; " ") | gsub("^ +| +$"; "")
+      ' <<<"$rbody")
+      [ -n "$rdisp" ] || rdisp="$rname"
+    fi
+    [ "$(class_of "$rtype" "$rdisp")" = implementer ] || continue
+    t=$(task_of "$rdisp")
+    [ -n "$t" ] || t=$(task_of "$rname")
     [ -z "$t" ] || impl_tasks+="$t "
   done <<<"$recs"
   while IFS=$'\t' read -r name at body; do
     [ -n "$name" ] || continue
-    type=$(jq -r '.type | strings' <<<"$body")
+    type=$(jq -r '(.type // .role) | strings' <<<"$body")
     note=$(jq -r '.deadNote | strings' <<<"$body")
     role=${type##*:}
     [ -n "$role" ] || role='-'
     idle="$(( (now - at) / 60 ))m"
+    local disp_name="$name" rec_running=0 ls_state='' ls_label='' cid cstate clabel rec_id=''
+    if [ "$is_agy" = 1 ]; then
+      rec_id=$(jq -r '.id | strings' <<<"$body")
+      [ "$(jq -r 'if .status == "running" and .stopped_at == null then "1" else "0" end' <<<"$body")" = 1 ] && rec_running=1
+      if [ -n "$ls_rows" ]; then
+        while IFS=$'\t' read -r cid cstate clabel; do
+          [ -n "$cid" ] || continue
+          if [ "$cid" = "$name" ] || { [ -n "$rec_id" ] && [ "$cid" = "$rec_id" ]; }; then
+            ls_state="$cstate"
+            ls_label="$clabel"
+            break
+          fi
+        done <<<"$ls_rows"
+      fi
+      disp_name=$(jq -r '
+        (if (.name? | type) == "string" and .name != "" then .name
+         elif (.role? | type) == "string" and .role != "" and (((.type? | type) == "string" and .type != "") or .status == "running" or .id != null) then .role
+         else "" end) | gsub("[\t\r\n]+"; " ") | gsub("^ +| +$"; "")
+      ' <<<"$body")
+      [ -n "$disp_name" ] || disp_name="${ls_label:-$name}"
+    fi
     if [ -n "$note" ]; then
-      if [ $all = 1 ]; then out+=$'\n'"$name	$role	gone	$idle	dead ($note)"; else fin=$((fin + 1)); fi
+      if [ $all = 1 ]; then out+=$'\n'"$disp_name	$role	gone	$idle	dead ($note)"; else fin=$((fin + 1)); fi
       continue
     fi
-    task=$(task_of "$name")
-    cls=$(class_of "$type" "$name")
+    task=$(task_of "$disp_name")
+    [ -n "$task" ] || task=$(task_of "$name")
+    cls=$(class_of "$type" "$disp_name")
+    if [ "$is_agy" = 1 ] && { [ "$ls_state" = RUN_STATE_RUNNING ] || { [ "$rec_running" = 1 ] && { [ "$ls_ok" = 0 ] || [ -z "$ls_state" ]; }; }; }; then
+      if [ -n "$task" ] && { [ "$cls" = implementer ] || [[ "$impl_tasks" != *" $task "* ]]; }; then
+        while IFS=$'\t' read -r pid cmd cwd t; do
+          [ -n "$pid" ] && [ "$t" = "$task" ] || continue
+          case " ${used[*]-} " in *" $pid "*) continue ;; esac
+          used+=("$pid")
+          break
+        done <<<"$procs"
+      fi
+      out+=$'\n'"$disp_name	$role	running	-	ok"
+      continue
+    fi
     alive=''
     if [ -n "$task" ] && { [ "$cls" = implementer ] || [[ "$impl_tasks" != *" $task "* ]]; }; then
       # one process per record, the newest record of its task first (the agent that reported last is the one left)
@@ -253,7 +386,15 @@ table() {
       done <<<"$procs"
     fi
     if [ -z "$alive" ]; then
-      if [ $all = 1 ]; then out+=$'\n'"$name	$role	done	$idle	done"; else fin=$((fin + 1)); fi
+      if [ "$is_agy" = 1 ] && [ "$rec_running" = 1 ]; then
+        case "$ls_state" in
+          RUN_STATE_FAILED|RUN_STATE_ERROR|RUN_STATE_CANCELLING)
+            if [ $all = 1 ]; then out+=$'\n'"$disp_name	$role	gone	$idle	dead ($ls_state)"; else fin=$((fin + 1)); fi
+            continue
+            ;;
+        esac
+      fi
+      if [ $all = 1 ]; then out+=$'\n'"$disp_name	$role	done	$idle	done"; else fin=$((fin + 1)); fi
       continue
     fi
     used+=("$alive")
@@ -271,7 +412,7 @@ table() {
       esac
     fi
     if [ "$want" = 1 ]; then verdict="stop, report only ($why)"; else verdict="kept ($why)"; fi
-    out+=$'\n'"$name	$role	idle (pid $alive)	$idle	$verdict"
+    out+=$'\n'"$disp_name	$role	idle (pid $alive)	$idle	$verdict"
   done <<<"$recs"
 
   # The live processes no record names: running, or unknown when their cwd could not be read.
@@ -286,6 +427,22 @@ table() {
       out+=$'\n'"$cmd:$pid ($t)	-	running	-	ok"
     fi
   done <<<"$procs"
+
+  # Optional Antigravity ConversationService enrichment for child conversations with no _agents record.
+  if [ "$ls_ok" = 1 ] && [ -n "$ls_rows" ]; then
+    local cid cstate clabel
+    while IFS=$'\t' read -r cid cstate clabel; do
+      [ -n "$cid" ] || continue
+      case "$seen_ids" in *" $cid "*) continue ;; esac
+      seen_ids+="$cid "
+      case "$cstate" in
+        RUN_STATE_RUNNING) out+=$'\n'"$clabel	subagent	running	-	ok" ;;
+        *)
+          if [ $all = 1 ]; then out+=$'\n'"$clabel	subagent	done	-	done"; else fin=$((fin + 1)); fi
+          ;;
+      esac
+    done <<<"$ls_rows"
+  fi
 
   local mode='report only: this host has no agent stop command (Claude Code: the junkd module stops)'
   [ $no_stop = 0 ] || mode='report only (--no-stop)'

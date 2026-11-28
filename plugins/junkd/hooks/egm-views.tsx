@@ -274,7 +274,7 @@ export function egmView(els: Els, props: RenderInput<'Pane'>['props'], E: S, act
         </Box>
         <Box key="egm-json-legend" paddingLeft={2} height={1} overflow="hidden">
           <Text dimColor wrap="truncate-end">
-            class: A B C F (D, E rezerwa) · harness: claude omp opencode codex kimi · pass: suffix | param
+            class: A B C F (D, E rezerwa) · harness: claude omp opencode codex kimi agy · pass: suffix | param
           </Text>
         </Box>
         {buttons}

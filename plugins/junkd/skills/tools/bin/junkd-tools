@@ -1,0 +1,948 @@
+#!/usr/bin/env python3
+"""Inspect git worktrees, session subagents, transcript tool/token usage, and installed junkd skills/agents on Antigravity CLI (agy).
+
+Uses Python 3 standard library only.
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+sys.dont_write_bytecode = True
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+
+PLAIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+MCP_TOOL_RE = re.compile(r"^mcp__(.+?)__(.+)$")
+TASK_ID_TOKEN_RE = re.compile(r"\b([A-Z][A-Z0-9]*-\d+|T\d+)\b")
+
+
+def resolve_app_dir(cli_dir: Optional[str] = None) -> str:
+    raw = (cli_dir or "").strip() or (os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
+    if not raw:
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        raw = os.path.join(home.rstrip("/") or "/", ".gemini", "antigravity-cli")
+    stripped = raw.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def resolve_data_dir(cli_dir: Optional[str] = None, app_dir: Optional[str] = None) -> str:
+    raw = (cli_dir or "").strip() or (os.environ.get("JD_DATA") or "").strip()
+    if not raw:
+        base = app_dir or resolve_app_dir()
+        raw = os.path.join(base.rstrip("/") or "/", "junk-drawer")
+    stripped = raw.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def has_symlink_under(root: str, target: str) -> bool:
+    if os.path.islink(root):
+        return True
+    root_norm = os.path.normpath(root)
+    target_norm = os.path.normpath(target)
+    if target_norm == root_norm:
+        return os.path.islink(target_norm)
+    if not target_norm.startswith(root_norm.rstrip("/") + "/"):
+        return os.path.islink(target_norm)
+    rel = target_norm[len(root_norm.rstrip("/")) + 1 :]
+    cur = root_norm
+    for part in rel.split("/"):
+        if not part:
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+
+def safe_read_json(path: str, root_check: Optional[str] = None) -> Optional[Any]:
+    try:
+        if root_check and has_symlink_under(root_check, path):
+            return None
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def _as_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val != 0
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "on", "1"):
+            return True
+        if low in ("false", "off", "0"):
+            return False
+    return default
+
+
+def _as_int_clamped(val: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        n = int(str(val).strip()) if isinstance(val, str) else int(val)
+    except (ValueError, TypeError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def read_tools_settings(jd_data: str) -> Dict[str, Any]:
+    raw = safe_read_json(os.path.join(jd_data, "settings.json"), root_check=jd_data)
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "tools_enabled": _as_bool(raw.get("tools_enabled"), True),
+        "tools_refresh": _as_int_clamped(raw.get("tools_refresh"), 60, 10, 600),
+        "tools_agents_only": _as_bool(raw.get("tools_agents_only"), False),
+    }
+
+
+def parse_porcelain_worktrees(stdout: str) -> List[Dict[str, Any]]:
+    trees: List[Dict[str, Any]] = []
+    cur: Optional[Dict[str, Any]] = None
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if cur is not None:
+                trees.append(cur)
+                cur = None
+            continue
+        if line.startswith("worktree "):
+            if cur is not None:
+                trees.append(cur)
+            wt_path = line[len("worktree ") :].strip()
+            cur = {
+                "path": wt_path,
+                "real_path": os.path.realpath(wt_path),
+                "name": os.path.basename(wt_path.rstrip("/")) or wt_path,
+                "head": "",
+                "branch": "",
+                "is_main": len(trees) == 0,
+            }
+        elif cur is not None:
+            if line.startswith("HEAD "):
+                cur["head"] = line[5:].strip()[:12]
+            elif line.startswith("branch "):
+                ref = line[7:].strip()
+                cur["branch"] = ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else ref
+            elif line == "detached":
+                cur["branch"] = "detached"
+            elif line == "bare":
+                cur["branch"] = "bare"
+    if cur is not None:
+        trees.append(cur)
+    return trees
+
+
+def list_worktrees(cwd: str) -> Tuple[str, List[Dict[str, Any]]]:
+    run_cwd = os.path.abspath(cwd or os.getcwd())
+    if os.path.isdir(run_cwd):
+        try:
+            res = subprocess.run(
+                ["git", "-C", run_cwd, "worktree", "list", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                trees = parse_porcelain_worktrees(res.stdout)
+                if trees:
+                    return trees[0]["path"], trees
+        except Exception:
+            pass
+    fallback = {
+        "path": run_cwd,
+        "real_path": os.path.realpath(run_cwd),
+        "name": os.path.basename(run_cwd.rstrip("/")) or run_cwd,
+        "head": "",
+        "branch": "",
+        "is_main": True,
+    }
+    return run_cwd, [fallback]
+
+
+def call_list_conversations(timeout: float = 1.2) -> List[Dict[str, Any]]:
+    addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    if not addr:
+        return []
+    base_url = addr.rstrip("/") if addr.startswith(("http://", "https://")) else f"http://{addr.rstrip('/')}"
+    url = f"{base_url}/product.v1.ConversationService/ListConversations"
+    headers = {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "",
+    }
+    req = urllib.request.Request(url, data=b"{}", headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            if not raw:
+                return []
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                convs = parsed.get("conversations")
+                if isinstance(convs, list):
+                    return [c for c in convs if isinstance(c, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def parse_transcript_metrics(transcript_path: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "exists": False,
+        "path": transcript_path,
+        "requests": 0,
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+        "used_tokens": 0,
+        "sum_input_tokens": 0,
+        "sum_cache_read_tokens": 0,
+        "sum_output_tokens": 0,
+        "model": "",
+        "tool_counts": {},
+        "mentioned_paths": [],
+    }
+    if not transcript_path or os.path.islink(transcript_path) or not os.path.isfile(transcript_path):
+        return out
+    try:
+        size = os.path.getsize(transcript_path)
+        read_offset = max(0, size - 8 * 1024 * 1024)
+        with open(transcript_path, "rb") as fh:
+            if read_offset > 0:
+                fh.seek(read_offset)
+                fh.readline()
+            raw = fh.read().decode("utf-8", errors="replace")
+        out["exists"] = True
+    except OSError:
+        return out
+
+    tool_counts: Dict[str, int] = {}
+    mentioned_paths: List[str] = []
+
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        if obj.get("type") == "PLANNER_RESPONSE":
+            tcalls = obj.get("tool_calls")
+            if isinstance(tcalls, list):
+                for tc in tcalls:
+                    if not isinstance(tc, dict):
+                        continue
+                    tname = str(tc.get("name") or "").strip()
+                    if tname:
+                        tool_counts[tname] = tool_counts.get(tname, 0) + 1
+                    targs = tc.get("args")
+                    if isinstance(targs, dict):
+                        for pkey in ("Path", "path", "CommandLine", "Cwd", "cwd"):
+                            pval = targs.get(pkey)
+                            if isinstance(pval, str) and "/.worktrees/" in pval and len(mentioned_paths) < 20:
+                                mentioned_paths.append(pval)
+
+            if obj.get("input_tokens") is not None or obj.get("cache_read_tokens") is not None:
+                inp = max(0, int(obj.get("input_tokens") or 0))
+                cread = max(0, int(obj.get("cache_read_tokens") or 0))
+                otok = max(0, int(obj.get("output_tokens") or 0))
+                out["requests"] += 1
+                out["input_tokens"] = inp
+                out["cache_read_tokens"] = cread
+                out["output_tokens"] = otok
+                out["used_tokens"] = inp + cread
+                out["sum_input_tokens"] += inp
+                out["sum_cache_read_tokens"] += cread
+                out["sum_output_tokens"] += otok
+                if isinstance(obj.get("model"), str) and obj["model"].strip():
+                    out["model"] = obj["model"].strip()
+
+    out["tool_counts"] = tool_counts
+    out["mentioned_paths"] = mentioned_paths
+    return out
+
+
+def transcript_for_id(app_dir: str, conv_id: str) -> str:
+    if not conv_id or not PLAIN_ID_RE.match(conv_id):
+        return ""
+    return os.path.join(app_dir, "brain", conv_id, ".system_generated", "logs", "transcript.jsonl")
+
+
+def pick_root_session_id(explicit_session: Optional[str], jd_data: str, app_dir: str) -> str:
+    cand = (explicit_session or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if cand and PLAIN_ID_RE.match(cand):
+        return cand
+
+    agents_base = os.path.join(jd_data, "orch", "_agents")
+    if os.path.isdir(agents_base) and not os.path.islink(agents_base):
+        best_id = ""
+        best_mtime = -1.0
+        try:
+            for name in os.listdir(agents_base):
+                if not PLAIN_ID_RE.match(name):
+                    continue
+                p = os.path.join(agents_base, name)
+                if os.path.isdir(p) and not os.path.islink(p):
+                    st = os.stat(p)
+                    if st.st_mtime > best_mtime:
+                        best_mtime = st.st_mtime
+                        best_id = name
+        except OSError:
+            pass
+        if best_id:
+            return best_id
+
+    brain_dir = os.path.join(app_dir, "brain")
+    if os.path.isdir(brain_dir) and not os.path.islink(brain_dir):
+        best_id = ""
+        best_mtime = -1.0
+        try:
+            for name in os.listdir(brain_dir):
+                if not PLAIN_ID_RE.match(name):
+                    continue
+                tp = transcript_for_id(app_dir, name)
+                if os.path.isfile(tp) and not os.path.islink(tp):
+                    st = os.stat(tp)
+                    if st.st_mtime > best_mtime:
+                        best_mtime = st.st_mtime
+                        best_id = name
+        except OSError:
+            pass
+        if best_id:
+            return best_id
+
+    return ""
+
+
+def normalize_agent_status(raw_status: str) -> str:
+    low = (raw_status or "").strip().lower()
+    if any(k in low for k in ("running", "working", "active", "in_progress")):
+        return "running"
+    if any(k in low for k in ("waiting", "idle", "paused", "kept")):
+        return "waiting"
+    if any(k in low for k in ("done", "completed", "stopped", "finished", "failed", "killed")):
+        return "done"
+    return low or "done"
+
+
+def match_agent_to_worktree(
+    agent: Dict[str, Any],
+    worktrees: List[Dict[str, Any]],
+) -> str:
+    if not worktrees:
+        return ""
+    non_main = [wt for wt in worktrees if not wt.get("is_main")]
+
+    # 1. Explicit cwd / worktree path match (prefer deeper linked worktrees over main root)
+    cand_paths: List[str] = []
+    for key in ("worktree", "cwd"):
+        val = agent.get(key)
+        if isinstance(val, str) and val.strip():
+            cand_paths.append(val.strip())
+    for mp in agent.get("mentioned_paths") or []:
+        if isinstance(mp, str) and mp.strip():
+            cand_paths.append(mp.strip())
+
+    sorted_wts = sorted(
+        worktrees,
+        key=lambda w: (0 if not w.get("is_main") else 1, -len(w.get("real_path") or w["path"])),
+    )
+    for cp in cand_paths:
+        cp_real = os.path.realpath(cp) if os.path.exists(cp) else os.path.normpath(cp)
+        for wt in sorted_wts:
+            for base in (wt.get("real_path") or "", wt["path"]):
+                if not base:
+                    continue
+                b = base.rstrip("/")
+                if cp == b or cp.startswith(b + "/") or cp_real == b or cp_real.startswith(b + "/"):
+                    return wt["path"]
+
+    # 2. Match worktree folder name or task ID token in agent name/role
+    label = f"{agent.get('name', '')} {agent.get('role', '')}"
+    tokens = set(TASK_ID_TOKEN_RE.findall(label))
+    for wt in non_main:
+        wt_name = wt.get("name") or ""
+        wt_branch = wt.get("branch") or ""
+        if wt_name and (wt_name in tokens or re.search(rf"(?<![A-Za-z0-9_-]){re.escape(wt_name)}(?![A-Za-z0-9_-])", label)):
+            return wt["path"]
+        for tok in tokens:
+            if wt_branch.endswith(f"/{tok}") or wt_branch == tok:
+                return wt["path"]
+
+    return worktrees[0]["path"]
+
+
+def parse_frontmatter(md_path: pathlib.Path) -> Dict[str, str]:
+    try:
+        text = md_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    if not text.startswith("---\n"):
+        return {}
+    end = text.find("\n---\n", 4)
+    if end == -1:
+        return {}
+    out: Dict[str, str] = {}
+    for line in text[4:end].splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        val = v.strip()
+        if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+            val = val[1:-1]
+        out[k.strip()] = val
+    return out
+
+
+def discover_skills_and_agents(script_file: pathlib.Path) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], str]:
+    plugins_base_raw = (os.environ.get("AGY_PLUGINS_DIR") or "").strip()
+    if not plugins_base_raw:
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        plugins_base_raw = os.path.join(home.rstrip("/") or "/", ".gemini", "config", "plugins")
+    plugins_base = pathlib.Path(plugins_base_raw)
+
+    skills: List[Dict[str, str]] = []
+    agents: List[Dict[str, str]] = []
+    seen_skills = set()
+    seen_agents = set()
+    source_label = ""
+
+    installed_junkd = plugins_base / "junkd"
+    if (installed_junkd / ".antigravity-plugin" / "plugin.json").is_file():
+        source_label = str(plugins_base)
+        for pkg_name in ("junkd", "junk-drawer"):
+            s_root = plugins_base / pkg_name / "skills"
+            if s_root.is_dir():
+                for smd in sorted(s_root.glob("*/SKILL.md")):
+                    fm = parse_frontmatter(smd)
+                    sname = fm.get("name") or smd.parent.name
+                    if sname not in seen_skills:
+                        seen_skills.add(sname)
+                        skills.append(
+                            {
+                                "name": sname,
+                                "plugin": pkg_name,
+                                "description": fm.get("description", ""),
+                                "argument_hint": fm.get("argument-hint", ""),
+                            }
+                        )
+            a_root = plugins_base / pkg_name / "agents"
+            if a_root.is_dir():
+                for amd in sorted(a_root.glob("*.md")):
+                    fm = parse_frontmatter(amd)
+                    aname = fm.get("name") or amd.stem
+                    if aname not in seen_agents:
+                        seen_agents.add(aname)
+                        agents.append(
+                            {
+                                "name": aname,
+                                "model": fm.get("model", ""),
+                                "description": fm.get("description", ""),
+                            }
+                        )
+        return skills, agents, source_label
+
+    # Fallback to repo checkout or standalone skills tree relative to junkd-tools (.../skills/tools/bin/junkd-tools)
+    skills_dir = script_file.resolve().parent.parent.parent
+    plugin_root = skills_dir.parent
+    plugins_root = plugin_root.parent
+
+    cand_skill_roots: List[Tuple[str, pathlib.Path]] = []
+    if (
+        (plugin_root / ".claude-plugin" / "plugin.json").is_file()
+        or (plugin_root / ".antigravity-plugin" / "plugin.json").is_file()
+    ) and plugins_root.is_dir():
+        source_label = str(plugins_root)
+        for pkg_name in ("junkd", "junk-drawer"):
+            sr = plugins_root / pkg_name / "skills"
+            if sr.is_dir():
+                cand_skill_roots.append((pkg_name, sr))
+    elif skills_dir.is_dir():
+        source_label = str(skills_dir)
+        cand_skill_roots.append(("standalone", skills_dir))
+
+    for pkg_name, sr in cand_skill_roots:
+        for smd in sorted(sr.glob("*/SKILL.md")):
+            fm = parse_frontmatter(smd)
+            sname = fm.get("name") or smd.parent.name
+            if sname not in seen_skills:
+                seen_skills.add(sname)
+                skills.append(
+                    {
+                        "name": sname,
+                        "plugin": pkg_name,
+                        "description": fm.get("description", ""),
+                        "argument_hint": fm.get("argument-hint", ""),
+                    }
+                )
+
+    for cand_agents in (plugin_root / "agents", skills_dir / "junkd:orch" / "roles", skills_dir / "orch" / "roles"):
+        if cand_agents.is_dir():
+            for amd in sorted(cand_agents.glob("*.md")):
+                fm = parse_frontmatter(amd)
+                aname = fm.get("name") or amd.stem
+                if aname not in seen_agents:
+                    seen_agents.add(aname)
+                    agents.append(
+                        {
+                            "name": aname,
+                            "model": fm.get("model", ""),
+                            "description": fm.get("description", ""),
+                        }
+                    )
+            if agents:
+                break
+
+    return skills, agents, source_label
+
+
+def calc_cache_hit_pct(inp: int, cread: int) -> float:
+    denom = inp + cread
+    if denom <= 0:
+        return 0.0
+    return round((100.0 * cread) / denom, 1)
+
+
+def collect_inventory(
+    cwd: Optional[str] = None,
+    data_dir: Optional[str] = None,
+    app_dir: Optional[str] = None,
+    session_id: Optional[str] = None,
+    transcript_override: Optional[str] = None,
+    agents_only_override: Optional[bool] = None,
+) -> Dict[str, Any]:
+    eff_cwd = os.path.abspath(cwd or os.getcwd())
+    eff_app_dir = resolve_app_dir(app_dir)
+    eff_data_dir = resolve_data_dir(data_dir, eff_app_dir)
+    settings = read_tools_settings(eff_data_dir)
+    agents_only = settings["tools_agents_only"] if agents_only_override is None else agents_only_override
+
+    repo_root, raw_worktrees = list_worktrees(eff_cwd)
+    root_id = pick_root_session_id(session_id, eff_data_dir, eff_app_dir)
+
+    # Gather subagent records from $JD_DATA/orch/_agents/<rootId>/*.json
+    subagents_by_id: Dict[str, Dict[str, Any]] = {}
+    if root_id and PLAIN_ID_RE.match(root_id):
+        rdir = os.path.join(eff_data_dir, "orch", "_agents", root_id)
+        if os.path.isdir(rdir) and not os.path.islink(rdir):
+            try:
+                for fname in sorted(os.listdir(rdir)):
+                    if not fname.endswith(".json"):
+                        continue
+                    rec = safe_read_json(os.path.join(rdir, fname), root_check=eff_data_dir)
+                    if not isinstance(rec, dict):
+                        continue
+                    aid = str(rec.get("id") or fname[:-5]).strip()
+                    if not aid or not PLAIN_ID_RE.match(aid):
+                        continue
+                    subagents_by_id[aid] = {
+                        "id": aid,
+                        "name": str(rec.get("name") or rec.get("role") or aid),
+                        "type": str(rec.get("type") or rec.get("typeName") or ""),
+                        "role": str(rec.get("role") or ""),
+                        "model": str(rec.get("model") or ""),
+                        "status": normalize_agent_status(str(rec.get("status") or "done")),
+                        "cwd": str(rec.get("cwd") or ""),
+                        "worktree": str(rec.get("worktree") or ""),
+                        "input_tokens": int(rec.get("input_tokens") or 0),
+                        "cache_read_tokens": int(rec.get("cache_read_tokens") or 0),
+                        "output_tokens": int(rec.get("output_tokens") or 0),
+                        "used_tokens": int(rec.get("used_tokens") or rec.get("tokens") or 0),
+                        "spawned_at": rec.get("spawned_at"),
+                        "stopped_at": rec.get("stopped_at"),
+                    }
+            except OSError:
+                pass
+
+    # Optional live enrichment via ConversationService/ListConversations
+    for conv in call_list_conversations():
+        cid = str(conv.get("id") or conv.get("conversationId") or "").strip()
+        if not cid or not PLAIN_ID_RE.match(cid):
+            continue
+        meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+        parent_id = str(meta.get("parentConversationId") or conv.get("parentConversationId") or "").strip()
+        conv_root = str(meta.get("rootConversationId") or conv.get("rootConversationId") or "").strip()
+        if not root_id and not parent_id:
+            continue
+        if root_id and parent_id != root_id and conv_root != root_id:
+            continue
+        if cid == root_id:
+            continue
+        ws = conv.get("workspacePaths") or meta.get("workspacePaths") or []
+        first_ws = ws[0] if isinstance(ws, list) and ws and isinstance(ws[0], str) else ""
+        rstate = str(conv.get("runState") or meta.get("runState") or "")
+        existing = subagents_by_id.get(cid, {})
+        subagents_by_id[cid] = {
+            "id": cid,
+            "name": str(existing.get("name") or meta.get("title") or cid),
+            "type": str(existing.get("type") or meta.get("agentType") or "subagent"),
+            "role": str(existing.get("role") or meta.get("role") or ""),
+            "model": str(existing.get("model") or meta.get("model") or ""),
+            "status": normalize_agent_status(rstate) if rstate else str(existing.get("status") or "running"),
+            "cwd": str(existing.get("cwd") or first_ws or ""),
+            "worktree": str(existing.get("worktree") or ""),
+            "input_tokens": int(existing.get("input_tokens") or 0),
+            "cache_read_tokens": int(existing.get("cache_read_tokens") or 0),
+            "output_tokens": int(existing.get("output_tokens") or 0),
+            "used_tokens": int(existing.get("used_tokens") or 0),
+            "spawned_at": existing.get("spawned_at"),
+            "stopped_at": existing.get("stopped_at"),
+        }
+
+    # Aggregate transcripts (root + subagents)
+    tool_totals: Dict[str, Dict[str, int]] = {}
+    mcp_totals: Dict[str, int] = {}
+
+    def record_tools(counts_map: Dict[str, int], is_sub: bool) -> None:
+        bucket = "sub" if is_sub else "main"
+        for tname, cnt in counts_map.items():
+            m = MCP_TOOL_RE.match(tname)
+            if m:
+                srv = m.group(1)
+                mcp_totals[srv] = mcp_totals.get(srv, 0) + cnt
+            entry = tool_totals.setdefault(tname, {"main": 0, "sub": 0, "total": 0})
+            entry[bucket] += cnt
+            entry["total"] += cnt
+
+    root_tp = transcript_override or transcript_for_id(eff_app_dir, root_id)
+    root_metrics = parse_transcript_metrics(root_tp)
+    record_tools(root_metrics["tool_counts"], is_sub=False)
+
+    sub_sum_in = 0
+    sub_sum_cache = 0
+    sub_sum_out = 0
+    sub_requests = 0
+
+    for aid, agent in subagents_by_id.items():
+        stp = transcript_for_id(eff_app_dir, aid)
+        smetrics = parse_transcript_metrics(stp)
+        record_tools(smetrics["tool_counts"], is_sub=True)
+        agent["mentioned_paths"] = smetrics["mentioned_paths"]
+        if smetrics["exists"]:
+            if smetrics["requests"] > 0:
+                agent["input_tokens"] = smetrics["input_tokens"]
+                agent["cache_read_tokens"] = smetrics["cache_read_tokens"]
+                agent["output_tokens"] = smetrics["output_tokens"]
+                agent["used_tokens"] = smetrics["used_tokens"]
+                sub_sum_in += smetrics["sum_input_tokens"]
+                sub_sum_cache += smetrics["sum_cache_read_tokens"]
+                sub_sum_out += smetrics["sum_output_tokens"]
+                sub_requests += smetrics["requests"]
+            if smetrics["model"] and not agent.get("model"):
+                agent["model"] = smetrics["model"]
+        else:
+            # Fall back to stored _agents token snapshot when transcript file is absent
+            if agent["used_tokens"] > 0 or agent["input_tokens"] > 0 or agent["cache_read_tokens"] > 0:
+                sub_sum_in += agent["input_tokens"]
+                sub_sum_cache += agent["cache_read_tokens"]
+                sub_sum_out += agent["output_tokens"]
+                sub_requests += 1
+        agent["cache_hit_pct"] = calc_cache_hit_pct(agent["input_tokens"], agent["cache_read_tokens"])
+
+    # Assign subagents to worktrees
+    wt_map: Dict[str, List[Dict[str, Any]]] = {wt["path"]: [] for wt in raw_worktrees}
+    for aid in sorted(subagents_by_id.keys()):
+        ag = dict(subagents_by_id[aid])
+        ag.pop("mentioned_paths", None)
+        assigned_wt = match_agent_to_worktree(subagents_by_id[aid], raw_worktrees)
+        ag["assigned_worktree"] = assigned_wt
+        wt_map.setdefault(assigned_wt, []).append(ag)
+
+    worktrees_out: List[Dict[str, Any]] = []
+    hidden_empty_worktrees = 0
+    for wt in raw_worktrees:
+        wt_agents = wt_map.get(wt["path"], [])
+        if agents_only and not wt["is_main"] and not wt_agents:
+            hidden_empty_worktrees += 1
+            continue
+        worktrees_out.append(
+            {
+                "path": wt["path"],
+                "name": wt["name"],
+                "branch": wt["branch"],
+                "head": wt["head"],
+                "is_main": wt["is_main"],
+                "agents": wt_agents,
+            }
+        )
+
+    tool_rows = sorted(
+        [{"name": k, "main": v["main"], "sub": v["sub"], "total": v["total"]} for k, v in tool_totals.items()],
+        key=lambda r: (-r["total"], r["name"]),
+    )
+    mcp_rows = sorted(
+        [{"server": k, "calls": v} for k, v in mcp_totals.items()],
+        key=lambda r: (-r["calls"], r["server"]),
+    )
+
+    total_sum_in = root_metrics["sum_input_tokens"] + sub_sum_in
+    total_sum_cache = root_metrics["sum_cache_read_tokens"] + sub_sum_cache
+    total_sum_out = root_metrics["sum_output_tokens"] + sub_sum_out
+    total_requests = root_metrics["requests"] + sub_requests
+
+    skills_list, agents_catalog, catalog_source = discover_skills_and_agents(pathlib.Path(__file__))
+
+    return {
+        "enabled": settings["tools_enabled"],
+        "settings": settings,
+        "repo_root": repo_root,
+        "cwd": eff_cwd,
+        "session_id": root_id,
+        "worktrees": worktrees_out,
+        "hidden_empty_worktrees": hidden_empty_worktrees,
+        "subagent_count": len(subagents_by_id),
+        "tools": tool_rows,
+        "mcp": mcp_rows,
+        "tokens": {
+            "root": {
+                "requests": root_metrics["requests"],
+                "model": root_metrics["model"],
+                "latest_used_tokens": root_metrics["used_tokens"],
+                "input_tokens": root_metrics["sum_input_tokens"],
+                "cache_read_tokens": root_metrics["sum_cache_read_tokens"],
+                "output_tokens": root_metrics["sum_output_tokens"],
+                "cache_hit_pct": calc_cache_hit_pct(
+                    root_metrics["sum_input_tokens"], root_metrics["sum_cache_read_tokens"]
+                ),
+            },
+            "subagents": {
+                "requests": sub_requests,
+                "input_tokens": sub_sum_in,
+                "cache_read_tokens": sub_sum_cache,
+                "output_tokens": sub_sum_out,
+                "cache_hit_pct": calc_cache_hit_pct(sub_sum_in, sub_sum_cache),
+            },
+            "total": {
+                "requests": total_requests,
+                "input_tokens": total_sum_in,
+                "cache_read_tokens": total_sum_cache,
+                "output_tokens": total_sum_out,
+                "used_tokens": total_sum_in + total_sum_cache,
+                "cache_hit_pct": calc_cache_hit_pct(total_sum_in, total_sum_cache),
+            },
+        },
+        "catalog_source": catalog_source,
+        "skills": skills_list,
+        "agents_catalog": agents_catalog,
+    }
+
+
+def fmt_tok(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n // 1_000}k"
+    return str(n)
+
+
+def format_skill_slash(skill: Dict[str, str]) -> str:
+    """Format a skill entry as `/<plugin>:<base>` without double-prefixing."""
+    name = str(skill.get("name") or "").strip()
+    plugin = str(skill.get("plugin") or "").strip()
+    if plugin and plugin != "standalone":
+        base = name.split(":", 1)[1] if ":" in name else name
+        return f"/{plugin}:{base}"
+    return f"/{name}"
+
+
+def render_terminal(inv: Dict[str, Any], route: str = "all") -> str:
+    if not inv.get("enabled", True):
+        return "junkd: the tools view is off (enable with `junkd-cfg set tools_enabled true`)\n"
+
+    lines: List[str] = []
+    sid = inv.get("session_id") or "(none)"
+    short_sid = sid[:8] if sid != "(none)" else sid
+    repo_name = os.path.basename((inv.get("repo_root") or "").rstrip("/")) or inv.get("repo_root") or "."
+    lines.append(f"junkd-tools · {repo_name} · session {short_sid}")
+    lines.append("=" * len(lines[0]))
+
+    if route in ("all", "agents"):
+        lines.append("")
+        lines.append("Worktrees & Subagents:")
+        wts = inv.get("worktrees") or []
+        for wt in wts:
+            tag = "[main]" if wt.get("is_main") else "[worktree]"
+            br = wt.get("branch") or "detached"
+            lines.append(f"  * {wt['name']} ({br}) {tag} — {wt['path']}")
+            ags = wt.get("agents") or []
+            if not ags:
+                lines.append("      (no subagents)")
+            else:
+                for ag in ags:
+                    st = ag.get("status", "done")
+                    glyph = "●" if st == "running" else ("◐" if st == "waiting" else "○")
+                    tok_s = fmt_tok(int(ag.get("used_tokens") or 0))
+                    mdl = ag.get("model") or "-"
+                    typ = ag.get("type") or "subagent"
+                    lines.append(
+                        f"      {glyph} {ag['name']} [{typ} · {mdl}] {st} · ctx {tok_s} (cache {ag.get('cache_hit_pct', 0.0)}%)"
+                    )
+        hidden = int(inv.get("hidden_empty_worktrees") or 0)
+        if hidden > 0:
+            lines.append(f"  ({hidden} linked worktree(s) without an agent hidden)")
+
+    if route in ("all", "tools"):
+        tok = inv.get("tokens", {})
+        tot = tok.get("total", {})
+        rt = tok.get("root", {})
+        sb = tok.get("subagents", {})
+        lines.append("")
+        lines.append("Token & Prompt-Cache Summary:")
+        lines.append(
+            f"  Root session : in={fmt_tok(rt.get('input_tokens', 0))} "
+            f"cache_read={fmt_tok(rt.get('cache_read_tokens', 0))} "
+            f"out={fmt_tok(rt.get('output_tokens', 0))} "
+            f"hit={rt.get('cache_hit_pct', 0.0)}%"
+        )
+        lines.append(
+            f"  Subagents    : in={fmt_tok(sb.get('input_tokens', 0))} "
+            f"cache_read={fmt_tok(sb.get('cache_read_tokens', 0))} "
+            f"out={fmt_tok(sb.get('output_tokens', 0))} "
+            f"hit={sb.get('cache_hit_pct', 0.0)}%"
+        )
+        lines.append(
+            f"  Total        : used={fmt_tok(tot.get('used_tokens', 0))} "
+            f"out={fmt_tok(tot.get('output_tokens', 0))} "
+            f"cache_hit={tot.get('cache_hit_pct', 0.0)}% ({tot.get('requests', 0)} turns)"
+        )
+
+        lines.append("")
+        lines.append("Tool Calls:")
+        trows = inv.get("tools") or []
+        if not trows:
+            lines.append("  (no tool calls recorded in transcript)")
+        else:
+            lines.append(f"  {'TOOL':<28} {'MAIN':>6} {'SUB':>6} {'TOTAL':>7}")
+            for r in trows:
+                lines.append(f"  {r['name']:<28} {r['main']:>6} {r['sub']:>6} {r['total']:>7}")
+
+    if route in ("all", "mcp"):
+        mrows = inv.get("mcp") or []
+        if route == "mcp" or mrows:
+            lines.append("")
+            lines.append("MCP Servers:")
+            if not mrows:
+                lines.append("  (no MCP server calls)")
+            else:
+                for mr in mrows:
+                    lines.append(f"  - {mr['server']}: {mr['calls']} call(s)")
+
+    if route in ("all", "skills"):
+        skills = inv.get("skills") or []
+        acatalog = inv.get("agents_catalog") or []
+        lines.append("")
+        lines.append(f"Installed Skills ({len(skills)}) & Native Agents ({len(acatalog)}):")
+        if skills:
+            s_names = ", ".join(format_skill_slash(s) for s in skills)
+            lines.append(f"  Skills : {s_names}")
+        if acatalog:
+            a_names = ", ".join(f"{a['name']}({a['model'] or '-'})" for a in acatalog)
+            lines.append(f"  Agents : {a_names}")
+
+    return "\n".join(lines) + "\n"
+
+
+def find_junkd_web() -> Optional[str]:
+    self_path = pathlib.Path(__file__)
+    candidates = [
+        self_path.parent / "junkd-web",
+        self_path.resolve().parent.parent.parent / "junkd:junkd" / "bin" / "junkd-web",
+        self_path.resolve().parent.parent.parent / "junkd" / "bin" / "junkd-web",
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return str(cand)
+    return None
+
+
+def main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="junkd-tools",
+        description="Inspect git worktrees, subagents, transcript tool/token stats, and installed skills/agents.",
+    )
+    ap.add_argument(
+        "route",
+        nargs="?",
+        default="all",
+        choices=["all", "agents", "tools", "mcp", "skills", "web"],
+        help="Optional view filter (agents, tools, mcp, skills) or 'web' to launch junkd-web on the Tools tab.",
+    )
+    ap.add_argument("--json", action="store_true", help="Print structured JSON inventory.")
+    ap.add_argument("--web", action="store_true", help="Launch junkd-web --tab tools.")
+    ap.add_argument("--cwd", help="Repository or workspace directory (default: current directory).")
+    ap.add_argument("--data-dir", help="Override JD_DATA directory.")
+    ap.add_argument("--app-dir", help="Override ANTIGRAVITY_APP_DATA_DIR directory.")
+    ap.add_argument("--session", help="Override root conversation ID.")
+    ap.add_argument("--transcript", help="Override root transcript.jsonl path.")
+    ap.add_argument("--agents-only", action="store_true", help="Hide linked worktrees with no subagent.")
+    ap.add_argument("--all", dest="show_all", action="store_true", help="Show all worktrees even if tools_agents_only is set.")
+    ap.add_argument("--port", type=int, help="Port to pass through when --web is used.")
+    ap.add_argument("--no-open", action="store_true", help="Do not launch a browser when --web is used.")
+    ap.add_argument("--once", action="store_true", help="Serve one request and exit when --web is used.")
+    ap.add_argument("--idle-timeout", type=float, help="Idle timeout in seconds when --web is used.")
+
+    args = ap.parse_args(argv)
+
+    if args.web or args.route == "web":
+        web_bin = find_junkd_web()
+        if not web_bin:
+            sys.stderr.write("junkd-tools: cannot locate sibling junkd-web executable\n")
+            return 1
+        cmd = [web_bin, "--web", "--tab", "tools"]
+        if args.cwd:
+            cmd += ["--cwd", args.cwd]
+        if args.data_dir:
+            cmd += ["--data-dir", args.data_dir]
+        if args.app_dir:
+            cmd += ["--app-dir", args.app_dir]
+        if args.session:
+            cmd += ["--session", args.session]
+        if args.port is not None:
+            cmd += ["--port", str(args.port)]
+        if args.no_open:
+            cmd.append("--no-open")
+        if args.once:
+            cmd.append("--once")
+        if args.idle_timeout is not None:
+            cmd += ["--idle-timeout", str(args.idle_timeout)]
+        os.execv(web_bin, cmd)
+
+    agents_only_opt: Optional[bool] = None
+    if args.agents_only:
+        agents_only_opt = True
+    elif args.show_all:
+        agents_only_opt = False
+
+    inv = collect_inventory(
+        cwd=args.cwd,
+        data_dir=args.data_dir,
+        app_dir=args.app_dir,
+        session_id=args.session,
+        transcript_override=args.transcript,
+        agents_only_override=agents_only_opt,
+    )
+    if args.json:
+        sys.stdout.write(json.dumps(inv, indent=2, ensure_ascii=False) + "\n")
+    else:
+        sys.stdout.write(render_terminal(inv, route=args.route))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

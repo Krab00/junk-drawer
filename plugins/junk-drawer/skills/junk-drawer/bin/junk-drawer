@@ -8,7 +8,56 @@ set -euo pipefail
 # report the plugin root and make the walk depth wrong. A standalone skill install has a
 # real bin/ dir, so -P is a no-op there and the sibling-skill fallback still triggers.
 here="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-runtime="${JUNK_DRAWER_RUNTIME:-claude}"
+logical_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -L || printf '%s' "$here")"
+
+runtime="${JUNK_DRAWER_RUNTIME:-}"
+if [ -z "$runtime" ]; then
+    if [ -n "${CLAUDECODE:-}" ]; then
+        runtime=claude
+    elif [ -n "${CODEX_THREAD_ID:-}" ]; then
+        runtime=codex
+    elif [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+        runtime=claude
+    elif [ -n "${KIMI_PLUGIN_ROOT:-}" ]; then
+        runtime=kimi
+    else
+        case "$logical_here/" in
+            */plugins/managed/*) runtime=kimi ;;
+            */.gemini/config/plugins/* | */.antigravity-plugin/* | */antigravity-cli/*) runtime=agy ;;
+            *)
+                if [ -n "${ANTIGRAVITY_AGENT:-}" ] || [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] ||
+                    [ -n "${ANTIGRAVITY_LS_ADDRESS:-}" ] || [ -n "${PLUGIN_DATA:-}" ]; then
+                    runtime=agy
+                elif [ -n "${ANTIGRAVITY_CONFIG_DIR:-}" ] && {
+                    acc="$(cd -P "${ANTIGRAVITY_CONFIG_DIR}" 2>/dev/null && pwd || printf '%s' "${ANTIGRAVITY_CONFIG_DIR}")"
+                    [ "${here#"${acc%/}"/plugins/}" != "$here" ] || [ "${logical_here#"${ANTIGRAVITY_CONFIG_DIR%/}"/plugins/}" != "$logical_here" ]
+                }; then
+                    runtime=agy
+                elif [ -n "${OPENCODE:-}" ] || [ -n "${OPENCODE_PID:-}" ]; then
+                    runtime=opencode
+                else
+                    case "$logical_here/" in
+                        */.agents/skills/* | */.opencode/*) runtime=opencode ;;
+                        *)
+                            if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+                                runtime=claude
+                            elif [ -n "${CODEX_HOME:-}" ]; then
+                                runtime=codex
+                            elif [ -n "${KIMI_CODE_HOME:-}" ]; then
+                                runtime=kimi
+                            elif [ -n "${ANTIGRAVITY_APP_DATA_DIR:-}" ] || [ -n "${ANTIGRAVITY_CONFIG_DIR:-}" ]; then
+                                runtime=agy
+                            else
+                                runtime=claude
+                            fi
+                            ;;
+                    esac
+                fi
+                ;;
+        esac
+    fi
+fi
+
 manifests=()
 
 if [ "$runtime" = codex ]; then
@@ -21,21 +70,37 @@ elif [ "$runtime" = kimi ]; then
     cache_mkt="${KIMI_CODE_HOME:-$HOME/.kimi-code}/plugins/managed"
     heading="junk-drawer - Kimi Code plugin marketplace (Krab00)"
     install="install: /plugins install <name> (see kimi-marketplace.json)"
+elif [ "$runtime" = agy ]; then
+    manifest_dir=.antigravity-plugin
+    cache_mkt="${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/config}/plugins"
+    heading="junk-drawer - Antigravity CLI plugin catalog (Krab00)"
+    install="install: ./bin/agy-plugin.sh (or agy plugin install <path>)"
+elif [ "$runtime" = opencode ]; then
+    manifest_dir=.claude-plugin
+    cache_mkt="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/plugins/junk-drawer"
+    heading="junk-drawer - OpenCode skill catalog (Krab00)"
+    install="install: npx skills add Krab00/junk-drawer (and sh ./bin/opencode-commands.sh)"
 else
     manifest_dir=.claude-plugin
     cache_mkt="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/junk-drawer"
     heading="junk-drawer - Claude Code plugin marketplace (Krab00)"
     install="install: /plugin install <name>@junk-drawer"
 fi
-[ -d "$cache_mkt" ] && cache_mkt="$(cd "$cache_mkt" && pwd)"
+[ -d "$cache_mkt" ] && cache_mkt="$(cd -P "$cache_mkt" && pwd)"
 
-if [ "${here#"$cache_mkt"/}" != "$here" ]; then
+if [ "${here#"$cache_mkt"/}" != "$here" ] || [ "${logical_here#"$cache_mkt"/}" != "$logical_here" ]; then
     for namedir in "$cache_mkt"/*/; do
         [ -d "$namedir" ] || continue
-        if [ "$runtime" = kimi ]; then
-            # Kimi keeps a flat managed copy per plugin id: managed/<id>/.kimi-plugin/plugin.json
+        if [ "$runtime" = kimi ] || [ "$runtime" = agy ]; then
+            # Kimi and Antigravity keep a flat folder per plugin: <dir>/<id>/<manifest_dir>/plugin.json
             manifest="${namedir}${manifest_dir}/plugin.json"
-            [ -f "$manifest" ] && manifests+=("$manifest")
+            if [ -f "$manifest" ]; then
+                manifests+=("$manifest")
+            else
+                latest="$(ls -d "$namedir"*/ 2>/dev/null | sort | tail -1 || true)"
+                manifest="${latest}${manifest_dir}/plugin.json"
+                [ -n "$latest" ] && [ -f "$manifest" ] && manifests+=("$manifest")
+            fi
         else
             latest="$(ls -d "$namedir"*/ 2>/dev/null | sort | tail -1 || true)"
             manifest="${latest}${manifest_dir}/plugin.json"
@@ -51,7 +116,14 @@ else
     for candidate in "$here/../.." "$here/../../../.."; do
         [ -d "$candidate" ] || continue
         plugins_root="$(cd "$candidate" && pwd)"
-        for manifest in "$plugins_root"/*/"$manifest_dir"/plugin.json; do
+        for pdir in "$plugins_root"/*/; do
+            [ -d "$pdir" ] || continue
+            manifest="${pdir}${manifest_dir}/plugin.json"
+            if [ ! -e "$manifest" ] && [ "$runtime" = agy ]; then
+                # In a source checkout, native .antigravity-plugin manifests are generated by bin/agy-plugin.sh;
+                # read the canonical .claude-plugin manifest for version and description.
+                manifest="${pdir}.claude-plugin/plugin.json"
+            fi
             [ -e "$manifest" ] && manifests+=("$manifest")
         done
         if [ ${#manifests[@]} -gt 0 ]; then break; fi
@@ -69,7 +141,7 @@ if [ ${#manifests[@]} -eq 0 ]; then
     if [ ${#standalone[@]} -gt 0 ]; then
         printf '%s\n%s\n\n' "$heading" "installed as standalone skills in $skills_root"
         for skill in "${standalone[@]}"; do
-            skill_name="$(awk -F': *' '$1 == "name" { print $2; exit }' "$skill")"
+            skill_name="$(awk '/^name:[[:space:]]*/ { sub(/^name:[[:space:]]*/, ""); print; exit }' "$skill")"
             skill_desc="$(awk -F': *' '$1 == "description" { sub(/^description: */, ""); print; exit }' "$skill")"
             skill_name="${skill_name:-$(basename "$(dirname "$skill")")}"
             if [ "$runtime" = kimi ]; then
@@ -98,23 +170,29 @@ for manifest in "${manifests[@]}"; do
     for skill in "$dir"/skills/*/SKILL.md; do
         [ -e "$skill" ] || continue
         found=1
-        skill_name="$(awk -F': *' '$1 == "name" { print $2; exit }' "$skill")"
+        skill_name="$(awk '/^name:[[:space:]]*/ { sub(/^name:[[:space:]]*/, ""); print; exit }' "$skill")"
         skill_desc="$(awk -F': *' '$1 == "description" { sub(/^description: */, ""); print; exit }' "$skill")"
         skill_name="${skill_name:-$(basename "$(dirname "$skill")")}"
         if [ "$runtime" = kimi ]; then
             printf '    /skill:%s\n        %s\n' "$skill_name" "$skill_desc"
         elif [ "$runtime" = codex ]; then
             printf '    $%s\n        %s\n' "$skill_name" "$skill_desc"
-        else
-            # Claude Code runs a plugin's skill as /<plugin>:<skill>, with the skill's argument hint.
+        elif [ "$runtime" = opencode ]; then
             skill_hint="$(awk '/^---[[:space:]]*$/{n++; next} n==1{print}' "$skill" | sed -n 's/^argument-hint:[[:space:]]*//p' | tr -d '"')"
-            sname="/$name:$skill_name"
+            sname="/$skill_name"
+            [ -n "$skill_hint" ] && sname="$sname $skill_hint"
+            printf '    %s\n        %s\n' "$sname" "$skill_desc"
+        else
+            # Claude Code and Antigravity CLI run a plugin's skill as /<plugin>:<skill>, with the skill's argument hint.
+            skill_hint="$(awk '/^---[[:space:]]*$/{n++; next} n==1{print}' "$skill" | sed -n 's/^argument-hint:[[:space:]]*//p' | tr -d '"')"
+            base_skill="${skill_name#"${name}:"}"
+            sname="/$name:$base_skill"
             [ -n "$skill_hint" ] && sname="$sname $skill_hint"
             printf '    %s\n        %s\n' "$sname" "$skill_desc"
         fi
     done
 
-    if [ "$runtime" != codex ] && [ "$runtime" != kimi ]; then
+    if [ "$runtime" = claude ]; then
         for cmd in "$dir"/commands/*.md; do
             [ -e "$cmd" ] || continue
             found=1

@@ -1,6 +1,6 @@
 ---
 name: statusline
-description: Explain status-line and footer options across Claude Code, Codex, Kimi Code, and OpenCode. Use when the user asks for a status line, context remaining indicator, model or reasoning display, Git branch, current directory, or footer customization.
+description: Explain status-line and footer options across Claude Code, Antigravity CLI, Codex, Kimi Code, and OpenCode. Use when the user asks for a status line, context remaining indicator, model or reasoning display, Git branch, current directory, or footer customization.
 argument-hint: "[on | off | status]"
 ---
 
@@ -9,7 +9,8 @@ argument-hint: "[on | off | status]"
 Argument: "$ARGUMENTS"
 
 Each host renders its footer differently — pick the section for the user's host. junkd's own status line
-(`bin/statusline.sh`) is Claude Code only; on every other host, never install or run it.
+(`bin/statusline.sh`) supports Claude Code and Antigravity CLI only; on OpenCode, Kimi Code, and Codex, never install
+or run it.
 
 ## OpenCode
 
@@ -25,7 +26,7 @@ Codex-style `status_line` items here.
   `~/.kimi-code/themes/` (see the built-in `/custom-theme` skill). Footer colors follow the
   `text` / `textDim` / `textMuted` tokens.
 - `tui.toml` changes apply with `/reload-tui`.
-- Do not install or invoke `bin/statusline.sh` for Kimi Code; that script is for Claude Code only.
+- Do not install or invoke `bin/statusline.sh` for Kimi Code; that script is for Claude Code and Antigravity CLI only.
 
 ## Codex
 
@@ -42,7 +43,42 @@ Codex uses a declarative native footer rather than Claude Code's arbitrary statu
 3. Before modifying a user-level config, state the exact change and obtain any required filesystem approval. Create a backup if editing through a script.
 4. Explain that the change applies to Codex CLI; the desktop app does not render this CLI footer. Ask the user to restart the CLI session if the footer does not refresh.
 
-Do not install or invoke `bin/statusline.sh` for Codex. Keep that script for Claude Code.
+Do not install or invoke `bin/statusline.sh` for Codex. Keep that script for Claude Code and Antigravity CLI.
+
+## Antigravity CLI
+
+Run the setup script from this skill directory for `/junkd:statusline` with the argument (`status` when omitted) and report its one-line output:
+
+```bash
+./bin/statusline-setup on|off|status
+```
+
+- `on` needs `jq`. It copies `bin/statusline.sh` to
+  `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/statusline.sh`, backs up
+  `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/settings.json` to `settings.json.bak`, and writes:
+
+  ```json
+  {
+    "statusLine": {
+      "type": "command",
+      "command": "/Users/you/.gemini/antigravity-cli/junk-drawer/statusline.sh",
+      "stack_with_default": true
+    }
+  }
+  ```
+
+- `stack_with_default: true` stacks junkd's line beneath Antigravity CLI's built-in status bar; if the user already set
+  a boolean `stack_with_default` (such as `false` to replace the built-in bar), `on` preserves it.
+- A foreign `statusLine` of the user's own is refused (`./bin/statusline-setup on --force` replaces it; ask the user
+  first). `off` removes `statusLine` and the installed script copy while preserving all other keys in `settings.json`
+  (leaving a foreign `statusLine` untouched). `status` reports whether junkd's line is `on` (including
+  `stack_with_default`), foreign, or `off`.
+- Segments, separated by a dim `│`: `ctx` (context free/used), `branch`, `worktree` (linked worktree or `.worktrees/*`),
+  `model`, `effort` (`thinking_effort`), and `limits` (`quota` 5h/week or named quota pool). Each segment is controlled
+  by `statusline_<segment>` (`statusline_ctx`, `statusline_branch`, `statusline_worktree`, `statusline_model`,
+  `statusline_effort`, `statusline_limits`, all `true` by default) in
+  `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/settings.json` via `junkd-cfg` (for example,
+  `junkd-cfg set statusline_effort false`), completely isolated from `~/.claude/settings.json`.
 
 ## Claude Code
 

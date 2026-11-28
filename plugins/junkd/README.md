@@ -21,11 +21,15 @@ One plugin for six tools and the frame over them. Every command is a skill of ju
 | `/junkd:explain <topic>` | Explain a topic from the repo in the format that fits: a slider page for parameters, a Mermaid diagram for structure or flow, STE text otherwise |
 | `/junkd:junkd` (`/junkd` where the host resolves it) | Open or close the junkd set of panes (Claude Code only) |
 
-On Codex the same skills answer as `$handoff`, `$orch`, `$tldr`, `$ctx-limit`… (the model sees them as `junkd:<name>`), on Kimi
+On Antigravity CLI (`agy`) the same fifteen skills answer as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`,
+`/junkd:orch`, `/junkd:orch-init`, `/junkd:direction`, `/junkd:tldr`, `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:tools`, `/junkd:explain`,
+`/junkd:dashboard`, `/junkd:task-draft`; and `/junk-drawer:junk-drawer` for the catalog), installed as a dereferenced native package via `bin/agy-plugin.sh` with 10 converted
+`agents/*.md` roles, root `hooks.json` (`orch-agy-hook`, `tldr-hook`, `ctx-limit-hook`), `statusline-setup --agy`, the
+detached 24/7 `ahandoff` factory, `core_output_style: "off"` by default, and the Duet UI (`/junkd:junkd` TUI arrow menu +
+`/junkd:junkd web` 6-tab `127.0.0.1` panel with automatic SSH tunnel fallback). On Codex the same skills answer as `$handoff`, `$orch`, `$tldr`, `$ctx-limit`… (the model sees them as `junkd:<name>`), on Kimi
 Code as `/skill:<name>`, on OpenCode through the `skill` tool or the `/<name>` wrappers `bin/opencode-commands.sh`
-generates. The hooks module (Claude Code only) adds the auto handoff loop, the orch main-loop guard,
-the panes, the status line's wiring and `$.junkd` for other mods; the skills, the `bin/` helpers and the shell hooks
-work on every host.
+generates. The hooks module (Claude Code only) adds the in-session auto handoff loop, the TSX panes and `$.junkd` for other mods; the skills, the `bin/` helpers and the shell/Python hooks
+work across hosts.
 
 handoff, orch, tldr, ctx-limit, ctx-tokens and statusline were six plugins before; see [Moving from the handoff,
 orch, tldr, ctx-limit, ctx-tokens and statusline
@@ -38,7 +42,10 @@ plugins](#moving-from-the-handoff-orch-tldr-ctx-limit-ctx-tokens-and-statusline-
 /plugin install junkd@junk-drawer
 ```
 
-Codex: `codex plugin add junkd@junk-drawer`; after an update of a local marketplace, re-run that command
+Antigravity CLI (`agy`): run `bin/agy-plugin.sh --validate` from a clone to build and install `junkd` and `junk-drawer`
+into `${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}`, `plugins/junkd/bin/statusline-setup --agy on` to wire the
+status line into `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/settings.json`, and
+`plugins/junkd/bin/junkd-doctor --agy` to verify the installation. Codex: `codex plugin add junkd@junk-drawer`; after an update of a local marketplace, re-run that command
 (`codex plugin marketplace upgrade` refreshes only a Git marketplace). Kimi Code installs from a clone, in the TUI:
 `/plugins marketplace /abs/path/to/junk-drawer/kimi-marketplace.json`, choose junkd in the picker, then "Trust and
 install" (a GitHub URL and a bare `/plugins install junkd` do not work). OpenCode: `npx skills add Krab00/junk-drawer
@@ -95,8 +102,15 @@ files in a `junkd/` folder beside the terse flag: [ctx-limit and ctx-tokens](#ct
 | Codex | `CODEX_THREAD_ID`, a `PLUGIN_ROOT` under `.codex` or `$CODEX_HOME`, else `CODEX_HOME` | `${CODEX_HOME:-$HOME/.codex}/junk-drawer/handoffs/` | `${CODEX_HOME:-$HOME/.codex}/junk-drawer/tldr-on` |
 | Kimi Code | `KIMI_PLUGIN_ROOT`, the helper under `plugins/managed/`, else `KIMI_CODE_HOME` | `${KIMI_CODE_HOME:-$HOME/.kimi-code}/junk-drawer/handoffs/` | `${KIMI_CODE_HOME:-$HOME/.kimi-code}/junk-drawer/tldr-on` |
 | OpenCode | `OPENCODE`, `OPENCODE_PID`, the helper under `.agents/skills/` or `.opencode/` | `${XDG_DATA_HOME:-$HOME/.local/share}/opencode/junk-drawer/handoffs/` | `${XDG_DATA_HOME:-$HOME/.local/share}/opencode/junk-drawer/tldr-on` |
+| Antigravity CLI (`agy`) | `ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_LS_ADDRESS`, `PLUGIN_DATA`, `.gemini/config/plugins/`, else `ANTIGRAVITY_APP_DATA_DIR` | `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/handoffs/` | `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/tldr-on` |
 
-`JUNK_DRAWER_RUNTIME=claude|codex|kimi|opencode` overrides the detection. The config-dir variables
+`JUNK_DRAWER_RUNTIME=claude|codex|kimi|opencode|agy` overrides the detection. On Antigravity CLI, central settings live in
+`${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/settings.json` (managed via `bin/junkd-cfg`, the `/junkd:junkd`
+arrow-key menu, or `/junkd:junkd web` via `bin/junkd-web`), with `core_output_style` defaulting to `"off"` and `handoff_threshold`
+defaulting to `300` (300k tokens). The EGM model registry lives at
+`${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/egm/models.json` (supporting `harness: "agy"` and one-click
+Gemini ladder seeding in `junkd-web`), and `/junkd:tools` (`bin/junkd-tools`) maps git worktrees to session subagents and aggregates
+tool calls and prompt-cache hit ratios from `brain/<convId>/.system_generated/logs/transcript.jsonl`. The config-dir variables
 (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`) count only after every host's own signal, so one a shell
 profile exports never pulls another host's helper into it. With no signal at all a helper exits 2 with one line
 naming `JUNK_DRAWER_RUNTIME` and writes nothing: it never falls back to `~/.claude` (ctx-limit's hook exits 0
@@ -1507,7 +1521,7 @@ line of the reply is `DIRECTION: <met>/<total> MET — <n> decisions in <path>`.
 
 `--head` is the code under review (default `HEAD`), read through `git show`/`git grep` when it is not checked out.
 `--since` defaults to the head of the newest report when it is an ancestor of `--head`, else to the run's base
-commit (outside a run, the merge-base with `default_base`); the report names both ends. Hosts: Claude Code
+commit (outside a run, the merge-base with `default_base`); the report names both ends. Hosts: Claude Code and Antigravity CLI
 (`/junkd:direction`), Codex (`$direction`), Kimi Code (`/skill:direction`) and OpenCode (`/direction`).
 
 ## egm
