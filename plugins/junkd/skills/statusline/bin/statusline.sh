@@ -66,14 +66,33 @@ C_EFFORT=$'\033[33m'   # yellow
 C_SEP=$'\033[2m'       # dim
 RST=$'\033[0m'
 
+# ── Host detection (Claude Code vs Antigravity CLI) ───────────────────────────
+is_agy=0
+if echo "$input" | jq -e 'has("agent_state") or has("vcs") or has("quota")' >/dev/null 2>&1; then
+    is_agy=1
+fi
+
 # ── Context window ────────────────────────────────────────────────────────────
-cw_size=$(echo "$input"  | jq -r '.context_window.context_window_size  // 0')
+cw_size=$(echo "$input"  | jq -r '.context_window.context_window_size  // .context_window.total_tokens // 0')
 total_in=$(echo "$input" | jq -r '.context_window.total_input_tokens   // 0')
 total_out=$(echo "$input"| jq -r '.context_window.total_output_tokens  // 0')
 used_pct=$(echo "$input" | jq -r '.context_window.used_percentage      // empty')
 rem_pct=$(echo "$input"  | jq -r '.context_window.remaining_percentage // empty')
 
 used_tok=$(( total_in + total_out ))
+if [ "${used_tok:-0}" -eq 0 ]; then
+    used_tok=$(echo "$input" | jq -r '
+        (.context_window.current_usage // null) as $u
+        | if ($u | type) == "object" then
+            (($u.input_tokens // 0) + ($u.cache_read_input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.output_tokens // 0))
+          else 0 end
+    ' 2>/dev/null) || used_tok=0
+fi
+used_tok=${used_tok:-0}
+if [ "$used_tok" -eq 0 ] && [ "${cw_size:-0}" -gt 0 ] && [ -n "$used_pct" ]; then
+    used_tok=$(jq -rn --argjson sz "$cw_size" --argjson p "$used_pct" '($sz * $p / 100) | round' 2>/dev/null) || used_tok=0
+    used_tok=${used_tok:-0}
+fi
 
 # Friendly token formatter (k / M)
 fmt_tok() {
@@ -87,6 +106,7 @@ fmt_tok() {
 ctx_segment=""
 if [ "$used_tok" -gt 0 ] && [ "$cw_size" -gt 0 ]; then
     rem_tok=$(( cw_size - used_tok ))
+    [ "$rem_tok" -lt 0 ] && rem_tok=0
     rem_fmt=$(fmt_tok "$rem_tok")
     used_fmt=$(fmt_tok "$used_tok")
     if [ -n "$used_pct" ]; then
@@ -99,10 +119,15 @@ elif [ -n "$rem_pct" ]; then
     # No token counts yet but percentage is available
     rem_int=$(printf "%.0f" "$rem_pct")
     ctx_segment="ctx ${rem_int}% free"
+elif [ -n "$used_pct" ]; then
+    used_int=$(printf "%.0f" "$used_pct")
+    rem_int=$(( 100 - used_int ))
+    [ "$rem_int" -lt 0 ] && rem_int=0
+    ctx_segment="ctx ${rem_int}% free (${used_int}% used)"
 fi
 
 # ── Git branch ────────────────────────────────────────────────────────────────
-cwd=$(echo "$input" | jq -r '.workspace.current_dir // .cwd // empty')
+cwd=$(echo "$input" | jq -r '.workspace.current_dir // .cwd // .workspace_paths[0] // empty')
 
 git_segment=""
 worktree_segment=""
@@ -125,14 +150,17 @@ if [ -n "$cwd" ]; then
         worktree_segment="⑂$(basename "$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)")"
     fi
 fi
+if [ -z "$git_segment" ]; then
+    git_segment=$(echo "$input" | jq -r '.vcs.branch // empty')
+fi
 
 # ── Model ─────────────────────────────────────────────────────────────────────
-model=$(echo "$input" | jq -r '.model.display_name // empty')
+model=$(echo "$input" | jq -r '.model.display_name // .model.id // empty')
 
 # ── Effort level ──────────────────────────────────────────────────────────────
-# Try to read from input JSON first, fall back to settings.json.
-effort=$(echo "$input" | jq -r '.effort_level // .effortLevel // .model.effort_level // empty')
-if [ -z "$effort" ]; then
+# Try to read from input JSON first, fall back to Claude settings.json on Claude Code only.
+effort=$(echo "$input" | jq -r '.effort_level // .effortLevel // .model.effort_level // .model.effort // .thinking_effort // empty')
+if [ -z "$effort" ] && [ "$is_agy" -eq 0 ]; then
     if [ -f "$settings_file" ]; then
         effort=$(jq -r '.effortLevel // empty' "$settings_file" 2>/dev/null)
     fi
@@ -140,9 +168,30 @@ fi
 effort_segment=""
 [ -n "$effort" ] && effort_segment="effort:${effort}"
 
-# ── Rate limits (Anthropic 5h + weekly windows) ───────────────────────────────
-rl5=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty')
-rl7=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty')
+# ── Rate limits (Claude 5h/week or Antigravity quota buckets) ─────────────────
+rl5=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // .quota.five_hour.used_percentage // .quota.rolling_5h.used_percentage // empty')
+rl7=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // .quota.seven_day.used_percentage // .quota.weekly.used_percentage // empty')
+rl_pool=""
+if [ -z "$rl5" ] && [ -z "$rl7" ]; then
+    IFS='|' read -r rl5 rl7 rl_pool < <(echo "$input" | jq -r '
+        (.quota // null) as $q
+        | if ($q | type) != "object" then "||"
+          else
+            ($q | to_entries | map(select((.value | type) == "object" and (.value.disabled // false) != true and (.value.remaining_fraction != null)))) as $b
+            | ([ $b[] | select(.key | test("5h|five|short|rolling"; "i")) | ((1 - .value.remaining_fraction) * 100) ] | first // "") as $f5
+            | ([ $b[] | select(.key | test("week|7d|seven"; "i")) | ((1 - .value.remaining_fraction) * 100) ] | first // "") as $f7
+            | if ($f5 != "" or $f7 != "") then "\($f5)|\($f7)|"
+              else
+                ((.model.id // .model.display_name // "") | ascii_downcase) as $m
+                | (
+                    ([ $b[] | select(($m != "") and ((.key | ascii_downcase | contains($m)) or ($m | contains(.key | ascii_downcase)))) ] | first)
+                    // ($b | max_by(1 - .value.remaining_fraction))
+                  ) as $pick
+                | if $pick != null then "||\(((1 - $pick.value.remaining_fraction) * 100))" else "||" end
+              end
+          end
+    ' 2>/dev/null) || true
+fi
 
 # Truecolor (bypasses terminal palette remap): green <=50, orange 51-80, red >80
 pct_color() {
@@ -160,6 +209,8 @@ if [ -n "$rl5" ] || [ -n "$rl7" ]; then
         [ -n "$limits_segment" ] && limits_segment="${limits_segment} "
         limits_segment="${limits_segment}${C_SEP}week:${RST}$(pct_color "$rl7")$(printf '%.0f' "$rl7")%${RST}"
     fi
+elif [ -n "$rl_pool" ]; then
+    limits_segment="${C_SEP}quota:${RST}$(pct_color "$rl_pool")$(printf '%.0f' "$rl_pool")%${RST}"
 fi
 
 # ── Assemble ──────────────────────────────────────────────────────────────────
