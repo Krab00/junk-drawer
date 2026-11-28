@@ -21,7 +21,9 @@ fail() { echo "tldr tests: $*" >&2; exit 1; }
 # No host signal at all (the helpers detect the host from these, see skills/handoff/bin/host-lib); each call adds the
 # ones the host it plays sets.
 noh=(env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT -u CLAUDE_CONFIG_DIR -u CODEX_THREAD_ID -u CODEX_HOME -u PLUGIN_ROOT
-    -u KIMI_PLUGIN_ROOT -u KIMI_CODE_HOME -u KIMI_SESSION_ID -u OPENCODE -u OPENCODE_PID -u JUNK_DRAWER_RUNTIME)
+    -u KIMI_PLUGIN_ROOT -u KIMI_CODE_HOME -u KIMI_SESSION_ID -u OPENCODE -u OPENCODE_PID -u JUNK_DRAWER_RUNTIME
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA)
 # Claude Code: CLAUDECODE=1 as the real host sets it, no other host's marker; stderr is stdout here, so any noise fails
 # a check.
 claude() { "${noh[@]}" CLAUDECODE=1 CLAUDE_CONFIG_DIR="$cfg" "$@" 2>&1; }

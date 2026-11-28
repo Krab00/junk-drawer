@@ -23,7 +23,9 @@ fail() { echo "statusline tests: $*" >&2; exit 1; }
 home="$tmp/home"
 cfg="$tmp/cfg"
 mkdir -p "$home" "$cfg"
-base=(env -u CLAUDE_CONFIG_DIR -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT HOME="$home")
+base=(env -u CLAUDE_CONFIG_DIR -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA HOME="$home")
 
 # ---------------------------------------------------------------- the links reach the real scripts
 for x in statusline.sh statusline-setup; do

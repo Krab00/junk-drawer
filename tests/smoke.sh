@@ -113,7 +113,10 @@ CODEX_HOME="$runtime" JUNK_DRAWER_RUNTIME=codex "$junkd/bin/tldr-flag" on >/dev/
 # As a Codex hook runs it: PLUGIN_ROOT and CLAUDE_PLUGIN_ROOT name the installed plugin under $CODEX_HOME, and no
 # Claude Code signal of the shell that runs these tests leaks in.
 codex_plugin="$runtime/plugins/cache/junk-drawer/junkd/0.5.0"
-tldr_hook=$(env -u CLAUDECODE -u CLAUDE_CONFIG_DIR -u JUNK_DRAWER_RUNTIME CODEX_HOME="$runtime" PLUGIN_ROOT="$codex_plugin" \
+tldr_hook=$(env -u CLAUDECODE -u CLAUDE_CONFIG_DIR -u JUNK_DRAWER_RUNTIME \
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR \
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA \
+    CODEX_HOME="$runtime" PLUGIN_ROOT="$codex_plugin" \
     CLAUDE_PLUGIN_ROOT="$codex_plugin" "$junkd/skills/tldr/bin/tldr-hook")
 rg -q 'TL;DR MODE ON' <<<"$tldr_hook"
 CODEX_HOME="$runtime" JUNK_DRAWER_RUNTIME=codex "$junkd/bin/tldr-flag" off >/dev/null
@@ -395,12 +398,16 @@ rg -qF '\/junkd\/orch\/_agents(\/|$)' "$junkd/hooks/orch-lib.ts" ||
 rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/core.ts" && rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/orch.tsx" && rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/tldr.tsx" ||
     { echo "junkd: a module file that writes a flag does not follow CLAUDE_CONFIG_DIR"; exit 1; }
 tldr_cfg="$tmp/tldr-cfg"
-CLAUDE_CONFIG_DIR="$tldr_cfg" "$junkd/bin/tldr-flag" on >/dev/null
+tldr_clean=(env -u CODEX_THREAD_ID -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA
+    -u JUNK_DRAWER_RUNTIME CLAUDE_CONFIG_DIR="$tldr_cfg")
+"${tldr_clean[@]}" "$junkd/bin/tldr-flag" on >/dev/null
 [ -f "$tldr_cfg/junkd/tldr-on" ] || { echo "tldr-flag on did not create \$CLAUDE_CONFIG_DIR/junkd/tldr-on"; exit 1; }
-CLAUDE_CONFIG_DIR="$tldr_cfg" "$junkd/bin/tldr-hook" | rg -q 'TL;DR MODE ON'
-CLAUDE_CONFIG_DIR="$tldr_cfg" "$junkd/bin/tldr-flag" off >/dev/null
+"${tldr_clean[@]}" "$junkd/bin/tldr-hook" | rg -q 'TL;DR MODE ON'
+"${tldr_clean[@]}" "$junkd/bin/tldr-flag" off >/dev/null
 [ ! -e "$tldr_cfg/junkd/tldr-on" ] || { echo "tldr-flag off left the flag file"; exit 1; }
-[ -z "$(CLAUDE_CONFIG_DIR="$tldr_cfg" "$junkd/bin/tldr-hook")" ]
+[ -z "$("${tldr_clean[@]}" "$junkd/bin/tldr-hook")" ]
 
 # The pane reads the two files Claude Code lays out: the user settings.json and the marketplace's manifest.
 panel="$junkd/hooks/panel.tsx"
@@ -593,7 +600,10 @@ done
 [ -x "$installed/handoff/bin/handoff-path" ]
 home="$tmp/home"
 mkdir -p "$home/.claude"
-(cd "$installed/tldr" && [ "$(HOME=$home CLAUDE_CONFIG_DIR=$home/.claude ./bin/tldr-flag status)" = "TL;DR mode: OFF" ])
+(cd "$installed/tldr" && [ "$(env -u CLAUDECODE -u CODEX_THREAD_ID -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID \
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR \
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA \
+    -u JUNK_DRAWER_RUNTIME HOME=$home CLAUDE_CONFIG_DIR=$home/.claude ./bin/tldr-flag status)" = "TL;DR mode: OFF" ])
 (cd "$installed/orch" && [ "$(wc -l < ./commands/orch.md)" -gt 100 ] && [ -e ./roles/implementer.md ])
 
 # orch owns the real bin/ and commands/ (both orch.md and init.md); orch-init reaches them
@@ -652,7 +662,7 @@ rg -qF 'The skill never writes into the repo.' "$explain_md" || { echo "junkd: s
 rg -qF -e '- Claude Code: when the Artifact tool exists' "$explain_md" || { echo "junkd: skills/explain/SKILL.md lost the Claude Code Artifact line"; exit 1; }
 
 # The catalog degrades to listing sibling skills instead of claiming the marketplace is empty.
-standalone_catalog=$(cd "$installed/junk-drawer" && HOME=$home ./bin/junk-drawer)
+standalone_catalog=$(cd "$installed/junk-drawer" && env -u ANTIGRAVITY_CONFIG_DIR HOME=$home ./bin/junk-drawer)
 rg -q 'standalone skills' <<<"$standalone_catalog"
 rg -q '\$orch' <<<"$standalone_catalog"
 

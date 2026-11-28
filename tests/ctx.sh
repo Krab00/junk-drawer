@@ -34,6 +34,8 @@ mkdir -p "$home"
 # helper that fell back to $HOME would land in it (checked at the end: it stays empty).
 noh=(env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT -u CLAUDE_CONFIG_DIR -u CODEX_THREAD_ID -u CODEX_HOME -u PLUGIN_ROOT
     -u KIMI_PLUGIN_ROOT -u KIMI_CODE_HOME -u KIMI_SESSION_ID -u OPENCODE -u OPENCODE_PID -u JUNK_DRAWER_RUNTIME
+    -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA
     -u XDG_DATA_HOME HOME="$home")
 # The variables each host exports to a skill's Bash call and to its hooks.
 on_claude=(CLAUDECODE=1 CLAUDE_CONFIG_DIR="$ccfg")

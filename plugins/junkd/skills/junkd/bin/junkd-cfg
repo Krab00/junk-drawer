@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+"""Central settings store for junkd on Antigravity CLI (agy) and shell helpers.
+
+Reads, validates, and atomically writes $JD_DATA/settings.json.
+"""
+
+import json
+import os
+import re
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple
+
+
+SCHEMA: List[Dict[str, Any]] = [
+    # ── core (tab: junkd) ────────────────────────────────────────────────────
+    {
+        "key": "core_output_style",
+        "group": "core",
+        "tab": "junkd",
+        "field": "output_style",
+        "type": "string",
+        "default": "off",
+        "options": ["ste", "off"],
+        "main": True,
+        "title": "Output style",
+        "description": "Inject Simplified Technical English (STE) output style rules at session start. Defaults to off on Antigravity CLI.",
+    },
+    {
+        "key": "core_cache_check_sessions",
+        "group": "core",
+        "tab": "junkd",
+        "field": "cache_check_sessions",
+        "type": "number",
+        "default": 10,
+        "min": 0,
+        "max": 30,
+        "main": True,
+        "title": "Cache check: sessions read",
+        "description": "Number of newest sessions read by the prompt-cache check at session start (0-30; 0 disables the check).",
+    },
+    # ── handoff / factory (tab: handoff) ─────────────────────────────────────
+    {
+        "key": "handoff_enabled",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "enabled",
+        "type": "boolean",
+        "default": True,
+        "main": True,
+        "title": "Auto handoff: enabled",
+        "description": "Enable automatic context handoff and 5h rate-limit resume; manual /handoff and /handon remain available when off.",
+    },
+    {
+        "key": "handoff_threshold",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "threshold",
+        "type": "number",
+        "default": 300,
+        "min": 1,
+        "max": 10000,
+        "unit": "k_tokens",
+        "main": True,
+        "title": "Auto handoff: context threshold (thousand tokens)",
+        "description": "Context size in thousands of tokens (300 = 300k tokens for 1M window) that triggers automatic handoff; 100 or less is read as legacy window percent.",
+    },
+    {
+        "key": "handoff_checkEvery",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "checkEvery",
+        "type": "number",
+        "default": 5,
+        "min": 1,
+        "max": 1000,
+        "main": False,
+        "title": "Auto handoff: check every N tool calls",
+        "description": "How often, in tool calls, context usage is checked mid-turn.",
+    },
+    {
+        "key": "handoff_autoOn",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "autoOn",
+        "type": "boolean",
+        "default": False,
+        "main": True,
+        "title": "Auto handoff: armed at session start",
+        "description": "Start every session with the auto handoff loop armed.",
+    },
+    {
+        "key": "handoff_resumeAfterLimit",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "resumeAfterLimit",
+        "type": "boolean",
+        "default": True,
+        "main": True,
+        "title": "Auto handoff: resume after the 5h rate limit",
+        "description": "When an armed worker hits the 5-hour rate limit, sleep until window reset + 2 minutes and resume.",
+    },
+    {
+        "key": "handoff_staleDays",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "staleDays",
+        "type": "number",
+        "default": 30,
+        "min": 1,
+        "max": 3650,
+        "main": False,
+        "title": "Handoffs: mark stale after N days",
+        "description": "Handoff files older than N days are marked stale.",
+    },
+    {
+        "key": "handoff_segment",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "segment",
+        "type": "boolean",
+        "default": True,
+        "main": True,
+        "title": "Status line: show the 🪃 segment",
+        "description": "Show the auto-handoff status indicator.",
+    },
+    {
+        "key": "handoff_question_timeout",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "question_timeout",
+        "type": "number",
+        "default": 10,
+        "min": 1,
+        "max": 1440,
+        "unit": "minutes",
+        "main": False,
+        "title": "Factory: question timeout (minutes)",
+        "description": "Minutes ahandoff-run waits for an answer to a worker question before marking the task blocked and advancing.",
+    },
+    {
+        "key": "handoff_stall_minutes",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "stall_minutes",
+        "type": "number",
+        "default": 15,
+        "min": 1,
+        "max": 120,
+        "unit": "minutes",
+        "main": False,
+        "title": "Factory: stall timeout (minutes)",
+        "description": "Minutes without stream-json activity before ahandoff-run restarts the worker with --resume.",
+    },
+    {
+        "key": "handoff_circuit_retries",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "circuit_retries",
+        "type": "number",
+        "default": 3,
+        "min": 1,
+        "max": 20,
+        "main": False,
+        "title": "Factory: circuit breaker retries",
+        "description": "Maximum consecutive stall or crash retries before ahandoff-run opens the circuit breaker.",
+    },
+    # ── orch (tab: orch) ─────────────────────────────────────────────────────
+    {
+        "key": "orch_enabled",
+        "group": "orch",
+        "tab": "orch",
+        "field": "enabled",
+        "type": "boolean",
+        "default": True,
+        "main": True,
+        "title": "Orchestrator: enabled",
+        "description": "Enable the main-loop guard and orchestrator rule injection at session start.",
+    },
+    {
+        "key": "orch_guard",
+        "group": "orch",
+        "tab": "orch",
+        "field": "guard",
+        "type": "string",
+        "default": "fable",
+        "options": ["fable", "always", "off"],
+        "main": True,
+        "title": "Main-loop guard",
+        "description": "When the main loop is restricted to planning and delegating: on a Fable/pro model, always, or off.",
+    },
+    {
+        "key": "orch_allow_fable_agents",
+        "group": "orch",
+        "tab": "orch",
+        "field": "allow_fable_agents",
+        "type": "boolean",
+        "default": False,
+        "main": True,
+        "title": "Allow Fable subagents",
+        "description": "Allow the main loop to spawn a subagent on an explicit Fable tier model.",
+    },
+    {
+        "key": "orch_implementer_ctx_k",
+        "group": "orch",
+        "tab": "orch",
+        "field": "implementer_ctx_k",
+        "type": "number",
+        "default": 400,
+        "min": 50,
+        "max": 1000,
+        "unit": "k_tokens",
+        "main": True,
+        "title": "Implementer context cap (k tokens)",
+        "description": "Reuse an implementer for a fix round only while its context is below this many thousand tokens.",
+    },
+    {
+        "key": "orch_ui_review",
+        "group": "orch",
+        "tab": "orch",
+        "field": "ui_review",
+        "type": "boolean",
+        "default": True,
+        "main": False,
+        "title": "UI review",
+        "description": "Run ui-reviewer on UI acceptance criteria when project config declares a web capability.",
+    },
+    {
+        "key": "orch_monitor_pr",
+        "group": "orch",
+        "tab": "orch",
+        "field": "monitor_pr",
+        "type": "boolean",
+        "default": False,
+        "main": False,
+        "title": "Monitor PR",
+        "description": "Watch draft PRs through CI and review bots with pr-wait within the fix-round budget.",
+    },
+    {
+        "key": "orch_inject_rules",
+        "group": "orch",
+        "tab": "orch",
+        "field": "inject_rules",
+        "type": "boolean",
+        "default": True,
+        "main": False,
+        "title": "Inject orchestrator rules",
+        "description": "Inject ORCHESTRATOR.md into the main session at SessionStart.",
+    },
+    {
+        "key": "orch_rounds",
+        "group": "orch",
+        "tab": "orch",
+        "field": "rounds",
+        "type": "number",
+        "default": 3,
+        "min": 1,
+        "max": 10,
+        "main": False,
+        "title": "Fix rounds",
+        "description": "Fix rounds per task (1-10); --rounds overrides it for one run.",
+    },
+    {
+        "key": "orch_claude_md",
+        "group": "orch",
+        "tab": "orch",
+        "field": "claude_md",
+        "type": "boolean",
+        "default": False,
+        "main": True,
+        "title": "CLAUDE.md pointer block",
+        "description": "Maintain the /orch pointer block in user CLAUDE.md (Claude Code only).",
+    },
+    {
+        "key": "orch_dashboard_refresh",
+        "group": "orch",
+        "tab": "orch",
+        "field": "dashboard_refresh",
+        "type": "number",
+        "default": 30,
+        "min": 5,
+        "max": 600,
+        "unit": "seconds",
+        "main": False,
+        "title": "Dashboard: write every N seconds",
+        "description": "Refresh interval in seconds (5-600) for status.js while the orch dashboard is open.",
+    },
+    {
+        "key": "orch_dashboard_window_h",
+        "group": "orch",
+        "tab": "orch",
+        "field": "dashboard_window_h",
+        "type": "number",
+        "default": 24,
+        "min": 1,
+        "max": 168,
+        "unit": "hours",
+        "main": False,
+        "title": "Dashboard: timeline window (hours)",
+        "description": "Hours shown on the dashboard timeline ending now (1-168).",
+    },
+    {
+        "key": "orch_watchdog",
+        "group": "orch",
+        "tab": "orch",
+        "field": "watchdog",
+        "type": "boolean",
+        "default": True,
+        "main": False,
+        "title": "Agent watchdog",
+        "description": "Watch this session's subagents for stalls, silent deaths, and idle leftovers.",
+    },
+    {
+        "key": "orch_idle_stop",
+        "group": "orch",
+        "tab": "orch",
+        "field": "idle_stop",
+        "type": "boolean",
+        "default": True,
+        "main": False,
+        "title": "Watchdog: stop idle leftovers",
+        "description": "Automatically stop finished agents that are no longer needed.",
+    },
+    {
+        "key": "orch_idle_stop_minutes",
+        "group": "orch",
+        "tab": "orch",
+        "field": "idle_stop_minutes",
+        "type": "number",
+        "default": 10,
+        "min": 1,
+        "max": 120,
+        "unit": "minutes",
+        "main": False,
+        "title": "Watchdog: idle minutes before a stop",
+        "description": "Minutes a finished agent with no task in progress may stay idle before being stopped (1-120).",
+    },
+    {
+        "key": "orch_stall_minutes",
+        "group": "orch",
+        "tab": "orch",
+        "field": "stall_minutes",
+        "type": "number",
+        "default": 15,
+        "min": 1,
+        "max": 120,
+        "unit": "minutes",
+        "main": False,
+        "title": "Watchdog: stall after N minutes",
+        "description": "Minutes a running agent may go without activity before counting as stalled (1-120).",
+    },
+    # ── tldr (tab: junkd) ────────────────────────────────────────────────────
+    {
+        "key": "tldr_enabled",
+        "group": "tldr",
+        "tab": "junkd",
+        "field": "enabled",
+        "type": "boolean",
+        "default": True,
+        "main": True,
+        "title": "TL;DR: enabled",
+        "description": "When off, the per-turn terse hook stays silent regardless of terse mode; /tldr N still summarizes.",
+    },
+    {
+        "key": "tldr_terse",
+        "group": "tldr",
+        "tab": "junkd",
+        "field": "terse",
+        "type": "boolean",
+        "default": False,
+        "main": True,
+        "title": "Terse mode",
+        "description": "Keep every reply terse across sessions until turned off.",
+    },
+    {
+        "key": "tldr_sentences",
+        "group": "tldr",
+        "tab": "junkd",
+        "field": "sentences",
+        "type": "number",
+        "default": 3,
+        "min": 1,
+        "max": 50,
+        "main": True,
+        "title": "Sentences in a summary",
+        "description": "Default sentence limit when /tldr is invoked without a number.",
+    },
+    # ── ctx (tab: junkd) ─────────────────────────────────────────────────────
+    {
+        "key": "ctx_enabled",
+        "group": "ctx",
+        "tab": "junkd",
+        "field": "enabled",
+        "type": "boolean",
+        "default": False,
+        "main": True,
+        "title": "Context limit: enabled",
+        "description": "Enforce per-prompt context threshold via ctx-limit-hook.",
+    },
+    {
+        "key": "ctx_threshold",
+        "group": "ctx",
+        "tab": "junkd",
+        "field": "threshold",
+        "type": "number",
+        "default": 300000,
+        "min": 1000,
+        "max": 10000000,
+        "unit": "tokens",
+        "main": True,
+        "title": "Context limit: threshold (tokens)",
+        "description": "Context size in tokens past which ctx_action applies (1000+; accepts k and m suffixes such as 300k or 1m).",
+    },
+    {
+        "key": "ctx_action",
+        "group": "ctx",
+        "tab": "junkd",
+        "field": "action",
+        "type": "string",
+        "default": "block",
+        "options": ["block", "warn", "cmd"],
+        "main": True,
+        "title": "Context limit: action past it",
+        "description": "Action past threshold: block prompt, inject warning, or run ctx_cmd.",
+    },
+    {
+        "key": "ctx_cmd",
+        "group": "ctx",
+        "tab": "junkd",
+        "field": "cmd",
+        "type": "string",
+        "default": "",
+        "main": False,
+        "title": "Context limit: command of action cmd",
+        "description": "Shell command executed when ctx_action is cmd (receives CTX_TOKENS and CTX_LIMIT).",
+    },
+    # ── statusline (tab: statusline) ─────────────────────────────────────────
+    {
+        "key": "statusline_enabled",
+        "group": "statusline",
+        "tab": "statusline",
+        "field": "enabled",
+        "type": "boolean",
+        "default": True,
+        "main": True,
+        "title": "Status line: wired into settings.json",
+        "description": "Wire junkd's statusline.sh into the host's settings.json.",
+    },
+    {
+        "key": "statusline_ctx",
+        "group": "statusline",
+        "tab": "statusline",
+        "field": "ctx",
+        "type": "boolean",
+        "default": True,
+        "main": False,
+        "title": "Segment: context free/used",
+        "description": "Draw context free and used in tokens and percent.",
+    },
+    {
+        "key": "statusline_branch",
+        "group": "statusline",
+        "tab": "statusline",
+        "field": "branch",
+        "type": "boolean",
+        "default": True,
+        "main": False,
+        "title": "Segment: git branch",
+        "description": "Draw the git branch or detached commit.",
+    },
+    {
+        "key": "statusline_worktree",
+        "group": "statusline",
+        "tab": "statusline",
+        "field": "worktree",
+        "type": "boolean",
+        "default": True,
+        "main": False,
+        "title": "Segment: linked worktree",
+        "description": "Draw the linked worktree folder when inside one.",
+    },
+    {
+        "key": "statusline_model",
+        "group": "statusline",
+        "tab": "statusline",
+        "field": "model",
+        "type": "boolean",
+        "default": True,
+        "main": False,
+        "title": "Segment: model",
+        "description": "Draw the active model name.",
+    },
+    {
+        "key": "statusline_effort",
+        "group": "statusline",
+        "tab": "statusline",
+        "field": "effort",
+        "type": "boolean",
+        "default": True,
+        "main": False,
+        "title": "Segment: effort",
+        "description": "Draw the thinking/effort level.",
+    },
+    {
+        "key": "statusline_limits",
+        "group": "statusline",
+        "tab": "statusline",
+        "field": "limits",
+        "type": "boolean",
+        "default": True,
+        "main": False,
+        "title": "Segment: 5h/week rate limits",
+        "description": "Draw rate-limit / quota usage colored by remaining capacity.",
+    },
+    # ── tools (tab: tools) ───────────────────────────────────────────────────
+    {
+        "key": "tools_enabled",
+        "group": "tools",
+        "tab": "tools",
+        "field": "enabled",
+        "type": "boolean",
+        "default": True,
+        "main": True,
+        "title": "Tools pane: enabled",
+        "description": "Enable the tools / worktrees / subagents inspection view.",
+    },
+    {
+        "key": "tools_refresh",
+        "group": "tools",
+        "tab": "tools",
+        "field": "refresh",
+        "type": "number",
+        "default": 60,
+        "min": 10,
+        "max": 600,
+        "unit": "seconds",
+        "main": False,
+        "title": "Tools pane: refresh every N seconds",
+        "description": "Seconds between refreshes in the tools view (10-600).",
+    },
+    {
+        "key": "tools_agents_only",
+        "group": "tools",
+        "tab": "tools",
+        "field": "agents_only",
+        "type": "boolean",
+        "default": False,
+        "main": False,
+        "title": "Tools pane: only worktrees with an agent",
+        "description": "Hide linked worktrees that hold no subagent of the current session.",
+    },
+    # ── egm (tab: egm) ───────────────────────────────────────────────────────
+    {
+        "key": "egm_enabled",
+        "group": "egm",
+        "tab": "egm",
+        "field": "enabled",
+        "type": "boolean",
+        "default": False,
+        "main": True,
+        "title": "EGM przy pisaniu tasków",
+        "description": "Run /task-draft before criteria freeze on undrafted tasks and enable the EGM models tab.",
+    },
+    {
+        "key": "egm_models",
+        "group": "egm",
+        "tab": "egm",
+        "field": "models",
+        "type": "boolean",
+        "default": False,
+        "main": True,
+        "requires": "egm_enabled",
+        "title": "EGM bierze pod uwagę modele (pętla rozumienia)",
+        "description": "Requires egm_enabled: probe the lowest class of models.json for comprehension before writing task files.",
+    },
+    {
+        "key": "egm_answers",
+        "group": "egm",
+        "tab": "egm",
+        "field": "answers",
+        "type": "string",
+        "default": "manual",
+        "options": ["manual", "auto"],
+        "main": True,
+        "title": "Questions",
+        "description": "manual asks the user every EGM question; auto lets roles answer and log decisions automatically.",
+    },
+]
+
+BY_KEY: Dict[str, Dict[str, Any]] = {entry["key"]: entry for entry in SCHEMA}
+TOKEN_SUFFIX_RE = re.compile(r"^(\d+)([kKmM]?)$")
+INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def die(msg: str, code: int = 1) -> "NoReturn":  # type: ignore[name-defined]
+    sys.stderr.write(f"junkd-cfg: {msg}\n")
+    sys.exit(code)
+
+
+def resolve_data_dir(cli_dir: Optional[str]) -> str:
+    if cli_dir is not None:
+        if not cli_dir.strip():
+            die("--data-dir requires a non-empty directory path", 2)
+        raw = cli_dir
+    elif os.environ.get("JD_DATA"):
+        raw = os.environ["JD_DATA"]
+    else:
+        app_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or ""
+        if not app_dir:
+            home = os.environ.get("HOME") or os.path.expanduser("~")
+            if not home or home == "~":
+                die("cannot resolve data directory: HOME and JD_DATA are unset", 2)
+            app_dir = os.path.join(home.rstrip("/") or "/", ".gemini", "antigravity-cli")
+        raw = os.path.join(app_dir.rstrip("/") or "/", "junk-drawer")
+    stripped = raw.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def check_no_symlink(data_dir: str, settings_path: str) -> None:
+    if os.path.islink(data_dir):
+        die(f"refusing symlinked JD_DATA directory: {data_dir}")
+    if os.path.exists(data_dir) and not os.path.isdir(data_dir):
+        die(f"JD_DATA path exists and is not a directory: {data_dir}")
+    if os.path.islink(settings_path):
+        die(f"refusing symlinked settings file: {settings_path}")
+    if os.path.exists(settings_path) and os.path.isdir(settings_path):
+        die(f"settings path is a directory: {settings_path}")
+
+
+def coerce_value(entry: Dict[str, Any], raw: Any) -> Tuple[Optional[Any], Optional[str]]:
+    key = entry["key"]
+    kind = entry["type"]
+
+    if kind == "boolean":
+        if isinstance(raw, bool):
+            return raw, None
+        if isinstance(raw, int):
+            if raw == 1:
+                return True, None
+            if raw == 0:
+                return False, None
+            return None, f"invalid boolean for {key}: {raw!r} (expected true/false/on/off/1/0)"
+        if isinstance(raw, str):
+            s = raw.strip().lower()
+            if s in ("true", "on", "1"):
+                return True, None
+            if s in ("false", "off", "0"):
+                return False, None
+        return None, f"invalid boolean for {key}: {raw!r} (expected true/false/on/off/1/0)"
+
+    if kind == "number":
+        if isinstance(raw, bool):
+            return None, f"invalid number for {key}: {raw!r}"
+        n: Optional[int] = None
+        if isinstance(raw, int):
+            n = raw
+        elif isinstance(raw, str):
+            s = raw.strip()
+            if key == "ctx_threshold":
+                m = TOKEN_SUFFIX_RE.match(s)
+                if m:
+                    mult = 1
+                    suf = m.group(2).lower()
+                    if suf == "k":
+                        mult = 1000
+                    elif suf == "m":
+                        mult = 1000000
+                    n = int(m.group(1)) * mult
+                elif INT_RE.match(s):
+                    n = int(s)
+            elif INT_RE.match(s):
+                n = int(s)
+        if n is None:
+            return None, f"invalid integer for {key}: {raw!r}"
+        lo = entry.get("min")
+        hi = entry.get("max")
+        if lo is not None and n < lo:
+            return None, f"{key}={n} is below minimum {lo}"
+        if hi is not None and n > hi:
+            return None, f"{key}={n} exceeds maximum {hi}"
+        return n, None
+
+    if kind == "string":
+        if isinstance(raw, (dict, list, bool)) or raw is None:
+            return None, f"invalid string for {key}: {raw!r}"
+        s = str(raw).strip()
+        opts = entry.get("options")
+        if opts is not None:
+            low = s.lower()
+            if low not in opts:
+                return None, f"invalid value for {key}: {raw!r} (expected one of: {', '.join(opts)})"
+            return low, None
+        return s, None
+
+    return None, f"unsupported schema type {kind!r} for {key}"
+
+
+def load_stored(data_dir: str, settings_path: str) -> Dict[str, Any]:
+    check_no_symlink(data_dir, settings_path)
+    if not os.path.exists(settings_path):
+        return {}
+    try:
+        with open(settings_path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError as exc:
+        die(f"cannot read {settings_path}: {exc}")
+    if not text.strip():
+        return {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        die(f"{settings_path} does not parse as JSON: {exc}")
+    if not isinstance(parsed, dict):
+        die(f"{settings_path} must contain a JSON object {{...}}")
+    return parsed
+
+
+def effective_settings(stored: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for entry in SCHEMA:
+        k = entry["key"]
+        if k in stored and stored[k] is not None:
+            val, err = coerce_value(entry, stored[k])
+            out[k] = val if err is None else entry["default"]
+        else:
+            out[k] = entry["default"]
+    return out
+
+
+def atomic_write(data_dir: str, settings_path: str, data: Dict[str, Any]) -> None:
+    check_no_symlink(data_dir, settings_path)
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+    except OSError as exc:
+        die(f"cannot create directory {data_dir}: {exc}")
+    check_no_symlink(data_dir, settings_path)
+
+    # Keep canonical schema order first, followed by any preserved unknown keys.
+    ordered: Dict[str, Any] = {}
+    for entry in SCHEMA:
+        k = entry["key"]
+        if k in data:
+            ordered[k] = data[k]
+    for k, v in data.items():
+        if k not in ordered:
+            ordered[k] = v
+
+    payload = json.dumps(ordered, indent=2) + "\n"
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=data_dir,
+            prefix=".settings.json.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            os.fchmod(tf.fileno(), 0o600)
+            tf.write(payload)
+            tf.flush()
+            os.fsync(tf.fileno())
+        if os.path.islink(data_dir) or os.path.islink(settings_path):
+            die(f"refusing symlinked path during write: {settings_path}")
+        os.replace(tmp_path, settings_path)
+        tmp_path = None
+    except OSError as exc:
+        die(f"cannot write {settings_path}: {exc}")
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def format_scalar(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val)
+
+
+def schema_output() -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for entry in SCHEMA:
+        row: Dict[str, Any] = {
+            "key": entry["key"],
+            "group": entry["group"],
+            "section": entry["group"],
+            "tab": entry["tab"],
+            "field": entry["field"],
+            "type": entry["type"],
+            "default": entry["default"],
+            "main": entry["main"],
+            "title": entry["title"],
+            "label": entry["title"],
+            "description": entry["description"],
+        }
+        if "options" in entry:
+            row["options"] = list(entry["options"])
+            row["choices"] = list(entry["options"])
+        if "min" in entry:
+            row["min"] = entry["min"]
+        if "max" in entry:
+            row["max"] = entry["max"]
+        if "unit" in entry:
+            row["unit"] = entry["unit"]
+        if "requires" in entry:
+            row["requires"] = entry["requires"]
+        rows.append(row)
+    return rows
+
+
+def usage(out=sys.stderr, code: int = 2) -> "NoReturn":  # type: ignore[name-defined]
+    out.write(
+        "usage: junkd-cfg [--data-dir <dir>] <command> [args...]\n"
+        "commands:\n"
+        "  get <key> [--default <val>]          print effective scalar value\n"
+        "  set <key>=<val>... | <key> <val>...  validate and atomically save settings\n"
+        "  unset <key>...                       reset key(s) to schema default\n"
+        "  reset [<key>... | --all]             reset key(s) or all settings to defaults\n"
+        "  list [--json | --schema]             list effective settings or schema\n"
+        "  schema                               print JSON schema metadata\n"
+        "  path                                 print resolved settings.json path\n"
+    )
+    sys.exit(code)
+
+
+def main(argv: List[str]) -> int:
+    cli_data_dir: Optional[str] = None
+    json_flag = False
+    schema_flag = False
+    all_flag = False
+    has_default = False
+    default_val = ""
+
+    # Extract global options before the subcommand first, then parse subcommand-specific args
+    # carefully so negative numbers (e.g. `set handoff_threshold -5`) or command strings with flags
+    # (e.g. `set ctx_cmd "notify --urgent"`) are never misread as junkd-cfg flags.
+    idx = 0
+    n = len(argv)
+    while idx < n:
+        tok = argv[idx]
+        if tok in ("-h", "--help"):
+            usage(sys.stdout, 0)
+        if tok == "--data-dir":
+            if idx + 1 >= n:
+                die("--data-dir requires a directory argument", 2)
+            cli_data_dir = argv[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--data-dir="):
+            cli_data_dir = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        break
+
+    if idx >= n:
+        usage(sys.stderr, 2)
+
+    subcmd = argv[idx]
+    rest = argv[idx + 1 :]
+
+    # Allow trailing --data-dir on non-`set` subcommands (and on `set` when spelled specifically `--data-dir`).
+    pos: List[str] = []
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--data-dir":
+            if i + 1 >= len(rest):
+                die("--data-dir requires a directory argument", 2)
+            cli_data_dir = rest[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--data-dir="):
+            cli_data_dir = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if subcmd != "set":
+            if tok in ("-h", "--help"):
+                usage(sys.stdout, 0)
+            if tok == "--json" and subcmd in ("list", "schema"):
+                json_flag = True
+                i += 1
+                continue
+            if tok == "--schema" and subcmd == "list":
+                schema_flag = True
+                i += 1
+                continue
+            if tok == "--all" and subcmd == "reset":
+                all_flag = True
+                i += 1
+                continue
+            if tok == "--default" and subcmd == "get":
+                if i + 1 >= len(rest):
+                    die("--default requires a value", 2)
+                has_default = True
+                default_val = rest[i + 1]
+                i += 2
+                continue
+            if tok.startswith("--default=") and subcmd == "get":
+                has_default = True
+                default_val = tok.split("=", 1)[1]
+                i += 1
+                continue
+            if tok.startswith("-"):
+                die(f"{subcmd}: unknown option '{tok}'", 2)
+        pos.append(tok)
+        i += 1
+
+    data_dir = resolve_data_dir(cli_data_dir)
+    settings_path = os.path.join(data_dir, "settings.json")
+
+    if subcmd == "path":
+        if pos:
+            die("path takes no positional arguments", 2)
+        check_no_symlink(data_dir, settings_path)
+        sys.stdout.write(f"{settings_path}\n")
+        return 0
+
+    if subcmd == "schema" or (subcmd == "list" and schema_flag):
+        if pos:
+            die("schema takes no positional arguments", 2)
+        sys.stdout.write(json.dumps(schema_output(), indent=2) + "\n")
+        return 0
+
+    if subcmd == "list":
+        if pos:
+            die("list takes no positional arguments", 2)
+        stored = load_stored(data_dir, settings_path)
+        eff = effective_settings(stored)
+        if json_flag:
+            sys.stdout.write(json.dumps(eff, indent=2) + "\n")
+        else:
+            for entry in SCHEMA:
+                k = entry["key"]
+                sys.stdout.write(f"{k}={format_scalar(eff[k])}\n")
+        return 0
+
+    if subcmd == "get":
+        if len(pos) != 1:
+            die("usage: junkd-cfg get <key> [--default <val>]", 2)
+        key = pos[0]
+        stored = load_stored(data_dir, settings_path)
+        if key not in BY_KEY:
+            if has_default:
+                sys.stdout.write(f"{default_val}\n")
+                return 0
+            die(f"unknown setting '{key}'")
+        eff = effective_settings(stored)
+        sys.stdout.write(f"{format_scalar(eff[key])}\n")
+        return 0
+
+    if subcmd == "set":
+        if not pos:
+            die("usage: junkd-cfg set <key>=<val>... | <key> <val>...", 2)
+        pairs: List[Tuple[str, str]] = []
+        j = 0
+        while j < len(pos):
+            tok = pos[j]
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                if not k:
+                    die(f"invalid assignment '{tok}'", 2)
+                pairs.append((k, v))
+                j += 1
+            else:
+                if j + 1 >= len(pos):
+                    die(f"set: missing value for '{tok}'", 2)
+                pairs.append((tok, pos[j + 1]))
+                j += 2
+
+        stored = load_stored(data_dir, settings_path)
+        updated = dict(stored)
+        touched_keys = set()
+        for k, raw_v in pairs:
+            if k not in BY_KEY:
+                die(f"unknown setting '{k}'")
+            val, err = coerce_value(BY_KEY[k], raw_v)
+            if err is not None:
+                die(err)
+            updated[k] = val
+            touched_keys.add(k)
+
+        cand_eff = effective_settings(updated)
+        if "egm_models" in touched_keys and cand_eff["egm_models"] is True and not cand_eff["egm_enabled"]:
+            die("egm_models requires egm_enabled=true")
+
+        atomic_write(data_dir, settings_path, updated)
+        return 0
+
+    if subcmd in ("unset", "reset"):
+        if subcmd == "unset" and not pos:
+            die("usage: junkd-cfg unset <key>...", 2)
+        if all_flag or (subcmd == "reset" and not pos):
+            if pos:
+                die("reset: cannot combine --all with specific keys", 2)
+            check_no_symlink(data_dir, settings_path)
+            if os.path.exists(settings_path):
+                atomic_write(data_dir, settings_path, {})
+            return 0
+
+        for k in pos:
+            if k not in BY_KEY:
+                die(f"unknown setting '{k}'")
+        stored = load_stored(data_dir, settings_path)
+        if not stored and not os.path.exists(settings_path):
+            return 0
+        updated = dict(stored)
+        changed = False
+        for k in pos:
+            if k in updated:
+                del updated[k]
+                changed = True
+        if changed or os.path.exists(settings_path):
+            atomic_write(data_dir, settings_path, updated)
+        return 0
+
+    die(f"unknown command '{subcmd}'", 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
