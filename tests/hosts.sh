@@ -8,7 +8,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 skills="$root/plugins/junkd/skills"
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/T15-hosts-$$.XXXXXX")
+tmp=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/T15-hosts-$$.XXXXXX")" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 H="$tmp/home"
 TERSE='TL;DR MODE ON'
@@ -176,8 +176,9 @@ for helper in handoff/bin/handoff-path handoff/bin/handoff-load handon/bin/hando
     for dir in "$repo" "$tmp/proj-none"; do
         rm -rf "$H" && mkdir -p "$H"
         [ "$dir" = "$repo" ] || { rm -rf "$dir"; install_at "$dir"; dir="$dir/skills"; }
+        hbin=${helper%% *}; harg=${helper#"$hbin"}; harg=${harg# }
         set +e
-        out=$("${noh[@]}" $dir/$helper 2>&1)
+        out=$("${noh[@]}" "$dir/$hbin" ${harg:+$harg} 2>&1)
         rc=$?
         set -e
         [ "$rc" = 2 ] || fail "no signal: $helper exited $rc, expected 2 ($out)"

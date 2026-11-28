@@ -603,7 +603,7 @@ mkdir -p "$home/.claude"
 (cd "$installed/tldr" && [ "$(env -u CLAUDECODE -u CODEX_THREAD_ID -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID \
     -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR \
     -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA \
-    -u JUNK_DRAWER_RUNTIME HOME=$home CLAUDE_CONFIG_DIR=$home/.claude ./bin/tldr-flag status)" = "TL;DR mode: OFF" ])
+    -u JUNK_DRAWER_RUNTIME HOME="$home" CLAUDE_CONFIG_DIR="$home/.claude" ./bin/tldr-flag status)" = "TL;DR mode: OFF" ])
 (cd "$installed/orch" && [ "$(wc -l < ./commands/orch.md)" -gt 100 ] && [ -e ./roles/implementer.md ])
 
 # orch owns the real bin/ and commands/ (both orch.md and init.md); orch-init reaches them
@@ -662,7 +662,7 @@ rg -qF 'The skill never writes into the repo.' "$explain_md" || { echo "junkd: s
 rg -qF -e '- Claude Code: when the Artifact tool exists' "$explain_md" || { echo "junkd: skills/explain/SKILL.md lost the Claude Code Artifact line"; exit 1; }
 
 # The catalog degrades to listing sibling skills instead of claiming the marketplace is empty.
-standalone_catalog=$(cd "$installed/junk-drawer" && env -u ANTIGRAVITY_CONFIG_DIR HOME=$home ./bin/junk-drawer)
+standalone_catalog=$(cd "$installed/junk-drawer" && env -u ANTIGRAVITY_CONFIG_DIR HOME="$home" ./bin/junk-drawer)
 rg -q 'standalone skills' <<<"$standalone_catalog"
 rg -q '\$orch' <<<"$standalone_catalog"
 
