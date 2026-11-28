@@ -93,7 +93,7 @@ cat > "$repo/.orch/factory/state.json" <<'JSON'
   "worker_pid": 42420,
   "supervisor_pid": 42419,
   "used_tokens": 184000,
-  "threshold": 300,
+  "threshold": 300000,
   "handoff_count": 2,
   "last_handoff_id": "deadbeef",
   "last_handoff_path": "/tmp/handoff.md",
@@ -364,22 +364,63 @@ finally:
     os.unlink(models_path)
     os.rename(models_path + ".saved", models_path)
 
-# F. Handoff / Fabryka 24/7 inbox.json commands
+# F. Handoff / Fabryka 24/7 inbox.json commands, threshold unit normalization, symlinked .inbox.lock refusal & concurrency
+assert "rawThr > 10000 ? Math.round(rawThr / 1000) : rawThr" in html, "missing raw-token to k-token normalization in renderHandoff()"
 inbox_path = os.path.join(repo, ".orch", "factory", "inbox.json")
+lock_path = os.path.join(repo, ".orch", "factory", ".inbox.lock")
 for payload in (
     {"cmd": "answer", "value": "Yes, keep opt-in."},
     {"cmd": "pause"},
     {"cmd": "set_threshold", "value": 350},
+    {"cmd": "set_threshold", "value": 80},
+    {"cmd": "set_threshold", "value": "250k"},
+    {"cmd": "set_threshold", "value": 250000},
 ):
     st_f, f_raw, _ = req("/api/factory", method="POST", body=payload, headers=auth_hdr)
     assert st_f == 200, f_raw
 
 inbox = json.loads(open(inbox_path, encoding="utf-8").read())
-assert len(inbox) == 3, inbox
-assert [x["cmd"] for x in inbox] == ["answer", "pause", "set_threshold"]
+assert len(inbox) == 6, inbox
+assert [x["cmd"] for x in inbox] == ["answer", "pause", "set_threshold", "set_threshold", "set_threshold", "set_threshold"]
 assert inbox[0]["value"] == "Yes, keep opt-in."
-assert inbox[2]["value"] == 350
+assert inbox[2]["value"] == 350000, inbox[2]
+assert inbox[3]["value"] == 80000, inbox[3]
+assert inbox[4]["value"] == 250000, inbox[4]
+assert inbox[5]["value"] == 250000, inbox[5]
 assert all(x.get("id") and x.get("created_at", "").endswith("Z") for x in inbox)
+assert os.path.isfile(lock_path) and not os.path.islink(lock_path)
+
+# Symlinked .inbox.lock -> 400 refusal
+os.unlink(lock_path)
+lock_victim = os.path.join(data_dir, "lock-victim.txt")
+with open(lock_victim, "w", encoding="utf-8") as lvf:
+    lvf.write("SAFE_LOCK_TARGET\n")
+os.symlink(lock_victim, lock_path)
+try:
+    st_lock_sym, lock_sym_raw, _ = req("/api/factory", method="POST", body={"cmd": "pause"}, headers=auth_hdr)
+    assert st_lock_sym == 400, f"expected 400 on symlinked .inbox.lock, got {st_lock_sym}: {lock_sym_raw}"
+    assert open(lock_victim, "r", encoding="utf-8").read() == "SAFE_LOCK_TARGET\n"
+finally:
+    os.unlink(lock_path)
+
+# Concurrent /api/factory POSTs must preserve every entry without lost updates
+from concurrent.futures import ThreadPoolExecutor
+
+os.unlink(inbox_path)
+N_CONCURRENT = 20
+
+
+def post_concurrent(i: int):
+    code, raw_resp, _ = req("/api/factory", method="POST", body={"cmd": "answer", "value": f"msg-{i}"}, headers=auth_hdr)
+    assert code == 200, f"concurrent POST {i} failed ({code}): {raw_resp}"
+
+
+with ThreadPoolExecutor(max_workers=8) as pool:
+    list(pool.map(post_concurrent, range(N_CONCURRENT)))
+
+concurrent_inbox = json.loads(open(inbox_path, encoding="utf-8").read())
+assert len(concurrent_inbox) == N_CONCURRENT, f"expected {N_CONCURRENT} entries, got {len(concurrent_inbox)}"
+assert {x["value"] for x in concurrent_inbox} == {f"msg-{i}" for i in range(N_CONCURRENT)}
 
 st_empty_ans, _, _ = req("/api/factory", method="POST", body={"cmd": "answer", "value": "   "}, headers=auth_hdr)
 assert st_empty_ans == 400

@@ -473,7 +473,7 @@ for r in task-egm task-elephant task-judge task-goldfish; do
 done
 # The helpers of ctx-limit, ctx-tokens and statusline: real executables in their skill, reached from the plugin root
 # through bin -> skills/junkd/bin -> ../../<skill>/bin (the hooks and /junkd's module call them there).
-for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi task-draft:harness-agy orch:orch-agy-hook tools:junkd-tools; do
+for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi task-draft:harness-agy orch:orch-agy-hook tools:junkd-tools ahandoff:ahandoff-run ahandoff:ahandoff-ctl; do
     skill=${pair%%:*} name=${pair#*:}
     real="$junkd/skills/$skill/bin/$name"
     [ -f "$real" ] && [ ! -L "$real" ] && [ -x "$real" ] || { echo "junkd: skills/$skill/bin/$name is not a real executable"; exit 1; }
@@ -580,10 +580,8 @@ for skill_md in "$installed"/*/SKILL.md; do
     if rg -q '\.\./' "$skill_md"; then
         echo "escapes skill dir with ../ : $skill_md"; exit 1
     fi
-    # junkd, ahandoff and tools reference no skill-local path at all: their text is only the fallback for a host or
-    # session where the hooks module did not answer the command, and it runs nothing. explain is the same case for a
-    # different reason: it runs no helper (its text only tells the model how to answer), so it has no ./bin to resolve.
-    case "$(basename "$skill_dir")" in junkd | ahandoff | tools | explain) continue ;; esac
+    # explain runs no helper (its text only tells the model how to answer), so it has no ./bin to resolve.
+    case "$(basename "$skill_dir")" in explain) continue ;; esac
     # Every skill-local path it does reference must exist after the copy. No look-around
     # here -- ripgrep's default engine rejects it and would exit 2, silently checking
     # nothing. A `../../bin/x` would also match this pattern, but the ../ check above
@@ -686,9 +684,7 @@ bash "$root/tests/cache-check.sh" >/dev/null 2>&1 || { echo "tests/cache-check.s
 bash "$root/tests/agy-plugin.sh" >/dev/null 2>&1 || { echo "tests/agy-plugin.sh failed; run it alone for the reason"; exit 1; }
 bash "$root/tests/orch-agy-hook.sh" >/dev/null 2>&1 || { echo "tests/orch-agy-hook.sh failed; run it alone for the reason"; exit 1; }
 bash "$root/tests/junkd-web.sh" >/dev/null 2>&1 || { echo "tests/junkd-web.sh failed; run it alone for the reason"; exit 1; }
-if [ -f "$root/tests/ahandoff-agy.sh" ]; then
-    bash "$root/tests/ahandoff-agy.sh" >/dev/null 2>&1 || { echo "tests/ahandoff-agy.sh failed; run it alone for the reason"; exit 1; }
-fi
+bash "$root/tests/ahandoff-agy.sh" >/dev/null 2>&1 || { echo "tests/ahandoff-agy.sh failed; run it alone for the reason"; exit 1; }
 
 # Ported behaviour is written in junk-drawer's own words: the name of the code it was ported from appears in no file
 # of the repo (tracked or new; .git, the local plans and the orchestrator's store aside). The name is spelled here by

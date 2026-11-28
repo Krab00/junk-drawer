@@ -578,7 +578,7 @@ jq -e '.phase == "STOPPED" and .worker_pid == 0' "$repo5/.orch/factory/state.jso
 logs_out=$("${dirty_env[@]}" "$root_ctl" --repo "$repo5" logs -n 5)
 [ -n "$logs_out" ] || fail "ahandoff-ctl logs returned empty output"
 
-# Verify `ahandoff-ctl web` delegates to sibling `junkd-web --tab handoff`
+# Verify `ahandoff-ctl web` delegates to `junkd-web --tab handoff --cwd <repo>` (override + real --dump-html)
 mock_web_dir="$tmp/web_bin"
 mkdir -p "$mock_web_dir"
 cat > "$mock_web_dir/junkd-web" <<'SH'
@@ -586,8 +586,12 @@ cat > "$mock_web_dir/junkd-web" <<'SH'
 printf 'MOCK_JUNKD_WEB:%s\n' "$*"
 SH
 chmod +x "$mock_web_dir/junkd-web"
-web_out=$("${dirty_env[@]}" PATH="$mock_web_dir:$PATH" "$root_ctl" --repo "$repo5" web --port 0)
-[ "$web_out" = "MOCK_JUNKD_WEB:--tab handoff --port 0" ] || fail "unexpected web delegation: $web_out"
+web_out=$("${dirty_env[@]}" AHANDOFF_WEB_BIN="$mock_web_dir/junkd-web" "$root_ctl" --repo "$repo5" web --port 0)
+[ "$web_out" = "MOCK_JUNKD_WEB:--tab handoff --cwd $repo5 --port 0" ] || fail "unexpected web delegation: $web_out"
+web_custom_cwd=$("${dirty_env[@]}" AHANDOFF_WEB_BIN="$mock_web_dir/junkd-web" "$root_ctl" --repo "$repo5" web --cwd "/custom/dir" --port 0)
+[ "$web_custom_cwd" = "MOCK_JUNKD_WEB:--tab handoff --cwd /custom/dir --port 0" ] || fail "unexpected explicit --cwd web delegation: $web_custom_cwd"
+"${dirty_env[@]}" "$root_ctl" --repo "$repo5" web --dump-html | rg -qF 'var INITIAL_TAB = "handoff";' ||
+    fail "real junkd-web --dump-html delegation missing INITIAL_TAB = handoff"
 ok
 
 # ---------------------------------------------------------------- 8. Symlink Rejection Security Checks

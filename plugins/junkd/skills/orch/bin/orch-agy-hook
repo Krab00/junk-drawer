@@ -1026,7 +1026,7 @@ def check_ahandoff_gate(
         st_n = int(raw_state_thr)
         if st_n <= 100:
             thr_tokens = st_n * 10000
-        elif st_n <= 10000:
+        elif st_n <= 1000:
             thr_tokens = st_n * 1000
         else:
             thr_tokens = st_n

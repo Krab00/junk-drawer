@@ -9,6 +9,8 @@ Uses Python 3 standard library only.
 
 import argparse
 from datetime import datetime, timezone
+import errno
+import fcntl
 import getpass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.machinery
@@ -535,9 +537,30 @@ def enqueue_factory_command(repo_root: str, cmd: str, value: Any = None) -> Tupl
     elif cmd_norm == "set_threshold":
         if isinstance(value, bool) or value is None:
             raise WebError("set_threshold requires a positive integer threshold", 400)
-        try:
-            n = int(str(value).strip()) if isinstance(value, str) else int(value)
-        except (ValueError, TypeError):
+        if isinstance(value, str):
+            m = re.match(r"^(\d+)([kKmM]?)$", value.strip())
+            if not m:
+                raise WebError(f"invalid threshold {value!r}", 400)
+            base = int(m.group(1))
+            suf = m.group(2).lower()
+            if base < 1:
+                raise WebError(f"threshold {base} out of range (1..10000000)", 400)
+            if suf == "k":
+                n = base * 1000
+            elif suf == "m":
+                n = base * 1_000_000
+            else:
+                n = base * 1000 if base <= 10_000 else base
+        elif isinstance(value, int):
+            if value < 1:
+                raise WebError(f"threshold {value} out of range (1..10000000)", 400)
+            n = value * 1000 if value <= 10_000 else value
+        elif isinstance(value, float) and value.is_integer():
+            iv = int(value)
+            if iv < 1:
+                raise WebError(f"threshold {iv} out of range (1..10000000)", 400)
+            n = iv * 1000 if iv <= 10_000 else iv
+        else:
             raise WebError(f"invalid threshold {value!r}", 400)
         if n < 1 or n > 10_000_000:
             raise WebError(f"threshold {n} out of range (1..10000000)", 400)
@@ -551,75 +574,108 @@ def enqueue_factory_command(repo_root: str, cmd: str, value: Any = None) -> Tupl
     orch_dir = os.path.join(repo_root, ".orch")
     factory_dir = os.path.join(orch_dir, "factory")
     inbox_path = os.path.join(factory_dir, "inbox.json")
+    lock_path = os.path.join(factory_dir, ".inbox.lock")
 
-    if has_symlink_under(repo_root, inbox_path):
+    if has_symlink_under(repo_root, inbox_path) or has_symlink_under(repo_root, lock_path):
         raise WebError(f"refusing symlinked factory path under {repo_root}/.orch/factory", 400)
 
     try:
-        os.makedirs(factory_dir, exist_ok=True)
+        os.makedirs(factory_dir, mode=0o700, exist_ok=True)
     except OSError as exc:
         raise WebError(f"cannot create {factory_dir}: {exc}", 500)
 
+    if has_symlink_under(repo_root, lock_path) or os.path.islink(lock_path):
+        raise WebError("refusing symlinked .inbox.lock", 400)
+    if os.path.exists(lock_path) and os.path.isdir(lock_path):
+        raise WebError(".inbox.lock is a directory", 400)
     if has_symlink_under(repo_root, inbox_path) or os.path.islink(inbox_path):
         raise WebError("refusing symlinked inbox.json", 400)
     if os.path.exists(inbox_path) and os.path.isdir(inbox_path):
         raise WebError("inbox.json is a directory", 400)
 
-    existing: List[Any] = []
-    if os.path.isfile(inbox_path):
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(lock_path, lock_flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise WebError("refusing symlinked .inbox.lock", 400)
+        raise WebError(f"cannot open .inbox.lock: {exc}", 500)
+
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        if has_symlink_under(repo_root, inbox_path) or os.path.islink(inbox_path):
+            raise WebError("refusing symlinked inbox.json", 400)
+        if os.path.exists(inbox_path) and os.path.isdir(inbox_path):
+            raise WebError("inbox.json is a directory", 400)
+
+        existing: List[Any] = []
+        if os.path.exists(inbox_path):
+            read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                in_fd = os.open(inbox_path, read_flags)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise WebError("refusing symlinked inbox.json", 400)
+                raise WebError(f"cannot read inbox.json: {exc}", 500)
+            try:
+                with os.fdopen(in_fd, "r", encoding="utf-8") as fh:
+                    raw_in = fh.read()
+                if raw_in.strip():
+                    parsed = json.loads(raw_in)
+                    if not isinstance(parsed, list):
+                        raise WebError("existing inbox.json is not a JSON array", 400)
+                    existing = parsed
+            except WebError:
+                raise
+            except ValueError as exc:
+                raise WebError(f"existing inbox.json does not parse: {exc}", 400)
+            except OSError as exc:
+                raise WebError(f"cannot read inbox.json: {exc}", 500)
+
+        entry = {
+            "id": str(uuid.uuid4()),
+            "cmd": cmd_norm,
+            "value": clean_value,
+            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        existing.append(entry)
+        payload = json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
+
+        tmp_path: Optional[str] = None
         try:
-            with open(inbox_path, "r", encoding="utf-8") as fh:
-                raw_in = fh.read()
-            if raw_in.strip():
-                parsed = json.loads(raw_in)
-                if not isinstance(parsed, list):
-                    raise WebError("existing inbox.json is not a JSON array", 400)
-                existing = parsed
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=factory_dir,
+                prefix=".inbox.json.",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tmp_path = tf.name
+                os.fchmod(tf.fileno(), 0o600)
+                tf.write(payload)
+                tf.flush()
+                os.fsync(tf.fileno())
+            if has_symlink_under(repo_root, inbox_path) or os.path.islink(inbox_path):
+                raise WebError("refusing symlinked inbox.json during write", 400)
+            os.replace(tmp_path, inbox_path)
+            tmp_path = None
         except WebError:
             raise
-        except ValueError as exc:
-            raise WebError(f"existing inbox.json does not parse: {exc}", 400)
         except OSError as exc:
-            raise WebError(f"cannot read inbox.json: {exc}", 500)
-
-    entry = {
-        "id": str(uuid.uuid4()),
-        "cmd": cmd_norm,
-        "value": clean_value,
-        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    existing.append(entry)
-    payload = json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
-
-    tmp_path: Optional[str] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=factory_dir,
-            prefix=".inbox.json.",
-            suffix=".tmp",
-            delete=False,
-        ) as tf:
-            tmp_path = tf.name
-            os.fchmod(tf.fileno(), 0o600)
-            tf.write(payload)
-            tf.flush()
-            os.fsync(tf.fileno())
-        if has_symlink_under(repo_root, inbox_path) or os.path.islink(inbox_path):
-            raise WebError("refusing symlinked inbox.json during write", 400)
-        os.replace(tmp_path, inbox_path)
-        tmp_path = None
-    except WebError:
-        raise
-    except OSError as exc:
-        raise WebError(f"cannot write inbox.json: {exc}", 500)
+            raise WebError(f"cannot write inbox.json: {exc}", 500)
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
     finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
     return entry, len(existing)
 
@@ -1437,8 +1493,10 @@ HTML_DOCUMENT = """<!DOCTYPE html>
 
     var stats = document.getElementById("factory-stats");
     stats.innerHTML = "";
+    var rawThr = (st && st.threshold) || APP.settings.handoff_threshold || 300;
+    var thrK = rawThr > 10000 ? Math.round(rawThr / 1000) : rawThr;
     addStat(stats, "Used Tokens", st && st.used_tokens != null ? st.used_tokens : 0);
-    addStat(stats, "Threshold (k)", (st && st.threshold) || APP.settings.handoff_threshold || 300);
+    addStat(stats, "Threshold (k)", thrK);
     addStat(stats, "Handoffs", st && st.handoff_count != null ? st.handoff_count : 0);
     addStat(stats, "Retries", st && st.retry_count != null ? (st.retry_count + "/" + (st.circuit_retries || 3)) : "0/3");
     addStat(stats, "Inbox Queue", h.inbox_count || 0);
@@ -1451,7 +1509,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
       qbox.style.display = "none";
     }
 
-    document.getElementById("factory-threshold-input").value = String((st && st.threshold) || APP.settings.handoff_threshold || 300);
+    document.getElementById("factory-threshold-input").value = String(thrK);
     document.getElementById("factory-log-box").textContent = (h.log_tail && h.log_tail.length) ? h.log_tail.join("\\n") : "(no factory.log entries)";
     document.getElementById("handoffs-dir-label").textContent = h.handoffs_dir || "";
 
@@ -2223,7 +2281,8 @@ class JunkdRequestHandler(BaseHTTPRequestHandler):
 
             if route == "/api/factory":
                 cmd = str(body.get("cmd") or "")
-                entry, count = enqueue_factory_command(ctx.repo_root, cmd, body.get("value"))
+                with ctx.lock:
+                    entry, count = enqueue_factory_command(ctx.repo_root, cmd, body.get("value"))
                 self._send_json(200, {"ok": True, "entry": entry, "inbox_count": count})
                 return
 

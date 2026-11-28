@@ -335,7 +335,26 @@ for check in deps agy data plugin helpers statusline agents; do
     rg -q "^PASS +$check " <<<"$out" || fail "agy healthy: missing PASS $check:
 $out"
 done
+rg -qF 'junkd-cfg, junkd-web, junkd-tools, orch-agy-hook, harness-agy, ahandoff-run, ahandoff-ctl' <<<"$(line helpers)" ||
+    fail "agy healthy: helpers line did not list all 7 required helpers: $(line helpers)"
 [ "$(cd "$agy_home" && find . | LC_ALL=C sort)" = "$agy_before" ] || fail "agy doctor wrote or removed a file"
+
+# Missing or non-executable ahandoff-run / ahandoff-ctl inside installed $pkg_dir must FAIL helpers even from repo checkout
+for hbin in ahandoff-run ahandoff-ctl; do
+    target_h="$agy_plugins/junkd/skills/ahandoff/bin/$hbin"
+    chmod 0644 "$target_h"
+    run_agy
+    expect 1 6 1 "agy non-executable $hbin in installed pkg_dir"
+    rg -q "^FAIL +helpers .*: $hbin\$" <<<"$out" || fail "non-executable $hbin: expected FAIL helpers naming $hbin:
+$out"
+    mv "$target_h" "$target_h.bak"
+    run_agy
+    expect 1 6 1 "agy missing $hbin in installed pkg_dir"
+    rg -q "^FAIL +helpers .*: $hbin\$" <<<"$out" || fail "missing $hbin: expected FAIL helpers naming $hbin:
+$out"
+    mv "$target_h.bak" "$target_h"
+    chmod 0755 "$target_h"
+done
 
 # Also works via JD_HOST=agy and ANTIGRAVITY_AGENT=1 without --agy flag
 rc=0

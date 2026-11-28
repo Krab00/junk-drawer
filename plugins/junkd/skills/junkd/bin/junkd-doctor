@@ -15,7 +15,7 @@
 #   PASS|FAIL  data         $JD_DATA and $JD_DATA/settings.json are non-symlinked and valid JSON
 #   PASS|FAIL  plugin       ${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}/junkd bundle has valid manifest,
 #                           15 skills, 10 agents, hooks.json and zero symlinks (notes repo checkout if not installed)
-#   PASS|FAIL  helpers      junkd-cfg, junkd-web, junkd-tools, orch-agy-hook and harness-agy (plus ahandoff-run if present)
+#   PASS|FAIL  helpers      junkd-cfg, junkd-web, junkd-tools, orch-agy-hook, harness-agy, ahandoff-run and ahandoff-ctl
 #   PASS|FAIL|INFO statusline  statusLine state in ${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/settings.json
 #   PASS|INFO  agents       $JD_DATA/orch/_agents/<ANTIGRAVITY_CONVERSATION_ID>/ subagent records folder
 #
@@ -175,7 +175,12 @@ if [ "$JD_HOST" = agy ]; then
     skills_root=$(cd -P "$here_phys/../.." 2>/dev/null && pwd || printf '%s' "$here_phys/../..")
     find_helper() {
         local hname="$1" hskill="$2" cand
-        for cand in "$here/$hname" "$here_phys/$hname" "$skills_root/$hskill/bin/$hname" "$pkg_dir/skills/$hskill/bin/$hname"; do
+        if [ -d "$pkg_dir" ] && [ ! -L "$pkg_dir" ]; then
+            cand="$pkg_dir/skills/$hskill/bin/$hname"
+            [ -f "$cand" ] && [ ! -L "$cand" ] && [ -x "$cand" ] && return 0
+            return 1
+        fi
+        for cand in "$here/$hname" "$here_phys/$hname" "$skills_root/$hskill/bin/$hname"; do
             if [ -f "$cand" ] && [ -x "$cand" ]; then
                 return 0
             fi
@@ -184,19 +189,15 @@ if [ "$JD_HOST" = agy ]; then
     }
 
     missing_helpers=""
-    for pair in junkd-cfg:junkd junkd-web:junkd junkd-tools:tools orch-agy-hook:orch harness-agy:task-draft; do
+    for pair in junkd-cfg:junkd junkd-web:junkd junkd-tools:tools orch-agy-hook:orch harness-agy:task-draft ahandoff-run:ahandoff ahandoff-ctl:ahandoff; do
         h_name=${pair%%:*}
         h_skill=${pair#*:}
         find_helper "$h_name" "$h_skill" || missing_helpers="$missing_helpers $h_name"
     done
-    opt_note=""
-    if find_helper ahandoff-run ahandoff; then
-        opt_note=", ahandoff-run"
-    fi
     if [ -n "$missing_helpers" ]; then
         fail helpers "missing or non-executable helper(s):$missing_helpers"
     else
-        pass helpers "junkd-cfg, junkd-web, junkd-tools, orch-agy-hook, harness-agy${opt_note}"
+        pass helpers "junkd-cfg, junkd-web, junkd-tools, orch-agy-hook, harness-agy, ahandoff-run, ahandoff-ctl"
     fi
 
     agy_settings="$app_dir/settings.json"

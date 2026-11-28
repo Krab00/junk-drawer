@@ -654,20 +654,35 @@ def cmd_logs(repo_root: str, argv: List[str]) -> int:
     return 0
 
 
-def cmd_web(argv: List[str]) -> int:
+def cmd_web(argv: List[str], repo_arg: str = "") -> int:
     real_dir = pathlib.Path(__file__).resolve().parent
     invoked_dir = pathlib.Path(os.path.abspath(sys.argv[0])).parent
-    candidates = [
-        real_dir.parent.parent / "junkd" / "bin" / "junkd-web",
-        invoked_dir / "junkd-web",
-    ]
+    candidates: List[pathlib.Path] = []
+    for env_key in ("AHANDOFF_WEB_BIN", "JUNKD_WEB_BIN"):
+        env_val = (os.environ.get(env_key) or "").strip()
+        if env_val:
+            candidates.append(pathlib.Path(env_val))
+    candidates.extend(
+        [
+            real_dir.parent.parent / "junkd" / "bin" / "junkd-web",
+            invoked_dir / "junkd-web",
+        ]
+    )
     which_web = shutil.which("junkd-web")
     if which_web:
         candidates.append(pathlib.Path(which_web))
 
+    forward_argv: List[str] = ["--tab", "handoff"]
+    has_cwd = any(tok == "--cwd" or tok.startswith("--cwd=") for tok in argv)
+    if not has_cwd:
+        resolved_repo = find_repo_root(repo_arg)
+        if repo_arg or resolved_repo:
+            forward_argv.extend(["--cwd", resolved_repo])
+    forward_argv.extend(argv)
+
     for cand in candidates:
         if cand.is_file() and os.access(str(cand), os.X_OK):
-            os.execv(str(cand), [str(cand), "--tab", "handoff"] + argv)
+            os.execv(str(cand), [str(cand)] + forward_argv)
 
     die("junkd-web is not installed yet; use 'ahandoff-ctl status' in the terminal")
 
@@ -727,7 +742,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if subcmd == "web":
-        return cmd_web(sub_argv)
+        return cmd_web(sub_argv, repo_arg)
 
     repo_root = find_repo_root(repo_arg)
     try:

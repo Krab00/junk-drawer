@@ -518,6 +518,25 @@ expect_deny "300k gate blocks dangling symlink escape in handoffs/" "ahandoff:" 
 # Subagent spawned by factory worker (worker-sub-1, parentConversationId == worker-conv-1) STILL passes even when JUNKD_FACTORY_WORKER=1 is inherited!
 expect_allow "factory worker child subagent passes PreToolUse" \
     "$(ptu worker-sub-1 edit_file '{"Path":"src/app.ts","Target":"1","Replacement":"2"}' "pro" JUNKD_FACTORY_WORKER=1)"
+
+# Raw token threshold > 1000 in state.json (e.g. 5000 tokens) stays 5000 raw tokens (never 5,000,000!)
+cat > "$ws/.orch/factory/state.json" <<'JSON'
+{
+  "phase": "RUNNING",
+  "worker_conversation_id": "worker-conv-5k",
+  "threshold": 5000
+}
+JSON
+worker_5k_tx="$app_dir/brain/worker-conv-5k/.system_generated/logs/transcript.jsonl"
+mkdir -p "${worker_5k_tx%/*}"
+printf '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T01:27:00Z","model":"gemini-4-carbon-medium","input_tokens":1000,"cache_read_tokens":3000,"output_tokens":100}\n' \
+    > "$worker_5k_tx"
+expect_allow "5000 raw token threshold allows at 4k" \
+    "$(ptu worker-conv-5k invoke_subagent '{"TypeName":"implementer","Role":"Impl","Prompt":"go"}' "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+printf '{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T01:28:00Z","model":"gemini-4-carbon-medium","input_tokens":2000,"cache_read_tokens":4000,"output_tokens":100}\n' \
+    >> "$worker_5k_tx"
+expect_deny "5000 raw token threshold blocks at 6k (6k >= 5k)" "6k >= 5k tokens" \
+    "$(ptu worker-conv-5k invoke_subagent '{"TypeName":"implementer","Role":"Impl","Prompt":"go"}' "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
 ok
 
 # ---------------------------------------------------------------- 7. E2E Dashboard Parity (orch-status <-> orch-agy-hook refresh_open_dashboard)
