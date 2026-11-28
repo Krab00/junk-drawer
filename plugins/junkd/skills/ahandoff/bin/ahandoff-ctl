@@ -1,0 +1,757 @@
+#!/usr/bin/env python3
+"""CLI cockpit controller for the Antigravity CLI (agy) 24/7 ahandoff factory.
+
+Subcommands:
+  start [prompt] [--threshold ...] [--foreground]
+  status [--json]
+  answer "<text>"
+  pause
+  resume [prompt]
+  stop | off
+  threshold <val>
+  logs [-n <lines>]
+  web
+
+Python 3 standard library only.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import errno
+import fcntl
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+
+TOKEN_SUFFIX_RE = re.compile(r"^(\d+)([kKmM]?)$")
+
+
+class SymlinkSecurityError(RuntimeError):
+    """Raised when any path in .orch/factory is a symlink."""
+
+
+def die(msg: str, code: int = 1) -> "NoReturn":  # type: ignore[name-defined]
+    sys.stderr.write(f"ahandoff-ctl: {msg}\n")
+    sys.exit(code)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def resolve_app_dir() -> str:
+    app_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or ""
+    if not app_dir:
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        app_dir = os.path.join(home.rstrip("/") or "/", ".gemini", "antigravity-cli")
+    stripped = app_dir.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def resolve_jd_data() -> str:
+    raw = os.environ.get("JD_DATA") or ""
+    if not raw:
+        raw = os.path.join(resolve_app_dir(), "junk-drawer")
+    stripped = raw.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def find_repo_root(start_dir: str = "") -> str:
+    cur = os.path.abspath(start_dir or os.getcwd())
+    try:
+        res = subprocess.run(
+            ["git", "-C", cur, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            top = res.stdout.strip()
+            up = top
+            while not os.path.exists(os.path.join(up, ".orch")) and "/.worktrees/" in up:
+                up = up[: up.rfind("/.worktrees/")]
+            return up if os.path.exists(os.path.join(up, ".orch")) else top
+    except Exception:
+        pass
+
+    walk = cur
+    while True:
+        if (
+            os.path.lexists(os.path.join(walk, ".orch"))
+            or os.path.lexists(os.path.join(walk, ".git"))
+        ):
+            return walk
+        if "/.worktrees/" in walk:
+            walk = walk[: walk.rfind("/.worktrees/")]
+            continue
+        parent = os.path.dirname(walk)
+        if parent == walk:
+            break
+        walk = parent
+    return cur
+
+
+def check_factory_no_symlinks(repo_root: str) -> str:
+    if os.path.islink(repo_root):
+        raise SymlinkSecurityError(f"refusing symlinked repo root: {repo_root}")
+    orch_dir = os.path.join(repo_root, ".orch")
+    if os.path.islink(orch_dir):
+        raise SymlinkSecurityError(f"refusing symlinked .orch directory: {orch_dir}")
+    if os.path.exists(orch_dir) and not os.path.isdir(orch_dir):
+        raise SymlinkSecurityError(f".orch exists and is not a directory: {orch_dir}")
+
+    factory_dir = os.path.join(orch_dir, "factory")
+    if os.path.islink(factory_dir):
+        raise SymlinkSecurityError(f"refusing symlinked .orch/factory directory: {factory_dir}")
+    if os.path.exists(factory_dir) and not os.path.isdir(factory_dir):
+        raise SymlinkSecurityError(f".orch/factory exists and is not a directory: {factory_dir}")
+
+    for name in ("state.json", "inbox.json", "runner.pid", "factory.log", ".inbox.lock"):
+        fp = os.path.join(factory_dir, name)
+        if os.path.islink(fp):
+            raise SymlinkSecurityError(f"refusing symlinked factory file: {fp}")
+        if os.path.exists(fp) and os.path.isdir(fp):
+            raise SymlinkSecurityError(f"factory file path is a directory: {fp}")
+    return factory_dir
+
+
+def ensure_factory_dir(repo_root: str) -> str:
+    factory_dir = check_factory_no_symlinks(repo_root)
+    os.makedirs(factory_dir, mode=0o700, exist_ok=True)
+    return check_factory_no_symlinks(repo_root)
+
+
+def atomic_write_factory_json(repo_root: str, filename: str, data: Any) -> None:
+    factory_dir = ensure_factory_dir(repo_root)
+    target = os.path.join(factory_dir, filename)
+    if os.path.islink(target):
+        raise SymlinkSecurityError(f"refusing symlinked factory file: {target}")
+    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=factory_dir,
+            prefix=f".{filename}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            os.fchmod(tf.fileno(), 0o600)
+            tf.write(payload)
+            tf.flush()
+            os.fsync(tf.fileno())
+        check_factory_no_symlinks(repo_root)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def read_factory_json(repo_root: str, filename: str, default: Any) -> Any:
+    factory_dir = check_factory_no_symlinks(repo_root)
+    target = os.path.join(factory_dir, filename)
+    if not os.path.exists(target):
+        return default
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SymlinkSecurityError(f"refusing symlinked factory file: {target}") from exc
+        return default
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    except Exception:
+        return default
+    if not raw.strip():
+        return default
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return default
+
+
+def enqueue_inbox_command(repo_root: str, cmd: str, value: Any = None) -> Dict[str, Any]:
+    factory_dir = ensure_factory_dir(repo_root)
+    lock_path = os.path.join(factory_dir, ".inbox.lock")
+    if os.path.islink(lock_path):
+        raise SymlinkSecurityError(f"refusing symlinked lock file: {lock_path}")
+
+    entry = {
+        "id": uuid.uuid4().hex[:8],
+        "cmd": cmd,
+        "value": value,
+        "created_at": utc_now_iso(),
+    }
+
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(lock_path, flags, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        existing = read_factory_json(repo_root, "inbox.json", [])
+        if not isinstance(existing, list):
+            existing = []
+        existing.append(entry)
+        atomic_write_factory_json(repo_root, "inbox.json", existing)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+    return entry
+
+
+def pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError as exc:
+        return exc.errno == errno.EPERM
+
+
+def read_runner_pid(repo_root: str) -> int:
+    factory_dir = check_factory_no_symlinks(repo_root)
+    pid_path = os.path.join(factory_dir, "runner.pid")
+    if not os.path.exists(pid_path):
+        return 0
+    try:
+        with open(pid_path, "r", encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except Exception:
+        return 0
+
+
+def normalize_threshold_tokens(raw: str) -> int:
+    s = raw.strip()
+    m = TOKEN_SUFFIX_RE.match(s)
+    if not m:
+        raise ValueError(f"invalid threshold {raw!r} (expected integer or k/m suffix, e.g. 300k or 250000)")
+    base = int(m.group(1))
+    suf = m.group(2).lower()
+    if base <= 0:
+        raise ValueError("threshold must be greater than 0")
+    if suf == "k":
+        return base * 1000
+    if suf == "m":
+        return base * 1000000
+    if base <= 100:
+        return base * 10000
+    if base <= 1000:
+        return base * 1000
+    return base
+
+
+def default_state_snapshot() -> Dict[str, Any]:
+    jd_data = resolve_jd_data()
+    thr = 300000
+    stall_m = 15
+    q_m = 10
+    retries = 3
+    if jd_data and not os.path.islink(jd_data):
+        sp = os.path.join(jd_data, "settings.json")
+        if os.path.isfile(sp) and not os.path.islink(sp):
+            try:
+                with open(sp, "r", encoding="utf-8") as fh:
+                    cfg = json.load(fh)
+                if isinstance(cfg, dict):
+                    raw_t = cfg.get("handoff_threshold")
+                    if isinstance(raw_t, int) and not isinstance(raw_t, bool) and raw_t > 0:
+                        thr = raw_t * 10000 if raw_t <= 100 else raw_t * 1000
+                    if isinstance(cfg.get("handoff_stall_minutes"), int):
+                        stall_m = cfg["handoff_stall_minutes"]
+                    if isinstance(cfg.get("handoff_question_timeout"), int):
+                        q_m = cfg["handoff_question_timeout"]
+                    if isinstance(cfg.get("handoff_circuit_retries"), int):
+                        retries = cfg["handoff_circuit_retries"]
+            except Exception:
+                pass
+    return {
+        "phase": "IDLE",
+        "prompt": "",
+        "worker_conversation_id": "",
+        "worker_pid": 0,
+        "supervisor_pid": 0,
+        "used_tokens": 0,
+        "threshold": thr,
+        "handoff_count": 0,
+        "last_handoff_id": "",
+        "last_handoff_path": "",
+        "retry_count": 0,
+        "circuit_retries": retries,
+        "stall_minutes": stall_m,
+        "question_timeout_minutes": q_m,
+        "resume_at": "",
+        "question": None,
+        "question_asked_at": "",
+        "question_deadline_at": "",
+        "updated_at": "",
+        "last_message": "",
+    }
+
+
+def fmt_k(tokens: int) -> str:
+    if tokens >= 1000 and tokens % 1000 == 0:
+        return f"{tokens // 1000}k"
+    if tokens >= 1000:
+        return f"{tokens / 1000:.1f}k"
+    return str(tokens)
+
+
+def resolve_runner_bin() -> str:
+    here = pathlib.Path(__file__).resolve().parent
+    cand = here / "ahandoff-run"
+    if cand.is_file() and os.access(str(cand), os.X_OK):
+        return str(cand)
+    die(f"cannot find sibling executable {cand}")
+
+
+def cmd_start(repo_root: str, argv: List[str]) -> int:
+    p = argparse.ArgumentParser(prog="ahandoff-ctl start")
+    p.add_argument("prompt", nargs="*", help="Task / continuation prompt")
+    p.add_argument("--prompt", dest="opt_prompt", default="")
+    p.add_argument("--threshold", default=None)
+    p.add_argument("--foreground", action="store_true")
+    p.add_argument("--agy-bin", default="")
+    p.add_argument("--poll-interval", default=None)
+    p.add_argument("--quota-buffer-sec", default=None)
+    p.add_argument("--default-quota-wait-sec", default=None)
+    p.add_argument("--question-timeout-sec", default=None)
+    p.add_argument("--stall-timeout-sec", default=None)
+    p.add_argument("--circuit-retries", default=None)
+    args = p.parse_args(argv)
+
+    check_factory_no_symlinks(repo_root)
+    rpid = read_runner_pid(repo_root)
+    if rpid > 0 and pid_is_alive(rpid):
+        st = read_factory_json(repo_root, "state.json", {})
+        phase = st.get("phase", "RUNNING") if isinstance(st, dict) else "RUNNING"
+        die(f"factory supervisor already running (pid {rpid}, phase {phase}); stop or resume it first")
+
+    # Clear any stale inbox commands from an earlier stopped run before starting fresh
+    if os.path.exists(os.path.join(repo_root, ".orch", "factory", "inbox.json")):
+        atomic_write_factory_json(repo_root, "inbox.json", [])
+
+    runner = resolve_runner_bin()
+    prompt_str = (args.opt_prompt or " ".join(args.prompt)).strip()
+
+    cmd: List[str] = [runner, "--repo", repo_root]
+    cmd.append("--foreground" if args.foreground else "--daemon")
+    if prompt_str:
+        cmd.extend(["--prompt", prompt_str])
+    if args.threshold is not None:
+        try:
+            normalize_threshold_tokens(str(args.threshold))
+        except ValueError as exc:
+            die(str(exc), 2)
+        cmd.extend(["--threshold", str(args.threshold)])
+    if args.agy_bin:
+        cmd.extend(["--agy-bin", args.agy_bin])
+    if args.poll_interval is not None:
+        cmd.extend(["--poll-interval", str(args.poll_interval)])
+    if args.quota_buffer_sec is not None:
+        cmd.extend(["--quota-buffer-sec", str(args.quota_buffer_sec)])
+    if args.default_quota_wait_sec is not None:
+        cmd.extend(["--default-quota-wait-sec", str(args.default_quota_wait_sec)])
+    if args.question_timeout_sec is not None:
+        cmd.extend(["--question-timeout-sec", str(args.question_timeout_sec)])
+    if args.stall_timeout_sec is not None:
+        cmd.extend(["--stall-timeout-sec", str(args.stall_timeout_sec)])
+    if args.circuit_retries is not None:
+        cmd.extend(["--circuit-retries", str(args.circuit_retries)])
+
+    if args.foreground:
+        res = subprocess.run(cmd, cwd=repo_root)
+        return res.returncode
+
+    res = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True)
+    if res.returncode != 0:
+        err = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        sys.stderr.write(f"{err}\n")
+        return res.returncode
+
+    pid_str = res.stdout.strip()
+    st = read_factory_json(repo_root, "state.json", default_state_snapshot())
+    thr = int(st.get("threshold") or 300000) if isinstance(st, dict) else 300000
+    eff_prompt = (st.get("prompt") if isinstance(st, dict) else "") or prompt_str or "/orch all"
+    sys.stdout.write(
+        f"ahandoff started — pid {pid_str} — threshold {fmt_k(thr)} — prompt: {eff_prompt}\n"
+    )
+    return 0
+
+
+def cmd_status(repo_root: str, argv: List[str]) -> int:
+    p = argparse.ArgumentParser(prog="ahandoff-ctl status")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+
+    factory_dir = check_factory_no_symlinks(repo_root)
+    base = default_state_snapshot()
+    stored = read_factory_json(repo_root, "state.json", {})
+    if isinstance(stored, dict):
+        base.update(stored)
+
+    rpid = read_runner_pid(repo_root)
+    sup_pid = rpid or int(base.get("supervisor_pid") or 0)
+    alive = pid_is_alive(sup_pid)
+    inbox = read_factory_json(repo_root, "inbox.json", [])
+    inbox_len = len(inbox) if isinstance(inbox, list) else 0
+    log_path = os.path.join(factory_dir, "factory.log")
+
+    if args.as_json:
+        out = dict(base)
+        out["supervisor_alive"] = alive
+        out["pending_inbox"] = inbox_len
+        out["log_path"] = log_path
+        sys.stdout.write(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
+        return 0
+
+    phase = str(base.get("phase") or "IDLE")
+    used = int(base.get("used_tokens") or 0)
+    thr = int(base.get("threshold") or 300000)
+    wid = str(base.get("worker_conversation_id") or "") or "none"
+    wpid = int(base.get("worker_pid") or 0)
+    hcount = int(base.get("handoff_count") or 0)
+    last_hid = str(base.get("last_handoff_id") or "") or "none"
+    rcount = int(base.get("retry_count") or 0)
+    cretry = int(base.get("circuit_retries") or 3)
+
+    lines = [
+        f"ahandoff [{phase}] — supervisor: {'alive (pid ' + str(sup_pid) + ')' if alive else 'stopped'} — context: {fmt_k(used)} / {fmt_k(thr)}",
+        f"worker_conversation_id: {wid}" + (f" (pid {wpid})" if wpid > 0 else ""),
+        f"handoffs: {hcount} (last: {last_hid}) — retries: {rcount}/{cretry} — inbox: {inbox_len}",
+    ]
+    if base.get("prompt"):
+        lines.append(f"prompt: {base['prompt']}")
+    if base.get("resume_at"):
+        lines.append(f"resume_at: {base['resume_at']}")
+    if base.get("question"):
+        lines.append(f"question: {base['question']} (deadline: {base.get('question_deadline_at') or 'n/a'})")
+    if base.get("last_message"):
+        lines.append(f"last_message: {base['last_message']}")
+    lines.append(f"log: {log_path}")
+    sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+
+def cmd_answer(repo_root: str, argv: List[str]) -> int:
+    p = argparse.ArgumentParser(prog="ahandoff-ctl answer")
+    p.add_argument("text", nargs="+", help="Answer text for pending worker question")
+    args = p.parse_args(argv)
+    ans = " ".join(args.text).strip()
+    if not ans:
+        die("answer text must not be empty", 2)
+
+    entry = enqueue_inbox_command(repo_root, "answer", ans)
+    sys.stdout.write(f"ahandoff: queued answer ({entry['id']})\n")
+    return 0
+
+
+def cmd_pause(repo_root: str, argv: List[str]) -> int:
+    argparse.ArgumentParser(prog="ahandoff-ctl pause").parse_args(argv)
+    enqueue_inbox_command(repo_root, "pause", None)
+    rpid = read_runner_pid(repo_root)
+    if rpid > 0 and pid_is_alive(rpid):
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            st = read_factory_json(repo_root, "state.json", {})
+            if isinstance(st, dict) and st.get("phase") == "PAUSED":
+                sys.stdout.write("ahandoff: paused\n")
+                return 0
+            if not pid_is_alive(rpid):
+                break
+            time.sleep(0.04)
+    sys.stdout.write("ahandoff: pause queued\n")
+    return 0
+
+
+def cmd_resume(repo_root: str, argv: List[str]) -> int:
+    p = argparse.ArgumentParser(prog="ahandoff-ctl resume")
+    p.add_argument("prompt", nargs="*", help="Optional updated continuation prompt")
+    p.add_argument("--foreground", action="store_true")
+    p.add_argument("--agy-bin", default="")
+    p.add_argument("--poll-interval", default=None)
+    args = p.parse_args(argv)
+    prompt_val = " ".join(args.prompt).strip() or None
+
+    rpid = read_runner_pid(repo_root)
+    if rpid > 0 and pid_is_alive(rpid):
+        enqueue_inbox_command(repo_root, "resume", prompt_val)
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            st = read_factory_json(repo_root, "state.json", {})
+            if isinstance(st, dict) and st.get("phase") != "PAUSED":
+                break
+            if not pid_is_alive(rpid):
+                break
+            time.sleep(0.04)
+        sys.stdout.write("ahandoff: resumed\n")
+        return 0
+
+    # Supervisor is not running (e.g. after manual takeover via `stop` + `agy --resume`): relaunch it!
+    st = read_factory_json(repo_root, "state.json", {})
+    if not isinstance(st, dict):
+        st = {}
+    wid = str(st.get("worker_conversation_id") or "").strip()
+    eff_prompt = prompt_val or str(st.get("prompt") or "").strip() or "/orch all"
+
+    if os.path.exists(os.path.join(repo_root, ".orch", "factory", "inbox.json")):
+        atomic_write_factory_json(repo_root, "inbox.json", [])
+
+    runner = resolve_runner_bin()
+    cmd: List[str] = [runner, "--repo", repo_root]
+    cmd.append("--foreground" if args.foreground else "--daemon")
+    cmd.extend(["--prompt", eff_prompt])
+    if wid:
+        cmd.extend(["--resume-worker", wid])
+    if args.agy_bin:
+        cmd.extend(["--agy-bin", args.agy_bin])
+    if args.poll_interval is not None:
+        cmd.extend(["--poll-interval", str(args.poll_interval)])
+
+    if args.foreground:
+        return subprocess.run(cmd, cwd=repo_root).returncode
+
+    res = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True)
+    if res.returncode != 0:
+        err = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        sys.stderr.write(f"{err}\n")
+        return res.returncode
+    sys.stdout.write(
+        f"ahandoff resumed — pid {res.stdout.strip()}"
+        + (f" — worker {wid}" if wid else "")
+        + "\n"
+    )
+    return 0
+
+
+def cmd_stop(repo_root: str, argv: List[str]) -> int:
+    argparse.ArgumentParser(prog="ahandoff-ctl stop").parse_args(argv)
+    factory_dir = ensure_factory_dir(repo_root)
+    rpid = read_runner_pid(repo_root)
+    st = read_factory_json(repo_root, "state.json", default_state_snapshot())
+    if not isinstance(st, dict):
+        st = default_state_snapshot()
+    sup_pid = rpid or int(st.get("supervisor_pid") or 0)
+
+    if sup_pid > 0 and pid_is_alive(sup_pid):
+        enqueue_inbox_command(repo_root, "stop", None)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and pid_is_alive(sup_pid):
+            time.sleep(0.04)
+        if pid_is_alive(sup_pid):
+            try:
+                os.kill(sup_pid, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline2 = time.monotonic() + 1.5
+            while time.monotonic() < deadline2 and pid_is_alive(sup_pid):
+                time.sleep(0.04)
+        if pid_is_alive(sup_pid):
+            try:
+                os.kill(sup_pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    # Ensure clean STOPPED state, empty inbox, and removed runner.pid
+    latest = read_factory_json(repo_root, "state.json", st)
+    if not isinstance(latest, dict):
+        latest = default_state_snapshot()
+    latest["phase"] = "STOPPED"
+    latest["worker_pid"] = 0
+    latest["resume_at"] = ""
+    latest["updated_at"] = utc_now_iso()
+    latest["last_message"] = "Stopped"
+    atomic_write_factory_json(repo_root, "state.json", latest)
+    atomic_write_factory_json(repo_root, "inbox.json", [])
+
+    pid_path = os.path.join(factory_dir, "runner.pid")
+    if os.path.isfile(pid_path) and not os.path.islink(pid_path):
+        try:
+            os.unlink(pid_path)
+        except OSError:
+            pass
+
+    sys.stdout.write("ahandoff: stopped\n")
+    return 0
+
+
+def cmd_threshold(repo_root: str, argv: List[str]) -> int:
+    p = argparse.ArgumentParser(prog="ahandoff-ctl threshold")
+    p.add_argument("value", help="Context threshold (e.g. 300k, 250000, or 300)")
+    args = p.parse_args(argv)
+    try:
+        thr_tokens = normalize_threshold_tokens(args.value)
+    except ValueError as exc:
+        die(str(exc), 2)
+
+    rpid = read_runner_pid(repo_root)
+    if rpid > 0 and pid_is_alive(rpid):
+        enqueue_inbox_command(repo_root, "set_threshold", thr_tokens)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            st = read_factory_json(repo_root, "state.json", {})
+            if isinstance(st, dict) and st.get("threshold") == thr_tokens:
+                break
+            if not pid_is_alive(rpid):
+                break
+            time.sleep(0.04)
+    else:
+        st = read_factory_json(repo_root, "state.json", default_state_snapshot())
+        if not isinstance(st, dict):
+            st = default_state_snapshot()
+        st["threshold"] = thr_tokens
+        st["updated_at"] = utc_now_iso()
+        atomic_write_factory_json(repo_root, "state.json", st)
+
+    sys.stdout.write(f"ahandoff: threshold set to {fmt_k(thr_tokens)} ({thr_tokens} tokens)\n")
+    return 0
+
+
+def cmd_logs(repo_root: str, argv: List[str]) -> int:
+    p = argparse.ArgumentParser(prog="ahandoff-ctl logs")
+    p.add_argument("-n", "--lines", type=int, default=50, help="Number of tail lines to show")
+    args = p.parse_args(argv)
+    n = max(1, int(args.lines))
+
+    factory_dir = check_factory_no_symlinks(repo_root)
+    log_path = os.path.join(factory_dir, "factory.log")
+    if not os.path.exists(log_path):
+        sys.stdout.write("(no factory.log yet)\n")
+        return 0
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(log_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SymlinkSecurityError(f"refusing symlinked factory.log: {log_path}") from exc
+        die(f"cannot open {log_path}: {exc}")
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            all_lines = fh.readlines()
+    except OSError as exc:
+        die(f"cannot read {log_path}: {exc}")
+
+    sys.stdout.write("".join(all_lines[-n:]))
+    return 0
+
+
+def cmd_web(argv: List[str]) -> int:
+    real_dir = pathlib.Path(__file__).resolve().parent
+    invoked_dir = pathlib.Path(os.path.abspath(sys.argv[0])).parent
+    candidates = [
+        real_dir.parent.parent / "junkd" / "bin" / "junkd-web",
+        invoked_dir / "junkd-web",
+    ]
+    which_web = shutil.which("junkd-web")
+    if which_web:
+        candidates.append(pathlib.Path(which_web))
+
+    for cand in candidates:
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            os.execv(str(cand), [str(cand), "--tab", "handoff"] + argv)
+
+    die("junkd-web is not installed yet; use 'ahandoff-ctl status' in the terminal")
+
+
+def extract_global_repo(argv: List[str]) -> Tuple[str, List[str]]:
+    repo = ""
+    rest: List[str] = []
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--repo":
+            if idx + 1 >= len(argv):
+                die("--repo requires a directory path", 2)
+            repo = argv[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--repo="):
+            repo = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        rest.append(tok)
+        idx += 1
+    return repo, rest
+
+
+def print_help() -> None:
+    sys.stdout.write(
+        """Usage: ahandoff-ctl [--repo <dir>] <subcommand> [options]
+
+Subcommands:
+  start [prompt] [--threshold <val>] [--foreground]   Start detached 24/7 factory supervisor
+  status [--json]                                     Show factory state, tokens, worker ID, and log path
+  answer "<text>"                                     Answer a pending worker question (WAITING_HUMAN)
+  pause                                               Pause active factory supervisor
+  resume [prompt]                                     Resume paused or stopped factory session
+  stop | off                                          Stop factory supervisor cleanly
+  threshold <val>                                     Set context rotation threshold (e.g. 300k or 250000)
+  logs [-n <lines>]                                   Tail .orch/factory/factory.log (default: 50 lines)
+  web                                                 Open Handoff / 24/7 Factory tab in junkd-web
+"""
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    repo_arg, rest = extract_global_repo(raw)
+
+    if not rest:
+        subcmd = "status"
+        sub_argv: List[str] = []
+    else:
+        subcmd = rest[0]
+        sub_argv = rest[1:]
+
+    if subcmd in ("-h", "--help", "help"):
+        print_help()
+        return 0
+
+    if subcmd == "web":
+        return cmd_web(sub_argv)
+
+    repo_root = find_repo_root(repo_arg)
+    try:
+        if subcmd == "start":
+            return cmd_start(repo_root, sub_argv)
+        if subcmd == "status":
+            return cmd_status(repo_root, sub_argv)
+        if subcmd == "answer":
+            return cmd_answer(repo_root, sub_argv)
+        if subcmd == "pause":
+            return cmd_pause(repo_root, sub_argv)
+        if subcmd == "resume":
+            return cmd_resume(repo_root, sub_argv)
+        if subcmd in ("stop", "off"):
+            return cmd_stop(repo_root, sub_argv)
+        if subcmd == "threshold":
+            return cmd_threshold(repo_root, sub_argv)
+        if subcmd == "logs":
+            return cmd_logs(repo_root, sub_argv)
+    except SymlinkSecurityError as exc:
+        die(str(exc), 2)
+
+    die(f"unknown subcommand {subcmd!r} (expected start, status, answer, pause, resume, stop, off, threshold, logs, or web)", 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

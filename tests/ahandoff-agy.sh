@@ -1,0 +1,631 @@
+#!/usr/bin/env bash
+# End-to-end sandbox tests for the Antigravity CLI (agy) 24/7 factory supervisor
+# (ahandoff-run + ahandoff-ctl) over a deterministic Python mock `agy` binary:
+#   1. Physical executables, relative symlinks in skills/junkd/bin/, SKILL.md invariants
+#   2. Environment scrubbing (ANTIGRAVITY_* stripped, JUNKD_FACTORY_WORKER=1 set) & non-JSON warning tolerance
+#   3. Transition 1a & 1b: >=300k context threshold (stream-json & transcript.jsonl) -> /handoff -> fresh 0k /handon <id>
+#   4. Transition 2: 5h quota / rate-limit sleep (reset_in_seconds + buffer) -> --resume <same_worker_id>
+#   5. Transition 3a & 3b: WAITING_HUMAN answered via `ahandoff-ctl answer` AND unattended night-mode timeout auto-block
+#   6. Transition 4a & 4b: Stall process-group kill -> 3 retries -> CIRCUIT_OPEN, plus retry_count reset on recovery
+#   7. Detached cockpit lifecycle: ahandoff-ctl start, status (--json), threshold, pause, resume, logs, stop/off
+#   8. Strict symlink rejection on .orch, .orch/factory, state.json, inbox.json, runner.pid, factory.log
+# Bash 3.2 / BSD portable.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+base_tmp="${TMPDIR:-/tmp}"
+base_tmp="${base_tmp%/}"
+[ -n "$base_tmp" ] || base_tmp="/tmp"
+mkdir -p "$base_tmp"
+tmp_raw=$(mktemp -d "$base_tmp/ahandoff-agy-$$.XXXXXX")
+tmp=$(cd "$tmp_raw" && pwd -P)
+
+cleanup() {
+    # Stop any detached supervisors that might still be alive under $tmp
+    if [ -d "$tmp" ]; then
+        while IFS= read -r pidf; do
+            [ -f "$pidf" ] && [ ! -L "$pidf" ] || continue
+            p=$(cat "$pidf" 2>/dev/null | tr -d '[:space:]') || p=""
+            if [ -n "$p" ]; then
+                kill -TERM "$p" 2>/dev/null || true
+            fi
+        done < <(find "$tmp" -name 'runner.pid' 2>/dev/null || true)
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+pass_n=0
+fail() { echo "ahandoff-agy tests: FAIL: $*" >&2; exit 1; }
+ok() { pass_n=$((pass_n + 1)); }
+
+run_bin="$root/plugins/junkd/skills/ahandoff/bin/ahandoff-run"
+ctl_bin="$root/plugins/junkd/skills/ahandoff/bin/ahandoff-ctl"
+link_run="$root/plugins/junkd/skills/junkd/bin/ahandoff-run"
+link_ctl="$root/plugins/junkd/skills/junkd/bin/ahandoff-ctl"
+root_run="$root/plugins/junkd/bin/ahandoff-run"
+root_ctl="$root/plugins/junkd/bin/ahandoff-ctl"
+skill_md="$root/plugins/junkd/skills/ahandoff/SKILL.md"
+
+# ---------------------------------------------------------------- 1. Layout, Symlinks & SKILL.md Invariants
+[ -f "$run_bin" ] && [ ! -L "$run_bin" ] && [ -x "$run_bin" ] || fail "ahandoff-run is missing or not a real executable"
+[ -f "$ctl_bin" ] && [ ! -L "$ctl_bin" ] && [ -x "$ctl_bin" ] || fail "ahandoff-ctl is missing or not a real executable"
+head -1 "$run_bin" | rg -qxF '#!/usr/bin/env python3' || fail "ahandoff-run shebang must be #!/usr/bin/env python3"
+head -1 "$ctl_bin" | rg -qxF '#!/usr/bin/env python3' || fail "ahandoff-ctl shebang must be #!/usr/bin/env python3"
+
+[ -L "$link_run" ] && [ "$(readlink "$link_run")" = "../../ahandoff/bin/ahandoff-run" ] ||
+    fail "skills/junkd/bin/ahandoff-run is not a relative symlink to ../../ahandoff/bin/ahandoff-run"
+[ -L "$link_ctl" ] && [ "$(readlink "$link_ctl")" = "../../ahandoff/bin/ahandoff-ctl" ] ||
+    fail "skills/junkd/bin/ahandoff-ctl is not a relative symlink to ../../ahandoff/bin/ahandoff-ctl"
+[ "$root_run" -ef "$run_bin" ] || fail "plugins/junkd/bin/ahandoff-run does not resolve to ahandoff-run"
+[ "$root_ctl" -ef "$ctl_bin" ] || fail "plugins/junkd/bin/ahandoff-ctl does not resolve to ahandoff-ctl"
+
+if rg -q '\.\./' "$skill_md"; then
+    fail "skills/ahandoff/SKILL.md contains forbidden ../"
+fi
+rg -q '^## Antigravity CLI$' "$skill_md" || fail "SKILL.md missing '## Antigravity CLI'"
+for h in 'Claude Code' 'Codex' 'Kimi Code' 'OpenCode' 'Antigravity CLI'; do
+    rg -qF "$h" "$skill_md" || fail "SKILL.md does not name $h"
+done
+other_ln=$(rg -n -m1 '^- Codex, Kimi Code, OpenCode or any other host' "$skill_md" | cut -d: -f1)
+claude_ln=$(rg -n -m1 '^- Claude Code' "$skill_md" | cut -d: -f1)
+[ -n "$other_ln" ] && [ -n "$claude_ln" ] && [ "$other_ln" -lt "$claude_ln" ] ||
+    fail "SKILL.md does not place the non-Claude bullet before the Claude Code bullet"
+while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    [ -e "$root/plugins/junkd/skills/ahandoff/$ref" ] || fail "unresolved skill-local ref $ref in SKILL.md"
+done < <(rg -o -e '\./(bin/[a-z-]+(\.sh)?|commands/[a-z-]+\.md|roles/|[a-z-]+\.sh)' "$skill_md" | sort -u)
+ok
+
+# ---------------------------------------------------------------- 2. Mock `agy` Binary Setup
+fake_home="$tmp/home with space"
+app_dir="$tmp/agy app dir"
+jd_data="$app_dir/junk-drawer"
+mock_agy="$tmp/bin with space/mock-agy"
+mkdir -p "$fake_home" "$app_dir/brain" "$jd_data/handoffs" "${mock_agy%/*}"
+
+cat > "$mock_agy" <<'PY'
+#!/usr/bin/env python3
+"""Deterministic scenario-driven mock `agy` CLI for sandbox factory tests."""
+import json
+import os
+import subprocess
+import sys
+import time
+
+log_file = os.environ["MOCK_AGY_CALLS"]
+scenario = os.environ["MOCK_SCENARIO"]
+app_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "")
+jd_data = os.environ.get("JD_DATA", "")
+
+# Verify stdin is closed / DEVNULL (non-blocking empty read)
+stdin_data = sys.stdin.read()
+
+# Count call index (1-based)
+calls = []
+if os.path.exists(log_file):
+    with open(log_file, "r", encoding="utf-8") as fh:
+        for ln in fh:
+            if ln.strip():
+                calls.append(json.loads(ln))
+call_idx = len(calls) + 1
+
+argv = sys.argv[1:]
+resume_id = ""
+if "--resume" in argv:
+    r_i = argv.index("--resume")
+    if r_i + 1 < len(argv):
+        resume_id = argv[r_i + 1]
+
+prompt = ""
+if "-p" in argv:
+    p_i = argv.index("-p")
+    if p_i + 1 < len(argv):
+        prompt = argv[p_i + 1]
+
+rec = {
+    "call": call_idx,
+    "argv": argv,
+    "resume_id": resume_id,
+    "prompt": prompt,
+    "p_is_last": len(argv) >= 2 and argv[-2] == "-p",
+    "stdin_empty": stdin_data == "",
+    "env": {
+        "ANTIGRAVITY_CONVERSATION_ID": os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
+        "ANTIGRAVITY_TRAJECTORY_ID": os.environ.get("ANTIGRAVITY_TRAJECTORY_ID"),
+        "ANTIGRAVITY_AGENT": os.environ.get("ANTIGRAVITY_AGENT"),
+        "ANTIGRAVITY_SOURCE_METADATA": os.environ.get("ANTIGRAVITY_SOURCE_METADATA"),
+        "JUNKD_FACTORY_WORKER": os.environ.get("JUNKD_FACTORY_WORKER"),
+    },
+}
+with open(log_file, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(rec) + "\n")
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def emit_turn(cid, response, inp=12000, cread=3000, out=50, status="SUCCESS", error="", extra_res=None, ask_q=None):
+    # Deliberate non-JSON warning line before JSON to verify parser resilience
+    sys.stdout.write("warning: --mode auto is experimental in headless mode\n")
+    sys.stdout.flush()
+    emit({"event": "init", "conversation_id": cid, "init": {"model": "gemini-2.5-pro", "cwd": os.getcwd(), "permission_mode": "auto"}})
+    emit({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 0, "state": "DONE", "step_type": "user_input"}})
+    if ask_q:
+        emit({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": cid,
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "ask_question",
+                "tool_name": "ask_question",
+                "questions": [{"question": ask_q, "options": ["PostgreSQL 16", "SQLite"]}],
+            },
+        })
+    emit({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": cid,
+            "step_index": 2,
+            "state": "DONE",
+            "step_type": "agent_response",
+            "text_delta": response,
+            "duration_seconds": 0.05,
+            "usage": {"input_tokens": inp, "output_tokens": out, "thinking_tokens": 0, "cache_read_tokens": cread, "total_tokens": inp + cread + out},
+        },
+    })
+    res_body = {
+        "conversation_id": cid,
+        "status": status,
+        "response": response,
+        "duration_seconds": 0.06,
+        "num_turns": 1,
+        "usage": {"input_tokens": inp, "output_tokens": out, "thinking_tokens": 0, "cache_read_tokens": cread, "total_tokens": inp + cread + out},
+    }
+    if error:
+        res_body["error"] = error
+        res_body["finished_reason"] = "error"
+    if extra_res:
+        res_body.update(extra_res)
+    emit({"event": "result", "result": res_body})
+
+
+if scenario == "rotate_300k":
+    if call_idx == 1:
+        # Fresh worker hits 305k >= 300k without writing handoff yet
+        emit_turn("conv-w1-aaaa", "Completed wave 1, context is large.\n", inp=60000, cread=245000)
+    elif call_idx == 2:
+        # Resumed conv-w1-aaaa writes handoff to $JD_DATA/handoffs/
+        assert resume_id == "conv-w1-aaaa", f"expected resume conv-w1-aaaa, got {resume_id}"
+        ho_path = os.path.join(jd_data, "handoffs", "2026-11-28T03-15_a1b2c3d4.md")
+        os.makedirs(os.path.dirname(ho_path), exist_ok=True)
+        with open(ho_path, "w", encoding="utf-8") as hf:
+            hf.write("# Wave 1 Handoff\nNext: finish wave 2\n")
+        emit_turn("conv-w1-aaaa", "saved - id a1b2c3d4\n", inp=62000, cread=248000)
+    elif call_idx == 3:
+        # Fresh worker #2 (NO --resume!) receives /handon a1b2c3d4 and finishes
+        assert resume_id == "", f"expected fresh worker without --resume, got {resume_id}"
+        assert "/handon a1b2c3d4" in prompt, f"missing /handon a1b2c3d4 in prompt: {prompt}"
+        emit_turn("conv-w2-bbbb", "Loaded handoff a1b2c3d4 and finished!\nBACKLOG: DRAINED\n", inp=12000, cread=3000)
+    else:
+        sys.exit(2)
+
+elif scenario == "rotate_transcript_midturn":
+    if call_idx == 1:
+        # Stream reports only 10k, but transcript.jsonl has 315k AND worker wrote <repo>/handoffs/*.md mid-turn
+        cid = "conv-tx1-1111"
+        tx_dir = os.path.join(app_dir, "brain", cid, ".system_generated", "logs")
+        os.makedirs(tx_dir, exist_ok=True)
+        with open(os.path.join(tx_dir, "transcript.jsonl"), "w", encoding="utf-8") as tf:
+            tf.write(json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "input_tokens": 55000,
+                "cache_read_tokens": 260000,
+                "output_tokens": 400,
+            }) + "\n")
+        repo_ho = os.path.join(os.getcwd(), "handoffs", "2026-11-28_f00dbabe.md")
+        os.makedirs(os.path.dirname(repo_ho), exist_ok=True)
+        with open(repo_ho, "w", encoding="utf-8") as hf:
+            hf.write("# Repo Handoff\n")
+        emit_turn(cid, "Wrote mid-turn handoff f00dbabe.\n", inp=8000, cread=2000)
+    elif call_idx == 2:
+        assert resume_id == "", f"expected fresh worker, got {resume_id}"
+        assert "/handon f00dbabe" in prompt, f"missing /handon f00dbabe: {prompt}"
+        emit_turn("conv-tx2-2222", "All remaining tasks blocked.\nBACKLOG: BLOCKED\n", inp=9000, cread=1000)
+    else:
+        sys.exit(2)
+
+elif scenario == "quota_5h":
+    if call_idx == 1:
+        emit_turn(
+            "conv-quota-7777",
+            "",
+            inp=40000,
+            cread=80000,
+            status="ERROR",
+            error="RESOURCE_EXHAUSTED: 429 5h rate limit reached, reset_in_seconds: 0.4",
+        )
+        sys.exit(1)
+    elif call_idx == 2:
+        assert resume_id == "conv-quota-7777", f"expected same session conv-quota-7777, got {resume_id}"
+        emit_turn("conv-quota-7777", "Resumed after quota window!\nBACKLOG: DRAINED\n", inp=42000, cread=80000)
+    else:
+        sys.exit(2)
+
+elif scenario == "question_answer":
+    if call_idx == 1:
+        emit_turn(
+            "conv-human-3333",
+            "I need clarification before running migrations.",
+            ask_q="Which database should we use for session storage?",
+        )
+    elif call_idx == 2:
+        assert resume_id == "conv-human-3333", f"expected conv-human-3333, got {resume_id}"
+        assert "PostgreSQL 16" in prompt, f"answer missing from resume prompt: {prompt}"
+        emit_turn("conv-human-3333", "Configured PostgreSQL 16.\nBACKLOG: DRAINED\n")
+    else:
+        sys.exit(2)
+
+elif scenario == "question_night_timeout":
+    if call_idx == 1:
+        emit_turn(
+            "conv-night-4444",
+            "Task T-9 has two conflicting schemas.\nShould we drop the legacy_users column?",
+        )
+    elif call_idx == 2:
+        assert resume_id == "conv-night-4444", f"expected conv-night-4444, got {resume_id}"
+        assert "blocked" in prompt.lower(), f"expected blocked instruction in prompt: {prompt}"
+        emit_turn("conv-night-4444", "Marked T-9 blocked and finished T-10.\nBACKLOG: DRAINED\n")
+    else:
+        sys.exit(2)
+
+elif scenario == "stall_circuit":
+    cid = resume_id or "conv-stall-5555"
+    emit({"event": "init", "conversation_id": cid, "init": {"model": "gemini-2.5-pro", "cwd": os.getcwd()}})
+    child_pid_file = os.environ.get("MOCK_STALL_CHILD_PIDS", "")
+    sub = subprocess.Popen(["sleep", "30"])
+    if child_pid_file:
+        with open(child_pid_file, "a", encoding="utf-8") as pf:
+            pf.write(f"{sub.pid}\n")
+    time.sleep(30)
+
+elif scenario == "crash_recover_reset":
+    if call_idx == 1:
+        emit({"event": "init", "conversation_id": "conv-rec-6666", "init": {"model": "gemini-2.5-pro"}})
+        sys.stderr.write("fatal: transient network reset\n")
+        sys.exit(1)
+    elif call_idx == 2:
+        assert resume_id == "conv-rec-6666", f"expected resume conv-rec-6666, got {resume_id}"
+        emit_turn("conv-rec-6666", "Recovered cleanly!\nBACKLOG: DRAINED\n")
+    else:
+        sys.exit(2)
+
+elif scenario == "daemon_cockpit":
+    cid = resume_id or "conv-daemon-8888"
+    emit({"event": "init", "conversation_id": cid, "init": {"model": "gemini-2.5-pro"}})
+    # Stay active briefly so cockpit tests can exercise threshold/pause/resume/stop live
+    time.sleep(8)
+    emit_turn(cid, "BACKLOG: DRAINED\n")
+PY
+chmod +x "$mock_agy"
+
+# Deliberately pollute caller environment with cockpit ANTIGRAVITY_* vars to prove scrubbing!
+dirty_env=(
+    env
+    -u CLAUDECODE -u CLAUDE_CONFIG_DIR -u CODEX_HOME -u KIMI_CODE_HOME -u OPENCODE
+    HOME="$fake_home"
+    ANTIGRAVITY_APP_DATA_DIR="$app_dir"
+    JD_DATA="$jd_data"
+    ANTIGRAVITY_CONVERSATION_ID="cockpit-tui-id-do-not-leak"
+    ANTIGRAVITY_TRAJECTORY_ID="cockpit-traj-do-not-leak"
+    ANTIGRAVITY_AGENT="1"
+    ANTIGRAVITY_SOURCE_METADATA="cockpit-meta-do-not-leak"
+    AHANDOFF_AGY_BIN="$mock_agy"
+)
+
+new_repo() {
+    local r="$tmp/$1"
+    mkdir -p "$r/.orch/tasks"
+    git -C "$r" init -q
+    printf '%s\n' "$r"
+}
+
+# ---------------------------------------------------------------- 3. Transition 1a & 1b: 300k Rotation + Env Scrubbing
+repo1=$(new_repo "repo 1 rotate")
+calls1="$tmp/calls1.jsonl"
+: > "$calls1"
+
+"${dirty_env[@]}" MOCK_SCENARIO="rotate_300k" MOCK_AGY_CALLS="$calls1" \
+    "$run_bin" --repo "$repo1" --foreground --poll-interval 0.05 --prompt "/orch all"
+
+[ ! -e "$repo1/.orch/factory/runner.pid" ] || fail "runner.pid was not cleaned after DRAINED"
+jq -e '
+    .phase == "DRAINED" and
+    .handoff_count == 1 and
+    .last_handoff_id == "a1b2c3d4" and
+    .worker_conversation_id == "conv-w2-bbbb" and
+    .worker_pid == 0 and
+    .threshold == 300000 and
+    .retry_count == 0
+' "$repo1/.orch/factory/state.json" >/dev/null ||
+    fail "unexpected state.json after 300k rotation: $(cat "$repo1/.orch/factory/state.json")"
+
+[ "$(wc -l < "$calls1" | tr -d ' ')" = "3" ] || fail "expected 3 agy invocations for rotate_300k"
+# Verify env scrubbing, stdin=DEVNULL, and -p last on every single worker spawn!
+jq -s -e '
+    all(.[];
+        .p_is_last == true and
+        .stdin_empty == true and
+        .env.ANTIGRAVITY_CONVERSATION_ID == null and
+        .env.ANTIGRAVITY_TRAJECTORY_ID == null and
+        .env.ANTIGRAVITY_AGENT == null and
+        .env.ANTIGRAVITY_SOURCE_METADATA == null and
+        .env.JUNKD_FACTORY_WORKER == "1"
+    ) and
+    .[0].resume_id == "" and
+    .[1].resume_id == "conv-w1-aaaa" and
+    .[2].resume_id == "" and
+    (.[2].prompt | startswith("/handon a1b2c3d4"))
+' "$calls1" >/dev/null || fail "worker calls failed env-scrubbing or rotation assertions: $(cat "$calls1")"
+
+rg -q '\[HANDOFF_DUE\]' "$repo1/.orch/factory/factory.log" || fail "factory.log missing [HANDOFF_DUE]"
+rg -q '\[ROTATING\]' "$repo1/.orch/factory/factory.log" || fail "factory.log missing [ROTATING]"
+rg -q '\[DRAINED\]' "$repo1/.orch/factory/factory.log" || fail "factory.log missing [DRAINED]"
+ok
+
+# 1b. Transcript-driven >= 300k + mid-turn workspace handoffs/<date>_<id>.md + BACKLOG: BLOCKED -> DRAINED
+repo1b=$(new_repo "repo 1b tx")
+calls1b="$tmp/calls1b.jsonl"
+: > "$calls1b"
+
+"${dirty_env[@]}" MOCK_SCENARIO="rotate_transcript_midturn" MOCK_AGY_CALLS="$calls1b" \
+    "$run_bin" --repo "$repo1b" --foreground --poll-interval 0.05 --prompt "/orch all"
+
+[ "$(wc -l < "$calls1b" | tr -d ' ')" = "2" ] || fail "expected 2 calls when handoff already written mid-turn"
+jq -e '
+    .phase == "DRAINED" and
+    .handoff_count == 1 and
+    .last_handoff_id == "f00dbabe" and
+    .worker_conversation_id == "conv-tx2-2222" and
+    (.last_message | contains("BACKLOG: BLOCKED"))
+' "$repo1b/.orch/factory/state.json" >/dev/null ||
+    fail "unexpected state.json in 1b: $(cat "$repo1b/.orch/factory/state.json")"
+ok
+
+# ---------------------------------------------------------------- 4. Transition 2: 5h Quota Sleep & Same-Worker Resume
+repo2=$(new_repo "repo 2 quota")
+calls2="$tmp/calls2.jsonl"
+: > "$calls2"
+
+"${dirty_env[@]}" MOCK_SCENARIO="quota_5h" MOCK_AGY_CALLS="$calls2" \
+    "$run_bin" --repo "$repo2" --foreground --poll-interval 0.05 --quota-buffer-sec 0.2 --prompt "/orch all" &
+sup_q_pid=$!
+
+saw_waiting_quota=0
+for _ in $(seq 80); do
+    if [ -f "$repo2/.orch/factory/state.json" ]; then
+        ph=$(jq -r '.phase // ""' "$repo2/.orch/factory/state.json" 2>/dev/null) || ph=""
+        ra=$(jq -r '.resume_at // ""' "$repo2/.orch/factory/state.json" 2>/dev/null) || ra=""
+        if [ "$ph" = "WAITING_QUOTA" ] && [ -n "$ra" ]; then
+            saw_waiting_quota=1
+            break
+        fi
+    fi
+    sleep 0.03
+done
+wait "$sup_q_pid"
+[ "$saw_waiting_quota" = "1" ] || fail "did not observe WAITING_QUOTA with non-empty resume_at"
+
+jq -e '
+    .phase == "DRAINED" and
+    .handoff_count == 0 and
+    .worker_conversation_id == "conv-quota-7777" and
+    .resume_at == ""
+' "$repo2/.orch/factory/state.json" >/dev/null ||
+    fail "unexpected state after quota resume: $(cat "$repo2/.orch/factory/state.json")"
+jq -s -e 'length == 2 and .[0].resume_id == "" and .[1].resume_id == "conv-quota-7777"' "$calls2" >/dev/null ||
+    fail "quota resume did not reuse conv-quota-7777: $(cat "$calls2")"
+ok
+
+# ---------------------------------------------------------------- 5. Transition 3a & 3b: WAITING_HUMAN (Answer & Night Timeout)
+repo3a=$(new_repo "repo 3a answer")
+calls3a="$tmp/calls3a.jsonl"
+: > "$calls3a"
+
+"${dirty_env[@]}" MOCK_SCENARIO="question_answer" MOCK_AGY_CALLS="$calls3a" \
+    "$run_bin" --repo "$repo3a" --foreground --poll-interval 0.05 --question-timeout-sec 10 --prompt "/orch all" &
+sup_h_pid=$!
+
+answered=0
+for _ in $(seq 100); do
+    if [ -f "$repo3a/.orch/factory/state.json" ]; then
+        ph=$(jq -r '.phase // ""' "$repo3a/.orch/factory/state.json" 2>/dev/null) || ph=""
+        if [ "$ph" = "WAITING_HUMAN" ]; then
+            jq -e '(.question | contains("Which database")) and (.question_deadline_at != "")' \
+                "$repo3a/.orch/factory/state.json" >/dev/null ||
+                fail "WAITING_HUMAN state missing question or deadline"
+            "${dirty_env[@]}" "$ctl_bin" --repo "$repo3a" answer "Use PostgreSQL 16" >/dev/null
+            answered=1
+            break
+        fi
+    fi
+    sleep 0.03
+done
+wait "$sup_h_pid"
+[ "$answered" = "1" ] || fail "never entered WAITING_HUMAN to accept answer"
+jq -e '.phase == "DRAINED" and .question == null and .question_deadline_at == ""' \
+    "$repo3a/.orch/factory/state.json" >/dev/null || fail "question fields not cleared after answer"
+ok
+
+# 3b. Unattended night mode: question timeout -> auto-instructs worker to mark task blocked and continue
+repo3b=$(new_repo "repo 3b night")
+calls3b="$tmp/calls3b.jsonl"
+: > "$calls3b"
+
+"${dirty_env[@]}" MOCK_SCENARIO="question_night_timeout" MOCK_AGY_CALLS="$calls3b" \
+    "$run_bin" --repo "$repo3b" --foreground --poll-interval 0.05 --question-timeout-sec 0.35 --prompt "/orch all"
+
+jq -e '.phase == "DRAINED" and .worker_conversation_id == "conv-night-4444"' \
+    "$repo3b/.orch/factory/state.json" >/dev/null || fail "night timeout run did not drain"
+jq -s -e 'length == 2 and .[1].resume_id == "conv-night-4444" and (.[1].prompt | contains("blocked"))' \
+    "$calls3b" >/dev/null || fail "night timeout did not resume with blocked instruction: $(cat "$calls3b")"
+rg -q '\[WAITING_HUMAN\]' "$repo3b/.orch/factory/factory.log" || fail "factory.log missing [WAITING_HUMAN]"
+ok
+
+# ---------------------------------------------------------------- 6. Transition 4a & 4b: Stall Process-Group Kill, 3 Retries -> CIRCUIT_OPEN, Recovery Reset
+repo4a=$(new_repo "repo 4a stall")
+calls4a="$tmp/calls4a.jsonl"
+child_pids="$tmp/stall_children.txt"
+: > "$calls4a"
+: > "$child_pids"
+
+set +e
+"${dirty_env[@]}" MOCK_SCENARIO="stall_circuit" MOCK_AGY_CALLS="$calls4a" MOCK_STALL_CHILD_PIDS="$child_pids" \
+    "$run_bin" --repo "$repo4a" --foreground --poll-interval 0.05 --stall-timeout-sec 0.25 --circuit-retries 3 --prompt "/orch all"
+rc_stall=$?
+set -e
+[ "$rc_stall" -ne 0 ] || fail "expected non-zero exit when CIRCUIT_OPEN trips"
+[ ! -e "$repo4a/.orch/factory/runner.pid" ] || fail "runner.pid left behind on CIRCUIT_OPEN"
+[ "$(wc -l < "$calls4a" | tr -d ' ')" = "4" ] || fail "expected 1 initial + 3 retries = 4 spawns before CIRCUIT_OPEN"
+jq -e '.phase == "CIRCUIT_OPEN" and .retry_count == 4 and .circuit_retries == 3 and .worker_pid == 0' \
+    "$repo4a/.orch/factory/state.json" >/dev/null ||
+    fail "unexpected CIRCUIT_OPEN state: $(cat "$repo4a/.orch/factory/state.json")"
+jq -s -e '.[0].resume_id == "" and .[1].resume_id == "conv-stall-5555" and .[2].resume_id == "conv-stall-5555" and .[3].resume_id == "conv-stall-5555"' \
+    "$calls4a" >/dev/null || fail "stall retries did not pass --resume conv-stall-5555"
+
+# Verify worker process-group kill left zero grandchild `sleep 30` processes alive!
+sleep 0.1
+while IFS= read -r cpid; do
+    [ -n "$cpid" ] || continue
+    if kill -0 "$cpid" 2>/dev/null; then
+        kill -9 "$cpid" 2>/dev/null || true
+        fail "worker process group kill leaked grandchild pid $cpid"
+    fi
+done < "$child_pids"
+rg -q '\[RECOVERING\]' "$repo4a/.orch/factory/factory.log" || fail "factory.log missing [RECOVERING]"
+rg -q '\[CIRCUIT_OPEN\]' "$repo4a/.orch/factory/factory.log" || fail "factory.log missing [CIRCUIT_OPEN]"
+ok
+
+# 4b. Transient crash recovers and resets retry_count = 0
+repo4b=$(new_repo "repo 4b recover")
+calls4b="$tmp/calls4b.jsonl"
+: > "$calls4b"
+
+"${dirty_env[@]}" MOCK_SCENARIO="crash_recover_reset" MOCK_AGY_CALLS="$calls4b" \
+    "$run_bin" --repo "$repo4b" --foreground --poll-interval 0.05 --circuit-retries 3 --prompt "/orch all"
+
+jq -e '.phase == "DRAINED" and .retry_count == 0 and .worker_conversation_id == "conv-rec-6666"' \
+    "$repo4b/.orch/factory/state.json" >/dev/null || fail "retry_count was not reset after healthy recovery"
+ok
+
+# ---------------------------------------------------------------- 7. Detached Cockpit Lifecycle (`ahandoff-ctl`)
+repo5=$(new_repo "repo 5 cockpit")
+calls5="$tmp/calls5.jsonl"
+: > "$calls5"
+
+start_out=$("${dirty_env[@]}" MOCK_SCENARIO="daemon_cockpit" MOCK_AGY_CALLS="$calls5" \
+    "$root_ctl" --repo "$repo5" start "Run wave 5" --poll-interval 0.05)
+rg -qF 'ahandoff started' <<<"$start_out" || fail "unexpected start output: $start_out"
+[ -f "$repo5/.orch/factory/runner.pid" ] || fail "detached start did not write runner.pid"
+sup_pid=$(cat "$repo5/.orch/factory/runner.pid" | tr -d '[:space:]')
+kill -0 "$sup_pid" 2>/dev/null || fail "detached supervisor pid $sup_pid is not alive"
+
+# Wait briefly for worker init so worker_conversation_id is populated
+for _ in $(seq 80); do
+    wid=$(jq -r '.worker_conversation_id // ""' "$repo5/.orch/factory/state.json" 2>/dev/null) || wid=""
+    [ "$wid" = "conv-daemon-8888" ] && break
+    sleep 0.03
+done
+
+status_json=$("${dirty_env[@]}" "$root_ctl" --repo "$repo5" status --json)
+jq -e '.supervisor_alive == true and .phase == "RUNNING" and .worker_conversation_id == "conv-daemon-8888"' \
+    <<<"$status_json" >/dev/null || fail "status --json unexpected: $status_json"
+status_txt=$("${dirty_env[@]}" "$root_ctl" --repo "$repo5" status)
+rg -qF 'conv-daemon-8888' <<<"$status_txt" || fail "text status missing worker_conversation_id"
+
+# Live threshold update via inbox
+"${dirty_env[@]}" "$root_ctl" --repo "$repo5" threshold 250k >/dev/null
+jq -e '.threshold == 250000' "$repo5/.orch/factory/state.json" >/dev/null ||
+    fail "live threshold 250k did not update state.json"
+
+# Pause -> PAUSED -> Resume -> RUNNING
+"${dirty_env[@]}" "$root_ctl" --repo "$repo5" pause >/dev/null
+jq -e '.phase == "PAUSED" and .worker_pid == 0' "$repo5/.orch/factory/state.json" >/dev/null ||
+    fail "pause did not transition daemon to PAUSED: $(cat "$repo5/.orch/factory/state.json")"
+
+"${dirty_env[@]}" "$root_ctl" --repo "$repo5" resume >/dev/null
+jq -e '.phase == "RUNNING"' "$repo5/.orch/factory/state.json" >/dev/null ||
+    fail "resume did not transition daemon back to RUNNING"
+
+# Stop -> STOPPED, pid dead, runner.pid cleaned
+"${dirty_env[@]}" "$root_ctl" --repo "$repo5" stop >/dev/null
+[ ! -e "$repo5/.orch/factory/runner.pid" ] || fail "stop left runner.pid"
+! kill -0 "$sup_pid" 2>/dev/null || fail "supervisor pid $sup_pid still alive after stop"
+jq -e '.phase == "STOPPED" and .worker_pid == 0' "$repo5/.orch/factory/state.json" >/dev/null ||
+    fail "stop did not set phase STOPPED"
+
+# Manual takeover handback: `resume` when stopped relaunches detached supervisor with --resume-worker, then `off` stops it
+"${dirty_env[@]}" MOCK_SCENARIO="daemon_cockpit" MOCK_AGY_CALLS="$calls5" \
+    "$root_ctl" --repo "$repo5" resume --poll-interval 0.05 >/dev/null
+[ -f "$repo5/.orch/factory/runner.pid" ] || fail "resume from STOPPED did not relaunch daemon"
+"${dirty_env[@]}" "$root_ctl" --repo "$repo5" off >/dev/null
+[ ! -e "$repo5/.orch/factory/runner.pid" ] || fail "off alias did not clean runner.pid"
+
+logs_out=$("${dirty_env[@]}" "$root_ctl" --repo "$repo5" logs -n 5)
+[ -n "$logs_out" ] || fail "ahandoff-ctl logs returned empty output"
+
+# Verify `ahandoff-ctl web` delegates to sibling `junkd-web --tab handoff`
+mock_web_dir="$tmp/web_bin"
+mkdir -p "$mock_web_dir"
+cat > "$mock_web_dir/junkd-web" <<'SH'
+#!/usr/bin/env bash
+printf 'MOCK_JUNKD_WEB:%s\n' "$*"
+SH
+chmod +x "$mock_web_dir/junkd-web"
+web_out=$("${dirty_env[@]}" PATH="$mock_web_dir:$PATH" "$root_ctl" --repo "$repo5" web --port 0)
+[ "$web_out" = "MOCK_JUNKD_WEB:--tab handoff --port 0" ] || fail "unexpected web delegation: $web_out"
+ok
+
+# ---------------------------------------------------------------- 8. Symlink Rejection Security Checks
+victim="$tmp/victim.txt"
+printf 'SAFE_CONTENT\n' > "$victim"
+
+# 8a. Symlinked .orch directory
+repo_sym1="$tmp/repo_sym_orch"
+mkdir -p "$repo_sym1" "$tmp/ext_orch"
+ln -s "$tmp/ext_orch" "$repo_sym1/.orch"
+if "${dirty_env[@]}" "$ctl_bin" --repo "$repo_sym1" status >/dev/null 2>&1; then
+    fail "accepted symlinked .orch directory"
+fi
+if "${dirty_env[@]}" "$run_bin" --repo "$repo_sym1" --foreground >/dev/null 2>&1; then
+    fail "ahandoff-run accepted symlinked .orch directory"
+fi
+
+# 8b. Symlinked .orch/factory directory
+repo_sym2="$tmp/repo_sym_factory"
+mkdir -p "$repo_sym2/.orch" "$tmp/ext_factory"
+ln -s "$tmp/ext_factory" "$repo_sym2/.orch/factory"
+if "${dirty_env[@]}" "$ctl_bin" --repo "$repo_sym2" status >/dev/null 2>&1; then
+    fail "accepted symlinked .orch/factory directory"
+fi
+
+# 8c. Individual symlinked files inside .orch/factory/
+for fname in state.json inbox.json runner.pid factory.log; do
+    repo_symf="$tmp/repo_sym_$fname"
+    mkdir -p "$repo_symf/.orch/factory"
+    ln -s "$victim" "$repo_symf/.orch/factory/$fname"
+    if "${dirty_env[@]}" "$ctl_bin" --repo "$repo_symf" threshold 250k >/dev/null 2>&1; then
+        fail "ahandoff-ctl accepted symlinked $fname"
+    fi
+    if "${dirty_env[@]}" "$run_bin" --repo "$repo_symf" --foreground >/dev/null 2>&1; then
+        fail "ahandoff-run accepted symlinked $fname"
+    fi
+done
+[ "$(cat "$victim")" = "SAFE_CONTENT" ] || fail "symlink target victim file was modified!"
+ok
+
+echo "ahandoff-agy tests passed ($pass_n/10 checks)"
