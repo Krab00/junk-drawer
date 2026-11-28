@@ -290,4 +290,103 @@ out=$("${noh[@]}" CLAUDECODE=1 HOME="$tmp/home" CLAUDE_CODE_SESSION_ID="$sid" "$
 expect 0 5 0 "HOME/.claude without CLAUDE_CONFIG_DIR"
 rg -qF "$tmp/home/.claude/settings.json" <<<"$(line enabled)" || fail "HOME/.claude: the enabled line names $(line enabled)"
 
+# ---------------------------------------------------------------- Antigravity CLI (agy) diagnostics
+agy_home="$tmp/agy-home"
+agy_app="$agy_home/.gemini/antigravity-cli"
+agy_data="$agy_app/junk-drawer"
+agy_plugins="$agy_home/.gemini/config/plugins"
+agy_bin="$tmp/agy-stub"
+asid="a1b2c3d4-1111-4222-8333-abcdef012345"
+
+mkdir -p "$agy_bin"
+cat > "$agy_bin/agy" <<'SH'
+#!/usr/bin/env sh
+exit 0
+SH
+chmod 0755 "$agy_bin/agy"
+
+# Build real agy plugin bundle into $agy_plugins so doctor tests the true installed layout
+"${noh[@]}" HOME="$agy_home" AGY_PLUGINS_DIR="$agy_plugins" "$root/bin/agy-plugin.sh" --plugin junkd >/dev/null ||
+    fail "agy-plugin.sh build for doctor test failed"
+
+agy_world() {
+    rm -rf "$agy_app"
+    mkdir -p "$agy_data/orch/_agents/$asid"
+    printf '{\n  "core_output_style": "off",\n  "handoff_threshold": 300\n}\n' > "$agy_data/settings.json"
+    install -m 0755 "$plugin/skills/statusline/bin/statusline.sh" "$agy_data/statusline.sh"
+    cat > "$agy_app/settings.json" <<JSON
+{"statusLine": {"type": "command", "command": "$agy_data/statusline.sh", "stack_with_default": true}}
+JSON
+}
+
+run_agy() {
+    rc=0
+    out=$("${noh[@]}" PATH="$agy_bin:$PATH" HOME="$agy_home" ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
+        AGY_PLUGINS_DIR="$agy_plugins" ANTIGRAVITY_CONVERSATION_ID="$asid" "$@" "$doctor" --agy 2>&1) || rc=$?
+}
+
+# 1. Healthy agy world (via --agy, JD_HOST=agy, and ANTIGRAVITY_AGENT=1): 7 PASS lines, 0 FAIL, writes nothing
+agy_world
+agy_before=$(cd "$agy_home" && find . | LC_ALL=C sort)
+run_agy
+expect 0 7 0 "agy healthy world (--agy)"
+lines_are 7 "agy healthy world"
+for check in deps agy data plugin helpers statusline agents; do
+    rg -q "^PASS +$check " <<<"$out" || fail "agy healthy: missing PASS $check:
+$out"
+done
+[ "$(cd "$agy_home" && find . | LC_ALL=C sort)" = "$agy_before" ] || fail "agy doctor wrote or removed a file"
+
+# Also works via JD_HOST=agy and ANTIGRAVITY_AGENT=1 without --agy flag
+rc=0
+out=$("${noh[@]}" PATH="$agy_bin:$PATH" HOME="$agy_home" JD_HOST=agy ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
+    AGY_PLUGINS_DIR="$agy_plugins" ANTIGRAVITY_CONVERSATION_ID="$asid" "$doctor" 2>&1) || rc=$?
+expect 0 7 0 "agy healthy via JD_HOST=agy"
+
+rc=0
+out=$("${noh[@]}" PATH="$agy_bin:$PATH" HOME="$agy_home" ANTIGRAVITY_AGENT=1 ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
+    AGY_PLUGINS_DIR="$agy_plugins" ANTIGRAVITY_CONVERSATION_ID="$asid" "$doctor" 2>&1) || rc=$?
+expect 0 7 0 "agy healthy via ANTIGRAVITY_AGENT=1"
+
+# Claude/Codex signals still win over JD_HOST=agy when explicitly running under Codex
+rc=0
+out=$("${noh[@]}" CODEX_THREAD_ID=t99 JD_HOST=agy "$doctor" 2>&1) || rc=$?
+[ "$rc" = 0 ] && [ "$out" = "junkd-doctor: Claude Code only (this host is codex)" ] ||
+    fail "CODEX_THREAD_ID should win over JD_HOST=agy: $rc $out"
+
+# 2. Missing plugin bundle -> FAIL plugin naming repo checkout & bin/agy-plugin.sh
+agy_world
+rc=0
+out=$("${noh[@]}" PATH="$agy_bin:$PATH" HOME="$agy_home" ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
+    AGY_PLUGINS_DIR="$tmp/empty-plugins" ANTIGRAVITY_CONVERSATION_ID="$asid" "$doctor" --agy 2>&1) || rc=$?
+expect 1 6 1 "agy missing plugin bundle"
+rg -q '^FAIL +plugin .*agy-plugin\.sh' <<<"$out" || fail "agy missing plugin: expected agy-plugin.sh hint:
+$out"
+
+# 3. Corrupted settings.json & symlinked settings.json -> FAIL data
+agy_world
+printf '{broken json\n' > "$agy_data/settings.json"
+run_agy
+expect 1 6 1 "agy broken settings.json"
+rg -q '^FAIL +data ' <<<"$out" || fail "agy broken settings.json: expected FAIL data:
+$out"
+
+agy_world
+rm "$agy_data/settings.json"
+printf '{}' > "$tmp/outside-settings.json"
+ln -s "$tmp/outside-settings.json" "$agy_data/settings.json"
+run_agy
+expect 1 6 1 "agy symlinked settings.json"
+rg -q '^FAIL +data .*symlink' <<<"$out" || fail "agy symlinked settings.json: expected symlink refusal:
+$out"
+
+# 4. Unwired statusline & no subagent records -> INFO (exit 0, 5 PASS + 2 INFO)
+agy_world
+rm "$agy_app/settings.json"
+rm -rf "$agy_data/orch/_agents/$asid"
+run_agy ANTIGRAVITY_CONVERSATION_ID=
+expect 0 5 0 "agy optional statusline and no session id"
+rg -q '^INFO +statusline ' <<<"$out" || fail "agy unwired statusline should be INFO"
+rg -q '^INFO +agents ' <<<"$out" || fail "agy empty session id should be INFO"
+
 echo "doctor tests passed"

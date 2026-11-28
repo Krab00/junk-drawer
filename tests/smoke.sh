@@ -101,7 +101,7 @@ bash "$root/tests/ctx.sh" >/dev/null 2>&1 || { echo "tests/ctx.sh failed; run it
 bash "$root/tests/statusline.sh" >/dev/null 2>&1 || { echo "tests/statusline.sh failed; run it alone for the reason"; exit 1; }
 # Again with a TMPDIR that ends in `/`, as stock macOS sets it: no path a test derives may carry a `//`.
 mkdir -p "$tmp/slash"
-for t in ctx statusline doctor; do
+for t in ctx statusline doctor junkd-web; do
     TMPDIR="$tmp/slash/" bash "$root/tests/$t.sh" >/dev/null 2>&1 ||
         { echo "tests/$t.sh failed with TMPDIR ending in /; run it alone with TMPDIR=\$TMPDIR/ for the reason"; exit 1; }
 done
@@ -473,7 +473,7 @@ for r in task-egm task-elephant task-judge task-goldfish; do
 done
 # The helpers of ctx-limit, ctx-tokens and statusline: real executables in their skill, reached from the plugin root
 # through bin -> skills/junkd/bin -> ../../<skill>/bin (the hooks and /junkd's module call them there).
-for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi; do
+for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi task-draft:harness-agy orch:orch-agy-hook tools:junkd-tools; do
     skill=${pair%%:*} name=${pair#*:}
     real="$junkd/skills/$skill/bin/$name"
     [ -f "$real" ] && [ ! -L "$real" ] && [ -x "$real" ] || { echo "junkd: skills/$skill/bin/$name is not a real executable"; exit 1; }
@@ -681,6 +681,14 @@ done
 
 # The prompt-cache check: scripts/cache-check.sh over fixture transcripts in a temp project folder.
 bash "$root/tests/cache-check.sh" >/dev/null 2>&1 || { echo "tests/cache-check.sh failed; run it alone for the reason"; exit 1; }
+
+# Antigravity CLI (agy) package builder, lifecycle hooks, Duet web panel/tools, and optional 24/7 factory suite.
+bash "$root/tests/agy-plugin.sh" >/dev/null 2>&1 || { echo "tests/agy-plugin.sh failed; run it alone for the reason"; exit 1; }
+bash "$root/tests/orch-agy-hook.sh" >/dev/null 2>&1 || { echo "tests/orch-agy-hook.sh failed; run it alone for the reason"; exit 1; }
+bash "$root/tests/junkd-web.sh" >/dev/null 2>&1 || { echo "tests/junkd-web.sh failed; run it alone for the reason"; exit 1; }
+if [ -f "$root/tests/ahandoff-agy.sh" ]; then
+    bash "$root/tests/ahandoff-agy.sh" >/dev/null 2>&1 || { echo "tests/ahandoff-agy.sh failed; run it alone for the reason"; exit 1; }
+fi
 
 # Ported behaviour is written in junk-drawer's own words: the name of the code it was ported from appears in no file
 # of the repo (tracked or new; .git, the local plans and the orchestrator's store aside). The name is spelled here by

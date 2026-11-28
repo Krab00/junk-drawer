@@ -1,12 +1,53 @@
 # junk-drawer
 
-A multi-host marketplace of independently installable plugins for **Claude Code, Codex, and Kimi
+A multi-host marketplace of independently installable plugins for **Claude Code, Antigravity CLI (`agy`), Codex, and Kimi
 Code CLI** — plus a skills-only install path for **OpenCode** and other agents. It holds two plugins: **junkd**, one
-plugin with durable handoffs (an automatic context-limit continuation and 5h-rate-limit resume on Claude Code), a
-project-agnostic task orchestrator (*orch*) that delegates implementation and verification to subagents and gates
+plugin with durable handoffs (an automatic context-limit continuation and 5h-rate-limit resume on Claude Code and
+Antigravity CLI), a project-agnostic task orchestrator (*orch*) that delegates implementation and verification to subagents and gates
 acceptance criteria on real tool evidence, TL;DR summaries and terse mode, a context-size guard (*ctx-limit*) and
-reader (*ctx-tokens*), a colored Claude Code status line, and the `/junkd` frame over the marketplace; and
+reader (*ctx-tokens*), a colored status line for Claude Code and Antigravity CLI, and the `/junkd` frame and Duet UI over the marketplace; and
 **junk-drawer**, the marketplace's cheatsheet.
+
+## Install in Antigravity CLI (`agy`)
+
+Build and install the native Antigravity CLI packages (`junkd` and `junk-drawer`) from a local clone into
+`${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}`:
+
+```bash
+git clone https://github.com/Krab00/junk-drawer.git ~/src/junk-drawer
+~/src/junk-drawer/bin/agy-plugin.sh --validate
+# optional colored status line stacked beneath agy's default bar:
+~/src/junk-drawer/plugins/junkd/bin/statusline-setup --agy on
+# verify installation health:
+~/src/junk-drawer/plugins/junkd/bin/junkd-doctor --agy
+```
+
+`bin/agy-plugin.sh` builds dereferenced native bundles (`.antigravity-plugin/plugin.json`, root `hooks.json`, all
+sixteen skills across both plugins, and all 10 orchestrator roles converted into `agents/*.md` with `pro` / `flash` /
+`flash_lite` tiers and YAML array `tools: [...]` validated by `agy plugin validate --strict`).
+
+Antigravity CLI notes:
+
+- **All 16 skills** answer directly as `/<name>` (`/junkd`, `/handoff`, `/handon`, `/ahandoff`, `/orch`, `/orch-init`,
+  `/direction`, `/tldr`, `/ctx-limit`, `/ctx-tokens`, `/statusline`, `/tools`, `/explain`, `/dashboard`, `/task-draft`,
+  and `/junk-drawer`).
+- **Default `core_output_style: "off"`**: unlike Claude Code, Antigravity CLI leaves Simplified Technical English off by
+  default so non-English sessions are never forced into English prose; enable it anytime with
+  `junkd-cfg set core_output_style=ste` or `/junkd`.
+- **Duet UI (`/junkd` and `/tools`)**: `/junkd` opens a fast arrow-key menu in the TUI via `ask_question` + `junkd-cfg`
+  (works over SSH with no browser), while `/junkd web` (and `/tools web`, `/ahandoff web`) starts `junkd-web`, a
+  100% offline 6-tab localhost panel on `127.0.0.1` (`Junkd`, `Handoff / Fabryka 24/7`, `Orch`, `Statusline`, `Tools`,
+  `EGM models.json`). Over SSH or headless Linux, `junkd-web` never calls `open`/`xdg-open` and prints a ready-to-copy
+  `ssh -L <port>:127.0.0.1:<port> <user>@<host>` tunnel command.
+- **Full `/orch` runtime & 24/7 Factory (`ahandoff`)**: `orch-agy-hook` enforces main-loop `orchGuard` on `PreToolUse`
+  (blocking main-loop code edits, reviewer reuse, and `>400k` implementer resumes), injects `ORCHESTRATOR.md` and runs
+  the subagent prompt-cache check via zero-token `metadata.user_markdown` on `SessionStart`, watches subagents on
+  `PreInvocation`, and records subagent token usage on `Stop`. `ahandoff` runs a detached 24/7 supervisor
+  (`ahandoff-run`) over `agy -p --mode auto --output-format stream-json` with 300k context handoff rotation, 5h quota
+  sleep + `--resume`, question timeouts, and a 3-retry circuit breaker via `.orch/factory/{state,inbox}.json`.
+- **Isolated data root**: Antigravity CLI keeps all state under
+  `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/` (`settings.json`, `handoffs/`,
+  `egm/models.json`, `orch/_agents/`, `orch/dashboard/`), never touching `~/.claude/`.
 
 ## Install in Kimi Code CLI
 
@@ -131,6 +172,9 @@ task board and the agents' timeline; `bin/orch-status` writes a snapshot of it o
 line's wiring and `$.junkd` for other mods.
 
 - Claude Code: `/plugin install junkd@junk-drawer`, then `/reload-plugins`.
+- Antigravity CLI (`agy`): `bin/agy-plugin.sh --validate` installs `junkd` and `junk-drawer` into
+  `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}`; skills answer as `/<name>`, `statusline-setup --agy on` wires the
+  status line, `/junkd` drives the Duet UI (arrow menu or `/junkd web`), and `ahandoff` runs the 24/7 factory.
 - Codex: `codex plugin add junkd@junk-drawer`; the skills answer as `$handoff`, `$orch-init`, `$orch`, `$direction`,
   `$tldr`, `$ctx-limit`, `$ctx-tokens`, `$statusline`.
 - Kimi: `/plugins marketplace /abs/path/to/junk-drawer/kimi-marketplace.json` from a clone (see "Install in Kimi
@@ -141,9 +185,11 @@ line's wiring and `$.junkd` for other mods.
   their files there.
 
 The direction check answers as `/junkd:direction` on Claude Code, `$direction` on Codex, `/skill:direction` on Kimi
-Code and `/direction` on OpenCode: it scores the code against the spec files of `.orch/config.md`'s `specs:` key.
+Code and `/direction` on OpenCode and Antigravity CLI: it scores the code against the spec files of `.orch/config.md`'s `specs:` key.
 
-The mod parts (the pane, the auto handoff loop, the guard) and the status line are Claude Code only.
+The TSX in-process mod panes are Claude Code only; Antigravity CLI (`agy`) provides native hooks (`hooks.json` +
+`orch-agy-hook`), the detached `ahandoff` factory, `statusline-setup --agy`, and the Duet UI (`ask_question` arrow menu
+plus the 6-tab localhost `junkd-web` panel with automatic SSH tunnel fallback).
 
 `/junkd`, or a click on the `✚ junkd` segment under the prompt, opens a set of panes as tabs (junkd, handoff's,
 orch's, statusline's and tools') and closes them together: `×` or `q` in any pane of the set closes the whole set at once, while
@@ -256,7 +302,7 @@ Known limits of the skills-only install:
 | Plugin | What it does | Codex / Kimi entry point |
 |---|---|---|
 | `junk-drawer` | Runtime catalog of the marketplace | `$junk-drawer` / `/skill:junk-drawer` |
-| `junkd` | handoff (`/junkd:handoff`, `/junkd:handon`; `/junkd:ahandoff` continues past a context threshold and resumes after the 5h rate limit on Claude Code), orch (`/junkd:orch-init`, then `/junkd:orch`: implementation and independent verification through subagents; `/junkd:direction` scores the code against the spec files), tldr (`/junkd:tldr`: summarize on demand, optional persistent terse mode), ctx-limit (`/junkd:ctx-limit`: a context threshold hook that blocks, warns or runs a command), ctx-tokens (`/junkd:ctx-tokens`: context usage from Claude, Codex or Kimi transcripts), statusline (`/junkd:statusline`: the Claude Code status line with a switch per segment; Codex footer configuration; Kimi footer notes), and on Claude Code the `/junkd` frame: tabs for junkd, handoff, orch, statusline and tools, every plugin on/off, the setting groups, the commands | `$handoff`, `$orch-init`, `$orch`, `$direction`, `$tldr`, `$ctx-limit`, `$ctx-tokens`, `$statusline` / `/skill:<name>` |
+| `junkd` | handoff (`/junkd:handoff`, `/junkd:handon`; `/junkd:ahandoff` continues past a context threshold and resumes after the 5h rate limit on Claude Code and Antigravity CLI), orch (`/junkd:orch-init`, then `/junkd:orch`: implementation and independent verification through subagents; `/junkd:direction` scores the code against the spec files), tldr (`/junkd:tldr`: summarize on demand, optional persistent terse mode), ctx-limit (`/junkd:ctx-limit`: a context threshold hook that blocks, warns or runs a command), ctx-tokens (`/junkd:ctx-tokens`: context usage from Claude, Antigravity CLI, Codex or Kimi transcripts), statusline (`/junkd:statusline`: the Claude Code and Antigravity CLI status line with a switch per segment; Codex footer configuration; Kimi footer notes), on Claude Code the `/junkd` frame, and on Antigravity CLI the `/junkd` Duet UI (arrow menu + 6-tab `junkd-web` panel with SSH tunnel fallback) | `/<name>` (`agy`), `$handoff`, `$orch-init`, `$orch`, `$direction`, `$tldr`, `$ctx-limit`, `$ctx-tokens`, `$statusline` / `/skill:<name>` |
 
 ## Layout
 

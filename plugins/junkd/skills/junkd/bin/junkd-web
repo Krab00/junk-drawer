@@ -1,0 +1,2424 @@
+#!/usr/bin/env python3
+"""Self-contained 6-tab localhost web control panel for junkd on Antigravity CLI (agy).
+
+Binds strictly to 127.0.0.1, serves 100% offline HTML/CSS/JS (zero external URLs),
+enforces Host/Origin/CSRF checks on all POST routes, and automatically falls back
+to SSH port-forwarding instructions or terminal summary over SSH / headless Linux.
+Uses Python 3 standard library only.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import getpass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+sys.dont_write_bytecode = True
+import tempfile
+import threading
+import time
+import urllib.parse
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+
+VALID_TABS = ("junkd", "handoff", "orch", "statusline", "tools", "egm")
+TAB_ALIASES = {"factory": "handoff"}
+
+# EGM registry constants — kept identical to skills/task-draft/bin/task-probe & hooks/egm.ts
+CLASSES = ["A", "B", "C", "F"]
+RESERVED = ["D", "E"]
+HARNESSES = ["claude", "omp", "opencode", "codex", "kimi", "agy"]
+EFFORTS = ["default", "none", "low", "medium", "high", "xhigh", "max"]
+LEVELS = ["-", "off", "on", "low", "medium", "high"]
+PASSES = ["suffix", "param"]
+
+GEMINI_LADDER_SEED: List[Dict[str, Any]] = [
+    {"class": "A", "id": "flash_lite", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
+    {"class": "B", "id": "flash", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
+    {"class": "C", "id": "pro", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
+    {
+        "class": "F",
+        "id": "gemini-4-carbon-medium",
+        "harness": "agy",
+        "effort": "default",
+        "thinking": {"level": "-", "pass": "suffix"},
+    },
+]
+
+FACTORY_COMMANDS = ("pause", "resume", "stop", "answer", "set_threshold")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _load_sibling_module(mod_name: str, path: pathlib.Path) -> Optional[Any]:
+    if not path.is_file():
+        return None
+    loader = importlib.machinery.SourceFileLoader(mod_name, str(path))
+    spec = importlib.util.spec_from_loader(mod_name, loader)
+    if spec is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+SCRIPT_PATH = pathlib.Path(__file__).resolve()
+SCRIPT_DIR = SCRIPT_PATH.parent
+
+JUNKD_CFG = _load_sibling_module("junkd_cfg_mod", SCRIPT_DIR / "junkd-cfg")
+if JUNKD_CFG is None:
+    sys.stderr.write("junkd-web: cannot load sibling junkd-cfg\n")
+    sys.exit(2)
+
+_tools_cand = SCRIPT_DIR / "junkd-tools"
+if not _tools_cand.exists():
+    _tools_cand = SCRIPT_DIR.parent.parent / "tools" / "bin" / "junkd-tools"
+JUNKD_TOOLS = _load_sibling_module("junkd_tools_mod", _tools_cand.resolve()) if _tools_cand.exists() else None
+
+
+class WebError(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def run_cfg_safe(fn, *args, **kwargs):
+    """Calls a junkd-cfg helper, converting sys.exit/die() into WebError(400) instead of killing the server."""
+    err_buf = io.StringIO()
+    old_stderr = sys.stderr
+    try:
+        sys.stderr = err_buf
+        return fn(*args, **kwargs)
+    except SystemExit:
+        msg = err_buf.getvalue().strip()
+        if msg.startswith("junkd-cfg: "):
+            msg = msg[len("junkd-cfg: ") :]
+        raise WebError(msg or "configuration error", 400)
+    finally:
+        sys.stderr = old_stderr
+
+
+def resolve_app_dir(cli_dir: Optional[str] = None) -> str:
+    raw = (cli_dir or "").strip() or (os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
+    if not raw:
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        raw = os.path.join(home.rstrip("/") or "/", ".gemini", "antigravity-cli")
+    stripped = raw.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def resolve_data_dir(cli_dir: Optional[str] = None, app_dir: Optional[str] = None) -> str:
+    if cli_dir and cli_dir.strip():
+        return cli_dir.strip().rstrip("/") or "/"
+    if (os.environ.get("JD_DATA") or "").strip():
+        return os.environ["JD_DATA"].strip().rstrip("/") or "/"
+    base = app_dir or resolve_app_dir()
+    return os.path.join(base.rstrip("/") or "/", "junk-drawer")
+
+
+def has_symlink_under(root: str, target: str) -> bool:
+    if os.path.islink(root):
+        return True
+    root_norm = os.path.normpath(root)
+    target_norm = os.path.normpath(target)
+    if target_norm == root_norm:
+        return os.path.islink(target_norm)
+    if not target_norm.startswith(root_norm.rstrip("/") + "/"):
+        return os.path.islink(target_norm)
+    rel = target_norm[len(root_norm.rstrip("/")) + 1 :]
+    cur = root_norm
+    for part in rel.split("/"):
+        if not part:
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+
+def find_repo_root(cwd: str) -> str:
+    cur = os.path.abspath(cwd or os.getcwd())
+    if os.path.isdir(cur):
+        try:
+            res = subprocess.run(
+                ["git", "-C", cur, "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                top = res.stdout.strip()
+                up = top
+                while not os.path.exists(os.path.join(up, ".orch")) and "/.worktrees/" in up:
+                    up = up[: up.rfind("/.worktrees/")]
+                return up if os.path.exists(os.path.join(up, ".orch")) else top
+        except Exception:
+            pass
+    walk = cur
+    while True:
+        if os.path.exists(os.path.join(walk, ".orch")) or os.path.exists(os.path.join(walk, ".git")):
+            return walk
+        parent = os.path.dirname(walk)
+        if parent == walk:
+            break
+        walk = parent
+    return cur
+
+
+def detect_plugin_version() -> str:
+    candidates = [
+        SCRIPT_DIR.parent.parent.parent / ".antigravity-plugin" / "plugin.json",
+        SCRIPT_DIR.parent.parent.parent / ".claude-plugin" / "plugin.json",
+    ]
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                obj = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(obj, dict) and isinstance(obj.get("version"), str):
+                    return obj["version"]
+        except Exception:
+            pass
+    return "0.14.0"
+
+
+def is_ssh_or_headless(platform_override: Optional[str] = None) -> Tuple[bool, str]:
+    if (os.environ.get("SSH_CONNECTION") or "").strip() or (os.environ.get("SSH_TTY") or "").strip():
+        return True, "ssh"
+    plat = (platform_override or os.environ.get("JUNKD_TEST_PLATFORM") or sys.platform).lower()
+    if plat.startswith("linux"):
+        if not (os.environ.get("DISPLAY") or "").strip() and not (os.environ.get("WAYLAND_DISPLAY") or "").strip():
+            return True, "headless-linux"
+    return False, "gui"
+
+
+def ssh_target_label() -> str:
+    user = (os.environ.get("USER") or os.environ.get("LOGNAME") or "").strip()
+    if not user:
+        try:
+            user = getpass.getuser()
+        except Exception:
+            user = "user"
+    host = ""
+    ssh_conn = (os.environ.get("SSH_CONNECTION") or "").strip().split()
+    if len(ssh_conn) >= 3:
+        host = ssh_conn[2]
+    if not host:
+        try:
+            host = socket.gethostname() or "remote-host"
+        except Exception:
+            host = "remote-host"
+    return f"{user}@{host}"
+
+
+# ── EGM models.json validation & atomic .bak storage ─────────────────────────
+
+
+def parse_egm_entry(raw: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    value = raw
+    if isinstance(raw, str):
+        try:
+            value = json.loads(re.sub(r"\s*\r?\n\s*", " ", raw))
+        except ValueError as exc:
+            msg = re.sub(r"\s+", " ", str(exc)).strip()
+            return None, f"JSON: {msg}"
+    if not isinstance(value, dict):
+        return None, "JSON: oczekiwany jeden obiekt {...}"
+    for key in ("class", "id", "harness"):
+        v = value.get(key)
+        if v is None or (isinstance(v, str) and v.strip() == ""):
+            return None, f"JSON: brak pola {key}"
+    cls = value["class"]
+    if isinstance(cls, str) and cls in RESERVED:
+        return None, f"JSON: class {cls} to rezerwa, uzyj A, B, C albo F"
+    if not (isinstance(cls, str) and cls in CLASSES):
+        return None, f"JSON: class musi byc A, B, C albo F, jest {json.dumps(cls, ensure_ascii=False)}"
+    if not isinstance(value["id"], str):
+        return None, "JSON: id musi byc tekstem"
+    if not (isinstance(value["harness"], str) and value["harness"] in HARNESSES):
+        return None, "JSON: harness spoza listy: " + ", ".join(HARNESSES)
+    effort = value.get("effort", "default")
+    if not (isinstance(effort, str) and effort in EFFORTS):
+        return None, "JSON: effort spoza listy: " + ", ".join(EFFORTS)
+    t = value.get("thinking")
+    if "thinking" not in value or t is None:
+        level, pas = "-", None
+    elif isinstance(t, dict):
+        level, pas = t.get("level"), t.get("pass")
+    else:
+        level, pas = t, None
+    if not (isinstance(level, str) and level in LEVELS):
+        return None, "JSON: thinking.level spoza listy: " + ", ".join(LEVELS)
+    pas = "suffix" if pas is None else pas
+    if not (isinstance(pas, str) and pas in PASSES):
+        return None, "JSON: thinking.pass musi byc suffix albo param"
+    return {
+        "class": cls,
+        "id": value["id"].strip(),
+        "harness": value["harness"],
+        "effort": effort,
+        "thinking": {"level": level, "pass": pas},
+    }, None
+
+
+def parse_egm_file_text(text: str) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        msg = re.sub(r"\s+", " ", str(exc)).strip()
+        return None, f"models.json: {msg}"
+    if not isinstance(parsed, list):
+        return None, "models.json: oczekiwana tablica [...]"
+    entries: List[Dict[str, Any]] = []
+    for idx, item in enumerate(parsed):
+        # Match egm.ts: string inside array is not parsed a second time as JSON object
+        cand = json.dumps(item) if isinstance(item, str) else item
+        entry, err = parse_egm_entry(cand)
+        if err is not None or entry is None:
+            return None, f"models.json: entry {idx + 1}: {err}"
+        entries.append(entry)
+    return entries, None
+
+
+def sort_egm_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return sorted(entries, key=lambda e: (CLASSES.index(e["class"]), e["id"]))
+
+
+def has_egm_duplicate(entries: List[Dict[str, Any]], candidate: Dict[str, Any], except_index: Optional[int] = None) -> bool:
+    for idx, item in enumerate(entries):
+        if except_index is not None and idx == except_index:
+            continue
+        if (
+            item["class"] == candidate["class"]
+            and item["id"] == candidate["id"]
+            and item["harness"] == candidate["harness"]
+        ):
+            return True
+    return False
+
+
+def egm_paths(data_dir: str) -> Tuple[str, str]:
+    egm_dir = os.path.join(data_dir, "egm")
+    models_file = os.path.join(egm_dir, "models.json")
+    return egm_dir, models_file
+
+
+def check_egm_no_symlinks(data_dir: str) -> Tuple[str, str]:
+    egm_dir, models_file = egm_paths(data_dir)
+    if os.path.islink(data_dir):
+        raise WebError(f"refusing symlinked JD_DATA directory: {data_dir}", 400)
+    if has_symlink_under(data_dir, models_file) or os.path.islink(models_file):
+        raise WebError(f"refusing symlinked models.json path: {models_file}", 400)
+    bak_file = models_file + ".bak"
+    if os.path.islink(bak_file):
+        raise WebError(f"refusing symlinked backup path: {bak_file}", 400)
+    if os.path.exists(egm_dir) and not os.path.isdir(egm_dir):
+        raise WebError(f"egm path is not a directory: {egm_dir}", 400)
+    if os.path.exists(models_file) and os.path.isdir(models_file):
+        raise WebError(f"models.json path is a directory: {models_file}", 400)
+    return egm_dir, models_file
+
+
+def read_egm_state(data_dir: str) -> Dict[str, Any]:
+    egm_dir, models_file = check_egm_no_symlinks(data_dir)
+    constants = {
+        "CLASSES": CLASSES,
+        "HARNESSES": HARNESSES,
+        "EFFORTS": EFFORTS,
+        "LEVELS": LEVELS,
+        "PASSES": PASSES,
+    }
+    if not os.path.exists(models_file):
+        return {
+            "path": models_file,
+            "exists": False,
+            "list": [],
+            "file_error": None,
+            "constants": constants,
+        }
+    try:
+        with open(models_file, "r", encoding="utf-8") as fh:
+            raw_text = fh.read()
+    except OSError as exc:
+        return {
+            "path": models_file,
+            "exists": True,
+            "list": [],
+            "file_error": f"models.json: {exc}",
+            "constants": constants,
+        }
+    entries, err = parse_egm_file_text(raw_text)
+    if err is not None or entries is None:
+        return {
+            "path": models_file,
+            "exists": True,
+            "list": [],
+            "file_error": err,
+            "constants": constants,
+        }
+    return {
+        "path": models_file,
+        "exists": True,
+        "list": sort_egm_entries(entries),
+        "file_error": None,
+        "constants": constants,
+    }
+
+
+def write_egm_entries(data_dir: str, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    egm_dir, models_file = check_egm_no_symlinks(data_dir)
+    os.makedirs(egm_dir, exist_ok=True)
+    check_egm_no_symlinks(data_dir)
+
+    real_data = os.path.realpath(data_dir)
+    real_egm = os.path.realpath(egm_dir)
+    if not real_egm.startswith(real_data.rstrip("/") + "/"):
+        raise WebError(f"egm folder resolves outside {real_data}: {real_egm}", 400)
+
+    sorted_list = sort_egm_entries(entries)
+    payload = json.dumps(sorted_list, indent=2, ensure_ascii=False) + "\n"
+    bak_file = models_file + ".bak"
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=egm_dir,
+            prefix=".models.json.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            os.fchmod(tf.fileno(), 0o600)
+            tf.write(payload)
+            tf.flush()
+            os.fsync(tf.fileno())
+        check_egm_no_symlinks(data_dir)
+        if os.path.isfile(models_file):
+            shutil.copy2(models_file, bak_file)
+        os.replace(tmp_path, models_file)
+        tmp_path = None
+    except WebError:
+        raise
+    except OSError as exc:
+        raise WebError(f"cannot write {models_file}: {exc}", 500)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return sorted_list
+
+
+# ── Handoff / Factory 24/7 state & atomic inbox writer ───────────────────────
+
+
+def read_handoff_tab_data(repo_root: str, data_dir: str, stale_days: int = 30) -> Dict[str, Any]:
+    factory_dir = os.path.join(repo_root, ".orch", "factory")
+    state_path = os.path.join(factory_dir, "state.json")
+    log_path = os.path.join(factory_dir, "factory.log")
+    inbox_path = os.path.join(factory_dir, "inbox.json")
+
+    fstate: Optional[Dict[str, Any]] = None
+    if os.path.isfile(state_path) and not has_symlink_under(repo_root, state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict):
+                fstate = parsed
+        except Exception:
+            fstate = None
+
+    log_tail: List[str] = []
+    if os.path.isfile(log_path) and not has_symlink_under(repo_root, log_path):
+        try:
+            size = os.path.getsize(log_path)
+            with open(log_path, "rb") as fh:
+                if size > 65536:
+                    fh.seek(size - 65536)
+                    fh.readline()
+                raw_log = fh.read().decode("utf-8", errors="replace")
+            log_tail = raw_log.splitlines()[-80:]
+        except OSError:
+            log_tail = []
+
+    inbox_items: List[Dict[str, Any]] = []
+    if os.path.isfile(inbox_path) and not has_symlink_under(repo_root, inbox_path):
+        try:
+            with open(inbox_path, "r", encoding="utf-8") as fh:
+                parsed_in = json.load(fh)
+            if isinstance(parsed_in, list):
+                inbox_items = [x for x in parsed_in if isinstance(x, dict)]
+        except Exception:
+            inbox_items = []
+
+    handoffs_dir = os.path.join(data_dir, "handoffs")
+    handoff_files: List[Dict[str, Any]] = []
+    now_ts = time.time()
+    stale_sec = max(1, stale_days) * 86400
+    if os.path.isdir(handoffs_dir) and not has_symlink_under(data_dir, handoffs_dir):
+        try:
+            entries = []
+            for fname in os.listdir(handoffs_dir):
+                if not fname.endswith(".md"):
+                    continue
+                fpath = os.path.join(handoffs_dir, fname)
+                if os.path.islink(fpath) or not os.path.isfile(fpath):
+                    continue
+                st = os.stat(fpath)
+                entries.append((st.st_mtime, fname, fpath, st.st_size))
+            entries.sort(key=lambda t: (-t[0], t[1]))
+            for mtime, fname, fpath, fsize in entries[:50]:
+                title = fname
+                short_id = fname[:-3]
+                if "_" in short_id:
+                    short_id = short_id.rsplit("_", 1)[-1]
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+                        for _ in range(10):
+                            line = fh.readline()
+                            if not line:
+                                break
+                            if line.startswith("# "):
+                                title = line[2:].strip()
+                                break
+                except OSError:
+                    pass
+                handoff_files.append(
+                    {
+                        "id": short_id,
+                        "filename": fname,
+                        "path": fpath,
+                        "title": title,
+                        "mtime": int(mtime),
+                        "stale": (now_ts - mtime) > stale_sec,
+                        "size": fsize,
+                    }
+                )
+        except OSError:
+            pass
+
+    return {
+        "factory_dir": factory_dir,
+        "state_path": state_path,
+        "state": fstate,
+        "log_tail": log_tail,
+        "inbox_count": len(inbox_items),
+        "inbox": inbox_items[-20:],
+        "handoffs_dir": handoffs_dir,
+        "handoffs": handoff_files,
+    }
+
+
+def enqueue_factory_command(repo_root: str, cmd: str, value: Any = None) -> Tuple[Dict[str, Any], int]:
+    cmd_norm = (cmd or "").strip().lower()
+    if cmd_norm not in FACTORY_COMMANDS:
+        raise WebError(f"invalid factory command {cmd!r} (expected one of: {', '.join(FACTORY_COMMANDS)})", 400)
+
+    clean_value: Any = None
+    if cmd_norm == "answer":
+        if not isinstance(value, str) or not value.strip():
+            raise WebError("answer command requires a non-empty text value", 400)
+        clean_value = value.strip()
+    elif cmd_norm == "set_threshold":
+        if isinstance(value, bool) or value is None:
+            raise WebError("set_threshold requires a positive integer threshold", 400)
+        try:
+            n = int(str(value).strip()) if isinstance(value, str) else int(value)
+        except (ValueError, TypeError):
+            raise WebError(f"invalid threshold {value!r}", 400)
+        if n < 1 or n > 10_000_000:
+            raise WebError(f"threshold {n} out of range (1..10000000)", 400)
+        clean_value = n
+    else:
+        clean_value = value
+
+    if not repo_root or not os.path.isdir(repo_root) or os.path.islink(repo_root):
+        raise WebError(f"invalid or symlinked repository root: {repo_root}", 400)
+
+    orch_dir = os.path.join(repo_root, ".orch")
+    factory_dir = os.path.join(orch_dir, "factory")
+    inbox_path = os.path.join(factory_dir, "inbox.json")
+
+    if has_symlink_under(repo_root, inbox_path):
+        raise WebError(f"refusing symlinked factory path under {repo_root}/.orch/factory", 400)
+
+    try:
+        os.makedirs(factory_dir, exist_ok=True)
+    except OSError as exc:
+        raise WebError(f"cannot create {factory_dir}: {exc}", 500)
+
+    if has_symlink_under(repo_root, inbox_path) or os.path.islink(inbox_path):
+        raise WebError("refusing symlinked inbox.json", 400)
+    if os.path.exists(inbox_path) and os.path.isdir(inbox_path):
+        raise WebError("inbox.json is a directory", 400)
+
+    existing: List[Any] = []
+    if os.path.isfile(inbox_path):
+        try:
+            with open(inbox_path, "r", encoding="utf-8") as fh:
+                raw_in = fh.read()
+            if raw_in.strip():
+                parsed = json.loads(raw_in)
+                if not isinstance(parsed, list):
+                    raise WebError("existing inbox.json is not a JSON array", 400)
+                existing = parsed
+        except WebError:
+            raise
+        except ValueError as exc:
+            raise WebError(f"existing inbox.json does not parse: {exc}", 400)
+        except OSError as exc:
+            raise WebError(f"cannot read inbox.json: {exc}", 500)
+
+    entry = {
+        "id": str(uuid.uuid4()),
+        "cmd": cmd_norm,
+        "value": clean_value,
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    existing.append(entry)
+    payload = json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
+
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=factory_dir,
+            prefix=".inbox.json.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            os.fchmod(tf.fileno(), 0o600)
+            tf.write(payload)
+            tf.flush()
+            os.fsync(tf.fileno())
+        if has_symlink_under(repo_root, inbox_path) or os.path.islink(inbox_path):
+            raise WebError("refusing symlinked inbox.json during write", 400)
+        os.replace(tmp_path, inbox_path)
+        tmp_path = None
+    except WebError:
+        raise
+    except OSError as exc:
+        raise WebError(f"cannot write inbox.json: {exc}", 500)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    return entry, len(existing)
+
+
+# ── Orch task summary & Statusline helpers ───────────────────────────────────
+
+
+def read_orch_summary(repo_root: str) -> Dict[str, Any]:
+    orch_dir = os.path.join(repo_root, ".orch")
+    cfg_path = os.path.join(orch_dir, "config.md")
+    tasks_rel = ".orch/tasks"
+    has_cfg = os.path.isfile(cfg_path) and not os.path.islink(cfg_path)
+    if has_cfg:
+        try:
+            with open(cfg_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("tasks_dir:"):
+                        cand = line.split(":", 1)[1].split("#", 1)[0].strip()
+                        if cand and ".." not in cand and not cand.startswith("/"):
+                            tasks_rel = cand
+                        break
+        except OSError:
+            pass
+
+    tasks_dir = os.path.join(repo_root, tasks_rel)
+    counts = {"todo": 0, "in_progress": 0, "verify": 0, "done": 0, "blocked": 0, "other": 0, "total": 0}
+    tasks: List[Dict[str, Any]] = []
+    if os.path.isdir(tasks_dir) and not has_symlink_under(repo_root, tasks_dir):
+        try:
+            for fname in sorted(os.listdir(tasks_dir)):
+                if not fname.endswith(".md") or fname.startswith("_"):
+                    continue
+                fpath = os.path.join(tasks_dir, fname)
+                if os.path.islink(fpath) or not os.path.isfile(fpath):
+                    continue
+                tid = fname[:-3]
+                status = "invalid"
+                critical = False
+                title = tid
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+                        text = fh.read(16384)
+                    if text.startswith("---\n"):
+                        end = text.find("\n---\n", 4)
+                        if end != -1:
+                            fm = text[4:end]
+                            body = text[end + 5 :]
+                            for fl in fm.splitlines():
+                                if fl.startswith("status:"):
+                                    status = fl.split(":", 1)[1].strip()
+                                elif fl.startswith("critical:"):
+                                    critical = fl.split(":", 1)[1].strip().lower() == "true"
+                                elif fl.startswith("title:"):
+                                    tval = fl.split(":", 1)[1].strip().strip('"').strip("'")
+                                    if tval:
+                                        title = tval
+                            for bl in body.splitlines():
+                                if bl.startswith("# "):
+                                    title = bl[2:].strip()
+                                    break
+                except OSError:
+                    pass
+                counts["total"] += 1
+                if status in counts:
+                    counts[status] += 1
+                else:
+                    counts["other"] += 1
+                tasks.append({"id": tid, "status": status, "critical": critical, "title": title})
+        except OSError:
+            pass
+
+    return {
+        "has_config": has_cfg,
+        "config_path": cfg_path,
+        "tasks_dir": tasks_dir,
+        "summary": counts,
+        "tasks": tasks[:100],
+    }
+
+
+def read_statusline_state(app_dir: str, data_dir: str, repo_root: str) -> Dict[str, Any]:
+    setup_bin = SCRIPT_DIR / "statusline-setup"
+    render_bin = SCRIPT_DIR / "statusline.sh"
+    env = dict(os.environ)
+    env["JUNK_DRAWER_RUNTIME"] = "agy"
+    env["ANTIGRAVITY_APP_DATA_DIR"] = app_dir
+    env["JD_DATA"] = data_dir
+    env.pop("CLAUDECODE", None)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+
+    status_line = "unknown"
+    if setup_bin.exists():
+        try:
+            res = subprocess.run(
+                [str(setup_bin), "--agy", "status"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            status_line = (res.stdout.strip() or res.stderr.strip() or "off").splitlines()[0]
+        except Exception as exc:
+            status_line = f"error ({exc})"
+
+    preview_plain = ""
+    if render_bin.exists():
+        sample_payload = {
+            "agent_state": "idle",
+            "workspace_paths": [repo_root],
+            "vcs": {"branch": "feat/agy-support"},
+            "model": {"display_name": "gemini-pro"},
+            "thinking_effort": "medium",
+            "context_window": {
+                "context_window_size": 1000000,
+                "total_input_tokens": 120000,
+                "total_output_tokens": 4000,
+                "used_percentage": 12,
+            },
+            "quota": {
+                "five_hour": {"used_percentage": 18},
+                "weekly": {"used_percentage": 34},
+            },
+        }
+        try:
+            rres = subprocess.run(
+                [str(render_bin), "--agy"],
+                input=json.dumps(sample_payload),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            preview_plain = ANSI_ESCAPE_RE.sub("", rres.stdout).strip()
+        except Exception:
+            preview_plain = ""
+
+    return {
+        "setup_status": status_line,
+        "wired": status_line.startswith("on"),
+        "settings_file": os.path.join(app_dir, "settings.json"),
+        "preview": preview_plain,
+    }
+
+
+def run_statusline_action(app_dir: str, data_dir: str, repo_root: str, action: str, force: bool = False) -> Dict[str, Any]:
+    if action not in ("on", "off", "status"):
+        raise WebError(f"invalid statusline action {action!r} (expected on, off, or status)", 400)
+    setup_bin = SCRIPT_DIR / "statusline-setup"
+    if not setup_bin.exists():
+        raise WebError("statusline-setup helper not found", 500)
+    env = dict(os.environ)
+    env["JUNK_DRAWER_RUNTIME"] = "agy"
+    env["ANTIGRAVITY_APP_DATA_DIR"] = app_dir
+    env["JD_DATA"] = data_dir
+    env.pop("CLAUDECODE", None)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+
+    cmd = [str(setup_bin), "--agy", action]
+    if action == "on" and force:
+        cmd.append("--force")
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=5.0)
+    msg = (res.stdout.strip() or res.stderr.strip() or "").strip()
+    if res.returncode != 0:
+        raise WebError(msg or f"statusline-setup {action} failed", 400)
+
+    # Keep statusline_enabled setting synchronized when wiring on/off
+    if action in ("on", "off"):
+        settings_path = os.path.join(data_dir, "settings.json")
+        stored = run_cfg_safe(JUNKD_CFG.load_stored, data_dir, settings_path)
+        updated = dict(stored)
+        updated["statusline_enabled"] = action == "on"
+        run_cfg_safe(JUNKD_CFG.atomic_write, data_dir, settings_path, updated)
+
+    st = read_statusline_state(app_dir, data_dir, repo_root)
+    st["message"] = msg
+    return st
+
+
+# ── Self-Contained 6-Tab HTML/CSS/JS UI (ZERO external URLs!) ─────────────────
+
+HTML_DOCUMENT = """<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>junkd · Antigravity CLI Control Panel</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --bg-elevated: #161920;
+    --bg-subtle: #1c2029;
+    --bg-code: #0b0d11;
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text: #eceef2;
+    --text-muted: #98a0b0;
+    --text-faint: #6c7486;
+    --accent: #f0883e;
+    --accent-soft: rgba(240, 136, 62, 0.14);
+    --accent-ink: #ffb37a;
+    --ok: #3fb950;
+    --ok-soft: rgba(63, 185, 80, 0.14);
+    --warn: #d29922;
+    --warn-soft: rgba(210, 153, 34, 0.16);
+    --danger: #f85149;
+    --danger-soft: rgba(248, 81, 73, 0.15);
+    --info: #58a6ff;
+    --info-soft: rgba(88, 166, 255, 0.14);
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    --radius: 10px;
+    --radius-sm: 6px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  [data-theme="light"] {
+    --bg: #f6f4ef;
+    --bg-elevated: #ffffff;
+    --bg-subtle: #eeebe3;
+    --bg-code: #17191e;
+    --border: rgba(20, 22, 26, 0.1);
+    --border-strong: rgba(20, 22, 26, 0.2);
+    --text: #181a1f;
+    --text-muted: #525866;
+    --text-faint: #777e8e;
+    --accent: #c85a17;
+    --accent-soft: rgba(200, 90, 23, 0.11);
+    --accent-ink: #9c420c;
+    --ok: #1f7a34;
+    --ok-soft: rgba(31, 122, 52, 0.11);
+    --warn: #9a6700;
+    --warn-soft: rgba(154, 103, 0, 0.12);
+    --danger: #cf222e;
+    --danger-soft: rgba(207, 34, 46, 0.11);
+    --info: #0969da;
+    --info-soft: rgba(9, 105, 218, 0.11);
+    --shadow: 0 10px 28px rgba(24, 26, 31, 0.08);
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  body { margin: 0; padding: 0 20px 72px; }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 16px;
+    padding: 26px 0 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 1.55rem; font-weight: 700; letter-spacing: -0.02em; }
+  h1 span.plus { color: var(--accent); }
+  .meta-pill {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    padding: 3px 9px;
+    border-radius: 99px;
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+    border: 1px solid var(--border);
+  }
+  .hdr-actions { display: flex; gap: 8px; align-items: center; }
+  button, .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg-elevated);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    padding: 6px 12px;
+    font-family: var(--font-sans);
+    font-size: 0.84rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease), background 140ms var(--ease);
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger {
+    color: var(--danger);
+    border-color: var(--danger);
+    background: var(--danger-soft);
+  }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  nav.tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 14px 0;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 22px;
+  }
+  nav.tabs button.tab-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-muted);
+    padding: 7px 14px;
+    font-weight: 600;
+  }
+  nav.tabs button.tab-btn:hover {
+    color: var(--text);
+    background: var(--bg-subtle);
+  }
+  nav.tabs button.tab-btn.active {
+    color: var(--accent-ink);
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  .card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    margin-bottom: 18px;
+    box-shadow: var(--shadow);
+  }
+  .card h2 {
+    margin: 0 0 4px;
+    font-size: 1.08rem;
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .card p.sub { margin: 0 0 14px; font-size: 0.86rem; color: var(--text-muted); }
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 11px 0;
+    border-top: 1px solid var(--border);
+  }
+  .setting-row:first-of-type { border-top: none; }
+  .setting-row.dim { opacity: 0.5; }
+  .setting-info { flex: 1; min-width: 200px; }
+  .setting-title { font-weight: 600; font-size: 0.92rem; }
+  .setting-key {
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    color: var(--text-faint);
+    margin-left: 6px;
+  }
+  .setting-desc { font-size: 0.82rem; color: var(--text-muted); margin-top: 2px; }
+  .setting-ctrl { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  input[type="text"], input[type="number"], select, textarea {
+    background: var(--bg-subtle);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    padding: 6px 10px;
+    font-family: var(--font-mono);
+    font-size: 0.84rem;
+  }
+  textarea { width: 100%; min-height: 150px; resize: vertical; }
+  .pill-toggle {
+    min-width: 64px;
+    justify-content: center;
+    font-family: var(--font-mono);
+    font-weight: 600;
+  }
+  .pill-toggle.on {
+    background: var(--ok-soft);
+    color: var(--ok);
+    border-color: var(--ok);
+  }
+  .pill-toggle.off {
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+  }
+  .seg-group { display: inline-flex; gap: 4px; }
+  .seg-group button.active {
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    border-color: var(--accent);
+  }
+  .grid-stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .stat-box {
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+  }
+  .stat-label { font-size: 0.76rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .stat-val { font-family: var(--font-mono); font-size: 1.15rem; font-weight: 700; margin-top: 3px; }
+  .badge {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+  }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); }
+  .badge.warn { background: var(--warn-soft); color: var(--warn); }
+  .badge.danger { background: var(--danger-soft); color: var(--danger); }
+  .badge.info { background: var(--info-soft); color: var(--info); }
+  pre.code-box {
+    background: var(--bg-code);
+    color: #dfe4ee;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    overflow-x: auto;
+    max-height: 280px;
+    margin: 8px 0 0;
+  }
+  table.data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+  }
+  table.data-table th, table.data-table td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  table.data-table th {
+    color: var(--text-muted);
+    font-weight: 600;
+    font-size: 0.78rem;
+    text-transform: uppercase;
+  }
+  .mono { font-family: var(--font-mono); }
+  #toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    padding: 10px 16px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow);
+    font-family: var(--font-mono);
+    font-size: 0.83rem;
+    display: none;
+    z-index: 50;
+  }
+  #toast.ok { border-color: var(--ok); color: var(--ok); }
+  #toast.err { border-color: var(--danger); color: var(--danger); }
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .form-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; color: var(--text-muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1><span class="plus">✚</span> junkd</h1>
+      <span class="meta-pill" id="hdr-version">v0.14.0</span>
+      <span class="meta-pill" id="hdr-repo">repo</span>
+    </div>
+    <div class="hdr-actions">
+      <button type="button" id="btn-refresh">↻ Refresh</button>
+      <button type="button" id="btn-theme">◐ Theme</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="junkd panels">
+    <button type="button" class="tab-btn active" data-tab="junkd">1. Junkd</button>
+    <button type="button" class="tab-btn" data-tab="handoff">2. Handoff / Fabryka 24/7</button>
+    <button type="button" class="tab-btn" data-tab="orch">3. Orch</button>
+    <button type="button" class="tab-btn" data-tab="statusline">4. Statusline</button>
+    <button type="button" class="tab-btn" data-tab="tools">5. Tools</button>
+    <button type="button" class="tab-btn" data-tab="egm">6. EGM (models.json)</button>
+  </nav>
+
+  <!-- TAB 1: JUNKD (core, tldr, ctx) -->
+  <section id="panel-junkd" class="tab-panel active">
+    <div class="card">
+      <h2><span>Core Settings</span><button type="button" id="btn-reset-all" class="danger">Reset All Defaults</button></h2>
+      <p class="sub" id="settings-path-label">Stored in settings.json</p>
+      <div id="rows-core"></div>
+    </div>
+    <div class="card">
+      <h2>TL;DR &amp; Persistent Terse Mode</h2>
+      <p class="sub">Control /tldr sentence counts and per-turn PreInvocation terse injection.</p>
+      <div id="rows-tldr"></div>
+    </div>
+    <div class="card">
+      <h2>Context Limit Guard</h2>
+      <p class="sub">Enforce per-prompt context token threshold via ctx-limit-hook.</p>
+      <div id="rows-ctx"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: HANDOFF / FABRYKA 24/7 -->
+  <section id="panel-handoff" class="tab-panel">
+    <div class="card">
+      <h2><span>Fabryka 24/7 Live Telemetry</span><span class="badge" id="factory-phase-badge">IDLE</span></h2>
+      <p class="sub">Reads .orch/factory/state.json and writes live control commands to .orch/factory/inbox.json.</p>
+      <div class="grid-stats" id="factory-stats"></div>
+      <div id="factory-question-box" style="display:none; margin: 12px 0; padding: 12px; border: 1px solid var(--warn); border-radius: var(--radius-sm); background: var(--warn-soft);">
+        <div style="font-weight:600; margin-bottom:6px;">Worker Question Waiting for Human Answer:</div>
+        <div class="mono" id="factory-question-text" style="margin-bottom:8px;"></div>
+        <div style="display:flex; gap:8px;">
+          <input type="text" id="factory-answer-input" placeholder="Type answer for worker..." style="flex:1;">
+          <button type="button" class="primary" id="btn-factory-answer">Send Answer</button>
+        </div>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:10px;">
+        <button type="button" data-fcmd="pause">⏸ Pause</button>
+        <button type="button" data-fcmd="resume">▶ Resume</button>
+        <button type="button" class="danger" data-fcmd="stop">■ Stop</button>
+        <span style="margin-left:auto; display:inline-flex; gap:6px; align-items:center;">
+          <input type="number" id="factory-threshold-input" placeholder="300" min="1" max="10000" style="width:96px;">
+          <button type="button" id="btn-factory-threshold">Set Threshold (k)</button>
+        </span>
+      </div>
+      <h3 style="margin:16px 0 6px; font-size:0.9rem;">Recent factory.log</h3>
+      <pre class="code-box" id="factory-log-box">(no factory.log yet)</pre>
+    </div>
+
+    <div class="card">
+      <h2>Saved Handoffs</h2>
+      <p class="sub" id="handoffs-dir-label">Durable session handoffs in $JD_DATA/handoffs/</p>
+      <div id="handoffs-list-box"></div>
+    </div>
+
+    <div class="card">
+      <h2>Handoff &amp; Factory Settings</h2>
+      <div id="rows-handoff"></div>
+    </div>
+  </section>
+
+  <!-- TAB 3: ORCH -->
+  <section id="panel-orch" class="tab-panel">
+    <div class="card">
+      <h2><span>Task Backlog (.orch/tasks/)</span><span class="meta-pill" id="orch-cfg-pill">no config</span></h2>
+      <div class="grid-stats" id="orch-stats"></div>
+      <div id="orch-tasks-box"></div>
+    </div>
+    <div class="card">
+      <h2>Orchestrator &amp; Watchdog Settings</h2>
+      <div id="rows-orch"></div>
+    </div>
+  </section>
+
+  <!-- TAB 4: STATUSLINE -->
+  <section id="panel-statusline" class="tab-panel">
+    <div class="card">
+      <h2><span>Antigravity CLI Status Line</span><span class="badge" id="sl-wired-badge">off</span></h2>
+      <p class="sub" id="sl-status-text">Checking statusline-setup...</p>
+      <div style="display:flex; gap:8px; margin-bottom:12px;">
+        <button type="button" class="primary" id="btn-sl-on">Wire Statusline ON</button>
+        <button type="button" id="btn-sl-off">Wire OFF</button>
+      </div>
+      <div style="font-size:0.8rem; color:var(--text-muted);">Live Renderer Preview:</div>
+      <pre class="code-box" id="sl-preview-box">(preview)</pre>
+    </div>
+    <div class="card">
+      <h2>Segment Switches</h2>
+      <p class="sub">Isolated in $JD_DATA/settings.json (never touches ~/.claude/settings.json).</p>
+      <div id="rows-statusline"></div>
+    </div>
+  </section>
+
+  <!-- TAB 5: TOOLS -->
+  <section id="panel-tools" class="tab-panel">
+    <div class="card">
+      <h2><span>Git Worktrees &amp; Session Subagents</span><button type="button" id="btn-tools-refresh">↻ Rescan</button></h2>
+      <div class="grid-stats" id="tools-token-stats"></div>
+      <div id="tools-worktrees-box"></div>
+    </div>
+    <div class="card">
+      <h2>Tool Call Frequency (transcript.jsonl)</h2>
+      <div id="tools-calls-box"></div>
+    </div>
+    <div class="card">
+      <h2>Installed Skills &amp; Native Agents</h2>
+      <div id="tools-catalog-box"></div>
+    </div>
+    <div class="card">
+      <h2>Tools Pane Settings</h2>
+      <div id="rows-tools"></div>
+    </div>
+  </section>
+
+  <!-- TAB 6: EGM (models.json) -->
+  <section id="panel-egm" class="tab-panel">
+    <div class="card">
+      <h2>EGM Task-Draft Settings</h2>
+      <p class="sub">egm_models requires egm_enabled = true.</p>
+      <div id="rows-egm"></div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>Model Registry (models.json)</span>
+        <span style="display:inline-flex; gap:8px;">
+          <button type="button" class="primary" id="btn-egm-seed">✦ Seed default Gemini ladder</button>
+        </span>
+      </h2>
+      <p class="sub mono" id="egm-path-label">$JD_DATA/egm/models.json</p>
+      <div id="egm-error-banner" style="display:none; padding:10px; margin-bottom:12px; border:1px solid var(--danger); background:var(--danger-soft); color:var(--danger); border-radius:var(--radius-sm);" class="mono"></div>
+      <div id="egm-table-box"></div>
+
+      <h3 style="margin:18px 0 6px; font-size:0.95rem;" id="egm-form-heading">Add / Edit Model Entry</h3>
+      <div class="form-grid">
+        <label>klasa (Class)<select id="egm-f-class"></select></label>
+        <label>id (Model ID)<input type="text" id="egm-f-id" placeholder="flash / pro / ..."></label>
+        <label>harness<select id="egm-f-harness"></select></label>
+        <label>effort<select id="egm-f-effort"></select></label>
+        <label>thinking.level<select id="egm-f-level"></select></label>
+        <label>thinking.pass<select id="egm-f-pass"></select></label>
+      </div>
+      <div style="display:flex; gap:8px; margin-top:12px;">
+        <button type="button" class="primary" id="btn-egm-save-entry">Save Entry</button>
+        <button type="button" id="btn-egm-cancel-edit" style="display:none;">Cancel Edit</button>
+      </div>
+
+      <h3 style="margin:20px 0 6px; font-size:0.95rem;">Raw JSON Validator &amp; Editor</h3>
+      <textarea id="egm-raw-json" spellcheck="false"></textarea>
+      <div style="display:flex; gap:8px; margin-top:8px;">
+        <button type="button" id="btn-egm-save-raw">Validate &amp; Save Raw JSON</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div id="toast"></div>
+
+<script>
+(function() {
+  var CSRF = "__JUNKD_CSRF_TOKEN__";
+  var INITIAL_TAB = "__JUNKD_INITIAL_TAB__";
+  var APP = { schema: [], settings: {}, egmEditIdx: null };
+
+  function toast(msg, isErr) {
+    var el = document.getElementById("toast");
+    el.textContent = msg;
+    el.className = isErr ? "err" : "ok";
+    el.style.display = "block";
+    clearTimeout(toast._t);
+    toast._t = setTimeout(function() { el.style.display = "none"; }, 3400);
+  }
+
+  function api(path, method, bodyObj) {
+    var opts = { method: method || "GET", headers: { "Accept": "application/json" } };
+    if (method === "POST") {
+      opts.headers["Content-Type"] = "application/json";
+      opts.headers["X-Junkd-Token"] = CSRF;
+      opts.body = JSON.stringify(bodyObj || {});
+    }
+    return fetch(path, opts).then(function(r) {
+      return r.json().then(function(data) {
+        if (!r.ok || (data && data.ok === false)) {
+          throw new Error((data && data.error) || ("HTTP " + r.status));
+        }
+        return data;
+      });
+    });
+  }
+
+  function activateTab(tab) {
+    var valid = ["junkd", "handoff", "orch", "statusline", "tools", "egm"];
+    if (tab === "factory") tab = "handoff";
+    if (valid.indexOf(tab) === -1) tab = "junkd";
+    document.querySelectorAll(".tab-btn").forEach(function(b) {
+      b.classList.toggle("active", b.getAttribute("data-tab") === tab);
+    });
+    document.querySelectorAll(".tab-panel").forEach(function(p) {
+      p.classList.toggle("active", p.id === "panel-" + tab);
+    });
+    if (window.location.hash !== "#" + tab) {
+      history.replaceState(null, "", "#" + tab);
+    }
+  }
+
+  document.querySelectorAll(".tab-btn").forEach(function(b) {
+    b.addEventListener("click", function() { activateTab(b.getAttribute("data-tab")); });
+  });
+
+  document.getElementById("btn-theme").addEventListener("click", function() {
+    var root = document.documentElement;
+    root.setAttribute("data-theme", root.getAttribute("data-theme") === "dark" ? "light" : "dark");
+  });
+
+  document.getElementById("btn-refresh").addEventListener("click", function() { loadAll(true); });
+
+  function saveSetting(key, val) {
+    var payload = { updates: {} };
+    payload.updates[key] = val;
+    api("/api/settings", "POST", payload).then(function(res) {
+      APP.settings = res.settings;
+      toast("Saved " + key + " = " + JSON.stringify(APP.settings[key]), false);
+      loadAll(false);
+    }).catch(function(err) {
+      toast(err.message, true);
+    });
+  }
+
+  function renderSettingsGroup(containerId, groupName) {
+    var box = document.getElementById(containerId);
+    if (!box) return;
+    box.innerHTML = "";
+    var rows = APP.schema.filter(function(r) { return r.group === groupName; });
+    rows.forEach(function(row) {
+      var val = APP.settings[row.key];
+      var isDim = (row.requires && !APP.settings[row.requires]);
+      var div = document.createElement("div");
+      div.className = "setting-row" + (isDim ? " dim" : "");
+
+      var info = document.createElement("div");
+      info.className = "setting-info";
+      var t = document.createElement("div");
+      t.className = "setting-title";
+      t.textContent = row.title + (isDim ? " · wymaga " + row.requires : "");
+      var kspan = document.createElement("span");
+      kspan.className = "setting-key";
+      kspan.textContent = row.key;
+      t.appendChild(kspan);
+      var desc = document.createElement("div");
+      desc.className = "setting-desc";
+      desc.textContent = row.description || "";
+      info.appendChild(t);
+      info.appendChild(desc);
+
+      var ctrl = document.createElement("div");
+      ctrl.className = "setting-ctrl";
+
+      if (row.type === "boolean") {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "pill-toggle " + (val ? "on" : "off");
+        btn.textContent = val ? "ON" : "OFF";
+        btn.disabled = !!isDim;
+        btn.addEventListener("click", function() { saveSetting(row.key, !val); });
+        ctrl.appendChild(btn);
+      } else if (row.options && row.options.length) {
+        var sg = document.createElement("div");
+        sg.className = "seg-group";
+        row.options.forEach(function(opt) {
+          var ob = document.createElement("button");
+          ob.type = "button";
+          ob.textContent = opt;
+          if (String(val) === opt) ob.className = "active";
+          ob.addEventListener("click", function() { saveSetting(row.key, opt); });
+          sg.appendChild(ob);
+        });
+        ctrl.appendChild(sg);
+      } else {
+        var inp = document.createElement("input");
+        inp.type = row.type === "number" ? "number" : "text";
+        inp.value = val !== undefined && val !== null ? String(val) : "";
+        if (row.min !== undefined) inp.min = String(row.min);
+        if (row.max !== undefined) inp.max = String(row.max);
+        inp.style.width = row.type === "number" ? "110px" : "220px";
+        var sb = document.createElement("button");
+        sb.type = "button";
+        sb.textContent = "Save";
+        sb.addEventListener("click", function() { saveSetting(row.key, inp.value); });
+        ctrl.appendChild(inp);
+        ctrl.appendChild(sb);
+      }
+
+      div.appendChild(info);
+      div.appendChild(ctrl);
+      box.appendChild(div);
+    });
+  }
+
+  function addStat(parent, label, value) {
+    var d = document.createElement("div");
+    d.className = "stat-box";
+    var l = document.createElement("div");
+    l.className = "stat-label";
+    l.textContent = label;
+    var v = document.createElement("div");
+    v.className = "stat-val";
+    v.textContent = String(value);
+    d.appendChild(l);
+    d.appendChild(v);
+    parent.appendChild(d);
+  }
+
+  function renderHandoff(h) {
+    var st = h.state;
+    var badge = document.getElementById("factory-phase-badge");
+    var phase = (st && st.phase) ? String(st.phase) : "INACTIVE";
+    badge.textContent = phase;
+    badge.className = "badge " + (phase === "RUNNING" ? "ok" : (phase === "WAITING_HUMAN" ? "warn" : (phase === "CIRCUIT_OPEN" ? "danger" : "info")));
+
+    var stats = document.getElementById("factory-stats");
+    stats.innerHTML = "";
+    addStat(stats, "Used Tokens", st && st.used_tokens != null ? st.used_tokens : 0);
+    addStat(stats, "Threshold (k)", (st && st.threshold) || APP.settings.handoff_threshold || 300);
+    addStat(stats, "Handoffs", st && st.handoff_count != null ? st.handoff_count : 0);
+    addStat(stats, "Retries", st && st.retry_count != null ? (st.retry_count + "/" + (st.circuit_retries || 3)) : "0/3");
+    addStat(stats, "Inbox Queue", h.inbox_count || 0);
+
+    var qbox = document.getElementById("factory-question-box");
+    if (st && (st.phase === "WAITING_HUMAN" || st.question)) {
+      qbox.style.display = "block";
+      document.getElementById("factory-question-text").textContent = st.question || "(awaiting answer)";
+    } else {
+      qbox.style.display = "none";
+    }
+
+    document.getElementById("factory-threshold-input").value = String((st && st.threshold) || APP.settings.handoff_threshold || 300);
+    document.getElementById("factory-log-box").textContent = (h.log_tail && h.log_tail.length) ? h.log_tail.join("\\n") : "(no factory.log entries)";
+    document.getElementById("handoffs-dir-label").textContent = h.handoffs_dir || "";
+
+    var hbox = document.getElementById("handoffs-list-box");
+    hbox.innerHTML = "";
+    if (!h.handoffs || !h.handoffs.length) {
+      hbox.textContent = "No saved handoff files yet.";
+      return;
+    }
+    var tbl = document.createElement("table");
+    tbl.className = "data-table";
+    tbl.innerHTML = "<thead><tr><th>ID</th><th>Title</th><th>File</th><th>Status</th></tr></thead>";
+    var tb = document.createElement("tbody");
+    h.handoffs.forEach(function(item) {
+      var tr = document.createElement("tr");
+      var td1 = document.createElement("td"); td1.className = "mono"; td1.textContent = item.id;
+      var td2 = document.createElement("td"); td2.textContent = item.title;
+      var td3 = document.createElement("td"); td3.className = "mono"; td3.textContent = item.filename;
+      var td4 = document.createElement("td"); td4.textContent = item.stale ? "stale" : "fresh";
+      tr.appendChild(td1); tr.appendChild(td2); tr.appendChild(td3); tr.appendChild(td4);
+      tb.appendChild(tr);
+    });
+    tbl.appendChild(tb);
+    hbox.appendChild(tbl);
+  }
+
+  function renderOrch(o) {
+    document.getElementById("orch-cfg-pill").textContent = o.has_config ? ".orch/config.md present" : "no .orch/config.md";
+    var stats = document.getElementById("orch-stats");
+    stats.innerHTML = "";
+    var s = o.summary || {};
+    addStat(stats, "Todo", s.todo || 0);
+    addStat(stats, "In Progress", s.in_progress || 0);
+    addStat(stats, "Verify", s.verify || 0);
+    addStat(stats, "Done", s.done || 0);
+    addStat(stats, "Blocked", s.blocked || 0);
+
+    var tbox = document.getElementById("orch-tasks-box");
+    tbox.innerHTML = "";
+    if (!o.tasks || !o.tasks.length) {
+      tbox.textContent = "No tasks in .orch/tasks/.";
+      return;
+    }
+    var tbl = document.createElement("table");
+    tbl.className = "data-table";
+    tbl.innerHTML = "<thead><tr><th>Task ID</th><th>Status</th><th>Title</th></tr></thead>";
+    var tb = document.createElement("tbody");
+    o.tasks.forEach(function(t) {
+      var tr = document.createElement("tr");
+      var td1 = document.createElement("td"); td1.className = "mono"; td1.textContent = t.id + (t.critical ? " !" : "");
+      var td2 = document.createElement("td"); td2.className = "mono"; td2.textContent = t.status;
+      var td3 = document.createElement("td"); td3.textContent = t.title;
+      tr.appendChild(td1); tr.appendChild(td2); tr.appendChild(td3);
+      tb.appendChild(tr);
+    });
+    tbl.appendChild(tb);
+    tbox.appendChild(tbl);
+  }
+
+  function renderStatusline(sl) {
+    var b = document.getElementById("sl-wired-badge");
+    b.textContent = sl.wired ? "ON" : "OFF";
+    b.className = "badge " + (sl.wired ? "ok" : "warn");
+    document.getElementById("sl-status-text").textContent = "statusline-setup: " + (sl.setup_status || "off") + " · target: " + (sl.settings_file || "");
+    document.getElementById("sl-preview-box").textContent = sl.preview || "(all segments off)";
+  }
+
+  function renderTools(t) {
+    var tstats = document.getElementById("tools-token-stats");
+    tstats.innerHTML = "";
+    var tot = (t && t.tokens && t.tokens.total) || {};
+    addStat(tstats, "Subagents", (t && t.subagent_count) || 0);
+    addStat(tstats, "Input Tokens", tot.input_tokens || 0);
+    addStat(tstats, "Cache Read", tot.cache_read_tokens || 0);
+    addStat(tstats, "Output Tokens", tot.output_tokens || 0);
+    addStat(tstats, "Cache Hit %", (tot.cache_hit_pct || 0) + "%");
+
+    var wbox = document.getElementById("tools-worktrees-box");
+    wbox.innerHTML = "";
+    (t.worktrees || []).forEach(function(wt) {
+      var wrap = document.createElement("div");
+      wrap.style.padding = "8px 0";
+      wrap.style.borderTop = "1px solid var(--border)";
+      var hdr = document.createElement("div");
+      hdr.className = "mono";
+      hdr.style.fontWeight = "600";
+      hdr.textContent = (wt.is_main ? "[main] " : "[worktree] ") + wt.name + " (" + (wt.branch || "detached") + ") — " + wt.path;
+      wrap.appendChild(hdr);
+      var ags = wt.agents || [];
+      if (!ags.length) {
+        var empty = document.createElement("div");
+        empty.style.color = "var(--text-faint)";
+        empty.style.paddingLeft = "18px";
+        empty.textContent = "(no subagents)";
+        wrap.appendChild(empty);
+      } else {
+        ags.forEach(function(ag) {
+          var row = document.createElement("div");
+          row.className = "mono";
+          row.style.paddingLeft = "18px";
+          row.textContent = (ag.status === "running" ? "● " : "○ ") + ag.name + " [" + (ag.type || "subagent") + " · " + (ag.model || "-") + "] " + ag.status + " · tokens=" + (ag.used_tokens || 0);
+          wrap.appendChild(row);
+        });
+      }
+      wbox.appendChild(wrap);
+    });
+
+    var cbox = document.getElementById("tools-calls-box");
+    cbox.innerHTML = "";
+    if (!t.tools || !t.tools.length) {
+      cbox.textContent = "No tool calls recorded in session transcripts.";
+    } else {
+      var tbl = document.createElement("table");
+      tbl.className = "data-table";
+      tbl.innerHTML = "<thead><tr><th>Tool</th><th>Main</th><th>Subagents</th><th>Total</th></tr></thead>";
+      var tb = document.createElement("tbody");
+      t.tools.forEach(function(r) {
+        var tr = document.createElement("tr");
+        var td1 = document.createElement("td"); td1.className = "mono"; td1.textContent = r.name;
+        var td2 = document.createElement("td"); td2.className = "mono"; td2.textContent = String(r.main);
+        var td3 = document.createElement("td"); td3.className = "mono"; td3.textContent = String(r.sub);
+        var td4 = document.createElement("td"); td4.className = "mono"; td4.textContent = String(r.total);
+        tr.appendChild(td1); tr.appendChild(td2); tr.appendChild(td3); tr.appendChild(td4);
+        tb.appendChild(tr);
+      });
+      tbl.appendChild(tb);
+      cbox.appendChild(tbl);
+    }
+
+    var cat = document.getElementById("tools-catalog-box");
+    var sk = (t.skills || []).map(function(s) { return "/" + s.name; }).join(", ");
+    var ag = (t.agents_catalog || []).map(function(a) { return a.name + " (" + (a.model || "-") + ")"; }).join(", ");
+    cat.innerHTML = "";
+    var p1 = document.createElement("p"); p1.className = "mono"; p1.textContent = "Skills (" + (t.skills || []).length + "): " + (sk || "none");
+    var p2 = document.createElement("p"); p2.className = "mono"; p2.textContent = "Agents (" + (t.agents_catalog || []).length + "): " + (ag || "none");
+    cat.appendChild(p1);
+    cat.appendChild(p2);
+  }
+
+  function populateSelect(id, items, val) {
+    var sel = document.getElementById(id);
+    sel.innerHTML = "";
+    (items || []).forEach(function(it) {
+      var o = document.createElement("option");
+      o.value = it;
+      o.textContent = it;
+      if (it === val) o.selected = true;
+      sel.appendChild(o);
+    });
+  }
+
+  function renderEgm(egm) {
+    document.getElementById("egm-path-label").textContent = egm.path || "";
+    var c = egm.constants || {};
+    populateSelect("egm-f-class", c.CLASSES || ["A","B","C","F"], "B");
+    populateSelect("egm-f-harness", c.HARNESSES || ["agy","claude"], "agy");
+    populateSelect("egm-f-effort", c.EFFORTS || ["default"], "default");
+    populateSelect("egm-f-level", c.LEVELS || ["-"], "-");
+    populateSelect("egm-f-pass", c.PASSES || ["suffix","param"], "suffix");
+
+    var errBanner = document.getElementById("egm-error-banner");
+    if (egm.file_error) {
+      errBanner.style.display = "block";
+      errBanner.textContent = "✗ " + egm.file_error + " · popraw plik lub wklej poprawny JSON ponizej";
+    } else {
+      errBanner.style.display = "none";
+    }
+
+    var list = egm.list || [];
+    document.getElementById("egm-raw-json").value = JSON.stringify(list, null, 2);
+
+    var tbox = document.getElementById("egm-table-box");
+    tbox.innerHTML = "";
+    if (!list.length) {
+      tbox.textContent = egm.exists ? "No entries in models.json." : "models.json not created yet — click Seed default Gemini ladder or add an entry.";
+      return;
+    }
+    var tbl = document.createElement("table");
+    tbl.className = "data-table";
+    tbl.innerHTML = "<thead><tr><th>klasa</th><th>id</th><th>harness</th><th>effort</th><th>thinking</th><th>Actions</th></tr></thead>";
+    var tb = document.createElement("tbody");
+    list.forEach(function(e, idx) {
+      var tr = document.createElement("tr");
+      var thk = e.thinking ? (e.thinking.level + " (" + e.thinking.pass + ")") : "-";
+      [e.class, e.id, e.harness, e.effort, thk].forEach(function(txt) {
+        var td = document.createElement("td");
+        td.className = "mono";
+        td.textContent = txt;
+        tr.appendChild(td);
+      });
+      var act = document.createElement("td");
+      var eb = document.createElement("button");
+      eb.type = "button";
+      eb.textContent = "Edit";
+      eb.addEventListener("click", function() {
+        APP.egmEditIdx = idx;
+        document.getElementById("egm-form-heading").textContent = "Edit Entry #" + (idx + 1) + " (" + e.id + ")";
+        document.getElementById("egm-f-class").value = e.class;
+        document.getElementById("egm-f-id").value = e.id;
+        document.getElementById("egm-f-harness").value = e.harness;
+        document.getElementById("egm-f-effort").value = e.effort;
+        document.getElementById("egm-f-level").value = (e.thinking && e.thinking.level) || "-";
+        document.getElementById("egm-f-pass").value = (e.thinking && e.thinking.pass) || "suffix";
+        document.getElementById("btn-egm-cancel-edit").style.display = "inline-flex";
+      });
+      var db = document.createElement("button");
+      db.type = "button";
+      db.className = "danger";
+      db.style.marginLeft = "6px";
+      db.textContent = "Delete";
+      db.addEventListener("click", function() {
+        api("/api/egm", "POST", { action: "delete", index: idx }).then(function(res) {
+          toast("Deleted " + e.id, false);
+          renderEgm(res.egm);
+        }).catch(function(err) { toast(err.message, true); });
+      });
+      act.appendChild(eb);
+      act.appendChild(db);
+      tr.appendChild(act);
+      tb.appendChild(tr);
+    });
+    tbl.appendChild(tb);
+    tbox.appendChild(tbl);
+  }
+
+  // Event bindings
+  document.getElementById("btn-reset-all").addEventListener("click", function() {
+    api("/api/settings", "POST", { reset: true }).then(function() {
+      toast("All settings reset to schema defaults", false);
+      loadAll(false);
+    }).catch(function(err) { toast(err.message, true); });
+  });
+
+  document.querySelectorAll("[data-fcmd]").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      var cmd = btn.getAttribute("data-fcmd");
+      api("/api/factory", "POST", { cmd: cmd }).then(function(res) {
+        toast("Queued factory command: " + cmd + " (#" + res.inbox_count + ")", false);
+        loadAll(false);
+      }).catch(function(err) { toast(err.message, true); });
+    });
+  });
+
+  document.getElementById("btn-factory-answer").addEventListener("click", function() {
+    var val = document.getElementById("factory-answer-input").value;
+    api("/api/factory", "POST", { cmd: "answer", value: val }).then(function() {
+      document.getElementById("factory-answer-input").value = "";
+      toast("Answer queued in inbox.json", false);
+      loadAll(false);
+    }).catch(function(err) { toast(err.message, true); });
+  });
+
+  document.getElementById("btn-factory-threshold").addEventListener("click", function() {
+    var val = Number(document.getElementById("factory-threshold-input").value);
+    api("/api/factory", "POST", { cmd: "set_threshold", value: val }).then(function() {
+      toast("Threshold command queued (" + val + "k)", false);
+      loadAll(false);
+    }).catch(function(err) { toast(err.message, true); });
+  });
+
+  document.getElementById("btn-sl-on").addEventListener("click", function() {
+    api("/api/statusline", "POST", { action: "on" }).then(function(res) {
+      toast(res.message || "Statusline wired ON", false);
+      loadAll(false);
+    }).catch(function(err) { toast(err.message, true); });
+  });
+
+  document.getElementById("btn-sl-off").addEventListener("click", function() {
+    api("/api/statusline", "POST", { action: "off" }).then(function(res) {
+      toast(res.message || "Statusline wired OFF", false);
+      loadAll(false);
+    }).catch(function(err) { toast(err.message, true); });
+  });
+
+  document.getElementById("btn-tools-refresh").addEventListener("click", function() {
+    api("/api/tools", "GET").then(function(res) {
+      renderTools(res.tools);
+      toast("Tools inventory refreshed", false);
+    }).catch(function(err) { toast(err.message, true); });
+  });
+
+  document.getElementById("btn-egm-seed").addEventListener("click", function() {
+    api("/api/egm", "POST", { action: "seed_gemini" }).then(function(res) {
+      toast("Seeded default Gemini ladder in models.json", false);
+      renderEgm(res.egm);
+    }).catch(function(err) { toast(err.message, true); });
+  });
+
+  function clearEgmEdit() {
+    APP.egmEditIdx = null;
+    document.getElementById("egm-form-heading").textContent = "Add / Edit Model Entry";
+    document.getElementById("egm-f-id").value = "";
+    document.getElementById("btn-egm-cancel-edit").style.display = "none";
+  }
+  document.getElementById("btn-egm-cancel-edit").addEventListener("click", clearEgmEdit);
+
+  document.getElementById("btn-egm-save-entry").addEventListener("click", function() {
+    var entry = {
+      class: document.getElementById("egm-f-class").value,
+      id: document.getElementById("egm-f-id").value,
+      harness: document.getElementById("egm-f-harness").value,
+      effort: document.getElementById("egm-f-effort").value,
+      thinking: {
+        level: document.getElementById("egm-f-level").value,
+        pass: document.getElementById("egm-f-pass").value
+      }
+    };
+    var payload = APP.egmEditIdx === null
+      ? { action: "add", entry: entry }
+      : { action: "update", index: APP.egmEditIdx, entry: entry };
+    api("/api/egm", "POST", payload).then(function(res) {
+      toast("Saved model " + entry.id, false);
+      clearEgmEdit();
+      renderEgm(res.egm);
+    }).catch(function(err) { toast(err.message, true); });
+  });
+
+  document.getElementById("btn-egm-save-raw").addEventListener("click", function() {
+    var raw = document.getElementById("egm-raw-json").value;
+    api("/api/egm", "POST", { action: "put", raw: raw }).then(function(res) {
+      toast("Validated and saved models.json", false);
+      clearEgmEdit();
+      renderEgm(res.egm);
+    }).catch(function(err) { toast(err.message, true); });
+  });
+
+  function loadAll(showNotice) {
+    api("/api/state", "GET").then(function(st) {
+      if (st.csrf_token) CSRF = st.csrf_token;
+      APP.schema = st.schema || [];
+      APP.settings = st.settings || {};
+      document.getElementById("hdr-version").textContent = "v" + (st.version || "0.14.0");
+      document.getElementById("hdr-repo").textContent = st.repo_name || st.repo_root || "";
+      document.getElementById("settings-path-label").textContent = "Settings file: " + (st.settings_path || "");
+
+      renderSettingsGroup("rows-core", "core");
+      renderSettingsGroup("rows-tldr", "tldr");
+      renderSettingsGroup("rows-ctx", "ctx");
+      renderSettingsGroup("rows-handoff", "handoff");
+      renderSettingsGroup("rows-orch", "orch");
+      renderSettingsGroup("rows-statusline", "statusline");
+      renderSettingsGroup("rows-tools", "tools");
+      renderSettingsGroup("rows-egm", "egm");
+
+      renderHandoff(st.handoff || {});
+      renderOrch(st.orch || {});
+      renderStatusline(st.statusline || {});
+      renderTools(st.tools || {});
+      renderEgm(st.egm || {});
+      if (showNotice) toast("Refreshed", false);
+    }).catch(function(err) {
+      toast("Load error: " + err.message, true);
+    });
+  }
+
+  var startHash = (window.location.hash || "").replace(/^#/, "");
+  activateTab(startHash || INITIAL_TAB || "junkd");
+  loadAll(false);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def render_html_page(csrf_token: str, initial_tab: str) -> str:
+    safe_tab = initial_tab if initial_tab in VALID_TABS else "junkd"
+    return HTML_DOCUMENT.replace("__JUNKD_CSRF_TOKEN__", csrf_token).replace("__JUNKD_INITIAL_TAB__", safe_tab)
+
+
+# ── HTTP Server & State Aggregator ───────────────────────────────────────────
+
+
+class JunkdWebContext:
+    def __init__(
+        self,
+        cwd: str,
+        app_dir: str,
+        data_dir: str,
+        session_id: Optional[str],
+        initial_tab: str,
+        max_requests: int = 0,
+        idle_timeout: float = 0.0,
+    ) -> None:
+        self.cwd = os.path.abspath(cwd)
+        self.repo_root = find_repo_root(self.cwd)
+        self.app_dir = app_dir
+        self.data_dir = data_dir
+        self.settings_path = os.path.join(self.data_dir, "settings.json")
+        self.session_id = session_id
+        self.initial_tab = initial_tab
+        self.csrf_token = secrets.token_hex(16)
+        self.version = detect_plugin_version()
+        self.lock = threading.Lock()
+        self.max_requests = max_requests
+        self.handled_requests = 0
+        self.idle_timeout = idle_timeout
+        self.last_activity = time.monotonic()
+        self.bound_port = 0
+
+    def collect_tools(self) -> Dict[str, Any]:
+        if JUNKD_TOOLS is not None:
+            return JUNKD_TOOLS.collect_inventory(
+                cwd=self.cwd,
+                data_dir=self.data_dir,
+                app_dir=self.app_dir,
+                session_id=self.session_id,
+            )
+        return {
+            "enabled": True,
+            "repo_root": self.repo_root,
+            "cwd": self.cwd,
+            "session_id": self.session_id or "",
+            "worktrees": [],
+            "subagent_count": 0,
+            "tools": [],
+            "mcp": [],
+            "tokens": {"root": {}, "subagents": {}, "total": {}},
+            "skills": [],
+            "agents_catalog": [],
+        }
+
+    def full_state(self, include_csrf: bool = True) -> Dict[str, Any]:
+        stored = run_cfg_safe(JUNKD_CFG.load_stored, self.data_dir, self.settings_path)
+        eff = JUNKD_CFG.effective_settings(stored)
+        schema = JUNKD_CFG.schema_output()
+        handoff = read_handoff_tab_data(
+            self.repo_root,
+            self.data_dir,
+            stale_days=int(eff.get("handoff_staleDays", 30)),
+        )
+        orch = read_orch_summary(self.repo_root)
+        statusline = read_statusline_state(self.app_dir, self.data_dir, self.repo_root)
+        tools = self.collect_tools()
+        egm = read_egm_state(self.data_dir)
+        out: Dict[str, Any] = {
+            "ok": True,
+            "version": self.version,
+            "repo_root": self.repo_root,
+            "repo_name": os.path.basename(self.repo_root.rstrip("/")) or self.repo_root,
+            "data_dir": self.data_dir,
+            "settings_path": self.settings_path,
+            "schema": schema,
+            "settings": eff,
+            "handoff": handoff,
+            "orch": orch,
+            "statusline": statusline,
+            "tools": tools,
+            "egm": egm,
+        }
+        if include_csrf:
+            out["csrf_token"] = self.csrf_token
+        return out
+
+    def apply_settings_payload(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self.lock:
+            if body.get("reset") is True:
+                run_cfg_safe(JUNKD_CFG.check_no_symlink, self.data_dir, self.settings_path)
+                if os.path.exists(self.settings_path):
+                    run_cfg_safe(JUNKD_CFG.atomic_write, self.data_dir, self.settings_path, {})
+                return JUNKD_CFG.effective_settings({})
+
+            if isinstance(body.get("reset"), list):
+                keys = body["reset"]
+                for k in keys:
+                    if k not in JUNKD_CFG.BY_KEY:
+                        raise WebError(f"unknown setting '{k}'", 400)
+                stored = run_cfg_safe(JUNKD_CFG.load_stored, self.data_dir, self.settings_path)
+                updated = dict(stored)
+                for k in keys:
+                    updated.pop(k, None)
+                run_cfg_safe(JUNKD_CFG.atomic_write, self.data_dir, self.settings_path, updated)
+                return JUNKD_CFG.effective_settings(updated)
+
+            updates: Dict[str, Any] = {}
+            if isinstance(body.get("updates"), dict):
+                updates = dict(body["updates"])
+            elif "key" in body and "value" in body:
+                updates = {str(body["key"]): body["value"]}
+            else:
+                updates = {k: v for k, v in body.items() if k in JUNKD_CFG.BY_KEY}
+                unknown = [k for k in body.keys() if k not in JUNKD_CFG.BY_KEY]
+                if unknown:
+                    raise WebError(f"unknown setting '{unknown[0]}'", 400)
+
+            if not updates:
+                raise WebError("no settings updates provided", 400)
+
+            stored = run_cfg_safe(JUNKD_CFG.load_stored, self.data_dir, self.settings_path)
+            updated = dict(stored)
+            touched = set()
+            for k, raw_v in updates.items():
+                if k not in JUNKD_CFG.BY_KEY:
+                    raise WebError(f"unknown setting '{k}'", 400)
+                val, err = JUNKD_CFG.coerce_value(JUNKD_CFG.BY_KEY[k], raw_v)
+                if err is not None:
+                    raise WebError(err, 400)
+                updated[k] = val
+                touched.add(k)
+
+            cand_eff = JUNKD_CFG.effective_settings(updated)
+            if "egm_models" in touched and cand_eff["egm_models"] is True and not cand_eff["egm_enabled"]:
+                raise WebError("egm_models requires egm_enabled=true", 400)
+
+            run_cfg_safe(JUNKD_CFG.atomic_write, self.data_dir, self.settings_path, updated)
+            return cand_eff
+
+    def apply_egm_payload(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self.lock:
+            action = str(body.get("action") or "").strip().lower()
+            cur = read_egm_state(self.data_dir)
+
+            if action == "seed_gemini":
+                if cur["file_error"] is not None and not body.get("force"):
+                    raise WebError(f"{cur['file_error']} · popraw plik przed nadpisaniem", 400)
+                write_egm_entries(self.data_dir, list(GEMINI_LADDER_SEED))
+                return read_egm_state(self.data_dir)
+
+            if action in ("put", "save_all"):
+                if "raw" in body and isinstance(body["raw"], str):
+                    entries, err = parse_egm_file_text(body["raw"])
+                elif isinstance(body.get("entries"), list):
+                    entries, err = parse_egm_file_text(json.dumps(body["entries"]))
+                else:
+                    raise WebError("put requires 'raw' JSON string or 'entries' array", 400)
+                if err is not None or entries is None:
+                    raise WebError(err or "invalid models.json payload", 400)
+                for idx, item in enumerate(entries):
+                    if has_egm_duplicate(entries, item, except_index=idx):
+                        raise WebError(
+                            f"taki model juz jest: {item['id']} (klasa {item['class']}, {item['harness']})",
+                            400,
+                        )
+                write_egm_entries(self.data_dir, entries)
+                return read_egm_state(self.data_dir)
+
+            # add / update / delete refuse to clobber a broken file on disk
+            if cur["file_error"] is not None:
+                raise WebError(f"{cur['file_error']} · popraw plik recznie", 400)
+            current_list: List[Dict[str, Any]] = list(cur["list"])
+
+            if action == "add":
+                entry, err = parse_egm_entry(body.get("entry"))
+                if err is not None or entry is None:
+                    raise WebError(err or "invalid entry", 400)
+                if has_egm_duplicate(current_list, entry):
+                    raise WebError(
+                        f"taki model juz jest: {entry['id']} (klasa {entry['class']}, {entry['harness']})",
+                        400,
+                    )
+                current_list.append(entry)
+                write_egm_entries(self.data_dir, current_list)
+                return read_egm_state(self.data_dir)
+
+            if action in ("update", "edit"):
+                idx = body.get("index")
+                if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= len(current_list):
+                    raise WebError(f"invalid entry index: {idx!r}", 400)
+                entry, err = parse_egm_entry(body.get("entry"))
+                if err is not None or entry is None:
+                    raise WebError(err or "invalid entry", 400)
+                if has_egm_duplicate(current_list, entry, except_index=idx):
+                    raise WebError(
+                        f"taki model juz jest: {entry['id']} (klasa {entry['class']}, {entry['harness']})",
+                        400,
+                    )
+                current_list[idx] = entry
+                write_egm_entries(self.data_dir, current_list)
+                return read_egm_state(self.data_dir)
+
+            if action == "delete":
+                idx = body.get("index")
+                if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= len(current_list):
+                    raise WebError(f"invalid entry index: {idx!r}", 400)
+                current_list.pop(idx)
+                write_egm_entries(self.data_dir, current_list)
+                return read_egm_state(self.data_dir)
+
+            raise WebError(
+                f"unknown egm action {action!r} (expected seed_gemini, add, update, delete, or put)",
+                400,
+            )
+
+
+class JunkdHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address: Tuple[str, int], handler_cls, ctx: JunkdWebContext) -> None:
+        super().__init__(server_address, handler_cls)
+        self.ctx = ctx
+
+
+class JunkdRequestHandler(BaseHTTPRequestHandler):
+    server: JunkdHTTPServer
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Keep stdout/stderr clean unless JUNKD_WEB_VERBOSE=1
+        if os.environ.get("JUNKD_WEB_VERBOSE") == "1":
+            super().log_message(format, *args)
+
+    def _allowed_hosts(self) -> Tuple[str, ...]:
+        p = self.server.ctx.bound_port
+        return (f"127.0.0.1:{p}", "127.0.0.1")
+
+    def _allowed_origins(self) -> Tuple[str, ...]:
+        p = self.server.ctx.bound_port
+        return (f"http://127.0.0.1:{p}", "http://127.0.0.1")
+
+    def _verify_host(self) -> bool:
+        host = (self.headers.get("Host") or "").strip()
+        if not host:
+            return True
+        return host in self._allowed_hosts()
+
+    def _verify_post_security(self) -> Optional[str]:
+        if not self._verify_host():
+            return "invalid Host header (127.0.0.1 required)"
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and origin not in self._allowed_origins():
+            return f"cross-origin request rejected (Origin: {origin})"
+        referer = (self.headers.get("Referer") or "").strip()
+        if referer and not any(referer.startswith(o + "/") or referer == o for o in self._allowed_origins()):
+            return "cross-origin Referer rejected"
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            return f"cross-site request rejected (Sec-Fetch-Site: {sfs})"
+        tok = (self.headers.get("X-Junkd-Token") or "").strip()
+        if not tok or not secrets.compare_digest(tok, self.server.ctx.csrf_token):
+            return "missing or invalid X-Junkd-Token CSRF header"
+        return None
+
+    def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+        raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_html(self, status: int, html_text: str) -> None:
+        raw = html_text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'",
+        )
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json_body(self) -> Dict[str, Any]:
+        length_raw = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(length_raw)
+        except ValueError:
+            raise WebError("invalid Content-Length", 400)
+        if length < 0 or length > 2 * 1024 * 1024:
+            raise WebError("request body too large", 413)
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except ValueError as exc:
+            raise WebError(f"invalid JSON body: {exc}", 400)
+        if not isinstance(parsed, dict):
+            raise WebError("JSON body must be an object {...}", 400)
+        return parsed
+
+    def _after_request(self) -> None:
+        ctx = self.server.ctx
+        with ctx.lock:
+            ctx.last_activity = time.monotonic()
+            ctx.handled_requests += 1
+            should_stop = ctx.max_requests > 0 and ctx.handled_requests >= ctx.max_requests
+        if should_stop:
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+    def do_GET(self) -> None:
+        try:
+            if not self._verify_host():
+                self._send_json(403, {"ok": False, "error": "invalid Host header"})
+                return
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and origin not in self._allowed_origins():
+                self._send_json(403, {"ok": False, "error": "cross-origin GET rejected"})
+                return
+
+            parsed_url = urllib.parse.urlparse(self.path)
+            route = parsed_url.path
+            ctx = self.server.ctx
+
+            if route in ("/", "/index.html"):
+                qs = urllib.parse.parse_qs(parsed_url.query)
+                tab = (qs.get("tab", [ctx.initial_tab])[0] or ctx.initial_tab).lower()
+                tab = TAB_ALIASES.get(tab, tab)
+                self._send_html(200, render_html_page(ctx.csrf_token, tab))
+                return
+
+            if route == "/api/state":
+                self._send_json(200, ctx.full_state(include_csrf=True))
+                return
+
+            if route == "/api/schema":
+                self._send_json(200, {"ok": True, "schema": JUNKD_CFG.schema_output()})
+                return
+
+            if route == "/api/settings":
+                stored = run_cfg_safe(JUNKD_CFG.load_stored, ctx.data_dir, ctx.settings_path)
+                self._send_json(200, {"ok": True, "settings": JUNKD_CFG.effective_settings(stored)})
+                return
+
+            if route == "/api/handoff":
+                stored = run_cfg_safe(JUNKD_CFG.load_stored, ctx.data_dir, ctx.settings_path)
+                eff = JUNKD_CFG.effective_settings(stored)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "handoff": read_handoff_tab_data(
+                            ctx.repo_root,
+                            ctx.data_dir,
+                            stale_days=int(eff.get("handoff_staleDays", 30)),
+                        ),
+                    },
+                )
+                return
+
+            if route == "/api/tools":
+                self._send_json(200, {"ok": True, "tools": ctx.collect_tools()})
+                return
+
+            if route == "/api/egm":
+                self._send_json(200, {"ok": True, "egm": read_egm_state(ctx.data_dir)})
+                return
+
+            self._send_json(404, {"ok": False, "error": f"not found: {route}"})
+        except WebError as exc:
+            self._send_json(exc.status, {"ok": False, "error": exc.message})
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+        finally:
+            self._after_request()
+
+    def do_POST(self) -> None:
+        try:
+            sec_err = self._verify_post_security()
+            if sec_err:
+                self._send_json(403, {"ok": False, "error": sec_err})
+                return
+
+            route = urllib.parse.urlparse(self.path).path
+            ctx = self.server.ctx
+            body = self._read_json_body()
+
+            if route == "/api/settings":
+                eff = ctx.apply_settings_payload(body)
+                self._send_json(200, {"ok": True, "settings": eff})
+                return
+
+            if route == "/api/egm":
+                egm = ctx.apply_egm_payload(body)
+                self._send_json(200, {"ok": True, "egm": egm})
+                return
+
+            if route == "/api/factory":
+                cmd = str(body.get("cmd") or "")
+                entry, count = enqueue_factory_command(ctx.repo_root, cmd, body.get("value"))
+                self._send_json(200, {"ok": True, "entry": entry, "inbox_count": count})
+                return
+
+            if route == "/api/statusline":
+                act = str(body.get("action") or "")
+                st = run_statusline_action(
+                    ctx.app_dir,
+                    ctx.data_dir,
+                    ctx.repo_root,
+                    act,
+                    force=bool(body.get("force")),
+                )
+                self._send_json(200, {"ok": True, "statusline": st, "message": st.get("message", "")})
+                return
+
+            self._send_json(404, {"ok": False, "error": f"not found: {route}"})
+        except WebError as exc:
+            self._send_json(exc.status, {"ok": False, "error": exc.message})
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+        finally:
+            self._after_request()
+
+
+def render_terminal_summary(ctx: JunkdWebContext) -> str:
+    st = ctx.full_state(include_csrf=False)
+    eff = st["settings"]
+    fstate = st["handoff"].get("state") or {}
+    orch_s = st["orch"].get("summary") or {}
+    sl = st["statusline"]
+    egm = st["egm"]
+    lines = [
+        f"junkd v{st['version']} · {st['repo_name']} (terminal summary)",
+        f"  settings   : {st['settings_path']}",
+        f"  core       : output_style={eff['core_output_style']} · cache_check_sessions={eff['core_cache_check_sessions']}",
+        f"  tldr / ctx : tldr={eff['tldr_enabled']} (terse={eff['tldr_terse']}, N={eff['tldr_sentences']}) · ctx_limit={eff['ctx_enabled']} ({eff['ctx_threshold']} {eff['ctx_action']})",
+        f"  handoff    : enabled={eff['handoff_enabled']} · threshold={eff['handoff_threshold']}k · factory={fstate.get('phase', 'INACTIVE')} · saved={len(st['handoff'].get('handoffs') or [])}",
+        f"  orch       : enabled={eff['orch_enabled']} · guard={eff['orch_guard']} · tasks={orch_s.get('total', 0)} (todo={orch_s.get('todo', 0)}, in_progress={orch_s.get('in_progress', 0)}, done={orch_s.get('done', 0)})",
+        f"  statusline : {sl.get('setup_status', 'off')}",
+        f"  egm        : enabled={eff['egm_enabled']} · models={eff['egm_models']} · entries={len(egm.get('list') or [])}",
+        "  tip        : pass `--web` to bind 127.0.0.1 and print an SSH port-forwarding tunnel command.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def open_browser_gui(url: str) -> None:
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    if not shutil.which(opener):
+        return
+    try:
+        subprocess.Popen(
+            [opener, url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="junkd-web",
+        description="6-tab localhost web control panel for junkd on Antigravity CLI (agy).",
+    )
+    ap.add_argument(
+        "--tab",
+        default="junkd",
+        help="Initial tab to focus: junkd, handoff (or factory), orch, statusline, tools, egm.",
+    )
+    ap.add_argument("--port", type=int, default=0, help="TCP port on 127.0.0.1 (default: 0 ephemeral).")
+    ap.add_argument("--web", action="store_true", help="Explicitly serve web panel (prints SSH tunnel when headless).")
+    ap.add_argument("--serve", action="store_true", help="Alias for --web.")
+    ap.add_argument(
+        "--auto",
+        action="store_true",
+        help="Auto mode: open browser on GUI desktop, or print terminal summary and exit 0 on SSH/headless.",
+    )
+    ap.add_argument("--summary", action="store_true", help="Print terminal status summary and exit 0.")
+    ap.add_argument("--dump-html", action="store_true", help="Print self-contained HTML to stdout and exit 0.")
+    ap.add_argument("--no-open", action="store_true", help="Never invoke open / xdg-open.")
+    ap.add_argument("--once", action="store_true", help="Exit cleanly after serving 1 HTTP request.")
+    ap.add_argument("--max-requests", type=int, default=0, help="Exit cleanly after serving N HTTP requests.")
+    ap.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=1800.0,
+        help="Shutdown server after N seconds of inactivity (default: 1800; 0 disables).",
+    )
+    ap.add_argument("--port-file", help="Write bound port number to this file once listening.")
+    ap.add_argument("--cwd", help="Repository/workspace directory (default: current directory).")
+    ap.add_argument("--data-dir", help="Override JD_DATA directory.")
+    ap.add_argument("--app-dir", help="Override ANTIGRAVITY_APP_DATA_DIR directory.")
+    ap.add_argument("--session", help="Override root conversation ID for the Tools tab.")
+
+    args = ap.parse_args(argv)
+
+    tab = TAB_ALIASES.get(args.tab.strip().lower(), args.tab.strip().lower())
+    if tab not in VALID_TABS:
+        sys.stderr.write(f"junkd-web: unknown --tab {args.tab!r} (expected {', '.join(VALID_TABS)})\n")
+        return 2
+    if args.port < 0 or args.port > 65535:
+        sys.stderr.write(f"junkd-web: --port {args.port} out of range (0..65535)\n")
+        return 2
+
+    if args.dump_html:
+        sys.stdout.write(render_html_page("offline-preview-token", tab))
+        return 0
+
+    app_dir = resolve_app_dir(args.app_dir)
+    data_dir = resolve_data_dir(args.data_dir, app_dir)
+    max_req = 1 if args.once else max(0, args.max_requests)
+
+    ctx = JunkdWebContext(
+        cwd=args.cwd or os.getcwd(),
+        app_dir=app_dir,
+        data_dir=data_dir,
+        session_id=args.session,
+        initial_tab=tab,
+        max_requests=max_req,
+        idle_timeout=args.idle_timeout,
+    )
+
+    headless, headless_reason = is_ssh_or_headless()
+    explicit_web = args.web or args.serve
+
+    if args.summary or (args.auto and headless and not explicit_web):
+        try:
+            sys.stdout.write(render_terminal_summary(ctx))
+            return 0
+        except WebError as exc:
+            sys.stderr.write(f"junkd-web: {exc.message}\n")
+            return 1
+
+    try:
+        httpd = JunkdHTTPServer(("127.0.0.1", args.port), JunkdRequestHandler, ctx)
+    except OSError as exc:
+        sys.stderr.write(f"junkd-web: cannot bind 127.0.0.1:{args.port}: {exc}\n")
+        return 1
+
+    bound_port = int(httpd.server_address[1])
+    ctx.bound_port = bound_port
+    url = f"http://127.0.0.1:{bound_port}/#{tab}"
+
+    if args.port_file:
+        try:
+            pf_parent = os.path.dirname(os.path.abspath(args.port_file))
+            if pf_parent:
+                os.makedirs(pf_parent, exist_ok=True)
+            with open(args.port_file, "w", encoding="utf-8") as pfh:
+                pfh.write(f"{bound_port}\n")
+        except OSError as exc:
+            httpd.server_close()
+            sys.stderr.write(f"junkd-web: cannot write --port-file {args.port_file}: {exc}\n")
+            return 1
+
+    if headless:
+        target = ssh_target_label()
+        sys.stdout.write(f"junkd-web listening on 127.0.0.1:{bound_port} ({headless_reason} mode — browser not launched)\n")
+        sys.stdout.write(f"SSH tunnel: ssh -L {bound_port}:127.0.0.1:{bound_port} {target}\n")
+        sys.stdout.write(f"Open locally: {url}\n")
+        sys.stdout.flush()
+    else:
+        sys.stdout.write(f"junkd-web listening on {url}\n")
+        sys.stdout.flush()
+        if not args.no_open:
+            open_browser_gui(url)
+
+    def _sig_handler(_signum, _frame):
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _sig_handler)
+    signal.signal(signal.SIGINT, _sig_handler)
+
+    if ctx.idle_timeout and ctx.idle_timeout > 0:
+        def _idle_watchdog() -> None:
+            while True:
+                time.sleep(min(0.25, max(0.05, ctx.idle_timeout / 4.0)))
+                with ctx.lock:
+                    elapsed = time.monotonic() - ctx.last_activity
+                if elapsed >= ctx.idle_timeout:
+                    httpd.shutdown()
+                    return
+
+        threading.Thread(target=_idle_watchdog, daemon=True).start()
+
+    try:
+        httpd.serve_forever(poll_interval=0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

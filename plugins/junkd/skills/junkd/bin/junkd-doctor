@@ -1,18 +1,249 @@
 #!/usr/bin/env bash
-# Is junkd live in Claude Code, installed from a local checkout (a directory marketplace)? One line per check:
+# Is junkd live in Claude Code or Antigravity CLI (agy)?
+#
+# Claude Code checks (under ${CLAUDE_CONFIG_DIR:-$HOME/.claude}):
 #   PASS|FAIL  enabled      settings.json enabledPlugins["junkd@junk-drawer"] is true
 #   PASS|FAIL  installed    plugins/installed_plugins.json has a junkd@junk-drawer entry
 #   PASS|FAIL  marketplace  plugins/known_marketplaces.json "junk-drawer" is a directory source whose path is a
 #                           checkout: a folder with .claude-plugin/marketplace.json that lists junkd
 #   PASS|FAIL  symlinks     the checkout's junkd plugin root has bin, agents and scripts as symlinks that resolve
-#   PASS|INFO  agents       junkd/orch/_agents/<CLAUDE_CODE_SESSION_ID>/ exists (the SubagentStop hook ran in this
-#                           session); INFO when no subagent stopped yet or no session id is set: never a failure
-# All under ${CLAUDE_CONFIG_DIR:-$HOME/.claude}. Exits 1 on any FAIL, 0 otherwise. Reads only, writes nothing.
-# Claude Code only: on Codex, Kimi Code and OpenCode (host-lib picks the host) it prints "Claude Code only" and
-# exits 0; with no host signal at all it exits 2, as the other helpers do.
+#   PASS|INFO  agents       junkd/orch/_agents/<CLAUDE_CODE_SESSION_ID>/ exists; INFO when no subagent stopped yet
+#
+# Antigravity CLI checks (`--agy`, `JD_HOST=agy`, `JUNK_DRAWER_RUNTIME=agy`, or `ANTIGRAVITY_*` env):
+#   PASS|FAIL  deps         python3, jq and git are available on PATH
+#   PASS|FAIL  agy          agy CLI binary is available on PATH
+#   PASS|FAIL  data         $JD_DATA and $JD_DATA/settings.json are non-symlinked and valid JSON
+#   PASS|FAIL  plugin       ${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}/junkd bundle has valid manifest,
+#                           15 skills, 10 agents, hooks.json and zero symlinks (notes repo checkout if not installed)
+#   PASS|FAIL  helpers      junkd-cfg, junkd-web, junkd-tools, orch-agy-hook and harness-agy (plus ahandoff-run if present)
+#   PASS|FAIL|INFO statusline  statusLine state in ${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/settings.json
+#   PASS|INFO  agents       $JD_DATA/orch/_agents/<ANTIGRAVITY_CONVERSATION_ID>/ subagent records folder
+#
+# On Codex, Kimi Code and OpenCode it prints "junkd-doctor: Claude Code only (this host is <host>)" and exits 0;
+# with no host signal at all it exits 2. Exits 1 on any FAIL, 0 otherwise. Reads only, writes nothing.
+
 case "$0" in */*) here=${0%/*} ;; *) here=. ;; esac # no dirname: a hook may run with a bare PATH
+
+doc_force_host=""
+caller_jd_host="${JD_HOST:-}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --agy) doc_force_host=agy ;;
+        --claude) doc_force_host=claude ;;
+        -h | --help)
+            echo "usage: junkd-doctor [--agy | --claude]"
+            exit 0
+            ;;
+        *)
+            echo "junkd-doctor: unknown argument '$1' (expected --agy or --claude)" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+if [ -n "$doc_force_host" ]; then
+    JUNK_DRAWER_RUNTIME="$doc_force_host"
+elif [ -z "${JUNK_DRAWER_RUNTIME:-}" ] && [ -n "$caller_jd_host" ] &&
+    [ -z "${CLAUDECODE:-}${CLAUDE_PLUGIN_ROOT:-}${CODEX_THREAD_ID:-}${KIMI_PLUGIN_ROOT:-}${OPENCODE:-}${OPENCODE_PID:-}" ]; then
+    JUNK_DRAWER_RUNTIME="$caller_jd_host"
+fi
+
 . "$here/host-lib" || exit 2
 jd_host || exit 2
+
+fails=0
+pass() { printf 'PASS  %-12s %s\n' "$1" "$2"; }
+fail() { printf 'FAIL  %-12s %s\n' "$1" "$2"; fails=$((fails + 1)); }
+info() { printf 'INFO  %-12s %s\n' "$1" "$2"; }
+
+if [ "$JD_HOST" = agy ]; then
+    missing_deps=""
+    for dep in python3 jq git; do
+        command -v "$dep" >/dev/null 2>&1 || missing_deps="$missing_deps $dep"
+    done
+    if [ -n "$missing_deps" ]; then
+        fail deps "missing required tool(s) on PATH:$missing_deps"
+    else
+        pass deps "python3, jq and git are on PATH"
+    fi
+
+    if agy_bin=$(command -v agy 2>/dev/null) && [ -n "$agy_bin" ]; then
+        pass agy "agy CLI found at $agy_bin"
+    else
+        fail agy "agy CLI is not on PATH"
+    fi
+
+    app_dir="${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}"
+    while [ "$app_dir" != "/" ] && [ "${app_dir%/}" != "$app_dir" ]; do app_dir="${app_dir%/}"; done
+    data_dir="${JD_DATA:-$app_dir/junk-drawer}"
+    while [ "$data_dir" != "/" ] && [ "${data_dir%/}" != "$data_dir" ]; do data_dir="${data_dir%/}"; done
+    data_settings="$data_dir/settings.json"
+
+    if [ -L "$app_dir" ]; then
+        fail data "refusing symlinked ANTIGRAVITY_APP_DATA_DIR: $app_dir"
+    elif [ -L "$data_dir" ]; then
+        fail data "refusing symlinked JD_DATA directory: $data_dir"
+    elif [ -e "$data_dir" ] && [ ! -d "$data_dir" ]; then
+        fail data "JD_DATA path exists and is not a folder: $data_dir"
+    elif [ -L "$data_settings" ]; then
+        fail data "refusing symlinked settings file: $data_settings"
+    elif [ -e "$data_settings" ] && [ -d "$data_settings" ]; then
+        fail data "settings.json is a folder, not a file: $data_settings"
+    elif [ -e "$data_settings" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            if jq -e 'type == "object"' "$data_settings" >/dev/null 2>&1; then
+                pass data "$data_settings is valid JSON"
+            else
+                fail data "$data_settings does not parse as a JSON object"
+            fi
+        elif command -v python3 >/dev/null 2>&1 &&
+            python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d, dict) else 1)' "$data_settings" >/dev/null 2>&1; then
+            pass data "$data_settings is valid JSON"
+        else
+            fail data "cannot validate $data_settings"
+        fi
+    else
+        pass data "$data_dir ready (using defaults; core_output_style=off)"
+    fi
+
+    here_phys=$(cd -P "$here" 2>/dev/null && pwd || printf '%s' "$here")
+    checkout_root=""
+    for cand_root in "$here_phys/../../../../.." "$here_phys/../../.."; do
+        if [ -d "$cand_root" ]; then
+            cr=$(cd -P "$cand_root" 2>/dev/null && pwd || true)
+            if [ -n "$cr" ] && [ -f "$cr/bin/agy-plugin.sh" ] && [ -f "$cr/plugins/junkd/.claude-plugin/plugin.json" ]; then
+                checkout_root="$cr"
+                break
+            fi
+        fi
+    done
+
+    plugins_dir="${AGY_PLUGINS_DIR:-${HOME:-}/.gemini/config/plugins}"
+    while [ "$plugins_dir" != "/" ] && [ "${plugins_dir%/}" != "$plugins_dir" ]; do plugins_dir="${plugins_dir%/}"; done
+    pkg_dir="$plugins_dir/junkd"
+    pkg_manifest="$pkg_dir/.antigravity-plugin/plugin.json"
+
+    if [ -L "$pkg_dir" ]; then
+        fail plugin "$pkg_dir is a symlink (install dereferenced bundle with bin/agy-plugin.sh)"
+    elif [ ! -d "$pkg_dir" ]; then
+        if [ -n "$checkout_root" ]; then
+            fail plugin "$pkg_dir is not installed (repo checkout at $checkout_root; run $checkout_root/bin/agy-plugin.sh)"
+        else
+            fail plugin "$pkg_dir is not installed (run bin/agy-plugin.sh)"
+        fi
+    elif [ ! -f "$pkg_manifest" ]; then
+        fail plugin "missing $pkg_manifest (re-run bin/agy-plugin.sh)"
+    else
+        pkg_err=""
+        pkg_ver="?"
+        if command -v jq >/dev/null 2>&1; then
+            if [ "$(jq -r '.name // empty' "$pkg_manifest" 2>/dev/null)" != "junkd" ]; then
+                pkg_err="manifest name is not junkd"
+            else
+                pkg_ver=$(jq -r '.version // "?"' "$pkg_manifest" 2>/dev/null)
+            fi
+        fi
+        skill_n=0
+        if [ -d "$pkg_dir/skills" ]; then
+            skill_n=$(find "$pkg_dir/skills" -mindepth 2 -maxdepth 2 -name 'SKILL.md' -type f 2>/dev/null | wc -l | tr -d ' ')
+        fi
+        [ "$skill_n" = "15" ] || pkg_err="${pkg_err:+$pkg_err; }expected 15 skills, found $skill_n"
+
+        agent_n=0
+        if [ -d "$pkg_dir/agents" ]; then
+            agent_n=$(find "$pkg_dir/agents" -mindepth 1 -maxdepth 1 -name '*.md' -type f 2>/dev/null | wc -l | tr -d ' ')
+        fi
+        [ "$agent_n" = "10" ] || pkg_err="${pkg_err:+$pkg_err; }expected 10 agents, found $agent_n"
+
+        if [ ! -f "$pkg_dir/hooks.json" ]; then
+            pkg_err="${pkg_err:+$pkg_err; }missing hooks.json"
+        elif command -v jq >/dev/null 2>&1 && ! jq -e '.junkd | type == "object"' "$pkg_dir/hooks.json" >/dev/null 2>&1; then
+            pkg_err="${pkg_err:+$pkg_err; }hooks.json lacks .junkd object"
+        fi
+
+        pkg_links=$(find "$pkg_dir" -type l 2>/dev/null | head -n 1 || true)
+        [ -z "$pkg_links" ] || pkg_err="${pkg_err:+$pkg_err; }contains symlink(s)"
+
+        if [ -n "$pkg_err" ]; then
+            fail plugin "$pkg_dir invalid: $pkg_err"
+        else
+            pass plugin "$pkg_dir installed (v$pkg_ver, 15 skills, 10 agents, hooks.json)"
+        fi
+    fi
+
+    skills_root=$(cd -P "$here_phys/../.." 2>/dev/null && pwd || printf '%s' "$here_phys/../..")
+    find_helper() {
+        local hname="$1" hskill="$2" cand
+        for cand in "$here/$hname" "$here_phys/$hname" "$skills_root/$hskill/bin/$hname" "$pkg_dir/skills/$hskill/bin/$hname"; do
+            if [ -f "$cand" ] && [ -x "$cand" ]; then
+                return 0
+            fi
+        done
+        return 1
+    }
+
+    missing_helpers=""
+    for pair in junkd-cfg:junkd junkd-web:junkd junkd-tools:tools orch-agy-hook:orch harness-agy:task-draft; do
+        h_name=${pair%%:*}
+        h_skill=${pair#*:}
+        find_helper "$h_name" "$h_skill" || missing_helpers="$missing_helpers $h_name"
+    done
+    opt_note=""
+    if find_helper ahandoff-run ahandoff; then
+        opt_note=", ahandoff-run"
+    fi
+    if [ -n "$missing_helpers" ]; then
+        fail helpers "missing or non-executable helper(s):$missing_helpers"
+    else
+        pass helpers "junkd-cfg, junkd-web, junkd-tools, orch-agy-hook, harness-agy${opt_note}"
+    fi
+
+    agy_settings="$app_dir/settings.json"
+    if [ -L "$agy_settings" ]; then
+        fail statusline "refusing symlinked $agy_settings"
+    elif [ -s "$agy_settings" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            if ! jq -e 'type == "object"' "$agy_settings" >/dev/null 2>&1; then
+                fail statusline "$agy_settings does not parse as a JSON object"
+            else
+                sl_cmd=$(jq -r 'if (.statusLine | type) == "object" then (.statusLine.command // empty) else empty end' "$agy_settings" 2>/dev/null)
+                if [ -z "$sl_cmd" ]; then
+                    info statusline "not wired in $agy_settings (optional: statusline-setup --agy on)"
+                elif [ "$sl_cmd" = "$data_dir/statusline.sh" ] || [ "$sl_cmd" = "$app_dir/junk-drawer/statusline.sh" ]; then
+                    if [ -f "$sl_cmd" ] && [ -x "$sl_cmd" ] && [ ! -L "$sl_cmd" ]; then
+                        pass statusline "wired to $sl_cmd"
+                    else
+                        fail statusline "wired to $sl_cmd, which is missing, symlinked, or not executable"
+                    fi
+                else
+                    info statusline "custom statusLine configured ($sl_cmd)"
+                fi
+            fi
+        else
+            info statusline "jq unavailable; skipped reading $agy_settings"
+        fi
+    else
+        info statusline "not wired ($agy_settings absent; optional: statusline-setup --agy on)"
+    fi
+
+    asid=${ANTIGRAVITY_CONVERSATION_ID:-}
+    case "$asid" in
+        "") info agents "no ANTIGRAVITY_CONVERSATION_ID: run from an agy session to check its subagent records" ;;
+        . | .. | *[!A-Za-z0-9_-]*) info agents "the conversation id '$asid' is not a plain id: no records folder is kept for it" ;;
+        *)
+            if [ -d "$data_dir/orch/_agents/$asid" ] && [ ! -L "$data_dir/orch/_agents/$asid" ]; then
+                pass agents "$data_dir/orch/_agents/$asid exists"
+            else
+                info agents "no subagent stopped yet in session $asid ($data_dir/orch/_agents/$asid fills after one does)"
+            fi
+            ;;
+    esac
+
+    [ "$fails" -eq 0 ] || exit 1
+    exit 0
+fi
+
 if [ "$JD_HOST" != claude ]; then
     echo "junkd-doctor: Claude Code only (this host is $JD_HOST)"
     exit 0
@@ -21,10 +252,6 @@ fi
 cfg=$JD_CFG
 market=junk-drawer
 id="junkd@$market"
-fails=0
-pass() { printf 'PASS  %-12s %s\n' "$1" "$2"; }
-fail() { printf 'FAIL  %-12s %s\n' "$1" "$2"; fails=$((fails + 1)); }
-info() { printf 'INFO  %-12s %s\n' "$1" "$2"; }
 
 if ! command -v jq >/dev/null 2>&1; then
     fail jq "jq is not on PATH; every check reads JSON with it"
