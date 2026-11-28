@@ -130,14 +130,14 @@ roles_dir = repo_root / "plugins" / "junkd" / "skills" / "orch" / "roles"
 EXPECTED_MODELS = {
     "implementer": "pro",
     "lead-implementer": "pro",
-    "verify-coordinator": "pro",
-    "task-egm": "pro",
-    "task-elephant": "pro",
+    "verify-coordinator": "inherit",
+    "task-egm": "inherit",
+    "task-elephant": "inherit",
     "ui-reviewer": "flash",
     "test-planner": "flash",
     "task-judge": "flash",
     "orch-ops": "flash_lite",
-    "task-goldfish": "flash_lite",
+    "task-goldfish": None,
 }
 
 EXPECTED_TOOLS = {
@@ -181,10 +181,11 @@ for role_name, expected_model in EXPECTED_MODELS.items():
 
     if fm_map.get("name") != role_name:
         raise AssertionError(f"{role_name}: name={fm_map.get('name')!r}")
-    if fm_map.get("model") not in {"pro", "flash", "flash_lite"}:
-        raise AssertionError(f"{role_name}: model={fm_map.get('model')!r} not in pro/flash/flash_lite")
-    if fm_map.get("model") != expected_model:
-        raise AssertionError(f"{role_name}: model={fm_map.get('model')!r} != {expected_model!r}")
+    actual_model = fm_map.get("model")
+    if actual_model is not None and actual_model not in {"inherit", "pro", "flash", "flash_lite"}:
+        raise AssertionError(f"{role_name}: model={actual_model!r} not in inherit/pro/flash/flash_lite")
+    if actual_model != expected_model:
+        raise AssertionError(f"{role_name}: model={actual_model!r} != {expected_model!r}")
 
     if "tools" in fm_map:
         if not (fm_map["tools"].startswith("[") and fm_map["tools"].endswith("]")):

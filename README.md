@@ -23,8 +23,8 @@ git clone https://github.com/Krab00/junk-drawer.git ~/src/junk-drawer
 ```
 
 `bin/agy-plugin.sh` builds dereferenced native bundles (`.antigravity-plugin/plugin.json`, root `hooks.json`, all
-sixteen skills across both plugins, and all 10 orchestrator roles converted into `agents/*.md` with `pro` / `flash` /
-`flash_lite` tiers and YAML array `tools: [...]` validated by `agy plugin validate --strict`).
+sixteen skills across both plugins, and all 10 orchestrator roles converted into `agents/*.md` with `inherit` / `pro` /
+`flash` / `flash_lite` tiers and YAML array `tools: [...]` validated by `agy plugin validate --strict`).
 
 Antigravity CLI notes:
 

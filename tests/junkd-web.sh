@@ -325,6 +325,12 @@ st_seed, seed_raw, _ = req("/api/egm", method="POST", body={"action": "seed_gemi
 assert st_seed == 200, seed_raw
 seeded = json.loads(seed_raw)["egm"]["list"]
 assert [e["class"] for e in seeded] == ["A", "B", "C", "F"], seeded
+assert [e["id"] for e in seeded] == [
+    "gemini-3.8-flash-low",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-neon-high",
+    "gemini-4-carbon-medium",
+], seeded
 assert all(e["harness"] == "agy" for e in seeded), seeded
 assert os.path.isfile(models_path)
 assert not os.path.exists(bak_path)  # first creation has no prior file to back up

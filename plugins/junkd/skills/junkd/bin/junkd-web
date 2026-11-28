@@ -47,9 +47,9 @@ LEVELS = ["-", "off", "on", "low", "medium", "high"]
 PASSES = ["suffix", "param"]
 
 GEMINI_LADDER_SEED: List[Dict[str, Any]] = [
-    {"class": "A", "id": "flash_lite", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
-    {"class": "B", "id": "flash", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
-    {"class": "C", "id": "pro", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
+    {"class": "A", "id": "gemini-3.8-flash-low", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
+    {"class": "B", "id": "gemini-4-hydrogen-medium", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
+    {"class": "C", "id": "gemini-4-neon-high", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
     {
         "class": "F",
         "id": "gemini-4-carbon-medium",

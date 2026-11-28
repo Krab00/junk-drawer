@@ -141,6 +141,15 @@ MODEL_MAP = {
     "inherit": "inherit",
 }
 
+# Roles that should inherit the active session model (e.g. Gemini 4 Carbon) so
+# verification and spec drafting run on a stronger independent model than the
+# `pro` (Gemini 4 Hydrogen XHigh) coding implementers.
+ROLE_MODEL_OVERRIDE = {
+    "verify-coordinator": "inherit",
+    "task-egm": "inherit",
+    "task-elephant": "inherit",
+}
+
 IGNORE_NAMES = shutil.ignore_patterns(".DS_Store", "__pycache__", "*.pyc")
 
 FALLBACK_ORCH_HOOK = """#!/usr/bin/env sh
@@ -207,10 +216,13 @@ def convert_role_to_agy_agent(role_path: pathlib.Path, dst_path: pathlib.Path) -
     name = unquote_yaml_scalar(fields.get("name", role_path.stem))
     description = unquote_yaml_scalar(fields.get("description", ""))
     raw_model = unquote_yaml_scalar(fields.get("model", ""))
-    if not raw_model:
-        # Roles without a pinned model (e.g. task-goldfish) default to flash_lite;
-        # callers overriding Model via invoke_subagent still win at runtime.
-        agy_model = "flash_lite"
+    agy_model: str | None
+    if name in ROLE_MODEL_OVERRIDE:
+        agy_model = ROLE_MODEL_OVERRIDE[name]
+    elif not raw_model:
+        # Roles without a pinned model (e.g. task-goldfish) omit `model:` just like
+        # Claude Code, letting the caller choose or inherit the session model.
+        agy_model = None
     elif raw_model in MODEL_MAP:
         agy_model = MODEL_MAP[raw_model]
     else:
@@ -220,8 +232,9 @@ def convert_role_to_agy_agent(role_path: pathlib.Path, dst_path: pathlib.Path) -
         "---",
         f"name: {name}",
         f"description: {json.dumps(description, ensure_ascii=False)}",
-        f"model: {agy_model}",
     ]
+    if agy_model is not None:
+        out_lines.append(f"model: {agy_model}")
 
     if "tools" in fields:
         tools_list = parse_tools_value(fields["tools"])
