@@ -408,6 +408,23 @@ ssh_err=$(cd "$proj" && PATH="$stub:$PATH" SSH_CONNECTION="10.0.0.1 5555 10.0.0.
 [ "$rc" = 0 ] && [ ! -e "$tmp/open.log" ] && [[ "$ssh_err" == *"$tmp/out-ssh/index.html"* ]]; ok $? "SSH_CONNECTION skips open and prints path ($ssh_err)"
 hl_err=$(cd "$proj" && env -u DISPLAY -u WAYLAND_DISPLAY PATH="$stub:$PATH" STUB_OS=Linux JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$bin" --open --out "$tmp/out-hl" 2>&1 >/dev/null); rc=$?
 [ "$rc" = 0 ] && [ ! -e "$tmp/xdg-open.log" ] && [[ "$hl_err" == *"$tmp/out-hl/index.html"* ]]; ok $? "headless Linux on agy skips xdg-open and prints path ($hl_err)"
+# Fresh $JD_DATA with NO settings.json on disk: non-empty tasks & agents (including running + live transcript tokens), 0 stderr warnings
+fresh_agy_app="$tmp/fresh-agy-app"
+fresh_agy_jd="$fresh_agy_app/junk-drawer"
+mkdir -p "$fresh_agy_jd/orch/_agents/root-fresh" "$fresh_agy_app/brain/sub-live-1/.system_generated/logs"
+[ ! -e "$fresh_agy_jd/settings.json" ]; ok $? "fresh agy JD_DATA has no settings.json"
+printf '{"id":"sub-live-1","type":"implementer","role":"Implementer T10","status":"running","spawned_at":1800000000000}\n' \
+  >"$fresh_agy_jd/orch/_agents/root-fresh/sub-live-1.json"
+printf '{"type":"PLANNER_RESPONSE","model":"gemini-2.5-pro","input_tokens":18000,"cache_read_tokens":9000}\n' \
+  >"$fresh_agy_app/brain/sub-live-1/.system_generated/logs/transcript.jsonl"
+fresh_printed=$(cd "$proj" && env -u ORCH_STATUS_NO_USAGE -u CLAUDE_CONFIG_DIR -u ORCH_DASHBOARD_WINDOW_H \
+  HOME="$tmp/forbid-home" CLAUDE_CONFIG_DIR="$forbid_claude" ANTIGRAVITY_APP_DATA_DIR="$fresh_agy_app" \
+  JD_DATA="$fresh_agy_jd" JUNK_DRAWER_RUNTIME=agy PATH="$agy_spy:$PATH" "$bin" --no-open 2>"$tmp/fresh-agy.err"); rc=$?
+ok "$rc" "agy without settings.json: exit 0"
+[ ! -s "$tmp/fresh-agy.err" ]; ok $? "agy without settings.json: 0 stderr warnings ($(cat "$tmp/fresh-agy.err" 2>/dev/null))"
+expect "$fresh_printed" 'S.window.end - S.window.start === 24 * 3600000' "agy without settings.json: defaults to 24h window"
+expect "$fresh_printed" 'S.tasks.length >= 3 && S.tasks[1].id === "T2" && S.tasks[2].id === "T10" && S.tasks[2].round === 2' "agy without settings.json: renders non-empty tasks with verification rounds"
+expect "$fresh_printed" 'S.agents.length === 1 && S.agents[0].name === "Implementer T10" && S.agents[0].role === "implementer" && S.agents[0].model === "gemini-2.5-pro" && S.agents[0].status === "running" && S.agents[0].ctx === "27k"' "agy without settings.json: renders running agent with role label and live transcript tokens"
 
 # ---------------------------------------------------------------- the layout
 [ -f "$junkd/skills/orch/bin/orch-status" ] && [ ! -L "$junkd/skills/orch/bin/orch-status" ] && [ -x "$junkd/skills/orch/bin/orch-status" ]; ok $? "a real executable in skills/orch/bin"

@@ -697,7 +697,7 @@ test('add via JSON: valid object appends with effort default and thinking -/suff
   expect((await ui.find({ type: 'Input', key: 'egm-field:json' }))?.props.placeholder).toBe('wklej JSON')
   expect((await ui.find({ type: 'Box', key: 'egm-json-head' }))?.text).toBe('JSONjeden obiekt · class, id, harness wymagane · effort, thinking {level, pass}')
   expect((await ui.findAll({ type: 'Text' })).find(t => t.text === 'JSON')?.props.bold).toBe(true)
-  expect(await texts(ui)).toContain('class: A B C F (D, E rezerwa) · harness: claude omp opencode codex kimi · pass: suffix | param')
+  expect(await texts(ui)).toContain('class: A B C F (D, E rezerwa) · harness: claude omp opencode codex kimi agy · pass: suffix | param')
   expect(await noteOf(ui)).toBe('klik albo tab w pole, wklej · esc wychodzi z pola · s parsuje JSON i dopisuje wiersz')
   expect((await ui.find({ type: 'Box', key: 'keys' }))?.text).toBe('keys  tab move  esc wyjdź z pola  s zapisz  z anuluj  q close')
   await ui.input({ key: 'egm-field:json', text: '{"class":"B","id":"openrouter/x/y-1.5","harness":"omp","thinking":{"level":"high","pass":"suffix"}}', kind: 'change' })

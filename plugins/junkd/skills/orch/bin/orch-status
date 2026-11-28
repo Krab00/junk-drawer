@@ -90,6 +90,8 @@ if [ -n "$top" ]; then
   up="$top"
   while [ ! -e "$up/.orch" ] && [[ "$up" == */.worktrees/* ]]; do up="${up%/.worktrees/*}"; done
   [ -e "$up/.orch" ] && root="$up"
+elif [ -d "$PWD/.orch" ]; then
+  root="$PWD"
 fi
 
 # The usage windows from the OAuth endpoint, `{}` on any failure. The token goes to curl on stdin, never in argv.
@@ -109,20 +111,28 @@ usage_json() {
 }
 
 _agy_emit_agent() {
-  local f="$1" id="$2" rec tr tok=""
+  local f="$1" id="$2" rec tr tr_info=""
   rec=$(jq -c '.' "$f" 2>/dev/null) || return 0
   [ -n "$rec" ] || return 0
-  if [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] && [ "$(jq -r 'if type == "object" and (.tokens == null) then "yes" else "no" end' <<<"$rec" 2>/dev/null)" = yes ]; then
+  if [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] && [ "$(jq -r 'if type == "object" and (.tokens == null or (.status == "running" and .stopped_at == null) or ((.model // "") == "")) then "yes" else "no" end' <<<"$rec" 2>/dev/null)" = yes ]; then
     tr="$agy_app/brain/$id/.system_generated/logs/transcript.jsonl"
     if [ -f "$tr" ]; then
-      tok=$(jq -s '
-        [ .[] | select((.type // "") == "PLANNER_RESPONSE" or .plannerResponse != null)
-          | ((.plannerResponse.tokenUsage.inputTokens // .plannerResponse.tokenUsage.input_tokens // .tokenUsage.inputTokens // .input_tokens // 0)
-             + (.plannerResponse.tokenUsage.cacheReadTokens // .plannerResponse.tokenUsage.cache_read_tokens // .tokenUsage.cacheReadTokens // .cache_read_tokens // 0))
-          | select(type == "number" and . > 0) ] | last // empty
-      ' "$tr" 2>/dev/null) || tok=""
-      if [[ "$tok" =~ ^[0-9]+$ ]]; then
-        rec=$(jq -c --argjson t "$tok" '.tokens = $t' <<<"$rec" 2>/dev/null) || return 0
+      tr_info=$(jq -sc '
+        {
+          tokens: ([ .[] | select((.type // "") == "PLANNER_RESPONSE" or .plannerResponse != null)
+            | ((.plannerResponse.tokenUsage.inputTokens // .plannerResponse.tokenUsage.input_tokens // .tokenUsage.inputTokens // .input_tokens // 0)
+               + (.plannerResponse.tokenUsage.cacheReadTokens // .plannerResponse.tokenUsage.cache_read_tokens // .tokenUsage.cacheReadTokens // .cache_read_tokens // 0))
+            | select(type == "number" and . > 0) ] | last // null),
+          model: ([ .[] | select((.type // "") == "PLANNER_RESPONSE" or .plannerResponse != null)
+            | (.plannerResponse.model // .model // "")
+            | select(type == "string" and . != "") ] | last // null)
+        }
+      ' "$tr" 2>/dev/null) || tr_info=""
+      if [ -n "$tr_info" ]; then
+        rec=$(jq -c --argjson ti "$tr_info" '
+          (if (.tokens == null or (.status == "running" and .stopped_at == null)) and ($ti.tokens | type) == "number" then .tokens = $ti.tokens else . end)
+          | (if ((.model // "") == "") and ($ti.model | type) == "string" then .model = $ti.model else . end)
+        ' <<<"$rec" 2>/dev/null) || return 0
       fi
     fi
   fi
@@ -308,8 +318,8 @@ build() {
     # file names in the numeric order (T2 before T10)
     def bykey: [scan("\\d+|\\D+") | if test("^\\d") then [0, tonumber] else [1, ascii_downcase] end];
     (if $haswin == "1" then $winenv
-     elif $is_agy == "1" then ($settings | objects | (.orch_dashboard_window_h // ((.pluginConfigs? // {}) | (jd_opts($mk)?).orch_dashboard_window_h?)) // null)
-     else ($settings | (.pluginConfigs? // {}) | (jd_opts($mk)?).orch_dashboard_window_h? // null) end
+     elif $is_agy == "1" then (($settings | objects) // {} | (.orch_dashboard_window_h // (((.pluginConfigs? | objects) // {}) | (jd_opts($mk)?).orch_dashboard_window_h?)) // null)
+     else (($settings | objects) // {} | ((.pluginConfigs? | objects) // {}) | (jd_opts($mk)?).orch_dashboard_window_h? // null) end
       | hours) as $h
     | {
       mock: false,
@@ -326,12 +336,16 @@ build() {
           + (if $v != null then $v else {} end)],
       agents: [.[] | select(.kind == "agent" and (.rec | type) == "object")
         | if $is_agy == "1" then
-            {name: ((.rec.name // .id) | tostring),
-             role: (((.rec.type // .rec.role // "") | tostring) | sub("^.*:"; "")),
+            {name: (((if (.rec.name? | type) == "string" and .rec.name != "" then .rec.name
+                      elif (.rec.role? | type) == "string" and .rec.role != "" and (((.rec.type? | type) == "string" and .rec.type != "") or .rec.status == "running" or .rec.id != null) then .rec.role
+                      else .id end)) | tostring),
+             role: (((if (.rec.type? | type) == "string" and .rec.type != "" then .rec.type else (.rec.role // "") end) | tostring) | sub("^.*:"; "")),
              model: (if (.rec.model? | type) == "string" and .rec.model != "" then .rec.model else "—" end),
-             status: (if (.rec.status? | type) == "string" and .rec.status != "" then .rec.status else "done" end),
+             status: (if (.rec.status? | type) == "string" and .rec.status != "" then
+                        (if .rec.status == "stopped" or (.rec.status == "running" and .rec.stopped_at != null) then "done" else .rec.status end)
+                      else "done" end),
              lastCallSec: (if (.rec.lastCallSec? | type) == "number" then .rec.lastCallSec else null end),
-             ctx: (.rec.tokens | ctx)}
+             ctx: ((.rec.tokens // .rec.used_tokens) | ctx)}
           else
             {name: .id, role: ((.rec.type // "") | tostring | sub("^.*:"; "")), model: "—", status: "done", lastCallSec: null,
              ctx: (.rec.tokens | ctx)}

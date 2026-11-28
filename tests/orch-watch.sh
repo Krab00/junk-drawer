@@ -406,4 +406,61 @@ out_off=$(cd "$repo" && STUB_LS_OFFLINE=1 ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
   "$watch" --once) || fail "agy offline ConversationService failed"
 grep -q '^impl-AGY-1 ' <<<"$out_off" && ! grep -q '^verify-AGY-1 ' <<<"$out_off" || fail "agy offline fallback: $out_off"
 
+# E2E cross-integration: real orch-agy-hook post-tool-use (invoke_subagent) -> orch-watch --once (running!) -> orch-agy-hook stop -> orch-watch --once (finished!)
+hook="$root/plugins/junkd/skills/orch/bin/orch-agy-hook"
+e2e_app="$tmp/agy-e2e-app"
+e2e_jd="$e2e_app/junk-drawer"
+mkdir -p "$e2e_app/brain/sub-e2e-10/.system_generated/logs" "$e2e_jd"
+printf '#!/usr/bin/env bash\n' >"$stubs/ps"
+cat >"$stubs/curl" <<'EOF'
+#!/usr/bin/env bash
+[ "${STUB_LS_OFFLINE:-}" = 1 ] && exit 7
+case "$*" in
+  *GetConversation*)
+    if [ "${STUB_E2E_WHO:-}" = sub ]; then
+      printf '{"id":"sub-e2e-10","metadata":{"parentConversationId":"root-e2e","rootConversationId":"root-e2e"}}\n'
+    else
+      printf '{"id":"root-e2e","metadata":{"parentConversationId":"","rootConversationId":"root-e2e"}}\n'
+    fi
+    ;;
+  *ListConversations*)
+    printf '{"conversations":[{"id":"sub-e2e-10","annotations":{"title":"Implementer T17"},"state":{"runState":"%s"}}]}\n' "${STUB_E2E_RUNSTATE:-RUN_STATE_RUNNING}"
+    ;;
+esac
+EOF
+chmod +x "$stubs/ps" "$stubs/curl"
+printf '{"conversationId":"root-e2e","cwd":"%s","hookEventName":"PostToolUse","toolCall":{"id":"tc-1","name":"invoke_subagent","args":{"TypeName":"implementer","Role":"Implementer T17","Prompt":"Build T17"}},"toolResult":{"conversationId":"sub-e2e-10"}}\n' "$repo" |
+  env -u CLAUDECODE -u CLAUDE_CONFIG_DIR HOME="$tmp" ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" "$hook" post-tool-use >/dev/null
+jq -e '.name == "Implementer T17" and .status == "running"' "$e2e_jd/orch/_agents/root-e2e/sub-e2e-10.json" >/dev/null ||
+  fail "orch-agy-hook post-tool-use did not write name + running status"
+
+# While running (both with ConversationService RUN_STATE_RUNNING and offline): orch-watch reports running, NOT finished!
+out_run_ls=$(cd "$repo" && STUB_E2E_RUNSTATE=RUN_STATE_RUNNING ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" \
+  ANTIGRAVITY_CONVERSATION_ID=root-e2e ANTIGRAVITY_LS_ADDRESS=127.0.0.1:9999 JUNK_DRAWER_RUNTIME=agy "$watch" --once)
+grep -E '^Implementer T17 ' <<<"$out_run_ls" | sed -E 's/  +/|/g' | grep -qE '^Implementer T17\|implementer\|running\|-\|ok$' ||
+  fail "e2e running (with LS) was not reported as running: $out_run_ls"
+! grep -q 'finished' <<<"$out_run_ls" || fail "e2e running (with LS) was miscounted as finished: $out_run_ls"
+
+out_run_off=$(cd "$repo" && STUB_LS_OFFLINE=1 ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" \
+  ANTIGRAVITY_CONVERSATION_ID=root-e2e JUNK_DRAWER_RUNTIME=agy "$watch" --once)
+grep -E '^Implementer T17 ' <<<"$out_run_off" | sed -E 's/  +/|/g' | grep -qE '^Implementer T17\|implementer\|running\|-\|ok$' ||
+  fail "e2e running (offline) was not reported as running: $out_run_off"
+! grep -q 'finished' <<<"$out_run_off" || fail "e2e running (offline) was miscounted as finished: $out_run_off"
+
+# Now fire real orch-agy-hook stop for sub-e2e-10 -> orch-watch reports finished!
+printf '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-2.5-pro","input_tokens":14000,"cache_read_tokens":6000,"output_tokens":300}\n' \
+  >"$e2e_app/brain/sub-e2e-10/.system_generated/logs/transcript.jsonl"
+printf '{"conversationId":"sub-e2e-10","cwd":"%s","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL"}\n' "$repo" |
+  env -u CLAUDECODE -u CLAUDE_CONFIG_DIR HOME="$tmp" ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" "$hook" stop >/dev/null
+
+out_stopped=$(cd "$repo" && STUB_E2E_RUNSTATE=RUN_STATE_IDLE ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" \
+  ANTIGRAVITY_CONVERSATION_ID=root-e2e ANTIGRAVITY_LS_ADDRESS=127.0.0.1:9999 JUNK_DRAWER_RUNTIME=agy "$watch" --once)
+! grep -q '^Implementer T17 ' <<<"$out_stopped" && [ "$(tail -n1 <<<"$out_stopped")" = '1 finished' ] ||
+  fail "e2e stopped was not counted as finished: $out_stopped"
+
+out_stopped_all=$(cd "$repo" && STUB_E2E_RUNSTATE=RUN_STATE_IDLE ANTIGRAVITY_APP_DATA_DIR="$e2e_app" JD_DATA="$e2e_jd" \
+  ANTIGRAVITY_CONVERSATION_ID=root-e2e ANTIGRAVITY_LS_ADDRESS=127.0.0.1:9999 JUNK_DRAWER_RUNTIME=agy "$watch" --once --all)
+grep -E '^Implementer T17 ' <<<"$out_stopped_all" | sed -E 's/  +/|/g' | grep -qE '^Implementer T17\|implementer\|done\|[0-9]+m\|done$' ||
+  fail "e2e stopped --all did not show done row: $out_stopped_all"
+
 echo "orch-watch tests: ok"

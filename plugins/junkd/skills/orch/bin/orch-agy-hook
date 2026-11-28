@@ -1666,45 +1666,19 @@ def extract_subagent_id_from_post_tool(data: Dict[str, Any], transcript_path: st
     return ""
 
 
-def parse_task_frontmatter(filename: str, text: str) -> Optional[Dict[str, Any]]:
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    if not lines or lines[0].strip() != "---":
-        return None
-    try:
-        close = lines.index("---", 1)
-    except ValueError:
-        return None
-    fm: Dict[str, str] = {}
-    blocks: Dict[str, List[str]] = {}
-    last_key = ""
-    for line in lines[1:close]:
-        m_item = re.match(r"^\s+-\s*(.*)$", line)
-        if m_item and last_key:
-            blocks.setdefault(last_key, []).append(m_item.group(1))
-            continue
-        m_kv = re.match(r"^([A-Za-z_][A-Za-z0-9_]*):(.*)$", line)
-        if m_kv:
-            last_key = m_kv.group(1)
-            val = re.sub(r"\s+#.*$", "", m_kv.group(2))
-            fm[last_key] = val
-
-    def unq(v: str) -> str:
-        s = v.strip()
-        if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
-            return s[1:-1]
-        return s
-
-    tid = unq(fm.get("id", "")) or re.sub(r"\.md$", "", filename, flags=re.IGNORECASE)
-    title = unq(fm.get("title", ""))
-    status = unq(fm.get("status", "")) or "todo"
-    inline_deps = fm.get("deps", "").strip()
-    raw_deps = blocks.get("deps", []) if not inline_deps else re.sub(r"^\[|\]$", "", inline_deps).split(",")
-    deps = [unq(d) for d in raw_deps if unq(d)]
-    return {"id": tid, "title": title, "status": status, "deps": deps}
+def _hash8(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
 
 
-def refresh_open_dashboard(cwd: str, root_id: str, jd_data: str, settings: Dict[str, Any]) -> None:
-    """Refreshes status.js if an open dashboard marker exists under $JD_DATA/orch/dashboard/."""
+def refresh_open_dashboard(
+    cwd: str,
+    root_id: str,
+    jd_data: str,
+    app_dir: str,
+    script_real: pathlib.Path,
+    settings: Dict[str, Any],
+) -> None:
+    """Refreshes status.js via canonical sibling orch-status if an open dashboard marker exists."""
     try:
         if not settings["orch_enabled"]:
             return
@@ -1712,126 +1686,67 @@ def refresh_open_dashboard(cwd: str, root_id: str, jd_data: str, settings: Dict[
         if not os.path.isdir(dash_base) or os.path.islink(dash_base):
             return
 
+        run_cwd = cwd if (cwd and os.path.isdir(cwd)) else ""
+        git_top = ""
+        if run_cwd:
+            try:
+                gres = subprocess.run(
+                    ["git", "-C", run_cwd, "rev-parse", "--show-toplevel"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+                if gres.returncode == 0 and gres.stdout.strip():
+                    git_top = gres.stdout.strip()
+            except Exception:
+                git_top = ""
+
+        cand_hashes: List[str] = [_hash8(git_top) if git_top else "_none"]
         repo = find_repo_root(cwd)
-        if repo and os.path.exists(os.path.join(repo, ".git")):
-            repo_hash = hashlib.sha1(repo.encode("utf-8")).hexdigest()[:8]
-        elif repo and os.path.exists(os.path.join(repo, ".orch")):
-            repo_hash = hashlib.sha1(repo.encode("utf-8")).hexdigest()[:8]
-        else:
-            repo_hash = "_none"
+        if repo:
+            for alt in (_hash8(repo), _hash8(os.path.realpath(repo))):
+                if alt not in cand_hashes:
+                    cand_hashes.append(alt)
 
         target_dirs: List[str] = []
-        cand_dir = os.path.join(dash_base, repo_hash)
-        if os.path.isfile(os.path.join(cand_dir, "open")) and not os.path.islink(cand_dir):
-            target_dirs.append(cand_dir)
-        else:
-            for entry in os.listdir(dash_base):
-                d = os.path.join(dash_base, entry)
-                if os.path.isdir(d) and not os.path.islink(d) and os.path.isfile(os.path.join(d, "open")):
-                    target_dirs.append(d)
+        for h in cand_hashes:
+            cand_dir = os.path.join(dash_base, h)
+            open_flag = os.path.join(cand_dir, "open")
+            if (
+                os.path.isdir(cand_dir)
+                and not os.path.islink(cand_dir)
+                and not has_symlink_under(jd_data, open_flag)
+                and os.path.isfile(open_flag)
+                and not os.path.islink(open_flag)
+            ):
+                target_dirs.append(cand_dir)
         if not target_dirs:
             return
 
-        now_ms = int(time.time() * 1000)
-        window_h = int(settings["orch_dashboard_window_h"])
+        orch_status_bin = script_real.parent / "orch-status"
+        if not orch_status_bin.is_file() or not os.access(str(orch_status_bin), os.X_OK):
+            return
 
-        tasks_out: List[Dict[str, Any]] = []
-        if repo:
-            tasks_dir = os.path.join(repo, ".orch", "tasks")
-            cfg_file = os.path.join(repo, ".orch", "config.md")
-            if os.path.isfile(cfg_file):
-                try:
-                    cfg_txt = pathlib.Path(cfg_file).read_text(encoding="utf-8")
-                    m_td = re.search(r"^tasks_dir:\s*(.+)$", cfg_txt, re.MULTILINE)
-                    if m_td:
-                        td = re.sub(r"\s+#.*$", "", m_td.group(1)).strip().strip("\"'").rstrip("/")
-                        if td.startswith(".orch/") and ".." not in td.split("/"):
-                            tasks_dir = os.path.join(repo, td)
-                except OSError:
-                    pass
-            if os.path.isdir(tasks_dir):
-                for fname in sorted(os.listdir(tasks_dir)):
-                    if not fname.lower().endswith(".md") or fname.startswith("_"):
-                        continue
-                    fpath = os.path.join(tasks_dir, fname)
-                    if not os.path.isfile(fpath):
-                        continue
-                    try:
-                        txt = pathlib.Path(fpath).read_text(encoding="utf-8")
-                    except OSError:
-                        continue
-                    parsed = parse_task_frontmatter(fname, txt)
-                    if not parsed:
-                        continue
-                    col = parsed["status"].strip().lower()
-                    if col not in ("todo", "in_progress", "verify", "done", "blocked"):
-                        col = "todo"
-                    row: Dict[str, Any] = {"id": parsed["id"], "title": parsed["title"], "column": col}
-                    if parsed["deps"]:
-                        row["deps"] = parsed["deps"]
-                    tasks_out.append(row)
-
-        agents_out: List[Dict[str, Any]] = []
+        eff_cwd = run_cwd or (repo if (repo and os.path.isdir(repo)) else os.getcwd())
+        env = dict(os.environ)
+        env["JD_HOST"] = "agy"
+        env["JUNK_DRAWER_RUNTIME"] = "agy"
+        env["JD_DATA"] = jd_data
+        env["ANTIGRAVITY_APP_DATA_DIR"] = app_dir
+        env["ORCH_STATUS_NO_USAGE"] = "1"
         if root_id and PLAIN_ID_RE.match(root_id):
-            adir = os.path.join(jd_data, "orch", "_agents", root_id)
-            if os.path.isdir(adir) and not os.path.islink(adir):
-                for fname in sorted(os.listdir(adir)):
-                    if not fname.endswith(".json"):
-                        continue
-                    sid = fname[:-5]
-                    rec = safe_read_json(os.path.join(adir, fname), root_check=jd_data)
-                    if not rec:
-                        continue
-                    tok = rec.get("used_tokens") if rec.get("used_tokens") is not None else rec.get("tokens")
-                    ctx_s = "—"
-                    if isinstance(tok, (int, float)) and not isinstance(tok, bool):
-                        ctx_s = str(int(round(tok))) if tok < 1000 else f"{int(round(tok / 1000))}k"
-                    role_s = str(rec.get("type") or rec.get("role") or "—").split(":")[-1] or "—"
-                    st_s = "running" if rec.get("status") == "running" and not rec.get("stopped_at") else "done"
-                    agents_out.append(
-                        {
-                            "id": sid,
-                            "name": str(rec.get("role") or sid),
-                            "role": role_s,
-                            "model": str(rec.get("model") or "—"),
-                            "status": st_s,
-                            "lastCallSec": None,
-                            "ctx": ctx_s,
-                        }
-                    )
+            env["ORCH_SESSION"] = root_id
+            env["ANTIGRAVITY_CONVERSATION_ID"] = root_id
 
-        branch = ""
-        if repo:
-            try:
-                bres = subprocess.run(
-                    ["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"],
-                    capture_output=True,
-                    text=True,
-                    timeout=1.0,
-                )
-                if bres.returncode == 0:
-                    branch = bres.stdout.strip()
-            except Exception:
-                pass
-
-        status_obj = {
-            "mock": False,
-            "generatedAt": now_ms,
-            "repo": os.path.basename(repo.rstrip("/")) if repo else "",
-            "branch": branch,
-            "window": {"start": now_ms - window_h * 3600000, "end": now_ms},
-            "tasks": tasks_out,
-            "agents": agents_out,
-            "events": [],
-            "usage": {},
-            "watchdog": {
-                "on": bool(settings["orch_watchdog"]),
-                "minutes": int(settings["orch_stall_minutes"]),
-            },
-        }
-        js_body = f"window.ORCH = {json.dumps(status_obj, ensure_ascii=False)};\n"
         for d in target_dirs:
-            atomic_write_text(os.path.join(d, "status.js"), js_body, root_check=jd_data, mode=0o644)
+            subprocess.run(
+                [str(orch_status_bin), "--no-open", "--out", d],
+                cwd=eff_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
     except Exception:
         pass
 
@@ -1843,6 +1758,7 @@ def handle_post_tool_use(
     root_id: str,
     jd_data: str,
     app_dir: str,
+    script_real: pathlib.Path,
     settings: Dict[str, Any],
 ) -> Dict[str, Any]:
     ws_paths = data.get("workspacePaths")
@@ -1856,6 +1772,8 @@ def handle_post_tool_use(
             tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
             type_name = str(tool_args.get("TypeName") or tool_args.get("subagent_type") or "").strip()
             role_label = str(tool_args.get("Role") or tool_args.get("description") or "").strip()
+            raw_model = tool_args.get("Model") if "Model" in tool_args else tool_args.get("model")
+            model_arg = str(raw_model).strip() if isinstance(raw_model, str) else ""
             eff_type = normalize_role(type_name, role_label)
 
             tp = transcript_path_for(conv_id, given_path=str(data.get("transcriptPath") or ""), app_dir=app_dir)
@@ -1869,12 +1787,15 @@ def handle_post_tool_use(
                 rec = {
                     **existing,
                     "id": sub_id,
+                    "name": role_label or str(existing.get("name") or "") or sub_id,
                     "type": eff_type,
                     "typeName": type_name,
                     "role": role_label,
                     "status": "running",
                     "spawned_at": existing.get("spawned_at") or now_ms,
                 }
+                if model_arg and model_arg.lower() != "inherit" and not rec.get("model"):
+                    rec["model"] = model_arg
                 rec.pop("stopped_at", None)
                 atomic_write_json(rec_path, rec, root_check=jd_data)
 
@@ -1891,7 +1812,7 @@ def handle_post_tool_use(
                     root_check=jd_data,
                 )
 
-    refresh_open_dashboard(cwd, root_id or conv_id, jd_data, settings)
+    refresh_open_dashboard(cwd, root_id or conv_id, jd_data, app_dir, script_real, settings)
     return {}
 
 
@@ -1903,6 +1824,7 @@ def handle_stop(
     role_hint: str,
     jd_data: str,
     app_dir: str,
+    script_real: pathlib.Path,
     settings: Dict[str, Any],
 ) -> Dict[str, Any]:
     ws_paths = data.get("workspacePaths")
@@ -1923,10 +1845,12 @@ def handle_stop(
         used = inp + cread
         model = str(tsum["model"] or data.get("modelName") or existing.get("model") or "")
         eff_type = str(existing.get("type") or role_hint or "")
+        eff_name = str(existing.get("name") or existing.get("role") or conv_id)
 
         rec: Dict[str, Any] = {
             **existing,
             "id": conv_id,
+            "name": eff_name,
             "type": eff_type,
             "status": "done",
             "input_tokens": inp,
@@ -1941,7 +1865,7 @@ def handle_stop(
             rec["spawned_at"] = now_ms
         atomic_write_json(rec_path, rec, root_check=jd_data)
 
-    refresh_open_dashboard(cwd, root_id or conv_id, jd_data, settings)
+    refresh_open_dashboard(cwd, root_id or conv_id, jd_data, app_dir, script_real, settings)
     return {"decision": "stop"}
 
 
@@ -2019,9 +1943,9 @@ def main() -> int:
                 )
             )
         if event == "post-tool-use":
-            return emit(handle_post_tool_use(data, is_subagent, conv_id, root_id or conv_id, jd_data, app_dir, settings))
+            return emit(handle_post_tool_use(data, is_subagent, conv_id, root_id or conv_id, jd_data, app_dir, script_real, settings))
         if event == "stop":
-            return emit(handle_stop(data, is_subagent, conv_id, root_id or conv_id, role_hint, jd_data, app_dir, settings))
+            return emit(handle_stop(data, is_subagent, conv_id, root_id or conv_id, role_hint, jd_data, app_dir, script_real, settings))
         return emit({})
     except Exception:
         if event == "pre-tool-use":

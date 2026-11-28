@@ -520,4 +520,98 @@ expect_allow "factory worker child subagent passes PreToolUse" \
     "$(ptu worker-sub-1 edit_file '{"Path":"src/app.ts","Target":"1","Replacement":"2"}' "pro" JUNKD_FACTORY_WORKER=1)"
 ok
 
-echo "orch-agy-hook tests passed ($pass_n/7 groups)"
+# ---------------------------------------------------------------- 7. E2E Dashboard Parity (orch-status <-> orch-agy-hook refresh_open_dashboard)
+dash_repo="$tmp/dash-git-repo"
+mkdir -p "$dash_repo/.orch/tasks"
+git -C "$dash_repo" init -q -b main
+git -C "$dash_repo" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+printf -- '---\ntasks_dir: .orch/tasks\n---\n' > "$dash_repo/.orch/config.md"
+printf -- '---\nid: T2\ntitle: Second task\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+cat > "$dash_repo/.orch/tasks/T10.md" <<'MD'
+---
+id: T10
+title: Tenth task
+status: verify
+deps: [T2]
+---
+
+## Verification round 2
+
+| Criterion | Evidence | Verdict |
+|---|---|---|
+| AC1 schema | ok | PASS |
+| AC2 order | no | FAIL |
+| ACX1 tokens | ? | PM-REVIEW |
+MD
+
+status_bin="$root/plugins/junkd/skills/orch/bin/orch-status"
+dash_status_js=$(cd "$dash_repo" && "${base_env[@]}" JUNK_DRAWER_RUNTIME=agy ORCH_SESSION="root-conv-1" "$status_bin" --no-open)
+dash_dir="${dash_status_js%/status.js}"
+[ -f "$dash_status_js" ] || fail "orch-status --no-open did not write status.js"
+: > "$dash_dir/open"
+
+# Create live transcript for sub-dash-10 BEFORE PostToolUse fires so live token fallback is tested while running
+dash_sub_tx="$app_dir/brain/sub-dash-10/.system_generated/logs/transcript.jsonl"
+mkdir -p "${dash_sub_tx%/*}"
+cat > "$dash_sub_tx" <<'JSONL'
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T02:00:00Z","model":"gemini-2.5-pro","input_tokens":20000,"cache_read_tokens":12000,"output_tokens":400}
+JSONL
+
+# Fire PostToolUse on root-conv-1 spawning sub-dash-10
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {
+        id: "tc-dash-1",
+        name: "invoke_subagent",
+        args: {TypeName: "implementer", Role: "Implementer T10", Prompt: "Fix T10"}
+    },
+    toolResult: {conversationId: "sub-dash-10"}
+}')" >/dev/null
+
+node -e '
+  const fs = require("fs")
+  const m = /^window\.ORCH = ([\s\S]*);\n$/.exec(fs.readFileSync(process.argv[1], "utf8"))
+  if (!m) process.exit(2)
+  const S = JSON.parse(m[1])
+  if (JSON.stringify(S.tasks.map(t => t.id)) !== JSON.stringify(["T2", "T10"])) process.exit(3)
+  const t10 = S.tasks[1]
+  if (t10.round !== 2 || JSON.stringify(t10.ac) !== "[1,2]" || JSON.stringify(t10.acx) !== "[0,1]" || t10.note !== "round 2: FAIL: AC2 · PM-REVIEW: ACX1") process.exit(4)
+  const ag = S.agents.find(a => a.name === "Implementer T10")
+  if (!ag || ag.role !== "implementer" || ag.status !== "running" || ag.ctx !== "32k" || ag.model !== "gemini-2.5-pro") {
+    console.error("unexpected running agent:", JSON.stringify(S.agents))
+    process.exit(5)
+  }
+' "$dash_status_js" || fail "PostToolUse dashboard refresh clobbered numeric order, Verification table, or live running agent tokens"
+
+# Update transcript with final tokens (88k) and fire Stop hook for sub-dash-10
+cat >> "$dash_sub_tx" <<'JSONL'
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T02:05:00Z","model":"gemini-2.5-pro","input_tokens":28000,"cache_read_tokens":60000,"output_tokens":800}
+JSONL
+
+run_hook stop "$(jq -cn --arg cwd "$dash_repo" --arg tp "$dash_sub_tx" '{
+    conversationId: "sub-dash-10",
+    cwd: $cwd,
+    transcriptPath: $tp,
+    hookEventName: "Stop",
+    terminationReason: "NO_TOOL_CALL"
+}')" >/dev/null
+
+node -e '
+  const fs = require("fs")
+  const m = /^window\.ORCH = ([\s\S]*);\n$/.exec(fs.readFileSync(process.argv[1], "utf8"))
+  if (!m) process.exit(2)
+  const S = JSON.parse(m[1])
+  if (JSON.stringify(S.tasks.map(t => t.id)) !== JSON.stringify(["T2", "T10"])) process.exit(3)
+  const t10 = S.tasks[1]
+  if (t10.round !== 2 || JSON.stringify(t10.ac) !== "[1,2]" || JSON.stringify(t10.acx) !== "[0,1]" || t10.note !== "round 2: FAIL: AC2 · PM-REVIEW: ACX1") process.exit(4)
+  const ag = S.agents.find(a => a.name === "Implementer T10")
+  if (!ag || ag.role !== "implementer" || ag.status !== "done" || ag.ctx !== "88k" || ag.model !== "gemini-2.5-pro") {
+    console.error("unexpected stopped agent:", JSON.stringify(S.agents))
+    process.exit(5)
+  }
+' "$dash_status_js" || fail "Stop dashboard refresh clobbered numeric order, Verification table, or final agent tokens"
+ok
+
+echo "orch-agy-hook tests passed ($pass_n/8 groups)"
