@@ -1,47 +1,119 @@
 #!/usr/bin/env bash
-# Wire junkd's status line into Claude Code, or take it out again. Claude Code only; needs jq.
-#   statusline-setup on [--force] [--config <key>] | off | status
-# CFG = ${CLAUDE_CONFIG_DIR:-$HOME/.claude}; the user settings file is $CFG/settings.json.
-#   on      copies bin/statusline.sh to $CFG/junkd/statusline.sh (a stable path: the plugin's own folder is a
-#           versioned cache, and ${CLAUDE_PLUGIN_ROOT} does not resolve in settings.json) and points
-#           `statusLine` at it. A statusLine of the person's own is refused (exit 1, one line saying why) unless
-#           --force; ours at the legacy path $CFG/junk-drawer-statusline.sh is moved to the new one. The script is
-#           copied on every run, so a plugin update or a stale copy never stays. With --config <key> the command is
-#           `$CFG/junkd/statusline.sh --config <key>`: the pluginConfigs entry (`junkd@inline` for a --plugin-dir
-#           session, `junkd@<marketplace>` for an installed one) whose statusline_* options the script reads; without
-#           it the script reads the jd-rule entry (see statusline.sh). A different key than the wired one rewrites the command.
-#   off     removes the statusLine key and the copies, only while its command is ours (the new path or the legacy
-#           one); a statusLine of the person's own is never touched (one line, exit 0).
-#   status  prints `on`, `off (<other command>)` or `off`.
-# settings.json: a missing or empty file is {}; one that does not parse, or is no object, is never written (exit 1).
-# Every write is temp + mv beside the real file (through a symlink), after a copy to settings.json.bak.
+# Wire junkd's status line into Claude Code or Antigravity CLI, or take it out again. Needs jq.
+#   statusline-setup [--agy | --claude] on [--force] [--config <key>] | off | status
+#
+# Claude Code (default when no agy runtime/env is active):
+#   CFG = ${CLAUDE_CONFIG_DIR:-$HOME/.claude}; user settings file is $CFG/settings.json.
+#   Copies bin/statusline.sh to $CFG/junkd/statusline.sh and sets `statusLine` to `{type: "command", command: ...}`.
+#
+# Antigravity CLI (activated via --agy, JUNK_DRAWER_RUNTIME=agy, or ANTIGRAVITY_* env when not overridden by Claude):
+#   APP = ${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}; settings file is $APP/settings.json.
+#   Copies bin/statusline.sh to ${JD_DATA:-$APP/junk-drawer}/statusline.sh and sets `statusLine` to
+#   `{type: "command", command: ..., stack_with_default: <bool>}` (preserving an existing boolean stack_with_default,
+#   defaulting to true). Symlinked settings/data paths on agy are rejected.
+#
+# On both hosts:
+#   on      refuses to overwrite a foreign statusLine (exit 1, one line) unless --force; creates settings.json.bak
+#           before modifying an existing settings.json and writes atomically via temp + mv.
+#   off     removes the statusLine key and installed script copy only while its command is ours; a foreign statusLine
+#           is never touched (one line, exit 0).
+#   status  prints `on` (with stack_with_default on agy), `off (<other command>)` or `off`.
 set -u
 case "$0" in */*) here=${0%/*} ;; *) here=. ;; esac
 command -v jq >/dev/null 2>&1 || { echo "statusline-setup: needs jq" >&2; exit 1; }
 
-CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-DEST="$CFG/junkd/statusline.sh"
-LEGACY="$CFG/junk-drawer-statusline.sh"
-SETTINGS="$CFG/settings.json"
-
-mode="${1:-status}"
-[ $# -eq 0 ] || shift
+mode=""
 force=0
 key=""
+host_arg=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --force) force=1 ;;
+        --agy) host_arg=agy ;;
+        --claude) host_arg=claude ;;
         --config)
             if [ -z "${2:-}" ]; then echo "statusline-setup: --config needs a pluginConfigs key" >&2; exit 1; fi
             key=$2
             shift
             ;;
+        -*)
+            echo "usage: statusline-setup [--agy | --claude] on [--force] [--config <key>] | off | status" >&2
+            exit 1
+            ;;
+        *)
+            if [ -z "$mode" ]; then
+                mode=$1
+            else
+                echo "usage: statusline-setup [--agy | --claude] on [--force] [--config <key>] | off | status" >&2
+                exit 1
+            fi
+            ;;
     esac
     shift
 done
-# What statusLine.command should be: the copy, and --config <key> when a key is given.
-WANT="$DEST"
-[ -z "$key" ] || WANT="$DEST --config $key"
+[ -n "$mode" ] || mode=status
+
+here_dir="$(cd "$here" 2>/dev/null && pwd -L || printf '%s' "$here")/"
+target_host=""
+if [ -n "$host_arg" ]; then
+    target_host=$host_arg
+elif [ -n "${JUNK_DRAWER_RUNTIME:-}" ]; then
+    case "$JUNK_DRAWER_RUNTIME" in
+        claude | agy) target_host=$JUNK_DRAWER_RUNTIME ;;
+        *)
+            echo "statusline-setup: JUNK_DRAWER_RUNTIME='$JUNK_DRAWER_RUNTIME' is not supported (expected claude or agy)" >&2
+            exit 1
+            ;;
+    esac
+elif [ -n "${CLAUDECODE:-}" ] || [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+    target_host=claude
+else
+    case "$here_dir" in
+        */.gemini/config/plugins/* | */.antigravity-plugin/* | */antigravity-cli/*) target_host=agy ;;
+        *)
+            if [ -n "${ANTIGRAVITY_AGENT:-}" ] || [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] ||
+                [ -n "${ANTIGRAVITY_LS_ADDRESS:-}" ]; then
+                target_host=agy
+            elif [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+                target_host=claude
+            elif [ -n "${ANTIGRAVITY_APP_DATA_DIR:-}" ]; then
+                target_host=agy
+            else
+                target_host=claude
+            fi
+            ;;
+    esac
+fi
+
+if [ "$target_host" = agy ]; then
+    CFG="${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}"
+    CFG="${CFG%/}"
+    [ -n "$CFG" ] || CFG="/"
+    JD_DIR="${JD_DATA:-$CFG/junk-drawer}"
+    JD_DIR="${JD_DIR%/}"
+    [ -n "$JD_DIR" ] || JD_DIR="/"
+    DEST="$JD_DIR/statusline.sh"
+    ALT_DEST="$CFG/junk-drawer/statusline.sh"
+    LEGACY=""
+    SETTINGS="$CFG/settings.json"
+    WANT="$DEST"
+    for p in "$CFG" "$SETTINGS" "$JD_DIR" "$DEST"; do
+        if [ -L "$p" ]; then
+            echo "statusline-setup: refusing symlinked path $p" >&2
+            exit 1
+        fi
+    done
+else
+    CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    JD_DIR="$CFG/junkd"
+    DEST="$CFG/junkd/statusline.sh"
+    ALT_DEST=""
+    LEGACY="$CFG/junk-drawer-statusline.sh"
+    SETTINGS="$CFG/settings.json"
+    # What statusLine.command should be: the copy, and --config <key> when a key is given.
+    WANT="$DEST"
+    [ -z "$key" ] || WANT="$DEST --config $key"
+fi
 
 # The settings as an object; exit 1 when the file is there and not one.
 current='{}'
@@ -54,7 +126,14 @@ fi
 # The statusLine's command; a statusLine with no command string of its own is described by its JSON. `theirs` is
 # set while settings.json has a statusLine that is not ours. `"statusLine": null` is none (a removed line can be left so).
 cmd=$(jq -r 'if has("statusLine") and .statusLine != null then (.statusLine.command? | strings) // (.statusLine | tojson) else empty end' <<<"$current")
-is_ours() { case "$1" in "$DEST" | "$DEST --config "* | "$LEGACY") return 0 ;; esac; return 1; }
+is_ours() {
+    if [ "$target_host" = agy ]; then
+        case "$1" in "$DEST" | "$ALT_DEST") return 0 ;; esac
+        return 1
+    fi
+    case "$1" in "$DEST" | "$DEST --config "* | "$LEGACY") return 0 ;; esac
+    return 1
+}
 theirs=""
 [ -z "$cmd" ] || is_ours "$cmd" || theirs=$cmd
 
@@ -62,8 +141,16 @@ theirs=""
 write_settings() {
     local real tmp
     mkdir -p "$CFG" || return 1
-    real=$(readlink -f "$SETTINGS" 2>/dev/null) || real="$SETTINGS"
-    [ -n "$real" ] || real="$SETTINGS"
+    if [ "$target_host" = agy ]; then
+        if [ -L "$CFG" ] || [ -L "$SETTINGS" ]; then
+            echo "statusline-setup: refusing symlinked path $SETTINGS" >&2
+            return 1
+        fi
+        real="$SETTINGS"
+    else
+        real=$(readlink -f "$SETTINGS" 2>/dev/null) || real="$SETTINGS"
+        [ -n "$real" ] || real="$SETTINGS"
+    fi
     if [ -e "$real" ]; then
         cp -p "$real" "$SETTINGS.bak" || return 1
     fi
@@ -75,6 +162,69 @@ write_settings() {
     rm -f "$tmp"
     return 1
 }
+
+if [ "$target_host" = agy ]; then
+    stack_val=$(jq -r 'if (.statusLine | type) == "object" and (.statusLine.stack_with_default | type) == "boolean" then (.statusLine.stack_with_default | tostring) else "true" end' <<<"$current")
+    case "$mode" in
+        on)
+            if [ -n "$theirs" ] && [ "$force" != 1 ]; then
+                echo "statusline-setup: settings.json has a statusLine of your own ($cmd); not replaced (on --force replaces it)"
+                exit 1
+            fi
+            mkdir -p "$JD_DIR" && install -m 0755 "$here/statusline.sh" "$DEST" || {
+                echo "statusline-setup: could not copy the status line to $DEST" >&2
+                exit 1
+            }
+            already=$(jq -r --arg w "$WANT" 'if (.statusLine | type) == "object" and .statusLine.type == "command" and .statusLine.command == $w and ((.statusLine.stack_with_default | type) == "boolean") and ((.statusLine.enabled // true) == true) then "yes" else "no" end' <<<"$current")
+            if [ "$already" = yes ]; then
+                echo "statusline: on ($WANT, stack_with_default=$stack_val)"
+                exit 0
+            fi
+            if [ -z "$theirs" ]; then
+                jq_expr=$(printf '.statusLine = (((.statusLine | objects) // {}) | del(.enabled) | . + {type: "command", command: %s, stack_with_default: %s})' "$(jq -Rn --arg d "$WANT" '$d')" "$stack_val")
+            else
+                jq_expr=$(printf '.statusLine = {type: "command", command: %s, stack_with_default: %s}' "$(jq -Rn --arg d "$WANT" '$d')" "$stack_val")
+            fi
+            write_settings "$jq_expr" || {
+                echo "statusline-setup: could not write $SETTINGS" >&2
+                exit 1
+            }
+            [ -z "$ALT_DEST" ] || [ "$ALT_DEST" = "$DEST" ] || [ "$cmd" != "$ALT_DEST" ] || rm -f "$ALT_DEST"
+            echo "statusline: on ($WANT, stack_with_default=$stack_val); backup in $SETTINGS.bak"
+            ;;
+        off)
+            if [ -n "$theirs" ]; then
+                echo "statusline: settings.json has a statusLine of your own ($cmd); left as it is"
+                exit 0
+            fi
+            if [ -n "$cmd" ]; then
+                write_settings 'del(.statusLine)' || { echo "statusline-setup: could not write $SETTINGS" >&2; exit 1; }
+            fi
+            rm -f "$DEST"
+            [ -z "$ALT_DEST" ] || [ "$ALT_DEST" = "$DEST" ] || rm -f "$ALT_DEST"
+            echo "statusline: off"
+            ;;
+        status)
+            if [ -n "$theirs" ]; then
+                echo "off ($theirs)"
+            elif [ -n "$cmd" ]; then
+                enabled_val=$(jq -r 'if (.statusLine | type) == "object" and .statusLine.enabled == false then "false" else "true" end' <<<"$current")
+                if [ "$enabled_val" = false ]; then
+                    echo "off (disabled, stack_with_default=$stack_val)"
+                else
+                    echo "on (stack_with_default=$stack_val)"
+                fi
+            else
+                echo off
+            fi
+            ;;
+        *)
+            echo "usage: statusline-setup [--agy | --claude] on [--force] [--config <key>] | off | status" >&2
+            exit 1
+            ;;
+    esac
+    exit 0
+fi
 
 case "$mode" in
     on)

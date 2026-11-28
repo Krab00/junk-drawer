@@ -23,7 +23,7 @@ fail() { echo "statusline tests: $*" >&2; exit 1; }
 home="$tmp/home"
 cfg="$tmp/cfg"
 mkdir -p "$home" "$cfg"
-base=(env -u CLAUDE_CONFIG_DIR -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT
+base=(env -u CLAUDE_CONFIG_DIR -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT -u JUNK_DRAWER_RUNTIME -u JD_DATA
     -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR
     -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA HOME="$home")
 
@@ -399,6 +399,242 @@ set +e
 set -e
 [ "$(jq -r .statusLine.command "$home/.claude/settings.json")" = "$home/.claude/junkd/statusline.sh" ] || fail "no CLAUDE_CONFIG_DIR: not \$HOME/.claude"
 rm -rf "$home/.claude"
+
+# ---------------------------------------------------------------- Antigravity CLI (is_agy=1) renderer & isolation
+agy_app="$tmp/agy-app"
+agy_jd="$agy_app/junk-drawer"
+mkdir -p "$agy_app" "$agy_jd"
+jcfg="$plugin/skills/junkd/bin/junkd-cfg"
+
+agy_input=$(jq -nc --arg cwd "$tmp/wt-golden" '{
+    agent_state: "working",
+    vcs: {branch: "fallback/branch", dirty: true},
+    workspace_paths: [$cwd],
+    model: {id: "gemini-2.5-pro", display_name: "Gemini 2.5 Pro"},
+    thinking_effort: "high",
+    context_window: {
+        context_window_size: 1000000,
+        total_input_tokens: 240000,
+        total_output_tokens: 60000,
+        used_percentage: 30.0
+    },
+    quota: {
+        five_hour: {remaining_fraction: 0.58},
+        seven_day: {remaining_fraction: 0.12}
+    }
+}')
+
+draw_agy() { # [extra env/args...]
+    printf '%s' "$agy_input" | "${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" "$@" "$render"
+}
+
+draw_agy > "$tmp/agy-golden"
+agy_plain=$(sed 's/\x1b\[[0-9;]*m//g' "$tmp/agy-golden")
+[ "$agy_plain" = "ctx 700k free / 300k used (30%) │ feature/golden │ ⑂wt-golden │ Gemini 2.5 Pro │ effort:high │ 5h:42% week:88%" ] ||
+    fail "agy six segments: got '$agy_plain'"
+
+# Split agy golden into 6 colored segments for toggle assertions.
+agy_line=$(cat "$tmp/agy-golden")
+agy_parts=()
+rest=$agy_line
+while [[ "$rest" == *"$sep"* ]]; do
+    agy_parts+=("${rest%%"$sep"*}")
+    rest=${rest#*"$sep"}
+done
+agy_parts+=("$rest")
+[ "${#agy_parts[@]}" = 6 ] || fail "agy golden has ${#agy_parts[@]} segments, not 6"
+agy_without() {
+    local out="" i
+    for i in 0 1 2 3 4 5; do
+        [ "$i" = "$1" ] && continue
+        if [ -z "$out" ]; then out=${agy_parts[$i]}; else out="$out$sep${agy_parts[$i]}"; fi
+    done
+    printf '%s\n' "$out"
+}
+
+# Synthetic agy payload: vcs.branch fallback, .worktrees/* fallback, 1.0M free formatting, and named quota pool.
+agy_synth=$(jq -nc --arg cwd "$tmp/nonexistent/.worktrees/wt-synth/sub" '{
+    agent_state: "thinking",
+    vcs: {branch: "task/AGY-4"},
+    workspace_paths: [$cwd],
+    model: {id: "gemini-2.5-pro", display_name: "Gemini 2.5 Pro"},
+    thinking_effort: "medium",
+    context_window: {
+        context_window_size: 1200000,
+        used_tokens: 200000,
+        used_percentage: 16.6
+    },
+    quota: {
+        "gemini-2.5-pro": {remaining_fraction: 0.65},
+        "gemini-2.5-flash": {remaining_fraction: 0.90}
+    }
+}')
+synth_plain=$(printf '%s' "$agy_synth" | "${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$render" | sed 's/\x1b\[[0-9;]*m//g')
+[ "$synth_plain" = "ctx 1.0M free / 200k used (17%) │ task/AGY-4 │ ⑂wt-synth │ Gemini 2.5 Pro │ effort:medium │ quota:35%" ] ||
+    fail "agy synthetic payload: got '$synth_plain'"
+
+# Complete isolation from ~/.claude/settings.json and $CLAUDE_CONFIG_DIR/settings.json when is_agy=1:
+# put all 6 segments false + effortLevel leak + multiple junkd@* entries (which warn on Claude) in BOTH Claude files.
+mkdir -p "$home/.claude"
+claude_all_off='{"effortLevel":"claude-leak","pluginConfigs":{"junkd@junk-drawer":{"options":{"statusline_ctx":false,"statusline_branch":false,"statusline_worktree":false,"statusline_model":false,"statusline_effort":false,"statusline_limits":false}},"junkd@fork":{"options":{"statusline_ctx":false}}}}'
+printf '%s\n' "$claude_all_off" > "$home/.claude/settings.json"
+printf '%s\n' "$claude_all_off" > "$cfg/settings.json"
+
+printf '%s' "$agy_input" | "${base[@]}" CLAUDE_CONFIG_DIR="$cfg" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" "$render" > "$tmp/line" 2>"$tmp/err"
+cmp -s "$tmp/line" "$tmp/agy-golden" || fail "is_agy=1 read CLAUDE_CONFIG_DIR/settings.json: $(cat -v "$tmp/line")"
+[ ! -s "$tmp/err" ] || fail "is_agy=1 emitted Claude jd_warn stderr: $(cat "$tmp/err")"
+
+printf '%s' "$agy_input" | "${base[@]}" ANTIGRAVITY_AGENT=1 ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$render" > "$tmp/line" 2>"$tmp/err"
+cmp -s "$tmp/line" "$tmp/agy-golden" || fail "is_agy=1 read HOME/.claude/settings.json: $(cat -v "$tmp/line")"
+[ ! -s "$tmp/err" ] || fail "is_agy=1 emitted stderr: $(cat "$tmp/err")"
+
+# Also verify env-triggered is_agy=1 (no agent_state/vcs/quota in JSON) does not leak effortLevel or switches from ~/.claude/settings.json.
+min_no_effort='{"model":{"display_name":"Gemini 2.5 Flash"}}'
+min_plain=$(printf '%s' "$min_no_effort" | "${base[@]}" ANTIGRAVITY_AGENT=1 ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$render" | sed 's/\x1b\[[0-9;]*m//g')
+[ "$min_plain" = "Gemini 2.5 Flash" ] || fail "env is_agy=1 leaked from ~/.claude/settings.json: got '$min_plain'"
+
+# Toggle each individual statusline_<seg> key to false in $JD_DATA/settings.json via junkd-cfg (while ~/.claude still has all false!).
+for i in 0 1 2 3 4 5; do
+    rm -f "$agy_jd/settings.json"
+    "${base[@]}" JD_DATA="$agy_jd" "$jcfg" set "statusline_${segs[$i]}" false >/dev/null
+    printf '%s' "$agy_input" | "${base[@]}" ANTIGRAVITY_AGENT=1 JD_DATA="$agy_jd" "$render" > "$tmp/line"
+    [ "$(cat "$tmp/line")" = "$(agy_without "$i")" ] ||
+        fail "agy junkd-cfg statusline_${segs[$i]}=false: got $(cat -v "$tmp/line"), want $(agy_without "$i" | cat -v)"
+done
+# All 6 false in $JD_DATA/settings.json -> empty line.
+printf '{"statusline_ctx":false,"statusline_branch":false,"statusline_worktree":false,"statusline_model":false,"statusline_effort":false,"statusline_limits":false}\n' > "$agy_jd/settings.json"
+draw_agy > "$tmp/line"
+[ "$(cat "$tmp/line")" = "" ] && [ "$(wc -c < "$tmp/line" | tr -d ' ')" = 1 ] || fail "agy all off: got $(cat -v "$tmp/line")"
+
+# Symlinked $JD_DATA/settings.json or symlinked $JD_DATA is safely ignored (all segments default to on).
+mv "$agy_jd/settings.json" "$tmp/evil-agy-settings.json"
+ln -s "$tmp/evil-agy-settings.json" "$agy_jd/settings.json"
+draw_agy > "$tmp/line"
+cmp -s "$tmp/line" "$tmp/agy-golden" || fail "agy followed symlinked settings.json: $(cat -v "$tmp/line")"
+rm -f "$agy_jd/settings.json"
+ln -s "$agy_jd" "$tmp/sym-jd"
+printf '{"statusline_ctx":false}\n' > "$agy_jd/settings.json"
+printf '%s' "$agy_input" | "${base[@]}" JD_DATA="$tmp/sym-jd" "$render" > "$tmp/line"
+cmp -s "$tmp/line" "$tmp/agy-golden" || fail "agy followed symlinked JD_DATA: $(cat -v "$tmp/line")"
+rm -f "$tmp/sym-jd" "$agy_jd/settings.json" "$cfg/settings.json"
+rm -rf "$home/.claude"
+
+# ---------------------------------------------------------------- statusline-setup on Antigravity CLI
+agy_dest="$agy_jd/statusline.sh"
+agy_settings="$agy_app/settings.json"
+st_agy() {
+    set +e
+    out=$("${base[@]}" ANTIGRAVITY_AGENT=1 ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$setup" "$@" 2>"$tmp/err")
+    rc=$?
+    set -e
+    err=$(cat "$tmp/err")
+}
+reset_agy() { rm -rf "$agy_app"; mkdir -p "$agy_app"; }
+agy_cmd_is() {
+    [ "$(jq -r '.statusLine.command' "$agy_settings")" = "$1" ] &&
+        [ "$(jq -r '.statusLine.type' "$agy_settings")" = command ] &&
+        [ "$(jq -r '.statusLine.stack_with_default' "$agy_settings")" = "$2" ]
+}
+
+# Fresh: status is off, on installs copy + writes stack_with_default: true without creating .bak of nothing.
+reset_agy
+st_agy status
+[ "$rc" = 0 ] && [ "$out" = off ] || fail "agy status fresh: rc $rc $out"
+st_agy on
+[ "$rc" = 0 ] && agy_cmd_is "$agy_dest" true || fail "agy on fresh: rc $rc $out $err $(cat "$agy_settings" 2>/dev/null)"
+[ -x "$agy_dest" ] && cmp -s "$agy_dest" "$real_render" || fail "agy on: copy is not executable statusline.sh"
+[ "$(stat -c %a "$agy_dest" 2>/dev/null || stat -f %Lp "$agy_dest")" = 755 ] || fail "agy on: copy is not 0755"
+[ ! -e "$agy_settings.bak" ] || fail "agy on fresh created backup of nonexistent file"
+st_agy status
+[ "$rc" = 0 ] && [ "$out" = "on (stack_with_default=true)" ] || fail "agy status after on: rc $rc '$out'"
+# Installed copy renders agy payload identically.
+printf '%s' "$agy_input" | "${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$agy_dest" | cmp -s - "$tmp/agy-golden" ||
+    fail "agy installed copy did not render agy golden"
+# Idempotent on: does not rewrite settings.json or create .bak, refreshes stale copy.
+before=$(cat "$agy_settings")
+printf 'stale\n' > "$agy_dest"
+st_agy on
+[ "$rc" = 0 ] && [ "$(cat "$agy_settings")" = "$before" ] && [ ! -e "$agy_settings.bak" ] || fail "agy idempotent on rewrote settings.json"
+cmp -s "$agy_dest" "$real_render" || fail "agy on did not refresh stale copy"
+no_temps "$agy_app"
+
+# Custom stack_with_default: false is preserved on `on` and reported by `status`.
+jq '.statusLine.stack_with_default = false' "$agy_settings" > "$tmp/swd-false" && mv "$tmp/swd-false" "$agy_settings"
+st_agy status
+[ "$rc" = 0 ] && [ "$out" = "on (stack_with_default=false)" ] || fail "agy status with stack_with_default=false: '$out'"
+before=$(cat "$agy_settings")
+st_agy on
+[ "$rc" = 0 ] && agy_cmd_is "$agy_dest" false && [ "$(cat "$agy_settings")" = "$before" ] && [ ! -e "$agy_settings.bak" ] ||
+    fail "agy on clobbered stack_with_default=false: $(cat "$agy_settings")"
+# If stack_with_default was absent on our statusLine, `on` fills in true and backs up the prior file.
+jq 'del(.statusLine.stack_with_default)' "$agy_settings" > "$tmp/no-swd" && mv "$tmp/no-swd" "$agy_settings"
+cp "$agy_settings" "$tmp/orig"
+st_agy on
+[ "$rc" = 0 ] && agy_cmd_is "$agy_dest" true && cmp -s "$agy_settings.bak" "$tmp/orig" || fail "agy on did not fill missing stack_with_default"
+
+# Existing settings.json with unrelated keys: backup created on `on` and `off`, unrelated keys preserved.
+reset_agy
+printf '{\n  "theme": "solarized",\n  "mcpServers": {"local": {"command": "node"}}\n}\n' > "$agy_settings"
+cp "$agy_settings" "$tmp/orig"
+st_agy on
+[ "$rc" = 0 ] && agy_cmd_is "$agy_dest" true &&
+    [ "$(jq -r .theme "$agy_settings")" = solarized ] &&
+    [ "$(jq -c .mcpServers "$agy_settings")" = '{"local":{"command":"node"}}' ] ||
+    fail "agy on with unrelated keys: rc $rc $(cat "$agy_settings")"
+cmp -s "$agy_settings.bak" "$tmp/orig" || fail "agy on backup mismatch"
+cp "$agy_settings" "$tmp/before-off"
+st_agy off
+[ "$rc" = 0 ] && [ "$out" = "statusline: off" ] || fail "agy off: rc $rc $out $err"
+jq -e 'has("statusLine") | not' "$agy_settings" >/dev/null &&
+    [ "$(jq -r .theme "$agy_settings")" = solarized ] &&
+    [ "$(jq -c .mcpServers "$agy_settings")" = '{"local":{"command":"node"}}' ] ||
+    fail "agy off did not preserve unrelated keys: $(cat "$agy_settings")"
+[ ! -e "$agy_dest" ] || fail "agy off left installed script"
+cmp -s "$agy_settings.bak" "$tmp/before-off" || fail "agy off backup mismatch"
+st_agy status
+[ "$rc" = 0 ] && [ "$out" = off ] || fail "agy status after off: $out"
+# Second off writes nothing.
+rm -f "$agy_settings.bak"
+cp "$agy_settings" "$tmp/before-off"
+st_agy off
+[ "$rc" = 0 ] && cmp -s "$agy_settings" "$tmp/before-off" && [ ! -e "$agy_settings.bak" ] || fail "agy second off rewrote settings.json"
+
+# Foreign statusLine on agy: `on` refuses without --force, `status` and `off` respect it, `on --force` replaces it.
+reset_agy
+printf '{"statusLine":{"type":"command","command":"/custom/agy-bar.sh","stack_with_default":false},"keep":42}\n' > "$agy_settings"
+cp "$agy_settings" "$tmp/orig"
+st_agy on
+[ "$rc" = 1 ] && [ "$(wc -l <<<"$out" | tr -d ' ')" = 1 ] && rg -qF '/custom/agy-bar.sh' <<<"$out" && rg -qF 'of your own' <<<"$out" ||
+    fail "agy on over foreign statusLine: rc $rc '$out'"
+cmp -s "$agy_settings" "$tmp/orig" && [ ! -e "$agy_settings.bak" ] && [ ! -e "$agy_dest" ] ||
+    fail "agy on over foreign statusLine touched files"
+st_agy status
+[ "$rc" = 0 ] && [ "$out" = "off (/custom/agy-bar.sh)" ] || fail "agy status with foreign statusLine: '$out'"
+st_agy off
+[ "$rc" = 0 ] && rg -qF 'of your own' <<<"$out" && cmp -s "$agy_settings" "$tmp/orig" && [ ! -e "$agy_settings.bak" ] ||
+    fail "agy off over foreign statusLine: rc $rc '$out'"
+st_agy on --force
+[ "$rc" = 0 ] && agy_cmd_is "$agy_dest" false && [ "$(jq -r .keep "$agy_settings")" = 42 ] && cmp -s "$agy_settings.bak" "$tmp/orig" ||
+    fail "agy on --force: rc $rc $(cat "$agy_settings")"
+
+# Activation via --agy and JUNK_DRAWER_RUNTIME=agy, plus default $HOME/.gemini/antigravity-cli path.
+reset_agy
+out=$("${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$setup" --agy on)
+[ "$(jq -r .statusLine.command "$agy_settings")" = "$agy_dest" ] || fail "--agy flag did not target agy"
+out=$("${base[@]}" JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$agy_app" "$setup" status)
+[ "$out" = "on (stack_with_default=true)" ] || fail "JUNK_DRAWER_RUNTIME=agy status: '$out'"
+"${base[@]}" ANTIGRAVITY_AGENT=1 "$setup" on >/dev/null
+[ "$(jq -r .statusLine.command "$home/.gemini/antigravity-cli/settings.json")" = "$home/.gemini/antigravity-cli/junk-drawer/statusline.sh" ] ||
+    fail "default agy app dir was not \$HOME/.gemini/antigravity-cli"
+rm -rf "$home/.gemini"
+
+# Symlinked agy settings.json is refused.
+reset_agy
+printf '{"theme":"dark"}\n' > "$tmp/real-agy-settings.json"
+ln -s "$tmp/real-agy-settings.json" "$agy_settings"
+st_agy on
+[ "$rc" = 1 ] && rg -qF 'symlink' <<<"$err" && [ "$(jq -c . "$tmp/real-agy-settings.json")" = '{"theme":"dark"}' ] ||
+    fail "agy did not refuse symlinked settings.json: rc $rc err '$err'"
 
 [ -z "$(ls -A "$home")" ] || fail "something was left under HOME: $(ls -A "$home")"
 echo "statusline tests passed"
