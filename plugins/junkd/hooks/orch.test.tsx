@@ -9,6 +9,7 @@ import type { Args, On } from 'claude-code'
 import { O, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
 import { orchCatchDeny } from './orch'
 import { rowsOf } from './settings'
+import { declaresSecurity, hasStageFlags, isRun, isUnattended, stageArgs, stageRows } from './orch-stages'
 
 const CFG = '/fake/claude'
 const FABLE = 'claude-fable-5-1'
@@ -588,6 +589,7 @@ function world(on: On) {
     links: {} as Record<string, string>, dangling: {} as Record<string, string[]>, nowhere: [] as string[], envFails: false,
     config: [] as { key: string; value: unknown }[], opened: [] as string[], focus: [] as (true | undefined)[], closed: [] as string[], runs: [] as string[][],
     existsFails: false, writeFails: false, notPlaced: false, dirs: [] as string[], // dirs: folders that exist (fs.exists true, stat kind dir)
+    focused: [] as string[], unfocused: [] as string[], // the panes $.ui.panes lists, placed and shown, holding the keys or not (none by default)
     cwd: '/tmp' as string, cwdFails: false, git: {} as Record<string, string>, gitFails: [] as string[], // git: a cwd's `rev-parse --show-toplevel`; any other cwd is in no repo; gitFails: the cwds where it exits 128 with that stdout anyway
     sid: SID as string | undefined, // the session id ($.session.id); undefined: it throws
     // the CLAUDE.md script (claude_md): each run's env, what it answers, or that it cannot start
@@ -625,7 +627,7 @@ function world(on: On) {
   })
   // What the other features' starts and the /junkd set touch: no pane up, the bare /junkd registered, the handoff
   // loop's saved state (none: disarmed), no command listed.
-  on('ui.panes', () => ({ value: [] }))
+  on('ui.panes', () => ({ value: [...rec.focused, ...rec.unfocused].map(id => ({ id, title: id, isShown: true, isFocused: rec.focused.includes(id), isPlaced: true })) }))
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
   on('command.list', () => ({ value: [] }))
   on('store.get', (_$, e) => ({ value: store[e.key] }))
@@ -1480,11 +1482,11 @@ test('a denied inject_rules write leaves the flag file alone', WITH_FRAME, async
   expect(await frame($, 'get', { key: 'orch_inject_rules' })).toBe(true)
 })
 
-test('/junkd:orch panel and $.junkd.open toggle the pane; q closes it; a plain /junkd:orch passes down; the pane has no tab', WITH_FRAME, async ($, on) => {
+test('/junkd:orch panel and $.junkd.open toggle the pane; q closes it; a run with its stages given passes down; the pane has no tab', WITH_FRAME, async ($, on) => {
   const rec = world(on)
   on('command.run', { command: 'junkd:orch' }, (_$, e) => ({ text: `downstream ${e.args}` }))
   await start($)
-  expect((await orchCmd($, 'all --rounds 2')) as { text?: string }).toMatchObject({ text: 'downstream all --rounds 2' })
+  expect((await orchCmd($, 'all --rounds 2 --skip none')) as { text?: string }).toMatchObject({ text: 'downstream all --rounds 2 --skip none' })
   expect(rec.opened).toEqual([])
   await orchCmd($, 'panel')
   expect(rec.opened).toEqual(['orch'])
@@ -1685,4 +1687,191 @@ test('the pane: nine rows; a letter flips a switch, enter in a field saves it, t
   expect(await mobile.find({ key: 'engine' })).toBeDefined()
   expect(await mobile.find({ type: 'Button', key: 'close' })).toBeUndefined()
   await mobile.unmount()
+})
+
+// ------------------------------------------------------------------ the stage picker (orch-stages.ts, orch.md §0a)
+
+test('stages: rows and defaults by run; the args a pick runs with; the config\'s security; what counts as a run', () => {
+  const ids = (args: string, o = { ui_review: true, monitor_pr: false }, sec = false) => stageRows(args, o, sec).map(r => `${r.id}${r.locked ? '!' : ''}=${r.on ? 1 : 0}`)
+  expect(ids('T-1')).toEqual(['implement!=1', 'verify!=1', 'test-audit=1', 'ui=1', 'e2e=1', 'test-plan=0', 'pr-monitor=0'])
+  expect(ids('T-1', { ui_review: false, monitor_pr: true })).toEqual(['implement!=1', 'verify!=1', 'test-audit=1', 'ui=0', 'e2e=1', 'test-plan=0', 'pr-monitor=1'])
+  for (const args of ['all', 'all --rounds 2', 'batch 3 --single-pr', 'chain --single-pr=int/x'])
+    expect(ids(args, undefined, true), args).toEqual(['implement!=1', 'verify!=1', 'test-audit=1', 'ui=1', 'e2e=1', 'test-plan=0', 'security=1', 'direction=1', 'pr-monitor=0'])
+  for (const args of ['batch 3', 'chain 2', 'T-1 T-2', 'tall order', '']) expect(ids(args).some(x => x.startsWith('direction')), args).toBe(false)
+  const rows = stageRows('all', { ui_review: true, monitor_pr: false }, true)
+  expect(stageArgs('all', rows)).toBe('all --skip none')
+  rows.find(r => r.id === 'test-audit')!.on = false
+  rows.find(r => r.id === 'direction')!.on = false
+  rows.find(r => r.id === 'test-plan')!.on = true
+  rows.find(r => r.id === 'pr-monitor')!.on = true
+  expect(stageArgs(' all ', rows)).toBe('all --skip test-audit,direction --with test-plan,pr-monitor')
+  expect(stageArgs('', stageRows('', { ui_review: true, monitor_pr: false }, false))).toBe('--skip none')
+  expect(declaresSecurity('---\nbackend: adhoc\ncapabilities:\n  web: { run: "x" }\n  security: { severity: high }\n---\n')).toBe(true)
+  expect(declaresSecurity('---\ncapabilities:\r\n  security: { severity: low }\r\n---\r\n')).toBe(true)
+  expect(declaresSecurity('---\ncapabilities:\n  web: { run: "x" }\nsecurity: { severity: high }\n---\n')).toBe(false) // not under capabilities
+  expect(declaresSecurity('---\ncapabilities:\n  web: { run: "x" } # security: later\n---\n')).toBe(false)
+  expect(declaresSecurity('---\nbackend: adhoc\n---\n')).toBe(false)
+  for (const args of ['panel', 'watchdog', 'watchdog on', 'dashboard', 'dashboard close']) expect(isRun(args), args).toBe(false)
+  for (const args of ['', 'all', 'T-1', 'panel-fix the header', 'batch 2']) expect(isRun(args), args).toBe(true)
+  for (const args of ['all --skip none', 'all --with test-plan', '--skip=ui', 'T-1 --skip e2e --rounds 2']) expect(hasStageFlags(args), args).toBe(true)
+  for (const args of ['all', 'skip the header', 'all --skipper', '--without x']) expect(hasStageFlags(args), args).toBe(false)
+  expect(isUnattended('all --unattended')).toBe(true)
+  expect(isUnattended('all --unattended-ish')).toBe(false)
+})
+
+const STAGES_PANE = { ...PANE, requestId: 'orch-stages', props: { ...PANE.props, title: 'orch stages' } } as const
+// A world for the picker: the downstream skill answers with its args, the pane gets the keys when it opens, the
+// clock's waits return at once, and the transcript lines are kept.
+function pickerWorld(on: On, o: { focus?: boolean } = {}) {
+  const rec = world(on)
+  const ran: string[] = []
+  const logs: string[] = []
+  const sleeps: number[] = []
+  on('command.run', { command: 'junkd:orch' }, (_$, e) => {
+    ran.push(e.args)
+    return { text: `downstream ${e.args}` }
+  })
+  on('clock.sleep', (_$, e) => { sleeps.push(e.ms); return { value: undefined } })
+  on('ui.log', (_$, e) => { logs.push(e.text); return { value: undefined } })
+  if (o.focus !== false) rec.focused.push('orch-stages')
+  return { rec, ran, logs, sleeps }
+}
+const stagesOpens = (rec: ReturnType<typeof world>) => rec.opened.filter(id => id === 'orch-stages').length
+const stagesCloses = (rec: ReturnType<typeof world>) => rec.closed.filter(id => id === 'orch-stages').length
+
+test('a typed run opens the picker focused and answers itself: rows as [x]/[ ], locked rows drawn without a key, run on enter or r, q cancels', async ($, on) => {
+  const { rec, ran } = pickerWorld(on)
+  await start($)
+  expect(await orchCmd($, 'all --rounds 2')).toEqual({})
+  expect(ran).toEqual([])
+  expect(rec.opened).toEqual(['orch-stages'])
+  expect(rec.focus).toEqual([true])
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'junkd', surface, ...STAGES_PANE })
+    const t = await texts(ui)
+    expect(t).toContain('/junkd:orch all --rounds 2')
+    expect(t).toMatch(/\[x\] implement +\n?/)
+    expect(t).toContain('locked')
+    const buttons = await ui.findAll({ type: 'Button' })
+    expect(buttons.filter(b => b.props.hotkey !== undefined).map(b => `${b.props.hotkey}:${b.key}`)).toEqual(
+      ['a:stage:test-audit', 'b:stage:ui', 'c:stage:e2e', 'd:stage:test-plan', 'e:stage:direction', 'f:stage:pr-monitor', 'r:stages:run', 'q:stages:cancel'],
+    )
+    expect(buttons.some(b => /implement|verify/.test(b.key ?? ''))).toBe(false) // implement and verify: no key
+    expect(buttons.find(b => b.key === 'stage:test-plan')?.props.label).toMatch(/^\[ \] test-plan/)
+    expect(buttons.find(b => b.key === 'stage:ui')?.props.label).toMatch(/^\[x\] ui/)
+    await ui.unmount()
+  }
+})
+
+test('defaults come from the settings: ui follows ui_review, pr-monitor follows monitor_pr; security shows only when the config declares it', { options: { orch_ui_review: false, orch_monitor_pr: true } }, async ($, on) => {
+  const { rec } = pickerWorld(on)
+  rec.cwd = '/work'
+  rec.git['/work'] = REPO
+  await start($)
+  await orchCmd($, 'T-1')
+  let ui = await $.ui.mount({ plugin: 'junkd', surface: 'terminal' as Surface, ...STAGES_PANE })
+  let labels = (await ui.findAll({ type: 'Button' })).map(b => String(b.props.label))
+  expect(labels.find(l => / ui/.test(l))).toMatch(/^\[ \] ui/)
+  expect(labels.find(l => /pr-monitor/.test(l))).toMatch(/^\[x\] pr-monitor/)
+  expect(labels.some(l => /security|direction/.test(l))).toBe(false)
+  await ui.unmount()
+  rec.files[`${REPO}/.orch/config.md`] = '---\nbackend: adhoc\ncapabilities:\n  security: { severity: high }\n---\n'
+  await orchCmd($, 'T-1')
+  ui = await $.ui.mount({ plugin: 'junkd', surface: 'terminal' as Surface, ...STAGES_PANE })
+  labels = (await ui.findAll({ type: 'Button' })).map(b => String(b.props.label))
+  expect(labels.find(l => /security/.test(l))).toMatch(/^\[x\] security/)
+  await ui.unmount()
+  // the read-only fallback config counts too
+  delete rec.files[`${REPO}/.orch/config.md`]
+  rec.files[`${REPO}/.claude/orch.config.md`] = '---\ncapabilities:\n  security: { severity: low }\n---\n'
+  await orchCmd($, 'T-1')
+  ui = await $.ui.mount({ plugin: 'junkd', surface: 'terminal' as Surface, ...STAGES_PANE })
+  expect((await ui.findAll({ type: 'Button' })).some(b => b.key === 'stage:security')).toBe(true)
+  await ui.unmount()
+})
+
+test('a letter flips its row; run starts the same command again with --skip and --with, and closes the picker; untouched, --skip none', async ($, on) => {
+  const { rec, ran, logs } = pickerWorld(on)
+  await start($)
+  for (const surface of SURFACES) {
+    ran.splice(0)
+    await orchCmd($, 'all')
+    const ui = await $.ui.mount({ plugin: 'junkd', surface, ...STAGES_PANE })
+    await hotkey(ui, 'a') // test-audit off
+    await hotkey(ui, 'd') // test-plan on
+    await hotkey(ui, 'e') // direction off
+    await hotkey(ui, 'e') // and on again
+    expect((await ui.find({ key: 'stage:test-audit' }))?.props.label).toMatch(/^\[ \] test-audit/)
+    expect(await texts(ui)).toContain('default on')
+    await ui.press({ key: 'stages:run' })
+    expect(ran).toEqual(['all --skip test-audit --with test-plan'])
+    await ui.unmount()
+  }
+  ran.splice(0)
+  await orchCmd($, 'T-1 --rounds 2')
+  const ui = await $.ui.mount({ plugin: 'junkd', surface: 'terminal' as Surface, ...STAGES_PANE })
+  await hotkey(ui, 'r')
+  expect(ran).toEqual(['T-1 --rounds 2 --skip none'])
+  await ui.unmount()
+  expect(stagesOpens(rec)).toBe(3)
+  expect(stagesCloses(rec)).toBe(3)
+  expect(logs).toEqual([])
+})
+
+test('cancel: q, or the person\'s close (esc, ×), runs nothing and says one line; a later run opens the picker again', { plugins: [{ name: 'shut-stages', register(on) { on('command.run', { command: 'shut' }, async $ => { await $.ui.close({ id: 'orch-stages' }); return {} }) } }] }, async ($, on) => {
+  const { rec, ran, logs } = pickerWorld(on)
+  await start($)
+  await orchCmd($, 'all')
+  const ui = await $.ui.mount({ plugin: 'junkd', surface: 'terminal' as Surface, ...STAGES_PANE })
+  await hotkey(ui, 'q')
+  await ui.unmount()
+  expect(ran).toEqual([])
+  expect(logs).toEqual(['orch: cancelled'])
+  expect(stagesCloses(rec)).toBe(1)
+  await orchCmd($, 'chain 2')
+  await run($, 'shut', '') // a close from outside the module, as esc or the × mark is to it
+  expect(ran).toEqual([])
+  expect(logs).toEqual(['orch: cancelled', 'orch: cancelled'])
+  // the picker is gone: its pane draws the engine's own box
+  const after = await $.ui.mount({ plugin: 'junkd', surface: 'terminal' as Surface, ...STAGES_PANE })
+  expect(await after.find({ key: 'stages:run' })).toBeUndefined()
+  await after.unmount()
+  expect(stagesOpens(rec)).toBe(2)
+})
+
+test('no picker when the stages are given, the run is unattended, nobody typed it, or it is panel, watchdog or dashboard', async ($, on) => {
+  const { rec, ran } = pickerWorld(on)
+  on('command.run', { command: 'junkd:dashboard' }, () => ({ text: 'dash' }))
+  await start($)
+  for (const args of ['all --skip none', 'all --skip ui,e2e', 'T-1 --with test-plan', 'batch 2 --skip=ui', 'all --unattended']) {
+    expect(await orchCmd($, args), args).toEqual({ text: `downstream ${args}` })
+  }
+  for (const kind of ['scheduled-trigger', 'sdk', 'plugin'] as const) {
+    const origin = kind === 'plugin' ? { kind, name: 'x' } : { kind }
+    await $.command.run({ command: 'junkd:orch', args: 'all', origin, presentation: { isFullscreen: false, columns: 120 } } as Args<'command.run'>)
+  }
+  expect(ran).toEqual(['all --skip none', 'all --skip ui,e2e', 'T-1 --with test-plan', 'batch 2 --skip=ui', 'all --unattended', 'all', 'all', 'all'])
+  await orchCmd($, 'panel')
+  expect(rec.opened).toEqual(['orch'])
+  await orchCmd($, 'watchdog off')
+  expect(stagesOpens(rec)).toBe(0)
+  expect(ran.length).toBe(8)
+})
+
+test('fallback: a picker that is not placed, not listed, or never gets the keys passes the command through unchanged and leaves no pane', async ($, on) => {
+  const { rec, ran, sleeps } = pickerWorld(on, { focus: false })
+  await start($)
+  sleeps.splice(0) // the other features' waits at start
+  expect(await orchCmd($, 'all')).toEqual({ text: 'downstream all' }) // placed, but the engine lists no such pane
+  expect(stagesOpens(rec)).toBe(1)
+  expect(stagesCloses(rec)).toBe(1)
+  expect(sleeps).toEqual([])
+  rec.unfocused.push('orch-stages') // listed, the keys never granted: asked five times, then passed through
+  expect(await orchCmd($, 'T-2')).toEqual({ text: 'downstream T-2' })
+  expect(sleeps).toEqual([150, 150, 150, 150, 150])
+  expect(stagesCloses(rec)).toBe(2)
+  rec.notPlaced = true
+  expect(await orchCmd($, 'T-1')).toEqual({ text: 'downstream T-1' })
+  expect(stagesCloses(rec)).toBe(3)
+  expect(ran).toEqual(['all', 'T-2', 'T-1'])
 })

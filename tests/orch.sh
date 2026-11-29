@@ -545,6 +545,51 @@ if rg -n -g '!node_modules' "$gone" "$plugin" "$plugin/../../README.md" "$plugin
     fail "the removed test reviewer is still named: $(rg -n -g '!node_modules' "$gone" "$plugin" "$plugin/../../README.md" "$plugin/../../tests" | head -3)"
 fi
 
+# ---------------------------------------------------------------- the stage picker (orch.md §0a)
+# The stages are settled once, before §1; flags skip the question; a skipped stage is a visible SKIPPED (user) row
+# that never blocks done; the skip list reaches the coordinator, the direction step, the PR tail and the summary.
+s0a=$(flat "$(section "$orch_md" '^## 0a[.] ' '^## Canonical')")
+[ -n "$s0a" ] || fail "orch.md: no §0a (stages)"
+a0=$(rg -n -m1 '^## 0a[.] ' "$orch_md" | cut -d: -f1); a1=$(rg -n -m1 '^### 1[.] Sync' "$orch_md" | cut -d: -f1)
+[ -n "$a0" ] && [ -n "$a1" ] && [ "$a0" -lt "$a1" ] || fail "orch.md: §0a does not come before §1 (pull, selection)"
+for id in implement verify test-audit ui e2e test-plan security direction pr-monitor; do
+    printf '%s\n' "$s0a" | rg -qF -- "- \`$id\` — " || fail "orch.md §0a: no stage $id"
+done
+needs "orch.md §0a" "$s0a" \
+    '`implement` — the implementer. Always on: shown, never toggled.' \
+    '`verify` — the `verify-coordinator`'"'"'s criteria check; it gates `done`. Always on: shown, never toggled.' \
+    'Flags (any mode): `--skip a,b` turns stages off, `--with a,b` turns them on; `--skip none` means "asked, nothing skipped".' \
+    'An unknown id, `implement` or `verify` in `--skip`, an id in both lists, or a stage this run does not have in `--with` → stop and tell the user which id and why, with the valid ids; never ignore it.' \
+    'The args carry `--skip` or `--with`, or the run is unattended (`/loop`, `--unattended`, a worker the agy `ahandoff-run` supervisor drives) → do not ask: use the flags, else the defaults.' \
+    'Otherwise ask, and **STOP until the user answers**.' \
+    'AskUserQuestion with `multiSelect` questions of at most 4 options each' \
+    'print the stages as a numbered list, the defaults marked `[x]` / `[ ]`' \
+    'writes one `SKIPPED (user)` row per skipped stage in the verification table.' \
+    'Every PR body and the final summary (§7) carry the line `Stages skipped (user): <ids>` when any was skipped.' \
+    'A skipped stage produces no `PASS` and no `FAIL` row and never blocks `done` by itself; `implement` and `verify` cannot be skipped, so the `done` gate keeps its meaning.'
+needs "orch.md §4 (stages)" "$(flat "$(section "$orch_md" '^### 4[.] ' '^### 5[.] ')")" \
+    "the run's **skipped stages** (§0a: any of \`test-audit\`, \`ui\`, \`e2e\`, \`test-plan\`, \`security\`;" \
+    'The `test-plan` stage (§0a) on asks for one on every task; skipped, none runs, `critical: true` or not.'
+needs "orch.md §5 (stages)" "$(flat "$(section "$orch_md" '^### 5[.] ' '^### 6[.] ')")" \
+    'the Stages skipped (user) line, §0a' \
+    '**Monitor PR** (only with the `pr-monitor` stage on, §0a, whose default is `monitor_pr`;'
+needs "orch.md §6 (stages)" "$(flat "$(section "$orch_md" '^### 6[.] ' '^## Deep mode')")" 'With the `direction` stage skipped (§0a) it does not run.'
+needs "orch.md §7 (stages)" "$(flat "$(section "$orch_md" '^## 7[.] ' '^```')")" 'When stages were skipped (§0a), print `Stages skipped (user): <ids>` in the summary too.'
+needs "verify-coordinator inputs (stages)" "$(flat "$(section "$vc_md" '^## Inputs' '^## What you do')")" \
+    "the run's **skipped stages** (none when not given)" \
+    'A skipped stage is left out, gives one `SKIPPED (user)` row naming it (`stage <id>: skipped by the user`) and no `PASS` or `FAIL` row, and never blocks `PASS` by itself.'
+vc_all=$(flat "$(cat "$vc_md")")
+needs "verify-coordinator (stages)" "$vc_all" \
+    '`test-plan` turned on asks for one on every task, `test-plan` skipped for none' \
+    '`ui` skipped → the UI criteria are `PM-REVIEW` rows with the reason "ui skipped"' \
+    '`test-audit` skipped by the user → no audit and no mutants' \
+    '`e2e` skipped → no E2E-layer run' \
+    '`security` skipped by the user → no reviewer, one `SKIPPED (user)` row.' \
+    '`SKIPPED (user)` rows, which are not counted.'
+for f in "$orch_md" "$plugin/skills/orch/SKILL.md"; do
+    rg -qF -- '[--skip <ids|none>] [--with <ids>]"' "$f" || fail "$(basename "$f"): the argument-hint has no --skip/--with"
+done
+
 # ---------------------------------------------------------------- bin scripts (AC4, AC5)
 for s in orch-state orch-sync orch-worktree; do bash -n "$plugin/bin/$s" || fail "bash -n $s"; done
 bin="$plugin/bin"

@@ -1,7 +1,7 @@
 ---
 name: orch
 description: Orchestrate implementation and independent verification of one task or a backlog using specialized subagents, isolated Git worktrees, evidence gates, fix rounds, and draft pull requests. Use when the user asks to run orch, process task ids, drain a backlog, delegate implementation and verification, or execute batch, chain, all, deep, or single-PR modes.
-argument-hint: "[<free text> | <ID...> | batch [N] | chain [N] | all | panel | dashboard [close]] [--rounds R] [--base <branch>] [--deep] [--single-pr[=<branch>]]"
+argument-hint: "[<free text> | <ID...> | batch [N] | chain [N] | all | panel | dashboard [close]] [--rounds R] [--base <branch>] [--deep] [--single-pr[=<branch>]] [--skip <ids|none>] [--with <ids>]"
 allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-state:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-worktree:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-deps:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-sync:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-watch:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/pr-wait:*), Bash(git:*), Bash(gh:*), Task, Read, Write, Edit, Bash(${CLAUDE_PLUGIN_ROOT}/bin/task-draft-state:*), Skill, AskUserQuestion, SendMessage
 ---
 
@@ -9,7 +9,7 @@ allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-state:*), Bash(${CLAUDE_PLUGI
 
 Arguments: "$ARGUMENTS"
 
-These are the run's mode and flags: `<free text>`, `<ID...>`, `batch [N]`, `chain [N]` or `all`, with `--rounds R`, `--base <branch>`, `--deep`, `--single-pr[=<branch>]`; `/junkd:orch batch 3` is mode `batch`, N=3. On a host that leaves the placeholder above unfilled, they are the rest of the user's request. Nothing given means the next eligible task.
+These are the run's mode and flags: `<free text>`, `<ID...>`, `batch [N]`, `chain [N]` or `all`, with `--rounds R`, `--base <branch>`, `--deep`, `--single-pr[=<branch>]`, `--skip <ids|none>`, `--with <ids>` (the run's stages, §0a); `/junkd:orch batch 3` is mode `batch`, N=3. On a host that leaves the placeholder above unfilled, they are the rest of the user's request. Nothing given means the next eligible task.
 
 You are the root orchestrator. You must delegate implementation and verification to subagents; do not implement or self-verify task code. Keep selection, acceptance criteria, state transitions, agent steering, and PR bookkeeping in the root task.
 
@@ -28,6 +28,7 @@ Read `./commands/orch.md` from this skill directory completely before acting. Tr
 ## Claude Code rules
 
 - `/junkd:orch dashboard` (and `dashboard close`) never reaches this text: the hooks module answers it as `/junkd:dashboard`. On any host, `dashboard` is no run mode: it is the sibling `dashboard` skill (`/junkd:dashboard` on Claude Code and Antigravity CLI, `$dashboard`, `/skill:dashboard`, `/dashboard`), which runs `./bin/orch-status --open` where no hooks module answers.
+- A run typed without `--skip` or `--with` opens the hooks module's stage picker before it reaches this text, and arrives with `--skip <ids|none>` [`--with <ids>`] added; cancelled there, it never arrives. One that arrives without them (no hooks module, or the pane could not be placed or focused): ask with AskUserQuestion as `commands/orch.md` §0a says.
 - `/junkd:orch panel` never reaches this text: the junkd hooks module answers it by toggling the orch settings pane. Without the hooks module loaded, `panel` is no mode; say so in one line.
 - `/junkd:orch watchdog [on|off]` never reaches this text either: the hooks module prints the agent watchdog's verdict table, or flips `orch_watchdog`. Without the hooks module loaded, run `${CLAUDE_PLUGIN_ROOT}/bin/orch-watch --once` and show its table (report only).
 - The helpers are `${CLAUDE_PLUGIN_ROOT}/bin/orch-state`, `${CLAUDE_PLUGIN_ROOT}/bin/orch-worktree`, `${CLAUDE_PLUGIN_ROOT}/bin/orch-sync` and `${CLAUDE_PLUGIN_ROOT}/bin/pr-wait` (monitor_pr, under the Monitor tool), spelled exactly so wherever the spec says `${CLAUDE_PLUGIN_ROOT}`: on a Fable main loop the junkd guard runs only that bin/ path, with plain arguments.

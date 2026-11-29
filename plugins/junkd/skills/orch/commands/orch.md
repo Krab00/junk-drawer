@@ -1,6 +1,6 @@
 ---
-description: "Project-agnostic orchestration loop: pick tasks from the canonical store, delegate implementation + verification to subagents, gate every acceptance criterion on tool evidence, round-cap the fix loop, open draft PRs. Config-driven via .orch/config.md. Usage: /junkd:orch <free text> | <ID...> | batch [N] | chain [N] | all [--base <b>] [--rounds R] [--deep] [--single-pr[=<b>]]"
-argument-hint: "[<free text> | <ID...> | batch [N] | chain [N] | all | panel | watchdog [on|off]] [--rounds R] [--base <branch>] [--deep] [--single-pr[=<branch>]]"
+description: "Project-agnostic orchestration loop: pick tasks from the canonical store, delegate implementation + verification to subagents, gate every acceptance criterion on tool evidence, round-cap the fix loop, open draft PRs. Config-driven via .orch/config.md. Usage: /junkd:orch <free text> | <ID...> | batch [N] | chain [N] | all [--base <b>] [--rounds R] [--deep] [--single-pr[=<b>]] [--skip <ids|none>] [--with <ids>]"
+argument-hint: "[<free text> | <ID...> | batch [N] | chain [N] | all | panel | watchdog [on|off]] [--rounds R] [--base <branch>] [--deep] [--single-pr[=<branch>]] [--skip <ids|none>] [--with <ids>]"
 allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-state:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-worktree:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-deps:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-sync:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-watch:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/pr-wait:*), Bash(git:*), Bash(gh:*), Task, Read, Write, Edit, Bash(${CLAUDE_PLUGIN_ROOT}/bin/task-draft-state:*), Skill, AskUserQuestion, SendMessage
 ---
 
@@ -39,9 +39,11 @@ without the `orch_` prefix. Use them for the whole run:
   do here. A run you were asked for goes ahead either way.
 - `rounds=<n>` — the fix-round cap (§5); `--rounds R` overrides it for this run.
 - `ui_review=true|false` — `false`: no `ui-reviewer` is spawned; the UI criteria become
-  `PM-REVIEW` rows (reason: ui_review off). Pass the value to every `verify-coordinator` (§4).
+  `PM-REVIEW` rows (reason: ui_review off). Pass the value to every `verify-coordinator` (§4). It is the
+  default of the `ui` stage (§0a), which decides for the run.
 - `monitor_pr=true|false` — `true`: after a task's draft PR opens, watch it through CI and review bots
-  and fix real findings (§5, **Monitor PR**). `false` (default): no watching; the PR is left as opened.
+  and fix real findings (§5, **Monitor PR**). `false` (default): no watching; the PR is left as opened. It is
+  the default of the `pr-monitor` stage (§0a), which decides for the run.
 - `implementer_ctx_k=<n>` — the fix-round context cap (§5): a fix round goes to the same
   implementer only while its context is under `<n>`k tokens; above it, a fresh implementer.
 - `inject_rules` — read by the SessionStart hook; nothing to do here.
@@ -72,6 +74,53 @@ or reinvent their logic):
 - `${CLAUDE_PLUGIN_ROOT}/bin/orch-sync pull|push [id...]` — the task-store ⇄ backend bridge.
 - `${CLAUDE_PLUGIN_ROOT}/bin/pr-wait <pr> [--until ready|green|any-change]` — monitor-pr's PR watcher (§5): one
   line per new event, exit 0 done, 1 needs you, 2 bad input. Ported from t3dotgg/tstack (MIT).
+
+## 0a. Stages (settled once, before anything else in the run)
+
+Right after the config and the settings (§0), whose values are the defaults, and before §1 (no pull, no
+selection, no worktree yet), settle which stages this run has. The stages, in pipeline order, by id:
+
+- `implement` — the implementer. Always on: shown, never toggled.
+- `verify` — the `verify-coordinator`'s criteria check; it gates `done`. Always on: shown, never toggled.
+- `test-audit` — the coordinator's own test audit (the mutants pass, §4). Default on.
+- `ui` — `ui-reviewer`. Default: the `ui_review` setting.
+- `e2e` — E2E-layer tests in verification (the seam check through the UI, matrix rows at the E2E layer). Default on.
+- `test-plan` — `test-planner`. Default off: it runs only for a `critical: true` task or when you ask for it
+  (§4); `--with test-plan` runs it for every task, `--skip test-plan` for none.
+- `security` — the `security` standing check (§4). Default on when the config declares
+  `capabilities.security`; otherwise there is no such stage.
+- `direction` — the end-of-run direction check (§6). Default on in `all` or `--single-pr`; in any other run
+  there is no such stage.
+- `pr-monitor` — `pr-wait` on each draft PR (§5 **Monitor PR**). Default: the `monitor_pr` setting.
+
+Flags (any mode): `--skip a,b` turns stages off, `--with a,b` turns them on; `--skip none` means "asked,
+nothing skipped". An unknown id, `implement` or `verify` in `--skip`, an id in both lists, or a stage this run
+does not have in `--with` → stop and tell the user which id and why, with the valid ids; never ignore it.
+
+When to ask:
+
+- The args carry `--skip` or `--with`, or the run is unattended (`/loop`, `--unattended`, a worker the agy
+  `ahandoff-run` supervisor drives) → do not ask: use the flags, else the defaults.
+- Otherwise ask, and **STOP until the user answers**. On Claude Code the hooks module asks first: a run typed
+  without the flags opens its stage picker pane and starts again with `--skip <ids|none>` [`--with <ids>`] added
+  (cancelled there, the run never reaches you). A run that reaches you without the flags on Claude Code (no
+  hooks module, or its pane could not be placed or focused) → AskUserQuestion with `multiSelect` questions
+  of at most 4 options each, one option per stage that can be toggled, each label naming its default
+  (`test-audit (on → skip)`, `test-plan (off → run)`); a picked option flips that stage, none picked keeps the
+  defaults. Another host with a native choice dialog → use it the same way. Otherwise print the stages as a
+  numbered list, the defaults marked `[x]` / `[ ]` (`implement` and `verify` marked locked), and ask which
+  numbers to flip (Enter = the defaults).
+
+The settled set holds for the whole run, re-verify rounds included. A skipped stage is never silent:
+
+- `test-audit`, `ui`, `e2e`, `test-plan`, `security` skipped → hand the skip list to every `verify-coordinator`
+  (§4); it leaves those stages out and writes one `SKIPPED (user)` row per skipped stage in the verification
+  table. `ui` skipped makes the UI criteria `PM-REVIEW` rows (reason: ui skipped), as `ui_review=false` does.
+- `direction` skipped → §6 does not run it. `pr-monitor` skipped → no `pr-wait`, whatever `monitor_pr` says;
+  `pr-monitor` on → monitor the PR, whatever `monitor_pr` says.
+- Every PR body and the final summary (§7) carry the line `Stages skipped (user): <ids>` when any was skipped.
+- A skipped stage produces no `PASS` and no `FAIL` row and never blocks `done` by itself; `implement` and
+  `verify` cannot be skipped, so the `done` gate keeps its meaning.
 
 ## Canonical task file (single source of truth — no separate manifest)
 
@@ -111,7 +160,7 @@ for a human — never merge it yourself, or the run's record is lost when the wo
 Flags (any mode): `--rounds R` (fix-loop cap; default the `rounds` setting, §0); `--base <branch>` (start point
 instead of config `default_base`); `--deep` (force `lead-implementer` fan-out — see **Deep mode**);
 `--single-pr[=<branch>]` (one integration branch + one draft PR for the whole run — see
-**Single-PR mode**).
+**Single-PR mode**); `--skip <ids|none>` and `--with <ids>` (the run's stages, §0a).
 
 Full autonomous drain: **`/loop /junkd:orch all`** — each iteration a fresh cycle, state in the task
 files + git; the loop keys off the final `BACKLOG:` line and stops on `DRAINED`, `BLOCKED` or `WAITING`.
@@ -218,7 +267,9 @@ Per task:
 
 Spawn one `verify-coordinator` per task (parallel in `batch`). Hand it: task id, the
 implementer's `branch`, the verify slot (`orch-worktree slot <id>`), the task file path, the
-`ui_review` setting (§0), the **config capabilities** (run commands, ports, health paths, test commands),
+`ui_review` setting (§0), the run's **skipped stages** (§0a: any of `test-audit`, `ui`, `e2e`, `test-plan`,
+`security`; and `test-plan` when `--with test-plan` turned it on), the **config capabilities** (run commands,
+ports, health paths, test commands),
 and — on a re-verify round (§5) — **only the failing criteria** (the `security` check still runs in
 full). It owns the verify env end to
 end: builds the worktree, boots the declared servers, derives the test matrix from the diff itself, spawns
@@ -228,6 +279,7 @@ merged verdict table plus a `FAILING:` list. You consume the verdict; you drive 
 
 The coordinator spawns `test-planner` only for a task with `critical: true`, or when you ask for one in its
 brief; every other task gets a matrix the coordinator derives itself. There is no separate test reviewer.
+The `test-plan` stage (§0a) on asks for one on every task; skipped, none runs, `critical: true` or not.
 
 **Capability-gated standing checks** (the coordinator runs the ones the config declares —
 tell it which apply; never ask for a check on an undeclared layer):
@@ -267,11 +319,12 @@ tell it which apply; never ask for a check on an undeclared layer):
   which holds the branch) open a draft PR:
   ```bash
   gh pr create --draft --head <branch> --base <base | previous-task-branch in chain> \
-    --title "<ID>: <title>" --body "<summary; link the task file; derived-criteria note if any>"
+    --title "<ID>: <title>" --body "<summary; link the task file; derived-criteria note if any; the Stages skipped (user) line, §0a>"
   ```
   Record the PR URL in the task file's verification section. Never merge, never mark ready.
-  `monitor_pr=true` → **Monitor** the PR before the task counts as resolved.
-- **Monitor PR** (only with `monitor_pr=true`; the PR stays draft, you never merge or mark it ready):
+  `monitor_pr=true` → **Monitor** the PR before the task counts as resolved; the `pr-monitor` stage (§0a)
+  decides for the run, `monitor_pr` is only its default.
+- **Monitor PR** (only with the `pr-monitor` stage on, §0a, whose default is `monitor_pr`; the PR stays draft, you never merge or mark it ready):
   - Watch: `${CLAUDE_PLUGIN_ROOT}/bin/pr-wait <pr-url> --until ready` (`--until green` when the repo has no
     Greptile or Macroscope). On Claude Code run it yourself under the **Monitor** tool (`timeout_ms: 3600000`) so
     each event line wakes you; on Codex, Kimi Code and OpenCode run `./bin/pr-wait` as one long foreground
@@ -317,7 +370,7 @@ tell it which apply; never ask for a check on an undeclared layer):
 - `chain`: after a task resolves, select the next eligible task and branch it **from the branch
   just finished**; stop after N.
 - `all`: like `chain`, drain until no eligible `todo` remains.
-- **Direction check, `all` or `--single-pr` only, end of run:** when `.orch/config.md` declares `specs:`, run the direction check (`/junkd:direction`; `$direction` on Codex, `/skill:direction` on Kimi Code, `/direction` on OpenCode) after the last task resolves and before the PR step and the push, with `--head` the branch that holds the run's code (the last finished branch; in `batch --single-pr`, the integration branch once merged). `batch`, `chain` and single-task runs do not run it unless the user asks. Its decisions stay open for the human; §7 quotes its last line.
+- **Direction check, `all` or `--single-pr` only, end of run:** when `.orch/config.md` declares `specs:`, run the direction check (`/junkd:direction`; `$direction` on Codex, `/skill:direction` on Kimi Code, `/direction` on OpenCode) after the last task resolves and before the PR step and the push, with `--head` the branch that holds the run's code (the last finished branch; in `batch --single-pr`, the integration branch once merged). `batch`, `chain` and single-task runs do not run it unless the user asks. Its decisions stay open for the human; §7 quotes its last line. With the `direction` stage skipped (§0a) it does not run.
 - **`--single-pr` only, end of run:** build the single PR (see **Single-PR mode**) before the push.
 - **End of run (all modes):** `orch-sync push` — reflect statuses + post the verification tables
   (no-op for `adhoc`/`manifest`; `github-issues` comments via `gh`; `linear-mcp` you push via MCP).
@@ -358,7 +411,8 @@ Never merge, never mark ready.
 Print: tasks completed (id → branch → PR URL → status, plus the monitor_pr line when `monitor_pr=true`),
 escalations (id + reason), monitor_pr follow-ups, every
 PM-REVIEW criterion awaiting a human, and `deps` prerequisites that need a human call.
-When §6 ran the direction check, quote its `DIRECTION:` line verbatim in the summary, above the `BACKLOG:` line. End with
+When §6 ran the direction check, quote its `DIRECTION:` line verbatim in the summary, above the `BACKLOG:` line.
+When stages were skipped (§0a), print `Stages skipped (user): <ids>` in the summary too. End with
 **exactly one** of these lines (a `/loop` driver keys off it):
 
 ```
