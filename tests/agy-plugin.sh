@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bin/agy-plugin.sh over isolated temp dirs (including paths with spaces and trailing-slash TMPDIR):
 # builds junkd and junk-drawer native Antigravity CLI packages, verifies manifests, 16+1 skills,
-# 10 converted agent roles, root hooks.json, zero symlinks, idempotent rebuild/uninstall, source repo
+# 11 converted agent roles, root hooks.json, zero symlinks, idempotent rebuild/uninstall, source repo
 # untouched, and real `agy plugin validate --strict --json` with 0 errors and 0 warnings.
 # Run: bash tests/agy-plugin.sh. Every check is an explicit `if`/`[ ]` so `set -e` catches it.
 set -euo pipefail
@@ -114,9 +114,9 @@ links=$(find "$out_dir/junkd" "$out_dir/junk-drawer" -type l)
 [ -z "$links" ] || fail "built packages contain symlink(s): $links"
 ok
 
-# 6. Agents check: all 10 roles converted with valid agy models, YAML array tools, stripped Claude keys, verbatim bodies
+# 6. Agents check: all 11 roles converted with valid agy models, YAML array tools, stripped Claude keys, verbatim bodies
 agent_count=$(find "$out_dir/junkd/agents" -mindepth 1 -maxdepth 1 -name '*.md' -type f | wc -l | tr -d ' ')
-[ "$agent_count" = "10" ] || fail "expected 10 agent .md files, got $agent_count"
+[ "$agent_count" = "11" ] || fail "expected 11 agent .md files, got $agent_count"
 
 python3 - "$root" "$out_dir/junkd/agents" <<'PY' || fail "agent frontmatter/body verification failed"
 import pathlib
@@ -138,6 +138,7 @@ EXPECTED_MODELS = {
     "task-judge": "flash",
     "orch-ops": "flash_lite",
     "task-goldfish": None,
+    "security-auditor": "pro",
 }
 
 EXPECTED_TOOLS = {
@@ -240,7 +241,7 @@ jq -e '
     ([.findings[]? | select(.severity == "error")] | length == 0) and
     ([.findings[]? | select(.severity == "warning")] | length == 0) and
     .components.skills == 16 and
-    .components.agents == 10 and
+    .components.agents == 11 and
     .components.hooks == 1
 ' <<<"$jd_val" >/dev/null || fail "unexpected junkd validation report: $jd_val"
 

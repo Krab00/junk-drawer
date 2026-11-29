@@ -175,7 +175,7 @@ assert tot["output_tokens"] == 1700, tot
 assert abs(tot["cache_hit_pct"] - 76.7) < 0.2, tot
 
 assert len(data["skills"]) == 17, len(data["skills"])
-assert len(data["agents_catalog"]) == 10, len(data["agents_catalog"])
+assert len(data["agents_catalog"]) == 11, len(data["agents_catalog"])
 assert data["mcp"] == [{"server": "github", "calls": 1}], data["mcp"]
 PY
 
@@ -530,7 +530,7 @@ names = {s["name"] for s in skills}
 assert "junkd:orch" in names, names
 assert "junkd:junkd" in names, names
 assert "junk-drawer:junk-drawer" in names, names
-assert len(data["agents_catalog"]) == 10, len(data["agents_catalog"])
+assert len(data["agents_catalog"]) == 11, len(data["agents_catalog"])
 PY
 
 inst_tools_txt=$("${noh[@]}" AGY_PLUGINS_DIR="$agy_inst" ANTIGRAVITY_CONVERSATION_ID="$root_sid" "$inst_tools" --cwd "$repo" skills)
@@ -559,7 +559,7 @@ inst_api_tools=$(python3 -c "import urllib.request; opener = urllib.request.buil
     fail "installed junkd-web /api/tools GET failed"
 wait "$srv_pid" || fail "installed junkd-web --once exited non-zero"
 srv_pid=""
-jq -e '.ok == true and (.tools.skills | length == 17) and (.tools.agents_catalog | length == 10)' <<<"$inst_api_tools" >/dev/null ||
+jq -e '.ok == true and (.tools.skills | length == 17) and (.tools.agents_catalog | length == 11)' <<<"$inst_api_tools" >/dev/null ||
     fail "installed junkd-web /api/tools unexpected: $inst_api_tools"
 
 # Installed ahandoff-ctl web resolves skills/junkd:junkd/bin/junkd-web
