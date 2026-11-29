@@ -38,6 +38,26 @@ export function declaresSecurity(config: string): boolean {
   return block !== null && /^[ \t]+security[ \t]*:/m.test(block[1]!)
 }
 
+// The config's `backend` when the bin scripts refuse it (orch-state takes none, adhoc, manifest or linear-mcp), else
+// undefined. Read as orch-state's _fm_get reads it: a frontmatter key, quotes and a trailing ` # comment` stripped.
+export function unsupportedBackend(config: string): string | undefined {
+  const lines = config.replace(/\r\n?/g, '\n').split('\n')
+  if (!/^---[ \t]*$/.test(lines[0] ?? '')) return undefined
+  for (const line of lines.slice(1)) {
+    if (/^---[ \t]*$/.test(line)) return undefined
+    const m = /^backend:(.*)$/.exec(line)
+    if (!m) continue
+    let v = m[1]!.trim()
+    const q = v[0]
+    if (q === '"' || q === "'") {
+      const e = v.indexOf(q, 1)
+      v = e > 0 ? v.slice(1, e) : v.slice(1)
+    } else v = v.replace(/[ \t]+#.*$/, '')
+    return ['', 'adhoc', 'manifest', 'linear-mcp'].includes(v) ? undefined : v
+  }
+  return undefined
+}
+
 // The rows a run shows, each with its default: ui and pr-monitor follow ui_review and monitor_pr; security shows only
 // when the config declares it, direction only in an `all` or `--single-pr` run.
 export function stageRows(args: string, o: { ui_review: boolean; monitor_pr: boolean }, security: boolean): StageRow[] {

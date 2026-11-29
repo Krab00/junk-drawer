@@ -4,7 +4,8 @@
   task-from-spec <spec-file> <task-id> [--probe <answer-file>] [--worker-class A|B|C|F] [--understood N/M]
                  [--deps <id[,id...]>] [--root <dir>] [--force]
 
-Writes <tasks_dir>/<id>.md (tasks_dir from `orch-state tasks-dir` when it prints a path, else .orch/tasks) in the
+Writes <tasks_dir>/<id>.md (tasks_dir from `orch-state tasks-dir`; .orch/tasks when the repo has no orch config or
+no orch-state is found; orch-state refusing the config, e.g. an unsupported backend, is exit 2 with its message) in the
 format `orch-state new` writes: the frontmatter (id, title, status todo, deps, source adhoc, source_updated_at,
 criteria_source verbatim, spec, worker_class with --worker-class), `## Description`, `## Acceptance criteria` (the
 spec's own items, each as `- [ ] AC<n>: ...`; the ac-rule block below says what an item is), `## Test matrix` when
@@ -14,8 +15,8 @@ deps, status, critical, source and source_updated_at values and its whole `## Ve
 
 Writes are safe: the target's real path must be inside the repo root, an existing target is opened with O_NOFOLLOW
 (a symlink is refused), and the text goes to a mkstemp file in the target's folder that is os.replace'd onto it.
-Exit codes: 0 written; 1 the task file exists (no --force); 2 bad arguments, or a target outside the repo or a
-symlink; 3 the spec has no acceptance criteria (no section, or no `AC<n>:` item; task-probe --ac-hash exits 3 on the
+Exit codes: 0 written; 1 the task file exists (no --force); 2 bad arguments, a target outside the repo or a
+symlink, or a config orch-state refuses; 3 the spec has no acceptance criteria (no section, or no `AC<n>:` item; task-probe --ac-hash exits 3 on the
 same specs); 4 .orch/taskdraft/<id>/questions.md exists (a question is open).
 """
 import argparse
@@ -128,6 +129,11 @@ def summary_of(lines, heads):
 
 
 def tasks_dir(root):
+    """orch-state's tasks dir; .orch/tasks when the repo has no orch config or no orch-state is found. None (its
+    message printed) when orch-state refuses the config: a backend it does not support, a bad tasks_dir."""
+    default = os.path.join(root, ".orch", "tasks")
+    if not any(os.path.isfile(os.path.join(root, c)) for c in (".orch/config.md", ".claude/orch.config.md")):
+        return default
     here = os.path.dirname(os.path.realpath(__file__))
     for cand in (
         os.environ.get("ORCH_STATE"),
@@ -139,8 +145,12 @@ def tasks_dir(root):
             r = subprocess.run([cand, "tasks-dir"], cwd=root, capture_output=True, text=True, check=False)
             if r.returncode == 0 and r.stdout.strip():
                 return os.path.join(root, r.stdout.strip())
+            if r.returncode != 0:
+                msg = r.stderr.strip() or f"orch-state tasks-dir exited {r.returncode}"
+                print(f"task-from-spec: {msg}", file=sys.stderr)
+                return None
             break
-    return os.path.join(root, ".orch", "tasks")
+    return default
 
 
 def yaml_str(s):
@@ -250,6 +260,8 @@ def main(argv):
     spec_rel = os.path.relpath(os.path.realpath(a.spec), root)
 
     out_dir = tasks_dir(root)
+    if out_dir is None:
+        return 2
     target = os.path.join(out_dir, a.task_id + ".md")
     if not under(target, root):
         print(f"task-from-spec: {target} resolves outside the repo", file=sys.stderr)

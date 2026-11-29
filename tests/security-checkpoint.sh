@@ -3,8 +3,9 @@
 # exit 3), init (the runs dir and the .gitignore), merge of two unit dirs (prefixed ids, summed counts, an uncovered
 # unit), set then get, set refused for a path-restricted, an INCOMPLETE and a FAIL run, resolve with an ancestor sha (and its
 # provenance line), with --from, the rejects of a tampered checkpoint (malformed sha or date, a future date, a date
-# before the commit), the fallback by date when the sha left the history (a squash merge), and writes refused
-# through a symlinked checkpoint.json or .orch/security.
+# after the commit), the fallback by date when the sha left the history (a squash merge), writes refused
+# through a symlinked checkpoint.json or .orch/security, set refused for a last --from after the checkpoint, and the
+# fork-point date of a feature-branch run.
 # Each case prints `case: <name>` and fails with a line on the first mismatch. Run: bash tests/security-checkpoint.sh
 set -euo pipefail
 
@@ -142,7 +143,7 @@ run resolve; expect 0 "resolve with a local edit"
 case "$out" in *"; uncommitted local changes") ;; *) fail "local edit not shown: $out" ;; esac
 
 case_ "resolve: a tampered checkpoint is rejected"
-for mut in '.date = "2099-01-01T00:00:00Z"' '.date = "2026-01-01T00:00:00Z"' '.sha = "zzz"' '.sha = "1234"' \
+for mut in '.date = "2099-01-01T00:00:00Z"' '.date = "2026-01-02T12:00:00Z"' '.sha = "zzz"' '.sha = "1234"' \
     '.date = "2026-01-02"' '.date = "2026-13-45T99:00:00Z"'; do
     g checkout -q -- .orch/security/checkpoint.json
     edit "$mut"
@@ -236,6 +237,60 @@ GIT_AUTHOR_DATE=2026-02-02T13:00:00Z GIT_COMMITTER_DATE=2026-02-02T13:00:00Z g c
 jq -n --arg s "$f1" '{sha: $s, date: "2026-02-02T11:00:00Z", mode: "last", base: "trunk"}' >"$repo/.orch/security/checkpoint.json"
 run resolve; expect 0 "resolve with the audited commit off HEAD"
 [ "${out%%$'\n'*}" = "$(g merge-base "$f1" HEAD) merge-base" ] || fail "resolve printed $out, want the merge-base"
+
+case_ "set: a last --from after the checkpoint leaves it unchanged; at or before it moves it"
+repo="$tmp/repo3"
+mkdir -p "$repo"
+g init -q -b main
+g config user.email t@example.com; g config user.name t
+for i in 1 2 3 4 5; do commit "e$i" "2026-03-0${i}T10:00:00Z"; done
+e1=$(g rev-parse HEAD~4) e2=$(g rev-parse HEAD~3) e5=$(g rev-parse HEAD)
+mkdir -p "$repo/.orch/security"
+jq -n --arg s "$e2" '{sha: $s, date: "2026-03-02T10:00:00Z", mode: "full", base: "main"}' >"$repo/.orch/security/checkpoint.json"
+before=$(cat "$repo/.orch/security/checkpoint.json")
+run init; expect 0 "init in repo3"; d=$out
+unit "$d" all complete
+run merge "$d" --kind diff --value "HEAD~1...HEAD" --base "$(g rev-parse HEAD~1)" --threshold high; expect 0 "merge from HEAD~1"
+run set "$d" --mode last; expect 5 "set with --from after the checkpoint"
+case "$out" in *"checkpoint not moved: the audited range starts at "*"after the checkpoint ${e2:0:12}"*) ;; *) fail "late --from message: $out" ;; esac
+[ "$(cat "$repo/.orch/security/checkpoint.json")" = "$before" ] || fail "a --from after the checkpoint moved it"
+for b in "$e2" "$e1"; do
+    printf '%s\n' "$before" >"$repo/.orch/security/checkpoint.json"
+    run merge "$d" --kind diff --value "$b...HEAD" --base "$b" --threshold high; expect 0 "merge from $b"
+    run set "$d" --mode last; expect 0 "set with --from at or before the checkpoint ($b)"
+    [ "$(jq -r .sha "$repo/.orch/security/checkpoint.json")" = "$e5" ] || fail "--from $b did not move the checkpoint"
+done
+
+case_ "set: a feature-branch run records its fork point, so a base commit landed meanwhile is in the next last range"
+repo="$tmp/repo4"
+mkdir -p "$repo"
+g init -q -b main
+g config user.email t@example.com; g config user.name t
+commit k1 2026-04-01T10:00:00Z; k1=$(g rev-parse HEAD)
+g checkout -q -b feat
+commit k2 2026-04-03T10:00:00Z; k2=$(g rev-parse HEAD)
+g checkout -q main
+echo m >"$repo/m.txt"; g add m.txt
+GIT_AUTHOR_DATE=2026-04-02T10:00:00Z GIT_COMMITTER_DATE=2026-04-02T10:00:00Z g commit -qm M1
+g checkout -q feat
+mkdir -p "$repo/.orch"; printf -- '---\ndefault_base: main\n---\n' >"$repo/.orch/config.md"
+run init; expect 0 "init in repo4"; d=$out
+unit "$d" all complete
+run merge "$d" --kind repo --value . --threshold high; expect 0 "merge on feat"
+run set "$d" --mode full; expect 0 "set on feat"
+jq -e --arg s "$k2" '.sha == $s and .date == "2026-04-01T10:00:00Z" and .base == "main"' "$repo/.orch/security/checkpoint.json" >/dev/null ||
+    fail "feature checkpoint: $(cat "$repo/.orch/security/checkpoint.json")"
+run resolve; expect 0 "resolve on feat with the fork-point date"
+[ "${out%%$'\n'*}" = "$k2 checkpoint" ] || fail "resolve on feat printed $out"
+g checkout -q main
+GIT_COMMITTER_DATE=2026-04-04T10:00:00Z g merge -q --squash feat >/dev/null 2>&1
+GIT_AUTHOR_DATE=2026-04-04T10:00:00Z GIT_COMMITTER_DATE=2026-04-04T10:00:00Z g commit -qm squash
+g branch -q -D feat
+g reflog expire --expire=now --all; g gc -q --prune=now
+! g cat-file -e "$k2^{commit}" 2>/dev/null || fail "the squashed commit is still in repo4"
+run resolve; expect 0 "resolve after the squash"
+[ "${out%%$'\n'*}" = "$k1 fallback:main" ] || fail "resolve after the squash printed $out, want $k1 fallback:main"
+g diff --name-only "$k1...HEAD" | grep -qx m.txt || fail "M1 is not in the next last range"
 repo=$main_repo
 
 case_ "usage"

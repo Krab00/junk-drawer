@@ -639,8 +639,8 @@ sfree=$(flat "$(section "$orch_md" '^## Free mode' '^## 7[.] ')")
 needs "orch.md Free mode" "$sfree" \
     '- nothing → `orch-state --run list`: no `todo` / `in_progress` row → ask what to run; exactly one → resume it; several → list them (id, title, status) and ask which.' \
     '- one word that is the id of a plan in `.orch/runs/` → resume it (**Resume** below).' \
-    '- a GitHub issue (a `github.com/<owner>/<repo>/issues/<n>` URL or `#<n>`) → refuse it with the one line "GitHub issues are not supported; paste the text" and stop: nothing is fetched, no plan file is written, and the URL is never taken as typed text.' \
-    "a Linear issue (a \`linear.app/...\` URL or a key like \`ENG-123\`) → the Linear MCP's get-issue, once. Run id the key." \
+    '- a GitHub issue (a `github.com/<owner>/<repo>/issues/<n>` URL, `#<n>` or `GH-<n>`) or a GitHub pull request (a `github.com/<owner>/<repo>/pull/<n>` URL) → refuse it with the one line "GitHub issues are not supported; paste the text" and stop: nothing is fetched, no plan file is written, and the URL is never taken as typed text.' \
+    "a Linear issue (a \`linear.app/...\` URL or a key like \`ENG-123\`; \`GH-<n>\` is never one) → the Linear MCP's get-issue, once. Run id the key." \
     'None connected → say so and ask the user to paste the text; go on with it as typed text, run id the key.' \
     '- anything else → typed text. Run id `FREE-<n>`, one above the highest `FREE-` id in `orch-state --run list`.' \
     'A run id is sanitised to the id grammar (`orch-state id`)' \
@@ -711,6 +711,24 @@ needs "orch.md Security gate (r1)" "$(flat "$(section "$orch_md" '^## Security g
     'each later branch the merge changed gets a fresh `verify-coordinator` before it stays `done`' \
     'With the `pr-monitor` stage on, start `pr-wait` again on each PR the fix pushed to.' \
     'Each `needs_validation` finding (it hinges on a fact the source cannot show) is listed with id, class and files among §7'"'"'s PM-REVIEW items.'
+
+# ---------------------------------------------------------------- review r3: config stop, free coverage, free resume stages
+needs "orch.md §0 (r3)" "$(flat "$(section "$orch_md" '^## 0[.] ' '^## 0a[.] ')")" \
+    'Then run `${CLAUDE_PLUGIN_ROOT}/bin/orch-state tasks-dir`, the scripts'"'"' own check of the config' \
+    '**It exits non-zero → STOP** before §0a (no stage picker, no pull, no worktree): print its line and end with `BACKLOG: BLOCKED — config: <its line>`, so a `/loop` driver stops.'
+c0=$(rg -n -m1 'orch-state tasks-dir`, the scripts' "$orch_md" | cut -d: -f1); c1=$(rg -n -m1 '^## 0a[.] ' "$orch_md" | cut -d: -f1)
+[ "$c0" -lt "$c1" ] || fail "orch.md: the config check does not come before §0a"
+needs "orch.md §0a (r3)" "$s0a" 'a config whose `backend` the scripts refuse opens no picker, and §0 stops the run.'
+needs "orch.md §7 (r3)" "$(flat "$(sed -n '/^## 7[.] /,$p' "$orch_md")")" 'BACKLOG: BLOCKED — config: <the line of orch-state tasks-dir> (§0)'
+needs "orch.md Security gate (r3)" "$sgate" \
+    'No task finished `done` (and no `free` run whose verify PASSed) → nothing to audit; §7 says so.' \
+    'a `free` run'"'"'s plan counts as covered once its verify PASSed (it stays `in_progress` until **End**).'
+needs "orch.md §6 (r3)" "$(flat "$(section "$orch_md" '^### 6[.] ' '^## Deep mode')")" \
+    'A `free` run keeps them in its plan'"'"'s `stages:` line instead, which its resume reuses.'
+needs "orch.md Free mode (r3)" "$(flat "$(section "$orch_md" '^## Free mode' '^## 7[.] ')")" \
+    'a resume without `--skip` or `--with` reuses the recorded `stages:` line and does not ask'
+lacks "orch.md Free mode (r3)" "$(flat "$(section "$orch_md" '^## Free mode' '^## 7[.] ')")" \
+    '§0a runs again; the settled set replaces the recorded `stages`.'
 
 # ---------------------------------------------------------------- bin scripts (AC4, AC5)
 for s in orch-state orch-sync orch-worktree; do bash -n "$plugin/bin/$s" || fail "bash -n $s"; done

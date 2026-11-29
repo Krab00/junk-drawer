@@ -9,7 +9,7 @@ import type { Args, On } from 'claude-code'
 import { O, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
 import { orchCatchDeny } from './orch'
 import { rowsOf } from './settings'
-import { declaresSecurity, hasStageFlags, isRun, isUnattended, stageArgs, stageRows } from './orch-stages'
+import { declaresSecurity, hasStageFlags, isRun, isUnattended, stageArgs, stageRows, unsupportedBackend } from './orch-stages'
 
 const CFG = '/fake/claude'
 const FABLE = 'claude-fable-5-1'
@@ -1711,6 +1711,10 @@ test('stages: rows and defaults by run; the args a pick runs with; the config\'s
   expect(declaresSecurity('---\ncapabilities:\n  web: { run: "x" }\nsecurity: { severity: high }\n---\n')).toBe(false) // not under capabilities
   expect(declaresSecurity('---\ncapabilities:\n  web: { run: "x" } # security: later\n---\n')).toBe(false)
   expect(declaresSecurity('---\nbackend: adhoc\n---\n')).toBe(false)
+  expect(unsupportedBackend('---\nbackend: github-issues\n---\n')).toBe('github-issues')
+  expect(unsupportedBackend('---\r\nbackend: "jira" # later\r\n---\r\n')).toBe('jira')
+  for (const ok of ['---\nbackend: adhoc\n---\n', '---\nbackend: "linear-mcp" # mcp\n---\n', "---\nbackend: 'manifest'\n---\n", '---\nbackend:\n---\n', '---\ntasks_dir: .orch/tasks\n---\n', '---\n---\nbackend: github-issues\n', 'backend: github-issues\n'])
+    expect(unsupportedBackend(ok), ok).toBeUndefined()
   for (const args of ['panel', 'watchdog', 'watchdog on', 'dashboard', 'dashboard close']) expect(isRun(args), args).toBe(false)
   for (const args of ['', 'all', 'T-1', 'panel-fix the header', 'batch 2']) expect(isRun(args), args).toBe(true)
   for (const args of ['all --skip none', 'all --with test-plan', '--skip=ui', 'T-1 --skip e2e --rounds 2']) expect(hasStageFlags(args), args).toBe(true)
@@ -1788,6 +1792,22 @@ test('defaults come from the settings: ui follows ui_review, pr-monitor follows 
   ui = await $.ui.mount({ plugin: 'junkd', surface: 'terminal' as Surface, ...STAGES_PANE })
   expect((await ui.findAll({ type: 'Button' })).some(b => b.key === 'stage:security')).toBe(true)
   await ui.unmount()
+})
+
+test('a config whose backend the scripts refuse: the picker closes again and the run passes through to the skill\'s stop', async ($, on) => {
+  const { rec, ran, logs } = pickerWorld(on)
+  rec.cwd = '/work'
+  rec.git['/work'] = REPO
+  rec.files[`${REPO}/.orch/config.md`] = '---\nbackend: github-issues\n---\n'
+  await start($)
+  expect(await orchCmd($, 'all')).toEqual({ text: 'downstream all' })
+  expect(ran).toEqual(['all'])
+  expect(stagesOpens(rec)).toBe(1)
+  expect(stagesCloses(rec)).toBe(1)
+  expect(logs).toEqual([])
+  rec.files[`${REPO}/.orch/config.md`] = '---\nbackend: adhoc\n---\n'
+  expect(await orchCmd($, 'all')).toEqual({})
+  expect(ran).toEqual(['all'])
 })
 
 test('a letter flips its row; run starts the same command again with --skip and --with, and closes the picker; untouched, --skip none', async ($, on) => {

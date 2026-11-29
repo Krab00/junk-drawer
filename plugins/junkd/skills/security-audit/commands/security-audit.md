@@ -15,7 +15,8 @@ from the repo root.
 
 - Mode: `full` or `last` (default `last`).
 - `--budget N`: the most auditor runs, default 6. Each auditor keeps its own cap of 3 refuter helpers.
-- `--from <ref>`: `last` only; the start of the range instead of the checkpoint.
+- `--from <ref>`: `last` only; the start of the range instead of the checkpoint. A start after the checkpoint never
+  moves it (§7).
 - `--severity low|medium|high`: the gate threshold. Default: `capabilities.security.severity` of `.orch/config.md`
   when it has one, else `high`. Any other value → `high`, said in the reply.
 - Trailing paths: restrict the scope of either mode to those paths. A path-restricted run never moves the checkpoint.
@@ -30,7 +31,7 @@ one line when `git status --porcelain` shows any outside `.orch/`.
 - `last`: run `<bin>/security-checkpoint resolve [--from <ref>]`.
   - exit 3 (no checkpoint, no `--from`): do not guess a range. Stop and offer the two ways on:
     `full`, or `last --from <ref>`.
-  - exit 2 (the checkpoint is not valid JSON or lacks a key), exit 4, or exit 6 (the checkpoint is rejected: a malformed sha or date, a future date, or a date before its own
+  - exit 2 (the checkpoint is not valid JSON or lacks a key), exit 4, or exit 6 (the checkpoint is rejected: a malformed sha or date, a future date, or a date after its own
     commit; anyone who can commit can edit the file): print its message and stop the same way.
   - exit 0: line 1 is `<sha> <how>`. Say which start was used: the checkpoint, `--from`, `merge-base` (the
     checkpoint's commit is still here but off this history: where the two meet), or (`fallback:<branch>`)
@@ -99,8 +100,11 @@ stays as it is: the merge marks it invalid.
 `{"sha", "date" (its committer date, ISO UTC), "mode": "full|last", "base" (the branch the fallback searches)}`.
 
 Run `<bin>/security-checkpoint set <run> --mode <full|last>`, with `--restricted` when trailing paths were given.
-It writes the checkpoint at the audited `head` only when the gate is PASS (not FAIL, so the next `last` run re-audits the same range with the fix) and the run was not
-path-restricted (exit 0); otherwise it exits 5 and leaves the file as it was. `init` and `set` refuse (exit 2) to
+It writes the checkpoint at the audited `head` only when the gate is PASS (not FAIL, so the next `last` run re-audits the same range with the fix), the run was not
+path-restricted, and a `last` range starts at or before the existing checkpoint (exit 0); otherwise it exits 5,
+leaves the file as it was and prints why. A `--from` after the checkpoint is refused because the commits between the
+checkpoint and that start were never audited. On a branch that is not the base, the recorded `date` is the fork point's,
+so a later date fallback cannot skip a base commit that landed meanwhile. `init` and `set` refuse (exit 2) to
 write through a symlinked `.orch`, `.orch/security`, `runs/`, `.gitignore` or `checkpoint.json`, or into a
 `.orch/security` outside the repo. The skill never stages, commits or
 pushes: when the checkpoint moved, tell the user the file changed and should be committed.
@@ -114,7 +118,8 @@ Short, in this order:
 3. The local report: `<run>/security-audit.md` (and `<run>/findings.json`).
 4. For `last`: the resolved start ref, how it was resolved (checkpoint, merge-base, date fallback on `<branch>`, or `--from`) and
    the provenance line of `resolve`, unchanged.
-5. The checkpoint: moved to `<short sha>` (commit `.orch/security/checkpoint.json`), or not moved and why.
+5. The checkpoint: moved to `<short sha>` (commit `.orch/security/checkpoint.json`), or not moved and why (the
+   reason `set` printed, e.g. a `--from` after the checkpoint).
 6. Every `confirmed` finding at or above the threshold: id, severity, title, `file:line`.
 
 Every `needs_validation` finding (its severity is null) gets one line after them. Nothing else.

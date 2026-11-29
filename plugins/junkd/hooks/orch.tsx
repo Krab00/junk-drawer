@@ -9,7 +9,7 @@ import type { HideInput, OpenInput, SetResult, ShowInput } from './feature'
 import { isSets, shutSet } from './set'
 import { O, PREFIX, applyOrchSettings, coerce, guardActive, isField, orchGuard, orchSpawn, recipient, transcriptTokens, type AgentRecord, type OrchState } from './orch-lib'
 import { orchView, stagesView, type Els } from './orch-views'
-import { declaresSecurity, hasStageFlags, isRun, isUnattended, stageArgs, stageRows, type StageRow } from './orch-stages'
+import { declaresSecurity, hasStageFlags, isRun, isUnattended, stageArgs, stageRows, unsupportedBackend, type StageRow } from './orch-stages'
 import { configKey, configKeys, fieldOf, groupOptions, keyOf } from './settings'
 import { toolsSpawned } from './tools-pane'
 import { dashboardAgentStop, dashboardClose, dashboardOpen, dashboardRetime, dashboardSpawned } from './dashboard.tsx'
@@ -252,16 +252,16 @@ const STAGES = 'orch-stages'
 let picker: { command: string; args: string; rows: StageRow[] } | undefined
 const FOCUS_SETTLE_MS = 60
 
-// Whether the session repo's config declares `capabilities.security` (.orch/config.md, else the read-only fallback
-// .claude/orch.config.md); no repo or no config: no.
-async function securityDeclared($: $): Promise<boolean> {
+// The session repo's config (.orch/config.md, else the read-only fallback .claude/orch.config.md); no repo or no
+// config: undefined.
+async function sessionConfig($: $): Promise<string | undefined> {
   const repo = await sessionRepo($)
-  if (!repo) return false
+  if (!repo) return undefined
   for (const path of [`${repo}/.orch/config.md`, `${repo}/.claude/orch.config.md`]) {
     const text = await $.fs.read(path).catch(() => undefined)
-    if (text !== undefined) return declaresSecurity(text)
+    if (text !== undefined) return text
   }
-  return false
+  return undefined
 }
 
 // Whether the pane got the keys: the grant lands a moment after the open resolves, so it is asked a few times;
@@ -277,12 +277,20 @@ async function stagesFocused($: $): Promise<boolean> {
 }
 
 // The pane, or, when it is not placed or gets no keys, the command passed through unchanged (orch.md §0a then asks).
-// `$.ui.open` before any await: only an open made while the command runs counts as asked.
+// `$.ui.open` before any await: only an open made while the command runs counts as asked. A config whose backend
+// the scripts refuse closes the pane again and passes the command through: orch.md §0 stops the run before §0a.
 async function pickStages($: $, e: { command: string; args: string }, next: () => Promise<CommandRunResult>): Promise<CommandRunResult> {
   picker = { command: e.command, args: e.args, rows: stageRows(e.args, O, false) }
   const tall = stageRows(e.args, O, true).length + 8 // the rows with security's, the title, rules, buttons and keys
   const opened = $.ui.open({ id: STAGES, title: 'orch stages', focus: true, closeOnEscape: true, holdToasts: true, rows: tall }).catch(() => undefined)
-  if (await securityDeclared($)) {
+  const config = await sessionConfig($)
+  if (config !== undefined && unsupportedBackend(config) !== undefined) {
+    picker = undefined
+    await opened
+    await $.ui.close({ id: STAGES }).catch(() => undefined)
+    return next()
+  }
+  if (config !== undefined && declaresSecurity(config)) {
     picker.rows = stageRows(e.args, O, true)
     redraw($)
   }

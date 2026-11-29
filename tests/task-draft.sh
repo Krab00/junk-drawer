@@ -1218,6 +1218,13 @@ git -C "$r2" init -q
 ln -s "$tmp/outside-tasks" "$r2/.orch/tasks"
 run python3 -I "$fromspec" "$spec" T1 --root "$r2"
 [ "$rc" = 2 ] && grep -qF 'resolves outside the repo' <<<"$err" && [ -z "$(ls -A "$tmp/outside-tasks")" ] || fail "a tasks dir linked outside the repo: $rc $err"
+case_ "from-spec: a config orch-state refuses stops it, no fallback to .orch/tasks"
+rgh="$tmp/rgh"
+cp -a "$repo" "$rgh"
+printf -- '---\nbackend: github-issues\ntasks_dir: ".orch/custom"\n---\n' > "$rgh/.orch/config.md"
+run python3 -I "$fromspec" "$rgh/docs/designs/greet.md" T9 --root "$rgh"
+[ "$rc" = 2 ] && [ "$err" = "task-from-spec: orch: backend 'github-issues' is not supported (adhoc | manifest | linear-mcp)" ] &&
+    [ ! -e "$rgh/.orch/tasks/T9.md" ] && [ ! -e "$rgh/.orch/custom/T9.md" ] || fail "a refused backend: $rc $err"
 case_ "from-spec symlink target"
 printf 'INSIDE-VICTIM\n' > "$repo/victim2.md"
 rm -f "$repo/.orch/tasks/T7.md"

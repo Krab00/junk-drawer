@@ -1395,10 +1395,13 @@ orch `security-auditor` role on demand. The model only fixes the scope, cuts it 
 
 The checkpoint `.orch/security/checkpoint.json` (`sha`, `date`, `mode`, `base`) is committed, so it is shared by
 every machine of the user. `security-checkpoint set` writes it only after a run whose gate is PASS (not FAIL, so the
-next `last` run re-audits the range together with the fix) and that was not path-restricted; the skill never commits: it tells the user to commit the file. `resolve` uses `sha` when it
+next `last` run re-audits the range together with the fix), that was not path-restricted and, for `last`, whose range
+starts at or before the existing checkpoint (a `--from` after it would skip unaudited commits); the skill never commits: it tells the user to commit the file.
+On a branch that is not `base`, `date` is the fork point's date, so the fallback below never skips a base commit that
+landed meanwhile. `resolve` uses `sha` when it
 is an ancestor of HEAD, else (after a squash merge or a rebase) the newest commit of `base` at or before `date`, and
 says which. Anyone who can commit can edit the file, so `resolve` rejects a malformed sha or date, a future date and a
-date before the commit's own, and prints a provenance line (who last committed the checkpoint, how many commits
+date after the commit's own, and prints a provenance line (who last committed the checkpoint, how many commits
 touched it since the start, uncommitted local edits); a `last` reply repeats it. `init` and `set` never write through
 a symlink or outside the repo. Exit codes: 0 done, 2 bad arguments, an unreadable file or a refused write path, 3 no
 checkpoint (or no earlier run for `prev`), 4 no commit found, 5 the checkpoint was not moved, 6 the checkpoint was

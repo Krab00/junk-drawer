@@ -31,6 +31,11 @@ test runners, health paths — comes from **`.orch/config.md`** in the target re
 Read it before anything else. **No config → STOP** and tell the user to run `/junkd:orch-init`;
 never guess a stack.
 
+Then run `${CLAUDE_PLUGIN_ROOT}/bin/orch-state tasks-dir`, the scripts' own check of the config (a `backend`
+they do not support, a `tasks_dir` outside `.orch/`). **It exits non-zero → STOP** before §0a (no stage picker,
+no pull, no worktree): print its line and end with `BACKLOG: BLOCKED — config: <its line>`, so a `/loop` driver
+stops.
+
 Then run `${CLAUDE_PLUGIN_ROOT}/bin/orch-state settings` — the user's plugin settings (the junkd
 plugin's `orch_*` rows in `settings.json`, user-global, no config needed), one `key=value` per line
 without the `orch_` prefix. Use them for the whole run:
@@ -107,7 +112,8 @@ When to ask:
   `ahandoff-run` supervisor drives, `JUNKD_FACTORY_WORKER=1` in its env) → do not ask: use the flags, else the defaults.
 - Otherwise ask, and **STOP until the user answers**. On Claude Code the hooks module asks first: a run typed
   without the flags opens its stage picker pane and starts again with `--skip <ids|none>` [`--with <ids>`] added
-  (cancelled there, the run never reaches you). A run that reaches you without the flags on Claude Code (no
+  (cancelled there, the run never reaches you); a config whose `backend` the scripts refuse opens no picker, and
+  §0 stops the run. A run that reaches you without the flags on Claude Code (no
   hooks module, or its pane could not be placed or focused) → AskUserQuestion with `multiSelect` questions
   of at most 4 options each, one option per stage that can be toggled, each label naming its default
   (`test-audit (on → skip)`, `test-plan (off → run)`); a picked option flips that stage, none picked keeps the
@@ -384,7 +390,8 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
 - **Context guard:** if context is getting long, finish the current task cleanly, run the **Security gate**
   over the tasks finished so far, stop early, and print the resume command: `/junkd:orch <mode> [remaining-N] --base <last-finished-branch>` (a `free` run:
   `/junkd:orch free <id>`). Every resume command you print ends with the run's settled stages,
-  `--skip <ids|none>` [`--with <ids>`] (§0a), so the next run does not ask again.
+  `--skip <ids|none>` [`--with <ids>`] (§0a), so the next run does not ask again. A `free` run keeps them in its
+  plan's `stages:` line instead, which its resume reuses.
 
 ## Deep mode (`--deep` / large tasks)
 
@@ -419,7 +426,7 @@ ONE `security-auditor` run over what this invocation delivers, after every task 
 before §6's `orch-sync push`. It runs only when the config declares `capabilities.security` and the `security`
 stage is on (§0a). Not declared → it does not run, and §7 says so once. Skipped by the user → it does not run:
 each task this invocation finished gets the line `security: SKIPPED (user)` in its verification section, and §7
-prints `SECURITY: SKIPPED (user)`. No task finished `done` → nothing to audit; §7 says so. It also runs when the
+prints `SECURITY: SKIPPED (user)`. No task finished `done` (and no `free` run whose verify PASSed) → nothing to audit; §7 says so. It also runs when the
 run stops early (§6 context guard), over the tasks finished so far. On Claude Code the auditor is the agent type
 `junkd:security-auditor`; elsewhere spawn it the way the host spawns the other roles (`roles/security-auditor.md`).
 
@@ -435,7 +442,8 @@ run stops early (§6 context guard), over the tasks finished so far. On Claude C
   branches' ranges: `diff <base>...<branch-1> <base>...<branch-2> ...`.
 - a single task (one id, adhoc free text) or a `free` run → `diff <base>...<branch>`, after verify PASS.
 
-The tasks of this invocation that are `done` and inside the scope are the **covered** tasks.
+The tasks of this invocation that are `done` and inside the scope are the **covered** tasks; a `free` run's plan
+counts as covered once its verify PASSed (it stays `in_progress` until **End**).
 
 **Run** (every command through `orch-ops`, from the main checkout — not `.worktrees/orch`, so the run dir
 outlives the orch worktree):
@@ -502,10 +510,10 @@ no orch worktree, no task-files PR. One plan file carries the run and survives `
 - nothing → `orch-state --run list`: no `todo` / `in_progress` row → ask what to run; exactly one → resume it;
   several → list them (id, title, status) and ask which.
 - one word that is the id of a plan in `.orch/runs/` → resume it (**Resume** below).
-- a GitHub issue (a `github.com/<owner>/<repo>/issues/<n>` URL or `#<n>`) → refuse it with the one line "GitHub
-  issues are not supported; paste the text" and stop: nothing is fetched, no plan file is written, and the URL is
+- a GitHub issue (a `github.com/<owner>/<repo>/issues/<n>` URL, `#<n>` or `GH-<n>`) or a GitHub pull request (a
+  `github.com/<owner>/<repo>/pull/<n>` URL) → refuse it with the one line "GitHub issues are not supported; paste the text" and stop: nothing is fetched, no plan file is written, and the URL is
   never taken as typed text.
-- a Linear issue (a `linear.app/...` URL or a key like `ENG-123`) → the Linear MCP's get-issue, once. Run id the key.
+- a Linear issue (a `linear.app/...` URL or a key like `ENG-123`; `GH-<n>` is never one) → the Linear MCP's get-issue, once. Run id the key.
 - a Jira issue (an `atlassian.net/browse/<KEY>` URL or a key like `PROJ-9`) → an Atlassian MCP's get-issue, once.
   None connected → say so and ask the user to paste the text; go on with it as typed text, run id the key.
   A bare key fits Linear and Jira alike: the connected tracker MCP decides; both connected → ask. The same
@@ -575,7 +583,10 @@ that stage on the recorded branch with a fresh agent spawned as §3 spawns it (i
 `orch-worktree add`, which is the verify env's and detaches); a `fix` stage that came from the gate gets the
 recorded `security:` run dir and finding ids; the round counter is kept. A `security` stage runs the **Security gate** again.
 `plan` → keep the written criteria and plan, go on to `implement`; `pr` → create the PR only when `pr:` is `-`;
-`pr-monitor` → start `pr-wait` again; `comment` → post only when the item has no outcome comment of this run yet. §0a runs again; the settled set replaces the recorded `stages`. A plan whose status is
+`pr-monitor` → start `pr-wait` again; `comment` → post only when the item has no outcome comment of this run yet. Stages: a resume without `--skip` or
+`--with` reuses the recorded `stages:` line and does not ask (§0a's question and defaults do not apply); one with
+them settles them again as §0a says, and the settled set replaces the recorded `stages`. On Claude Code a typed
+resume still meets the hooks module's picker (its defaults, not the recorded set) and so arrives with the flags. A plan whose status is
 `done` or `blocked` (set only at **End**) is finished: show its `## Run state` and stop; a retry is the user's call (then
 `orch-state --run set <id> in_progress`, rounds from 1).
 
@@ -602,6 +613,7 @@ BACKLOG: DRAINED — no `todo` tasks remain
 BACKLOG: REMAINING — <count> (<ids>); resume: /junkd:orch <mode> [N] --base <last-finished-branch>
 BACKLOG: BLOCKED — remaining tasks need a human: <ids + one-line reasons>
 BACKLOG: WAITING — <id>: <N> questions in .orch/taskdraft/<id>/questions.md
+BACKLOG: BLOCKED — config: <the line of orch-state tasks-dir> (§0)
 ```
 
 `BLOCKED` (not `REMAINING`) when every remaining non-`done` task is ineligible for human reasons
