@@ -1,7 +1,7 @@
 ---
 name: orch
-description: Orchestrate implementation and independent verification of one task or a backlog using specialized subagents, isolated Git worktrees, evidence gates, fix rounds, and draft pull requests. Use when the user asks to run orch, process task ids, drain a backlog, delegate implementation and verification, or execute batch, chain, all, deep, or single-PR modes.
-argument-hint: "[<free text> | <ID...> | batch [N] | chain [N] | all | panel | dashboard [close]] [--rounds R] [--base <branch>] [--deep] [--single-pr[=<branch>]]"
+description: Orchestrate implementation and independent verification of one task or a backlog using specialized subagents, isolated Git worktrees, evidence gates, fix rounds, and draft pull requests. Use when the user asks to run orch, process task ids, drain a backlog, delegate implementation and verification, or execute batch, chain, all, free, deep, or single-PR modes.
+argument-hint: "[<free text> | free [<text|URL|key|run id>] | <ID...> | batch [N] | chain [N] | all | panel | dashboard [close]] [--rounds R] [--base <branch>] [--deep] [--single-pr[=<branch>]] [--skip <ids|none>] [--with <ids>]"
 allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-state:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-worktree:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-deps:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-sync:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-watch:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/pr-wait:*), Bash(git:*), Bash(gh:*), Task, Read, Write, Edit, Bash(${CLAUDE_PLUGIN_ROOT}/bin/task-draft-state:*), Skill, AskUserQuestion, SendMessage
 ---
 
@@ -9,7 +9,7 @@ allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-state:*), Bash(${CLAUDE_PLUGI
 
 Arguments: "$ARGUMENTS"
 
-These are the run's mode and flags: `<free text>`, `<ID...>`, `batch [N]`, `chain [N]` or `all`, with `--rounds R`, `--base <branch>`, `--deep`, `--single-pr[=<branch>]`; `/junkd:orch batch 3` is mode `batch`, N=3. On a host that leaves the placeholder above unfilled, they are the rest of the user's request. Nothing given means the next eligible task.
+These are the run's mode and flags: `<free text>`, `free [<text | issue URL | tracker key | run id>]`, `<ID...>`, `batch [N]`, `chain [N]` or `all`, with `--rounds R`, `--base <branch>`, `--deep`, `--single-pr[=<branch>]`, `--skip <ids|none>`, `--with <ids>` (the run's stages, §0a); `/junkd:orch batch 3` is mode `batch`, N=3. On a host that leaves the placeholder above unfilled, they are the rest of the user's request. Nothing given means the next eligible task.
 
 You are the root orchestrator. You must delegate implementation and verification to subagents; do not implement or self-verify task code. Keep selection, acceptance criteria, state transitions, agent steering, and PR bookkeeping in the root task.
 
@@ -21,6 +21,7 @@ Read `./commands/orch.md` from this skill directory completely before acting. Tr
 - `.orch/config.md` is primary; `.claude/orch.config.md` is a read-only compatibility fallback.
 - Resolve helpers as `./bin/orch-state`, `./bin/orch-worktree`, `./bin/orch-sync` and `./bin/pr-wait` inside this skill directory (on Claude Code, see below). On Codex, Kimi Code and Antigravity CLI (`agy`) the installed plugin or skill copy may drop or rewrite plugin-root symlinks, so a `${CLAUDE_PLUGIN_ROOT}/bin/` path from the spec is always this skill's `./bin` there; the same on OpenCode, which installs the skills alone.
 - `watchdog` is a mode of its own, not a run: on a host with no hooks module (Codex, Kimi Code, OpenCode, Antigravity CLI), run `./bin/orch-watch --once` and show its table of this session's agents (agent, role, status, idle, verdict). It only reports: these hosts have no agent stop command in the hooks module (on Antigravity CLI you can terminate an idle direct subagent with `manage_subagents`), so the live agents it marks `stop, report only` are the ones to stop. `watchdog on|off` there is no mode; say in one line that the switch is the Claude Code module's `orch_watchdog` row.
+- `free` (a one-off run with one plan file under `.orch/runs/`, see "Free mode" in `commands/orch.md`) fetches a tracker item once: GitHub with `gh`, Linear through the host's Linear MCP, Jira through an Atlassian MCP; a host without the MCP asks the user to paste the text. Its resume line names this host's command with `free <id>` (`$orch free <id>` on Codex).
 - Replace Claude's `Task` operation with your host's subagent mechanism (see below).
 - Read the matching role file under `./roles/` and include its full task-relevant instructions in each agent prompt (Claude Code has them as agent types, see below).
 - While `egm_enabled` is on, run `/junkd:task-draft <id>` for a task that is not yet drafted or frozen, before the criteria freeze ladder; in free-text mode it replaces `orch-state new`. In `/loop`, `batch` and `all` it runs with `--unattended`, and a question ends the run with `BACKLOG: WAITING`. See "Task drafting (egm)" in `commands/orch.md`.
@@ -28,11 +29,13 @@ Read `./commands/orch.md` from this skill directory completely before acting. Tr
 ## Claude Code rules
 
 - `/junkd:orch dashboard` (and `dashboard close`) never reaches this text: the hooks module answers it as `/junkd:dashboard`. On any host, `dashboard` is no run mode: it is the sibling `dashboard` skill (`/junkd:dashboard` on Claude Code and Antigravity CLI, `$dashboard`, `/skill:dashboard`, `/dashboard`), which runs `./bin/orch-status --open` where no hooks module answers.
+- A run typed without `--skip` or `--with` opens the hooks module's stage picker before it reaches this text, and arrives with `--skip <ids|none>` [`--with <ids>`] added; cancelled there, it never arrives. One that arrives without them (no hooks module, or the pane could not be placed or focused): ask with AskUserQuestion as `commands/orch.md` §0a says.
 - `/junkd:orch panel` never reaches this text: the junkd hooks module answers it by toggling the orch settings pane. Without the hooks module loaded, `panel` is no mode; say so in one line.
 - `/junkd:orch watchdog [on|off]` never reaches this text either: the hooks module prints the agent watchdog's verdict table, or flips `orch_watchdog`. Without the hooks module loaded, run `${CLAUDE_PLUGIN_ROOT}/bin/orch-watch --once` and show its table (report only).
 - The helpers are `${CLAUDE_PLUGIN_ROOT}/bin/orch-state`, `${CLAUDE_PLUGIN_ROOT}/bin/orch-worktree`, `${CLAUDE_PLUGIN_ROOT}/bin/orch-sync` and `${CLAUDE_PLUGIN_ROOT}/bin/pr-wait` (monitor_pr, under the Monitor tool), spelled exactly so wherever the spec says `${CLAUDE_PLUGIN_ROOT}`: on a Fable main loop the junkd guard runs only that bin/ path, with plain arguments.
 - The roles are agent types: `junkd:implementer`, `junkd:lead-implementer`, `junkd:verify-coordinator`, `junkd:ui-reviewer`, `junkd:test-planner`, `junkd:orch-ops`. Spawn them by type without a `model` (theirs is pinned); any other agent needs `model: opus|sonnet|haiku`.
 - task-draft's roles are agent types too: `junkd:task-egm`, `junkd:task-elephant` and `junkd:task-judge` (spawn without a model), and `junkd:task-goldfish` (spawned by the elephant with the model of the registry entry).
+- A `free` run's plan file (`.orch/runs/<id>.md`) is updated with Write, never Edit: on a Fable main loop the junkd guard passes Edit only in `.orch/taskdraft/<id>/`. Its `gh issue view` / `gh issue comment` go through `junkd:orch-ops` there.
 - The settings are the junkd plugin's `orch_*` rows (`/config` under junkd, or `/junkd:orch panel`); `orch-state settings` prints them without the prefix.
 
 ## Codex delegation rules

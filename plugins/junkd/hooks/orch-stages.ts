@@ -1,0 +1,57 @@
+// The stage picker of /junkd:orch, `$`-free: which stages a run shows, their defaults, when the module asks, and the
+// args a confirmed pick runs with. orch.tsx opens the pane (orch-views.tsx draws it) and runs the command again with
+// these args; commands/orch.md §0a is the rule every host follows (and the model's fallback when no pane opens).
+
+export type StageId = 'implement' | 'verify' | 'test-audit' | 'ui' | 'e2e' | 'test-plan' | 'security' | 'direction' | 'pr-monitor'
+export type StageRow = { id: StageId; hint: string; on: boolean; def: boolean; locked: boolean }
+
+// Pipeline order. `implement` and `verify` are always on (verify gates `done`).
+const HINTS: Record<StageId, string> = {
+  implement: 'the implementer',
+  verify: "verify-coordinator's criteria check; gates done",
+  'test-audit': "the coordinator's own test audit (the mutants pass)",
+  ui: 'ui-reviewer on the UI criteria',
+  e2e: 'E2E-layer tests in verification',
+  'test-plan': 'test-planner on every task (default: critical tasks only)',
+  security: 'the security standing check',
+  direction: 'the end-of-run direction check',
+  'pr-monitor': 'pr-wait on each draft PR',
+}
+export const STAGE_IDS = Object.keys(HINTS) as StageId[]
+export const LOCKED: readonly StageId[] = ['implement', 'verify']
+
+// `panel`, `watchdog` and `dashboard` are the module's own subcommands, not runs.
+export const isRun = (args: string): boolean => !/^(panel|watchdog|dashboard)(\s|$)/i.test(args.trim())
+// The run already carries the pick (`--skip`, `--with`), or nobody is there to ask (`--unattended`).
+export const hasStageFlags = (args: string): boolean => /(^|\s)--(skip|with)(=|\s|$)/.test(args)
+export const isUnattended = (args: string): boolean => /(^|\s)--unattended(\s|$)/.test(args)
+// `direction` belongs to an `all` or a `--single-pr` run only.
+const drains = (args: string): boolean => /(^|\s)(all|--single-pr(=\S*)?)(\s|$)/.test(args.trim())
+
+// Whether a config's `capabilities` block declares `security` (a key indented under `capabilities:`).
+export function declaresSecurity(config: string): boolean {
+  const block = /^capabilities:[^\n]*\n((?:[ \t]+[^\n]*\n?|\s*\n)*)/m.exec(config.replace(/\r\n?/g, '\n'))
+  return block !== null && /^[ \t]+security[ \t]*:/m.test(block[1]!)
+}
+
+// The rows a run shows, each with its default: ui and pr-monitor follow ui_review and monitor_pr; security shows only
+// when the config declares it, direction only in an `all` or `--single-pr` run.
+export function stageRows(args: string, o: { ui_review: boolean; monitor_pr: boolean }, security: boolean): StageRow[] {
+  const defaults: Partial<Record<StageId, boolean>> = { 'test-audit': true, ui: o.ui_review, e2e: true, 'test-plan': false, 'pr-monitor': o.monitor_pr }
+  if (security) defaults.security = true
+  if (drains(args)) defaults.direction = true
+  return STAGE_IDS.flatMap(id => {
+    const locked = LOCKED.includes(id)
+    const def = locked || defaults[id]
+    if (def === undefined) return []
+    return [{ id, hint: HINTS[id], on: def, def, locked }]
+  })
+}
+
+// The args a confirmed pick runs with: `--skip` the default-on stages turned off (`none` when there are none, so the
+// run knows it was asked), `--with` the default-off ones turned on.
+export function stageArgs(args: string, rows: readonly StageRow[]): string {
+  const skip = rows.filter(r => r.def && !r.on).map(r => r.id)
+  const add = rows.filter(r => !r.def && r.on).map(r => r.id)
+  return `${args.trim()} --skip ${skip.length ? skip.join(',') : 'none'}${add.length ? ` --with ${add.join(',')}` : ''}`.trim()
+}

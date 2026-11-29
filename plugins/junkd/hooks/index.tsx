@@ -6,7 +6,7 @@
 // - session.start, tool.call, the unfiltered command.run and the PromptHint render: the host takes one hook per
 //   event and filter from a module (a repeat `on` fails the load), and more than one feature needs each of them.
 // - handoff.tsx: /junkd:handoff, /junkd:handon, /junkd:ahandoff, the auto handoff loop, the 🪃 segment, its pane.
-// - orch.tsx: the main-loop guard (tool.call, agent.spawn), /junkd:orch panel and its pane.
+// - orch.tsx: the main-loop guard (tool.call, agent.spawn), /junkd:orch panel and its pane, the stage picker of a run.
 // - tldr.tsx: /junkd:tldr's sentences and the terse flag file bin/tldr-hook reads.
 // - ctx.ts: the ctx rows and /junkd:ctx-limit, mirrored into the files bin/ctx-limit-hook reads.
 // - statusline.tsx: the statusline rows, /junkd:statusline, its pane, and bin/statusline-setup on|off.
