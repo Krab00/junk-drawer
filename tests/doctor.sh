@@ -362,7 +362,7 @@ out=$("${noh[@]}" PATH="$agy_bin:$PATH" HOME="$agy_home" ANTIGRAVITY_APP_DATA_DI
     AGY_PLUGINS_DIR="$agy_plugins" ANTIGRAVITY_CONVERSATION_ID="$asid" "$agy_plugins/junkd/skills/junkd:junkd/bin/junkd-doctor" --agy 2>&1) || rc=$?
 expect 0 7 0 "agy installed skills/junkd:junkd/bin/junkd-doctor"
 
-# Unprefixed skill folder in installed $pkg_dir/skills/ must FAIL plugin check even when count == 16
+# Unprefixed skill folder in installed $pkg_dir/skills/ must FAIL plugin check even when count == 17
 mv "$agy_plugins/junkd/skills/junkd:explain" "$agy_plugins/junkd/skills/explain"
 run_agy
 expect 1 6 1 "agy unprefixed skill folder"

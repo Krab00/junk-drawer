@@ -19,6 +19,11 @@ files you write.
   60 files for `repo`.
 - **out dir**: an absolute path; the only place you write.
 - the absolute path of the plugin's `bin/` (for `security-gate`).
+- **known findings** (optional): findings of an earlier run in this scope. Each `confirmed` or
+  `needs_validation` one is a lead to re-check: trace it again; it goes through your gate and the
+  refuter like a new one, or, when the code no longer allows it, it is one line under `Resolved` in
+  your report (title, `file:line`, what closed it). A `rejected` one is not raised again unless the code on its
+  trace changed.
 
 ## Hard rules
 

@@ -174,7 +174,7 @@ assert tot["cache_read_tokens"] == 46000, tot
 assert tot["output_tokens"] == 1700, tot
 assert abs(tot["cache_hit_pct"] - 76.7) < 0.2, tot
 
-assert len(data["skills"]) == 17, len(data["skills"])
+assert len(data["skills"]) == 18, len(data["skills"])
 assert len(data["agents_catalog"]) == 11, len(data["agents_catalog"])
 assert data["mcp"] == [{"server": "github", "calls": 1}], data["mcp"]
 PY
@@ -525,7 +525,7 @@ import json, sys
 
 data = json.loads(sys.argv[1])
 skills = data["skills"]
-assert len(skills) == 17, len(skills)
+assert len(skills) == 18, len(skills)
 names = {s["name"] for s in skills}
 assert "junkd:orch" in names, names
 assert "junkd:junkd" in names, names
@@ -559,7 +559,7 @@ inst_api_tools=$(python3 -c "import urllib.request; opener = urllib.request.buil
     fail "installed junkd-web /api/tools GET failed"
 wait "$srv_pid" || fail "installed junkd-web --once exited non-zero"
 srv_pid=""
-jq -e '.ok == true and (.tools.skills | length == 17) and (.tools.agents_catalog | length == 11)' <<<"$inst_api_tools" >/dev/null ||
+jq -e '.ok == true and (.tools.skills | length == 18) and (.tools.agents_catalog | length == 11)' <<<"$inst_api_tools" >/dev/null ||
     fail "installed junkd-web /api/tools unexpected: $inst_api_tools"
 
 # Installed ahandoff-ctl web resolves skills/junkd:junkd/bin/junkd-web

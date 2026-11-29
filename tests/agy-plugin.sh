@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bin/agy-plugin.sh over isolated temp dirs (including paths with spaces and trailing-slash TMPDIR):
-# builds junkd and junk-drawer native Antigravity CLI packages, verifies manifests, 16+1 skills,
+# builds junkd and junk-drawer native Antigravity CLI packages, verifies manifests, 17+1 skills,
 # 11 converted agent roles, root hooks.json, zero symlinks, idempotent rebuild/uninstall, source repo
 # untouched, and real `agy plugin validate --strict --json` with 0 errors and 0 warnings.
 # Run: bash tests/agy-plugin.sh. Every check is an explicit `if`/`[ ]` so `set -e` catches it.
@@ -77,10 +77,10 @@ for leak in .claude-plugin .codex-plugin .kimi-plugin hooks/index.tsx output-sty
 done
 ok
 
-# 4. Skills check: 16 skills in junkd (prefixed junkd:*), 1 skill in junk-drawer (junk-drawer:junk-drawer), exec bits preserved
+# 4. Skills check: 17 skills in junkd (prefixed junkd:*), 1 skill in junk-drawer (junk-drawer:junk-drawer), exec bits preserved
 jd_skill_count=$(find "$out_dir/junkd/skills" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
-[ "$jd_skill_count" = "16" ] || fail "expected 16 skills in junkd/skills, got $jd_skill_count"
-for s in junkd tldr handoff handon ahandoff orch orch-init ctx-limit ctx-tokens statusline tools explain dashboard direction task-draft deep-research; do
+[ "$jd_skill_count" = "17" ] || fail "expected 17 skills in junkd/skills, got $jd_skill_count"
+for s in junkd tldr handoff handon ahandoff orch orch-init ctx-limit ctx-tokens statusline tools explain dashboard direction task-draft deep-research security-audit; do
     [ ! -e "$out_dir/junkd/skills/$s" ] || fail "junkd kept unprefixed skills/$s"
     [ -f "$out_dir/junkd/skills/junkd:$s/SKILL.md" ] || fail "junkd missing skills/junkd:$s/SKILL.md"
     staged_name=$(awk '/^name:[[:space:]]*/ { sub(/^name:[[:space:]]*/, ""); print; exit }' "$out_dir/junkd/skills/junkd:$s/SKILL.md")
@@ -240,7 +240,7 @@ jd_val=$("${noh[@]}" agy plugin validate "$out_dir/junkd" --strict --json) ||
 jq -e '
     ([.findings[]? | select(.severity == "error")] | length == 0) and
     ([.findings[]? | select(.severity == "warning")] | length == 0) and
-    .components.skills == 16 and
+    .components.skills == 17 and
     .components.agents == 11 and
     .components.hooks == 1
 ' <<<"$jd_val" >/dev/null || fail "unexpected junkd validation report: $jd_val"
