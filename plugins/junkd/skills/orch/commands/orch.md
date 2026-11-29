@@ -52,7 +52,8 @@ without the `orch_` prefix. Use them for the whole run:
 user where the session starts, never from a hook). It turns off only the Stop-time diff review of the
 `security-guidance` plugin: that review runs in whichever agent stops, sees a diff other agents move
 between its turns, and its findings never reach you. Its commit/push review stays on, in the agent that
-commits. The check that gates `done` is the `security` standing check (§4).
+commits. The security check of a run is the end-of-run **Security gate**, which sends a failing task back
+from `done`.
 
 The config's `capabilities` block **gates** which checks run (§4/§6). A capability the
 project doesn't declare is silently skipped — never invent a check for a layer that doesn't
@@ -87,8 +88,9 @@ selection, no worktree yet), settle which stages this run has. The stages, in pi
 - `e2e` — E2E-layer tests in verification (the seam check through the UI, matrix rows at the E2E layer). Default on.
 - `test-plan` — `test-planner`. Default off: it runs only for a `critical: true` task or when you ask for it
   (§4); `--with test-plan` runs it for every task, `--skip test-plan` for none.
-- `security` — the `security` standing check (§4). Default on when the config declares
-  `capabilities.security`; otherwise there is no such stage.
+- `security` — the end-of-run **Security gate**: one `security-auditor` run over the run's combined diff once
+  every task is resolved. Default on when the config declares `capabilities.security`; otherwise there is no
+  such stage.
 - `direction` — the end-of-run direction check (§6). Default on in `all` or `--single-pr`; in any other run
   there is no such stage.
 - `pr-monitor` — `pr-wait` on each draft PR (§5 **Monitor PR**). Default: the `monitor_pr` setting.
@@ -113,9 +115,11 @@ When to ask:
 
 The settled set holds for the whole run, re-verify rounds included. A skipped stage is never silent:
 
-- `test-audit`, `ui`, `e2e`, `test-plan`, `security` skipped → hand the skip list to every `verify-coordinator`
+- `test-audit`, `ui`, `e2e`, `test-plan` skipped → hand the skip list to every `verify-coordinator`
   (§4); it leaves those stages out and writes one `SKIPPED (user)` row per skipped stage in the verification
   table. `ui` skipped makes the UI criteria `PM-REVIEW` rows (reason: ui skipped), as `ui_review=false` does.
+- `security` skipped → the **Security gate** does not run: each finished task gets the line
+  `security: SKIPPED (user)` in its verification section, and §7 prints `SECURITY: SKIPPED (user)`.
 - `direction` skipped → §6 does not run it. `pr-monitor` skipped → no `pr-wait`, whatever `monitor_pr` says;
   `pr-monitor` on → monitor the PR, whatever `monitor_pr` says.
 - Every PR body and the final summary (§7) carry the line `Stages skipped (user): <ids>` when any was skipped.
@@ -273,11 +277,10 @@ Per task:
 
 Spawn one `verify-coordinator` per task (parallel in `batch`). Hand it: task id, the
 implementer's `branch`, the verify slot (`orch-worktree slot <id>`), the task file path, the
-`ui_review` setting (§0), the run's **skipped stages** (§0a: any of `test-audit`, `ui`, `e2e`, `test-plan`,
-`security`; and `test-plan` when `--with test-plan` turned it on), the **config capabilities** (run commands,
+`ui_review` setting (§0), the run's **skipped stages** (§0a: any of `test-audit`, `ui`, `e2e`, `test-plan`;
+and `test-plan` when `--with test-plan` turned it on), the **config capabilities** (run commands,
 ports, health paths, test commands),
-and — on a re-verify round (§5) — **only the failing criteria** (the `security` check still runs in
-full). It owns the verify env end to
+and — on a re-verify round (§5) — **only the failing criteria**. It owns the verify env end to
 end: builds the worktree, boots the declared servers, derives the test matrix from the diff itself, spawns
 `ui-reviewer`, audits the shipped tests itself, runs the inline checks, writes the `## Verification — <branch>` table into the
 task file + screenshots into `<tasks_dir>/<ID>.evidence/`, tears the env down, and returns ONE
@@ -303,21 +306,10 @@ tell it which apply; never ask for a check on an undeclared layer):
   screen/flow/state criteria, a screenshot per criterion, every state
   (default/empty/loading/error/no-permission), never on the implementer's word. With
   `ui_review=false` no `ui-reviewer` runs: those criteria are `PM-REVIEW` rows for a human.
-- **`security` declared** (`capabilities.security: { severity: <low|medium|high> }`) → the
-  coordinator spawns ONE fresh security reviewer, no new agent type: a general-purpose subagent on
-  `model: sonnet`, or `model: opus` when a path in `git diff --name-only <base>...<branch>` matches
-  `auth|login|session|token|secret|upload|exec|spawn|sql|query` (case-insensitive). It runs the
-  built-in `security-review` skill against `git diff <base>...<branch>` in the verify worktree;
-  scope: the changed files plus what they call. Every finding at or above `severity` is its own
-  `FAIL` row naming `file:line` and the class (injection, XSS, SSRF, IDOR, auth bypass, secret,
-  deserialization, path traversal, …). Findings below `severity` are notes under the table, never
-  rows. No finding at or above it → one `PASS` row `security: no findings ≥ <severity>`. A reviewer
-  that cannot run (the skill is missing on the host) → one `PM-REVIEW` row with the reason, never a
-  silent skip. It runs on **every** round, re-verify rounds too: a fix round changes the diff.
-  `security` absent from the config → no reviewer and no security row at all. A `severity` that is
-  missing or not one of `low`, `medium`, `high` is read as `high`, with the note
-  `security: severity <value> read as high` under the table.
 - Plus every entry in the config's `standing_checks_extra` (the project's own extra checks).
+
+Security is not a per-task check of the verify leg: with `capabilities.security` declared, the end-of-run
+**Security gate** audits what the whole run delivers, after every task is verified.
 
 ### 5. Resolve (round strategy)
 
@@ -328,6 +320,7 @@ tell it which apply; never ask for a check on an undeclared layer):
     --title "<ID>: <title>" --body "<summary; link the task file; derived-criteria note if any; the Stages skipped (user) line, §0a>"
   ```
   Record the PR URL in the task file's verification section. Never merge, never mark ready.
+  The end-of-run **Security gate** can still send a `done` task back to a security fix round.
   `monitor_pr=true` → **Monitor** the PR before the task counts as resolved; the `pr-monitor` stage (§0a)
   decides for the run, `monitor_pr` is only its default.
 - **Monitor PR** (only with the `pr-monitor` stage on, §0a, whose default is `monitor_pr`; the PR stays draft, you never merge or mark it ready):
@@ -378,12 +371,13 @@ tell it which apply; never ask for a check on an undeclared layer):
 - `all`: like `chain`, drain until no eligible `todo` remains.
 - **Direction check, `all` or `--single-pr` only, end of run:** when `.orch/config.md` declares `specs:`, run the direction check (`/junkd:direction`; `$direction` on Codex, `/skill:direction` on Kimi Code, `/direction` on OpenCode) after the last task resolves and before the PR step and the push, with `--head` the branch that holds the run's code (the last finished branch; in `batch --single-pr`, the integration branch once merged). `batch`, `chain` and single-task runs do not run it unless the user asks. Its decisions stay open for the human; §7 quotes its last line. With the `direction` stage skipped (§0a) it does not run.
 - **`--single-pr` only, end of run:** build the single PR (see **Single-PR mode**) before the push.
+- **Security gate, end of run (all modes):** when `.orch/config.md` declares `capabilities.security` and the `security` stage is on (§0a), run the **Security gate** after every task of this invocation is resolved, after the single-PR build and before the push.
 - **End of run (all modes):** `orch-sync push` — reflect statuses + post the verification tables
   (no-op for `adhoc`/`manifest`; `github-issues` comments via `gh`; `linear-mcp` you push via MCP).
   Then `orch-ops` runs `orch-deps reap --apply` (every leftover agent worktree that is clean, pushed and
   unlocked; the rest print as `keep`) and tears down or PRs the orch worktree per **Branch rule**.
-- **Context guard:** if context is getting long, finish the current task cleanly, stop early, and
-  print the resume command: `/junkd:orch <mode> [remaining-N] --base <last-finished-branch>` (a `free` run:
+- **Context guard:** if context is getting long, finish the current task cleanly, run the **Security gate**
+  over the tasks finished so far, stop early, and print the resume command: `/junkd:orch <mode> [remaining-N] --base <last-finished-branch>` (a `free` run:
   `/junkd:orch free <id>`).
 
 ## Deep mode (`--deep` / large tasks)
@@ -412,6 +406,79 @@ its branch is **held**, not PR'd. End of run, before the push:
 Record the single PR URL in every merged task's verification section. `blocked` tasks are excluded
 and listed. `monitor_pr=true` → monitor the single PR (§5); a fix round goes to the branch it came from.
 Never merge, never mark ready.
+
+## Security gate (end of run)
+
+ONE `security-auditor` run over what this invocation delivers, after every task it picked is resolved (§5) and
+before §6's `orch-sync push`. It runs only when the config declares `capabilities.security` and the `security`
+stage is on (§0a). Not declared → it does not run, and §7 says so once. Skipped by the user → it does not run:
+each task this invocation finished gets the line `security: SKIPPED (user)` in its verification section, and §7
+prints `SECURITY: SKIPPED (user)`. No task finished `done` → nothing to audit; §7 says so. It also runs when the
+run stops early (§6 context guard), over the tasks finished so far. On Claude Code the auditor is the agent type
+`junkd:security-auditor`; elsewhere spawn it the way the host spawns the other roles (`roles/security-auditor.md`).
+
+**Threshold** = `capabilities.security.severity`. A `severity` that is missing or not one of `low`, `medium`,
+`high` is read as `high`, with the note `security: severity <value> read as high` in the summary.
+
+**Scope** — the combined deliverable against `<base>` (this invocation's base: `--base` or `default_base`), so in
+`/loop /junkd:orch all` each invocation gates the tasks it finished:
+
+- `--single-pr` in `batch` → `diff <base>...<integration-branch>`, after the single-PR build.
+- `chain` / `all` (with or without `--single-pr`) → `diff <base>...<last finished branch>`.
+- `batch` without `--single-pr`, or several explicit ids → one auditor run whose scope is the list of the done
+  branches' ranges: `diff <base>...<branch-1> <base>...<branch-2> ...`.
+- a single task (one id, adhoc free text) or a `free` run → `diff <base>...<branch>`, after verify PASS.
+
+The tasks of this invocation that are `done` and inside the scope are the **covered** tasks.
+
+**Run** (every command through `orch-ops`, from the main checkout — not `.worktrees/orch`, so the run dir
+outlives the orch worktree):
+
+1. `${CLAUDE_PLUGIN_ROOT}/bin/security-checkpoint init` → prints the run dir
+   `.orch/security/runs/<UTC timestamp>-<short sha>/`; `.orch/security/.gitignore` keeps `runs/` out of git.
+2. Spawn ONE `security-auditor` (model pinned in its definition) with the scope, the threshold, the run dir
+   (absolute) as its out dir, the plugin's `bin/` path, the main checkout's path, and — on a re-run after a
+   security fix round — the previous run's `findings.json` as its known findings. It reads and traces only; it
+   writes nothing outside the run dir.
+3. `${CLAUDE_PLUGIN_ROOT}/bin/security-gate <run dir> --threshold <threshold>` → its one line is the verdict
+   (exit 0 PASS, 1 FAIL, 2 INCOMPLETE). The auditor's own reply line is never the verdict, and you never judge
+   a finding yourself: the model never decides pass/fail.
+4. The gate never moves the audit checkpoint: `.orch/security/checkpoint.json` belongs to
+   `/junkd:security-audit` alone; never run `security-checkpoint set` here.
+
+**Verdicts:**
+
+- **PASS** → each covered task's verification section gets the line `security: PASS` plus the gate's counts
+  (`confirmed=… needs_validation=… rejected=…`, without its `dir=`). The run goes on.
+- **FAIL** → `orch-ops` lists, from `<run dir>/findings.json`, each `confirmed` finding at or above the threshold
+  as `<id> <severity> <class> <file>[,<file>...]` (nothing else), and `git diff --name-only` of each covered
+  task's own range (`<its base>...<its branch>`; in a stack its base is the previous task's branch). Each finding
+  goes to the task whose branch changed one of its files (several → the last of them in run order); a finding no
+  task changed goes to the last task this invocation finished (in `--single-pr` `batch`, the last one merged into
+  the integration branch). Each such task's verification section gets the line `security: FAIL` with, per
+  finding, its severity, class and files; the task goes back from `done` (`orch-state set <id> in_progress`;
+  `orch-state --run set` for a free run) to a **security fix round**:
+  - the same implementer while it is alive and under `implementer_ctx_k` (§0), else a fresh one, gets only its
+    findings: their ids and the absolute run dir, where it reads each full finding (trace, scenario, fix);
+  - then a FRESH `verify-coordinator` re-verifies the task on all its criteria (a FAIL there → the normal fix
+    rounds of §5);
+  - then the gate runs again on the affected scope: the same rule over the fixed tasks (`--single-pr` `batch`:
+    the fixed branches merged into the integration branch again first; `chain` / `all`: the fixed branch merged
+    forward into every later branch of the stack first, a non-trivial conflict → stop and report it as
+    **Single-PR mode** says; `batch`: the fixed branches' ranges).
+  Security fix rounds count against the task's remaining rounds R, with at least one allowed. Still failing →
+  `orch-state set <id> blocked` with the reason `security` and the open findings' counts appended to the task
+  file; its draft PR (in `--single-pr` the single PR) gets the line
+  `Security: BLOCKED — <id>: <n> finding(s) ≥ <threshold>`; the task is reported under `BACKLOG: BLOCKED` like
+  any blocked task.
+- **INCOMPLETE** (the auditor could not run, crashed, or wrote invalid output) → once more with a fresh auditor
+  and a fresh run dir. Still INCOMPLETE → the covered tasks stay `done`, but it is never a pass: §7 prints
+  `SECURITY: INCOMPLETE <reason>`, and each covered PR body and verification section gets the line
+  `security not verified: <reason>`.
+
+**What may be published.** PR bodies, tracker comments, `orch-sync push` and the committed task files carry only
+counts, and per finding its severity, class and file paths. Traces, exploit scenarios and fixes stay in the
+local run dir; the implementer of a security fix round reads them there.
 
 ## Free mode (`free`)
 
@@ -452,7 +519,7 @@ the coordinator appends `## Verification — <branch>` to it): frontmatter `id`,
 `## Run state`, one line per key:
 
 ```
-- stage: <plan|implement|verify|fix|pr|pr-monitor|comment|done|blocked>
+- stage: <plan|implement|verify|fix|pr|pr-monitor|security|comment|done|blocked>
 - round: <n> of <R>
 - base: <base>
 - branch: <branch | ->
@@ -473,7 +540,8 @@ a checklist in the source → its items verbatim (`criteria_source: verbatim`); 
 **Loop.** `orch-state --run set <id> in_progress`, then the standard per-task loop: §3 (the plan, an implementer in
 its own worktree), §4 (a fresh `verify-coordinator`, handed the plan file as the task file), §5 (fix rounds up to R;
 `done` / `blocked` through `orch-state --run set`; the draft PR, its body led by "Criteria (derived — review these
-first)" when derived; Monitor PR with the `pr-monitor` stage on). The stages are settled as §0a says; a free run
+first)" when derived; Monitor PR with the `pr-monitor` stage on), then the **Security gate** on
+`<base>...<branch>` after verify PASS, before the outcome comment. The stages are settled as §0a says; a free run
 has no `direction` stage, and `--single-pr` does not apply. §1 and §6's `orch-sync push` do not run. Not created:
 the `.worktrees/orch` worktree and `orch/run` branch, the task-files draft PR, any file in `tasks_dir`.
 
@@ -486,7 +554,7 @@ guard, a stop) → `BACKLOG: REMAINING — 1 (<id>); resume: /junkd:orch free <i
 **Resume** with `/junkd:orch free <id>`, the only resume command printed for a free run. Read the plan file and go
 on from `## Run state`. The agents of the old session are gone: an `implement`, `verify` or `fix` stage restarts
 that stage on the recorded branch with a fresh agent (`orch-worktree add <id> <branch>` reattaches the worktree);
-the round counter is kept. §0a runs again; the settled set replaces the recorded `stages`. A plan whose status is
+the round counter is kept. A `security` stage runs the **Security gate** again. §0a runs again; the settled set replaces the recorded `stages`. A plan whose status is
 `done` or `blocked` is finished: show its `## Run state` and stop; a retry is the user's call (then
 `orch-state --run set <id> in_progress`, rounds from 1).
 
@@ -496,6 +564,12 @@ Print: tasks completed (id → branch → PR URL → status, plus the monitor_pr
 escalations (id + reason), monitor_pr follow-ups, every
 PM-REVIEW criterion awaiting a human, and `deps` prerequisites that need a human call.
 When §6 ran the direction check, quote its `DIRECTION:` line verbatim in the summary, above the `BACKLOG:` line.
+Print one `SECURITY:` line above the `BACKLOG:` line too, from the last **Security gate** run of this invocation:
+`SECURITY: PASS — <n> task(s), confirmed ≥ <threshold>: 0, needs_validation <n>, rejected <n>`;
+`SECURITY: FAIL — <n> finding(s) ≥ <threshold> after <k> security fix round(s); blocked: <ids>`;
+`SECURITY: INCOMPLETE <reason> — <n> task(s) not verified`; or `SECURITY: SKIPPED (user)`. Without
+`capabilities.security` the line is `SECURITY: not run — capabilities.security not declared`; with no task
+finished `done`, `SECURITY: not run — no finished task`.
 When stages were skipped (§0a), print `Stages skipped (user): <ids>` in the summary too. End with
 **exactly one** of these lines (a `/loop` driver keys off it):
 

@@ -285,12 +285,15 @@ in_section "$orch_md" '### 6. Iterate' '`batch`, `chain` and single-task runs do
     { echo "junkd: orch.md §6 does not keep batch/chain/single runs out of the direction check"; exit 1; }
 in_section "$orch_md" '## 7. Final summary' 'When §6 ran the direction check, quote its `DIRECTION:` line verbatim in the summary, above the `BACKLOG:` line.' ||
     { echo "junkd: orch.md §7 does not quote the DIRECTION: line"; exit 1; }
-# §6: the direction bullet comes before the single-PR bullet and the push.
+# §6: the direction bullet comes before the single-PR bullet, then the security gate, then the push.
 dir_line=$(rg -n -m1 -F -e '- **Direction check, `all` or `--single-pr` only' "$orch_md" | cut -d: -f1)
 pr_line=$(rg -n -m1 -F -e '- **`--single-pr` only, end of run:**' "$orch_md" | cut -d: -f1)
+sec_line=$(rg -n -m1 -F -e '- **Security gate, end of run (all modes):**' "$orch_md" | cut -d: -f1)
 push_line=$(rg -n -m1 -F -e '- **End of run (all modes):** `orch-sync push`' "$orch_md" | cut -d: -f1)
 [ -n "$dir_line" ] && [ -n "$pr_line" ] && [ -n "$push_line" ] && [ "$dir_line" -lt "$pr_line" ] && [ "$pr_line" -lt "$push_line" ] ||
     { echo "junkd: orch.md §6 does not run the direction check before the PR step and the push"; exit 1; }
+[ -n "$sec_line" ] && [ "$pr_line" -lt "$sec_line" ] && [ "$sec_line" -lt "$push_line" ] ||
+    { echo "junkd: orch.md §6 does not run the security gate after the single-PR build and before the push"; exit 1; }
 rg -qF '/junkd:direction scores the code against the spec files the config names' "$junkd_manifest" || { echo "junkd: the Claude manifest does not name /junkd:direction"; exit 1; }
 for f in .kimi-plugin/plugin.json .codex-plugin/plugin.json; do
     rg -qF 'score the code against the spec files,' "$junkd/$f" || { echo "junkd: $f does not name the direction check"; exit 1; }
@@ -479,6 +482,11 @@ for copy in roles/security-auditor.md bin/security-gate; do
         { echo "junkd: skills/security-audit/$copy is not a real copy of skills/orch/$copy"; exit 1; }
 done
 [ -x "$junkd/skills/security-audit/bin/security-gate" ] || { echo "junkd: skills/security-audit/bin/security-gate is not executable"; exit 1; }
+# orch's end-of-run security gate runs security-checkpoint init from its own ./bin on those hosts: a real copy too.
+[ -f "$junkd/skills/orch/bin/security-checkpoint" ] && [ ! -L "$junkd/skills/orch/bin/security-checkpoint" ] &&
+    [ -x "$junkd/skills/orch/bin/security-checkpoint" ] &&
+    cmp -s "$junkd/skills/security-audit/bin/security-checkpoint" "$junkd/skills/orch/bin/security-checkpoint" ||
+    { echo "junkd: skills/orch/bin/security-checkpoint is not a real, executable copy of skills/security-audit/bin/security-checkpoint"; exit 1; }
 # The helpers of ctx-limit, ctx-tokens and statusline: real executables in their skill, reached from the plugin root
 # through bin -> skills/junkd/bin -> ../../<skill>/bin (the hooks and /junkd's module call them there).
 for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi task-draft:harness-agy orch:orch-agy-hook tools:junkd-tools ahandoff:ahandoff-run ahandoff:ahandoff-ctl security-audit:security-checkpoint; do

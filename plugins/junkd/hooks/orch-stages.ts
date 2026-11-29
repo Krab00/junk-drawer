@@ -13,7 +13,7 @@ const HINTS: Record<StageId, string> = {
   ui: 'ui-reviewer on the UI criteria',
   e2e: 'E2E-layer tests in verification',
   'test-plan': 'test-planner on every task (default: critical tasks only)',
-  security: 'the security standing check',
+  security: 'security-auditor on the combined diff, end of run',
   direction: 'the end-of-run direction check',
   'pr-monitor': 'pr-wait on each draft PR',
 }

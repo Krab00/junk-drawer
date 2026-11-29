@@ -650,14 +650,20 @@ Free-form project notes the orchestrator should know (conventions, gotchas, the 
 calibration values that must never be guessed).
 ```
 
-`capabilities.security` turns on the security standing check. `/junkd:orch-init` proposes it with
+`capabilities.security` turns on the end-of-run security gate. `/junkd:orch-init` proposes it with
 `severity: high` when the repo has a web app, an api, or a file whose name matches
-`auth|login|session|token|secret|upload|exec|spawn|sql|query`. Declared, every verify round (fix rounds
-too) has the `verify-coordinator` spawn one fresh reviewer (Sonnet; Opus when the diff touches such a
-file) that runs Claude Code's built-in `security-review` skill over `git diff <base>...<branch>`. Each
-finding at or above `severity` is a `FAIL` row with `file:line` and the class; a lower finding is a note
-under the table; no finding is one `PASS` row; a reviewer that cannot run is a `PM-REVIEW` row. Absent,
-no security check runs.
+`auth|login|session|token|secret|upload|exec|spawn|sql|query`. Declared (and the `security` stage not
+skipped), once every task of the run is verified and `done`, one `security-auditor` audits the combined
+diff against the base (`<base>...<integration-branch>` with `--single-pr`, `<base>...<last branch>` in
+`chain`/`all`, every done branch's range in a `batch`, `<base>...<branch>` for one task or a `free` run) and
+`bin/security-gate` gives the verdict; the model never decides it. PASS is a line in each task's
+verification section. FAIL sends the task that changed the file back from `done` to a security fix round
+(same implementer, fresh `verify-coordinator`, the gate again), within the task's rounds and at least one;
+still failing, the task is `blocked` with the reason `security`. INCOMPLETE is retried once, then reported
+as `SECURITY: INCOMPLETE` and "security not verified" in each PR, never as a pass. The summary has one
+`SECURITY:` line above `BACKLOG:`. The run's files stay in the git-ignored `.orch/security/runs/`: PRs,
+tracker comments and task files get only counts, severity, class and file paths. The gate never moves
+the `/junkd:security-audit` checkpoint. Absent, no security check runs.
 
 ### Recommended env for the orchestrator session
 
@@ -666,8 +672,8 @@ Start the session that runs `/junkd:orch` with `ENABLE_STOP_REVIEW=0` in its env
 Stop-time diff review. In an orch run that review fires in whichever agent stops, reads a diff that
 other agents change between its turns, and its findings stay in that agent: the orchestrator never sees
 them and they block nothing. The commit/push review stays on: it runs in the implementer at the moment
-it commits, on that commit alone, so it is still a useful first warning. The `security` standing check
-above is what gates `done`.
+it commits, on that commit alone, so it is still a useful first warning. The end-of-run security gate
+above is the run's security verdict.
 
 ### Modes
 
@@ -741,7 +747,7 @@ a different model only when the user asked for it.
 | `verify-coordinator` | opus | the whole verification of one task: builds the verify env, runs the inline checks, audits the shipped tests itself, spawns `ui-reviewer` (and `test-planner` for a `critical: true` task), writes the verdict table |
 | `test-planner` | sonnet | derives the mandatory test matrix from the diff (happy + edge rows with real induction recipes); spawned only for a `critical: true` task or on request |
 | `ui-reviewer` | sonnet | drives the browser (chrome-devtools MCP, agent-browser, playwright MCP, agent-device: first found), a screenshot per UI criterion |
-| `security-auditor` | opus | spawned by `/junkd:security-audit`, not yet by orch: audits a diff, paths or the repo source-to-sink, has each candidate refuted by at most 3 fresh helpers, writes `findings.json` + `run.json`; `bin/security-gate` decides PASS/FAIL/INCOMPLETE |
+| `security-auditor` | opus | spawned by `/junkd:security-audit` and by orch's end-of-run security gate: audits a diff, paths or the repo source-to-sink, has each candidate refuted by at most 3 fresh helpers, writes `findings.json` + `run.json`; `bin/security-gate` decides PASS/FAIL/INCOMPLETE |
 
 On Claude Code each is the agent type `junkd:<role>` (`junkd:implementer`, …). The real files live in
 `skills/orch/roles/`; `agents/` at the plugin root is a symlink to them (see the layout note in the repo
@@ -963,7 +969,7 @@ of truth — no separate manifest to drift):
   missing or invalid, or the run incomplete), 0 PASS; `needs_validation` never fails it. Needs `jq`. The role is
   inspired by [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill) (MIT, Copyright (c) 2025-2026 Cloudflare, Inc.).
 - `bin/security-checkpoint` — the deterministic half of `/junkd:security-audit` (`get`, `resolve`, `init`, `prev`,
-  `merge`, `set`); see [security-audit](#security-audit).
+  `merge`, `set`); see [security-audit](#security-audit). orch's end-of-run security gate uses only its `init`.
 - `bin/orch-sync` — the task-store ⇄ backend bridge.
 
 `bin/` at the plugin root links into `skills/junkd/bin/`, whose entries link to `../../orch/bin/<script>`;
@@ -1924,7 +1930,8 @@ test.
   (`ctx-limit`, `ctx-limit-hook`), `skills/ctx-tokens/bin`, `skills/statusline/bin` (`statusline.sh`,
   `statusline-setup`), `skills/junkd/scripts/setup.sh`, `skills/junkd/scripts/cache-check.sh`). `host-lib` has a
   real copy in each skill that sources it (handoff, handon, tldr, ctx-limit, ctx-tokens); `skills/security-audit`
-  ships real copies of `security-gate` and `roles/security-auditor.md` from `skills/orch`.
+  ships real copies of `security-gate` and `roles/security-auditor.md` from `skills/orch`, and `skills/orch/bin` a real
+  copy of `security-checkpoint` from `skills/security-audit`.
 - `bin/`, `scripts/`, `agents/` at the plugin root — links: `bin -> skills/junkd/bin` and `scripts ->
   skills/junkd/scripts` (each entry a link to its skill's real file), `agents -> skills/orch/roles`, as the
   layout invariant of `tests/smoke.sh` asks.

@@ -12,7 +12,8 @@ files you write.
 
 ## Inputs (from the caller)
 
-- **scope**, one of: `diff <base>...<head>` | `paths <p1> <p2> ...` | `repo`.
+- **scope**, one of: `diff <base>...<head>` | `diff <base>...<head1> <base>...<head2> ...` (one range per
+  branch, the same base) | `paths <p1> <p2> ...` | `repo`.
 - **threshold**: `informational|low|medium|high|critical` (missing or anything else → `high`, noted
   in the report).
 - **budget** (optional): the most files you read in depth. Without one: no cap for `diff`/`paths`,
@@ -40,7 +41,10 @@ files you write.
 ## Method
 
 1. **Fix the scope.** `diff`: `git rev-parse` both ends → `base_sha`/`head_sha`, the changed files from
-   `git diff --name-only <base>...<head>`, the hunks from `git diff <base>...<head>`. `paths`/`repo`:
+   `git diff --name-only <base>...<head>`, the hunks from `git diff <base>...<head>`. Several ranges: each one
+   the same way, the changed files their union, `head_sha` the heads' shas joined by `,` in the given order.
+   Read the code as of its head: in the checkout you were given when it is at that head, else
+   `git show <head>:<path>`. `paths`/`repo`:
    `head_sha` = `git rev-parse HEAD`, `base_sha` = null; `repo` lists `git ls-files` and skips
    vendored, generated, lock, binary and test-fixture files. Over the budget → review the files
    nearest an entry point first, and every file you could not review makes the run `incomplete`.
@@ -135,7 +139,7 @@ raise them again), every key present:
 `run.json`:
 
 ```json
-{"scope": {"kind": "diff|paths|repo", "value": "<base>...<head> | [paths] | \".\""},
+{"scope": {"kind": "diff|paths|repo", "value": "<base>...<head> [<base>...<head2> ...] | [paths] | \".\""},
  "base_sha": "<sha or null>", "head_sha": "<sha>", "threshold": "<as used>",
  "status": "complete|incomplete", "incomplete_reason": "<only when incomplete>",
  "counts": {"candidates": 0, "confirmed": 0, "needs_validation": 0, "rejected": 0, "hardening": 0},

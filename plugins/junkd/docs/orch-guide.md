@@ -180,7 +180,6 @@ exist.
 | **FE actually calls the live API** on data-backed routes, verified **E2E through the UI** | `web` + `api` declared | The frontend really consumes the backend end to end — not static content with a silent mock behind it. |
 | **`ui-reviewer` drives the real browser** — a screenshot per criterion, every state | `web` declared | Screen/flow/state criteria are proven visually, at the project's target viewport, against the design tokens — not taken on the implementer's word. |
 | **Every path from `test-planner`'s matrix** — happy + each edge (empty/loading/error/no-permission/boundary), each induced for real | always (scaled to declared layers) | The branches a lucky random run skips are actually hit. A state that genuinely can't be reached this run is a visible FAIL/PM-REVIEW row with a reason — never a silently missing line. |
-| **Security review of the diff** — one fresh reviewer runs the built-in `security-review` skill; each finding at or above `severity` is a FAIL row | `security` declared | The change adds no injection, XSS, SSRF, IDOR, auth bypass, leaked secret, unsafe deserialization or path traversal at the declared severity. See *Security* below. |
 | **Everything in `standing_checks_extra`** | project config | Project-specific permanent checks from the config (see *Rules need checks* below and [§9](#9-config-reference)). |
 
 ### Break rows
@@ -204,23 +203,38 @@ cannot induce this run is a `PM-REVIEW` with the reason.
 
 ### Security
 
-Security is a standing check of the verify leg, not a new agent and not the implementer's own business.
-With `capabilities.security: { severity: high }` in the config (`/junkd:orch-init` proposes it when the
-repo has a web app, an api, or a file named like `auth|login|session|token|secret|upload|exec|spawn|sql|query`),
-the `verify-coordinator` spawns one fresh reviewer in step 0, beside the matrix work: Sonnet, or Opus when
-the diff touches such a file. It runs Claude Code's built-in `security-review` skill over
-`git diff <base>...<branch>` in the verify worktree, on the changed files and what they call. Each
-finding at or above `severity` is its own `FAIL` row with `file:line` and the class; lower findings are
-notes under the table; no finding is one `PASS` row `security: no findings ≥ high`; a reviewer that
-cannot run (no such skill on the host) is one `PM-REVIEW` row with the reason. The check runs on every
-round, because a fix round changes the diff. Without the block there is no security row at all.
+Security is not a standing check of the verify leg: it is one gate at the end of the run, over what the
+run delivers. With `capabilities.security: { severity: high }` in the config (`/junkd:orch-init` proposes
+it when the repo has a web app, an api, or a file named like
+`auth|login|session|token|secret|upload|exec|spawn|sql|query`) and the `security` stage not skipped, the
+orchestrator waits until every task of the invocation is verified and `done`, then spawns ONE
+`security-auditor` over the combined diff against the base: `<base>...<integration-branch>` with
+`--single-pr` (after the single-PR build), `<base>...<last finished branch>` in `chain` and `all`, the list
+of every done branch's range in a `batch`, `<base>...<branch>` for one task or a `free` run. Its files go to
+the git-ignored `.orch/security/runs/<UTC timestamp>-<short sha>/`, and `bin/security-gate` gives the
+verdict: the model never decides pass or fail.
+
+- **PASS**: a `security: PASS` line with the counts in each covered task's verification section.
+- **FAIL**: each confirmed finding at or above `severity` goes to the task whose branch changed its file
+  (unmappable: the last task). That task goes back from `done` to a security fix round: its implementer
+  (fresh past the context cap) gets the full finding from the run dir, a fresh `verify-coordinator`
+  re-verifies the task, and the gate runs again. These rounds count against the task's remaining rounds,
+  with at least one; still failing, the task is `blocked` with the reason `security`.
+- **INCOMPLETE** (the auditor could not run or wrote invalid files): one retry with a fresh auditor; still
+  incomplete, the tasks stay `done` but the summary says `SECURITY: INCOMPLETE <reason>` and each PR body
+  says "security not verified". It is never a pass.
+
+The summary carries one `SECURITY:` line above `BACKLOG:` (PASS, FAIL, INCOMPLETE or SKIPPED (user)). PR
+bodies, tracker comments and task files get only counts, severity, class and file paths; traces, exploit
+scenarios and fixes stay in the local run dir. The gate never moves `.orch/security/checkpoint.json`, which
+belongs to `/junkd:security-audit`. Without the block there is no security check at all.
 
 The orchestrator session itself runs with `ENABLE_STOP_REVIEW=0`, set by you where the session starts
 (`ENABLE_STOP_REVIEW=0 claude`), never by a hook. The variable belongs to the `security-guidance` plugin
 and turns off only its Stop-time diff review: in a multi-agent run that review fires in whichever agent
 stops, on a diff other agents move, and its findings stay in that agent where nothing blocks on them.
 Its commit/push review stays on, because it runs in the implementer at the moment of the commit, on that
-commit alone, and is a cheap early warning. The verdict that gates `done` is the standing check above.
+commit alone, and is a cheap early warning. The run's security verdict is the end-of-run gate above.
 
 ### Rules need checks
 
@@ -240,7 +254,7 @@ rule adds its check in the same branch. The loop never edits the config silently
 | Invocation | What it does |
 |---|---|
 | `/junkd:orch "<free text>"` | **Adhoc single task** — creates a canonical task file from your prompt (id `ADHOC-N`), runs the freeze ladder **interactively** (shows the criteria, waits for approval), then the standard loop for that one task. |
-| `/junkd:orch free [<text> \| <issue URL> \| <tracker key> \| <run id>]` | **One-off run** with no backlog entry: no task file in `tasks_dir`, no task drafting, no orch worktree, no task-files PR. Typed text (id `FREE-N`) or one GitHub issue (`GH-N`), Linear or Jira item (its key), fetched once and kept in the plan as untrusted text. One gitignored plan file, `.orch/runs/<id>.md`, holds the criteria (verbatim from a checklist, else derived), the plan and the run state, rewritten after every stage; then the standard loop and a draft PR, plus one outcome comment on the tracker item. `/junkd:orch free <id>` resumes it after a `/clear` or handoff; `/junkd:orch free` lists unfinished runs. |
+| `/junkd:orch free [<text> \| <issue URL> \| <tracker key> \| <run id>]` | **One-off run** with no backlog entry: no task file in `tasks_dir`, no task drafting, no orch worktree, no task-files PR. Typed text (id `FREE-N`) or one GitHub issue (`GH-N`), Linear or Jira item (its key), fetched once and kept in the plan as untrusted text. One gitignored plan file, `.orch/runs/<id>.md`, holds the criteria (verbatim from a checklist, else derived), the plan and the run state, rewritten after every stage; then the standard loop and a draft PR, the end-of-run security gate when `capabilities.security` is declared, and one outcome comment on the tracker item. `/junkd:orch free <id>` resumes it after a `/clear` or handoff; `/junkd:orch free` lists unfinished runs. |
 | `/junkd:orch <ID> [<ID>…]` | Run **explicit tasks** already in the store (skips selection; still enforces `deps`). |
 | `/junkd:orch batch [N]` | Up to **N independent tasks in parallel** (default N=3). Picks tasks with no unsatisfied deps and no shared files; spawns all implementers, then all verify-coordinators. |
 | `/junkd:orch chain [N]` | **Task-by-task**, each branch **stacked** on the previous finished branch. |
@@ -466,7 +480,7 @@ calibration values that must never be guessed, etc.
 | `branch_prefix` | Per-task branch name = `<branch_prefix><id>-<slug>`. |
 | `capabilities.web` / `.api` | `run` (dev-server command), `port_base`, `health` path. **Omit the whole block if the layer doesn't exist** — its standing checks are then skipped. |
 | `capabilities.tests` | Test command map (`{ pkg: "cmd" }`); use `root` for a repo-level suite. |
-| `capabilities.security` | `severity` (`low` / `medium` / `high`, proposed as `high`): the lowest finding severity that is a `FAIL` row; a missing or other value is read as `high`, with a note under the table. Absent → no security check (see [§4](#4-standing-checks-gated-by-capabilities)). |
+| `capabilities.security` | `severity` (`low` / `medium` / `high`, proposed as `high`): the lowest confirmed finding severity that fails the end-of-run security gate; a missing or other value is read as `high`, with a note in the summary. Absent → no security check (see [§4](#4-standing-checks-gated-by-capabilities), *Security*). |
 | `standing_checks_extra` | Project-specific standing checks (starts empty); `/junkd:orch-init` proposes rows from the rules in `CLAUDE.md`/`AGENTS.md`. |
 | `specs` | Paths or globs of the requirement documents `/junkd:direction` scores the code against. `/junkd:orch-init` proposes them from `PRD*`, `SPEC*`, `specs/`, `docs/ARCHITECTURE*`, `docs/PLAN*` and writes no key when none exist; without it the direction check stops and an `all` run skips it. |
 | `github.label` | Only for the `github-issues` backend — the label to pull. |

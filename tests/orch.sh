@@ -443,10 +443,11 @@ for pair in implementer:opus lead-implementer:opus verify-coordinator:opus ui-re
     [ "$model" = "${pair##*:}" ] || fail "agent ${pair%%:*}: model '$model', expected ${pair##*:}"
 done
 
-# ---------------------------------------------------------------- security standing check (T22)
-# The check is a prompt rule: orch.md §4 and the verify-coordinator's standing checks carry the same gate, spawn
-# and row rules, init.md proposes the block, and the orchestrator session env (ENABLE_STOP_REVIEW=0) is documented.
-# Every needle is a whole clause of the rule, so a flipped model, gate, row kind or threshold fails the test.
+# ---------------------------------------------------------------- end-of-run security gate (T22)
+# Security is ONE run-level step, not a per-task verify check: orch.md's Security gate section carries the gate,
+# scope, run dir, verdict and publishing rules; §6 places it; §7 prints its SECURITY: line; the verify-coordinator
+# has no security leg; init.md proposes the block; the orchestrator session env (ENABLE_STOP_REVIEW=0) is documented.
+# Every needle is a whole clause of the rule, so a flipped gate, scope, retry or publishing rule fails the test.
 orch_md="$plugin/skills/orch/commands/orch.md"
 vc_md="$plugin/agents/verify-coordinator.md"
 init_md="$plugin/skills/orch/commands/init.md"
@@ -458,72 +459,109 @@ needs() {   # needs <label> <text> <needle>...: every needle appears verbatim in
     local label=$1 text=$2 n; shift 2
     for n in "$@"; do printf '%s\n' "$text" | rg -qF -- "$n" || fail "$label: no '$n'"; done
 }
+lacks() {   # lacks <label> <text> <needle>...: no needle appears in the text
+    local label=$1 text=$2 n; shift 2
+    for n in "$@"; do ! printf '%s\n' "$text" | rg -qF -- "$n" || fail "$label: still has '$n'"; done
+}
 names='auth|login|session|token|secret|upload|exec|spawn|sql|query'
-classes='injection, XSS, SSRF, IDOR, auth bypass, secret, deserialization, path traversal, …'
 s4=$(flat "$(section "$orch_md" '^### 4[.] ' '^### 5[.] ')")
+sgate=$(flat "$(section "$orch_md" '^## Security gate' '^## Free mode')")
+[ -n "$sgate" ] || fail "orch.md: no Security gate section"
+g0=$(rg -n -m1 '^## Single-PR mode' "$orch_md" | cut -d: -f1); g1=$(rg -n -m1 '^## Security gate' "$orch_md" | cut -d: -f1)
+g2=$(rg -n -m1 '^## Free mode' "$orch_md" | cut -d: -f1)
+[ "$g0" -lt "$g1" ] && [ "$g1" -lt "$g2" ] || fail "orch.md: the Security gate section is not between Single-PR mode and Free mode"
+needs "orch.md Security gate" "$sgate" \
+    "ONE \`security-auditor\` run over what this invocation delivers, after every task it picked is resolved (§5) and before §6's \`orch-sync push\`." \
+    'It runs only when the config declares `capabilities.security` and the `security` stage is on (§0a).' \
+    'Skipped by the user → it does not run: each task this invocation finished gets the line `security: SKIPPED (user)` in its verification section, and §7 prints `SECURITY: SKIPPED (user)`.' \
+    'A `severity` that is missing or not one of `low`, `medium`, `high` is read as `high`, with the note `security: severity <value> read as high` in the summary.' \
+    'so in `/loop /junkd:orch all` each invocation gates the tasks it finished:' \
+    '- `--single-pr` in `batch` → `diff <base>...<integration-branch>`, after the single-PR build.' \
+    '- `chain` / `all` (with or without `--single-pr`) → `diff <base>...<last finished branch>`.' \
+    "one auditor run whose scope is the list of the done branches' ranges: \`diff <base>...<branch-1> <base>...<branch-2> ...\`." \
+    '- a single task (one id, adhoc free text) or a `free` run → `diff <base>...<branch>`, after verify PASS.' \
+    '1. `${CLAUDE_PLUGIN_ROOT}/bin/security-checkpoint init` → prints the run dir `.orch/security/runs/<UTC timestamp>-<short sha>/`; `.orch/security/.gitignore` keeps `runs/` out of git.' \
+    '2. Spawn ONE `security-auditor` (model pinned in its definition)' \
+    '3. `${CLAUDE_PLUGIN_ROOT}/bin/security-gate <run dir> --threshold <threshold>` → its one line is the verdict (exit 0 PASS, 1 FAIL, 2 INCOMPLETE).' \
+    "The auditor's own reply line is never the verdict, and you never judge a finding yourself: the model never decides pass/fail." \
+    '4. The gate never moves the audit checkpoint: `.orch/security/checkpoint.json` belongs to `/junkd:security-audit` alone; never run `security-checkpoint set` here.' \
+    "- **PASS** → each covered task's verification section gets the line \`security: PASS\` plus the gate's counts" \
+    'Each finding goes to the task whose branch changed one of its files (several → the last of them in run order); a finding no task changed goes to the last task this invocation finished' \
+    'the same implementer while it is alive and under `implementer_ctx_k` (§0), else a fresh one, gets only its findings: their ids and the absolute run dir, where it reads each full finding (trace, scenario, fix);' \
+    '- then a FRESH `verify-coordinator` re-verifies the task on all its criteria' \
+    '- then the gate runs again on the affected scope:' \
+    "Security fix rounds count against the task's remaining rounds R, with at least one allowed. Still failing → \`orch-state set <id> blocked\` with the reason \`security\`" \
+    'the task is reported under `BACKLOG: BLOCKED` like any blocked task.' \
+    '- **INCOMPLETE** (the auditor could not run, crashed, or wrote invalid output) → once more with a fresh auditor and a fresh run dir.' \
+    'Still INCOMPLETE → the covered tasks stay `done`, but it is never a pass: §7 prints `SECURITY: INCOMPLETE <reason>`, and each covered PR body and verification section gets the line `security not verified: <reason>`.' \
+    '**What may be published.** PR bodies, tracker comments, `orch-sync push` and the committed task files carry only counts, and per finding its severity, class and file paths.' \
+    'Traces, exploit scenarios and fixes stay in the local run dir; the implementer of a security fix round reads them there.'
+needs "orch.md §6 (security)" "$(flat "$(section "$orch_md" '^### 6[.] ' '^## Deep mode')")" \
+    '- **Security gate, end of run (all modes):** when `.orch/config.md` declares `capabilities.security` and the `security` stage is on (§0a), run the **Security gate** after every task of this invocation is resolved, after the single-PR build and before the push.' \
+    'run the **Security gate** over the tasks finished so far, stop early'
+needs "orch.md §7 (security)" "$(flat "$(section "$orch_md" '^## 7[.] ' '^```')")" \
+    'Print one `SECURITY:` line above the `BACKLOG:` line too, from the last **Security gate** run of this invocation:' \
+    '`SECURITY: INCOMPLETE <reason> — <n> task(s) not verified`; or `SECURITY: SKIPPED (user)`.' \
+    'Without `capabilities.security` the line is `SECURITY: not run — capabilities.security not declared`'
 needs "orch.md §4" "$s4" \
-    '**`security` declared** (`capabilities.security: { severity: <low|medium|high> }`) → the coordinator spawns ONE fresh security reviewer, no new agent type: a general-purpose subagent on' \
-    "\`model: sonnet\`, or \`model: opus\` when a path in \`git diff --name-only <base>...<branch>\` matches \`$names\` (case-insensitive)." \
-    'It runs the built-in `security-review` skill against `git diff <base>...<branch>` in the verify worktree; scope: the changed files plus what they call.' \
-    "Every finding at or above \`severity\` is its own \`FAIL\` row naming \`file:line\` and the class ($classes)." \
-    'Findings below `severity` are notes under the table, never rows.' \
-    'No finding at or above it → one `PASS` row `security: no findings ≥ <severity>`.' \
-    'A reviewer that cannot run (the skill is missing on the host) → one `PM-REVIEW` row with the reason, never a silent skip.' \
-    'It runs on **every** round, re-verify rounds too: a fix round changes the diff.' \
-    '`security` absent from the config → no reviewer and no security row at all.' \
-    'A `severity` that is missing or not one of `low`, `medium`, `high` is read as `high`, with the note `security: severity <value> read as high` under the table.' \
-    '**only the failing criteria** (the `security` check still runs in full).'
-vc_checks=$(flat "$(section "$vc_md" '^5[.] [*][*]Standing checks' '^## Where evidence goes')")
-needs "verify-coordinator standing checks" "$vc_checks" \
-    '**Security (`capabilities.security` declared, `{ severity: <low|medium|high> }`):** spawn ONE fresh security reviewer in step 0 — no new agent type: a general-purpose subagent on' \
-    "\`model: sonnet\`, or \`model: opus\` when a path in \`git diff --name-only <base>...<branch>\` matches \`$names\` (case-insensitive)." \
-    'Brief it to run the built-in `security-review` skill against `git diff <base>...<branch>` in the verify worktree, scope: the changed files plus what they call, and to return each finding with `file:line`, class and severity.' \
-    "every finding at or above \`severity\` → its own \`FAIL\` row, \`security: <class> at <file>:<line>\`; the class is one of $classes (the reviewer's word when none fits);" \
-    '- findings below `severity` → listed as notes under the table, never rows;' \
-    '- no finding at or above it → one `PASS` row `security: no findings ≥ <severity>`;' \
-    '- the reviewer cannot run (the `security-review` skill is missing on the host, the spawn fails) → one `PM-REVIEW` row with the reason, never a silent skip, and never a self-review standing in for it.' \
-    'It runs on every round, re-verify rounds included. `security` absent from the config → no reviewer and no security row at all.' \
-    'A `severity` that is missing or not one of `low`, `medium`, `high` is read as `high`, with the note `security: severity <value> read as high` under the table.'
-needs "verify-coordinator step 0" "$(flat "$(section "$vc_md" '^0[.] [*][*]Plan the matrix' '^1[.] [*][*]Build the verify env')")" \
-    '**`security` declared → spawn the security reviewer in this same step** (see the standing check below), so it too overlaps the env build: run `<bin>/orch-worktree add` first'
+    'Security is not a per-task check of the verify leg: with `capabilities.security` declared, the end-of-run **Security gate** audits what the whole run delivers, after every task is verified.'
+lacks "orch.md §4" "$s4" 'security-review' 'security reviewer' '(the `security` check still runs in full)'
+needs "orch.md §5 (security)" "$(flat "$(section "$orch_md" '^### 5[.] ' '^### 6[.] ')")" \
+    'The end-of-run **Security gate** can still send a `done` task back to a security fix round.'
+vc_all_sec=$(flat "$(cat "$vc_md")")
 needs "verify-coordinator inputs" "$(flat "$(section "$vc_md" '^## Inputs' '^## What you do')")" \
-    'The `security` standing check is not narrowed by it: it runs in full on every round, because a fix round changes the diff.' \
-    'no test runner → build/behaviour checks stand in; no `security` → no security reviewer).'
-needs "verify-coordinator evidence" "$(flat "$(section "$vc_md" '^## Where evidence goes' '^## Teardown')")" \
-    'The `security` rows join the same table; the findings below `severity` go under it as `Security notes (below <severity>)`.'
+    "build/behaviour checks stand in). Security is not yours: with \`capabilities.security\` declared, the orchestrator's end-of-run Security gate (\`security-auditor\`) audits the run's combined diff after verify."
+lacks "verify-coordinator" "$vc_all_sec" 'security-review' 'security reviewer' 'Security notes (below' '`security` skipped by the user'
 # the literal grep of AC1 hits all three files
 for f in "$orch_md" "$vc_md" "$init_md"; do
-    grep -q "capabilities.security\|security-review" "$f" || fail "$(basename "$f"): no capabilities.security / security-review"
+    grep -q "capabilities.security" "$f" || fail "$(basename "$f"): no capabilities.security"
 done
 # init.md: the scan condition, the proposal only under it, and the template line carrying severity: high
 needs "init.md" "$(flat "$(cat "$init_md")")" \
     "- **Security surface** — does the repo have a **web** app, an **api**, or any file whose name matches \`$names\` (case-insensitive, \`git ls-files\`)? Any one of the three → propose the \`security\` block (step 3); none → leave it out." \
     'The same holds for `security`: propose it with `severity: high` only when the scan found its surface (step 1)' \
-    'Declared, it makes every verify round run the built-in `security-review` skill over the task diff (`capabilities.security`, see `/junkd:orch` §4); without it no security check runs.'
+    "Declared, it makes the end of every run audit the run's combined diff with the \`security-auditor\` role, gated by \`bin/security-gate\` (\`capabilities.security\`, see \`/junkd:orch\` **Security gate**); without it no security check runs."
 rg -q '^  security: \{ severity: high \} +# only with a web app, an api, or a security-named file; omit otherwise$' "$init_md" ||
     fail "init.md: the config template has no 'security: { severity: high }' line"
 needs "orch-init SKILL.md" "$(flat "$(cat "$plugin/skills/orch-init/SKILL.md")")" \
-    '- The spec'"'"'s `security` block is proposed by the same scan on every host. On Codex, Kimi Code and OpenCode a declared `security` needs a `security-review` skill on that host for the verify leg to run it; without one each verify round gives a `PM-REVIEW` row, so say that when you propose the block. On Claude Code `security-review` is a built-in skill.'
+    "- The spec's \`security\` block is proposed by the same scan on every host. Declared, the sibling \`orch\` skill ends each run with one \`security-auditor\` run (its \`roles/security-auditor.md\`, an agent type on Claude Code and Antigravity CLI (\`agy\`), inlined into a sub-agent elsewhere) gated by its \`bin/security-gate\`, so no extra skill is needed on any host."
+needs "orch SKILL.md (security)" "$(flat "$(cat "$plugin/skills/orch/SKILL.md")")" \
+    '`junkd:orch-ops`, and `junkd:security-auditor` (the end-of-run Security gate). Spawn them by type without a `model`' \
+    '`${CLAUDE_PLUGIN_ROOT}/bin/security-checkpoint` and `${CLAUDE_PLUGIN_ROOT}/bin/security-gate` (the end-of-run Security gate, run through `junkd:orch-ops`)' \
+    '`./bin/security-checkpoint` and `./bin/security-gate` inside this skill directory' \
+    '`test-planner`, `orch-ops`, `security-auditor`)'
+# the auditor takes the batch scope (one range per done branch) the gate hands it
+needs "security-auditor role" "$(flat "$(cat "$plugin/agents/security-auditor.md")")" \
+    '`diff <base>...<head1> <base>...<head2> ...` (one range per branch, the same base)' \
+    'Several ranges: each one the same way, the changed files their union, `head_sha` the heads'"'"' shas joined by `,` in the given order.' \
+    'Read the code as of its head: in the checkout you were given when it is at that head, else `git show <head>:<path>`.'
 # the orchestrator session env: orch.md §0, the rule sheet, README and the guide, and why the commit/push review stays on
-needs "orch.md §0" "$(flat "$(section "$orch_md" '^## 0[.] ' '^## Canonical')")" \
+needs "orch.md §0" "$(flat "$(section "$orch_md" '^## 0[.] ' '^## 0a[.] ')")" \
     '**Session env:** the orchestrator session runs with `ENABLE_STOP_REVIEW=0` (recommended, set by the user where the session starts, never from a hook).' \
-    'Its commit/push review stays on, in the agent that commits. The check that gates `done` is the `security` standing check (§4).'
+    'Its commit/push review stays on, in the agent that commits. The security check of a run is the end-of-run **Security gate**, which sends a failing task back from `done`.'
 needs "ORCHESTRATOR.md" "$(flat "$(cat "$sheet")")" \
-    '- An orch session starts with `ENABLE_STOP_REVIEW=0` in its env, set by the user, never from a hook: the `security-guidance` Stop review stays off, its commit/push review stays on, and the verify leg'"'"'s `security` standing check gates `done`'
+    '- An orch session starts with `ENABLE_STOP_REVIEW=0` in its env, set by the user, never from a hook: the `security-guidance` Stop review stays off, its commit/push review stays on, and the run'"'"'s end-of-run Security gate (`security-auditor`, verdict by `bin/security-gate`) can send a `done` task back'
 readme=$(flat "$(cat "$plugin/README.md")")
 needs "README.md" "$readme" \
     'security: { severity: high } # omit unless there is a web app, an api, or a security-named file' \
-    'Each finding at or above `severity` is a `FAIL` row with `file:line` and the class; a lower finding is a note under the table; no finding is one `PASS` row; a reviewer that cannot run is a `PM-REVIEW` row. Absent, no security check runs.' \
+    '`capabilities.security` turns on the end-of-run security gate.' \
+    '`bin/security-gate` gives the verdict; the model never decides it.' \
+    'INCOMPLETE is retried once, then reported as `SECURITY: INCOMPLETE` and "security not verified" in each PR, never as a pass.' \
+    'PRs, tracker comments and task files get only counts, severity, class and file paths. The gate never moves the `/junkd:security-audit` checkpoint. Absent, no security check runs.' \
     'Start the session that runs `/junkd:orch` with `ENABLE_STOP_REVIEW=0` in its environment (for example `ENABLE_STOP_REVIEW=0 claude`). junkd does not set it from a hook.' \
-    'The commit/push review stays on: it runs in the implementer at the moment it commits, on that commit alone, so it is still a useful first warning.'
+    'The commit/push review stays on: it runs in the implementer at the moment it commits, on that commit alone, so it is still a useful first warning.' \
+    "| \`security-auditor\` | opus | spawned by \`/junkd:security-audit\` and by orch's end-of-run security gate:"
 guide=$(flat "$(cat "$plugin/docs/orch-guide.md")")
 needs "orch-guide.md" "$guide" '### Security' \
-    '| **Security review of the diff** — one fresh reviewer runs the built-in `security-review` skill; each finding at or above `severity` is a FAIL row | `security` declared |' \
-    'a reviewer that cannot run (no such skill on the host) is one `PM-REVIEW` row with the reason. The check runs on every round, because a fix round changes the diff. Without the block there is no security row at all.' \
+    'Security is not a standing check of the verify leg: it is one gate at the end of the run, over what the run delivers.' \
+    'and `bin/security-gate` gives the verdict: the model never decides pass or fail.' \
+    'These rounds count against the task'"'"'s remaining rounds, with at least one; still failing, the task is `blocked` with the reason `security`.' \
+    'still incomplete, the tasks stay `done` but the summary says `SECURITY: INCOMPLETE <reason>` and each PR body says "security not verified". It is never a pass.' \
     'The orchestrator session itself runs with `ENABLE_STOP_REVIEW=0`, set by you where the session starts (`ENABLE_STOP_REVIEW=0 claude`), never by a hook.' \
     'Its commit/push review stays on, because it runs in the implementer at the moment of the commit, on that commit alone, and is a cheap early warning.' \
     'security: { severity: high } # omit unless there is a web app, an api, or a security-named file' \
-    '| `capabilities.security` | `severity` (`low` / `medium` / `high`, proposed as `high`): the lowest finding severity that is a `FAIL` row; a missing or other value is read as `high`, with a note under the table. Absent → no security check'
+    '| `capabilities.security` | `severity` (`low` / `medium` / `high`, proposed as `high`): the lowest confirmed finding severity that fails the end-of-run security gate; a missing or other value is read as `high`, with a note in the summary. Absent → no security check'
+lacks "orch-guide.md" "$guide" 'security-review'
 
 # ---------------------------------------------------------------- test quality is the coordinator's own step (T31)
 # There is no test reviewer agent: the verify-coordinator audits the shipped tests itself, and test-planner is spawned
@@ -565,10 +603,12 @@ needs "orch.md §0a" "$s0a" \
     'AskUserQuestion with `multiSelect` questions of at most 4 options each' \
     'print the stages as a numbered list, the defaults marked `[x]` / `[ ]`' \
     'writes one `SKIPPED (user)` row per skipped stage in the verification table.' \
+    '`security` skipped → the **Security gate** does not run: each finished task gets the line `security: SKIPPED (user)` in its verification section, and §7 prints `SECURITY: SKIPPED (user)`.' \
+    '`security` — the end-of-run **Security gate**: one `security-auditor` run over the run'"'"'s combined diff once every task is resolved.' \
     'Every PR body and the final summary (§7) carry the line `Stages skipped (user): <ids>` when any was skipped.' \
     'A skipped stage produces no `PASS` and no `FAIL` row and never blocks `done` by itself; `implement` and `verify` cannot be skipped, so the `done` gate keeps its meaning.'
 needs "orch.md §4 (stages)" "$(flat "$(section "$orch_md" '^### 4[.] ' '^### 5[.] ')")" \
-    "the run's **skipped stages** (§0a: any of \`test-audit\`, \`ui\`, \`e2e\`, \`test-plan\`, \`security\`;" \
+    "the run's **skipped stages** (§0a: any of \`test-audit\`, \`ui\`, \`e2e\`, \`test-plan\`;" \
     'The `test-plan` stage (§0a) on asks for one on every task; skipped, none runs, `critical: true` or not.'
 needs "orch.md §5 (stages)" "$(flat "$(section "$orch_md" '^### 5[.] ' '^### 6[.] ')")" \
     'the Stages skipped (user) line, §0a' \
@@ -584,7 +624,6 @@ needs "verify-coordinator (stages)" "$vc_all" \
     '`ui` skipped → the UI criteria are `PM-REVIEW` rows with the reason "ui skipped"' \
     '`test-audit` skipped by the user → no audit and no mutants' \
     '`e2e` skipped → no E2E-layer run' \
-    '`security` skipped by the user → no reviewer, one `SKIPPED (user)` row.' \
     '`SKIPPED (user)` rows, which are not counted.'
 for f in "$orch_md" "$plugin/skills/orch/SKILL.md"; do
     rg -qF -- '[--skip <ids|none>] [--with <ids>]"' "$f" || fail "$(basename "$f"): the argument-hint has no --skip/--with"
@@ -610,7 +649,9 @@ needs "orch.md Free mode" "$sfree" \
     '**The plan file** is `.orch/runs/<id>.md`: the run'"'"'s task file in the canonical format, so `orch-state --run` and the `verify-coordinator` work on it as on any task file; evidence goes to `.orch/runs/<id>.evidence/`.' \
     '`orch-state --run new <id> <title>` writes its skeleton and `.orch/runs/.gitignore` (`*`)' \
     '`## Plan` — your implementation plan (§3), written here, not only kept in context;' \
-    '- stage: <plan|implement|verify|fix|pr|pr-monitor|comment|done|blocked>' \
+    '- stage: <plan|implement|verify|fix|pr|pr-monitor|security|comment|done|blocked>' \
+    'then the **Security gate** on `<base>...<branch>` after verify PASS, before the outcome comment.' \
+    'A `security` stage runs the **Security gate** again.' \
     '- round: <n> of <R>' \
     '- stages: skip <ids|none>; with <ids|none>' \
     'Rewrite `## Run state` after **every** stage transition, before the next spawn.' \

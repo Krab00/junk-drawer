@@ -51,9 +51,9 @@ detected (these are the ones that most often need a human correction). Omit any 
 project doesn't have — **do not** write a `web`/`api`/`tests` block for a layer that isn't there;
 `/junkd:orch` gates its checks on exactly what's declared here. The same holds for `security`: propose
 it with `severity: high` only when the scan found its surface (step 1), and say which hit (the web app,
-the api, or the file names); the user may lower it to `medium` or `low`. Declared, it makes every verify
-round run the built-in `security-review` skill over the task diff (`capabilities.security`, see
-`/junkd:orch` §4); without it no security check runs.
+the api, or the file names); the user may lower it to `medium` or `low`. Declared, it makes the end of
+every run audit the run's combined diff with the `security-auditor` role, gated by `bin/security-gate`
+(`capabilities.security`, see `/junkd:orch` **Security gate**); without it no security check runs.
 
 ```markdown
 ---
