@@ -4,7 +4,7 @@
 # Deps: bash + jq.
 #   security-gate <out dir> [--threshold informational|low|medium|high|critical]
 #       Reads <out dir>/findings.json and <out dir>/run.json, checks their shape (required keys, enums, counts that
-#       match the findings), then prints ONE line and exits:
+#       match the findings: one per verdict, candidates = their sum, hardening a number), then prints ONE line and exits:
 #         SECURITY: FAIL ...        exit 1  a `confirmed` finding at or above the threshold
 #         SECURITY: INCOMPLETE ...  exit 2  a file missing or invalid, or run.json status is not complete
 #         SECURITY: PASS ...        exit 0  otherwise
@@ -78,9 +78,15 @@ errors=$(jq -rn --slurpfile F "$f" --slurpfile R "$r" '
       ["run.json: files_reviewed must be an array of strings"] end) +
     (if ($run.counts | type) != "object" then ["run.json: counts must be an object"]
      elif ($fs | type) != "array" then []
-     else ["confirmed","needs_validation","rejected"] | map(. as $v |
-       ([$fs[] | select(type == "object" and .verdict == $v)] | length) as $n |
-       if $run.counts[$v] == $n then empty else "run.json: counts.\($v)=\($run.counts[$v]) but findings.json has \($n)" end)
+     else ([$fs[] | select(type == "object" and (.verdict | IN("confirmed","needs_validation","rejected")))]
+       | length) as $all |
+       (["confirmed","needs_validation","rejected"] | map(. as $v |
+         ([$fs[] | select(type == "object" and .verdict == $v)] | length) as $n |
+         if $run.counts[$v] == $n then empty else "run.json: counts.\($v)=\($run.counts[$v]) but findings.json has \($n)" end)) +
+       (if $run.counts.candidates == $all then []
+        else ["run.json: counts.candidates=\($run.counts.candidates) but findings.json has \($all) candidates"] end) +
+       (if ($run.counts.hardening | type) == "number" and $run.counts.hardening >= 0 then []
+        else ["run.json: counts.hardening must be a number >= 0"] end)
      end)
   end) | .[]') || incomplete "invalid: the shape check could not read the files"
 if [ -n "$errors" ]; then

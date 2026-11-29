@@ -110,7 +110,8 @@ done
 d=$(fixture nvsev complete high "$(finding N1 needs_validation '"high"')")
 run "$d"; expect 2 "SECURITY: INCOMPLETE (invalid: findings[0]: needs_validation carries no severity" "needs_validation severity"
 for mut in 'del(.status)' '.status = "done"' '.threshold = "urgent"' '.scope.kind = "pr"' '.base_sha = null' \
-    '.head_sha = ""' '.files_reviewed = "src/a.js"' '.counts.confirmed = 0' 'del(.counts)' '[.]' '.scope = "x"'; do
+    '.head_sha = ""' '.files_reviewed = "src/a.js"' '.counts.confirmed = 0' 'del(.counts)' '[.]' '.scope = "x"' \
+    '.counts.candidates = 0' '.counts.candidates = 5' 'del(.counts.hardening)' '.counts.hardening = -1'; do
     d=$(fixture rmut complete high "$(finding M1 confirmed '"high"')")
     jq "$mut" "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
     run "$d"; expect 2 "SECURITY: INCOMPLETE (invalid: " "run mutation $mut"
