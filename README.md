@@ -23,12 +23,12 @@ git clone https://github.com/Krab00/junk-drawer.git ~/src/junk-drawer
 ```
 
 `bin/agy-plugin.sh` builds dereferenced native bundles (`.antigravity-plugin/plugin.json`, root `hooks.json`, all
-sixteen skills across both plugins, and all 10 orchestrator roles converted into `agents/*.md` with `inherit` / `pro` /
+seventeen skills across both plugins, and all 10 orchestrator roles converted into `agents/*.md` with `inherit` / `pro` /
 `flash` / `flash_lite` tiers and YAML array `tools: [...]` validated by `agy plugin validate --strict`).
 
 Antigravity CLI notes:
 
-- **All 16 skills** are namespaced as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`, `/junkd:orch`, `/junkd:orch-init`, `/junkd:direction`, `/junkd:tldr`, `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:tools`, `/junkd:explain`, `/junkd:dashboard`, `/junkd:task-draft`) and `/junk-drawer:junk-drawer`.
+- **All 17 skills** are namespaced as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`, `/junkd:orch`, `/junkd:orch-init`, `/junkd:direction`, `/junkd:tldr`, `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:tools`, `/junkd:explain`, `/junkd:dashboard`, `/junkd:task-draft`, `/junkd:deep-research`) and `/junk-drawer:junk-drawer`.
 - **Default `core_output_style: "off"`**: unlike Claude Code, Antigravity CLI leaves Simplified Technical English off by
   default so non-English sessions are never forced into English prose; enable it anytime with
   `junkd-cfg set core_output_style=ste` or `/junkd:junkd`.
@@ -119,7 +119,7 @@ Codex notes:
 handoff, orch, tldr, ctx-limit, ctx-tokens and statusline are part of junkd; every command is `/junkd:<name>`
 (`/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`, `/junkd:orch`, `/junkd:orch-init`, `/junkd:tldr`,
 `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:direction`, `/junkd:tools`, `/junkd:dashboard`,
-`/junkd:explain`, `/junkd:task-draft`). Coming from the separate `handoff`, `orch`, `tldr`,
+`/junkd:explain`, `/junkd:task-draft`, `/junkd:deep-research`). Coming from the separate `handoff`, `orch`, `tldr`,
 `ctx-limit`, `ctx-tokens` or `statusline` plugins: uninstall them and see "Moving from the handoff, orch, tldr,
 ctx-limit, ctx-tokens and statusline plugins" in [`plugins/junkd/README.md`](plugins/junkd/README.md) for the renamed
 commands, settings keys and state files.
@@ -163,7 +163,7 @@ any FAIL. Run it through the Bash tool of a session, so it sees `CLAUDE_CODE_SES
 
 One plugin for handoff, orch, tldr, ctx-limit, ctx-tokens and the status line, and the frame over the marketplace.
 Its skills (`handoff`, `handon`, `ahandoff`, `orch`, `orch-init`, `direction`, `tldr`, `ctx-limit`, `ctx-tokens`, `statusline`,
-`junkd`, `tools`, `explain`, `dashboard`, `task-draft`) run on every host; on Claude Code each is `/junkd:<name>`, and the hooks module adds
+`junkd`, `tools`, `explain`, `dashboard`, `task-draft`, `deep-research`) run on every host; on Claude Code each is `/junkd:<name>`, and the hooks module adds
 the automatic handoff loop, the orch main-loop guard, the panes (the tools pane among them: this session's agents over
 the repo's worktrees, and the tools, MCP servers and skills it used), the live orch dashboard (a local page with the
 task board and the agents' timeline; `bin/orch-status` writes a snapshot of it on the other hosts), the status
@@ -249,7 +249,7 @@ lifecycle hooks, so `tldr` and `ctx-limit` lose their automatic hook behavior an
 them explicitly instead.
 
 ```bash
-npx skills add Krab00/junk-drawer                     # all sixteen skills
+npx skills add Krab00/junk-drawer                     # all seventeen skills
 npx skills add Krab00/junk-drawer --skill orch        # just one
 npx skills add Krab00/junk-drawer --list              # preview, install nothing
 ```
