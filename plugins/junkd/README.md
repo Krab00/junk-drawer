@@ -738,6 +738,7 @@ a different model only when the user asked for it.
 | `verify-coordinator` | opus | the whole verification of one task: builds the verify env, runs the inline checks, audits the shipped tests itself, spawns `ui-reviewer` (and `test-planner` for a `critical: true` task), writes the verdict table |
 | `test-planner` | sonnet | derives the mandatory test matrix from the diff (happy + edge rows with real induction recipes); spawned only for a `critical: true` task or on request |
 | `ui-reviewer` | sonnet | drives the browser (chrome-devtools MCP, agent-browser, playwright MCP, agent-device: first found), a screenshot per UI criterion |
+| `security-auditor` | opus | prototype, not yet spawned by orch: audits a diff, paths or the repo source-to-sink, has each candidate refuted by at most 3 fresh helpers, writes `findings.json` + `run.json`; `bin/security-gate` decides PASS/FAIL/INCOMPLETE |
 
 On Claude Code each is the agent type `junkd:<role>` (`junkd:implementer`, …). The real files live in
 `skills/orch/roles/`; `agents/` at the plugin root is a symlink to them (see the layout note in the repo
@@ -954,6 +955,10 @@ of truth — no separate manifest to drift):
   [t3dotgg/tstack](https://github.com/t3dotgg/tstack) (MIT, Copyright (c) 2026 Theo Browne): one line per new CI,
   review or thread event, exit 0 done, 1 needs action, 2 bad input; state in `~/.local/state/pr-wait/`. Needs
   `python3` and `gh`.
+- `bin/security-gate <out dir> [--threshold <severity>]` — the verdict of a `security-auditor` run: checks the shape
+  of `findings.json` and `run.json`, exit 1 FAIL (a confirmed finding at or above the threshold), 2 INCOMPLETE (a file
+  missing or invalid, or the run incomplete), 0 PASS; `needs_validation` never fails it. Needs `jq`. The role is
+  inspired by [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill) (MIT, Copyright (c) 2025-2026 Cloudflare, Inc.).
 - `bin/orch-sync` — the task-store ⇄ backend bridge.
 
 `bin/` at the plugin root links into `skills/junkd/bin/`, whose entries link to `../../orch/bin/<script>`;
