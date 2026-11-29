@@ -151,7 +151,8 @@ raise them again), every key present:
 (the gate checks both). `counts.hardening` = the number of hardening bullets in the report.
 `files_reviewed` lists partial or grep-only reads with a range note (`src/a.ts (lines 1-200)`).
 `incomplete` whenever a scoped file went unread, the budget cut the review short, or a candidate at
-or above the threshold went unrefuted.
+or above the threshold went unrefuted. `incomplete_reason` is a short cause with no finding detail (no trace,
+scenario or fix): it may be published.
 
 `security-auditor.md` — the human report, short: scope and SHAs, status, a table of confirmed and
 needs_validation findings (id, severity, class, location, one-line title), per confirmed finding the

@@ -267,6 +267,7 @@ rule adds its check in the same branch. The loop never edits the config silently
 | `--rounds R` | Fix-loop cap (default **3**). The final round always brings in a fresh implementer. |
 | `--base <branch>` | Start point instead of the git default branch. |
 | `--deep` | Force the `lead-implementer` contract-freeze + file-disjoint fan-out for a big task. |
+| `--skip <ids\|none>` / `--with <ids>` | The run's stages (`test-audit`, `ui`, `e2e`, `test-plan`, `security`, `direction`, `pr-monitor`; `implement` and `verify` are locked on). Without them Claude Code opens the stage picker pane and other hosts ask once; a skipped stage is a `SKIPPED (user)` row, never a pass. |
 | `--single-pr[=<branch>]` | Ship the whole run as **one** integration branch + **one** draft PR (each task is still independently verified; only the PR tail changes). |
 
 **Autonomous drain:** `/loop /junkd:orch all` runs a fresh cycle each iteration, keying off the final

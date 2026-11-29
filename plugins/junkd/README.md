@@ -25,7 +25,7 @@ One plugin for six tools and the frame over them. Every command is a skill of ju
 
 On Antigravity CLI (`agy`) the same seventeen skills answer as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`,
 `/junkd:orch`, `/junkd:orch-init`, `/junkd:direction`, `/junkd:tldr`, `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:tools`, `/junkd:explain`,
-`/junkd:dashboard`, `/junkd:task-draft`, `/junkd:deep-research`, `/junkd:security-audit`; and `/junk-drawer:junk-drawer` for the catalog), installed as a dereferenced native package via `bin/agy-plugin.sh` with 10 converted
+`/junkd:dashboard`, `/junkd:task-draft`, `/junkd:deep-research`, `/junkd:security-audit`; and `/junk-drawer:junk-drawer` for the catalog), installed as a dereferenced native package via `bin/agy-plugin.sh` with 11 converted
 `agents/*.md` roles, root `hooks.json` (`orch-agy-hook`, `tldr-hook`, `ctx-limit-hook`), `statusline-setup --agy`, the
 detached 24/7 `ahandoff` factory, `core_output_style: "off"` by default, and the Duet UI (`/junkd:junkd` TUI arrow menu +
 `/junkd:junkd web` 6-tab `127.0.0.1` panel with automatic SSH tunnel fallback). On Codex the same skills answer as `$handoff`, `$orch`, `$tldr`, `$ctx-limit`… (the model sees them as `junkd:<name>`), on Kimi
@@ -688,7 +688,9 @@ above is the run's security verdict.
 
 Flags (any mode): `--rounds R` (fix-loop cap, default the `rounds` setting) · `--base <branch>` · `--deep` (fan-out a
 big task via `lead-implementer`) · `--single-pr[=<branch>]` (one integration branch + one draft PR
-for the whole run).
+for the whole run) · `--skip <ids|none>` / `--with <ids>` (the run's stages: `test-audit`, `ui`, `e2e`, `test-plan`,
+`security`, `direction`, `pr-monitor`; without them Claude Code opens the stage picker pane and other hosts ask; a
+skipped stage is a `SKIPPED (user)` row, never a pass).
 
 An `all` or `--single-pr` run whose config declares `specs:` ends with the direction check (see
 [direction](#direction)) before the PR step and the push, and its summary quotes the `DIRECTION:` line. `batch`,

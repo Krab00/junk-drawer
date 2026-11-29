@@ -477,7 +477,7 @@ needs "orch.md Security gate" "$sgate" \
     'A `severity` that is missing or not one of `low`, `medium`, `high` is read as `high`, with the note `security: severity <value> read as high` in the summary.' \
     'so in `/loop /junkd:orch all` each invocation gates the tasks it finished:' \
     '- `--single-pr` in `batch` → `diff <base>...<integration-branch>`, after the single-PR build.' \
-    '- `chain` / `all` (with or without `--single-pr`) → `diff <base>...<last finished branch>`.' \
+    '- `chain` / `all` (with or without `--single-pr`) → `diff <base>...<last finished branch>` (the last `done` one).' \
     "one auditor run whose scope is the list of the done branches' ranges: \`diff <base>...<branch-1> <base>...<branch-2> ...\`." \
     '- a single task (one id, adhoc free text) or a `free` run → `diff <base>...<branch>`, after verify PASS.' \
     '1. `${CLAUDE_PLUGIN_ROOT}/bin/security-checkpoint init` → prints the run dir `.orch/security/runs/<UTC timestamp>-<short sha>/`; `.orch/security/.gitignore` keeps `runs/` out of git.' \
@@ -487,7 +487,8 @@ needs "orch.md Security gate" "$sgate" \
     '4. The gate never moves the audit checkpoint: `.orch/security/checkpoint.json` belongs to `/junkd:security-audit` alone; never run `security-checkpoint set` here.' \
     "- **PASS** → each covered task's verification section gets the line \`security: PASS\` plus the gate's counts" \
     'Each finding goes to the task whose branch changed one of its files (several → the last of them in run order); a finding no task changed goes to the last task this invocation finished' \
-    'the same implementer while it is alive and under `implementer_ctx_k` (§0), else a fresh one, gets only its findings: their ids and the absolute run dir, where it reads each full finding (trace, scenario, fix);' \
+    'the same implementer while it is alive and under `implementer_ctx_k` (§0), else a fresh one, gets only its findings: their ids and the absolute run dir, where it reads each full finding (trace, scenario, fix).' \
+    'Its brief says: never copy a trace, scenario or fix into a commit message, code comment, PR or report; name a finding only by id, severity, class and file;' \
     '- then a FRESH `verify-coordinator` re-verifies the task on all its criteria' \
     '- then the gate runs again on the affected scope:' \
     "Security fix rounds count against the task's remaining rounds R, with at least one allowed. Still failing → \`orch-state set <id> blocked\` with the reason \`security\`" \
@@ -500,7 +501,7 @@ needs "orch.md §6 (security)" "$(flat "$(section "$orch_md" '^### 6[.] ' '^## D
     '- **Security gate, end of run (all modes):** when `.orch/config.md` declares `capabilities.security` and the `security` stage is on (§0a), run the **Security gate** after every task of this invocation is resolved, after the single-PR build and before the push.' \
     'run the **Security gate** over the tasks finished so far, stop early'
 needs "orch.md §7 (security)" "$(flat "$(section "$orch_md" '^## 7[.] ' '^```')")" \
-    'Print one `SECURITY:` line above the `BACKLOG:` line too, from the last **Security gate** run of this invocation:' \
+    'Print one `SECURITY:` line above the `BACKLOG:` line too, over every **Security gate** run of this invocation (PASS only when every covered task ended PASS; FAIL lists every task blocked with the reason `security`):' \
     '`SECURITY: INCOMPLETE <reason> — <n> task(s) not verified`; or `SECURITY: SKIPPED (user)`.' \
     'Without `capabilities.security` the line is `SECURITY: not run — capabilities.security not declared`'
 needs "orch.md §4" "$s4" \
@@ -598,7 +599,7 @@ needs "orch.md §0a" "$s0a" \
     '`verify` — the `verify-coordinator`'"'"'s criteria check; it gates `done`. Always on: shown, never toggled.' \
     'Flags (any mode): `--skip a,b` turns stages off, `--with a,b` turns them on; `--skip none` means "asked, nothing skipped".' \
     'An unknown id, `implement` or `verify` in `--skip`, an id in both lists, or a stage this run does not have in `--with` → stop and tell the user which id and why, with the valid ids; never ignore it.' \
-    'The args carry `--skip` or `--with`, or the run is unattended (`/loop`, `--unattended`, a worker the agy `ahandoff-run` supervisor drives) → do not ask: use the flags, else the defaults.' \
+    'The args carry `--skip` or `--with`, or the run is unattended (`/loop`, `--unattended`, a worker the agy `ahandoff-run` supervisor drives, `JUNKD_FACTORY_WORKER=1` in its env) → do not ask: use the flags, else the defaults.' \
     'Otherwise ask, and **STOP until the user answers**.' \
     'AskUserQuestion with `multiSelect` questions of at most 4 options each' \
     'print the stages as a numbered list, the defaults marked `[x]` / `[ ]`' \
@@ -689,6 +690,27 @@ needs "verify-coordinator inputs (free)" "$(flat "$(section "$vc_md" '^## Inputs
     'for a `free` run it is the plan file `.orch/runs/<id>.md`, evidence in `.orch/runs/<id>.evidence/`.'
 needs "handoff SKILL.md (free)" "$(cat "$plugin/skills/handoff/SKILL.md")" \
     'When an orch run is in flight, include its plan file path (`.orch/runs/<id>.md` for a `free` run) and the exact resume command orch prints (`/junkd:orch free <id>`'
+
+# ---------------------------------------------------------------- review r1: settled stages, resume, free-run state
+needs "orch.md §0a (r1)" "$s0a" \
+    '`--skip` of a stage this run does not have (`security` without `capabilities.security`, `direction` outside `all` / `--single-pr`, any stage a `free` run lacks) → go on without it and print `stage <id>: not in this run` in §7.'
+needs "orch.md §4 (r1)" "$(flat "$(section "$orch_md" '^### 4[.] ' '^### 5[.] ')")" \
+    '`ui_review` value the `ui` stage settled (§0a)' '**`web` declared and the `ui` stage on (§0a)**'
+needs "orch.md §5 (r1)" "$(flat "$(section "$orch_md" '^### 5[.] ' '^### 6[.] ')")" \
+    "A \`done\` task's reap also waits until the **Security gate** has passed it, when that gate runs"
+needs "orch.md §6 (r1)" "$(flat "$(section "$orch_md" '^### 6[.] ' '^## Deep mode')")" \
+    'Every resume command you print ends with the run'"'"'s settled stages, `--skip <ids|none>` [`--with <ids>`] (§0a), so the next run does not ask again.'
+needs "orch.md Free mode (r1)" "$(flat "$(section "$orch_md" '^## Free mode' '^## 7[.] ')")" \
+    'the plan'"'"'s status stays `in_progress` until **End** sets `done` / `blocked` through `orch-state --run set`' \
+    'with a fresh agent spawned as §3 spawns it (its own worktree on that branch; never `orch-worktree add`, which is the verify env'"'"'s and detaches)' \
+    '- security: <run dir> <finding ids> | -' \
+    'Never paste tracker text raw into a command: the PR and comment bodies go through a file (`--body-file`)' \
+    'and the §7 `SECURITY:` line (counts only)' \
+    '`comment` → post only when the item has no outcome comment of this run yet.'
+needs "orch.md Security gate (r1)" "$(flat "$(section "$orch_md" '^## Security gate' '^## Free mode')")" \
+    'each later branch the merge changed gets a fresh `verify-coordinator` before it stays `done`' \
+    'With the `pr-monitor` stage on, start `pr-wait` again on each PR the fix pushed to.' \
+    'Each `needs_validation` finding (it hinges on a fact the source cannot show) is listed with id, class and files among §7'"'"'s PM-REVIEW items.'
 
 # ---------------------------------------------------------------- bin scripts (AC4, AC5)
 for s in orch-state orch-sync orch-worktree; do bash -n "$plugin/bin/$s" || fail "bash -n $s"; done

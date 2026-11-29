@@ -45,6 +45,7 @@ Read `./commands/orch.md` from this skill directory completely before acting. Tr
 - Current Codex defaults allow the root to spawn direct children. For deep mode, keep the root as the fan-out owner unless `agents.max_depth >= 2` is explicitly configured; do not assume a lead child can create grandchildren.
 - Give each agent a concrete worktree path, branch, acceptance criteria, config-derived commands, evidence destination, and return format.
 - Wait for all agents required by the selected mode, consume their summaries, and keep raw logs inside their threads.
+- The `security-auditor` spawns refuter helpers. Unless `agents.max_depth >= 2` it cannot, so a candidate at or above the threshold stays unrefuted and the Security gate reports INCOMPLETE (never a pass); say so when the config declares `security`.
 
 ## Kimi Code delegation rules
 
@@ -57,7 +58,7 @@ Read `./commands/orch.md` from this skill directory completely before acting. Tr
 ## OpenCode delegation rules
 
 - Subagents = the `task` tool. orch's roles are not registered as OpenCode agents: read the matching `./roles/<role>.md` and include its full task-relevant instructions in each task prompt (spawn the default/general subagent unless the user configured dedicated ones).
-- Keep the root as the fan-out owner in every mode, deep included — do not assume a subagent can spawn grandchildren.
+- Keep the root as the fan-out owner in every mode, deep included — do not assume a subagent can spawn grandchildren. So the `security-auditor` cannot spawn its refuter helpers: a candidate at or above the threshold stays unrefuted and the Security gate reports INCOMPLETE (never a pass).
 - Parallelize by issuing multiple `task` calls in one message, only when the implementers' expected files do not overlap; one `verify-coordinator` task per implemented task, independent from implementation.
 - Browser-based UI verification (`ui-reviewer`) needs a browser tool (e.g. Playwright MCP); if none is available, state the gap and gate on the remaining checks — never fabricate screenshots.
 - `/loop /junkd:orch all` has no native equivalent: resume manually with the spec's `BACKLOG:` resume line; on `BACKLOG: WAITING`, answer the named questions.md first.

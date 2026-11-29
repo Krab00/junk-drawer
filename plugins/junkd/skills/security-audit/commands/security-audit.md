@@ -30,7 +30,7 @@ one line when `git status --porcelain` shows any outside `.orch/`.
 - `last`: run `<bin>/security-checkpoint resolve [--from <ref>]`.
   - exit 3 (no checkpoint, no `--from`): do not guess a range. Stop and offer the two ways on:
     `full`, or `last --from <ref>`.
-  - exit 4, or exit 6 (the checkpoint is rejected: a malformed sha or date, a future date, or a date before its own
+  - exit 2 (the checkpoint is not valid JSON or lacks a key), exit 4, or exit 6 (the checkpoint is rejected: a malformed sha or date, a future date, or a date before its own
     commit; anyone who can commit can edit the file): print its message and stop the same way.
   - exit 0: line 1 is `<sha> <how>`. Say which start was used: the checkpoint, `--from`, `merge-base` (the
     checkpoint's commit is still here but off this history: where the two meet), or (`fallback:<branch>`)
@@ -117,4 +117,4 @@ Short, in this order:
 5. The checkpoint: moved to `<short sha>` (commit `.orch/security/checkpoint.json`), or not moved and why.
 6. Every `confirmed` finding at or above the threshold: id, severity, title, `file:line`.
 
-`needs_validation` findings at or above the threshold get one line each after them. Nothing else.
+Every `needs_validation` finding (its severity is null) gets one line after them. Nothing else.
