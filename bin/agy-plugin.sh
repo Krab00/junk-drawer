@@ -301,7 +301,7 @@ def build_junkd(stage_pkg: pathlib.Path) -> None:
         "description": (
             "One plugin for /junkd:* skills (handoff, handon, ahandoff, orch, orch-init, "
             "direction, tldr, ctx-limit, ctx-tokens, statusline, explain, dashboard, tools, "
-            "task-draft, and /junkd:junkd) on Antigravity CLI (agy)."
+            "task-draft, deep-research, and /junkd:junkd) on Antigravity CLI (agy)."
         ),
         "author": claude_manifest.get("author", {"name": "Krab00"}),
         "license": "MIT",

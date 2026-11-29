@@ -19,11 +19,12 @@ One plugin for six tools and the frame over them. Every command is a skill of ju
 | `/junkd:tools [agents \| tools \| mcp \| skills]` | Open or close the tools pane: this session's agents over the repo's worktrees, and the tools, MCP servers and skills it used (Claude Code only) |
 | `/junkd:task-draft <id> [input] [--unattended]` | Turn a task into a reviewed EGM spec (the `egm` plugin) and an orch task file; with `egm_models` on, first check that the lowest class of the model registry understands it; off until `egm_enabled` (Claude Code) ([egm](#egm)) |
 | `/junkd:explain <topic>` | Explain a topic from the repo in the format that fits: a slider page for parameters, a Mermaid diagram for structure or flow, STE text otherwise |
+| `/junkd:deep-research <question>` | Research a broad question with parallel research sub-agents, check the key facts against primary sources, and write one cited report (`.orch/research/` when the repo has `.orch/`, else in the reply) |
 | `/junkd:junkd` (`/junkd` where the host resolves it) | Open or close the junkd set of panes (Claude Code only) |
 
-On Antigravity CLI (`agy`) the same fifteen skills answer as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`,
+On Antigravity CLI (`agy`) the same sixteen skills answer as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`,
 `/junkd:orch`, `/junkd:orch-init`, `/junkd:direction`, `/junkd:tldr`, `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:tools`, `/junkd:explain`,
-`/junkd:dashboard`, `/junkd:task-draft`; and `/junk-drawer:junk-drawer` for the catalog), installed as a dereferenced native package via `bin/agy-plugin.sh` with 10 converted
+`/junkd:dashboard`, `/junkd:task-draft`, `/junkd:deep-research`; and `/junk-drawer:junk-drawer` for the catalog), installed as a dereferenced native package via `bin/agy-plugin.sh` with 10 converted
 `agents/*.md` roles, root `hooks.json` (`orch-agy-hook`, `tldr-hook`, `ctx-limit-hook`), `statusline-setup --agy`, the
 detached 24/7 `ahandoff` factory, `core_output_style: "off"` by default, and the Duet UI (`/junkd:junkd` TUI arrow menu +
 `/junkd:junkd web` 6-tab `127.0.0.1` panel with automatic SSH tunnel fallback). On Codex the same skills answer as `$handoff`, `$orch`, `$tldr`, `$ctx-limit`… (the model sees them as `junkd:<name>`), on Kimi
@@ -1335,6 +1336,23 @@ when the Artifact tool exists, the page is also published as an Artifact; the ot
 at the path. Hosts: Claude Code (`/junkd:explain`), Codex (`$explain`), Kimi Code (`/skill:explain`) and OpenCode
 (`/explain`).
 
+## deep-research
+
+`/junkd:deep-research <question>` researches a broad question on the web. It is Markdown only: no hook, no setting,
+no pane. The model acts as the lead researcher: it splits a broad question into 3 to 5 tracks that do not overlap (a
+narrow one gets a direct answer or at most 2 tracks), gives each track to a research sub-agent with its own angle, time
+frame, source scope and a budget of 8 to 12 searches, and writes one report. The sub-agents check claims against
+primary sources and return exact quotes with URLs; on an empty budget they return what they verified plus the open
+gaps. The lead allows at most one follow-up pass, and a fresh check of the numbers only for a high-stakes report.
+
+The report opens with a two-sentence summary, cites inline with clickable links and ends with `## Unresolved`. It goes
+to `.orch/research/<slug>.md` when the repo has `.orch/` (never overwritten: `-2`, `-3`…), else into the reply. On
+Claude Code each track is an `Agent` call with `model: sonnet` (`WebSearch`, `WebFetch`); on Antigravity CLI an
+`invoke_subagent` of type `research` (`browser` for full or logged-in pages); a host with no sub-agents runs the tracks
+one after the other. Hosts: Claude Code (`/junkd:deep-research`), Codex (`$deep-research`), Kimi Code
+(`/skill:deep-research`) and OpenCode (`/deep-research`). The workflow is inspired by the deep-research skill of
+google-gemini/demolab (Apache-2.0).
+
 ## dashboard
 
 The orch run as a local web page: the task board (todo, in progress, verify, done; blocked under todo) with each
@@ -1851,7 +1869,7 @@ test.
 - `skills/orch/dashboard/` — the dashboard page (`orch-dashboard.html`), its timeline scale (`scale.js`) and the
   demo data with the data contract (`status.sample.js`); `skills/orch/bin/orch-status` its shell writer.
 - `skills/<name>/SKILL.md` — one per command (`junkd`, `handoff`, `handon`, `ahandoff`, `orch`, `orch-init`,
-  `tldr`, `ctx-limit`, `ctx-tokens`, `statusline`, `tools`, `explain`, `dashboard`, `direction`, `task-draft`); the real helpers live inside their skill (`skills/handoff/bin`, `skills/task-draft/bin`,
+  `tldr`, `ctx-limit`, `ctx-tokens`, `statusline`, `tools`, `explain`, `dashboard`, `direction`, `task-draft`, `deep-research`); the real helpers live inside their skill (`skills/handoff/bin`, `skills/task-draft/bin`,
   `skills/orch/bin` (with `orch-watch`), `skills/orch/scripts`, `skills/orch/roles`, `skills/tldr/bin`, `skills/ctx-limit/bin`
   (`ctx-limit`, `ctx-limit-hook`), `skills/ctx-tokens/bin`, `skills/statusline/bin` (`statusline.sh`,
   `statusline-setup`), `skills/junkd/scripts/setup.sh`, `skills/junkd/scripts/cache-check.sh`). `host-lib` has a
