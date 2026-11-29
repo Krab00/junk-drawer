@@ -7,6 +7,7 @@ import type { OrchSchemaEntry } from './orch-lib'
 import { ORCH_RANGE, SCHEMA, type OrchValues } from './orch-lib'
 import { DASH_RANGE, isDashField } from './orch-lib'
 import { CLAMPED } from './orch-lib'
+import type { StageId, StageRow } from './orch-stages'
 
 export type Els = Pick<ElementTable<'terminal'>, 'Box' | 'Text' | 'Button' | 'Input'>
 export type OrchActs = { close(): void; set(key: OrchField, value: unknown): void; refuse(text: string): void; focus(key: string): void } & DashActs
@@ -154,6 +155,45 @@ export const keyed = (): OrchSchemaEntry[] => SCHEMA.filter(s => s.options === u
 export const hotkeyOf = (key: OrchField): string | undefined => {
   const i = keyed().findIndex(s => s.key === key)
   return i < 0 ? undefined : LETTERS[i]
+}
+
+// The stage picker of a /junkd:orch run (orch-stages.ts): one row per stage as `[x]`/`[ ]`, a letter flips a row,
+// the locked rows drawn dim; orch.tsx keeps the ring on `run ▸`, so enter (or r) runs; q or esc cancels.
+export type StageActs = { flip(id: StageId): void; run(): void; cancel(): void }
+export function stagesView(els: Els, props: RenderInput<'Pane'>['props'], args: string, rows: readonly StageRow[], act: StageActs) {
+  const { Box, Text, Button } = els
+  const c: Draw = { ui: els }
+  const free = rows.filter(r => !r.locked)
+  const box = (on: boolean) => (on ? '[x]' : '[ ]')
+  const last = LETTERS[Math.max(0, free.length - 1)]!
+  const W = Math.max(...rows.map(r => r.id.length))
+  return (
+    <Box flexDirection="column" paddingRight={EDGE} minHeight={props.placement === 'dock' ? props.scroll?.bodyRows : undefined}>
+      <Title c={c} text="Stages" sub={`/junkd:orch ${args.trim()}`.trim()} />
+      <Rule c={c} />
+      <Box flexDirection="column" marginTop={1}>
+        {rows.map(r => {
+          const i = free.indexOf(r)
+          return (
+            <Box key={`stage-row:${r.id}`} flexDirection="row" columnGap={2}>
+              {r.locked ? (
+                <Text dimColor>{`   ${box(true)} ${r.id.padEnd(W)}`}</Text>
+              ) : (
+                <Button key={`stage:${r.id}`} plain hotkey={LETTERS[i]} label={`${box(r.on)} ${r.id.padEnd(W)}`} onPress={() => act.flip(r.id)} />
+              )}
+              <Text color={P.secondary}>{r.locked ? `locked · ${r.hint}` : `${r.hint}${r.on === r.def ? '' : ` · default ${r.def ? 'on' : 'off'}`}`}</Text>
+            </Box>
+          )
+        })}
+      </Box>
+      <Box flexDirection="row" columnGap={2} marginTop={1}>
+        <Button key="stages:run" hotkey="r" label="run ▸" onPress={act.run} />
+        <Button key="stages:cancel" plain hotkey="q" label="cancel" dimColor onPress={act.cancel} />
+      </Box>
+      <Rule c={c} />
+      <Text color={P.secondary}>{`a-${last} flip · enter or r run · q or esc cancel`}</Text>
+    </Box>
+  )
 }
 
 export function orchView(els: Els, props: RenderInput<'Pane'>['props'], values: OrchValues, note: string, act: OrchActs) {

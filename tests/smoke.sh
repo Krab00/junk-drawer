@@ -156,7 +156,7 @@ done
 
 # Every command is a skill of junkd's (/junkd:<name>); no plugin-root commands/ (it would add /junkd:init and a
 # second /junkd:orch from skills/orch/commands).
-for skill in junkd tldr handoff handon ahandoff orch orch-init ctx-limit ctx-tokens statusline tools explain dashboard direction task-draft; do
+for skill in junkd tldr handoff handon ahandoff orch orch-init ctx-limit ctx-tokens statusline tools explain dashboard direction task-draft deep-research security-audit; do
     [ "$(awk -F': *' '$1 == "name" { print $2; exit }' "$junkd/skills/$skill/SKILL.md")" = "$skill" ] ||
         { echo "junkd: skills/$skill/SKILL.md is missing or not named $skill"; exit 1; }
 done
@@ -285,12 +285,15 @@ in_section "$orch_md" '### 6. Iterate' '`batch`, `chain` and single-task runs do
     { echo "junkd: orch.md §6 does not keep batch/chain/single runs out of the direction check"; exit 1; }
 in_section "$orch_md" '## 7. Final summary' 'When §6 ran the direction check, quote its `DIRECTION:` line verbatim in the summary, above the `BACKLOG:` line.' ||
     { echo "junkd: orch.md §7 does not quote the DIRECTION: line"; exit 1; }
-# §6: the direction bullet comes before the single-PR bullet and the push.
+# §6: the direction bullet comes before the single-PR bullet, then the security gate, then the push.
 dir_line=$(rg -n -m1 -F -e '- **Direction check, `all` or `--single-pr` only' "$orch_md" | cut -d: -f1)
 pr_line=$(rg -n -m1 -F -e '- **`--single-pr` only, end of run:**' "$orch_md" | cut -d: -f1)
+sec_line=$(rg -n -m1 -F -e '- **Security gate, end of run (all modes):**' "$orch_md" | cut -d: -f1)
 push_line=$(rg -n -m1 -F -e '- **End of run (all modes):** `orch-sync push`' "$orch_md" | cut -d: -f1)
 [ -n "$dir_line" ] && [ -n "$pr_line" ] && [ -n "$push_line" ] && [ "$dir_line" -lt "$pr_line" ] && [ "$pr_line" -lt "$push_line" ] ||
     { echo "junkd: orch.md §6 does not run the direction check before the PR step and the push"; exit 1; }
+[ -n "$sec_line" ] && [ "$pr_line" -lt "$sec_line" ] && [ "$sec_line" -lt "$push_line" ] ||
+    { echo "junkd: orch.md §6 does not run the security gate after the single-PR build and before the push"; exit 1; }
 rg -qF '/junkd:direction scores the code against the spec files the config names' "$junkd_manifest" || { echo "junkd: the Claude manifest does not name /junkd:direction"; exit 1; }
 for f in .kimi-plugin/plugin.json .codex-plugin/plugin.json; do
     rg -qF 'score the code against the spec files,' "$junkd/$f" || { echo "junkd: $f does not name the direction check"; exit 1; }
@@ -303,7 +306,7 @@ done
 in_section "$junkd/README.md" '## direction' 'line of the reply is `DIRECTION: <met>/<total> MET — <n> decisions in <path>`.' ||
     { echo "junkd: README's direction section lacks the DIRECTION: line"; exit 1; }
 rg -qF '### The direction check: the sum of the tasks against the specs' "$junkd/docs/orch-guide.md" || { echo "junkd: docs/orch-guide.md lacks the direction check"; exit 1; }
-rg -qF 'all sixteen skills' "$root/README.md" || { echo "junkd: README.md does not count sixteen skills"; exit 1; }
+rg -qF 'all eighteen skills' "$root/README.md" || { echo "junkd: README.md does not count eighteen skills"; exit 1; }
 
 # $.junkd.schema() is a mirror of the manifest's userConfig (a hooks module cannot import JSON): every row's key,
 # type, title and default appear together on one SCHEMA line of settings.ts, a choice row's options too, the group
@@ -471,9 +474,22 @@ for r in task-egm task-elephant task-judge task-goldfish; do
     cmp -s "$junkd/skills/orch/roles/$r.md" "$junkd/skills/task-draft/roles/$r.md" ||
         { echo "junkd: skills/task-draft/roles/$r.md differs from skills/orch/roles/$r.md"; exit 1; }
 done
+# security-audit ships real, byte-identical copies of the orch security-auditor role and of security-gate for the hosts
+# that read ./roles/ and ./bin/ inside the skill.
+for copy in roles/security-auditor.md bin/security-gate; do
+    [ -f "$junkd/skills/security-audit/$copy" ] && [ ! -L "$junkd/skills/security-audit/$copy" ] &&
+        cmp -s "$junkd/skills/orch/$copy" "$junkd/skills/security-audit/$copy" ||
+        { echo "junkd: skills/security-audit/$copy is not a real copy of skills/orch/$copy"; exit 1; }
+done
+[ -x "$junkd/skills/security-audit/bin/security-gate" ] || { echo "junkd: skills/security-audit/bin/security-gate is not executable"; exit 1; }
+# orch's end-of-run security gate runs security-checkpoint init from its own ./bin on those hosts: a real copy too.
+[ -f "$junkd/skills/orch/bin/security-checkpoint" ] && [ ! -L "$junkd/skills/orch/bin/security-checkpoint" ] &&
+    [ -x "$junkd/skills/orch/bin/security-checkpoint" ] &&
+    cmp -s "$junkd/skills/security-audit/bin/security-checkpoint" "$junkd/skills/orch/bin/security-checkpoint" ||
+    { echo "junkd: skills/orch/bin/security-checkpoint is not a real, executable copy of skills/security-audit/bin/security-checkpoint"; exit 1; }
 # The helpers of ctx-limit, ctx-tokens and statusline: real executables in their skill, reached from the plugin root
 # through bin -> skills/junkd/bin -> ../../<skill>/bin (the hooks and /junkd's module call them there).
-for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi task-draft:harness-agy orch:orch-agy-hook tools:junkd-tools ahandoff:ahandoff-run ahandoff:ahandoff-ctl; do
+for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi task-draft:harness-agy orch:orch-agy-hook tools:junkd-tools ahandoff:ahandoff-run ahandoff:ahandoff-ctl security-audit:security-checkpoint; do
     skill=${pair%%:*} name=${pair#*:}
     real="$junkd/skills/$skill/bin/$name"
     [ -f "$real" ] && [ ! -L "$real" ] && [ -x "$real" ] || { echo "junkd: skills/$skill/bin/$name is not a real executable"; exit 1; }
@@ -565,10 +581,10 @@ for skill in "$root"/plugins/*/skills/*/; do
     cp -RL "$skill" "$installed/$(basename "$skill")"
 done
 
-# Sixteen skills: junk-drawer's one and junkd's fifteen (junkd, tldr, handoff, handon, ahandoff, orch, orch-init,
-# ctx-limit, ctx-tokens, statusline, tools, explain, dashboard, direction, task-draft). skills/junkd also holds the real home of the plugin-root bin/
+# Eighteen skills: junk-drawer's one and junkd's seventeen (junkd, tldr, handoff, handon, ahandoff, orch, orch-init,
+# ctx-limit, ctx-tokens, statusline, tools, explain, dashboard, direction, task-draft, deep-research, security-audit). skills/junkd also holds the real home of the plugin-root bin/
 # and scripts/ links, as the layout invariant above asks.
-[ "$(ls -1 "$installed" | wc -l | tr -d ' ')" = 16 ] || { echo "the skills-only install holds $(ls -1 "$installed" | wc -l | tr -d ' ') skills, expected 16"; exit 1; }
+[ "$(ls -1 "$installed" | wc -l | tr -d ' ')" = 18 ] || { echo "the skills-only install holds $(ls -1 "$installed" | wc -l | tr -d ' ') skills, expected 18"; exit 1; }
 for f in SKILL.md commands/direction.md agents/openai.yaml; do
     [ -f "$installed/direction/$f" ] || { echo "the skills-only install of direction lacks $f"; exit 1; }
 done
@@ -580,8 +596,8 @@ for skill_md in "$installed"/*/SKILL.md; do
     if rg -q '\.\./' "$skill_md"; then
         echo "escapes skill dir with ../ : $skill_md"; exit 1
     fi
-    # explain runs no helper (its text only tells the model how to answer), so it has no ./bin to resolve.
-    case "$(basename "$skill_dir")" in explain) continue ;; esac
+    # explain and deep-research run no helper (their text only tells the model how to answer), so they have no ./bin to resolve.
+    case "$(basename "$skill_dir")" in explain|deep-research) continue ;; esac
     # Every skill-local path it does reference must exist after the copy. No look-around
     # here -- ripgrep's default engine rejects it and would exit 2, silently checking
     # nothing. A `../../bin/x` would also match this pattern, but the ../ check above
@@ -625,7 +641,7 @@ cmp -s "$installed/handon/bin/handoff-load" "$installed/handoff/bin/handoff-load
     { echo "handon/bin/handoff-load differs from handoff/bin/handoff-load"; exit 1; }
 
 # Every host map names all four hosts; handoff tells the resume command of each; tldr says OpenCode has no hook.
-for skill in handoff tldr orch orch-init ctx-limit ctx-tokens statusline tools explain dashboard direction task-draft; do
+for skill in handoff tldr orch orch-init ctx-limit ctx-tokens statusline tools explain dashboard direction task-draft deep-research security-audit; do
     for host in 'Claude Code' 'Codex' 'Kimi Code' 'OpenCode'; do
         rg -qF "$host" "$root/plugins/junkd/skills/$skill/SKILL.md" || { echo "junkd: skills/$skill/SKILL.md does not name $host"; exit 1; }
     done
@@ -636,8 +652,8 @@ done
 rg -qF 'OpenCode has no hook' "$root/plugins/junkd/skills/tldr/SKILL.md" || { echo "junkd: tldr/SKILL.md does not say OpenCode has no hook"; exit 1; }
 
 # The Kimi model followed whichever host line came first: handon, junkd, ahandoff, ctx-limit, ctx-tokens, tools,
-# explain (in its slider-page route), dashboard and direction put the non-Claude line before the Claude Code one.
-for skill in handon junkd ahandoff ctx-limit ctx-tokens tools explain dashboard direction; do
+# explain (in its slider-page route), dashboard, direction, deep-research and security-audit put the non-Claude line before the Claude Code one.
+for skill in handon junkd ahandoff ctx-limit ctx-tokens tools explain dashboard direction deep-research security-audit; do
     md="$root/plugins/junkd/skills/$skill/SKILL.md"
     other=$(rg -n -m1 '^- Codex, Kimi Code, OpenCode or any other host' "$md" | cut -d: -f1)
     claude_line=$(rg -n -m1 '^- Claude Code' "$md" | cut -d: -f1)

@@ -174,8 +174,8 @@ assert tot["cache_read_tokens"] == 46000, tot
 assert tot["output_tokens"] == 1700, tot
 assert abs(tot["cache_hit_pct"] - 76.7) < 0.2, tot
 
-assert len(data["skills"]) == 16, len(data["skills"])
-assert len(data["agents_catalog"]) == 10, len(data["agents_catalog"])
+assert len(data["skills"]) == 18, len(data["skills"])
+assert len(data["agents_catalog"]) == 11, len(data["agents_catalog"])
 assert data["mcp"] == [{"server": "github", "calls": 1}], data["mcp"]
 PY
 
@@ -247,7 +247,7 @@ st, state_raw, _ = req("/api/state")
 assert st == 200, state_raw
 state = json.loads(state_raw)
 assert state["ok"] is True
-assert state["version"] == "0.14.0", f"expected version 0.14.0, got {state['version']}"
+assert state["version"] == "0.15.0", f"expected version 0.15.0, got {state['version']}"
 csrf = state["csrf_token"]
 assert len(csrf) == 32
 assert state["settings"]["core_output_style"] == "off"
@@ -525,12 +525,12 @@ import json, sys
 
 data = json.loads(sys.argv[1])
 skills = data["skills"]
-assert len(skills) == 16, len(skills)
+assert len(skills) == 18, len(skills)
 names = {s["name"] for s in skills}
 assert "junkd:orch" in names, names
 assert "junkd:junkd" in names, names
 assert "junk-drawer:junk-drawer" in names, names
-assert len(data["agents_catalog"]) == 10, len(data["agents_catalog"])
+assert len(data["agents_catalog"]) == 11, len(data["agents_catalog"])
 PY
 
 inst_tools_txt=$("${noh[@]}" AGY_PLUGINS_DIR="$agy_inst" ANTIGRAVITY_CONVERSATION_ID="$root_sid" "$inst_tools" --cwd "$repo" skills)
@@ -559,7 +559,7 @@ inst_api_tools=$(python3 -c "import urllib.request; opener = urllib.request.buil
     fail "installed junkd-web /api/tools GET failed"
 wait "$srv_pid" || fail "installed junkd-web --once exited non-zero"
 srv_pid=""
-jq -e '.ok == true and (.tools.skills | length == 16) and (.tools.agents_catalog | length == 10)' <<<"$inst_api_tools" >/dev/null ||
+jq -e '.ok == true and (.tools.skills | length == 18) and (.tools.agents_catalog | length == 11)' <<<"$inst_api_tools" >/dev/null ||
     fail "installed junkd-web /api/tools unexpected: $inst_api_tools"
 
 # Installed ahandoff-ctl web resolves skills/junkd:junkd/bin/junkd-web

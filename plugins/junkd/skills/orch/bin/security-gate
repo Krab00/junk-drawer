@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# security-gate — the pass/fail of a security-auditor run (roles/security-auditor.md); the model never decides it.
+# Inspired by cloudflare/security-audit-skill (MIT, Copyright (c) 2025-2026 Cloudflare, Inc.); no text copied.
+# Deps: bash + jq.
+#   security-gate <out dir> [--threshold informational|low|medium|high|critical]
+#       Reads <out dir>/findings.json and <out dir>/run.json, checks their shape (required keys, enums, counts that
+#       match the findings: one per verdict, candidates = their sum, hardening a number), then prints ONE line and exits:
+#         SECURITY: FAIL ...        exit 1  a `confirmed` finding at or above the threshold
+#         SECURITY: INCOMPLETE ...  exit 2  a file missing or invalid, or run.json status is not complete
+#         SECURITY: PASS ...        exit 0  otherwise
+#       A FAIL wins over an incomplete run (a confirmed finding stays true); an invalid file never reaches FAIL.
+#       `needs_validation` and `rejected` never fail the gate; they are counted. --threshold overrides run.json's
+#       (the caller's config is the authority; run.json carries what the auditor was told).
+set -euo pipefail
+
+usage(){ echo "usage: security-gate <out dir> [--threshold informational|low|medium|high|critical]" >&2; exit 2; }
+dir="" thr=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --threshold) [ $# -ge 2 ] || usage; thr="$2"; shift 2 ;;
+    -*) usage ;;
+    *) [ -z "$dir" ] || usage; dir="$1"; shift ;;
+  esac
+done
+[ -n "$dir" ] || usage
+command -v jq >/dev/null || { echo "SECURITY: INCOMPLETE (jq is needed) dir=$dir"; exit 2; }
+
+incomplete(){ echo "SECURITY: INCOMPLETE ($1) dir=$dir"; exit 2; }
+f="$dir/findings.json" r="$dir/run.json"
+[ -f "$f" ] || incomplete "findings.json missing"
+[ -f "$r" ] || incomplete "run.json missing"
+jq empty "$f" 2>/dev/null || incomplete "findings.json is not JSON"
+jq empty "$r" 2>/dev/null || incomplete "run.json is not JSON"
+[ "$(jq -s length "$f")" -le 1 ] || incomplete "findings.json holds more than one JSON value"
+[ "$(jq -s length "$r")" -le 1 ] || incomplete "run.json holds more than one JSON value"
+case "$thr" in ""|informational|low|medium|high|critical) ;; *) incomplete "bad --threshold $thr" ;; esac
+
+# One error per line; none = the shape holds.
+errors=$(jq -rn --slurpfile F "$f" --slurpfile R "$r" '
+  def sev: ["informational","low","medium","high","critical"];
+  def str: type == "string";
+  def nestr: type == "string" and length > 0;
+  def keys_missing($want): . as $o | $want | map(. as $k | select(($o | has($k)) | not));
+  ($F[0]) as $fs | ($R[0]) as $run |
+  (if ($fs | type) != "array" then ["findings.json: not an array"] else
+    ($fs | to_entries | map(.key as $i | .value as $x | ("findings[\($i)]") as $p |
+      if ($x | type) != "object" then ["\($p): not an object"] else
+        ($x | keys_missing(["id","title","verdict","severity","confidence","class","locations","trace",
+          "exploit_scenario","existing_controls","fix","refuter_note"]) | map("\($p): missing \(.)")) +
+        (if ($x.id | nestr) and ($x.title | nestr) then [] else ["\($p): id and title must be non-empty strings"] end) +
+        (if ($x.verdict | IN("confirmed","needs_validation","rejected")) then [] else ["\($p): bad verdict \($x.verdict)"] end) +
+        (if $x.verdict == "confirmed" then
+           (if ($x.severity | IN(sev[])) then [] else ["\($p): confirmed needs a severity in \(sev | join("|"))"] end)
+         elif $x.severity != null then ["\($p): \($x.verdict) carries no severity (null)"] else [] end) +
+        (if ($x.confidence | IN("low","medium","high")) then [] else ["\($p): bad confidence \($x.confidence)"] end) +
+        (if ($x.class | IN("injection","file","auth","secrets","deserialization","ssrf","logic","llm-trust",
+            "supply-chain","other")) then [] else ["\($p): bad class \($x.class)"] end) +
+        (if ($x.locations | type) == "array" and ($x.locations | length) > 0 and
+            ($x.locations | all(type == "object" and (.file | nestr) and (.line | type) == "number" and .line >= 1))
+         then [] else ["\($p): locations must be a non-empty array of {file, line>=1}"] end) +
+        (if ($x.trace | type) == "array" and ($x.trace | length) > 0 and ($x.trace | all(nestr)) then []
+         else ["\($p): trace must be a non-empty array of strings"] end) +
+        ([$x.exploit_scenario, $x.existing_controls, $x.fix, $x.refuter_note] | if all(str) then []
+         else ["\($p): exploit_scenario, existing_controls, fix and refuter_note must be strings"] end)
+      end) | add // []) +
+    ($fs | map(.id?) | group_by(.) | map(select(length > 1) | "findings.json: duplicate id \(.[0])"))
+  end) +
+  (if ($run | type) != "object" then ["run.json: not an object"] else
+    ($run | keys_missing(["scope","base_sha","head_sha","threshold","status","counts","files_reviewed"])
+      | map("run.json: missing \(.)")) +
+    (if ($run.scope | type) == "object" and ($run.scope.kind | IN("diff","paths","repo")) then [] else
+      ["run.json: scope.kind must be diff|paths|repo"] end) +
+    (if ($run.scope | type) == "object" and $run.scope.kind == "diff" and (($run.base_sha | nestr) | not) then ["run.json: a diff scope needs base_sha"]
+     else [] end) +
+    (if ($run.head_sha | nestr) then [] else ["run.json: head_sha must be a non-empty string"] end) +
+    (if ($run.base_sha == null or ($run.base_sha | nestr)) then [] else ["run.json: base_sha must be a string or null"] end) +
+    (if ($run.threshold | IN(sev[])) then [] else ["run.json: bad threshold \($run.threshold)"] end) +
+    (if ($run.status | IN("complete","incomplete")) then [] else ["run.json: bad status \($run.status)"] end) +
+    (if ($run.files_reviewed | type) == "array" and ($run.files_reviewed | all(str)) then [] else
+      ["run.json: files_reviewed must be an array of strings"] end) +
+    (if ($run.counts | type) != "object" then ["run.json: counts must be an object"]
+     elif ($fs | type) != "array" then []
+     else ([$fs[] | select(type == "object" and (.verdict | IN("confirmed","needs_validation","rejected")))]
+       | length) as $all |
+       (["confirmed","needs_validation","rejected"] | map(. as $v |
+         ([$fs[] | select(type == "object" and .verdict == $v)] | length) as $n |
+         if $run.counts[$v] == $n then empty else "run.json: counts.\($v)=\($run.counts[$v]) but findings.json has \($n)" end)) +
+       (if $run.counts.candidates == $all then []
+        else ["run.json: counts.candidates=\($run.counts.candidates) but findings.json has \($all) candidates"] end) +
+       (if ($run.counts.hardening | type) == "number" and $run.counts.hardening >= 0 then []
+        else ["run.json: counts.hardening must be a number >= 0"] end)
+     end)
+  end) | .[]') || incomplete "invalid: the shape check could not read the files"
+if [ -n "$errors" ]; then
+  n=$(printf '%s\n' "$errors" | wc -l | tr -d ' ')
+  incomplete "invalid: $(printf '%s\n' "$errors" | head -n 1)$([ "$n" -gt 1 ] && printf ' (+%s more)' $((n - 1)))"
+fi
+
+[ -n "$thr" ] || thr=$(jq -r '.threshold' "$r")
+read -r conf above nv rej status < <(jq -rn --slurpfile F "$f" --slurpfile R "$r" --arg t "$thr" '
+  ["informational","low","medium","high","critical"] as $s | ($s | index($t)) as $ti | $F[0] as $fs |
+  [ ($fs | map(select(.verdict == "confirmed")) | length),
+    ($fs | map(select(.verdict == "confirmed" and (.severity as $v | $s | index($v)) >= $ti)) | length),
+    ($fs | map(select(.verdict == "needs_validation")) | length),
+    ($fs | map(select(.verdict == "rejected")) | length),
+    $R[0].status ] | map(tostring) | join(" ")') || incomplete "the verdict read failed"
+tail="confirmed=$conf (>=$thr: $above) needs_validation=$nv rejected=$rej status=$status dir=$dir"
+if [ "$above" -gt 0 ]; then echo "SECURITY: FAIL $tail"; exit 1; fi
+if [ "$status" != complete ]; then
+  why=$(jq -r '.incomplete_reason // "no reason given" | tostring | gsub("[\r\n]+"; " ")' "$r")
+  echo "SECURITY: INCOMPLETE ($why) $tail"; exit 2
+fi
+echo "SECURITY: PASS $tail"

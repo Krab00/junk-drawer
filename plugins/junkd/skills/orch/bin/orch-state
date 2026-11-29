@@ -10,8 +10,12 @@
 #                                   # in_progress -> todo (a crashed run); --blocked: blocked -> todo too
 #   orch-state new <id> [title...]  # write a skeleton task file (spec layout)
 #   orch-state cfg <key>            # print a top-level key of the config's frontmatter
-#   orch-state tasks-dir            # print the task dir (tasks_dir, checked to be a folder under .orch/; orch-sync uses it)
-# tasks_dir is read from .orch/config.md (legacy fallback: .claude/orch.config.md).
+#   orch-state tasks-dir            # print the task dir (tasks_dir, checked to be a folder under .orch/)
+# tasks_dir is read from .orch/config.md (legacy fallback: .claude/orch.config.md). A backend other than adhoc,
+# manifest or linear-mcp stops every command that reads the config.
+#   orch-state --run <command> ...  # the same commands on .orch/runs/ (the plan files of `free` runs, never the
+#                                   # backlog) instead of tasks_dir; `--run new` also writes .orch/runs/.gitignore
+#                                   # (`*`) and a skeleton with source: free plus ## Plan and ## Run state
 #   orch-state id <id>              # print <id> if it is a valid task id, else fail (orch-worktree uses it)
 #   orch-state root                 # print the project root the scripts use (see _root)
 #   orch-state settings             # the user settings /junkd:orch runs with, one key=value per line:
@@ -93,6 +97,9 @@ _root() {
   [ -e "$up/.orch" ] && echo "$up" || echo "$r"
 }
 
+run=""
+if [ "${1:-}" = --run ]; then run=1; shift; fi
+
 # id, root, settings and help need no config.
 case "${1:-}" in
   id) _id "${2:-}"; exit 0 ;;
@@ -148,8 +155,12 @@ _tasks_dir() {
   case "$real/" in "$top/.orch/"?*) ;; *) echo "orch: tasks_dir '$td' must be a folder under .orch/ (it lands at $real)" >&2; exit 2 ;; esac
   echo "$root/$td"
 }
+# backend: the config's task backend (orch-sync acts on it). Any other value stops every command here.
+backend=$(_fm_get "$config" backend)
+case "$backend" in ""|adhoc|manifest|linear-mcp) ;; *) echo "orch: backend '$backend' is not supported (adhoc | manifest | linear-mcp)" >&2; exit 2 ;; esac
 tasks_dir=$(_fm_get "$config" tasks_dir)
 tasks_dir=$(_tasks_dir "${tasks_dir:-.orch/tasks}")
+[ -z "$run" ] || tasks_dir=$(_tasks_dir .orch/runs)
 file_for(){ echo "$tasks_dir/$1.md"; }
 
 # _task_files -> the task files of tasks_dir: *.md minus the `_`-prefixed ones (_notes.md).
@@ -205,7 +216,7 @@ case "$cmd" in
       st=$(_fm_get "$f" status)
       if [ "$st" = in_progress ] || { [ "$st" = blocked ] && [ -n "$blocked" ]; }; then
         id=$(basename "$f" .md)
-        "$0" set "$id" todo >/dev/null; echo "reset $id ($st -> todo)"; n=$((n+1))
+        "$0" ${run:+--run} set "$id" todo >/dev/null; echo "reset $id ($st -> todo)"; n=$((n+1))
       fi
     done < <(_task_files)
     [ "$n" -gt 0 ] || echo "no stale tasks"
@@ -216,13 +227,16 @@ case "$cmd" in
     mkdir -p "$tasks_dir"
     f=$(file_for "$id")
     [ -e "$f" ] && { echo "orch: task '$id' already exists ($f)" >&2; exit 1; }
+    # a run's plan file is local scratch: git ignores the whole folder, as .orch/taskdraft/
+    src=adhoc
+    [ -z "$run" ] || { src=free; [ -e "$tasks_dir/.gitignore" ] || [ -L "$tasks_dir/.gitignore" ] || printf '*\n' > "$tasks_dir/.gitignore"; }
     cat > "$f" <<EOF
 ---
 id: $id
 title: $title
 status: todo
 deps: []
-source: adhoc
+source: $src
 source_updated_at:
 criteria_source: derived
 ---
@@ -231,6 +245,14 @@ criteria_source: derived
 
 ## Acceptance criteria
 - [ ] AC1: <tool-checkable sentence> (modality: ui|api|test|data)
+EOF
+    [ -z "$run" ] || cat >> "$f" <<EOF
+
+## Plan
+<the orchestrator's implementation plan>
+
+## Run state
+- stage: plan
 EOF
     echo "created $f"
     ;;

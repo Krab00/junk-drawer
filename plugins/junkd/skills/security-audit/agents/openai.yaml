@@ -1,0 +1,4 @@
+interface:
+  display_name: "Security Audit"
+  short_description: "Audit the repo or the changes since the last checkpoint for exploitable vulnerabilities"
+  default_prompt: "Use $security-audit last to audit what changed since the last security checkpoint."

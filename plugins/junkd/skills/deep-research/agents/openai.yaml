@@ -1,0 +1,4 @@
+interface:
+  display_name: "Deep Research"
+  short_description: "Research a broad question with parallel sub-agents and write a cited report"
+  default_prompt: "Use $deep-research to compare the current options for self-hosted vector databases."

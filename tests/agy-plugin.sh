@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bin/agy-plugin.sh over isolated temp dirs (including paths with spaces and trailing-slash TMPDIR):
-# builds junkd and junk-drawer native Antigravity CLI packages, verifies manifests, 15+1 skills,
-# 10 converted agent roles, root hooks.json, zero symlinks, idempotent rebuild/uninstall, source repo
+# builds junkd and junk-drawer native Antigravity CLI packages, verifies manifests, 17+1 skills,
+# 11 converted agent roles, root hooks.json, zero symlinks, idempotent rebuild/uninstall, source repo
 # untouched, and real `agy plugin validate --strict --json` with 0 errors and 0 warnings.
 # Run: bash tests/agy-plugin.sh. Every check is an explicit `if`/`[ ]` so `set -e` catches it.
 set -euo pipefail
@@ -77,10 +77,10 @@ for leak in .claude-plugin .codex-plugin .kimi-plugin hooks/index.tsx output-sty
 done
 ok
 
-# 4. Skills check: 15 skills in junkd (prefixed junkd:*), 1 skill in junk-drawer (junk-drawer:junk-drawer), exec bits preserved
+# 4. Skills check: 17 skills in junkd (prefixed junkd:*), 1 skill in junk-drawer (junk-drawer:junk-drawer), exec bits preserved
 jd_skill_count=$(find "$out_dir/junkd/skills" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
-[ "$jd_skill_count" = "15" ] || fail "expected 15 skills in junkd/skills, got $jd_skill_count"
-for s in junkd tldr handoff handon ahandoff orch orch-init ctx-limit ctx-tokens statusline tools explain dashboard direction task-draft; do
+[ "$jd_skill_count" = "17" ] || fail "expected 17 skills in junkd/skills, got $jd_skill_count"
+for s in junkd tldr handoff handon ahandoff orch orch-init ctx-limit ctx-tokens statusline tools explain dashboard direction task-draft deep-research security-audit; do
     [ ! -e "$out_dir/junkd/skills/$s" ] || fail "junkd kept unprefixed skills/$s"
     [ -f "$out_dir/junkd/skills/junkd:$s/SKILL.md" ] || fail "junkd missing skills/junkd:$s/SKILL.md"
     staged_name=$(awk '/^name:[[:space:]]*/ { sub(/^name:[[:space:]]*/, ""); print; exit }' "$out_dir/junkd/skills/junkd:$s/SKILL.md")
@@ -114,9 +114,9 @@ links=$(find "$out_dir/junkd" "$out_dir/junk-drawer" -type l)
 [ -z "$links" ] || fail "built packages contain symlink(s): $links"
 ok
 
-# 6. Agents check: all 10 roles converted with valid agy models, YAML array tools, stripped Claude keys, verbatim bodies
+# 6. Agents check: all 11 roles converted with valid agy models, YAML array tools, stripped Claude keys, verbatim bodies
 agent_count=$(find "$out_dir/junkd/agents" -mindepth 1 -maxdepth 1 -name '*.md' -type f | wc -l | tr -d ' ')
-[ "$agent_count" = "10" ] || fail "expected 10 agent .md files, got $agent_count"
+[ "$agent_count" = "11" ] || fail "expected 11 agent .md files, got $agent_count"
 
 python3 - "$root" "$out_dir/junkd/agents" <<'PY' || fail "agent frontmatter/body verification failed"
 import pathlib
@@ -138,6 +138,7 @@ EXPECTED_MODELS = {
     "task-judge": "flash",
     "orch-ops": "flash_lite",
     "task-goldfish": None,
+    "security-auditor": "pro",
 }
 
 EXPECTED_TOOLS = {
@@ -239,8 +240,8 @@ jd_val=$("${noh[@]}" agy plugin validate "$out_dir/junkd" --strict --json) ||
 jq -e '
     ([.findings[]? | select(.severity == "error")] | length == 0) and
     ([.findings[]? | select(.severity == "warning")] | length == 0) and
-    .components.skills == 15 and
-    .components.agents == 10 and
+    .components.skills == 17 and
+    .components.agents == 11 and
     .components.hooks == 1
 ' <<<"$jd_val" >/dev/null || fail "unexpected junkd validation report: $jd_val"
 

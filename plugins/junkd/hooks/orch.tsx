@@ -1,14 +1,15 @@
-// orch: the main-loop guard of orchestrator mode (tool.call, agent.spawn), the settings pane (/junkd:orch panel)
-// and the `orch` settings group. The `$`-free parts are orch-lib.ts (settings, the guard's rules) and orch-views.tsx
+// orch: the main-loop guard of orchestrator mode (tool.call, agent.spawn), the settings pane (/junkd:orch panel),
+// the stage picker of a run (orch-stages.ts) and the `orch` settings group. The `$`-free parts are orch-lib.ts (settings, the guard's rules) and orch-views.tsx
 // (the pane). index.tsx runs orchToolDeny inside the one tool.call hook and orchStart at session start.
 // `enabled` off switches the guard off whole (tool.call, agent.spawn and their .catch pass, guardState is inactive)
 // and, through the flag file junkd/orch-off, the rule sheet scripts/orch-context.sh prints; the pane still works.
-import type { EngineInterface, On, RenderInput, ToolCallInput } from 'claude-code'
+import type { CommandRunResult, EngineInterface, On, RenderInput, ToolCallInput } from 'claude-code'
 import type { JunkdOrchField as OrchField, JunkdOrchGuard as OrchGuard } from '../types'
 import type { HideInput, OpenInput, SetResult, ShowInput } from './feature'
 import { isSets, shutSet } from './set'
 import { O, PREFIX, applyOrchSettings, coerce, guardActive, isField, orchGuard, orchSpawn, recipient, transcriptTokens, type AgentRecord, type OrchState } from './orch-lib'
-import { orchView, type Els } from './orch-views'
+import { orchView, stagesView, type Els } from './orch-views'
+import { declaresSecurity, hasStageFlags, isRun, isUnattended, stageArgs, stageRows, unsupportedBackend, type StageRow } from './orch-stages'
 import { configKey, configKeys, fieldOf, groupOptions, keyOf } from './settings'
 import { toolsSpawned } from './tools-pane'
 import { dashboardAgentStop, dashboardClose, dashboardOpen, dashboardRetime, dashboardSpawned } from './dashboard.tsx'
@@ -241,6 +242,87 @@ function togglePane($: $) {
   return (paneOpen ? closePane($) : openPane($))
 }
 
+// ------------------------------------------------------------------ the stage picker (orch-stages.ts, commands/orch.md §0a)
+
+// A /junkd:orch run the person typed, with no `--skip`/`--with` and not `--unattended`, opens the picker pane and
+// answers the command itself; `run ▸` starts the same command again with the pick as flags. Nothing is held while the
+// pane is up: a hook's own budget runs on through a wait for a press (10 s), so the run is started anew instead
+// (`$.command.run` skips this plugin's own hook, and the flags would pass it anyway).
+const STAGES = 'orch-stages'
+let picker: { command: string; args: string; rows: StageRow[] } | undefined
+const FOCUS_SETTLE_MS = 60
+
+// The session repo's config (.orch/config.md, else the read-only fallback .claude/orch.config.md); no repo or no
+// config: undefined.
+async function sessionConfig($: $): Promise<string | undefined> {
+  const repo = await sessionRepo($)
+  if (!repo) return undefined
+  for (const path of [`${repo}/.orch/config.md`, `${repo}/.claude/orch.config.md`]) {
+    const text = await $.fs.read(path).catch(() => undefined)
+    if (text !== undefined) return text
+  }
+  return undefined
+}
+
+// Whether the pane got the keys: the grant lands a moment after the open resolves, so it is asked a few times;
+// a pane the engine does not list is not up at all.
+async function stagesFocused($: $): Promise<boolean> {
+  for (let i = 0; i < 5; i++) {
+    const pane = (await $.ui.panes().catch(() => [])).find(p => p.id === STAGES)
+    if (!pane) return false
+    if (pane.isFocused) return true
+    await $.clock.sleep(150).catch(() => undefined)
+  }
+  return false
+}
+
+// The pane, or, when it is not placed or gets no keys, the command passed through unchanged (orch.md §0a then asks).
+// `$.ui.open` before any await: only an open made while the command runs counts as asked. A config whose backend
+// the scripts refuse closes the pane again and passes the command through: orch.md §0 stops the run before §0a.
+async function pickStages($: $, e: { command: string; args: string }, next: () => Promise<CommandRunResult>): Promise<CommandRunResult> {
+  picker = { command: e.command, args: e.args, rows: stageRows(e.args, O, false) }
+  const tall = stageRows(e.args, O, true).length + 8 // the rows with security's, the title, rules, buttons and keys
+  const opened = $.ui.open({ id: STAGES, title: 'orch stages', focus: true, closeOnEscape: true, holdToasts: true, rows: tall }).catch(() => undefined)
+  const config = await sessionConfig($)
+  if (config !== undefined && unsupportedBackend(config) !== undefined) {
+    picker = undefined
+    await opened
+    await $.ui.close({ id: STAGES }).catch(() => undefined)
+    return next()
+  }
+  if (config !== undefined && declaresSecurity(config)) {
+    picker.rows = stageRows(e.args, O, true)
+    redraw($)
+  }
+  const placed = (await opened)?.isPlaced === true
+  if (placed && (await stagesFocused($))) {
+    await focusRun($)
+    return {}
+  }
+  picker = undefined
+  await $.ui.close({ id: STAGES }).catch(() => undefined)
+  return next()
+}
+
+// The ring onto run ▸, so enter runs: at the open, and again after a flip, whose redraw moves the ring off it.
+async function focusRun($: $): Promise<void> {
+  await $.clock.sleep(FOCUS_SETTLE_MS).catch(() => undefined)
+  await $.ui.focus({ requestId: STAGES, key: 'stages:run' }).catch(() => undefined)
+}
+
+async function runStages($: $): Promise<void> {
+  const p = picker
+  if (!p) return
+  picker = undefined
+  await $.ui.close({ id: STAGES }).catch(() => undefined)
+  await $.command.run({ command: p.command, args: stageArgs(p.args, p.rows) }).catch(err => $.ui.log(`orch: the run did not start: ${String((err as Error).message ?? err)}`))
+}
+async function cancelStages($: $): Promise<void> {
+  picker = undefined
+  await $.ui.close({ id: STAGES }).catch(() => undefined)
+  $.ui.log('orch: cancelled')
+}
+
 // ------------------------------------------------------------------ what index.tsx and dispatch.ts call
 
 export async function orchGet(_$: $, field: string): Promise<string | number | boolean> {
@@ -344,7 +426,8 @@ export function registerOrch(on: On, options: Record<string, unknown>): void {
     return next(e)
   })
 
-  // /junkd:orch panel toggles the pane; anything else is the plain skill.
+  // /junkd:orch panel toggles the pane; a run the person typed without its stages opens the stage picker; anything
+  // else is the plain skill.
   on('command.run', { command: 'junkd:orch' }, async ($, e, next) => {
     // `dashboard` and `dashboard close`: /junkd:dashboard's own path (dashboard.tsx).
     const dash = /^dashboard(?:\s+(open|close))?$/i.exec(e.args.trim())
@@ -353,9 +436,37 @@ export function registerOrch(on: On, options: Record<string, unknown>): void {
       return text ? { text } : {}
     }
     if (/^watchdog(\s|$)/.test(e.args.trim())) return orchWatchdog($, e.args.trim().slice('watchdog'.length).trim())
-    if (e.args.trim() !== 'panel') return next(e)
-    await togglePane($)
-    return {}
+    if (e.args.trim() === 'panel') {
+      await togglePane($)
+      return {}
+    }
+    // A run the person typed, its stages not given: the stage picker first.
+    if (e.origin.kind === 'composer' && isRun(e.args) && !hasStageFlags(e.args) && !isUnattended(e.args)) return pickStages($, e, () => next(e))
+    return next(e)
+  })
+
+  // The person's close of the picker (esc, ×) cancels the run; run ▸ and cancel close it themselves.
+  on('ui.close', { id: STAGES }, async ($, e, next) => {
+    if (picker) {
+      picker = undefined
+      $.ui.log('orch: cancelled')
+    }
+    return next(e)
+  })
+
+  on('ui.render', { component: 'Pane', requestId: STAGES }, ($, e: RenderInput<'Pane'>, next) => {
+    const p = picker
+    if (e.surface === 'mobile' || !p) return next(e)
+    return stagesView($.ui.resolve(e) as Els, e.props, p.args, p.rows, {
+      flip: id => {
+        const row = p.rows.find(r => r.id === id)
+        if (row && !row.locked) row.on = !row.on
+        redraw($)
+        void focusRun($)
+      },
+      run: () => void runStages($),
+      cancel: () => void cancelStages($),
+    })
   })
 
   // The person's closes (q, ×) pass here; ours go through closePane.

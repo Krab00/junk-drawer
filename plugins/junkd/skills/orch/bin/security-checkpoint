@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+# security-checkpoint — the deterministic half of /junkd:security-audit (commands/security-audit.md); the model only
+# partitions the repo and audits. Inspired by cloudflare/security-audit-skill (MIT); no text copied. Deps: bash, git, jq.
+# Run anywhere inside the repo; every path below is relative to the git toplevel.
+#
+# The checkpoint is .orch/security/checkpoint.json, a committed file (shared by every machine of the user):
+#   {"sha": "<audited commit>", "date": "<a committer date, ISO UTC>", "mode": "full|last", "base": "<branch>"}
+# date is the audited commit's own date when that commit is on <base>, else the date of its fork point from <base>, so
+# the date fallback of resolve never skips a base commit that landed while a feature branch was audited.
+# `base` is the branch the fallback of `resolve` searches: default_base of .orch/config.md, else origin/HEAD's
+# branch, else the current branch. The runs are local only: .orch/security/runs/<UTC stamp>-<short sha>/, ignored
+# by .orch/security/.gitignore (vulnerability details never reach git).
+#
+#   security-checkpoint get
+#       Prints the checkpoint as one JSON line.
+#   security-checkpoint resolve [--from <ref>]
+#       Prints `<full sha> <how>`, the start of the `last` range. how: `from` (the --from ref), `checkpoint` (its sha
+#       is an ancestor of HEAD), `merge-base` (its sha still exists but is off HEAD's history, after a squash or a
+#       rebase merge: where the two meet), `fallback:<branch>` (the sha is gone, after a squash or a rebase:
+#       the newest first-parent commit of <branch> at or before the checkpoint's date; origin/<base>, then <base>).
+#       Line 2 is the provenance, so a human sees who moved the checkpoint: `provenance: <short> <author> <date>, <n>
+#       commit(s) touched checkpoint.json since <start>` (one is the normal flow: the file is committed after the
+#       audited sha), or `provenance: checkpoint.json never committed`; `; uncommitted local changes` is appended when
+#       the file differs from HEAD. The checkpoint is rejected (exit 6) when sha is not a full or unambiguous commit
+#       id, date is not `YYYY-MM-DDTHH:MM:SSZ` or lies in the future, or date is later than the commit's own date.
+#   security-checkpoint init
+#       Writes .orch/security/.gitignore (`runs/`) when it lacks that line, creates a new run dir with units/ inside
+#       and prints its absolute path.
+#   security-checkpoint prev <run dir>
+#       Prints the newest run dir older than <run dir> that holds a findings.json array.
+#   security-checkpoint merge <run dir> --kind repo|diff|paths --value <scope> --threshold <severity>
+#                             [--base <sha>] [--head <sha>] [--uncovered <unit>]...
+#       Merges every <run dir>/units/<unit>/ (one security-auditor out dir each) into <run dir>/findings.json (ids
+#       prefixed `<unit>:`), run.json (counts and refuter_calls summed, files_reviewed joined) and security-audit.md
+#       (the unit reports in order). The run is incomplete when a unit is incomplete or has no valid output, a unit
+#       audited another head, or an --uncovered unit is named. --head defaults to HEAD. Then run security-gate on it.
+#   security-checkpoint set <run dir> --mode full|last [--restricted]
+#       Runs security-gate on <run dir> and writes the checkpoint at its run.json head_sha only when the gate says PASS:
+#       not on FAIL (the next `last` run re-audits the same range together with the fix), not on INCOMPLETE, not for a
+#       run --restricted to paths, and not for a diff run whose base_sha is not at or before the existing checkpoint
+#       (its sha or its resolved start), since the commits between them were never audited. It never stages or commits.
+# init and set refuse to write when .orch, .orch/security, its runs/, .gitignore or checkpoint.json is a symlink, or
+# when .orch/security resolves outside the repo; the checkpoint goes through a mktemp file moved into place.
+#
+# Exit codes: 0 done; 2 bad arguments, not a git repo, an unreadable checkpoint/run, or a refused write path (a
+# symlink, or outside the repo); 3 no checkpoint (get, resolve without --from) or no earlier run (prev); 4 resolve
+# found no commit; 5 set left the checkpoint unchanged; 6 resolve rejected the checkpoint (malformed or tampered).
+set -euo pipefail
+
+me=security-checkpoint
+die(){ echo "$me: $2" >&2; exit "$1"; }
+usage(){ die 2 "usage: $me get | resolve [--from <ref>] | init | prev <run dir> | merge <run dir> --kind repo|diff|paths --value <scope> --threshold <severity> [--base <sha>] [--head <sha>] [--uncovered <unit>]... | set <run dir> --mode full|last [--restricted]"; }
+command -v jq >/dev/null || die 2 "jq is needed"
+root=$(git rev-parse --show-toplevel 2>/dev/null) || die 2 "not inside a git repo"
+sec="$root/.orch/security" cp="$root/.orch/security/checkpoint.json"
+here=$(cd -P "$(dirname "$0")" && pwd)
+
+checkpoint(){ # validated checkpoint.json on stdout
+    [ -f "$cp" ] || die 3 "no checkpoint (.orch/security/checkpoint.json); run a full audit, or last with --from <ref>"
+    jq -ce 'select(type == "object" and (.sha | type) == "string" and (.date | type) == "string"
+        and (.mode | IN("full","last")) and (.base | type) == "string")' "$cp" 2>/dev/null ||
+        die 2 ".orch/security/checkpoint.json is not a valid checkpoint"
+}
+
+safe_dirs(){ # refuse a write path through a symlink or outside the repo, then create the security dir
+    local p
+    for p in "$root/.orch" "$sec" "$sec/runs" "$sec/.gitignore" "$cp"; do
+        [ ! -L "$p" ] || die 2 "refused: ${p#"$root"/} is a symlink"
+    done
+    mkdir -p "$sec"
+    case "$(cd -P "$sec" && pwd)/" in "$(cd -P "$root" && pwd)/"*) ;; *) die 2 "refused: .orch/security is outside the repo" ;; esac
+}
+
+provenance(){ # <start sha>: who last committed checkpoint.json, and how many commits touched it since <start>
+    local f=.orch/security/checkpoint.json last n note=""
+    last=$(TZ=UTC git -C "$root" log -1 --format='%h %an %cd' --date=format-local:%Y-%m-%dT%H:%M:%SZ -- "$f")
+    git -C "$root" diff --quiet HEAD -- "$f" 2>/dev/null || note="; uncommitted local changes"
+    [ -f "$root/$f" ] && ! git -C "$root" ls-files --error-unmatch -- "$f" >/dev/null 2>&1 && note="; uncommitted local changes"
+    if [ -z "$last" ]; then echo "provenance: checkpoint.json never committed$note"; return; fi
+    n=$(git -C "$root" rev-list --count "$1..HEAD" -- "$f")
+    echo "provenance: $last, $n commit(s) touched checkpoint.json since $(git -C "$root" rev-parse --short "$1")$note"
+}
+
+default_base(){
+    local b=""
+    [ -f "$root/.orch/config.md" ] &&
+        b=$(awk '{ sub(/\r$/, "") } NR == 1 && $0 != "---" { exit } NR > 1 && $0 == "---" { exit }
+            /^default_base:/ { sub(/^default_base:[[:space:]]*/, ""); sub(/[[:space:]]+#.*$/, ""); gsub(/["'\'']/, "")
+                sub(/[[:space:]]+$/, ""); print; exit }' "$root/.orch/config.md")
+    [ -n "$b" ] || b=$(git -C "$root" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##') || true
+    [ -n "$b" ] || b=$(git -C "$root" symbolic-ref --quiet --short HEAD 2>/dev/null) || true
+    printf '%s' "$b"
+}
+
+anchor(){ # <sha> <base>: the commit whose date set records: <sha> when it is on origin/<base> (else <base>) or no such
+    # branch exists, else the fork point of <sha> from that branch
+    local b
+    for b in "origin/$2" "$2"; do
+        [ -n "$2" ] && git -C "$root" rev-parse --verify --quiet "$b^{commit}" >/dev/null || continue
+        if git -C "$root" merge-base --is-ancestor "$1" "$b"; then echo "$1"
+        else git -C "$root" merge-base "$1" "$b" 2>/dev/null || echo "$1"; fi
+        return 0
+    done
+    echo "$1"
+}
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case "$cmd" in
+get)
+    [ $# -eq 0 ] || usage
+    checkpoint ;;
+
+resolve)
+    from=""
+    case "${1:-}" in --from) [ $# -eq 2 ] || usage; from=$2 ;; "") ;; *) usage ;; esac
+    if [ -n "$from" ]; then
+        sha=$(git -C "$root" rev-parse --verify --quiet "$from^{commit}") || die 4 "--from $from is not a commit"
+        echo "$sha from"; provenance "$sha"; exit 0
+    fi
+    c=$(checkpoint)
+    sha=$(jq -r .sha <<<"$c") date=$(jq -r .date <<<"$c") base=$(jq -r .base <<<"$c")
+    reject(){ die 6 "checkpoint rejected: $1; run full, or last --from <ref>"; }
+    full=""
+    if [[ $sha =~ ^[0-9a-f]{7,40}$ ]]; then full=$(git -C "$root" rev-parse --verify --quiet "$sha^{commit}") || full=""; fi
+    [[ $sha =~ ^[0-9a-f]{40}$ ]] || [ -n "$full" ] || reject "sha '$sha' is not a full or unambiguous commit id"
+    [[ $date =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] &&
+        t=$(jq -rn --arg d "$date" '$d | fromdateiso8601' 2>/dev/null) || reject "date '$date' is not an ISO UTC timestamp"
+    [ "$t" -le "$(date -u +%s)" ] || reject "date $date is in the future"
+    if [ -n "$full" ] && [ "$t" -gt "$(git -C "$root" log -1 --format=%ct "$full")" ]; then
+        reject "date $date is later than the date of commit ${sha:0:12}"
+    fi
+    if [ -n "$full" ] && git -C "$root" merge-base --is-ancestor "$full" HEAD; then
+        echo "$full checkpoint"; provenance "$full"; exit 0
+    fi
+    # The audited commit is still here but off HEAD's history (a squash or rebase merge): start where the two meet, so a
+    # commit that landed on the base meanwhile is audited too; a date search could start after it.
+    if [ -n "$full" ] && mb=$(git -C "$root" merge-base "$full" HEAD); then
+        echo "$mb merge-base"; provenance "$mb"; exit 0
+    fi
+    for b in "origin/$base" "$base"; do
+        [ -n "$base" ] && git -C "$root" rev-parse --verify --quiet "$b^{commit}" >/dev/null || continue
+        c=$(git -C "$root" rev-list -1 --first-parent --before="$date" "$b")
+        [ -z "$c" ] || { echo "$c fallback:$b"; provenance "$c"; exit 0; }
+    done
+    die 4 "checkpoint ${sha:0:12} is not in this history and ${base:-its base} has no commit at or before $date; run full, or last --from <ref>" ;;
+
+init)
+    [ $# -eq 0 ] || usage
+    safe_dirs
+    mkdir -p "$sec/runs"
+    [ ! -s "$sec/.gitignore" ] || [ -z "$(tail -c1 "$sec/.gitignore")" ] || echo >>"$sec/.gitignore"
+    grep -qxF 'runs/' "$sec/.gitignore" 2>/dev/null || printf 'runs/\n' >>"$sec/.gitignore"
+    d="$sec/runs/$(date -u +%Y%m%dT%H%M%SZ)-$(git -C "$root" rev-parse --short HEAD)"
+    n=1 b=$d
+    while [ -e "$d" ]; do n=$((n + 1)); d="$b-$n"; done
+    mkdir -p "$d/units"
+    echo "$d" ;;
+
+prev)
+    [ $# -eq 1 ] || usage
+    cur=$(basename "$1") found=""
+    for d in "$sec"/runs/*/; do
+        d=${d%/}; [ -d "$d" ] || continue
+        [[ $(basename "$d") < "$cur" ]] || continue
+        jq -e 'type == "array"' "$d/findings.json" >/dev/null 2>&1 && found=$d
+    done
+    [ -n "$found" ] || die 3 "no earlier run with a findings.json"
+    echo "$found" ;;
+
+merge)
+    [ $# -ge 1 ] || usage
+    dir=$1; shift
+    kind="" value="" thr="" base="" head="" uncovered=()
+    while [ $# -gt 0 ]; do
+        [ $# -ge 2 ] || usage
+        case "$1" in
+            --kind) kind=$2 ;; --value) value=$2 ;; --threshold) thr=$2 ;; --base) base=$2 ;; --head) head=$2 ;;
+            --uncovered) uncovered+=("$2") ;;
+            *) usage ;;
+        esac
+        shift 2
+    done
+    case "$kind" in repo|diff|paths) ;; *) usage ;; esac
+    case "$thr" in informational|low|medium|high|critical) ;; *) usage ;; esac
+    [ -n "$value" ] && [ -d "$dir/units" ] || die 2 "$dir/units is missing or --value is empty"
+    [ -n "$head" ] || head=$(git -C "$root" rev-parse HEAD)
+    # One JSON object per unit: its name, findings, run, report, or why it has no valid output.
+    units="$dir/units.ndjson.tmp"
+    : >"$units"
+    for u in "$dir"/units/*/; do
+        u=${u%/}; [ -d "$u" ] || continue
+        report=/dev/null; [ -f "$u/security-auditor.md" ] && report="$u/security-auditor.md"
+        if jq -e 'type == "array"' "$u/findings.json" >/dev/null 2>&1 && jq -e 'type == "object"' "$u/run.json" >/dev/null 2>&1; then
+            jq -cn --arg n "$(basename "$u")" --rawfile r "$report" --slurpfile F "$u/findings.json" --slurpfile R "$u/run.json" \
+                '{name: $n, findings: $F[0], run: $R[0], report: $r}' >>"$units"
+        else
+            jq -cn --arg n "$(basename "$u")" --rawfile r "$report" \
+                '{name: $n, bad: "no valid findings.json and run.json", report: $r}' >>"$units"
+        fi
+    done
+    unc=$(printf '%s\n' "${uncovered[@]+"${uncovered[@]}"}" | jq -R 'select(length > 0)' | jq -cs '.')
+    jq -n --slurpfile U "$units" '[$U[] | select(has("bad") | not) | .name as $n | .findings[] |
+        if type == "object" and (.id | type) == "string" then .id = "\($n):\(.id)" else . end]' >"$dir/findings.json.tmp"
+    jq -n --slurpfile U "$units" --argjson unc "$unc" --arg kind "$kind" --arg value "$value" --arg thr "$thr" \
+        --arg base "$base" --arg head "$head" '
+        def sum($k): [$U[] | select(has("bad") | not) | .run.counts[$k] // 0 | numbers] | add // 0;
+        ([$U[] | if has("bad") then "unit \(.name): \(.bad)"
+            elif .run.status != "complete" then "unit \(.name): \(.run.incomplete_reason // "incomplete")"
+            elif .run.head_sha != $head then "unit \(.name): audited \(.run.head_sha), not \($head)"
+            else empty end]
+         + (if ($unc | length) > 0 then ["not covered: \($unc | join(", "))"] else [] end)
+         + (if ($U | length) == 0 then ["no unit ran"] else [] end)) as $why |
+        {scope: {kind: $kind, value: $value}, base_sha: (if $base == "" then null else $base end), head_sha: $head,
+         threshold: $thr, status: (if ($why | length) == 0 then "complete" else "incomplete" end)}
+        + (if ($why | length) > 0 then {incomplete_reason: ($why | join("; "))} else {} end)
+        + {counts: {candidates: sum("candidates"), confirmed: sum("confirmed"), needs_validation: sum("needs_validation"),
+             rejected: sum("rejected"), hardening: sum("hardening")},
+           refuter_calls: ([$U[] | .run.refuter_calls? // 0 | numbers] | add // 0),
+           files_reviewed: ([$U[] | .run.files_reviewed? // [] | .[]? | strings] | unique),
+           units: [$U[] | {name, status: (if has("bad") then "invalid" else .run.status end)}], not_covered: $unc}' \
+        >"$dir/run.json.tmp"
+    {
+        echo "# Security audit — $(jq -r '"\(.scope.kind) \(.scope.value) at \(.head_sha[0:12]), \(.status)"' "$dir/run.json.tmp")"
+        echo
+        jq -r 'if .status == "complete" then empty else "Incomplete: \(.incomplete_reason)\n" end' "$dir/run.json.tmp"
+        jq -r '"## \(.name)\n\n\(if .report == "" then "(no security-auditor.md)" else .report end)\n"' "$units"
+    } >"$dir/security-audit.md.tmp"
+    rm -f "$units"
+    for f in findings.json run.json security-audit.md; do mv "$dir/$f.tmp" "$dir/$f"; done
+    echo "$dir" ;;
+
+set)
+    [ $# -ge 1 ] || usage
+    dir=$1; shift
+    mode="" restricted=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --mode) [ $# -ge 2 ] || usage; mode=$2; shift 2 ;;
+            --restricted) restricted=1; shift ;;
+            *) usage ;;
+        esac
+    done
+    case "$mode" in full|last) ;; *) usage ;; esac
+    [ -z "$restricted" ] || die 5 "checkpoint not moved: a path-restricted run"
+    set +e; gate=$("$here/security-gate" "$dir"); rc=$?; set -e
+    case $rc in 0) ;; 1) die 5 "checkpoint not moved: ${gate:-gate FAIL} (the next last run re-audits this range with the fix)" ;; *) die 5 "checkpoint not moved: ${gate:-security-gate exited $rc}" ;; esac
+    sha=$(jq -r '.head_sha // empty' "$dir/run.json" 2>/dev/null) || true
+    sha=$(git -C "$root" rev-parse --verify --quiet "${sha:-none}^{commit}") || die 2 "$dir/run.json head_sha is not a commit"
+    if [ "$(jq -r '.scope.kind // empty' "$dir/run.json")" = diff ] && [ -f "$cp" ]; then
+        # A last run moves the checkpoint only when its range starts at or before it: a later --from leaves commits
+        # between the checkpoint and that start that no run audited. No usable checkpoint commit: nothing to compare.
+        from=$(jq -r '.base_sha // empty' "$dir/run.json")
+        from=$(git -C "$root" rev-parse --verify --quiet "${from:-none}^{commit}") || die 2 "$dir/run.json base_sha is not a commit"
+        old=$(jq -r '.sha? // empty' "$cp" 2>/dev/null) || old=""
+        [[ $old =~ ^[0-9a-f]{7,40}$ ]] && old=$(git -C "$root" rev-parse --verify --quiet "$old^{commit}") || old=""
+        start=$("$0" resolve 2>/dev/null | head -n1) || start=""
+        start=${start%% *} ok="" ref=""
+        for c in $old $start; do
+            ref=$c
+            ! git -C "$root" merge-base --is-ancestor "$from" "$c" || ok=1
+        done
+        [ -z "$ref" ] || [ -n "$ok" ] ||
+            die 5 "checkpoint not moved: the audited range starts at ${from:0:12}, after the checkpoint ${ref:0:12}; the commits between them were not audited (run last without --from, or full)"
+    fi
+    base=$(default_base)
+    date=$(TZ=UTC git -C "$root" log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ "$(anchor "$sha" "$base")")
+    safe_dirs
+    tmp=$(mktemp "$sec/.checkpoint.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    jq -n --arg s "$sha" --arg d "$date" --arg m "$mode" --arg b "$base" '{sha: $s, date: $d, mode: $m, base: $b}' >"$tmp"
+    chmod 644 "$tmp"
+    [ ! -L "$tmp" ] && [ ! -L "$cp" ] || die 2 "refused: a symlink appeared in .orch/security"
+    mv -f "$tmp" "$cp"
+    trap - EXIT
+    echo "checkpoint moved to ${sha:0:12} ($mode, base ${base:-none}): .orch/security/checkpoint.json changed; commit it" ;;
+
+*) usage ;;
+esac

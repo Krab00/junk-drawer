@@ -14,7 +14,7 @@
 #   PASS|FAIL  agy          agy CLI binary is available on PATH
 #   PASS|FAIL  data         $JD_DATA and $JD_DATA/settings.json are non-symlinked and valid JSON
 #   PASS|FAIL  plugin       ${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}/junkd bundle has valid manifest,
-#                           15 skills, 10 agents, hooks.json and zero symlinks (notes repo checkout if not installed)
+#                           17 skills, 11 agents, hooks.json and zero symlinks (notes repo checkout if not installed)
 #   PASS|FAIL  helpers      junkd-cfg, junkd-web, junkd-tools, orch-agy-hook, harness-agy, ahandoff-run and ahandoff-ctl
 #   PASS|FAIL|INFO statusline  statusLine state in ${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/settings.json
 #   PASS|INFO  agents       $JD_DATA/orch/_agents/<ANTIGRAVITY_CONVERSATION_ID>/ subagent records folder
@@ -150,14 +150,14 @@ if [ "$JD_HOST" = agy ]; then
             skill_n=$(find "$pkg_dir/skills" -mindepth 2 -maxdepth 2 -name 'SKILL.md' -type f 2>/dev/null | wc -l | tr -d ' ')
             unprefixed_skills=$(find "$pkg_dir/skills" -mindepth 1 -maxdepth 1 -type d ! -name 'junkd:*' 2>/dev/null | while IFS= read -r sd; do printf '%s ' "${sd##*/}"; done)
         fi
-        [ "$skill_n" = "15" ] || pkg_err="${pkg_err:+$pkg_err; }expected 15 skills, found $skill_n"
+        [ "$skill_n" = "17" ] || pkg_err="${pkg_err:+$pkg_err; }expected 17 skills, found $skill_n"
         [ -z "$unprefixed_skills" ] || pkg_err="${pkg_err:+$pkg_err; }unprefixed skill folder(s): ${unprefixed_skills% }"
 
         agent_n=0
         if [ -d "$pkg_dir/agents" ]; then
             agent_n=$(find "$pkg_dir/agents" -mindepth 1 -maxdepth 1 -name '*.md' -type f 2>/dev/null | wc -l | tr -d ' ')
         fi
-        [ "$agent_n" = "10" ] || pkg_err="${pkg_err:+$pkg_err; }expected 10 agents, found $agent_n"
+        [ "$agent_n" = "11" ] || pkg_err="${pkg_err:+$pkg_err; }expected 11 agents, found $agent_n"
 
         if [ ! -f "$pkg_dir/hooks.json" ]; then
             pkg_err="${pkg_err:+$pkg_err; }missing hooks.json"
@@ -171,7 +171,7 @@ if [ "$JD_HOST" = agy ]; then
         if [ -n "$pkg_err" ]; then
             fail plugin "$pkg_dir invalid: $pkg_err"
         else
-            pass plugin "$pkg_dir installed (v$pkg_ver, 15 skills, 10 agents, hooks.json)"
+            pass plugin "$pkg_dir installed (v$pkg_ver, 17 skills, 11 agents, hooks.json)"
         fi
     fi
 

@@ -441,8 +441,8 @@ id: TASK-123
 title: Fix login redirect
 status: todo            # todo | in_progress | done | blocked
 deps: [TASK-120]        # this task is eligible only once every dep is done
-source: adhoc           # adhoc | github#45 | linear:ABC-12
-source_updated_at:      # stamped on pull; push compares it (drift guard)
+source: adhoc           # adhoc | linear:ABC-12
+source_updated_at:      # the source item's last update, when a sync stamps it
 criteria_source: derived # verbatim | derived
 ---
 ## Description
@@ -473,17 +473,11 @@ criteria_source: derived # verbatim | derived
     <tbody>
       <tr><td><code>adhoc</code></td><td>The task files in <code>tasks_dir</code> are the whole source of truth; <code>/junkd:orch "&lt;free text&gt;"</code> creates them.</td><td><code>orch-sync</code> is a <strong>no-op</strong> (the files <em>are</em> canon).</td></tr>
       <tr><td><code>manifest</code></td><td>Same as adhoc, but you maintain the task files <strong>by hand</strong>.</td><td>No-op.</td></tr>
-      <tr><td><code>github-issues</code></td><td>GitHub issues carrying a configured label (default <code>orch</code>).</td><td><strong>Pull:</strong> issues → task files (<code>id</code> becomes <code>GH-&lt;number&gt;</code>, the body checklist → acceptance criteria, <code>updatedAt</code> stamped as <code>source_updated_at</code>). <strong>Push:</strong> a status comment with the verification table + PR link. Needs the <code>gh</code> CLI authenticated.</td></tr>
       <tr><td><code>linear-mcp</code></td><td>Linear, via the Linear MCP.</td><td>Sync happens <strong>in-conversation</strong> through the MCP — <code>/junkd:orch</code> does the pull/push itself. Thin in v0.1 (see <a href="#s10">§10</a>).</td></tr>
     </tbody>
   </table></div>
-  <div class="note"><p><strong>Field ownership + drift guard (<code>github-issues</code>).</strong> The
-  tool owns human-set fields (issue state, labels); <code>orch</code> owns its status comment and
-  never overwrites human edits. Pull stamps <code>source_updated_at</code>; on push, if the issue
-  changed upstream since that stamp, <code>orch-sync</code> <strong>flags it and refuses to
-  push</strong> — re-pull first. Issue OPEN/CLOSED maps to <code>todo</code>/<code>done</code> only
-  (plain issues have no rich workflow states); push <strong>never closes an issue and never
-  merges</strong>.</p></div>
+  <p>A config whose <code>backend</code> is anything else stops <code>orch-state</code> and <code>orch-sync</code> with one line naming
+  the supported backends. 0.15.0 removed the <code>github-issues</code> backend; a config that still names it stops the same way.</p>
 
   <h2 id="s8">8. The bin scripts <a class="anchor" href="#s8">#</a></h2>
   <p>Three small, zero-dependency bash scripts carry the <strong>deterministic mechanics</strong> —
@@ -492,7 +486,7 @@ criteria_source: derived # verbatim | derived
   <ul>
     <li><code>orch-state</code> — the canonical task-store CRUD and the <em>only</em> writer of status: <code>list</code> (id/status/deps table) · <code>set &lt;id&gt; &lt;status&gt;</code> · <code>reset-stale [--blocked]</code> (<code>in_progress</code>, with <code>--blocked</code> also <code>blocked</code> → <code>todo</code>) · <code>new &lt;id&gt; [title]</code> (skeleton task file).</li>
     <li><code>orch-worktree</code> — per-task git worktrees under <code>.worktrees/</code> plus <strong>stable port slots</strong> (<code>port = capability port_base + slot</code>): <code>add &lt;id&gt; &lt;branch&gt; [base]</code> · <code>remove &lt;id&gt;</code> · <code>slot &lt;id&gt;</code>.</li>
-    <li><code>orch-sync</code> — the task-store ⇄ backend bridge: <code>pull</code> / <code>push</code> (github via <code>gh</code>; <code>adhoc</code>/<code>manifest</code> no-op; <code>linear-mcp</code> an in-conversation stub).</li>
+    <li><code>orch-sync</code> — the task-store ⇄ backend bridge: <code>pull</code> / <code>push</code> (<code>adhoc</code>/<code>manifest</code> no-op; <code>linear-mcp</code> an in-conversation stub).</li>
   </ul>
 
   <h2 id="s9">9. Config reference <a class="anchor" href="#s9">#</a></h2>
@@ -500,7 +494,7 @@ criteria_source: derived # verbatim | derived
   config → it stops and tells you to run <code>/junkd:orch-init</code>.</strong> YAML frontmatter +
   free-form prose notes:</p>
   <pre><code>---
-backend: adhoc            # adhoc | manifest | github-issues | linear-mcp
+backend: adhoc            # adhoc | manifest | linear-mcp
 tasks_dir: .orch/tasks    # where the canonical task files live
 default_base: main        # detected git default branch; --base overrides it
 branch_prefix: task/      # per-task branch = &lt;branch_prefix&gt;&lt;id&gt;-&lt;slug&gt;
@@ -509,7 +503,6 @@ capabilities:
   api:  { run: "npm run start:dev", port_base: 3180, health: "/health" }  # omit if no api
   tests: { api: "npm test" }   # use `root` for a repo-level suite; omit absent runners
 standing_checks_extra: []      # project-specific standing checks (starts empty)
-github: { label: "orch" }      # github-issues backend only; drop otherwise
 ---
 Free-form project notes /junkd:orch should know: conventions, gotchas, where the visual spec lives,
 calibration values that must never be guessed, etc.</code></pre>
@@ -523,7 +516,6 @@ calibration values that must never be guessed, etc.</code></pre>
       <tr><td><code>capabilities.web</code> / <code>.api</code></td><td><code>run</code> (dev-server command), <code>port_base</code>, <code>health</code> path. <strong>Omit the whole block if the layer doesn't exist</strong> — its standing checks are then skipped.</td></tr>
       <tr><td><code>capabilities.tests</code></td><td>Test command map (<code>{ pkg: "cmd" }</code>); use <code>root</code> for a repo-level suite.</td></tr>
       <tr><td><code>standing_checks_extra</code></td><td>Project-specific standing checks (starts empty); <code>/junkd:orch-init</code> proposes rows from the rules in <code>CLAUDE.md</code>/<code>AGENTS.md</code>.</td></tr>
-      <tr><td><code>github.label</code></td><td>Only for the <code>github-issues</code> backend — the label to pull.</td></tr>
       <tr><td><em>(prose below the frontmatter)</em></td><td>Anything the orchestrator should know: conventions, the visual-spec path, calibration values that must never be guessed.</td></tr>
     </tbody>
   </table></div>

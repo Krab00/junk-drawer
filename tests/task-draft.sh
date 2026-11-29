@@ -1096,7 +1096,7 @@ case_ "from-spec force keeps"
 run fs "$spec" T1 --worker-class B --force
 [ "$rc" = 0 ] && cmp -s "$task" "$tmp/first.md" || fail "--force with the same inputs gave another file"
 # a backslash-newline in the replacement is the newline both GNU and BSD sed take
-sed_i 's/^status: todo$/status: in_progress/; s/^deps: \[\]$/deps: [T0, T00]/; s/^source: adhoc$/source: github#12/; s/^source_updated_at:$/source_updated_at: 2026-11-01T10:00:00Z\
+sed_i 's/^status: todo$/status: in_progress/; s/^deps: \[\]$/deps: [T0, T00]/; s/^source: adhoc$/source: linear:ENG-12/; s/^source_updated_at:$/source_updated_at: 2026-11-01T10:00:00Z\
 critical: true/' "$task"
 printf '\n## Verification — task/T1\n| AC | verdict |\n|---|---|\n| AC1 | PASS |\n' >> "$task"
 run fs "$spec" T1 --worker-class C --force
@@ -1105,7 +1105,7 @@ run fs "$spec" T1 --worker-class C --force
 title: Greeting with a title
 status: in_progress
 deps: [T0, T00]
-source: github#12
+source: linear:ENG-12
 source_updated_at: 2026-11-01T10:00:00Z
 critical: true
 criteria_source: verbatim
@@ -1218,6 +1218,13 @@ git -C "$r2" init -q
 ln -s "$tmp/outside-tasks" "$r2/.orch/tasks"
 run python3 -I "$fromspec" "$spec" T1 --root "$r2"
 [ "$rc" = 2 ] && grep -qF 'resolves outside the repo' <<<"$err" && [ -z "$(ls -A "$tmp/outside-tasks")" ] || fail "a tasks dir linked outside the repo: $rc $err"
+case_ "from-spec: a config orch-state refuses stops it, no fallback to .orch/tasks"
+rgh="$tmp/rgh"
+cp -a "$repo" "$rgh"
+printf -- '---\nbackend: github-issues\ntasks_dir: ".orch/custom"\n---\n' > "$rgh/.orch/config.md"
+run python3 -I "$fromspec" "$rgh/docs/designs/greet.md" T9 --root "$rgh"
+[ "$rc" = 2 ] && [ "$err" = "task-from-spec: orch: backend 'github-issues' is not supported (adhoc | manifest | linear-mcp)" ] &&
+    [ ! -e "$rgh/.orch/tasks/T9.md" ] && [ ! -e "$rgh/.orch/custom/T9.md" ] || fail "a refused backend: $rc $err"
 case_ "from-spec symlink target"
 printf 'INSIDE-VICTIM\n' > "$repo/victim2.md"
 rm -f "$repo/.orch/tasks/T7.md"

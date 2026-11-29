@@ -19,11 +19,13 @@ One plugin for six tools and the frame over them. Every command is a skill of ju
 | `/junkd:tools [agents \| tools \| mcp \| skills]` | Open or close the tools pane: this session's agents over the repo's worktrees, and the tools, MCP servers and skills it used (Claude Code only) |
 | `/junkd:task-draft <id> [input] [--unattended]` | Turn a task into a reviewed EGM spec (the `egm` plugin) and an orch task file; with `egm_models` on, first check that the lowest class of the model registry understands it; off until `egm_enabled` (Claude Code) ([egm](#egm)) |
 | `/junkd:explain <topic>` | Explain a topic from the repo in the format that fits: a slider page for parameters, a Mermaid diagram for structure or flow, STE text otherwise |
+| `/junkd:deep-research <question>` | Research a broad question with parallel research sub-agents, check the key facts against primary sources, and write one cited report (`.orch/research/` when the repo has `.orch/`, else in the reply) |
+| `/junkd:security-audit [full\|last] [--budget N] [--from <ref>] [--severity <s>] [<path>...]` | Audit the whole repo in parallel units (`full`) or only the changes since the committed checkpoint (`last`) with the `security-auditor` role; `bin/security-gate` gives the verdict, the report stays local in `.orch/security/runs/` ([security-audit](#security-audit)) |
 | `/junkd:junkd` (`/junkd` where the host resolves it) | Open or close the junkd set of panes (Claude Code only) |
 
-On Antigravity CLI (`agy`) the same fifteen skills answer as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`,
+On Antigravity CLI (`agy`) the same seventeen skills answer as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`,
 `/junkd:orch`, `/junkd:orch-init`, `/junkd:direction`, `/junkd:tldr`, `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:tools`, `/junkd:explain`,
-`/junkd:dashboard`, `/junkd:task-draft`; and `/junk-drawer:junk-drawer` for the catalog), installed as a dereferenced native package via `bin/agy-plugin.sh` with 10 converted
+`/junkd:dashboard`, `/junkd:task-draft`, `/junkd:deep-research`, `/junkd:security-audit`; and `/junk-drawer:junk-drawer` for the catalog), installed as a dereferenced native package via `bin/agy-plugin.sh` with 11 converted
 `agents/*.md` roles, root `hooks.json` (`orch-agy-hook`, `tldr-hook`, `ctx-limit-hook`), `statusline-setup --agy`, the
 detached 24/7 `ahandoff` factory, `core_output_style: "off"` by default, and the Duet UI (`/junkd:junkd` TUI arrow menu +
 `/junkd:junkd web` 6-tab `127.0.0.1` panel with automatic SSH tunnel fallback). On Codex the same skills answer as `$handoff`, `$orch`, `$tldr`, `$ctx-limit`… (the model sees them as `junkd:<name>`), on Kimi
@@ -631,7 +633,7 @@ runner → build + behaviour checks stand in).
 
 ```markdown
 ---
-backend: adhoc            # adhoc | manifest | github-issues | linear-mcp
+backend: adhoc            # adhoc | manifest | linear-mcp
 tasks_dir: .orch/tasks    # canonical task files live here
 default_base: main        # detected git default branch; --base overrides it
 branch_prefix: task/      # per-task branch = <branch_prefix><id>-<slug>
@@ -642,20 +644,25 @@ capabilities:
   security: { severity: high } # omit unless there is a web app, an api, or a security-named file
 standing_checks_extra: []     # project-specific standing checks
 specs: [PRD.md, specs/*.md]   # spec files /junkd:direction checks; omit when none
-github: { label: "orch" }     # github-issues backend only
 ---
 Free-form project notes the orchestrator should know (conventions, gotchas, the visual spec path,
 calibration values that must never be guessed).
 ```
 
-`capabilities.security` turns on the security standing check. `/junkd:orch-init` proposes it with
+`capabilities.security` turns on the end-of-run security gate. `/junkd:orch-init` proposes it with
 `severity: high` when the repo has a web app, an api, or a file whose name matches
-`auth|login|session|token|secret|upload|exec|spawn|sql|query`. Declared, every verify round (fix rounds
-too) has the `verify-coordinator` spawn one fresh reviewer (Sonnet; Opus when the diff touches such a
-file) that runs Claude Code's built-in `security-review` skill over `git diff <base>...<branch>`. Each
-finding at or above `severity` is a `FAIL` row with `file:line` and the class; a lower finding is a note
-under the table; no finding is one `PASS` row; a reviewer that cannot run is a `PM-REVIEW` row. Absent,
-no security check runs.
+`auth|login|session|token|secret|upload|exec|spawn|sql|query`. Declared (and the `security` stage not
+skipped), once every task of the run is verified and `done`, one `security-auditor` audits the combined
+diff against the base (`<base>...<integration-branch>` with `--single-pr`, `<base>...<last branch>` in
+`chain`/`all`, every done branch's range in a `batch`, `<base>...<branch>` for one task or a `free` run) and
+`bin/security-gate` gives the verdict; the model never decides it. PASS is a line in each task's
+verification section. FAIL sends the task that changed the file back from `done` to a security fix round
+(same implementer, fresh `verify-coordinator`, the gate again), within the task's rounds and at least one;
+still failing, the task is `blocked` with the reason `security`. INCOMPLETE is retried once, then reported
+as `SECURITY: INCOMPLETE` and "security not verified" in each PR, never as a pass. The summary has one
+`SECURITY:` line above `BACKLOG:`. The run's files stay in the git-ignored `.orch/security/runs/`: PRs,
+tracker comments and task files get only counts, severity, class and file paths. The gate never moves
+the `/junkd:security-audit` checkpoint. Absent, no security check runs.
 
 ### Recommended env for the orchestrator session
 
@@ -664,14 +671,15 @@ Start the session that runs `/junkd:orch` with `ENABLE_STOP_REVIEW=0` in its env
 Stop-time diff review. In an orch run that review fires in whichever agent stops, reads a diff that
 other agents change between its turns, and its findings stay in that agent: the orchestrator never sees
 them and they block nothing. The commit/push review stays on: it runs in the implementer at the moment
-it commits, on that commit alone, so it is still a useful first warning. The `security` standing check
-above is what gates `done`.
+it commits, on that commit alone, so it is still a useful first warning. The end-of-run security gate
+above is the run's security verdict.
 
 ### Modes
 
 | Command | What it does |
 |---|---|
 | `/junkd:orch <free text>` | **Adhoc single task** — create a task file from the prompt, freeze criteria interactively, then the loop |
+| `/junkd:orch free [<text> \| <tracker URL> \| <tracker key> \| <run id>]` | **One-off run** — no backlog entry, no drafting: one gitignored plan file `.orch/runs/<id>.md` (criteria, plan, run state) that survives `/clear` and handoffs; a Linear / Jira item is fetched once and gets one outcome comment (a GitHub issue is refused: paste its text); resume with `/junkd:orch free <id>` |
 | `/junkd:orch <ID> [<ID>…]` | Run explicit tasks from the store |
 | `/junkd:orch batch [N]` | Up to N independent tasks in **parallel** (default N=3) |
 | `/junkd:orch chain [N]` | Task-by-task, each branch **stacked** on the previous |
@@ -679,7 +687,9 @@ above is what gates `done`.
 
 Flags (any mode): `--rounds R` (fix-loop cap, default the `rounds` setting) · `--base <branch>` · `--deep` (fan-out a
 big task via `lead-implementer`) · `--single-pr[=<branch>]` (one integration branch + one draft PR
-for the whole run).
+for the whole run) · `--skip <ids|none>` / `--with <ids>` (the run's stages: `test-audit`, `ui`, `e2e`, `test-plan`,
+`security`, `direction`, `pr-monitor`; without them Claude Code opens the stage picker pane and other hosts ask; a
+skipped stage is a `SKIPPED (user)` row, never a pass).
 
 An `all` or `--single-pr` run whose config declares `specs:` ends with the direction check (see
 [direction](#direction)) before the PR step and the push, and its summary quotes the `DIRECTION:` line. `batch`,
@@ -722,8 +732,10 @@ Drive a full drain with **`/loop /junkd:orch all`** — it keys off this line an
 |---|---|
 | `adhoc` | No tracker; task files are the whole source of truth (`/junkd:orch <free text>` creates them) |
 | `manifest` | Same, but you maintain the task files by hand |
-| `github-issues` | Pull labelled issues → task files, push a status comment back (needs `gh`) |
 | `linear-mcp` | Pull/push via the Linear MCP **in-conversation** — thin in v0.1 (see limitations) |
+
+0.15.0 removed the `github-issues` backend (breaking): a config that still names it, or any other backend, stops
+`orch-state` and `orch-sync` with `orch: backend '<name>' is not supported (adhoc | manifest | linear-mcp)`.
 
 ### Agents
 
@@ -738,6 +750,7 @@ a different model only when the user asked for it.
 | `verify-coordinator` | opus | the whole verification of one task: builds the verify env, runs the inline checks, audits the shipped tests itself, spawns `ui-reviewer` (and `test-planner` for a `critical: true` task), writes the verdict table |
 | `test-planner` | sonnet | derives the mandatory test matrix from the diff (happy + edge rows with real induction recipes); spawned only for a `critical: true` task or on request |
 | `ui-reviewer` | sonnet | drives the browser (chrome-devtools MCP, agent-browser, playwright MCP, agent-device: first found), a screenshot per UI criterion |
+| `security-auditor` | opus | spawned by `/junkd:security-audit` and by orch's end-of-run security gate: audits a diff, paths or the repo source-to-sink, has each candidate refuted by at most 3 fresh helpers, writes `findings.json` + `run.json`; `bin/security-gate` decides PASS/FAIL/INCOMPLETE |
 
 On Claude Code each is the agent type `junkd:<role>` (`junkd:implementer`, …). The real files live in
 `skills/orch/roles/`; `agents/` at the plugin root is a symlink to them (see the layout note in the repo
@@ -954,6 +967,12 @@ of truth — no separate manifest to drift):
   [t3dotgg/tstack](https://github.com/t3dotgg/tstack) (MIT, Copyright (c) 2026 Theo Browne): one line per new CI,
   review or thread event, exit 0 done, 1 needs action, 2 bad input; state in `~/.local/state/pr-wait/`. Needs
   `python3` and `gh`.
+- `bin/security-gate <out dir> [--threshold <severity>]` — the verdict of a `security-auditor` run: checks the shape
+  of `findings.json` and `run.json`, exit 1 FAIL (a confirmed finding at or above the threshold), 2 INCOMPLETE (a file
+  missing or invalid, or the run incomplete), 0 PASS; `needs_validation` never fails it. Needs `jq`. The role is
+  inspired by [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill) (MIT, Copyright (c) 2025-2026 Cloudflare, Inc.).
+- `bin/security-checkpoint` — the deterministic half of `/junkd:security-audit` (`get`, `resolve`, `init`, `prev`,
+  `merge`, `set`); see [security-audit](#security-audit). orch's end-of-run security gate uses only its `init`.
 - `bin/orch-sync` — the task-store ⇄ backend bridge.
 
 `bin/` at the plugin root links into `skills/junkd/bin/`, whose entries link to `../../orch/bin/<script>`;
@@ -1334,6 +1353,67 @@ The page has no `http(s)` load, no `fetch` and no module script. It lands in the
 when the Artifact tool exists, the page is also published as an Artifact; the other hosts have no such tool and stop
 at the path. Hosts: Claude Code (`/junkd:explain`), Codex (`$explain`), Kimi Code (`/skill:explain`) and OpenCode
 (`/explain`).
+
+## deep-research
+
+`/junkd:deep-research <question>` researches a broad question on the web. It is Markdown only: no hook, no setting,
+no pane. The model acts as the lead researcher: it splits a broad question into 3 to 5 tracks that do not overlap (a
+narrow one gets a direct answer or at most 2 tracks), gives each track to a research sub-agent with its own angle, time
+frame, source scope and a budget of 8 to 12 searches, and writes one report. The sub-agents check claims against
+primary sources and return exact quotes with URLs; on an empty budget they return what they verified plus the open
+gaps. The lead allows at most one follow-up pass, and a fresh check of the numbers only for a high-stakes report.
+
+The report opens with a two-sentence summary, cites inline with clickable links and ends with `## Unresolved`. It goes
+to `.orch/research/<slug>.md` when the repo has `.orch/` (never overwritten: `-2`, `-3`…), else into the reply. On
+Claude Code each track is an `Agent` call with `model: sonnet` (`WebSearch`, `WebFetch`); on Antigravity CLI an
+`invoke_subagent` of type `research` (`browser` for full or logged-in pages); a host with no sub-agents runs the tracks
+one after the other. Hosts: Claude Code (`/junkd:deep-research`), Codex (`$deep-research`), Kimi Code
+(`/skill:deep-research`) and OpenCode (`/deep-research`). The workflow is inspired by the deep-research skill of
+google-gemini/demolab (Apache-2.0).
+
+## security-audit
+
+`/junkd:security-audit [full|last] [--budget N] [--from <ref>] [--severity low|medium|high] [<path>...]` runs the
+orch `security-auditor` role on demand. The model only fixes the scope, cuts it into units and briefs the auditors;
+`bin/security-checkpoint` does the deterministic parts and `bin/security-gate` gives the verdict.
+
+- `full` audits the whole repo. The model cuts `git ls-files` into units by subsystem or top-level area (no vendored,
+  generated, lock or binary files) and runs one auditor per unit in parallel on scope `paths`, at most `--budget`
+  auditors (default 6; each keeps its own cap of 3 refuter helpers). The units that did not fit are listed as not
+  covered and the run is `incomplete`.
+- `last` (the default) audits only `git diff <checkpoint>...HEAD`, as a partial audit: usually one auditor, split by
+  area within the budget when the diff is large. The findings of the previous local run that are still open are
+  re-checked, and the rejected ones are not raised again (skipped when there is no earlier run on this machine).
+  `--from <ref>` replaces the checkpoint. No checkpoint and no `--from`: the skill does not guess; it offers `full`
+  or `--from <ref>`.
+- Trailing paths restrict either mode; `--severity` is the gate threshold (default `capabilities.security.severity`
+  of `.orch/config.md`, else `high`).
+
+`security-checkpoint merge` joins the units into one `findings.json` (ids prefixed `<unit>:`), `run.json` and
+`security-audit.md` in `.orch/security/runs/<UTC stamp>-<short sha>/`. The runs stay local:
+`.orch/security/.gitignore` ignores `runs/`, so vulnerability details never land in git.
+
+The checkpoint `.orch/security/checkpoint.json` (`sha`, `date`, `mode`, `base`) is committed, so it is shared by
+every machine of the user. `security-checkpoint set` writes it only after a run whose gate is PASS (not FAIL, so the
+next `last` run re-audits the range together with the fix), that was not path-restricted and, for `last`, whose range
+starts at or before the existing checkpoint (a `--from` after it would skip unaudited commits); the skill never commits: it tells the user to commit the file.
+On a branch that is not `base`, `date` is the fork point's date, so the fallback below never skips a base commit that
+landed meanwhile. `resolve` uses `sha` when it
+is an ancestor of HEAD, else (after a squash merge or a rebase) the newest commit of `base` at or before `date`, and
+says which. Anyone who can commit can edit the file, so `resolve` rejects a malformed sha or date, a future date and a
+date after the commit's own, and prints a provenance line (who last committed the checkpoint, how many commits
+touched it since the start, uncommitted local edits); a `last` reply repeats it. `init` and `set` never write through
+a symlink or outside the repo. Exit codes: 0 done, 2 bad arguments, an unreadable file or a refused write path, 3 no
+checkpoint (or no earlier run for `prev`), 4 no commit found, 5 the checkpoint was not moved, 6 the checkpoint was
+rejected.
+
+The reply is the gate line, the counts, the local report path, whether the checkpoint moved, and each confirmed
+finding at or above the threshold with `file:line`. On Claude Code each auditor is an `Agent` call with
+`subagent_type: "junkd:security-auditor"` and `model: "opus"`; on Antigravity CLI an `invoke_subagent` of type
+`security-auditor`; other hosts inline `./roles/security-auditor.md` into a sub-agent. Hosts: Claude Code
+(`/junkd:security-audit`), Codex (`$security-audit`), Kimi Code (`/skill:security-audit`) and OpenCode
+(`/security-audit`). The method is inspired by
+[cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill) (MIT).
 
 ## dashboard
 
@@ -1851,11 +1931,13 @@ test.
 - `skills/orch/dashboard/` — the dashboard page (`orch-dashboard.html`), its timeline scale (`scale.js`) and the
   demo data with the data contract (`status.sample.js`); `skills/orch/bin/orch-status` its shell writer.
 - `skills/<name>/SKILL.md` — one per command (`junkd`, `handoff`, `handon`, `ahandoff`, `orch`, `orch-init`,
-  `tldr`, `ctx-limit`, `ctx-tokens`, `statusline`, `tools`, `explain`, `dashboard`, `direction`, `task-draft`); the real helpers live inside their skill (`skills/handoff/bin`, `skills/task-draft/bin`,
+  `tldr`, `ctx-limit`, `ctx-tokens`, `statusline`, `tools`, `explain`, `dashboard`, `direction`, `task-draft`, `deep-research`, `security-audit`); the real helpers live inside their skill (`skills/handoff/bin`, `skills/task-draft/bin`, `skills/security-audit/bin`,
   `skills/orch/bin` (with `orch-watch`), `skills/orch/scripts`, `skills/orch/roles`, `skills/tldr/bin`, `skills/ctx-limit/bin`
   (`ctx-limit`, `ctx-limit-hook`), `skills/ctx-tokens/bin`, `skills/statusline/bin` (`statusline.sh`,
   `statusline-setup`), `skills/junkd/scripts/setup.sh`, `skills/junkd/scripts/cache-check.sh`). `host-lib` has a
-  real copy in each skill that sources it (handoff, handon, tldr, ctx-limit, ctx-tokens).
+  real copy in each skill that sources it (handoff, handon, tldr, ctx-limit, ctx-tokens); `skills/security-audit`
+  ships real copies of `security-gate` and `roles/security-auditor.md` from `skills/orch`, and `skills/orch/bin` a real
+  copy of `security-checkpoint` from `skills/security-audit`.
 - `bin/`, `scripts/`, `agents/` at the plugin root — links: `bin -> skills/junkd/bin` and `scripts ->
   skills/junkd/scripts` (each entry a link to its skill's real file), `agents -> skills/orch/roles`, as the
   layout invariant of `tests/smoke.sh` asks.
