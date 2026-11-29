@@ -33,8 +33,9 @@
 #       (the unit reports in order). The run is incomplete when a unit is incomplete or has no valid output, a unit
 #       audited another head, or an --uncovered unit is named. --head defaults to HEAD. Then run security-gate on it.
 #   security-checkpoint set <run dir> --mode full|last [--restricted]
-#       Runs security-gate on <run dir> and writes the checkpoint at its run.json head_sha, unless the gate says
-#       INCOMPLETE or the run was --restricted to paths. It never stages or commits.
+#       Runs security-gate on <run dir> and writes the checkpoint at its run.json head_sha only when the gate says PASS:
+#       not on FAIL (the next `last` run re-audits the same range together with the fix), not on INCOMPLETE, not for a
+#       run --restricted to paths. It never stages or commits.
 # init and set refuse to write when .orch, .orch/security, its runs/, .gitignore or checkpoint.json is a symlink, or
 # when .orch/security resolves outside the repo; the checkpoint goes through a mktemp file moved into place.
 #
@@ -227,7 +228,7 @@ set)
     case "$mode" in full|last) ;; *) usage ;; esac
     [ -z "$restricted" ] || die 5 "checkpoint not moved: a path-restricted run"
     set +e; gate=$("$here/security-gate" "$dir"); rc=$?; set -e
-    case $rc in 0|1) ;; *) die 5 "checkpoint not moved: ${gate:-security-gate exited $rc}" ;; esac
+    case $rc in 0) ;; 1) die 5 "checkpoint not moved: ${gate:-gate FAIL} (the next last run re-audits this range with the fix)" ;; *) die 5 "checkpoint not moved: ${gate:-security-gate exited $rc}" ;; esac
     sha=$(jq -r '.head_sha // empty' "$dir/run.json" 2>/dev/null) || true
     sha=$(git -C "$root" rev-parse --verify --quiet "${sha:-none}^{commit}") || die 2 "$dir/run.json head_sha is not a commit"
     date=$(TZ=UTC git -C "$root" log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ "$sha")

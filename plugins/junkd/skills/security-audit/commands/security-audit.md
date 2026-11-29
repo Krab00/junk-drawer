@@ -99,7 +99,7 @@ stays as it is: the merge marks it invalid.
 `{"sha", "date" (its committer date, ISO UTC), "mode": "full|last", "base" (the branch the fallback searches)}`.
 
 Run `<bin>/security-checkpoint set <run> --mode <full|last>`, with `--restricted` when trailing paths were given.
-It writes the checkpoint at the audited `head` only when the gate is not INCOMPLETE and the run was not
+It writes the checkpoint at the audited `head` only when the gate is PASS (not FAIL, so the next `last` run re-audits the same range with the fix) and the run was not
 path-restricted (exit 0); otherwise it exits 5 and leaves the file as it was. `init` and `set` refuse (exit 2) to
 write through a symlinked `.orch`, `.orch/security`, `runs/`, `.gitignore` or `checkpoint.json`, or into a
 `.orch/security` outside the repo. The skill never stages, commits or

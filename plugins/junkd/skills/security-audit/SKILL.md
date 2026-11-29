@@ -17,6 +17,6 @@ Read `./commands/security-audit.md` from this skill directory completely before 
 - Antigravity CLI: `<bin>` is `skills/junkd:security-audit/bin` inside the installed `junkd` plugin. One parallel `invoke_subagent(TypeName="security-auditor")` per unit when `bin/agy-plugin.sh` installed the agent types, else `TypeName="self"` with `./roles/security-auditor.md` inlined into `Prompt`.
 - Claude Code: `<bin>` is `${CLAUDE_PLUGIN_ROOT}/bin`. Each unit is an `Agent` call with `subagent_type: "junkd:security-auditor"` and `model: "opus"` set explicitly, all units in one message so they run in parallel. On a main loop that the junkd guard holds (Fable), run the git reads through `junkd:orch-ops` with `model: "haiku"`.
 
-The audit is read-only on the code. It writes only under `.orch/security/`: the local run dir, and the checkpoint after a run that qualifies. It never stages, commits or pushes.
+The audit is read-only on the code. It writes only under `.orch/security/`: the local run dir, and the checkpoint after a run that qualifies (gate PASS, not path-restricted). It never stages, commits or pushes.
 
 Attribution: the audit method is inspired by cloudflare/security-audit-skill (MIT).

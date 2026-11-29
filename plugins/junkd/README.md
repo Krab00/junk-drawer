@@ -1393,8 +1393,8 @@ orch `security-auditor` role on demand. The model only fixes the scope, cuts it 
 `.orch/security/.gitignore` ignores `runs/`, so vulnerability details never land in git.
 
 The checkpoint `.orch/security/checkpoint.json` (`sha`, `date`, `mode`, `base`) is committed, so it is shared by
-every machine of the user. `security-checkpoint set` writes it only after a run whose gate is not INCOMPLETE and that
-was not path-restricted; the skill never commits: it tells the user to commit the file. `resolve` uses `sha` when it
+every machine of the user. `security-checkpoint set` writes it only after a run whose gate is PASS (not FAIL, so the
+next `last` run re-audits the range together with the fix) and that was not path-restricted; the skill never commits: it tells the user to commit the file. `resolve` uses `sha` when it
 is an ancestor of HEAD, else (after a squash merge or a rebase) the newest commit of `base` at or before `date`, and
 says which. Anyone who can commit can edit the file, so `resolve` rejects a malformed sha or date, a future date and a
 date before the commit's own, and prints a provenance line (who last committed the checkpoint, how many commits

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # skills/security-audit/bin/security-checkpoint over throwaway git repos in a temp dir: no checkpoint (get and resolve
 # exit 3), init (the runs dir and the .gitignore), merge of two unit dirs (prefixed ids, summed counts, an uncovered
-# unit), set then get, set refused for a path-restricted and an INCOMPLETE run, resolve with an ancestor sha (and its
+# unit), set then get, set refused for a path-restricted, an INCOMPLETE and a FAIL run, resolve with an ancestor sha (and its
 # provenance line), with --from, the rejects of a tampered checkpoint (malformed sha or date, a future date, a date
 # before the commit), the fallback by date when the sha left the history (a squash merge), and writes refused
 # through a symlinked checkpoint.json or .orch/security.
@@ -114,6 +114,15 @@ run get; expect 0 "get"
 run prev "$r2"; expect 0 "prev"
 [ "$out" = "$r1" ] || fail "prev printed $out, want $r1"
 run prev "$r1"; expect 3 "prev with no earlier run"
+
+case_ "set: gate FAIL leaves the checkpoint unchanged"
+run init; rf=$out
+unit "$rf" all complete confirmed
+run merge "$rf" --kind repo --value . --threshold low; expect 0 "merge for FAIL"
+before=$(cat "$repo/.orch/security/checkpoint.json")
+run set "$rf" --mode last; expect 5 "set on a FAIL run"
+case "$out" in *"checkpoint not moved: SECURITY: FAIL"*) ;; *) fail "set FAIL message: $out" ;; esac
+[ "$(cat "$repo/.orch/security/checkpoint.json")" = "$before" ] || fail "a FAIL run moved the checkpoint"
 
 case_ "resolve: ancestor sha and provenance"
 run resolve; expect 0 "resolve ancestor, file not committed"

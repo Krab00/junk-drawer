@@ -39,7 +39,7 @@ without the `orch_` prefix. Use them for the whole run:
   do here. A run you were asked for goes ahead either way.
 - `rounds=<n>` — the fix-round cap (§5); `--rounds R` overrides it for this run.
 - `ui_review=true|false` — `false`: no `ui-reviewer` is spawned; the UI criteria become
-  `PM-REVIEW` rows (reason: ui_review off). Pass the value to every `verify-coordinator` (§4). It is the
+  `PM-REVIEW` rows (reason: ui_review off, but "ui skipped" when `ui` is also in the skip list: a user skip wins). Pass the value to every `verify-coordinator` (§4). It is the
   default of the `ui` stage (§0a), which decides for the run.
 - `monitor_pr=true|false` — `true`: after a task's draft PR opens, watch it through CI and review bots
   and fix real findings (§5, **Monitor PR**). `false` (default): no watching; the PR is left as opened. It is
@@ -212,7 +212,7 @@ it again.
 *   A task file that exists (hand-written, or from `orch-sync pull`): copy its
     `## Description` body to `.orch/taskdraft/<id>/input.md` and run
     `/junkd:task-draft <id> .orch/taskdraft/<id>/input.md`.
-*   In `/loop`, `batch` and `all`, append `--unattended`. In every other
+*   In `/loop`, `batch`, `all` or with `--unattended`, append `--unattended`. In every other
     mode, task-draft asks its open questions through you, one batch per
     gate: ask the user and wait for the answer. Never answer a task-draft
     question yourself.
@@ -463,8 +463,8 @@ outlives the orch worktree):
   goes to the task whose branch changed one of its files (several → the last of them in run order); a finding no
   task changed goes to the last task this invocation finished (in `--single-pr` `batch`, the last one merged into
   the integration branch). Each such task's verification section gets the line `security: FAIL` with, per
-  finding, its severity, class and files; the task goes back from `done` (`orch-state set <id> in_progress`;
-  `orch-state --run set` for a free run) to a **security fix round**:
+  finding, its severity, class and files; the task goes back to `in_progress` (`orch-state set <id> in_progress`; a free
+  run is still `in_progress` here: it only reaches `done` or `blocked` at End) to a **security fix round**:
   - the same implementer while it is alive and under `implementer_ctx_k` (§0), else a fresh one, gets only its
     findings: their ids and the absolute run dir, where it reads each full finding (trace, scenario, fix). Its
     brief says: never copy a trace, scenario or fix into a commit message, code comment, PR or report; name a
@@ -593,6 +593,7 @@ Print one `SECURITY:` line above the `BACKLOG:` line too, over every **Security 
 `SECURITY: INCOMPLETE <reason> — <n> task(s) not verified`; or `SECURITY: SKIPPED (user)`. Without
 `capabilities.security` the line is `SECURITY: not run — capabilities.security not declared`; with no task
 finished `done`, `SECURITY: not run — no finished task`.
+When gate runs disagree, the one line follows `security-gate`'s precedence: FAIL over INCOMPLETE over PASS.
 When stages were skipped (§0a), print `Stages skipped (user): <ids>` in the summary too. End with
 **exactly one** of these lines (a `/loop` driver keys off it):
 
