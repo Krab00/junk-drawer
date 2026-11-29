@@ -672,6 +672,7 @@ above is what gates `done`.
 | Command | What it does |
 |---|---|
 | `/junkd:orch <free text>` | **Adhoc single task** — create a task file from the prompt, freeze criteria interactively, then the loop |
+| `/junkd:orch free [<text> \| <issue URL> \| <tracker key> \| <run id>]` | **One-off run** — no backlog entry, no drafting: one gitignored plan file `.orch/runs/<id>.md` (criteria, plan, run state) that survives `/clear` and handoffs; a GitHub / Linear / Jira item is fetched once and gets one outcome comment; resume with `/junkd:orch free <id>` |
 | `/junkd:orch <ID> [<ID>…]` | Run explicit tasks from the store |
 | `/junkd:orch batch [N]` | Up to N independent tasks in **parallel** (default N=3) |
 | `/junkd:orch chain [N]` | Task-by-task, each branch **stacked** on the previous |

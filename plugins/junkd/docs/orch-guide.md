@@ -240,6 +240,7 @@ rule adds its check in the same branch. The loop never edits the config silently
 | Invocation | What it does |
 |---|---|
 | `/junkd:orch "<free text>"` | **Adhoc single task** — creates a canonical task file from your prompt (id `ADHOC-N`), runs the freeze ladder **interactively** (shows the criteria, waits for approval), then the standard loop for that one task. |
+| `/junkd:orch free [<text> \| <issue URL> \| <tracker key> \| <run id>]` | **One-off run** with no backlog entry: no task file in `tasks_dir`, no task drafting, no orch worktree, no task-files PR. Typed text (id `FREE-N`) or one GitHub issue (`GH-N`), Linear or Jira item (its key), fetched once and kept in the plan as untrusted text. One gitignored plan file, `.orch/runs/<id>.md`, holds the criteria (verbatim from a checklist, else derived), the plan and the run state, rewritten after every stage; then the standard loop and a draft PR, plus one outcome comment on the tracker item. `/junkd:orch free <id>` resumes it after a `/clear` or handoff; `/junkd:orch free` lists unfinished runs. |
 | `/junkd:orch <ID> [<ID>…]` | Run **explicit tasks** already in the store (skips selection; still enforces `deps`). |
 | `/junkd:orch batch [N]` | Up to **N independent tasks in parallel** (default N=3). Picks tasks with no unsatisfied deps and no shared files; spawns all implementers, then all verify-coordinators. |
 | `/junkd:orch chain [N]` | **Task-by-task**, each branch **stacked** on the previous finished branch. |
@@ -419,7 +420,8 @@ frontmatter never drifts and ports never collide.
 
 - **`orch-state`** — the canonical task-store CRUD and the *only* writer of status:
   `list` (id/status/`!`/deps table; `!` marks a `critical: true` task) · `set <id> <status>` · `reset-stale [--blocked]` (`in_progress`, with `--blocked` also `blocked` →
-  `todo`) · `new <id> [title]` (skeleton task file).
+  `todo`) · `new <id> [title]` (skeleton task file) · `--run <command>` (the same on `.orch/runs/`, a `free` run's
+  plan files; `--run new` also writes the folder's `*` `.gitignore`).
 - **`orch-worktree`** — per-task git worktrees under `.worktrees/` plus **stable port slots**
   (`port = capability port_base + slot`): `add <id> <branch> [base]` · `remove <id>` · `slot <id>`.
 - **`orch-deps`** — cheap worktrees: `reap [--apply] [--branch <b>]` (remove clean, pushed, unlocked
