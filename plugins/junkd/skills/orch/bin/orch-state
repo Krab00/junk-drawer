@@ -10,8 +10,9 @@
 #                                   # in_progress -> todo (a crashed run); --blocked: blocked -> todo too
 #   orch-state new <id> [title...]  # write a skeleton task file (spec layout)
 #   orch-state cfg <key>            # print a top-level key of the config's frontmatter
-#   orch-state tasks-dir            # print the task dir (tasks_dir, checked to be a folder under .orch/; orch-sync uses it)
-# tasks_dir is read from .orch/config.md (legacy fallback: .claude/orch.config.md).
+#   orch-state tasks-dir            # print the task dir (tasks_dir, checked to be a folder under .orch/)
+# tasks_dir is read from .orch/config.md (legacy fallback: .claude/orch.config.md). A backend other than adhoc,
+# manifest or linear-mcp stops every command that reads the config.
 #   orch-state --run <command> ...  # the same commands on .orch/runs/ (the plan files of `free` runs, never the
 #                                   # backlog) instead of tasks_dir; `--run new` also writes .orch/runs/.gitignore
 #                                   # (`*`) and a skeleton with source: free plus ## Plan and ## Run state
@@ -154,6 +155,9 @@ _tasks_dir() {
   case "$real/" in "$top/.orch/"?*) ;; *) echo "orch: tasks_dir '$td' must be a folder under .orch/ (it lands at $real)" >&2; exit 2 ;; esac
   echo "$root/$td"
 }
+# backend: the config's task backend (orch-sync acts on it). Any other value stops every command here.
+backend=$(_fm_get "$config" backend)
+case "$backend" in ""|adhoc|manifest|linear-mcp) ;; *) echo "orch: backend '$backend' is not supported (adhoc | manifest | linear-mcp)" >&2; exit 2 ;; esac
 tasks_dir=$(_fm_get "$config" tasks_dir)
 tasks_dir=$(_tasks_dir "${tasks_dir:-.orch/tasks}")
 [ -z "$run" ] || tasks_dir=$(_tasks_dir .orch/runs)

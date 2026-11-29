@@ -35,12 +35,10 @@ Gather, quietly:
 
 ## 2. Pick the backend (ask — this is a real choice)
 
-Show the four options and ask which fits; default to `adhoc` if the user just wants to start:
+Show the three options and ask which fits; default to `adhoc` if the user just wants to start:
 - **`adhoc`** — no external tracker; task files in `tasks_dir` are the whole source of truth
   (`/junkd:orch <free text>` creates them). Simplest; `orch-sync` is a no-op.
 - **`manifest`** — same as adhoc but the user maintains the task files by hand.
-- **`github-issues`** — pull issues carrying a label into task files, push a status comment back
-  (needs the `gh` CLI authenticated). Ask for the label (default `orch`).
 - **`linear-mcp`** — sync through the Linear MCP in-conversation (thin in v0.1: `/junkd:orch` does the
   pull/push via MCP; the `orch-sync` script is a stub for this backend).
 
@@ -57,7 +55,7 @@ every run audit the run's combined diff with the `security-auditor` role, gated 
 
 ```markdown
 ---
-backend: adhoc            # adhoc | manifest | github-issues | linear-mcp
+backend: adhoc            # adhoc | manifest | linear-mcp
 tasks_dir: .orch/tasks    # canonical task files live here
 default_base: main        # detected git default branch; --base overrides it
 branch_prefix: task/      # per-task branch = <branch_prefix><id>-<slug>
@@ -69,7 +67,6 @@ capabilities:
 standing_checks_extra: []          # project-specific standing checks (starts empty)
 specs: [PRD.md, specs/*.md]        # spec files /junkd:direction checks; omit when none were found
 worktree_links: [mobile/node_modules, mobile/ios/Pods]   # step 6; omit when none were approved
-github: { label: "orch" }          # github-issues backend only; drop otherwise
 ---
 Free-form project notes /junkd:orch should know: conventions, gotchas, where the visual spec lives,
 calibration values that must never be guessed, etc.

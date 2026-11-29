@@ -639,7 +639,7 @@ sfree=$(flat "$(section "$orch_md" '^## Free mode' '^## 7[.] ')")
 needs "orch.md Free mode" "$sfree" \
     '- nothing → `orch-state --run list`: no `todo` / `in_progress` row → ask what to run; exactly one → resume it; several → list them (id, title, status) and ask which.' \
     '- one word that is the id of a plan in `.orch/runs/` → resume it (**Resume** below).' \
-    '`gh issue view <n|url> --json number,title,body,url` once (`orch-ops` runs it). Run id `GH-<n>`.' \
+    '- a GitHub issue (a `github.com/<owner>/<repo>/issues/<n>` URL or `#<n>`) → refuse it with the one line "GitHub issues are not supported; paste the text" and stop: nothing is fetched, no plan file is written, and the URL is never taken as typed text.' \
     "a Linear issue (a \`linear.app/...\` URL or a key like \`ENG-123\`) → the Linear MCP's get-issue, once. Run id the key." \
     'None connected → say so and ask the user to paste the text; go on with it as typed text, run id the key.' \
     '- anything else → typed text. Run id `FREE-<n>`, one above the highest `FREE-` id in `orch-state --run list`.' \
@@ -670,7 +670,7 @@ needs "orch.md Free mode" "$sfree" \
 # the mode word in the modes list, and the adhoc free-text mode unchanged beside it
 modes=$(flat "$(section "$orch_md" '^## Modes' '^## Loop')")
 needs "orch.md Modes" "$modes" \
-    '- **`/junkd:orch free [<text> | <issue URL> | #<n> | GH-<n> | <tracker key> | <run id>]`** — *one-off run*' \
+    '- **`/junkd:orch free [<text> | <tracker URL> | <tracker key> | <run id>]`** — *one-off run*' \
     'Free text without the word `free` stays the adhoc mode above.' \
     '- **`/junkd:orch <free text>`** — *adhoc single task*: `orch-state new <ID> <title>` (ID like `ADHOC-1`)'
 needs "orch.md Branch rule (free)" "$(flat "$(section "$orch_md" '^## Branch rule' '^## Modes')")" \
@@ -704,7 +704,7 @@ needs "orch.md Free mode (r1)" "$(flat "$(section "$orch_md" '^## Free mode' '^#
     'the plan'"'"'s status stays `in_progress` until **End** sets `done` / `blocked` through `orch-state --run set`' \
     'with a fresh agent spawned as §3 spawns it (its own worktree on that branch; never `orch-worktree add`, which is the verify env'"'"'s and detaches)' \
     '- security: <run dir> <finding ids> | -' \
-    'Never paste tracker text raw into a command: the PR and comment bodies go through a file (`--body-file`)' \
+    'Never paste tracker text raw into a command: the PR body goes through a file (`--body-file`)' \
     'and the §7 `SECURITY:` line (counts only)' \
     '`comment` → post only when the item has no outcome comment of this run yet.'
 needs "orch.md Security gate (r1)" "$(flat "$(section "$orch_md" '^## Security gate' '^## Free mode')")" \
@@ -1050,19 +1050,19 @@ done
 rm -f "$settings_json"
 
 # orch-sync on the adhoc backend is a no-op in both directions
-# orch-sync takes plain task ids only (they name task files and reach gh): an option, a path or a reserved id is
+# orch-sync takes plain task ids only: an option, a path or a reserved id is
 # refused before any backend runs, in the project and in a project that is itself a worktree
 for dir in "$project" "$run"; do
     for cmd in push pull; do
-        for bad in '../../x' '--web' '-R' 'a/b' 'a..b' '_notes' '' 'GH-1;x'; do
-            err=$(cd "$dir" && "$bin/orch-sync" "$cmd" GH-1 "$bad" 2>&1 && echo ACCEPTED || true)
+        for bad in '../../x' '--web' '-R' 'a/b' 'a..b' '_notes' '' 'T-1;x'; do
+            err=$(cd "$dir" && "$bin/orch-sync" "$cmd" T-1 "$bad" 2>&1 && echo ACCEPTED || true)
             [ "$err" = "orch: bad task id '$bad' (letters, digits, . _ -; not starting with _)" ] ||
                 fail "orch-sync $cmd '$bad' in $dir: not refused: $err"
         done
         # the first id is checked too
         err=$(cd "$dir" && "$bin/orch-sync" "$cmd" ../../x 2>&1 && echo ACCEPTED || true)
         [ "$err" = "orch: bad task id '../../x' (letters, digits, . _ -; not starting with _)" ] || fail "orch-sync $cmd ../../x (first id) in $dir: $err"
-        rg -q 'no-op' <<<"$(cd "$dir" && "$bin/orch-sync" "$cmd" GH-1 T-1.x)" || fail "orch-sync $cmd with good ids in $dir: not a no-op"
+        rg -q 'no-op' <<<"$(cd "$dir" && "$bin/orch-sync" "$cmd" T-1 T-1.x)" || fail "orch-sync $cmd with good ids in $dir: not a no-op"
     done
 done
 rg -q 'no-op' <<<"$("$bin/orch-sync" pull)" || fail "orch-sync pull (adhoc) is not a no-op"
@@ -1096,6 +1096,13 @@ for good in '.orch/tasks' '".orch/tasks"' '.orch/new/deep' './.orch/tasks'; do
     want=${good//\"/}; [ "$out" = "$fence/$want" ] || fail "tasks_dir $good: printed $out"
     (cd "$fence" && "$bin/orch-state" list >/dev/null && "$bin/orch-sync" pull >/dev/null) || fail "tasks_dir $good: list or orch-sync refused"
 done
+# a backend other than adhoc | manifest | linear-mcp (github-issues was removed) stops orch-state and orch-sync
+printf -- '---\nbackend: github-issues\n---\n' > "$fence/.orch/config.md"
+for cmd in "orch-state list" "orch-sync pull" "orch-sync push"; do
+    rc=0; out=$(cd "$fence" && $bin/$cmd 2>&1) || rc=$?
+    [ $rc = 2 ] && [ "$out" = "orch: backend 'github-issues' is not supported (adhoc | manifest | linear-mcp)" ] ||
+        fail "backend github-issues: $cmd exited $rc: $out"
+done
 rm -f "$fence/.orch/config.md"
 
 # --run: a free run's plan files live in .orch/runs/ (gitignored by a `*` .gitignore `--run new` writes), out of the
@@ -1103,43 +1110,43 @@ rm -f "$fence/.orch/config.md"
 fence_cfg '.orch/tasks'
 (
     cd "$fence"
-    out=$("$bin/orch-state" --run new GH-45 Fix login) || fail "--run new failed: $out"
-    [ "$out" = "created $fence/.orch/runs/GH-45.md" ] || fail "--run new: printed $out"
+    out=$("$bin/orch-state" --run new ENG-45 Fix login) || fail "--run new failed: $out"
+    [ "$out" = "created $fence/.orch/runs/ENG-45.md" ] || fail "--run new: printed $out"
     [ "$(cat .orch/runs/.gitignore)" = '*' ] || fail "--run new: no * .gitignore in .orch/runs/"
-    rg -q '^source: free$' .orch/runs/GH-45.md || fail "--run new: source is not free"
-    rg -q '^title: Fix login$' .orch/runs/GH-45.md || fail "--run new: title wrong"
+    rg -q '^source: free$' .orch/runs/ENG-45.md || fail "--run new: source is not free"
+    rg -q '^title: Fix login$' .orch/runs/ENG-45.md || fail "--run new: title wrong"
     for h in '## Description' '## Acceptance criteria' '## Plan' '## Run state' '- stage: plan'; do
-        rg -qxF -- "$h" .orch/runs/GH-45.md || fail "--run new: no '$h' line"
+        rg -qxF -- "$h" .orch/runs/ENG-45.md || fail "--run new: no '$h' line"
     done
     [ "$("$bin/orch-state" --run tasks-dir)" = "$fence/.orch/runs" ] || fail "--run tasks-dir: $("$bin/orch-state" --run tasks-dir)"
-    "$bin/orch-state" --run set GH-45 in_progress >/dev/null
-    rg -q '^status: in_progress$' .orch/runs/GH-45.md || fail "--run set: status not written"
-    rg -q '^GH-45[[:space:]]+in_progress' <<<"$("$bin/orch-state" --run list)" || fail "--run list misses GH-45"
+    "$bin/orch-state" --run set ENG-45 in_progress >/dev/null
+    rg -q '^status: in_progress$' .orch/runs/ENG-45.md || fail "--run set: status not written"
+    rg -q '^ENG-45[[:space:]]+in_progress' <<<"$("$bin/orch-state" --run list)" || fail "--run list misses ENG-45"
     # the backlog never sees it: list, set and reset-stale without --run
     "$bin/orch-state" new T-1 >/dev/null
     list=$("$bin/orch-state" list)
     rg -q '^T-1[[:space:]]+todo' <<<"$list" || fail "backlog list misses T-1: $list"
-    if rg -q 'GH-45' <<<"$list"; then fail "backlog list picked up the free run: $list"; fi
+    if rg -q 'ENG-45' <<<"$list"; then fail "backlog list picked up the free run: $list"; fi
     if rg -q 'T-1' <<<"$("$bin/orch-state" --run list)"; then fail "--run list picked up a backlog task"; fi
-    if "$bin/orch-state" set GH-45 done 2>/dev/null; then fail "backlog set reached the free run"; fi
+    if "$bin/orch-state" set ENG-45 done 2>/dev/null; then fail "backlog set reached the free run"; fi
     "$bin/orch-state" reset-stale >/dev/null
-    rg -q '^status: in_progress$' .orch/runs/GH-45.md || fail "backlog reset-stale touched the free run"
+    rg -q '^status: in_progress$' .orch/runs/ENG-45.md || fail "backlog reset-stale touched the free run"
     [ ! -e .orch/tasks/.gitignore ] || fail "backlog new wrote a .gitignore"
     rg -q '^source: adhoc$' .orch/tasks/T-1.md || fail "backlog new: source is not adhoc"
     if rg -q '^## Plan$' .orch/tasks/T-1.md; then fail "backlog new wrote a ## Plan section"; fi
     # --run reset-stale resets the plan file, never a backlog task of the same id (nor fails on a free-only id)
-    "$bin/orch-state" new GH-45 >/dev/null; "$bin/orch-state" set GH-45 done >/dev/null
+    "$bin/orch-state" new ENG-45 >/dev/null; "$bin/orch-state" set ENG-45 done >/dev/null
     out=$("$bin/orch-state" --run reset-stale) || fail "--run reset-stale failed: $out"
-    [ "$out" = "reset GH-45 (in_progress -> todo)" ] || fail "--run reset-stale printed: $out"
-    rg -q '^status: todo$' .orch/runs/GH-45.md || fail "--run reset-stale left the plan file in_progress"
-    rg -q '^status: done$' .orch/tasks/GH-45.md || fail "--run reset-stale reset the backlog task GH-45"
-    rm .orch/tasks/GH-45.md; "$bin/orch-state" --run set GH-45 in_progress >/dev/null
+    [ "$out" = "reset ENG-45 (in_progress -> todo)" ] || fail "--run reset-stale printed: $out"
+    rg -q '^status: todo$' .orch/runs/ENG-45.md || fail "--run reset-stale left the plan file in_progress"
+    rg -q '^status: done$' .orch/tasks/ENG-45.md || fail "--run reset-stale reset the backlog task ENG-45"
+    rm .orch/tasks/ENG-45.md; "$bin/orch-state" --run set ENG-45 in_progress >/dev/null
     "$bin/orch-state" --run new FREE-2 >/dev/null; "$bin/orch-state" --run set FREE-2 in_progress >/dev/null
     "$bin/orch-state" --run reset-stale >/dev/null || fail "--run reset-stale failed on a free-only id"
     rg -q '^status: todo$' .orch/runs/FREE-2.md || fail "--run reset-stale left FREE-2 in_progress"
-    "$bin/orch-state" --run set GH-45 in_progress >/dev/null
+    "$bin/orch-state" --run set ENG-45 in_progress >/dev/null
     # git ignores the plan files and their evidence; the backlog task stays visible
-    mkdir -p .orch/runs/GH-45.evidence && : > .orch/runs/GH-45.evidence/verify-r1.md
+    mkdir -p .orch/runs/ENG-45.evidence && : > .orch/runs/ENG-45.evidence/verify-r1.md
     st=$(git status --porcelain --untracked-files=all)
     if rg -q 'runs/' <<<"$st"; then fail "the free run's files show in git status: $st"; fi
     rg -q 'tasks/T-1.md' <<<"$st" || fail "the backlog task is missing from git status: $st"
@@ -1147,14 +1154,14 @@ fence_cfg '.orch/tasks'
     printf 'mine\n' > .orch/runs/.gitignore
     "$bin/orch-state" --run new FREE-1 >/dev/null
     [ "$(cat .orch/runs/.gitignore)" = mine ] || fail "--run new rewrote an existing .gitignore"
-    if "$bin/orch-state" --run new GH-45 2>/dev/null; then fail "--run new: duplicate id accepted"; fi
+    if "$bin/orch-state" --run new ENG-45 2>/dev/null; then fail "--run new: duplicate id accepted"; fi
     if "$bin/orch-state" --run new 'a..b' 2>/dev/null; then fail "--run new: id with .. accepted"; fi
     if "$bin/orch-state" --run set NOPE done 2>/dev/null; then fail "--run set: unknown id accepted"; fi
 )
 # .orch/runs a link out of the project: every --run command stops on the fence, nothing is written outside
 rm -rf "$fence/.orch/runs" "$fence/.orch/tasks"/*
 ln -s "$tmp/outside" "$fence/.orch/runs"
-for cmd in "--run list" "--run tasks-dir" "--run new FREE-9" "--run set GH-45 done" "--run reset-stale"; do
+for cmd in "--run list" "--run tasks-dir" "--run new FREE-9" "--run set ENG-45 done" "--run reset-stale"; do
     if out=$(cd "$fence" && $bin/orch-state $cmd 2>&1); then fail ".orch/runs link: $cmd ran: $out"; fi
     rg -q "^orch: tasks_dir '.orch/runs' must be a folder under .orch/" <<<"$out" || fail ".orch/runs link: $cmd stopped for another reason: $out"
 done

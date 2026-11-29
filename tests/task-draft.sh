@@ -1096,7 +1096,7 @@ case_ "from-spec force keeps"
 run fs "$spec" T1 --worker-class B --force
 [ "$rc" = 0 ] && cmp -s "$task" "$tmp/first.md" || fail "--force with the same inputs gave another file"
 # a backslash-newline in the replacement is the newline both GNU and BSD sed take
-sed_i 's/^status: todo$/status: in_progress/; s/^deps: \[\]$/deps: [T0, T00]/; s/^source: adhoc$/source: github#12/; s/^source_updated_at:$/source_updated_at: 2026-11-01T10:00:00Z\
+sed_i 's/^status: todo$/status: in_progress/; s/^deps: \[\]$/deps: [T0, T00]/; s/^source: adhoc$/source: linear:ENG-12/; s/^source_updated_at:$/source_updated_at: 2026-11-01T10:00:00Z\
 critical: true/' "$task"
 printf '\n## Verification — task/T1\n| AC | verdict |\n|---|---|\n| AC1 | PASS |\n' >> "$task"
 run fs "$spec" T1 --worker-class C --force
@@ -1105,7 +1105,7 @@ run fs "$spec" T1 --worker-class C --force
 title: Greeting with a title
 status: in_progress
 deps: [T0, T00]
-source: github#12
+source: linear:ENG-12
 source_updated_at: 2026-11-01T10:00:00Z
 critical: true
 criteria_source: verbatim

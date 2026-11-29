@@ -254,7 +254,7 @@ rule adds its check in the same branch. The loop never edits the config silently
 | Invocation | What it does |
 |---|---|
 | `/junkd:orch "<free text>"` | **Adhoc single task** — creates a canonical task file from your prompt (id `ADHOC-N`), runs the freeze ladder **interactively** (shows the criteria, waits for approval), then the standard loop for that one task. |
-| `/junkd:orch free [<text> \| <issue URL> \| <tracker key> \| <run id>]` | **One-off run** with no backlog entry: no task file in `tasks_dir`, no task drafting, no orch worktree, no task-files PR. Typed text (id `FREE-N`) or one GitHub issue (`GH-N`), Linear or Jira item (its key), fetched once and kept in the plan as untrusted text. One gitignored plan file, `.orch/runs/<id>.md`, holds the criteria (verbatim from a checklist, else derived), the plan and the run state, rewritten after every stage; then the standard loop and a draft PR, the end-of-run security gate when `capabilities.security` is declared, and one outcome comment on the tracker item. `/junkd:orch free <id>` resumes it after a `/clear` or handoff; `/junkd:orch free` lists unfinished runs. |
+| `/junkd:orch free [<text> \| <tracker URL> \| <tracker key> \| <run id>]` | **One-off run** with no backlog entry: no task file in `tasks_dir`, no task drafting, no orch worktree, no task-files PR. Typed text (id `FREE-N`) or one Linear or Jira item (its key; a GitHub issue is refused: paste its text), fetched once and kept in the plan as untrusted text. One gitignored plan file, `.orch/runs/<id>.md`, holds the criteria (verbatim from a checklist, else derived), the plan and the run state, rewritten after every stage; then the standard loop and a draft PR, the end-of-run security gate when `capabilities.security` is declared, and one outcome comment on the tracker item. `/junkd:orch free <id>` resumes it after a `/clear` or handoff; `/junkd:orch free` lists unfinished runs. |
 | `/junkd:orch <ID> [<ID>…]` | Run **explicit tasks** already in the store (skips selection; still enforces `deps`). |
 | `/junkd:orch batch [N]` | Up to **N independent tasks in parallel** (default N=3). Picks tasks with no unsatisfied deps and no shared files; spawns all implementers, then all verify-coordinators. |
 | `/junkd:orch chain [N]` | **Task-by-task**, each branch **stacked** on the previous finished branch. |
@@ -369,8 +369,8 @@ id: TASK-123
 title: Fix login redirect
 status: todo            # todo | in_progress | done | blocked
 deps: [TASK-120]        # this task is eligible only once every dep is done
-source: adhoc           # adhoc | github#45 | linear:ABC-12
-source_updated_at:      # stamped on pull; push compares it (drift guard)
+source: adhoc           # adhoc | linear:ABC-12
+source_updated_at:      # the source item's last update, when a sync stamps it
 criteria_source: derived # verbatim | derived
 critical: false         # true: every break kind gets a Break row (set by the freeze ladder)
 ---
@@ -416,14 +416,10 @@ The backend decides where tasks come from and what `orch-sync` does. Set it in t
 |---|---|---|
 | **`adhoc`** | The task files in `tasks_dir` are the whole source of truth; `/junkd:orch "<free text>"` creates them. | `orch-sync` is a **no-op** (the files *are* canon). |
 | **`manifest`** | Same as adhoc, but you maintain the task files **by hand**. | No-op. |
-| **`github-issues`** | GitHub issues carrying a configured label (default `orch`). | **Pull:** issues → task files (`id` becomes `GH-<number>`, the body checklist → acceptance criteria, `updatedAt` stamped as `source_updated_at`). **Push:** a status comment with the verification table + PR link. Needs the `gh` CLI authenticated. |
 | **`linear-mcp`** | Linear, via the Linear MCP. | Sync happens **in-conversation** through the MCP — `/junkd:orch` does the pull/push itself. Thin in v0.1 (see [§10](#10-limitations--v01-notes)). |
 
-**Field ownership + drift guard (`github-issues`).** The tool owns human-set fields (issue state,
-labels); `orch` owns its status comment and never overwrites human edits. Pull stamps
-`source_updated_at`; on push, if the issue changed upstream since that stamp, `orch-sync` **flags it
-and refuses to push** — re-pull first. Issue OPEN/CLOSED maps to `todo`/`done` only (plain issues
-have no rich workflow states); push **never closes an issue and never merges**.
+A config whose `backend` is anything else stops `orch-state` and `orch-sync` with one line naming the
+supported backends. 0.15.0 removed the `github-issues` backend; a config that still names it stops the same way.
 
 ---
 
@@ -444,8 +440,8 @@ frontmatter never drifts and ports never collide.
   follow the repo's AGENTS.md (or CLAUDE.md); if it says nothing, no full install (`npm ci`, `pod install`,
   `bundle install`, ...) — ask the orchestrator. `/junkd:orch-init` writes that section; `orch-worktree add`
   symlinks the config's `worktree_links` from the main checkout.
-- **`orch-sync`** — the task-store ⇄ backend bridge: `pull` / `push` (github via `gh`;
-  `adhoc`/`manifest` no-op; `linear-mcp` an in-conversation stub).
+- **`orch-sync`** — the task-store ⇄ backend bridge: `pull` / `push` (`adhoc`/`manifest` no-op;
+  `linear-mcp` an in-conversation stub).
 
 ---
 
@@ -456,7 +452,7 @@ to run `/junkd:orch-init`.** YAML frontmatter + free-form prose notes:
 
 ```markdown
 ---
-backend: adhoc            # adhoc | manifest | github-issues | linear-mcp
+backend: adhoc            # adhoc | manifest | linear-mcp
 tasks_dir: .orch/tasks    # where the canonical task files live
 default_base: main        # detected git default branch; --base overrides it
 branch_prefix: task/      # per-task branch = <branch_prefix><id>-<slug>
@@ -467,7 +463,6 @@ capabilities:
   security: { severity: high } # omit unless there is a web app, an api, or a security-named file
 standing_checks_extra: []      # project-specific standing checks (starts empty)
 specs: [PRD.md, specs/*.md]    # spec files /junkd:direction checks; omit when none
-github: { label: "orch" }      # github-issues backend only; drop otherwise
 ---
 Free-form project notes /junkd:orch should know: conventions, gotchas, where the visual spec lives,
 calibration values that must never be guessed, etc.
@@ -484,7 +479,6 @@ calibration values that must never be guessed, etc.
 | `capabilities.security` | `severity` (`low` / `medium` / `high`, proposed as `high`): the lowest confirmed finding severity that fails the end-of-run security gate; a missing or other value is read as `high`, with a note in the summary. Absent → no security check (see [§4](#4-standing-checks-gated-by-capabilities), *Security*). |
 | `standing_checks_extra` | Project-specific standing checks (starts empty); `/junkd:orch-init` proposes rows from the rules in `CLAUDE.md`/`AGENTS.md`. |
 | `specs` | Paths or globs of the requirement documents `/junkd:direction` scores the code against. `/junkd:orch-init` proposes them from `PRD*`, `SPEC*`, `specs/`, `docs/ARCHITECTURE*`, `docs/PLAN*` and writes no key when none exist; without it the direction check stops and an `all` run skips it. |
-| `github.label` | Only for the `github-issues` backend — the label to pull. |
 | *(prose below the frontmatter)* | Anything the orchestrator should know: conventions, the visual-spec path, calibration values that must never be guessed. |
 
 `port_base` is the *base* of a per-task range — `orch-worktree` adds a stable slot — so pick bases

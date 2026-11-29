@@ -633,7 +633,7 @@ runner → build + behaviour checks stand in).
 
 ```markdown
 ---
-backend: adhoc            # adhoc | manifest | github-issues | linear-mcp
+backend: adhoc            # adhoc | manifest | linear-mcp
 tasks_dir: .orch/tasks    # canonical task files live here
 default_base: main        # detected git default branch; --base overrides it
 branch_prefix: task/      # per-task branch = <branch_prefix><id>-<slug>
@@ -644,7 +644,6 @@ capabilities:
   security: { severity: high } # omit unless there is a web app, an api, or a security-named file
 standing_checks_extra: []     # project-specific standing checks
 specs: [PRD.md, specs/*.md]   # spec files /junkd:direction checks; omit when none
-github: { label: "orch" }     # github-issues backend only
 ---
 Free-form project notes the orchestrator should know (conventions, gotchas, the visual spec path,
 calibration values that must never be guessed).
@@ -680,7 +679,7 @@ above is the run's security verdict.
 | Command | What it does |
 |---|---|
 | `/junkd:orch <free text>` | **Adhoc single task** — create a task file from the prompt, freeze criteria interactively, then the loop |
-| `/junkd:orch free [<text> \| <issue URL> \| <tracker key> \| <run id>]` | **One-off run** — no backlog entry, no drafting: one gitignored plan file `.orch/runs/<id>.md` (criteria, plan, run state) that survives `/clear` and handoffs; a GitHub / Linear / Jira item is fetched once and gets one outcome comment; resume with `/junkd:orch free <id>` |
+| `/junkd:orch free [<text> \| <tracker URL> \| <tracker key> \| <run id>]` | **One-off run** — no backlog entry, no drafting: one gitignored plan file `.orch/runs/<id>.md` (criteria, plan, run state) that survives `/clear` and handoffs; a Linear / Jira item is fetched once and gets one outcome comment (a GitHub issue is refused: paste its text); resume with `/junkd:orch free <id>` |
 | `/junkd:orch <ID> [<ID>…]` | Run explicit tasks from the store |
 | `/junkd:orch batch [N]` | Up to N independent tasks in **parallel** (default N=3) |
 | `/junkd:orch chain [N]` | Task-by-task, each branch **stacked** on the previous |
@@ -733,8 +732,10 @@ Drive a full drain with **`/loop /junkd:orch all`** — it keys off this line an
 |---|---|
 | `adhoc` | No tracker; task files are the whole source of truth (`/junkd:orch <free text>` creates them) |
 | `manifest` | Same, but you maintain the task files by hand |
-| `github-issues` | Pull labelled issues → task files, push a status comment back (needs `gh`) |
 | `linear-mcp` | Pull/push via the Linear MCP **in-conversation** — thin in v0.1 (see limitations) |
+
+0.15.0 removed the `github-issues` backend (breaking): a config that still names it, or any other backend, stops
+`orch-state` and `orch-sync` with `orch: backend '<name>' is not supported (adhoc | manifest | linear-mcp)`.
 
 ### Agents
 
