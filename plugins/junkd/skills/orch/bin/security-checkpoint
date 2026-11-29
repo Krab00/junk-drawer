@@ -13,7 +13,8 @@
 #       Prints the checkpoint as one JSON line.
 #   security-checkpoint resolve [--from <ref>]
 #       Prints `<full sha> <how>`, the start of the `last` range. how: `from` (the --from ref), `checkpoint` (its sha
-#       is an ancestor of HEAD), `fallback:<branch>` (the sha is not in this history, after a squash or a rebase:
+#       is an ancestor of HEAD), `merge-base` (its sha still exists but is off HEAD's history, after a squash or a
+#       rebase merge: where the two meet), `fallback:<branch>` (the sha is gone, after a squash or a rebase:
 #       the newest first-parent commit of <branch> at or before the checkpoint's date; origin/<base>, then <base>).
 #       Line 2 is the provenance, so a human sees who moved the checkpoint: `provenance: <short> <author> <date>, <n>
 #       commit(s) touched checkpoint.json since <start>` (one is the normal flow: the file is committed after the
@@ -79,8 +80,9 @@ provenance(){ # <start sha>: who last committed checkpoint.json, and how many co
 default_base(){
     local b=""
     [ -f "$root/.orch/config.md" ] &&
-        b=$(awk 'NR == 1 && $0 != "---" { exit } NR > 1 && $0 == "---" { exit }
-            /^default_base:/ { sub(/^default_base:[[:space:]]*/, ""); gsub(/["'\'']/, ""); print; exit }' "$root/.orch/config.md")
+        b=$(awk '{ sub(/\r$/, "") } NR == 1 && $0 != "---" { exit } NR > 1 && $0 == "---" { exit }
+            /^default_base:/ { sub(/^default_base:[[:space:]]*/, ""); sub(/[[:space:]]+#.*$/, ""); gsub(/["'\'']/, "")
+                sub(/[[:space:]]+$/, ""); print; exit }' "$root/.orch/config.md")
     [ -n "$b" ] || b=$(git -C "$root" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##') || true
     [ -n "$b" ] || b=$(git -C "$root" symbolic-ref --quiet --short HEAD 2>/dev/null) || true
     printf '%s' "$b"
@@ -114,6 +116,11 @@ resolve)
     if [ -n "$full" ] && git -C "$root" merge-base --is-ancestor "$full" HEAD; then
         echo "$full checkpoint"; provenance "$full"; exit 0
     fi
+    # The audited commit is still here but off HEAD's history (a squash or rebase merge): start where the two meet, so a
+    # commit that landed on the base meanwhile is audited too; a date search could start after it.
+    if [ -n "$full" ] && mb=$(git -C "$root" merge-base "$full" HEAD); then
+        echo "$mb merge-base"; provenance "$mb"; exit 0
+    fi
     for b in "origin/$base" "$base"; do
         [ -n "$base" ] && git -C "$root" rev-parse --verify --quiet "$b^{commit}" >/dev/null || continue
         c=$(git -C "$root" rev-list -1 --first-parent --before="$date" "$b")
@@ -125,6 +132,7 @@ init)
     [ $# -eq 0 ] || usage
     safe_dirs
     mkdir -p "$sec/runs"
+    [ ! -s "$sec/.gitignore" ] || [ -z "$(tail -c1 "$sec/.gitignore")" ] || echo >>"$sec/.gitignore"
     grep -qxF 'runs/' "$sec/.gitignore" 2>/dev/null || printf 'runs/\n' >>"$sec/.gitignore"
     d="$sec/runs/$(date -u +%Y%m%dT%H%M%SZ)-$(git -C "$root" rev-parse --short HEAD)"
     n=1 b=$d
@@ -219,7 +227,7 @@ set)
     case "$mode" in full|last) ;; *) usage ;; esac
     [ -z "$restricted" ] || die 5 "checkpoint not moved: a path-restricted run"
     set +e; gate=$("$here/security-gate" "$dir"); rc=$?; set -e
-    [ "$rc" != 2 ] || die 5 "checkpoint not moved: $gate"
+    case $rc in 0|1) ;; *) die 5 "checkpoint not moved: ${gate:-security-gate exited $rc}" ;; esac
     sha=$(jq -r '.head_sha // empty' "$dir/run.json" 2>/dev/null) || true
     sha=$(git -C "$root" rev-parse --verify --quiet "${sha:-none}^{commit}") || die 2 "$dir/run.json head_sha is not a commit"
     date=$(TZ=UTC git -C "$root" log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ "$sha")

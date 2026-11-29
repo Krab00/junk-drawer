@@ -25,8 +25,12 @@ export const isRun = (args: string): boolean => !/^(panel|watchdog|dashboard)(\s
 // The run already carries the pick (`--skip`, `--with`), or nobody is there to ask (`--unattended`).
 export const hasStageFlags = (args: string): boolean => /(^|\s)--(skip|with)(=|\s|$)/.test(args)
 export const isUnattended = (args: string): boolean => /(^|\s)--unattended(\s|$)/.test(args)
-// `direction` belongs to an `all` or a `--single-pr` run only.
-const drains = (args: string): boolean => /(^|\s)(all|--single-pr(=\S*)?)(\s|$)/.test(args.trim())
+// `direction` belongs to an `all` or a `--single-pr` run only: `all` is the mode word (the first one), and a `free`
+// run has no direction stage, so a word `all` in typed text or a free run's `--single-pr` gives no row.
+const drains = (args: string): boolean => {
+  const t = args.trim()
+  return /^all(\s|$)/.test(t) || (!/^free(\s|$)/.test(t) && /(^|\s)--single-pr(=\S*)?(\s|$)/.test(t))
+}
 
 // Whether a config's `capabilities` block declares `security` (a key indented under `capabilities:`).
 export function declaresSecurity(config: string): boolean {

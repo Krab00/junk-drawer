@@ -32,7 +32,8 @@ one line when `git status --porcelain` shows any outside `.orch/`.
     `full`, or `last --from <ref>`.
   - exit 4, or exit 6 (the checkpoint is rejected: a malformed sha or date, a future date, or a date before its own
     commit; anyone who can commit can edit the file): print its message and stop the same way.
-  - exit 0: line 1 is `<sha> <how>`. Say which start was used: the checkpoint, `--from`, or (`fallback:<branch>`)
+  - exit 0: line 1 is `<sha> <how>`. Say which start was used: the checkpoint, `--from`, `merge-base` (the
+    checkpoint's commit is still here but off this history: where the two meet), or (`fallback:<branch>`)
     the newest commit of that branch at or before the checkpoint's date, because the checkpoint's commit left the
     history (a squash merge or a rebase). Line 2 is the provenance: who last committed the checkpoint and how many
     commits touched it since the start (one is the normal flow). Keep both lines for the reply.
@@ -111,7 +112,7 @@ Short, in this order:
 1. The gate line, unchanged (`SECURITY: PASS|FAIL|INCOMPLETE ...`).
 2. Counts: confirmed (at or above the threshold), needs_validation, rejected, units run / not covered.
 3. The local report: `<run>/security-audit.md` (and `<run>/findings.json`).
-4. For `last`: the resolved start ref, how it was resolved (checkpoint, date fallback on `<branch>`, or `--from`) and
+4. For `last`: the resolved start ref, how it was resolved (checkpoint, merge-base, date fallback on `<branch>`, or `--from`) and
    the provenance line of `resolve`, unchanged.
 5. The checkpoint: moved to `<short sha>` (commit `.orch/security/checkpoint.json`), or not moved and why.
 6. Every `confirmed` finding at or above the threshold: id, severity, title, `file:line`.

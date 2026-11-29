@@ -1697,7 +1697,7 @@ test('stages: rows and defaults by run; the args a pick runs with; the config\'s
   expect(ids('T-1', { ui_review: false, monitor_pr: true })).toEqual(['implement!=1', 'verify!=1', 'test-audit=1', 'ui=0', 'e2e=1', 'test-plan=0', 'pr-monitor=1'])
   for (const args of ['all', 'all --rounds 2', 'batch 3 --single-pr', 'chain --single-pr=int/x'])
     expect(ids(args, undefined, true), args).toEqual(['implement!=1', 'verify!=1', 'test-audit=1', 'ui=1', 'e2e=1', 'test-plan=0', 'security=1', 'direction=1', 'pr-monitor=0'])
-  for (const args of ['batch 3', 'chain 2', 'T-1 T-2', 'tall order', '']) expect(ids(args).some(x => x.startsWith('direction')), args).toBe(false)
+  for (const args of ['batch 3', 'chain 2', 'T-1 T-2', 'tall order', '', 'make all buttons blue', 'free remove all debug logs', 'free fix it --single-pr']) expect(ids(args).some(x => x.startsWith('direction')), args).toBe(false)
   const rows = stageRows('all', { ui_review: true, monitor_pr: false }, true)
   expect(stageArgs('all', rows)).toBe('all --skip none')
   rows.find(r => r.id === 'test-audit')!.on = false

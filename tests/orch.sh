@@ -1105,6 +1105,17 @@ fence_cfg '.orch/tasks'
     [ ! -e .orch/tasks/.gitignore ] || fail "backlog new wrote a .gitignore"
     rg -q '^source: adhoc$' .orch/tasks/T-1.md || fail "backlog new: source is not adhoc"
     if rg -q '^## Plan$' .orch/tasks/T-1.md; then fail "backlog new wrote a ## Plan section"; fi
+    # --run reset-stale resets the plan file, never a backlog task of the same id (nor fails on a free-only id)
+    "$bin/orch-state" new GH-45 >/dev/null; "$bin/orch-state" set GH-45 done >/dev/null
+    out=$("$bin/orch-state" --run reset-stale) || fail "--run reset-stale failed: $out"
+    [ "$out" = "reset GH-45 (in_progress -> todo)" ] || fail "--run reset-stale printed: $out"
+    rg -q '^status: todo$' .orch/runs/GH-45.md || fail "--run reset-stale left the plan file in_progress"
+    rg -q '^status: done$' .orch/tasks/GH-45.md || fail "--run reset-stale reset the backlog task GH-45"
+    rm .orch/tasks/GH-45.md; "$bin/orch-state" --run set GH-45 in_progress >/dev/null
+    "$bin/orch-state" --run new FREE-2 >/dev/null; "$bin/orch-state" --run set FREE-2 in_progress >/dev/null
+    "$bin/orch-state" --run reset-stale >/dev/null || fail "--run reset-stale failed on a free-only id"
+    rg -q '^status: todo$' .orch/runs/FREE-2.md || fail "--run reset-stale left FREE-2 in_progress"
+    "$bin/orch-state" --run set GH-45 in_progress >/dev/null
     # git ignores the plan files and their evidence; the backlog task stays visible
     mkdir -p .orch/runs/GH-45.evidence && : > .orch/runs/GH-45.evidence/verify-r1.md
     st=$(git status --porcelain --untracked-files=all)

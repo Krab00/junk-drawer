@@ -212,7 +212,7 @@ case "$cmd" in
       st=$(_fm_get "$f" status)
       if [ "$st" = in_progress ] || { [ "$st" = blocked ] && [ -n "$blocked" ]; }; then
         id=$(basename "$f" .md)
-        "$0" set "$id" todo >/dev/null; echo "reset $id ($st -> todo)"; n=$((n+1))
+        "$0" ${run:+--run} set "$id" todo >/dev/null; echo "reset $id ($st -> todo)"; n=$((n+1))
       fi
     done < <(_task_files)
     [ "$n" -gt 0 ] || echo "no stale tasks"

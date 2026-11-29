@@ -31,6 +31,8 @@ f="$dir/findings.json" r="$dir/run.json"
 [ -f "$r" ] || incomplete "run.json missing"
 jq empty "$f" 2>/dev/null || incomplete "findings.json is not JSON"
 jq empty "$r" 2>/dev/null || incomplete "run.json is not JSON"
+[ "$(jq -s length "$f")" -le 1 ] || incomplete "findings.json holds more than one JSON value"
+[ "$(jq -s length "$r")" -le 1 ] || incomplete "run.json holds more than one JSON value"
 case "$thr" in ""|informational|low|medium|high|critical) ;; *) incomplete "bad --threshold $thr" ;; esac
 
 # One error per line; none = the shape holds.
@@ -105,7 +107,7 @@ read -r conf above nv rej status < <(jq -rn --slurpfile F "$f" --slurpfile R "$r
 tail="confirmed=$conf (>=$thr: $above) needs_validation=$nv rejected=$rej status=$status dir=$dir"
 if [ "$above" -gt 0 ]; then echo "SECURITY: FAIL $tail"; exit 1; fi
 if [ "$status" != complete ]; then
-  why=$(jq -r '.incomplete_reason // "no reason given"' "$r")
+  why=$(jq -r '.incomplete_reason // "no reason given" | tostring | gsub("[\r\n]+"; " ")' "$r")
   echo "SECURITY: INCOMPLETE ($why) $tail"; exit 2
 fi
 echo "SECURITY: PASS $tail"

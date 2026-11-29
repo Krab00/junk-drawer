@@ -185,6 +185,50 @@ run set "$tmp/moved/runs/$(basename "$r2")" --mode full; expect 2 "set through a
 [ "$(cat "$tmp/moved/checkpoint.json")" = "$before" ] || fail "set wrote through the symlinked .orch/security"
 [ -z "$(ls -A "$tmp/moved" | grep '^\.checkpoint\.')" ] || fail "set left a temp file"
 
+case_ "set: default_base from an orch-init config line (comment, CRLF)"
+main_repo=$repo
+repo="$tmp/repo2"
+mkdir -p "$repo"
+g init -q -b trunk
+g config user.email t@example.com; g config user.name t
+commit d1 2026-02-01T10:00:00Z
+mkdir -p "$repo/.orch"
+printf -- '---\ndefault_base: main        # detected git default branch; --base overrides it\n---\n' >"$repo/.orch/config.md"
+run init; expect 0 "init in repo2"; d=$out
+unit "$d" all complete
+run merge "$d" --kind repo --value . --threshold high; expect 0 "merge in repo2"
+run set "$d" --mode full; expect 0 "set with a commented default_base"
+[ "$(jq -r .base "$repo/.orch/security/checkpoint.json")" = main ] || fail "base kept the comment: $(cat "$repo/.orch/security/checkpoint.json")"
+printf -- '---\r\ndefault_base: "dev" # crlf\r\n---\r\n' >"$repo/.orch/config.md"
+run set "$d" --mode full; expect 0 "set with a CRLF config"
+[ "$(jq -r .base "$repo/.orch/security/checkpoint.json")" = dev ] || fail "CRLF base: $(cat "$repo/.orch/security/checkpoint.json")"
+
+case_ "set: refused when security-gate cannot run"
+mkdir -p "$tmp/nogate"; cp "$root/plugins/junkd/skills/security-audit/bin/security-checkpoint" "$tmp/nogate/"
+before=$(cat "$repo/.orch/security/checkpoint.json")
+set +e; out=$(cd "$repo" && "$tmp/nogate/security-checkpoint" set "$d" --mode full 2>&1); rc=$?; set -e
+expect 5 "set without a security-gate beside it"
+[ "$(cat "$repo/.orch/security/checkpoint.json")" = "$before" ] || fail "set moved the checkpoint with no gate"
+
+case_ "init: a .gitignore without a trailing newline"
+printf 'foo' >"$repo/.orch/security/.gitignore"
+run init; expect 0 "init after a hand-edited .gitignore"
+[ "$(cat "$repo/.orch/security/.gitignore")" = "foo"$'\n'"runs/" ] || fail ".gitignore: $(cat "$repo/.orch/security/.gitignore")"
+
+case_ "resolve: merge-base when the audited commit is kept but off HEAD (squash merge, branch kept)"
+# trunk c1; feat f1 (11:00) audited; B (10:30) lands on trunk, not in f1; feat is squash-merged as Q.
+g checkout -q -b feat
+commit f1 2026-02-02T11:00:00Z; f1=$(g rev-parse HEAD)
+g checkout -q trunk
+commit B 2026-02-02T10:30:00Z
+GIT_COMMITTER_DATE=2026-02-02T13:00:00Z g merge -q --squash feat >/dev/null 2>&1 || true
+g checkout -q feat -- f.txt 2>/dev/null || true; g add -A f.txt
+GIT_AUTHOR_DATE=2026-02-02T13:00:00Z GIT_COMMITTER_DATE=2026-02-02T13:00:00Z g commit -qm Q
+jq -n --arg s "$f1" '{sha: $s, date: "2026-02-02T11:00:00Z", mode: "last", base: "trunk"}' >"$repo/.orch/security/checkpoint.json"
+run resolve; expect 0 "resolve with the audited commit off HEAD"
+[ "${out%%$'\n'*}" = "$(g merge-base "$f1" HEAD) merge-base" ] || fail "resolve printed $out, want the merge-base"
+repo=$main_repo
+
 case_ "usage"
 run; expect 2 "no subcommand"
 run merge "$r2" --kind pr --value . --threshold high; expect 2 "merge with a bad kind"

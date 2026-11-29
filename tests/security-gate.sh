@@ -121,6 +121,23 @@ d=$(fixture repo complete high)
 jq '.scope = {kind: "repo", value: "."} | .base_sha = null' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
 run "$d"; expect 0 "SECURITY: PASS" "repo scope without base_sha"
 
+case_ "several JSON values in one file: never judged by the first"
+d=$(fixture multi complete high "$(finding X1 confirmed '"critical"')")
+{ printf '[]\n'; cat "$d/findings.json"; } >"$d/f.tmp" && mv "$d/f.tmp" "$d/findings.json"
+# run.json counts the first value only (an empty array), so a first-value-only read would PASS with a critical in the file
+jq '.counts |= with_entries(.value = 0)' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+run "$d"; expect 2 "SECURITY: INCOMPLETE (findings.json holds more than one JSON value)" "two findings documents"
+d=$(fixture multir complete high)
+cat "$d/run.json" "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+run "$d"; expect 2 "SECURITY: INCOMPLETE (run.json holds more than one JSON value)" "two run documents"
+d=$(fixture empty complete high); : >"$d/findings.json"
+run "$d"; expect 2 "SECURITY: INCOMPLETE (invalid: findings.json: not an array)" "an empty findings.json"
+
+case_ "an incomplete_reason with a newline stays one line"
+d=$(fixture nl incomplete high)
+jq '.incomplete_reason = "two\nlines"' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+run "$d"; expect 2 "SECURITY: INCOMPLETE (two lines)" "newline in the reason"
+
 case_ "usage"
 run; expect 2 "usage: security-gate" "no args"
 run "$d" "$d"; expect 2 "usage: security-gate" "two dirs"
