@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # skills/security-audit/bin/security-checkpoint over throwaway git repos in a temp dir: no checkpoint (get and resolve
 # exit 3), init (the runs dir and the .gitignore), merge of two unit dirs (prefixed ids, summed counts, an uncovered
-# unit), set then get, set refused for a path-restricted and an INCOMPLETE run, resolve with an ancestor sha, with
-# --from, and the fallback by date when the sha left the history (a squash merge).
+# unit), set then get, set refused for a path-restricted and an INCOMPLETE run, resolve with an ancestor sha (and its
+# provenance line), with --from, the rejects of a tampered checkpoint (malformed sha or date, a future date, a date
+# before the commit), the fallback by date when the sha left the history (a squash merge), and writes refused
+# through a symlinked checkpoint.json or .orch/security.
 # Each case prints `case: <name>` and fails with a line on the first mismatch. Run: bash tests/security-checkpoint.sh
 set -euo pipefail
 
@@ -60,7 +62,7 @@ run get; expect 3 "get without a checkpoint"
 run resolve; expect 3 "resolve without a checkpoint"
 case "$out" in *"run a full audit, or last with --from <ref>"*) ;; *) fail "no-checkpoint message: $out" ;; esac
 run resolve --from HEAD~1; expect 0 "resolve --from"
-[ "$out" = "$(g rev-parse HEAD~1) from" ] || fail "resolve --from printed $out"
+[ "$out" = "$(g rev-parse HEAD~1) from"$'\n'"provenance: checkpoint.json never committed" ] || fail "resolve --from printed $out"
 run resolve --from nope; expect 4 "resolve --from a bad ref"
 cd "$tmp" && { set +e; "$cpt" get >/dev/null 2>&1; rc=$?; set -e; } && cd - >/dev/null
 [ "$rc" = 2 ] || fail "outside a repo: exit $rc, want 2"
@@ -113,10 +115,33 @@ run prev "$r2"; expect 0 "prev"
 [ "$out" = "$r1" ] || fail "prev printed $out, want $r1"
 run prev "$r1"; expect 3 "prev with no earlier run"
 
-case_ "resolve: ancestor sha"
+case_ "resolve: ancestor sha and provenance"
+run resolve; expect 0 "resolve ancestor, file not committed"
+[ "$out" = "$c2 checkpoint"$'\n'"provenance: checkpoint.json never committed; uncommitted local changes" ] || fail "resolve printed $out"
+# The normal flow commits the checkpoint after the audited sha: one commit since the start is no error.
+g add .orch/security
+GIT_AUTHOR_DATE=2026-01-03T09:00:00Z GIT_COMMITTER_DATE=2026-01-03T09:00:00Z g commit -qm "security checkpoint"
+cpc=$(g rev-parse --short HEAD)
 commit c3 2026-01-03T10:00:00Z
 run resolve; expect 0 "resolve ancestor"
-[ "$out" = "$c2 checkpoint" ] || fail "resolve printed $out"
+[ "$out" = "$c2 checkpoint"$'\n'"provenance: $cpc t 2026-01-03T09:00:00Z, 1 commit(s) touched checkpoint.json since $(g rev-parse --short "$c2")" ] ||
+    fail "resolve with provenance printed $out"
+ck="$repo/.orch/security/checkpoint.json"
+edit() { jq "$1" "$ck" >"$tmp/c.json" && mv "$tmp/c.json" "$ck"; }
+edit '.mode = "last"'
+run resolve; expect 0 "resolve with a local edit"
+case "$out" in *"; uncommitted local changes") ;; *) fail "local edit not shown: $out" ;; esac
+
+case_ "resolve: a tampered checkpoint is rejected"
+for mut in '.date = "2099-01-01T00:00:00Z"' '.date = "2026-01-01T00:00:00Z"' '.sha = "zzz"' '.sha = "1234"' \
+    '.date = "2026-01-02"' '.date = "2026-13-45T99:00:00Z"'; do
+    g checkout -q -- .orch/security/checkpoint.json
+    edit "$mut"
+    run resolve; expect 6 "resolve with $mut"
+    case "$out" in *"checkpoint rejected: "*"run full, or last --from <ref>") ;; *) fail "reject message for $mut: $out" ;; esac
+    [ "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" = 1 ] || fail "a rejected checkpoint printed a ref: $out"
+done
+g checkout -q -- .orch/security/checkpoint.json
 
 case_ "resolve: fallback by date after a squash merge"
 # The checkpoint names a feature-branch commit; the branch is squash-merged into main and deleted.
@@ -132,16 +157,33 @@ g reflog expire --expire=now --all; g gc -q --prune=now
 ! g cat-file -e "$f1^{commit}" 2>/dev/null || fail "the squashed commit is still in the repo"
 jq -n --arg s "$f1" '{sha: $s, date: "2026-01-04T10:00:00Z", mode: "last", base: "main"}' >"$repo/.orch/security/checkpoint.json"
 run resolve; expect 0 "resolve fallback"
-[ "$out" = "$c3 fallback:main" ] || fail "resolve fallback printed $out, want $c3 fallback:main"
+[ "${out%%$'\n'*}" = "$c3 fallback:main" ] || fail "resolve fallback printed $out, want $c3 fallback:main"
 # The date is inclusive: a checkpoint dated exactly at c3 still picks c3.
 jq '.date = "2026-01-03T10:00:00Z"' "$repo/.orch/security/checkpoint.json" >"$tmp/c.json" && mv "$tmp/c.json" "$repo/.orch/security/checkpoint.json"
 run resolve; expect 0 "resolve fallback, same second"
-[ "$out" = "$c3 fallback:main" ] || fail "resolve at the same second printed $out"
+[ "${out%%$'\n'*}" = "$c3 fallback:main" ] || fail "resolve at the same second printed $out"
 # No commit on the base at or before the date: exit 4.
 jq '.date = "2025-01-01T00:00:00Z"' "$repo/.orch/security/checkpoint.json" >"$tmp/c.json" && mv "$tmp/c.json" "$repo/.orch/security/checkpoint.json"
 run resolve; expect 4 "resolve with nothing before the date"
 printf '{"sha": 1}\n' >"$repo/.orch/security/checkpoint.json"
 run get; expect 2 "get on an invalid checkpoint"
+
+case_ "writes refused through a symlink"
+g checkout -q -- .orch/security/checkpoint.json
+before=$(cat "$ck")
+mv "$ck" "$tmp/target.json"; ln -s "$tmp/target.json" "$ck"
+run set "$r2" --mode full; expect 2 "set through a symlinked checkpoint.json"
+case "$out" in *"refused: .orch/security/checkpoint.json is a symlink"*) ;; *) fail "symlinked checkpoint message: $out" ;; esac
+[ -L "$ck" ] && [ "$(cat "$tmp/target.json")" = "$before" ] || fail "set wrote through the symlinked checkpoint.json"
+rm "$ck"; mv "$tmp/target.json" "$ck"
+mv "$repo/.orch/security" "$tmp/moved"; ln -s "$tmp/moved" "$repo/.orch/security"
+runs_before=$(ls "$tmp/moved/runs" | wc -l | tr -d ' ')
+run init; expect 2 "init through a symlinked .orch/security"
+case "$out" in *"refused: .orch/security is a symlink"*) ;; *) fail "symlinked dir message: $out" ;; esac
+[ "$(ls "$tmp/moved/runs" | wc -l | tr -d ' ')" = "$runs_before" ] || fail "init wrote through the symlinked .orch/security"
+run set "$tmp/moved/runs/$(basename "$r2")" --mode full; expect 2 "set through a symlinked .orch/security"
+[ "$(cat "$tmp/moved/checkpoint.json")" = "$before" ] || fail "set wrote through the symlinked .orch/security"
+[ -z "$(ls -A "$tmp/moved" | grep '^\.checkpoint\.')" ] || fail "set left a temp file"
 
 case_ "usage"
 run; expect 2 "no subcommand"

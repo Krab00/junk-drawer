@@ -30,10 +30,14 @@ one line when `git status --porcelain` shows any outside `.orch/`.
 - `last`: run `<bin>/security-checkpoint resolve [--from <ref>]`.
   - exit 3 (no checkpoint, no `--from`): do not guess a range. Stop and offer the two ways on:
     `full`, or `last --from <ref>`.
-  - exit 4: print its message and stop the same way.
-  - exit 0: the line is `<sha> <how>`. Say which start was used: the checkpoint, `--from`, or (`fallback:<branch>`)
+  - exit 4, or exit 6 (the checkpoint is rejected: a malformed sha or date, a future date, or a date before its own
+    commit; anyone who can commit can edit the file): print its message and stop the same way.
+  - exit 0: line 1 is `<sha> <how>`. Say which start was used: the checkpoint, `--from`, or (`fallback:<branch>`)
     the newest commit of that branch at or before the checkpoint's date, because the checkpoint's commit left the
-    history (a squash merge or a rebase).
+    history (a squash merge or a rebase). Line 2 is the provenance: who last committed the checkpoint and how many
+    commits touched it since the start (one is the normal flow). Keep both lines for the reply.
+  - The provenance line ends in `; uncommitted local changes`: the checkpoint file was edited and not committed, and
+    this run has not written it yet. Say so to the user before auditing.
   - The scope is `git diff --name-only <sha>...<head>` (under the trailing paths), minus the skipped kinds above.
     An empty list: reply `SECURITY: nothing changed since <short sha>` and stop; the checkpoint stays.
   - The run is a partial audit by nature: the auditor reads callers outside the diff only as its traces need them.
@@ -95,7 +99,9 @@ stays as it is: the merge marks it invalid.
 
 Run `<bin>/security-checkpoint set <run> --mode <full|last>`, with `--restricted` when trailing paths were given.
 It writes the checkpoint at the audited `head` only when the gate is not INCOMPLETE and the run was not
-path-restricted (exit 0); otherwise it exits 5 and leaves the file as it was. The skill never stages, commits or
+path-restricted (exit 0); otherwise it exits 5 and leaves the file as it was. `init` and `set` refuse (exit 2) to
+write through a symlinked `.orch`, `.orch/security`, `runs/`, `.gitignore` or `checkpoint.json`, or into a
+`.orch/security` outside the repo. The skill never stages, commits or
 pushes: when the checkpoint moved, tell the user the file changed and should be committed.
 
 ## 8. The reply
@@ -105,7 +111,9 @@ Short, in this order:
 1. The gate line, unchanged (`SECURITY: PASS|FAIL|INCOMPLETE ...`).
 2. Counts: confirmed (at or above the threshold), needs_validation, rejected, units run / not covered.
 3. The local report: `<run>/security-audit.md` (and `<run>/findings.json`).
-4. The checkpoint: moved to `<short sha>` (commit `.orch/security/checkpoint.json`), or not moved and why.
-5. Every `confirmed` finding at or above the threshold: id, severity, title, `file:line`.
+4. For `last`: the resolved start ref, how it was resolved (checkpoint, date fallback on `<branch>`, or `--from`) and
+   the provenance line of `resolve`, unchanged.
+5. The checkpoint: moved to `<short sha>` (commit `.orch/security/checkpoint.json`), or not moved and why.
+6. Every `confirmed` finding at or above the threshold: id, severity, title, `file:line`.
 
 `needs_validation` findings at or above the threshold get one line each after them. Nothing else.
