@@ -558,7 +558,7 @@ SCHEMA: List[Dict[str, Any]] = [
         "type": "boolean",
         "default": False,
         "main": True,
-        "title": "EGM przy pisaniu tasków",
+        "title": "EGM task drafting",
         "description": "Run /task-draft before criteria freeze on undrafted tasks and enable the EGM models tab.",
     },
     {
@@ -570,8 +570,8 @@ SCHEMA: List[Dict[str, Any]] = [
         "default": False,
         "main": True,
         "requires": "egm_enabled",
-        "title": "EGM bierze pod uwagę modele (pętla rozumienia)",
-        "description": "Requires egm_enabled: probe the lowest class of models.json for comprehension before writing task files.",
+        "title": "EGM model comprehension loop",
+        "description": "Requires egm_enabled = true (on) — probe the lowest class of models in models.json for comprehension before writing task files.",
     },
     {
         "key": "egm_answers",

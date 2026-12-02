@@ -269,14 +269,14 @@
     },
     "egm_enabled": {
       "type": "boolean",
-      "title": "EGM przy pisaniu tasków",
+      "title": "EGM task drafting",
       "description": "On: /junkd:orch runs /junkd:task-draft <id> before the criteria freeze of a task that is not yet drafted (EGM draft + review), and the egm tab shows in the /junkd panel. Off: orch writes task files as before.",
       "default": false
     },
     "egm_models": {
       "type": "boolean",
-      "title": "EGM bierze pod uwagę modele (pętla rozumienia)",
-      "description": "On (needs egm_enabled): /junkd:task-draft checks that the first model of each class in ~/.claude/junkd/models.json understands the spec before the task file is written. Off: EGM only.",
+      "title": "EGM model comprehension loop",
+      "description": "Requires egm_enabled = true (on) — /junkd:task-draft checks that the first model of each class in ~/.claude/junkd/models.json understands the spec before the task file is written. Off: EGM only.",
       "default": false
     },
     "egm_answers": {

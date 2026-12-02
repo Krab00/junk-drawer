@@ -7,7 +7,7 @@ One plugin for six tools and the frame over them. Every command is a skill of ju
 |---|---|
 | `/junkd:handoff` | Save a handoff of the session to disk and print its short id (`panel`, `auto [prompt]`, `off` drive the auto loop on Claude Code) |
 | `/junkd:handon [id]` | Resume a handoff in a fresh session (the newest without an id) |
-| `/junkd:ahandoff [prompt] \| off \| panel \| status` | Arm the auto handoff loop: at a context threshold handoff, `/clear`, `/junkd:handon`, continue; resume after the 5h rate limit (Claude Code only) |
+| `/junkd:ahandoff [start [prompt] \| status \| answer \| pause \| resume \| stop \| off \| panel \| web]` | Arm and control the 24/7 auto handoff loop: context-threshold rotation (`handoff` → `handon`) and 5h rate-limit sleep/resume via hooks module (Claude Code) or detached `ahandoff-run`/`ahandoff-ctl` factory supervisor + `junkd-web` Tab 2 (Antigravity CLI) |
 | `/junkd:orch …` | The orchestration loop: tasks, implementer and verifier subagents, evidence gates, draft PRs (`panel` opens its settings pane) |
 | `/junkd:dashboard [close]` | Open the orch dashboard, a local HTML page with the task board, the agents' timeline and the recent events; `close` stops its writes (`/junkd:orch dashboard` too) |
 | `/junkd:orch-init` | Write the project's `.orch/config.md` once, before the first `/junkd:orch` |
@@ -17,7 +17,7 @@ One plugin for six tools and the frame over them. Every command is a skill of ju
 | `/junkd:ctx-tokens` | How full the context is, from the session transcript |
 | `/junkd:statusline [on \| off \| status]` | The colored status line in settings.json, a switch per segment; no argument toggles its pane (Claude Code only) |
 | `/junkd:tools [agents \| tools \| mcp \| skills]` | Open or close the tools pane: this session's agents over the repo's worktrees, and the tools, MCP servers and skills it used (Claude Code only) |
-| `/junkd:task-draft <id> [input] [--unattended]` | Turn a task into a reviewed EGM spec (the `egm` plugin) and an orch task file; with `egm_models` on, first check that the lowest class of the model registry understands it; off until `egm_enabled` (Claude Code) ([egm](#egm)) |
+| `/junkd:task-draft <id> [input] [--unattended]` | Turn a task into a reviewed EGM spec (the `egm` plugin) and an orch task file; with `egm_models` on, first check that the lowest class of the model registry understands it; off until `egm_enabled` on Claude Code ([egm](#egm)) |
 | `/junkd:explain <topic>` | Explain a topic from the repo in the format that fits: a slider page for parameters, a Mermaid diagram for structure or flow, STE text otherwise |
 | `/junkd:deep-research <question>` | Research a broad question with parallel research sub-agents, check the key facts against primary sources, and write one cited report (`.orch/research/` when the repo has `.orch/`, else in the reply) |
 | `/junkd:security-audit [full\|last] [--budget N] [--from <ref>] [--severity <s>] [<path>...]` | Audit the whole repo in parallel units (`full`) or only the changes since the committed checkpoint (`last`) with the `security-auditor` role; `bin/security-gate` gives the verdict, the report stays local in `.orch/security/runs/` ([security-audit](#security-audit)) |
@@ -387,9 +387,9 @@ greppable.
 Session id comes from `$CLAUDE_CODE_SESSION_ID`. The helpers are `skills/handoff/bin/handoff-path` and
 `handoff-load`, also reachable as `bin/handoff-path` and `bin/handoff-load` at the plugin root.
 
-### Auto handoff and panel (Claude Code only)
+### Auto handoff and panel (Claude Code and Antigravity CLI)
 
-The junkd hooks module (`hooks/handoff.tsx`, composed by `hooks/index.tsx`) adds three arguments to
+On **Claude Code**, the junkd hooks module (`hooks/handoff.tsx`, composed by `hooks/index.tsx`) adds three arguments to
 `/junkd:handoff` and, while the loop is armed, resumes a turn that died on the 5h rate limit (below).
 Bare `/junkd:handoff` with no argument still saves a handoff as above.
 
@@ -397,12 +397,30 @@ Bare `/junkd:handoff` with no argument still saves a handoff as above.
   is the task to run right now (`/junkd:orch all` runs as a command); without one the loop is only armed.
 - **`/junkd:handoff off`**: disarm the loop.
 - **`/junkd:handoff panel`**: open the pane, or close it when it is open.
-- **`/junkd:ahandoff [prompt] | off | panel | status`**: the short form of the three above, without the pane
+- **`/junkd:ahandoff [prompt] | off | panel | status`** (Claude Code): the short form of the three above, without the pane
   (`/junkd:ahandoff /junkd:orch all` arms the loop and runs the command); `status` prints whether the loop is
-  on, the threshold and the limit as they stand, the last measurement and the path of the log (below). It is a skill
-  (`skills/ahandoff`) whose text only runs when the hooks module is not loaded: it then tells you to run
-  `/reload-plugins` after enabling `junkd@junk-drawer` (on other hosts, that the loop is a Claude Code
-  mod feature).
+  on, the threshold and the limit as they stand, the last measurement and the path of the log (below). Without the
+  hooks module loaded on Claude Code, `skills/ahandoff` tells you to run `/reload-plugins` after enabling
+  `junkd@junk-drawer`.
+
+On **Antigravity CLI (`agy`)**, `/junkd:ahandoff` runs a detached **24/7 Factory** supervisor (`bin/ahandoff-run`,
+controlled via `bin/ahandoff-ctl` or the `/junkd:ahandoff` interactive arrow-key Cockpit) that drives headless
+`agy -p --mode auto --output-format stream-json` workers across terminal closures:
+
+- **`/junkd:ahandoff start "<prompt>"`** (or `/junkd:ahandoff /junkd:orch all`): starts the detached daemon, rotating at
+  `handoff_threshold` (`300k` by default) via `/junkd:handoff` → fresh `0k` `/junkd:handon <id>`, sleeping until 5h
+  quota reset + buffer and resuming with `--resume`, recovering stalled workers (with a 3-retry circuit breaker), and
+  handling `WAITING_HUMAN` prompts via `ahandoff-ctl answer "<text>"` (or timing out past `handoff_question_timeout`
+  to mark the task `blocked` and continue).
+- **`/junkd:ahandoff status` / `pause` / `resume` / `stop` / `threshold <tokens>` / `logs`**: inspects or steers
+  `.orch/factory/{state,inbox}.json` and `.orch/factory/factory.log`.
+- **`/junkd:ahandoff web`** (and `/junkd:junkd web`): opens `junkd-web` on **Tab 2 (`Handoff / Factory 24/7`)** for
+  live `Factory 24/7 Live Telemetry`, one-click Pause/Resume/Stop, pending question replies, and SSH tunnel fallback.
+
+Pair unattended 24/7 Factory runs with interactive upfront `/junkd:task-draft` — see
+[Workflow: draft upfront, then run the 24/7 Factory](#workflow-draft-upfront-then-run-the-247-factory). On Codex, Kimi
+Code and OpenCode, `skills/ahandoff` reports in one line that the auto handoff loop requires Antigravity CLI (`agy`) or
+Claude Code and points to manual `handoff`/`handon`.
 
 Loop: every `checkEvery` tool calls the hook reads context usage. Past `threshold` it denies every tool
 except the handoff itself and tells the model to call the `junkd:handoff` skill and write one. When that
@@ -581,9 +599,10 @@ shortcut over those rows, nothing more.
 
 ### Support per harness
 
-| | `/junkd:handoff` | `/junkd:handon` | `/junkd:handoff auto`, `/junkd:ahandoff` |
+| Host | `/junkd:handoff` | `/junkd:handon` | `/junkd:handoff auto`, `/junkd:ahandoff` |
 |---|---|---|---|
-| Claude Code | yes | yes | yes |
+| Claude Code | yes | yes | yes (hooks module auto-handoff loop) |
+| Antigravity CLI (`agy`) | yes | yes | yes (`/junkd:ahandoff`: detached `ahandoff-run`/`ahandoff-ctl` 24/7 factory + `junkd-web` Tab 2) |
 | Codex | `$handoff` | `$handon <id>` | no (manual) |
 | Kimi Code | `/skill:handoff` | `/skill:handon <id>` | no (manual) |
 | OpenCode | `/handoff` (wrapper) or the skill | `/handon <id>` (wrapper) or the skill | no (manual) |
@@ -1610,54 +1629,80 @@ The egm group turns on EGM-backed task drafting: `/junkd:task-draft` drafts and 
 the [egm plugin](https://github.com/google/elephant-goldfish-model) (optional; without it everything else in junkd works and `/junkd:task-draft` stops with the install line), checks, when
 `egm_models` is on, that the lowest class of the model registry understands it, and writes the orch task file. With
 `egm_enabled` on, `/junkd:orch` runs it before the criteria freeze of a task that is not drafted yet. The egm tab
-(Claude Code only) edits the model registry, `~/.claude/junkd/models.json`.
+(Claude Code, `~/.claude/junkd/models.json`) and Tab 6 (`EGM models.json`) of `junkd-web` (Antigravity CLI,
+`${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/egm/models.json`) edit the model registry.
+
+### Workflow: draft upfront, then run the 24/7 Factory
+
+1. **Step 1 — Draft tasks interactively upfront (recommended):** Run `/junkd:task-draft <id> [input]` for several tasks
+   while you are at the keyboard. Answer EGM's design and acceptance-criteria questions once — answers are recorded in
+   `.orch/decisions.md` and the spec and reused across tasks — optionally probe the lowest class in `models.json`
+   (`egm_models = true`), and write frozen `.orch/tasks/<id>.md` files (with `spec:` and `criteria_source: verbatim`).
+2. **Step 2 — Launch the unattended 24/7 Factory (`/junkd:ahandoff` or `/junkd:orch all`):** Start the factory over the
+   pre-drafted `.orch/tasks/` backlog (`/junkd:ahandoff start "/junkd:orch all"` on Antigravity CLI, or
+   `/junkd:ahandoff /junkd:orch all` / `/loop /junkd:orch all` on Claude Code). Because drafted tasks already carry
+   `spec:` and frozen criteria, `orch` skips drafting and runs implementation, verification, and fix rounds non-stop
+   without pausing on questions.
+3. **On-the-fly drafting (`egm_enabled` + `egm_answers`):** When `egm_enabled` (`EGM task drafting`) is `true`, `orch`
+   runs `/junkd:task-draft <id>` before criteria freeze on undrafted tasks. With `egm_answers` = `manual` (default),
+   unattended/`batch`/`all`/Factory runs pass `--unattended` and stop cleanly with `BACKLOG: WAITING`, writing
+   `.orch/taskdraft/<id>/questions.md` (`A:` lines) to answer and resume; with `egm_answers` = `auto`, roles answer
+   uncovered questions themselves (using the recommended option or composed free text) and log them to
+   `.orch/decisions.md`, `auto-answers.md`, and `egm/gate_log.md` so unattended runs never pause.
 
 ### Settings
 
 | Row | Type | Default | Meaning |
 |---|---|---|---|
-| `egm_enabled` | boolean | `false` | On: `/junkd:orch` runs `/junkd:task-draft <id>` before the criteria freeze of a task that is not yet drafted (EGM draft + review), and the egm tab shows in the /junkd set. Off: orch writes task files as before, and `/junkd:task-draft` on Claude Code prints `task-draft is off: turn on egm_enabled in the /junkd pane (Settings, egm) or /config` and stops |
-| `egm_models` | boolean | `false` | On (needs `egm_enabled`): `/junkd:task-draft` checks that the first model of each class in `models.json` understands the spec before the task file is written (the comprehension sub-loop). Off: EGM only |
-| `egm_answers` | choice | `manual` | Who answers the questions of `/junkd:task-draft`. `manual`: you do (AskUserQuestion, or `questions.md` under `--unattended`). `auto`: nobody is asked anything; the roles answer every EGM question themselves and the skill takes the safe choice, `skip non-local`, at the inline-file confirmation; each answer is logged and listed in the closing reply ([Auto answers](#auto-answers)) |
+| `egm_enabled` | boolean | `false` | **EGM task drafting.** On: `/junkd:orch` runs `/junkd:task-draft <id>` before the criteria freeze of a task that is not yet drafted (EGM draft + review), and shows the `egm` tab in `/junkd` (Claude Code) or Tab 6 `EGM models.json` in `junkd-web` (Antigravity CLI). Off: `orch` writes task files as before, and `/junkd:task-draft` on Claude Code prints `task-draft is off: turn on egm_enabled in the /junkd pane (Settings, egm) or /config` and stops |
+| `egm_models` | boolean | `false` | **EGM model comprehension loop.** Requires `egm_enabled = true (on)` — `/junkd:task-draft` checks that the first model of each class in `models.json` understands the spec before the task file is written (the comprehension sub-loop). Off: EGM only |
+| `egm_answers` | choice | `manual` | **Questions.** Who answers the questions of `/junkd:task-draft`. `manual`: you do (AskUserQuestion/`ask_question`, or `questions.md` under `--unattended`). `auto`: nobody is asked anything; the roles answer every EGM question themselves and the skill takes the safe choice, `skip non-local`, at the inline-file confirmation; each answer is logged and listed in the closing reply ([Auto answers](#auto-answers)) |
 
-All three are main rows of the /junkd pane (Settings, egm, last, after tools; `egm.enabled` takes the letter `n`,
-`egm.models` the letter `o`, `egm.answers` is a choice of two buttons, `manual` and `auto`) and `/config` rows
-(`junkd.egm_enabled`, `junkd.egm_models`, `junkd.egm_answers`); `true`, `'true'` and `'on'` are on, and
-`egm_answers` takes `manual` or `auto` in any case (anything else is refused with
-`junkd: <value> is not a valid egm_answers (manual or auto)`); it is stored whether `egm_enabled` is on or off. While `egm_enabled` is off, the `egm.models` row is dim with the title suffix ` · wymaga enabled`, its
-pill shows the stored value, and a flip (pane or `/config`) is refused with
-`✗ egm.models działa dopiero przy egm.enabled = on`. Turning `egm_enabled` off keeps the stored `egm_models`, but
-every reader takes `egm_models` as off while `egm_enabled` is off (`task-draft-state settings` prints
-`models=false`). The skill reads the rows with `bin/task-draft-state settings` from `settings.json`
-(`pluginConfigs`, the entry of [the shell rule](#settings), `.options.egm_enabled` / `.options.egm_models` / `.options.egm_answers`;
-it prints `answers=auto` only for `auto` in any case, else `answers=manual`). The other hosts have no
-userConfig: see [Hosts](#hosts-2).
+All three are main rows of the `/junkd` pane (Settings, egm, last, after tools; `egm.enabled` takes the letter `n`,
+`egm.models` the letter `o`, `egm.answers` is a choice of two buttons, `manual` and `auto`), `/config` rows on Claude
+Code (`junkd.egm_enabled`, `junkd.egm_models`, `junkd.egm_answers`), and rows in `junkd-cfg` / `junkd-web` Tab 6 on
+Antigravity CLI (`agy`). `true`, `'true'` and `'on'` are on, and `egm_answers` takes `manual` or `auto` in any case
+(anything else is refused with `junkd: <value> is not a valid egm_answers (manual or auto)`); it is stored whether
+`egm_enabled` is on or off. While `egm_enabled` is off, the `egm.models` row is dim with the title suffix
+` · requires enabled` (or ` · requires egm_enabled` in `junkd-web`), its pill shows the stored value, and a flip (pane,
+`/config`, or `junkd-cfg`/`junkd-web`) is refused with `egm.models requires egm.enabled = on`. Turning `egm_enabled` off
+keeps the stored `egm_models`, but every reader takes `egm_models` as off while `egm_enabled` is off
+(`task-draft-state settings` prints `models=false`). The skill reads the rows with `bin/task-draft-state settings`
+from `settings.json` on Claude Code (`pluginConfigs`, the entry of [the shell rule](#settings), `.options.egm_enabled` /
+`.options.egm_models` / `.options.egm_answers`) and from
+`${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/settings.json` on Antigravity CLI (it prints
+`answers=auto` only for `auto` in any case, else `answers=manual`). Codex, Kimi Code and OpenCode have no userConfig:
+see [Hosts](#hosts-2).
 
 ### The egm tab
 
-The tab is the `junkd-egm` pane, titled `egm`, the last tab of the /junkd set, open only while `egm_enabled` is on.
-Turning `egm_enabled` on while the set is open adds the tab without focus (the junkd pane keeps the keys); turning it
-off closes the tab wherever it is. `settings ▸` on the egm group header opens the pane (drawn only while
-`egm_enabled` is on). On a terminal narrower than 144 columns, a tab opened this way may stay undrawn until the next
-frame. The labels of the tab are Polish, verbatim.
+The tab is the `junkd-egm` pane, titled `egm`, the last tab of the `/junkd` set on Claude Code, open only while
+`egm_enabled` is on (on Antigravity CLI, **Tab 6: `EGM models.json`** in `junkd-web` provides the browser UI for
+`egm_*` settings and `models.json`). Turning `egm_enabled` on while the set is open adds the tab without focus (the
+junkd pane keeps the keys); turning it off closes the tab wherever it is. `settings ▸` on the egm group header opens the
+pane (drawn only while `egm_enabled` is on). On a terminal narrower than 144 columns, a tab opened this way may stay
+undrawn until the next frame.
 
 Three views:
 
-- **List** — the header `egm · modele ~/.claude/junkd/models.json` with the buttons `s: settings ▸`,
-  `n: Dodaj model` and `q: ×`; one row per entry (columns `klasa`, `id`, `harness`, `effort`, `thinking`), the
-  selected row marked `▸` with the action line `enter: Edytuj   x: Usuń` under it; the dim line
-  `D, E: rezerwa · klasy: A haiku · B sonnet · C opus · F frontier (kimi, fable)`, and the effective `egm_models`
-  value: `egm.models = true: pętla rozumienia bierze modele z tej listy` or
-  `egm.models = false: EGM pisze taski bez modeli z tej listy`. An empty list reads `brak modeli · n dodaje pierwszy`.
-- **Form** (`sposób: formularz`) — `Dodaj model` or `Edytuj model`: `a: klasa` (A B C F), `b: id`, `c: harness`
-  (claude omp opencode codex kimi), `d: effort` (default none low medium high xhigh max), `e: thinking` (— off on
-  low medium high), and `f: jak przekazać` (`sufiks :level` or `parametr`, drawn only for thinking on, low, medium or
-  high). A new entry starts as class B, harness claude, effort default, thinking —. An empty id is refused with
-  `✗ id jest puste: wpisz id (b)`.
-- **JSON** (`sposób: wklej JSON`) — one object in a one-line input, prefilled for a new entry with
-  `{"class":"B","id":"openrouter/<vendor>/<model>","harness":"omp","effort":"default","thinking":{"level":"high","pass":"suffix"}}`.
-  A multi-line paste is joined to one line before it is parsed, so a pretty-printed object works. A bad object shows
-  one `✗ JSON: …` note and the view stays open.
+- **List** — the header `egm · models ~/.claude/junkd/models.json` with the buttons `s: settings ▸`,
+  `n: Add model` and `q: ×`; one row per entry (columns `class`, `id`, `harness`, `effort`, `thinking`), the
+  selected row marked `▸` with the action line `enter: Edit   x: Delete` under it (`x: Delete (confirm)` when pending);
+  the dim line `D, E: reserved · classes: A haiku · B sonnet · C opus · F frontier (kimi, fable)`, and the effective
+  `egm_models` value: `egm.models = true: comprehension loop uses models from this list` or
+  `egm.models = false: EGM drafts tasks without models from this list`. An empty list reads
+  `no models · n adds the first`.
+- **Form** (`mode: form`) — `Add model` or `Edit model`: `a: class` (A B C F), `b: id`, `c: harness`
+  (`claude omp opencode codex kimi agy`), `d: effort` (`default none low medium high xhigh max`), `e: thinking`
+  (`— off on low medium high`), and `f: how to pass` (`suffix :level` or `param`, drawn only for thinking `on`, `low`,
+  `medium` or `high`). A new entry starts as class B, harness `claude`, effort `default`, thinking `—`. An empty id is
+  refused with `✗ id is empty: enter id (b)`.
+- **JSON** (`mode: paste JSON`) — one object in a one-line input, prefilled for a new entry with
+  `{"class":"B","id":"openrouter/<vendor>/<model>","harness":"omp","effort":"default","thinking":{"level":"high","pass":"suffix"}}`,
+  with legend `class: A B C F (D, E reserved) · harness: claude omp opencode codex kimi agy · pass: suffix | param` and
+  note `click or tab into field, paste · esc exits field · s parses JSON and appends row`. A multi-line paste is joined
+  to one line before it is parsed, so a pretty-printed object works. A bad object shows one `✗ JSON: …` note and the
+  view stays open.
 
 The add key is `n` and the cancel key `z`, not `+` and `esc`: a Button's `hotkey` takes one digit or one lowercase
 letter.
@@ -1666,51 +1711,55 @@ letter.
 |---|---|---|
 | `j` / `k`, arrows | list | Move the selection |
 | `enter` | list | Edit the selected entry (the form) |
-| `x` | list | Start a delete (`x jeszcze raz usuwa <id>`); a second `x` on the same row deletes it (`✓ usunięto <id>`) |
+| `x` | list | Start a delete (`press x again to remove <id>`); a second `x` on the same row deletes it (`✓ removed <id>`) |
 | `n` | list | Add an entry (the form) |
 | `s` | list | `settings ▸`: focus the junkd pane of the set, or open the set |
 | `a`–`f` | form | Move that field's choice to its next option (`b` focuses the id field) |
-| `s` | form, JSON | Validate and save (`✓ dodano <id> (klasa <class>) w ~/.claude/junkd/models.json`; `✓ zapisano …` for an edit; `… z JSON w …` from the JSON view) |
-| `z` | form, JSON | Cancel (`anulowano`), nothing written |
+| `s` | form, JSON | Validate and save (`✓ added <id> (class <class>) in ~/.claude/junkd/models.json`; `✓ saved …` for an edit; `… from JSON in …` from the JSON view) |
+| `z` | form, JSON | Cancel (`cancelled`), nothing written |
 | `q` | all | Close the set, or the pane alone when it is not the set's |
 
 | Label | Means |
 |---|---|
-| `klasa` | the capability class: A haiku-class, B sonnet-class, C opus-class, F frontier; D and E are reserved (`rezerwa`) |
-| `harness` | the CLI that runs the model (`tak junkd wywołuje inne harnessy · klucze i endpointy trzyma sam harness`) |
-| `effort` | the reasoning effort passed to the harness (`default: jak harness · none: brak`) |
-| `thinking` | the thinking level; `—` = the model has no thinking control (`— = nie obsługuje`) |
-| `jak przekazać` | how the level is passed: `sufiks :level` (`<id>:<level>`) or `parametr` (`parametr w żądaniu`) |
-| `sposób` | the form (`formularz`) or a pasted object (`wklej JSON`) |
+| `class` | the capability class: A haiku-class, B sonnet-class, C opus-class, F frontier; D and E are reserved (`D, E: reserved`) |
+| `harness` | the CLI that runs the model (`how junkd invokes other harnesses · keys and endpoints stay in the harness`) |
+| `effort` | the reasoning effort passed to the harness (`default: per harness · none: off`) |
+| `thinking` | the thinking level; `—` = the model has no thinking control (`— = unsupported`) |
+| `how to pass` | how the level is passed: `suffix :level` (`<id>:<level>`) or `param` (`request parameter`) |
+| `mode` | the form (`form`) or a pasted object (`paste JSON`) |
 
 ### models.json
 
-`${CLAUDE_CONFIG_DIR:-$HOME/.claude}/junkd/models.json` is a flat JSON array of entries, with no wrapper object,
-written as `JSON.stringify(list, null, 2)` plus a newline. Every key is written:
+`${CLAUDE_CONFIG_DIR:-$HOME/.claude}/junkd/models.json` (on Antigravity CLI:
+`${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/egm/models.json`) is a flat JSON array of
+entries, with no wrapper object, written as `JSON.stringify(list, null, 2)` plus a newline. Every key is written:
 
 ```json
-{"class":"A|B|C|F","id":"<non-empty string>","harness":"claude|omp|opencode|codex|kimi",
+{"class":"A|B|C|F","id":"<non-empty string>","harness":"claude|omp|opencode|codex|kimi|agy",
  "effort":"default|none|low|medium|high|xhigh|max",
  "thinking":{"level":"-|off|on|low|medium|high","pass":"suffix|param"}}
 ```
 
 - **Seed.** When the file is missing, the first show of the egm tab creates the folder and writes A haiku, B sonnet,
   C opus, each with harness `claude`, effort `default` and thinking `{"level":"-","pass":"suffix"}`. A deleted file
-  is seeded again on the next show. An entry with harness `claude` ignores `effort` and `thinking`.
+  is seeded again on the next show. An entry with harness `claude` ignores `effort` and `thinking`. On Antigravity CLI,
+  `junkd-web` Tab 6 also offers one-click Gemini ladder seeding (`flash-lite`, `flash`, `pro`).
 - **Sort.** The list and the file are sorted by class (A, B, C, F), then by `id`. Two entries may share a class; an
-  entry with the same `class`, `id` and `harness` as another is refused (`✗ taki model już jest: <id> (klasa <class>, <harness>)`).
-- **Validation.** The form and the JSON view share one function (`parseEntry` in `hooks/egm.ts`); a missing
-  `effort` is `default`, a missing `thinking` is `{"level":"-","pass":"suffix"}`, and a bare string `"high"` is
+  entry with the same `class`, `id` and `harness` as another is refused
+  (`✗ duplicate model entry: <id> (class <class>, <harness>)`).
+- **Validation.** The form and the JSON view share one function (`parseEntry` in `hooks/egm.ts`, mirrored in `junkd-web`);
+  a missing `effort` is `default`, a missing `thinking` is `{"level":"-","pass":"suffix"}`, and a bare string `"high"` is
   `{"level":"high","pass":"suffix"}`. Each error is one `✗ JSON: …` note.
 - **`.bak`.** Every write (add, edit, delete) copies the old file to `models.json.bak`, then moves a temp file onto
   `models.json`.
 - **A broken file is never overwritten.** A file that does not parse or validate stays as it is; the list shows
-  `✗ models.json: <reason> · popraw plik ręcznie` and refuses `n`, `enter` and `x` with the same note.
-- **The fence.** A `models.json` link is resolved first, and the write is refused (`✗ models.json wskazuje poza <cfg>/junkd: <real>`)
-  when the real path is not inside `<config dir>/junkd/`.
+  `✗ models.json: <reason> · fix the file manually` and refuses `n`, `enter` and `x` with the same note.
+- **The fence.** A `models.json` link is resolved first, and the write is refused
+  (`✗ models.json points outside <cfg>/junkd: <real>`) when the real path is not inside `<config dir>/junkd/`.
 
 The skill reads the ladder with `bin/task-draft-state models`: for A, B, C and F, the first entry in sorted order,
-one JSON line each. The registry is plain JSON, readable on every host; outside Claude Code you edit it by hand.
+one JSON line each. The registry is plain JSON, readable on every host; outside Claude Code and `junkd-web` (Antigravity
+CLI) you edit it by hand.
 
 ### The optional egm plugin
 
@@ -1718,19 +1767,23 @@ egm is optional: junkd's `plugin.json` declares no dependency on it, so junkd lo
 features works, without the `egm` marketplace. To use `/junkd:task-draft`, install egm:
 
 ```bash
+# Claude Code:
 claude plugin marketplace add google/elephant-goldfish-model && claude plugin install egm@egm
+# Antigravity CLI (`agy`):
+agy plugin install https://github.com/google/elephant-goldfish-model
 ```
 
 The EGM skills appear in a new session or after `/reload-plugins`. Nothing is printed at session start on any host,
 and nothing in junkd installs egm: without it, `/junkd:task-draft` prints the install hint below and stops, and an
-orch run with `egm_enabled` on sets the task `blocked` (`needs-spec`) with that line. The egm tab and its settings
-edit only junkd's own files (`models.json`, the userConfig rows), so they work with or without egm.
+orch run with `egm_enabled` on sets the task `blocked` (`needs-spec`) with that line. The egm tab, `junkd-web` Tab 6,
+and their settings edit only junkd's own files (`models.json`, the settings rows), so they work with or without egm.
 
-`bin/task-draft-state egm` finds the EGM root with one rule on every host:
+`bin/task-draft-state egm` finds the EGM root with one rule:
 
-1. `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/installed_plugins.json`, `.plugins["egm@egm"]`: the record with
-   `"scope":"user"`, else the first; its `installPath` is the root when `<installPath>/skills/egm-draft/SKILL.md`
-   exists.
+1. On **Claude Code**, **Codex**, **Kimi Code** and **OpenCode**: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/installed_plugins.json`,
+   `.plugins["egm@egm"]` (the record with `"scope":"user"`, else the first), when `<installPath>/skills/egm-draft/SKILL.md`
+   exists; on **Antigravity CLI (`agy`)**: `$EGM_ROOT`, `${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}/egm`, or
+   `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/plugins/egm`.
 2. Else `$EGM_ROOT`, when `$EGM_ROOT/skills/egm-draft/SKILL.md` exists.
 3. Else one hint line, exit 1.
 
@@ -1739,23 +1792,24 @@ Found, it prints `egm: installed` and `root=<abs>` (exit 0). The hint line per h
 | Host | Line |
 |---|---|
 | Claude Code | `egm is not installed: claude plugin marketplace add google/elephant-goldfish-model && claude plugin install egm@egm` |
+| Antigravity CLI (`agy`) | `egm is not installed: agy plugin install https://github.com/google/elephant-goldfish-model (or git clone it and set EGM_ROOT to the folder that holds skills/egm-draft/SKILL.md)` |
 | Codex | `egm is not installed: codex plugin marketplace add google/elephant-goldfish-model && codex plugin add egm@egm, then set EGM_ROOT to the folder that holds skills/egm-draft/SKILL.md` |
 | Kimi Code | `junkd: egm has no Kimi package; set EGM_ROOT to an EGM checkout (git clone https://github.com/google/elephant-goldfish-model)` |
 | OpenCode | `junkd: egm has no OpenCode package; set EGM_ROOT to an EGM checkout (git clone https://github.com/google/elephant-goldfish-model)` |
 
 ### Hosts
 
-| Capability | Claude Code | Codex, Kimi Code, OpenCode |
-|---|---|---|
-| `egm_enabled`, `egm_models`, `egm_answers` | userConfig rows, `/junkd` pane and `/config` | none; an explicit `/junkd:task-draft` skips the gate; `egm_models` = `JUNKD_EGM_MODELS=1` (default off); `egm_answers` = `JUNKD_EGM_ANSWERS=auto` (default manual) |
-| `egm` tab | yes | no |
-| `models.json` | edited in the tab | read only; the user edits the file by hand |
-| EGM detection | `installed_plugins.json`, else `EGM_ROOT` | `installed_plugins.json` (when Claude Code is also installed), else `EGM_ROOT` |
-| Roles | agent types `junkd:task-egm`, `junkd:task-elephant`, `junkd:task-judge`, `junkd:task-goldfish` | the skill reads `./roles/<file>` and inlines its text into a generic subagent; with no subagents, it follows the role in its own thread |
-| EGM reviewers | agent types `egm:egm-*` | generic subagents with `<root>/agents/<file>.md` inlined |
-| Harness `claude` entries | `junkd:task-goldfish` with `model: <id>` | skipped, no message |
-| orch rule | yes | the text ships, but the rule is off (no junkd userConfig); task-draft runs only when the user invokes it |
-| helper path | `${CLAUDE_PLUGIN_ROOT}/bin/<name>` | `./bin/<name>` inside the skill folder |
+| Capability | Claude Code | Antigravity CLI (`agy`) | Codex, Kimi Code, OpenCode |
+|---|---|---|---|
+| `egm_enabled`, `egm_models`, `egm_answers` | userConfig rows, `/junkd` pane and `/config` | `settings.json` under `ANTIGRAVITY_APP_DATA_DIR/junk-drawer`, managed via `junkd-cfg`, `/junkd:junkd` or `junkd-web` Tab 6 (`JUNKD_EGM_MODELS=1` / `JUNKD_EGM_ANSWERS=auto` also override) | none; an explicit `/junkd:task-draft` skips the gate; `egm_models` = `JUNKD_EGM_MODELS=1` (default off); `egm_answers` = `JUNKD_EGM_ANSWERS=auto` (default manual) |
+| `egm` tab / UI | yes (`egm` tab in `/junkd`) | `junkd-web` Tab 6 (`EGM models.json`, including Gemini ladder seeding) | no |
+| `models.json` | edited in the tab (`~/.claude/junkd/models.json`) | edited in `junkd-web` Tab 6 or by hand (`egm/models.json`, supports `harness: "agy"`) | read only; the user edits the file by hand |
+| EGM detection | `installed_plugins.json`, else `EGM_ROOT` | `$EGM_ROOT`, `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}/egm`, or `ANTIGRAVITY_APP_DATA_DIR/plugins/egm` | `installed_plugins.json` (when Claude Code is also installed), else `EGM_ROOT` |
+| Roles | agent types `junkd:task-egm`, `junkd:task-elephant`, `junkd:task-judge`, `junkd:task-goldfish` | `invoke_subagent` with native `TypeName` (`task-egm`, `task-elephant`, `task-judge`, `task-goldfish`) when installed via `bin/agy-plugin.sh` (else `self` with `./roles/<file>` inlined), resumed via `send_message` | the skill reads `./roles/<file>` and inlines its text into a generic subagent; with no subagents, it follows the role in its own thread |
+| EGM reviewers | agent types `egm:egm-*` | `invoke_subagent` (`TypeName: "self"` with `<root>/agents/<file>.md` inlined, or native EGM agents if installed) | generic subagents with `<root>/agents/<file>.md` inlined |
+| Harness `claude` entries | `junkd:task-goldfish` with `model: <id>` | skipped, no message (`agy` entries run via `./bin/harness-agy`) | skipped, no message |
+| orch rule | yes | yes (`orch` checks `task-draft-state settings`) | the text ships, but the rule is off (no junkd userConfig); task-draft runs only when the user invokes it |
+| helper path | `${CLAUDE_PLUGIN_ROOT}/bin/<name>` | `./bin/<name>` inside the skill folder (including `./bin/harness-agy`) | `./bin/<name>` inside the skill folder |
 
 The four roles live in `skills/orch/roles/` (the plugin-root `agents/` link); `skills/task-draft/roles/` holds
 byte-identical copies for the hosts that read `./roles/<file>`, and `tests/smoke.sh` checks them with `cmp`.
@@ -1881,6 +1935,11 @@ no adapter: `task-probe` writes the prompt file and exits 10, and the elephant h
 The codex flags are given in short form: the adapter passes each `--disable` on its own, and also
 `-c 'web_search="disabled"'`. Codex may add a tool surface these flags do not cover, so its answer is untrusted text:
 `task-probe` only writes it to a file for the judge and never runs it.
+
+`bin/harness-agy` handles `harness: "agy"` (Antigravity CLI 1.5.18) with
+`agy --sandbox --disable-slash-commands --agent agy-goldfish --output-format text --model <id> [--effort <lvl>] -p <prompt> </dev/null`
+plus a local `.agents/hooks.json` `PreToolUse` deny hook and `tools: []` agent definition (prompt capped at 120 KiB,
+stub-tested in `tests/task-draft.sh`).
 
 ### Untested
 
