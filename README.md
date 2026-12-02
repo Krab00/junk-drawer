@@ -34,7 +34,7 @@ Antigravity CLI notes:
   `junkd-cfg set core_output_style=ste` or `/junkd:junkd`.
 - **Duet UI (`/junkd:junkd` and `/junkd:tools`)**: `/junkd:junkd` opens a fast arrow-key menu in the TUI via `ask_question` + `junkd-cfg`
   (works over SSH with no browser), while `/junkd:junkd web` (and `/junkd:tools web`, `/junkd:ahandoff web`) starts `junkd-web`, a
-  100% offline 6-tab localhost panel on `127.0.0.1` (`Junkd`, `Handoff / Fabryka 24/7`, `Orch`, `Statusline`, `Tools`,
+  100% offline 6-tab localhost panel on `127.0.0.1` (`Junkd`, `Handoff / Factory 24/7`, `Orch`, `Statusline`, `Tools`,
   `EGM models.json`). Over SSH or headless Linux, `junkd-web` never calls `open`/`xdg-open` and prints a ready-to-copy
   `ssh -L <port>:127.0.0.1:<port> <user>@<host>` tunnel command.
 - **Full `/junkd:orch` runtime & 24/7 Factory (`/junkd:ahandoff`)**: `orch-agy-hook` enforces main-loop `orchGuard` on `PreToolUse`
@@ -205,6 +205,17 @@ becomes the default once, and only when `~/.claude/settings.json` has no `output
 chose is never touched. To skip that step set `core_output_style` to `off` in `/config` under plugin
 `junkd`, or pick any style with `/output-style`. Details in
 [`plugins/junkd/README.md`](plugins/junkd/README.md).
+
+### Draft upfront, then run the 24/7 Factory
+
+For unattended runs (`/junkd:ahandoff` or `/junkd:orch all`), separate interactive spec clarification from autonomous execution:
+
+1. **Step 1 — Draft tasks interactively upfront (recommended):** Run `/junkd:task-draft <id> [input]` for several tasks while you are at the keyboard. Answer EGM's design and acceptance-criteria questions once — answers are saved in `.orch/decisions.md` and the spec and reused across tasks — optionally probe the lowest class in `models.json` (`egm_models = true`), and write frozen `.orch/tasks/<id>.md` files (with `spec:` and `criteria_source: verbatim`).
+2. **Step 2 — Launch the unattended 24/7 Factory (`/junkd:ahandoff` or `/junkd:orch all`):** Start the factory over the pre-drafted `.orch/tasks/` backlog (`/junkd:ahandoff start "/junkd:orch all"` on Antigravity CLI, or `/junkd:ahandoff /junkd:orch all` / `/loop /junkd:orch all` on Claude Code). Because drafted tasks already carry `spec:` and frozen acceptance criteria, `orch` skips drafting and runs implementation, independent verification, and fix rounds non-stop without blocking on questions.
+3. **On-the-fly drafting & EGM settings (`egm_enabled`, `egm_models`, `egm_answers`):**
+   - `egm_enabled` (`EGM task drafting`): When `on` (`true`), `orch` automatically runs `/junkd:task-draft <id>` on undrafted tasks before criteria freeze (and shows the `egm` tab in `/junkd` on Claude Code); when `off`, `task-draft` runs only when explicitly invoked (on Claude Code, `egm_enabled` must be `on` for `/junkd:task-draft` too).
+   - `egm_models` (`EGM model comprehension loop`): Requires `egm_enabled = true (on)` — probe the lowest class of models in `models.json` for comprehension before writing task files.
+   - `egm_answers` (`manual` vs `auto`): `manual` asks you interactively, or in unattended/`batch`/`all`/Factory runs stops cleanly with `BACKLOG: WAITING` and writes `.orch/taskdraft/<id>/questions.md` (`A:` lines) to answer and resume; `auto` lets roles answer uncovered questions using the recommended option (or composed free text) and log them to `.orch/decisions.md`, `.orch/taskdraft/<id>/auto-answers.md`, and `.orch/taskdraft/<id>/egm/gate_log.md` so unattended runs never pause.
 
 ## Install in OpenCode
 

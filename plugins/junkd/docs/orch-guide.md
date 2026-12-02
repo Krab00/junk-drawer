@@ -358,6 +358,34 @@ run/test commands + ports it detected, and on approval writes `.orch/config.md` 
 `tasks_dir`. If a config already exists it shows a diff and asks
 before overwriting — a hand-tuned config is never clobbered silently.
 
+### Draft tasks upfront, then run the 24/7 Factory
+
+To get the most out of unattended runs (`/junkd:ahandoff` or `/junkd:orch all`), separate interactive spec
+clarification from autonomous implementation:
+
+1. **Step 1 — Draft tasks interactively upfront (recommended).** While at the keyboard, run
+   `/junkd:task-draft <id> [input]` across the tasks you want queued. Answer EGM's design and acceptance-criteria
+   questions once — answers are recorded in `.orch/decisions.md` and the spec and reused on later tasks —
+   optionally probe the lowest class in `models.json` (`egm_models = true`) for comprehension, and write frozen
+   `.orch/tasks/<id>.md` files (with `spec:` and `criteria_source: verbatim`).
+2. **Step 2 — Launch the unattended 24/7 Factory (`/junkd:ahandoff` or `/junkd:orch all`).** Start the factory
+   over the pre-drafted backlog (`/junkd:ahandoff start "/junkd:orch all"` on Antigravity CLI, or
+   `/junkd:ahandoff /junkd:orch all` / `/loop /junkd:orch all` on Claude Code). Because drafted tasks already carry
+   `spec:` and frozen acceptance criteria, `orch` skips drafting and runs implementation, independent verification,
+   and fix rounds non-stop without pausing on questions.
+3. **On-the-fly drafting and EGM settings (`egm_enabled`, `egm_models`, `egm_answers`).**
+   - `egm_enabled` (`EGM task drafting`): When `on` (`true`), `orch` automatically runs `/junkd:task-draft <id>`
+     before criteria freeze on any picked task that lacks `spec:` and `## Verification`; when `off`, `task-draft`
+     runs only when invoked explicitly.
+   - `egm_models` (`EGM model comprehension loop`): Requires `egm_enabled = true (on)` — probes the lowest class
+     of models in `models.json` for comprehension before writing task files.
+   - `egm_answers` (`manual` vs `auto`): With `manual` (default), interactive runs ask you directly, while
+     unattended/`batch`/`all`/Factory runs pass `--unattended`, stop cleanly with
+     `BACKLOG: WAITING — <id>: <N> questions in .orch/taskdraft/<id>/questions.md`, and wait for `A:` answers
+     before resuming; with `auto`, roles answer uncovered questions themselves (recommended option or composed free
+     text) and log them to `.orch/decisions.md`, `.orch/taskdraft/<id>/auto-answers.md`, and
+     `.orch/taskdraft/<id>/egm/gate_log.md` so unattended runs never pause.
+
 ### The canonical task file
 
 Tasks live at `<tasks_dir>/<ID>.md`. **Status is the frontmatter** — there is no separate manifest
