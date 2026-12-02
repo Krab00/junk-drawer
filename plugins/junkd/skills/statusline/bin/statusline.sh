@@ -54,7 +54,7 @@ jd_warn() {
 is_agy=0
 if [ "$force_agy" -eq 1 ] || [ "${JUNK_DRAWER_RUNTIME:-}" = agy ]; then
     is_agy=1
-elif command -v jq >/dev/null 2>&1 && printf '%s' "$input" | jq -e 'type == "object" and (has("agent_state") or has("vcs") or has("quota"))' >/dev/null 2>&1; then
+elif command -v jq >/dev/null 2>&1 && printf '%s' "$input" | jq -e 'type == "object" and (has("agent_state") or has("vcs") or has("quota") or has("quotas"))' >/dev/null 2>&1; then
     is_agy=1
 elif [ -z "${JUNK_DRAWER_RUNTIME:-}" ] && [ -z "${CLAUDECODE:-}" ] && [ -z "${CLAUDE_CONFIG_DIR:-}" ] && [ -z "$config_key" ]; then
     if [ -n "${ANTIGRAVITY_AGENT:-}" ] || [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] ||
@@ -100,28 +100,33 @@ C_SEP=$'\033[2m'       # dim
 RST=$'\033[0m'
 
 # ── Context window ────────────────────────────────────────────────────────────
-cw_size=$(echo "$input"  | jq -r '.context_window.context_window_size  // .context_window.total_tokens // .context_window.max_tokens // 0' 2>/dev/null) || cw_size=0
-total_in=$(echo "$input" | jq -r '.context_window.total_input_tokens   // 0' 2>/dev/null) || total_in=0
-total_out=$(echo "$input"| jq -r '.context_window.total_output_tokens  // 0' 2>/dev/null) || total_out=0
-used_pct=$(echo "$input" | jq -r '.context_window.used_percentage      // empty' 2>/dev/null) || used_pct=""
-rem_pct=$(echo "$input"  | jq -r '.context_window.remaining_percentage // empty' 2>/dev/null) || rem_pct=""
+cw_size=$(printf '%s' "$input"   | jq -r 'if type == "object" then ((.context_window.context_window_size // .context_window.total_tokens // .context_window.max_tokens // 0) | if type == "number" then . elif type == "string" then (tonumber? // 0) else 0 end | floor) else 0 end' 2>/dev/null) || cw_size=0
+total_in=$(printf '%s' "$input"  | jq -r 'if type == "object" then ((.context_window.total_input_tokens // 0) | if type == "number" then . elif type == "string" then (tonumber? // 0) else 0 end | floor) else 0 end' 2>/dev/null) || total_in=0
+total_out=$(printf '%s' "$input" | jq -r 'if type == "object" then ((.context_window.total_output_tokens // 0) | if type == "number" then . elif type == "string" then (tonumber? // 0) else 0 end | floor) else 0 end' 2>/dev/null) || total_out=0
+used_pct=$(printf '%s' "$input"  | jq -r 'if type == "object" then ((.context_window.used_percentage // null) | if type == "number" then . elif type == "string" then (tonumber? // empty) else empty end) else empty end' 2>/dev/null) || used_pct=""
+rem_pct=$(printf '%s' "$input"   | jq -r 'if type == "object" then ((.context_window.remaining_percentage // null) | if type == "number" then . elif type == "string" then (tonumber? // empty) else empty end) else empty end' 2>/dev/null) || rem_pct=""
 
 cw_size=${cw_size:-0}
 total_in=${total_in:-0}
 total_out=${total_out:-0}
-used_tok=$(( total_in + total_out ))
-if [ "${used_tok:-0}" -eq 0 ]; then
-    used_tok=$(echo "$input" | jq -r '
+# Priority: current_usage / used_tokens -> cw_size * used_percentage -> cumulative total_in + total_out
+used_tok=$(printf '%s' "$input" | jq -r '
+    if type != "object" then 0
+    else
         (.context_window.current_usage // null) as $u
-        | if ($u | type) == "object" then
+        | (if ($u | type) == "object" then
             (($u.input_tokens // 0) + ($u.cache_read_input_tokens // 0) + ($u.cache_read_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.output_tokens // 0))
-          else (.context_window.used_tokens // 0) end
-    ' 2>/dev/null) || used_tok=0
-fi
+           else 0 end) as $cu
+        | (if $cu > 0 then $cu else (.context_window.used_tokens // 0) end)
+        | if type == "number" then floor else 0 end
+    end
+' 2>/dev/null) || used_tok=0
 used_tok=${used_tok:-0}
 if [ "$used_tok" -eq 0 ] && [ "${cw_size:-0}" -gt 0 ] && [ -n "$used_pct" ]; then
     used_tok=$(jq -rn --argjson sz "$cw_size" --argjson p "$used_pct" '($sz * $p / 100) | round' 2>/dev/null) || used_tok=0
     used_tok=${used_tok:-0}
+elif [ "$used_tok" -eq 0 ] && [ -z "$used_pct" ]; then
+    used_tok=$(( total_in + total_out ))
 fi
 
 # Friendly token formatter (k / M)
@@ -141,6 +146,11 @@ if [ "$used_tok" -gt 0 ] && [ "$cw_size" -gt 0 ]; then
     used_fmt=$(fmt_tok "$used_tok")
     if [ -n "$used_pct" ]; then
         pct_int=$(LC_NUMERIC=C printf "%.0f" "$used_pct")
+    else
+        pct_int=$(jq -rn --argjson u "$used_tok" --argjson sz "$cw_size" '($u * 100 / $sz) | round' 2>/dev/null) || pct_int=""
+        [ -n "$pct_int" ] && [ "$pct_int" -gt 100 ] && pct_int=100
+    fi
+    if [ -n "$pct_int" ]; then
         ctx_segment="ctx ${rem_fmt} free / ${used_fmt} used (${pct_int}%)"
     else
         ctx_segment="ctx ${rem_fmt} free / ${used_fmt} used"
@@ -211,31 +221,75 @@ effort_segment=""
 [ -n "$effort" ] && effort_segment="effort:${effort}"
 
 # ── Rate limits (Claude 5h/week or Antigravity quota buckets) ─────────────────
-rl5=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // .quota.five_hour.used_percentage // .quota.rolling_5h.used_percentage // empty' 2>/dev/null) || rl5=""
-rl7=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // .quota.seven_day.used_percentage // .quota.weekly.used_percentage // empty' 2>/dev/null) || rl7=""
+rl5=""
+rl7=""
 rl_pool=""
-if [ -z "$rl5" ] && [ -z "$rl7" ]; then
-    q_out=$(echo "$input" | jq -r '
-        def clamp_pct: if . < 0 then 0 elif . > 100 then 100 else . end;
-        (.quota // null) as $q
-        | if ($q | type) != "object" then "||"
+rl_out=$(printf '%s' "$input" | jq -r '
+    def clamp_pct: if . < 0 then 0 elif . > 100 then 100 else . end;
+    def num_or_null: if type == "number" then . elif type == "string" then (tonumber? // null) else null end;
+    # Go zero-value used_percentage: 0 must not hide remaining_fraction < 1.
+    def bucket_used:
+        if type != "object" or (.disabled // false) == true then null
+        else
+            ((.used_percentage // null) | num_or_null) as $u
+            | ((.remaining_fraction // null) | num_or_null) as $r
+            | if ($r != null) and ($u == null or ($u == 0 and $r < 1)) then (((1 - $r) * 100) | clamp_pct)
+              elif $u != null then ($u | clamp_pct)
+              elif $r != null then (((1 - $r) * 100) | clamp_pct)
+              else null end
+        end;
+    def model_family:
+        ascii_downcase
+        | if test("gemini|(^|[^a-z0-9])(neon|carbon|argon)([^a-z0-9]|$)") then "gemini"
+          elif test("claude|(^|[^a-z0-9])(opus|sonnet|haiku)([^a-z0-9]|$)") then "claude"
+          elif test("gpt|openai|(^|[^a-z0-9])(o1|o3|o4)([^a-z0-9]|$)") then "gpt"
+          else "" end;
+    def norm_slug: ascii_downcase | gsub("[^a-z0-9]+"; "-") | sub("^-+"; "") | sub("-+$"; "");
+    def strip_win: norm_slug | gsub("(^|-)(five-hour|seven-day|rolling-5h|weekly|week|5h|7d|short|rolling)(?=-|$)"; "") | sub("^-+"; "") | sub("-+$"; "");
+    def win_kind:
+        if test("5h|five|short|rolling"; "i") then "5h"
+        elif test("week|7d|seven"; "i") then "week"
+        else "" end;
+
+    if type != "object" then "||"
+    else
+        ((.rate_limits.five_hour? // null) | bucket_used) as $r5
+        | ((.rate_limits.seven_day? // null) | bucket_used) as $r7
+        | if ($r5 != null or $r7 != null) then "\($r5 // "")|\($r7 // "")|"
           else
-            ($q | to_entries | map(select((.value | type) == "object" and (.value.disabled // false) != true and (.value.remaining_fraction != null)))) as $b
-            | ([ $b[] | select(.key | test("5h|five|short|rolling"; "i")) | (((1 - .value.remaining_fraction) * 100) | clamp_pct) ][0] // "") as $f5
-            | ([ $b[] | select(.key | test("week|7d|seven"; "i")) | (((1 - .value.remaining_fraction) * 100) | clamp_pct) ][0] // "") as $f7
-            | if ($f5 != "" or $f7 != "") then "\($f5)|\($f7)|"
+            (((.quota | objects) // {}) + ((.quotas | objects) // {})) as $qmap
+            | [ $qmap | to_entries[]
+                | (.value | bucket_used) as $used
+                | select($used != null)
+                | {key: .key, used: $used, win: (.key | win_kind), fam: (.key | model_family), base: (.key | strip_win)}
+              ] as $b
+            | if ($b | length) > 0 then
+                ((.model.id? // (.model? | strings) // "") | norm_slug) as $m_id
+                | ((.model.display_name? // "") | norm_slug) as $m_name
+                | ("\(.model.id? // "") \(.model.display_name? // "") \(.model? | strings // "")" | model_family) as $fam
+                | (if $fam != "" then [ $b[] | select(.fam == $fam) ] else [] end) as $fam_b
+                | [ $b[] as $e | select($e.base != "" and $e.base != $fam and (
+                      ($m_id != "" and ($m_id == $e.base or ($m_id | startswith($e.base + "-")) or ($e.base | startswith($m_id + "-")))) or
+                      ($m_name != "" and ($m_name == $e.base or ($m_name | startswith($e.base + "-")) or ($e.base | startswith($m_name + "-"))))
+                  )) | $e ] as $exact
+                | (if ($fam_b | length) > 0 then $fam_b else $b end) as $pool
+                | ([ $exact[] | select(.win == "5h") ] | if length > 0 then . else [ $pool[] | select(.win == "5h") ] end) as $c5
+                | ([ $exact[] | select(.win == "week") ] | if length > 0 then . else [ $pool[] | select(.win == "week") ] end) as $c7
+                | (if ($c5 | length) > 0 then ($c5 | max_by(.used).used) else null end) as $f5
+                | (if ($c7 | length) > 0 then ($c7 | max_by(.used).used) else null end) as $f7
+                | if ($f5 != null or $f7 != null) then "\($f5 // "")|\($f7 // "")|"
+                  else
+                    (if ($exact | length) > 0 then $exact else $pool end) as $cpool
+                    | "||\($cpool | max_by(.used).used)"
+                  end
               else
-                ((.model.id? // .model.display_name? // (.model? | strings) // "") | ascii_downcase) as $m
-                | (
-                    ([ $b[] as $e | select(($m != "") and ((($e.key | ascii_downcase) | contains($m)) or ($m | contains($e.key | ascii_downcase)))) | $e ][0])
-                    // ($b | max_by(1 - .value.remaining_fraction))
-                  ) as $pick
-                | if $pick != null then "||\((((1 - $pick.value.remaining_fraction) * 100) | clamp_pct))" else "||" end
+                (((.quota? // null) | bucket_used) // ((.quotas? // null) | bucket_used) // null) as $single
+                | if $single != null then "||\($single)" else "||" end
               end
           end
-    ' 2>/dev/null) || q_out=""
-    [ -z "$q_out" ] || IFS='|' read -r rl5 rl7 rl_pool <<<"$q_out"
-fi
+    end
+' 2>/dev/null) || rl_out=""
+[ -z "$rl_out" ] || IFS='|' read -r rl5 rl7 rl_pool <<<"$rl_out"
 
 # Truecolor (bypasses terminal palette remap): green <=50, orange 51-80, red >80
 pct_color() {

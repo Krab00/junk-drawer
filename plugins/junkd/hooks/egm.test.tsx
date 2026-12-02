@@ -18,8 +18,8 @@ const MKT = `${CFG}/plugins/marketplaces/junk-drawer`
 const MARKETPLACE_JSON = `${MKT}/.claude-plugin/marketplace.json`
 const SETTINGS = `${CFG}/settings.json`
 const EGM = 'junkd-egm'
-const DENY = 'egm.models działa dopiero przy egm.enabled = on'
-const FIX = 'popraw plik ręcznie'
+const DENY = 'egm.models requires egm.enabled = on'
+const FIX = 'fix the file manually'
 const SET_TABS = ['junkd', 'ahandoff', 'orch', 'statusline', 'junkd-tools']
 
 const e = (cls: string, id: string, more: Partial<Entry> = {}): Entry => ({ class: cls, id, harness: 'claude', effort: 'default', thinking: { level: '-', pass: 'suffix' }, ...more })
@@ -283,9 +283,9 @@ const texts = async (ui: Mounted) => (await ui.findAll({ type: 'Text' })).map(t 
 const ids = async (ui: Mounted) => (await ui.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('egm-row-btn:')).map(b => b.text)
 const selected = async (ui: Mounted) => (await ui.findAll({ type: 'Box' })).filter(b => b.key?.startsWith('egm-row:') && b.props.backgroundColor === 'userMessageBackground').map(b => b.key)
 const fileList = (rec: Rec, path = FILE) => JSON.parse(rec.files[path]!) as Entry[]
-const titleOf = async (ui: Mounted) => (await ui.findAll({ type: 'Text' })).find(t => t.props.bold && /^(Dodaj|Edytuj) model$/.test(t.text))?.text
+const titleOf = async (ui: Mounted) => (await ui.findAll({ type: 'Text' })).find(t => t.props.bold && /^(Add|Edit) model$/.test(t.text))?.text
 async function pasteJson(ui: Mounted, text: string) {
-  await ui.press({ key: 'egm-choice:mode=wklej JSON' })
+  await ui.press({ key: 'egm-choice:mode=paste JSON' })
   await ui.input({ key: 'egm-field:json', text, kind: 'change' })
   await ui.press({ key: 'egm-save' })
 }
@@ -388,25 +388,25 @@ test('config.set junkd.egm_models true while egm_enabled is off is denied', W, a
   expect(rec.config.filter(c => c.key === 'junkd.egm_models').map(c => c.value)).toEqual([false, true])
 })
 
-test('o while egm_enabled is off is refused with ✗ egm.models działa dopiero przy egm.enabled = on and the row is dim with · wymaga enabled', W, async ($, on) => {
+test('o while egm_enabled is off is refused with ✗ egm.models requires egm.enabled = on and the row is dim with · requires enabled', W, async ($, on) => {
   const rec = world(on)
   await start($)
   const pane = await openSet($)
   const row = await pane.find({ type: 'Box', key: 'setting:egm:models' })
-  expect(row?.text).toContain('EGM bierze pod uwagę modele (pętla rozumienia) · wymaga enabled')
-  const title = (await pane.findAll({ type: 'Text' })).find(t => t.text === 'EGM bierze pod uwagę modele (pętla rozumienia) · wymaga enabled')
+  expect(row?.text).toContain('EGM model comprehension loop · requires enabled')
+  const title = (await pane.findAll({ type: 'Text' })).find(t => t.text === 'EGM model comprehension loop · requires enabled')
   expect(title?.props.dimColor).toBe(true)
   expect((await pane.findAll({ type: 'Text' })).find(t => t.text === 'models')?.props.dimColor).toBe(true)
   // the enabled row is not dim and has no suffix
-  const enabledTitle = (await pane.findAll({ type: 'Text' })).find(t => t.text === 'EGM przy pisaniu tasków')
+  const enabledTitle = (await pane.findAll({ type: 'Text' })).find(t => t.text === 'EGM task drafting')
   expect(enabledTitle?.props.dimColor).toBeUndefined()
   await pane.press({ key: 'set:egm:models' })
   expect((await pane.find({ key: 'note' }))?.text).toBe(`✗ ${DENY}`)
   expect(rec.config.filter(c => c.key === 'junkd.egm_models')).toEqual([])
   // with enabled on, the row is no longer dim
   await pane.press({ key: 'set:egm:enabled' })
-  expect((await pane.find({ type: 'Box', key: 'setting:egm:models' }))?.text).not.toContain('wymaga enabled')
-  expect((await pane.findAll({ type: 'Text' })).find(t => t.text === 'EGM bierze pod uwagę modele (pętla rozumienia)')?.props.dimColor).toBeUndefined()
+  expect((await pane.find({ type: 'Box', key: 'setting:egm:models' }))?.text).not.toContain('requires enabled')
+  expect((await pane.findAll({ type: 'Text' })).find(t => t.text === 'EGM model comprehension loop')?.props.dimColor).toBeUndefined()
 })
 
 test('the dim egm.models pill shows the stored value and the egm footer shows the effective value', withOptions({ egm_models: true }), async ($, on) => {
@@ -421,9 +421,9 @@ test('the dim egm.models pill shows the stored value and the egm footer shows th
   expect((await last())?.text).toBe(' on ')
   expect((await last())?.props.color).toBe('success')
   const tab = await mountEgm($)
-  expect((await tab.find({ type: 'Box', key: 'egm-footer' }))?.text).toBe('egm.models = true: pętla rozumienia bierze modele z tej listy')
+  expect((await tab.find({ type: 'Box', key: 'egm-footer' }))?.text).toBe('egm.models = true: comprehension loop uses models from this list')
   await pane.press({ key: 'set:egm:models' })
-  expect((await tab.find({ type: 'Box', key: 'egm-footer' }))?.text).toBe('egm.models = false: EGM pisze taski bez modeli z tej listy')
+  expect((await tab.find({ type: 'Box', key: 'egm-footer' }))?.text).toBe('egm.models = false: EGM drafts tasks without models from this list')
 })
 
 test('coerceAnswers: manual and auto in any case and blanks; anything else is no value', () => {
@@ -482,10 +482,10 @@ test('first open with no models.json creates the folder and seeds A haiku, B son
   expect(rec.files[FILE]!.endsWith(']\n')).toBe(true)
   expect(rec.files[`${FILE}.bak`]).toBeUndefined() // nothing to keep
   expect(await ids(ui)).toEqual(['haiku', 'sonnet', 'opus'])
-  expect(await texts(ui)).toContain('   D, E: rezerwa · klasy: A haiku · B sonnet · C opus · F frontier (kimi, fable)')
-  expect((await ui.find({ type: 'Box', key: 'egm-footer' }))?.text).toBe('egm.models = false: EGM pisze taski bez modeli z tej listy')
-  // the header: egm · modele and the file, ~ for HOME
-  expect((await ui.findAll({ type: 'Text' })).find(t => t.text.startsWith('egm · modele'))?.text).toBe(`egm · modele ${SHOWN}`)
+  expect(await texts(ui)).toContain('   D, E: reserved · classes: A haiku · B sonnet · C opus · F frontier (kimi, fable)')
+  expect((await ui.find({ type: 'Box', key: 'egm-footer' }))?.text).toBe('egm.models = false: EGM drafts tasks without models from this list')
+  // the header: egm · models and the file, ~ for HOME
+  expect((await ui.findAll({ type: 'Text' })).find(t => t.text.startsWith('egm · models'))?.text).toBe(`egm · models ${SHOWN}`)
   // a deleted file is seeded again on the next show
   await ui.unmount()
   await run($, 'call', JSON.stringify({ pane: 'egm' })) // closes
@@ -516,68 +516,68 @@ test('the list is sorted by class then id after an add', ON, async ($, on) => {
   expect(await selected(ui)).toEqual(['egm-row:2']) // the saved row: A haiku-2
 })
 
-test('the Dodaj model Button carries the add hotkey and pressing it opens an empty form', ON, async ($, on) => {
+test('the Add model Button carries the add hotkey and pressing it opens an empty form', ON, async ($, on) => {
   world(on, seeded())
   await start($)
   const ui = await openEgm($)
   const add = await ui.find({ type: 'Button', key: 'egm-add' })
   expect(add?.props.hotkey).toBe('n') // `+` is no hotkey: one digit or one lowercase letter
-  expect(add?.props.label).toBe('Dodaj model')
+  expect(add?.props.label).toBe('Add model')
   expect((await ui.find({ type: 'Button', key: 'egm-settings' }))?.props.hotkey).toBe('s')
   expect((await ui.find({ type: 'Button', key: 'egm-close' }))?.props.hotkey).toBe('q')
-  expect((await ui.find({ type: 'Box', key: 'keys' }))?.text).toBe('keys  j/k select  enter edytuj  x usuń  n dodaj  s settings  q close')
+  expect((await ui.find({ type: 'Box', key: 'keys' }))?.text).toBe('keys  j/k select  enter edit  x delete  n add  s settings  q close')
   await ui.press({ key: 'egm-add' })
-  expect(await titleOf(ui)).toBe('Dodaj model')
+  expect(await titleOf(ui)).toBe('Add model')
   expect((await ui.find({ type: 'Input', key: 'egm-field:id' }))?.props.value).toBe('')
-  expect((await ui.find({ type: 'Input', key: 'egm-field:id' }))?.props.placeholder).toBe('wpisz id · enter zapisuje pole')
+  expect((await ui.find({ type: 'Input', key: 'egm-field:id' }))?.props.placeholder).toBe('enter id · enter saves field')
   // the new entry: class B, claude, default, no thinking control
-  for (const [field, value] of [['class', 'B'], ['harness', 'claude'], ['effort', 'default'], ['thinking', '—'], ['mode', 'formularz']]) {
+  for (const [field, value] of [['class', 'B'], ['harness', 'claude'], ['effort', 'default'], ['thinking', '—'], ['mode', 'form']]) {
     const box = await ui.find({ type: 'Box', key: `egm-choice:${field}=${value}` })
     expect(box?.text, field).toBe(` ${value} `)
   }
   expect(await ui.find({ type: 'Box', key: 'egm-field:pass' })).toBeUndefined()
-  expect(await noteOf(ui)).toBe('enter w polu zapisuje pole · s dopisuje model do models.json')
-  expect((await ui.find({ type: 'Box', key: 'keys' }))?.text).toBe('keys  tab move  enter save field  a-f pole  ←→ wybór  s zapisz  z anuluj  q close')
-  expect(await texts(ui)).toContain('sonnet-class · D, E: rezerwa')
-  expect(await texts(ui)).toContain('id modelu w notacji tego harnessu')
-  expect(await texts(ui)).toContain('tak junkd wywołuje inne harnessy · klucze i endpointy trzyma sam harness')
-  expect(await texts(ui)).toContain('default: jak harness · none: brak')
-  expect(await texts(ui)).toContain('— = nie obsługuje')
+  expect(await noteOf(ui)).toBe('enter in field saves field · s appends model to models.json')
+  expect((await ui.find({ type: 'Box', key: 'keys' }))?.text).toBe('keys  tab move  enter save field  a-f field  ←→ select  s save  z cancel  q close')
+  expect(await texts(ui)).toContain('sonnet-class · D, E: reserved')
+  expect(await texts(ui)).toContain("model id in this harness's notation")
+  expect(await texts(ui)).toContain('how junkd invokes other harnesses · keys and endpoints stay in the harness')
+  expect(await texts(ui)).toContain('default: per harness · none: off')
+  expect(await texts(ui)).toContain('— = unsupported')
   expect(await texts(ui)).toContain(`→ ${SHOWN}`)
 })
 
-test('the Anuluj Button carries the cancel hotkey and pressing it returns to the list with anulowano', ON, async ($, on) => {
+test('the Cancel Button carries the cancel hotkey and pressing it returns to the list with cancelled', ON, async ($, on) => {
   const rec = world(on, seeded())
   await start($)
   const ui = await openEgm($)
   await ui.press({ key: 'egm-add' })
   const cancel = await ui.find({ type: 'Button', key: 'egm-cancel' })
   expect(cancel?.props.hotkey).toBe('z') // `escape` is no hotkey: one digit or one lowercase letter
-  expect(cancel?.props.label).toBe('Anuluj')
+  expect(cancel?.props.label).toBe('Cancel')
   await ui.press({ key: 'egm-cancel' })
   expect(await titleOf(ui)).toBeUndefined()
   expect(await ids(ui)).toEqual(['haiku', 'sonnet', 'opus'])
-  expect(await noteOf(ui)).toBe('anulowano')
-  // the second Anuluj (beside Zapisz) does the same, from the JSON view too
+  expect(await noteOf(ui)).toBe('cancelled')
+  // the second Cancel (beside Save) does the same, from the JSON view too
   await ui.press({ key: 'egm-add' })
-  await ui.press({ key: 'egm-choice:mode=wklej JSON' })
+  await ui.press({ key: 'egm-choice:mode=paste JSON' })
   expect((await ui.find({ type: 'Button', key: 'egm-cancel' }))?.props.hotkey).toBe('z')
   await ui.press({ key: 'egm-cancel-2' })
-  expect(await noteOf(ui)).toBe('anulowano')
+  expect(await noteOf(ui)).toBe('cancelled')
   expect(rec.writes).toEqual([])
 })
 
-test('enter on the selected row opens Edytuj model; enter on another row selects it', ON, async ($, on) => {
+test('enter on the selected row opens Edit model; enter on another row selects it', ON, async ($, on) => {
   const rec = world(on, seeded())
   await start($)
   const ui = await openEgm($)
   expect(await selected(ui)).toEqual(['egm-row:0'])
-  expect((await ui.find({ type: 'Box', key: 'egm-actions' }))?.text).toBe('   enter: Edytuj   x: Usuń')
+  expect((await ui.find({ type: 'Box', key: 'egm-actions' }))?.text).toBe('   enter: Edit   x: Delete')
   await ui.press({ key: 'egm-row-btn:2' })
   expect(await titleOf(ui)).toBeUndefined()
   expect(await selected(ui)).toEqual(['egm-row:2'])
   await ui.press({ key: 'egm-row-btn:2' })
-  expect(await titleOf(ui)).toBe('Edytuj model')
+  expect(await titleOf(ui)).toBe('Edit model')
   expect((await ui.find({ type: 'Input', key: 'egm-field:id' }))?.props.value).toBe('opus')
   expect((await ui.find({ type: 'Box', key: 'egm-choice:class=C' }))?.text).toBe(' C ')
   // j and k move the selection, clamped at both ends
@@ -596,7 +596,7 @@ test('enter on the selected row opens Edytuj model; enter on another row selects
   expect(rec.writes).toEqual([])
 })
 
-test('add via form: a cycles klasa, b id, s saves, note ✓ dodano <id> (klasa <c>) w ~/.claude/junkd/models.json', ON, async ($, on) => {
+test('add via form: a cycles class, b id, s saves, note ✓ added <id> (class <c>) in ~/.claude/junkd/models.json', ON, async ($, on) => {
   const rec = world(on, seeded())
   await start($)
   const ui = await openEgm($)
@@ -611,16 +611,16 @@ test('add via form: a cycles klasa, b id, s saves, note ✓ dodano <id> (klasa <
     seen.push(await cls())
   }
   expect(seen).toEqual(['C', 'F', 'A', 'B', 'C'])
-  expect(await texts(ui)).toContain('opus-class · D, E: rezerwa')
+  expect(await texts(ui)).toContain('opus-class · D, E: reserved')
   // b asks the ring onto the id field (the kit raises no ui.focus to a test for a plugin's own call): no note, no write
   await ui.press({ key: 'egm-key:b' })
-  expect(await noteOf(ui)).toBe('enter w polu zapisuje pole · s dopisuje model do models.json')
+  expect(await noteOf(ui)).toBe('enter in field saves field · s appends model to models.json')
   await ui.input({ key: 'egm-field:id', text: '  my-model  ' })
   expect(await noteOf(ui)).toBe('✓ id = my-model')
   await ui.press({ key: 'egm-key:c' }) // claude -> omp
   await ui.press({ key: 'egm-key:d' }) // default -> none
   await ui.press({ key: 'egm-save' })
-  expect(await noteOf(ui)).toBe(`✓ dodano my-model (klasa C) w ${SHOWN}`)
+  expect(await noteOf(ui)).toBe(`✓ added my-model (class C) in ${SHOWN}`)
   expect(await titleOf(ui)).toBeUndefined()
   expect(fileList(rec)).toEqual([...SEED.slice(0, 2), e('C', 'my-model', { harness: 'omp', effort: 'none' }), SEED[2]])
   expect(await selected(ui)).toEqual(['egm-row:2'])
@@ -628,14 +628,14 @@ test('add via form: a cycles klasa, b id, s saves, note ✓ dodano <id> (klasa <
   await ui.press({ key: 'egm-add' })
   await ui.input({ key: 'egm-field:id', text: 'typed', kind: 'change' })
   await ui.press({ key: 'egm-save' })
-  expect(await noteOf(ui)).toBe(`✓ dodano typed (klasa B) w ${SHOWN}`)
+  expect(await noteOf(ui)).toBe(`✓ added typed (class B) in ${SHOWN}`)
   // a choice picked with the focus ring (enter on an option) works as the hotkey does
   await ui.press({ key: 'egm-add' })
   await ui.press({ key: 'egm-choice:class=F' })
   await ui.press({ key: 'egm-choice:harness=kimi' })
   await ui.press({ key: 'egm-choice:effort=max' })
   await ui.press({ key: 'egm-choice:thinking=high' })
-  await ui.press({ key: 'egm-choice:pass=parametr' })
+  await ui.press({ key: 'egm-choice:pass=param' })
   await ui.input({ key: 'egm-field:id', text: 'kimi/k2' })
   await ui.press({ key: 'egm-save' })
   expect(fileList(rec).at(-1)).toEqual(e('F', 'kimi/k2', { harness: 'kimi', effort: 'max', thinking: { level: 'high', pass: 'param' } }))
@@ -643,24 +643,24 @@ test('add via form: a cycles klasa, b id, s saves, note ✓ dodano <id> (klasa <
   expect(row?.text).toContain('high (param)')
 })
 
-test('form with an empty id is refused with ✗ id jest puste: wpisz id (b)', ON, async ($, on) => {
+test('form with an empty id is refused with ✗ id is empty: enter id (b)', ON, async ($, on) => {
   const rec = world(on, seeded())
   await start($)
   const ui = await openEgm($)
   await ui.press({ key: 'egm-add' })
   await ui.press({ key: 'egm-save' })
-  expect(await noteOf(ui)).toBe('✗ id jest puste: wpisz id (b)')
-  expect(await titleOf(ui)).toBe('Dodaj model')
+  expect(await noteOf(ui)).toBe('✗ id is empty: enter id (b)')
+  expect(await titleOf(ui)).toBe('Add model')
   // blanks only: empty after trimming
   await ui.input({ key: 'egm-field:id', text: '   ' })
-  expect(await noteOf(ui)).toBe('✓ id = (puste)')
+  expect(await noteOf(ui)).toBe('✓ id = (empty)')
   await ui.press({ key: 'egm-save' })
-  expect(await noteOf(ui)).toBe('✗ id jest puste: wpisz id (b)')
+  expect(await noteOf(ui)).toBe('✗ id is empty: enter id (b)')
   expect(rec.writes).toEqual([])
   expect(rec.files[FILE]).toBe(SEED_TEXT)
 })
 
-test('f: jak przekazać shows only for thinking on, low, medium or high', ON, async ($, on) => {
+test('f: how to pass shows only for thinking on, low, medium or high', ON, async ($, on) => {
   world(on, seeded())
   await start($)
   const ui = await openEgm($)
@@ -677,9 +677,9 @@ test('f: jak przekazać shows only for thinking on, low, medium or high', ON, as
   await ui.press({ key: 'egm-key:e' })
   await ui.press({ key: 'egm-key:e' })
   expect((await ui.find({ type: 'Box', key: 'egm-field:pass' }))?.text).toContain('<id>:<level>')
-  expect((await ui.find({ type: 'Box', key: 'egm-choice:pass=sufiks :level' }))?.text).toBe(' sufiks :level ')
+  expect((await ui.find({ type: 'Box', key: 'egm-choice:pass=suffix :level' }))?.text).toBe(' suffix :level ')
   await ui.press({ key: 'egm-key:f' })
-  expect((await ui.find({ type: 'Box', key: 'egm-field:pass' }))?.text).toContain('parametr w żądaniu')
+  expect((await ui.find({ type: 'Box', key: 'egm-field:pass' }))?.text).toContain('request parameter')
   await ui.press({ key: 'egm-key:f' })
   expect((await ui.find({ type: 'Box', key: 'egm-field:pass' }))?.text).toContain('<id>:<level>')
 })
@@ -689,20 +689,20 @@ test('add via JSON: valid object appends with effort default and thinking -/suff
   await start($)
   const ui = await openEgm($)
   await ui.press({ key: 'egm-add' })
-  await ui.press({ key: 'egm-choice:mode=wklej JSON' })
+  await ui.press({ key: 'egm-choice:mode=paste JSON' })
   // the JSON view: its line, the example, the legend, the default note and keys
   expect((await ui.find({ type: 'Input', key: 'egm-field:json' }))?.props.value).toBe(
     '{"class":"B","id":"openrouter/<vendor>/<model>","harness":"omp","effort":"default","thinking":{"level":"high","pass":"suffix"}}',
   )
-  expect((await ui.find({ type: 'Input', key: 'egm-field:json' }))?.props.placeholder).toBe('wklej JSON')
-  expect((await ui.find({ type: 'Box', key: 'egm-json-head' }))?.text).toBe('JSONjeden obiekt · class, id, harness wymagane · effort, thinking {level, pass}')
+  expect((await ui.find({ type: 'Input', key: 'egm-field:json' }))?.props.placeholder).toBe('paste JSON')
+  expect((await ui.find({ type: 'Box', key: 'egm-json-head' }))?.text).toBe('JSONone object · class, id, harness required · effort, thinking {level, pass}')
   expect((await ui.findAll({ type: 'Text' })).find(t => t.text === 'JSON')?.props.bold).toBe(true)
-  expect(await texts(ui)).toContain('class: A B C F (D, E rezerwa) · harness: claude omp opencode codex kimi agy · pass: suffix | param')
-  expect(await noteOf(ui)).toBe('klik albo tab w pole, wklej · esc wychodzi z pola · s parsuje JSON i dopisuje wiersz')
-  expect((await ui.find({ type: 'Box', key: 'keys' }))?.text).toBe('keys  tab move  esc wyjdź z pola  s zapisz  z anuluj  q close')
+  expect(await texts(ui)).toContain('class: A B C F (D, E reserved) · harness: claude omp opencode codex kimi agy · pass: suffix | param')
+  expect(await noteOf(ui)).toBe('click or tab into field, paste · esc exits field · s parses JSON and appends row')
+  expect((await ui.find({ type: 'Box', key: 'keys' }))?.text).toBe('keys  tab move  esc exit field  s save  z cancel  q close')
   await ui.input({ key: 'egm-field:json', text: '{"class":"B","id":"openrouter/x/y-1.5","harness":"omp","thinking":{"level":"high","pass":"suffix"}}', kind: 'change' })
   await ui.press({ key: 'egm-save' })
-  expect(await noteOf(ui)).toBe(`✓ dodano openrouter/x/y-1.5 (klasa B) z JSON w ${SHOWN}`)
+  expect(await noteOf(ui)).toBe(`✓ added openrouter/x/y-1.5 (class B) from JSON in ${SHOWN}`)
   expect(fileList(rec)[1]).toEqual(e('B', 'openrouter/x/y-1.5', { harness: 'omp', thinking: { level: 'high', pass: 'suffix' } }))
   expect(rec.files[`${FILE}.bak`]).toBe(SEED_TEXT)
   // everything omitted but the three
@@ -711,10 +711,10 @@ test('add via JSON: valid object appends with effort default and thinking -/suff
   expect(fileList(rec).find(x => x.id === 'bare')).toEqual({ class: 'A', id: 'bare', harness: 'codex', effort: 'default', thinking: { level: '-', pass: 'suffix' } })
   // entered with enter, then s
   await ui.press({ key: 'egm-add' })
-  await ui.press({ key: 'egm-choice:mode=wklej JSON' })
+  await ui.press({ key: 'egm-choice:mode=paste JSON' })
   await ui.input({ key: 'egm-field:json', text: '{"class":"C","id":"entered","harness":"kimi"}' })
   await ui.press({ key: 'egm-save' })
-  expect(await noteOf(ui)).toBe(`✓ dodano entered (klasa C) z JSON w ${SHOWN}`)
+  expect(await noteOf(ui)).toBe(`✓ added entered (class C) from JSON in ${SHOWN}`)
 })
 
 test('add via JSON: a three-line pasted object is joined and parses', ON, async ($, on) => {
@@ -723,7 +723,7 @@ test('add via JSON: a three-line pasted object is joined and parses', ON, async 
   const ui = await openEgm($)
   await ui.press({ key: 'egm-add' })
   await pasteJson(ui, '{"class": "F",\r\n   "id": "fable",\n  "harness": "claude", "effort": "high"}')
-  expect(await noteOf(ui)).toBe(`✓ dodano fable (klasa F) z JSON w ${SHOWN}`)
+  expect(await noteOf(ui)).toBe(`✓ added fable (class F) from JSON in ${SHOWN}`)
   expect(fileList(rec).at(-1)).toEqual(e('F', 'fable', { effort: 'high' }))
 })
 
@@ -769,7 +769,7 @@ test('add via JSON: broken JSON shows one ✗ JSON: line and keeps the view', ON
   expect(note).toBe(`✗ JSON: ${parserMessage(text.replace(/\s*\r?\n\s*/g, ' '))}`)
   expect(note).not.toMatch(/\n|\s{2}/) // one line
   expect((await ui.find({ type: 'Input', key: 'egm-field:json' }))?.props.value).toBe(text)
-  expect((await ui.find({ type: 'Box', key: 'egm-json-head' }))?.text).toMatch(/^JSONjeden obiekt/)
+  expect((await ui.find({ type: 'Box', key: 'egm-json-head' }))?.text).toMatch(/^JSONone object/)
   expect(rec.writes).toEqual([])
 })
 
@@ -779,12 +779,12 @@ test('add via JSON: a duplicate class+id+harness is refused', ON, async ($, on) 
   const ui = await openEgm($)
   await ui.press({ key: 'egm-add' })
   await pasteJson(ui, '{"class":"A","id":" haiku ","harness":"claude","effort":"max"}')
-  expect(await noteOf(ui)).toBe('✗ taki model już jest: haiku (klasa A, claude)')
+  expect(await noteOf(ui)).toBe('✗ duplicate model entry: haiku (class A, claude)')
   expect(rec.writes).toEqual([])
   // another harness, or another class, is another model
   await ui.input({ key: 'egm-field:json', text: '{"class":"A","id":"haiku","harness":"omp"}', kind: 'change' })
   await ui.press({ key: 'egm-save' })
-  expect(await noteOf(ui)).toBe(`✓ dodano haiku (klasa A) z JSON w ${SHOWN}`)
+  expect(await noteOf(ui)).toBe(`✓ added haiku (class A) from JSON in ${SHOWN}`)
   await ui.press({ key: 'egm-add' })
   await pasteJson(ui, '{"class":"B","id":"haiku","harness":"claude"}')
   expect(fileList(rec).map(x => `${x.class} ${x.id} ${x.harness}`)).toEqual(['A haiku claude', 'A haiku omp', 'B haiku claude', 'B sonnet claude', 'C opus claude'])
@@ -799,70 +799,70 @@ test('edit to a duplicate of another row is refused; edit of the same row is all
   await ui.press({ key: 'egm-choice:class=A' })
   await ui.input({ key: 'egm-field:id', text: 'haiku' })
   await ui.press({ key: 'egm-save' })
-  expect(await noteOf(ui)).toBe('✗ taki model już jest: haiku (klasa A, claude)')
+  expect(await noteOf(ui)).toBe('✗ duplicate model entry: haiku (class A, claude)')
   expect(rec.writes).toEqual([])
   // the same row, unchanged or with only its effort changed: allowed
   await ui.press({ key: 'egm-cancel' })
   await ui.press({ key: 'egm-row-btn:1' })
   await ui.press({ key: 'egm-save' })
-  expect(await noteOf(ui)).toBe(`✓ zapisano sonnet (klasa B) w ${SHOWN}`)
+  expect(await noteOf(ui)).toBe(`✓ saved sonnet (class B) in ${SHOWN}`)
   await ui.press({ key: 'egm-row-btn:1' })
-  await ui.press({ key: 'egm-choice:mode=wklej JSON' })
+  await ui.press({ key: 'egm-choice:mode=paste JSON' })
   expect((await ui.find({ type: 'Input', key: 'egm-field:json' }))?.props.value).toBe(JSON.stringify(SEED[1]))
   await ui.input({ key: 'egm-field:json', text: '{"class":"B","id":"sonnet","harness":"claude","effort":"low"}', kind: 'change' })
   await ui.press({ key: 'egm-save' })
-  expect(await noteOf(ui)).toBe(`✓ zapisano sonnet (klasa B) z JSON w ${SHOWN}`)
+  expect(await noteOf(ui)).toBe(`✓ saved sonnet (class B) from JSON in ${SHOWN}`)
   expect(fileList(rec)).toEqual([SEED[0], e('B', 'sonnet', { effort: 'low' }), SEED[2]])
 })
 
-test('edit opens the form prefilled and replaces the entry (✓ zapisano …)', ON, async ($, on) => {
+test('edit opens the form prefilled and replaces the entry (✓ saved …)', ON, async ($, on) => {
   const rec = world(on, { [FILE]: serialize([...SEED, e('F', 'kimi/k2', { harness: 'kimi', effort: 'high', thinking: { level: 'on', pass: 'param' } })]) })
   await start($)
   const ui = await openEgm($)
   await ui.press({ key: 'egm-row-btn:3' })
   await ui.press({ key: 'egm-row-btn:3' })
-  expect(await titleOf(ui)).toBe('Edytuj model')
+  expect(await titleOf(ui)).toBe('Edit model')
   expect((await ui.find({ type: 'Input', key: 'egm-field:id' }))?.props.value).toBe('kimi/k2')
-  for (const [field, value] of [['class', 'F'], ['harness', 'kimi'], ['effort', 'high'], ['thinking', 'on'], ['pass', 'parametr']])
+  for (const [field, value] of [['class', 'F'], ['harness', 'kimi'], ['effort', 'high'], ['thinking', 'on'], ['pass', 'param']])
     expect((await ui.find({ type: 'Box', key: `egm-choice:${field}=${value}` }))?.text, field).toBe(` ${value} `)
   await ui.input({ key: 'egm-field:id', text: 'kimi/kimi-x1' })
   await ui.press({ key: 'egm-choice:class=A' })
   await ui.press({ key: 'egm-save' })
-  expect(await noteOf(ui)).toBe(`✓ zapisano kimi/kimi-x1 (klasa A) w ${SHOWN}`)
+  expect(await noteOf(ui)).toBe(`✓ saved kimi/kimi-x1 (class A) in ${SHOWN}`)
   expect(fileList(rec)).toEqual([SEED[0], e('A', 'kimi/kimi-x1', { harness: 'kimi', effort: 'high', thinking: { level: 'on', pass: 'param' } }), SEED[1], SEED[2]])
   expect(await ids(ui)).toEqual(['haiku', 'kimi/kimi-x1', 'sonnet', 'opus'])
   expect(await selected(ui)).toEqual(['egm-row:1'])
   // switching to JSON and back keeps the entry
   await ui.press({ key: 'egm-row-btn:1' })
-  await ui.press({ key: 'egm-choice:mode=wklej JSON' })
+  await ui.press({ key: 'egm-choice:mode=paste JSON' })
   await ui.input({ key: 'egm-field:json', text: '{"class":"C","id":"via-json","harness":"omp"}', kind: 'change' })
-  await ui.press({ key: 'egm-choice:mode=formularz' })
+  await ui.press({ key: 'egm-choice:mode=form' })
   expect((await ui.find({ type: 'Input', key: 'egm-field:id' }))?.props.value).toBe('via-json')
   expect((await ui.find({ type: 'Box', key: 'egm-choice:class=C' }))?.text).toBe(' C ')
 })
 
-test('x once shows x jeszcze raz usuwa <id>; x again removes it with ✓ usunięto <id>; another key cancels', ON, async ($, on) => {
+test('x once shows press x again to remove <id>; x again removes it with ✓ removed <id>; another key cancels', ON, async ($, on) => {
   const rec = world(on, seeded())
   await start($)
   const ui = await openEgm($)
   expect((await ui.find({ type: 'Button', key: 'egm-x' }))?.props.hotkey).toBe('x')
   await ui.press({ key: 'egm-x' })
-  expect(await noteOf(ui)).toBe('x jeszcze raz usuwa haiku')
-  const confirm = (await ui.findAll({ type: 'Text' })).find(t => t.text === 'x: Usuń (potwierdź)')
+  expect(await noteOf(ui)).toBe('press x again to remove haiku')
+  const confirm = (await ui.findAll({ type: 'Text' })).find(t => t.text === 'x: Delete (confirm)')
   expect(confirm?.props.color).toBe('error')
   // another key cancels: j moves on, and x there starts over
   await ui.press({ key: 'egm-down' })
-  expect((await ui.find({ type: 'Box', key: 'egm-actions' }))?.text).toBe('   enter: Edytuj   x: Usuń')
+  expect((await ui.find({ type: 'Box', key: 'egm-actions' }))?.text).toBe('   enter: Edit   x: Delete')
   await ui.press({ key: 'egm-x' })
-  expect(await noteOf(ui)).toBe('x jeszcze raz usuwa sonnet')
+  expect(await noteOf(ui)).toBe('press x again to remove sonnet')
   // the focus ring on another row cancels too
   await $.ui.focus({ component: 'Pane', requestId: EGM, plugin: 'junkd', element: 'egm-row-btn:2', origin: { kind: 'person' } } as never)
   await $.ui.focus({ component: 'Pane', requestId: EGM, plugin: 'junkd', element: 'egm-row-btn:1', origin: { kind: 'person' } } as never)
   await ui.press({ key: 'egm-x' })
-  expect(await noteOf(ui)).toBe('x jeszcze raz usuwa sonnet')
+  expect(await noteOf(ui)).toBe('press x again to remove sonnet')
   expect(rec.writes).toEqual([])
   await ui.press({ key: 'egm-x' })
-  expect(await noteOf(ui)).toBe('✓ usunięto sonnet')
+  expect(await noteOf(ui)).toBe('✓ removed sonnet')
   expect(fileList(rec)).toEqual([SEED[0], SEED[2]])
   expect(await ids(ui)).toEqual(['haiku', 'opus'])
   expect(await selected(ui)).toEqual(['egm-row:1'])
@@ -876,13 +876,13 @@ test('x once shows x jeszcze raz usuwa <id>; x again removes it with ✓ usunię
   await ui.press({ key: 'egm-add' })
   await ui.press({ key: 'egm-cancel' })
   await ui.press({ key: 'egm-x' })
-  expect(await noteOf(ui)).toBe('x jeszcze raz usuwa haiku')
+  expect(await noteOf(ui)).toBe('press x again to remove haiku')
   await ui.press({ key: 'egm-x' })
   expect(rec.files[FILE]).toBe('[]\n')
-  expect(await texts(ui)).toContain('   brak modeli · n dodaje pierwszy')
+  expect(await texts(ui)).toContain('   no models · n adds the first')
   // x on an empty list does nothing
   await ui.press({ key: 'egm-x' })
-  expect(await noteOf(ui)).toBe('✓ usunięto haiku')
+  expect(await noteOf(ui)).toBe('✓ removed haiku')
 })
 
 test('every write keeps models.json.bak with the previous content', ON, async ($, on) => {
@@ -998,14 +998,14 @@ test('a models.json that breaks after the tab read it is never overwritten: a sa
   expect(rec.runs).toEqual([])
 })
 
-test('a models.json whose second entry has no id shows ✗ models.json: entry 2: JSON: brak pola id · popraw plik ręcznie', ON, async ($, on) => {
+test('a models.json whose second entry has no id shows ✗ models.json: entry 2: JSON: brak pola id · fix the file manually', ON, async ($, on) => {
   const text = JSON.stringify([e('A', 'haiku'), { class: 'B', harness: 'claude' }], null, 2)
   const rec = world(on, { [FILE]: text })
   await start($)
   const ui = await openEgm($)
-  expect((await ui.find({ type: 'Button', key: 'egm-file-error-btn' }))?.text).toBe('✗ models.json: entry 2: JSON: brak pola id · popraw plik ręcznie')
+  expect((await ui.find({ type: 'Button', key: 'egm-file-error-btn' }))?.text).toBe('✗ models.json: entry 2: JSON: brak pola id · fix the file manually')
   await ui.press({ key: 'egm-x' })
-  expect(await noteOf(ui)).toBe('✗ models.json: entry 2: JSON: brak pola id · popraw plik ręcznie')
+  expect(await noteOf(ui)).toBe('✗ models.json: entry 2: JSON: brak pola id · fix the file manually')
   expect(rec.files[FILE]).toBe(text)
   expect(rec.writes).toEqual([])
 })
@@ -1018,11 +1018,11 @@ test('a models.json link that resolves outside ~/.claude/junkd is not written', 
   expect(await ids(ui)).toEqual(['haiku', 'sonnet', 'opus']) // read through the link
   await ui.press({ key: 'egm-add' })
   await pasteJson(ui, '{"class":"A","id":"x","harness":"omp"}')
-  expect(await noteOf(ui)).toBe(`✗ models.json wskazuje poza ${CFG}/junkd: ${outside}`)
+  expect(await noteOf(ui)).toBe(`✗ models.json points outside ${CFG}/junkd: ${outside}`)
   await ui.press({ key: 'egm-cancel' })
   await ui.press({ key: 'egm-x' })
   await ui.press({ key: 'egm-x' })
-  expect(await noteOf(ui)).toBe(`✗ models.json wskazuje poza ${CFG}/junkd: ${outside}`)
+  expect(await noteOf(ui)).toBe(`✗ models.json points outside ${CFG}/junkd: ${outside}`)
   expect(rec.files[outside]).toBe(SEED_TEXT)
   expect(rec.writes).toEqual([])
   expect(rec.runs.filter(r => r[0] !== 'mkdir')).toEqual([])
@@ -1037,7 +1037,7 @@ test('the fence: a sibling folder that only starts like junkd is outside; a link
   const ui = await openEgm($)
   await ui.press({ key: 'egm-add' })
   await pasteJson(ui, '{"class":"A","id":"x","harness":"omp"}')
-  expect(await noteOf(ui)).toBe(`✗ models.json wskazuje poza ${CFG}/junkd: ${sibling}`)
+  expect(await noteOf(ui)).toBe(`✗ models.json points outside ${CFG}/junkd: ${sibling}`)
   expect(rec.writes).toEqual([])
 })
 
@@ -1048,7 +1048,7 @@ test('the fence lets a link inside <cfg>/junkd through: the write lands on its t
   const ui = await openEgm($)
   await ui.press({ key: 'egm-add' })
   await pasteJson(ui, '{"class":"A","id":"x","harness":"omp"}')
-  expect(await noteOf(ui)).toBe(`✓ dodano x (klasa A) z JSON w ${SHOWN}`)
+  expect(await noteOf(ui)).toBe(`✓ added x (class A) from JSON in ${SHOWN}`)
   expect(rec.writes).toEqual([`${target}.junkd-tmp`])
   expect(rec.files[`${target}.bak`]).toBe(SEED_TEXT)
   expect(fileList(rec, target).map(x => x.id)).toEqual(['haiku', 'x', 'sonnet', 'opus'])
@@ -1066,7 +1066,7 @@ test('the fence follows a linked config dir: the seed goes to the resolved folde
   expect(rec.files[`${data}/junkd/models.json`]).toBe(SEED_TEXT)
 })
 
-test('esc in the form returns to the list with anulowano and writes nothing', ON, async ($, on) => {
+test('esc in the form returns to the list with cancelled and writes nothing', ON, async ($, on) => {
   const rec = world(on, seeded())
   await start($)
   const ui = await openEgm($)
@@ -1074,7 +1074,7 @@ test('esc in the form returns to the list with anulowano and writes nothing', ON
   await ui.input({ key: 'egm-field:id', text: 'changed' })
   await ui.press({ key: 'egm-choice:class=F' })
   await ui.press({ key: 'egm-cancel' })
-  expect(await noteOf(ui)).toBe('anulowano')
+  expect(await noteOf(ui)).toBe('cancelled')
   expect(await ids(ui)).toEqual(['haiku', 'sonnet', 'opus'])
   expect(rec.files[FILE]).toBe(SEED_TEXT)
   expect(rec.writes).toEqual([])

@@ -519,6 +519,76 @@ cmp -s "$tmp/line" "$tmp/agy-golden" || fail "agy followed symlinked JD_DATA: $(
 rm -f "$tmp/sym-jd" "$agy_jd/settings.json" "$cfg/settings.json"
 rm -rf "$home/.claude"
 
+# T1 (AC1): Multi-turn context occupancy prioritizes current_usage / used_percentage over cumulative total_in + total_out.
+agy_cu=$(jq -nc '{
+    agent_state: "working",
+    model: {display_name: "Gemini 4 Carbon (High)"},
+    context_window: {
+        context_window_size: 1048576,
+        total_input_tokens: 400000,
+        total_output_tokens: 61000,
+        current_usage: {input_tokens: 120000, cache_read_tokens: 200000, output_tokens: 12000}
+    }
+}')
+agy_cu_plain=$(printf '%s' "$agy_cu" | "${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" "$render" | sed 's/\x1b\[[0-9;]*m//g')
+[ "$agy_cu_plain" = "ctx 716k free / 332k used (32%) │ Gemini 4 Carbon (High)" ] ||
+    fail "agy multi-turn current_usage: got '$agy_cu_plain'"
+
+agy_pct_only=$(jq -nc '{
+    agent_state: "working",
+    model: {display_name: "Gemini 4 Carbon (High)"},
+    context_window: {
+        context_window_size: 1048576,
+        total_input_tokens: 400000,
+        total_output_tokens: 61000,
+        used_percentage: 32
+    }
+}')
+agy_pct_plain=$(printf '%s' "$agy_pct_only" | "${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" "$render" | sed 's/\x1b\[[0-9;]*m//g')
+[ "$agy_pct_plain" = "ctx 713k free / 335k used (32%) │ Gemini 4 Carbon (High)" ] ||
+    fail "agy multi-turn used_percentage: got '$agy_pct_plain'"
+
+agy_tok_fallback=$(jq -nc '{
+    agent_state: "working",
+    model: {display_name: "Gemini 4 Carbon (High)"},
+    context_window: {
+        context_window_size: 1048576,
+        total_input_tokens: 100000,
+        total_output_tokens: 15000
+    }
+}')
+agy_tok_plain=$(printf '%s' "$agy_tok_fallback" | "${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" "$render" | sed 's/\x1b\[[0-9;]*m//g')
+[ "$agy_tok_plain" = "ctx 933k free / 115k used (11%) │ Gemini 4 Carbon (High)" ] ||
+    fail "agy total_in+total_out fallback: got '$agy_tok_plain'"
+
+# T1 (AC2): Multi-family .quotas/.quota buckets match active model family (and ignore Go zero-value used_percentage: 0 when remaining_fraction < 1).
+agy_multi_q=$(jq -nc '{
+    model: {id: "gemini-4-carbon-high", display_name: "Gemini 4 Carbon (High)"},
+    quotas: {
+        "claude-sonnet-4-5-5h": {remaining_fraction: 1.0, used_percentage: 0},
+        "claude-sonnet-4-5-weekly": {remaining_fraction: 1.0, used_percentage: 0},
+        "gemini-4-carbon-5h": {remaining_fraction: 0.9931, used_percentage: 0},
+        "gemini-4-carbon-weekly": {remaining_fraction: 0.8212, used_percentage: 0}
+    }
+}')
+agy_multi_plain=$(printf '%s' "$agy_multi_q" | "${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" "$render" | sed 's/\x1b\[[0-9;]*m//g')
+[ "$agy_multi_plain" = "Gemini 4 Carbon (High) │ 5h:1% week:18%" ] ||
+    fail "agy multi-family quotas: got '$agy_multi_plain'"
+
+agy_orch_q=$(jq -nc '{
+    model: {display_name: "Orchestrator (Neon)"},
+    quota: {
+        "claude-opus-4-6-5h": {remaining_fraction: 1.0, used_percentage: 0},
+        "claude-opus-4-6-weekly": {remaining_fraction: 1.0, used_percentage: 0},
+        "gemini-4-argon-5h": {remaining_fraction: 1.0, used_percentage: 0},
+        "gemini-4-pro-5h": {remaining_fraction: 0.9931, used_percentage: 0},
+        "gemini-4-pro-weekly": {remaining_fraction: 0.8212, used_percentage: 0}
+    }
+}')
+agy_orch_plain=$(printf '%s' "$agy_orch_q" | "${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" "$render" | sed 's/\x1b\[[0-9;]*m//g')
+[ "$agy_orch_plain" = "Orchestrator (Neon) │ 5h:1% week:18%" ] ||
+    fail "agy Orchestrator (Neon) quota family match: got '$agy_orch_plain'"
+
 # ---------------------------------------------------------------- statusline-setup on Antigravity CLI
 agy_dest="$agy_jd/statusline.sh"
 agy_settings="$agy_app/settings.json"

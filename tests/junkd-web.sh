@@ -242,6 +242,12 @@ assert not re.search(r'url\(\s*["\']?(https?:)?//', html, re.I), "external CSS u
 assert "@import" not in html.lower(), "@import found in HTML"
 assert not re.search(r"https?://", html, re.I), "unexpected http(s):// string found in offline HTML"
 
+# AC2: Factory 24/7 labels & clarified EGM Task-Draft Settings intro text
+assert "2. Handoff / Factory 24/7" in html, "missing Factory 24/7 tab label"
+assert "Factory 24/7 Live Telemetry" in html, "missing Factory 24/7 Live Telemetry heading"
+assert "Draft tasks upfront with /junkd:task-draft &lt;id&gt; to review specs and freeze .orch/tasks/&lt;id&gt;.md before starting Factory 24/7, or turn on egm_enabled to draft undrafted tasks during orch. Note: egm_models requires egm_enabled = true." in html, "missing clarified EGM Task-Draft Settings intro text"
+assert "<th>Class</th>" in html and " · requires " in html, "missing English EGM table/requires labels"
+
 # B. GET /api/state & schema
 st, state_raw, _ = req("/api/state")
 assert st == 200, state_raw
@@ -253,6 +259,10 @@ assert len(csrf) == 32
 assert state["settings"]["core_output_style"] == "off"
 assert state["settings"]["handoff_threshold"] == 300
 assert len(state["schema"]) == 47, f"expected 47 schema entries, got {len(state['schema'])}"
+by_key = {row["key"]: row for row in state["schema"]}
+assert by_key["egm_enabled"]["title"] == "EGM task drafting", by_key["egm_enabled"]
+assert by_key["egm_models"]["title"] == "EGM model comprehension loop", by_key["egm_models"]
+assert by_key["egm_models"]["description"] == "Requires egm_enabled = true (on) — probe the lowest class of models in models.json for comprehension before writing task files.", by_key["egm_models"]
 
 # Verify Handoff & Orch state loaded in /api/state
 assert state["handoff"]["state"]["phase"] == "WAITING_HUMAN"
@@ -373,7 +383,7 @@ finally:
     os.unlink(models_path)
     os.rename(models_path + ".saved", models_path)
 
-# F. Handoff / Fabryka 24/7 inbox.json commands, threshold unit normalization, symlinked .inbox.lock refusal & concurrency
+# F. Handoff / Factory 24/7 inbox.json commands, threshold unit normalization, symlinked .inbox.lock refusal & concurrency
 assert "rawThr > 10000 ? Math.round(rawThr / 1000) : rawThr" in html, "missing raw-token to k-token normalization in renderHandoff()"
 inbox_path = os.path.join(repo, ".orch", "factory", "inbox.json")
 lock_path = os.path.join(repo, ".orch", "factory", ".inbox.lock")
@@ -565,5 +575,11 @@ jq -e '.ok == true and (.tools.skills | length == 18) and (.tools.agents_catalog
 # Installed ahandoff-ctl web resolves skills/junkd:junkd/bin/junkd-web
 "${noh[@]}" "$inst_ctl" --repo "$repo" web --dump-html | rg -qF 'var INITIAL_TAB = "handoff";' ||
     fail "installed ahandoff-ctl web failed to locate skills/junkd:junkd/bin/junkd-web"
+
+# AC1: Zero occurrences of remaining Polish UI strings across scoped files
+if rg -n 'Fabryka|przy pisaniu|bierze pod uwagę|pętla rozumienia|wymaga' \
+    "$web_real" "$plugin/skills/junkd/bin/junkd-cfg" "$plugin/.claude-plugin/plugin.json" "$plugin/hooks"; then
+    fail "Polish UI strings remain in scoped files"
+fi
 
 echo "junkd-web tests passed"

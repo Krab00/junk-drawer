@@ -1,6 +1,6 @@
 // The egm tab's drawing, `$`-free: three views of the model registry (list, form, JSON) drawn from egm.ts's E in the
 // frame the other junkd panes use (header, rule, body, note, rule, keys). egm-pane.tsx hands it the elements, the
-// pane's props, the state, the acts and the file as the labels name it. The labels are Polish by design.
+// pane's props, the state, the acts and the file as the labels name it.
 //
 // The add key is `n` and the cancel key `z`: a Button's `hotkey` takes one digit or one lowercase letter (the
 // claude-code typings), so neither `+` nor `escape` can be one.
@@ -38,9 +38,9 @@ const CANCEL = 'z'
 const LABEL = 17 // the form's label column, after a 2-column indent
 // The list's columns after the 3-column indent: class, id, harness, effort; thinking takes the rest.
 const W = { cls: 5, id: 34, harness: 14, effort: 8 }
-const CLASS_LINE = 'D, E: rezerwa · klasy: A haiku · B sonnet · C opus · F frontier (kimi, fable)'
-const SUFFIX = 'sufiks :level'
-const PARAM = 'parametr'
+const CLASS_LINE = 'D, E: reserved · classes: A haiku · B sonnet · C opus · F frontier (kimi, fable)'
+const SUFFIX = 'suffix :level'
+const PARAM = 'param'
 const DASH = '—'
 const pad = (text: string, n: number) => fit(text, n).padEnd(n)
 
@@ -66,14 +66,14 @@ export function egmView(els: Els, props: RenderInput<'Pane'>['props'], E: S, act
             egm
           </Text>
           <Text bold color={P.secondary}>
-            {' · modele'}
+            {' · models'}
           </Text>
           <Text color={P.secondary}>{` ${info.path}`}</Text>
         </Text>
       </Box>
       <Box flexShrink={0} flexDirection="row" columnGap={2} marginLeft={2}>
         {list && <Button key="egm-settings" plain hotkey="s" label="settings ▸" onPress={act.settings} />}
-        {list && <Button key="egm-add" plain hotkey={ADD} label="Dodaj model" onPress={act.add} />}
+        {list && <Button key="egm-add" plain hotkey={ADD} label="Add model" onPress={act.add} />}
         <Button key="egm-close" plain hotkey="q" label="×" dimColor onPress={act.close} />
       </Box>
     </Box>
@@ -122,7 +122,7 @@ export function egmView(els: Els, props: RenderInput<'Pane'>['props'], E: S, act
       effort: pad(effort, W.effort),
       thinking: fit(thinking, thinkW),
     })
-    const head = cells('klasa', 'harness', 'effort', 'thinking')
+    const head = cells('class', 'harness', 'effort', 'thinking')
     const body = (
       <Box flexDirection="column">
         {hidden('egm-down', 'j', () => act.move(1))}
@@ -134,11 +134,11 @@ export function egmView(els: Els, props: RenderInput<'Pane'>['props'], E: S, act
         {rule('rule-head')}
         {E.fileError !== undefined ? (
           <Box key="egm-file-error" height={1} overflow="hidden">
-            <Button key="egm-file-error-btn" plain dimColor label={`✗ ${E.fileError} · popraw plik ręcznie`} onPress={act.edit} />
+            <Button key="egm-file-error-btn" plain dimColor label={`✗ ${E.fileError} · fix the file manually`} onPress={act.edit} />
           </Box>
         ) : E.list.length === 0 ? (
           <Box key="egm-empty" height={1} overflow="hidden">
-            <Text dimColor>{`   brak modeli · ${ADD} dodaje pierwszy`}</Text>
+            <Text dimColor>{`   no models · ${ADD} adds the first`}</Text>
           </Box>
         ) : (
           E.list.map((e, i) => {
@@ -171,8 +171,8 @@ export function egmView(els: Els, props: RenderInput<'Pane'>['props'], E: S, act
                 {on && (
                   <Box key="egm-actions" height={1} overflow="hidden">
                     <Text color={P.secondary}>
-                      {'   enter: Edytuj   '}
-                      {E.pendX === i ? <Text color={P.bad}>x: Usuń (potwierdź)</Text> : 'x: Usuń'}
+                      {'   enter: Edit   '}
+                      {E.pendX === i ? <Text color={P.bad}>x: Delete (confirm)</Text> : 'x: Delete'}
                     </Text>
                   </Box>
                 )}
@@ -191,17 +191,17 @@ export function egmView(els: Els, props: RenderInput<'Pane'>['props'], E: S, act
       noteLine('note', E.note),
       <Box key="egm-footer" height={1} overflow="hidden">
         <Text color={P.secondary} wrap="truncate-end">
-          {effective ? 'egm.models = true: pętla rozumienia bierze modele z tej listy' : 'egm.models = false: EGM pisze taski bez modeli z tej listy'}
+          {effective ? 'egm.models = true: comprehension loop uses models from this list' : 'egm.models = false: EGM drafts tasks without models from this list'}
         </Text>
       </Box>,
     ]
-    return frame(true, body, foot, ['j/k select', 'enter edytuj', 'x usuń', `${ADD} dodaj`, 's settings', 'q close'])
+    return frame(true, body, foot, ['j/k select', 'enter edit', 'x delete', `${ADD} add`, 's settings', 'q close'])
   }
 
   // form and JSON views ---------------------------------------------------------------------------------------------
   const f = E.form
   const isJson = E.view === 'json'
-  const title = f.editIndex === null ? 'Dodaj model' : 'Edytuj model'
+  const title = f.editIndex === null ? 'Add model' : 'Edit model'
   const label = (key: string, text: string, hotkey?: string, onPress?: () => void) => (
     <Box key={`${key}-label`} width={LABEL} flexShrink={0}>
       {hotkey && onPress ? <Button key={key} plain hotkey={hotkey} label={text} onPress={onPress} /> : <Text>{text}</Text>}
@@ -232,7 +232,7 @@ export function egmView(els: Els, props: RenderInput<'Pane'>['props'], E: S, act
 
   const top = (
     <Box key="egm-title" flexDirection="row" columnGap={2}>
-      <Button key="egm-cancel" plain hotkey={CANCEL} label="Anuluj" onPress={act.cancel} />
+      <Button key="egm-cancel" plain hotkey={CANCEL} label="Cancel" onPress={act.cancel} />
       <Box flexGrow={1}>
         <Text bold>{title}</Text>
       </Box>
@@ -241,17 +241,17 @@ export function egmView(els: Els, props: RenderInput<'Pane'>['props'], E: S, act
   )
   const mode = line(
     'egm-field:mode',
-    [label('egm-mode', 'sposób'), opts('egm-choice:mode', ['formularz', 'wklej JSON'], isJson ? 'wklej JSON' : 'formularz', v => act.setMode(v === 'wklej JSON' ? 'json' : 'form'))],
+    [label('egm-mode', 'mode'), opts('egm-choice:mode', ['form', 'paste JSON'], isJson ? 'paste JSON' : 'form', v => act.setMode(v === 'paste JSON' ? 'json' : 'form'))],
     1,
   )
   const buttons = line(
     'egm-buttons',
     [
       <Box key="egm-save-box" flexShrink={0}>
-        <Button key="egm-save" variant="primary" hotkey="s" label="Zapisz" onPress={act.save} />
+        <Button key="egm-save" variant="primary" hotkey="s" label="Save" onPress={act.save} />
       </Box>,
       <Box key="egm-cancel-2-box" flexShrink={0}>
-        <Button key="egm-cancel-2" plain label={`${CANCEL}: Anuluj`} onPress={act.cancel} />
+        <Button key="egm-cancel-2" plain label={`${CANCEL}: Cancel`} onPress={act.cancel} />
       </Box>,
     ],
     1,
@@ -267,21 +267,21 @@ export function egmView(els: Els, props: RenderInput<'Pane'>['props'], E: S, act
         {mode}
         <Box key="egm-json-head" flexDirection="row" columnGap={1} paddingLeft={2} marginTop={1}>
           <Text bold>JSON</Text>
-          {hint('jeden obiekt · class, id, harness wymagane · effort, thinking {level, pass}')}
+          {hint('one object · class, id, harness required · effort, thinking {level, pass}')}
         </Box>
         <Box key="egm-json-row" flexDirection="row" paddingLeft={2}>
-          {box('egm-field:json', f.json, 'wklej JSON', v => { f.json = v }, act.setJson)}
+          {box('egm-field:json', f.json, 'paste JSON', v => { f.json = v }, act.setJson)}
         </Box>
         <Box key="egm-json-legend" paddingLeft={2} height={1} overflow="hidden">
           <Text dimColor wrap="truncate-end">
-            class: A B C F (D, E rezerwa) · harness: claude omp opencode codex kimi agy · pass: suffix | param
+            class: A B C F (D, E reserved) · harness: claude omp opencode codex kimi agy · pass: suffix | param
           </Text>
         </Box>
         {buttons}
       </Box>
     )
-    defaultNote = 'klik albo tab w pole, wklej · esc wychodzi z pola · s parsuje JSON i dopisuje wiersz'
-    keys = ['tab move', 'esc wyjdź z pola', 's zapisz', `${CANCEL} anuluj`, 'q close']
+    defaultNote = 'click or tab into field, paste · esc exits field · s parses JSON and appends row'
+    keys = ['tab move', 'esc exit field', 's save', `${CANCEL} cancel`, 'q close']
   } else {
     const e = f.entry
     const level = e.thinking.level
@@ -291,41 +291,41 @@ export function egmView(els: Els, props: RenderInput<'Pane'>['props'], E: S, act
       <Box flexDirection="column" marginTop={1}>
         {top}
         {mode}
-        {line('egm-field:class', [label('egm-key:a', 'klasa', 'a', () => act.cycle('class')), opts('egm-choice:class', CLASSES, e.class, v => act.pick('class', v)), hint(`${CLASS_HINT[e.class] ?? '?'}-class · D, E: rezerwa`)], 1)}
+        {line('egm-field:class', [label('egm-key:a', 'class', 'a', () => act.cycle('class')), opts('egm-choice:class', CLASSES, e.class, v => act.pick('class', v)), hint(`${CLASS_HINT[e.class] ?? '?'}-class · D, E: reserved`)], 1)}
         <Box key="egm-field-row:id" flexDirection="column" paddingLeft={2}>
           <Box flexDirection="row" columnGap={1}>
             <Button key="egm-key:b" plain hotkey="b" label="id" onPress={() => act.focus('egm-field:id')} />
-            {hint('id modelu w notacji tego harnessu')}
+            {hint("model id in this harness's notation")}
           </Box>
           <Box flexDirection="row">
-            {box('egm-field:id', f.idText, 'wpisz id · enter zapisuje pole', v => { f.idText = v }, act.setId)}
+            {box('egm-field:id', f.idText, 'enter id · enter saves field', v => { f.idText = v }, act.setId)}
           </Box>
         </Box>
         <Box key="egm-field:harness" flexDirection="column">
           {line('egm-harness-line', [label('egm-key:c', 'harness', 'c', () => act.cycle('harness')), opts('egm-choice:harness', HARNESSES, e.harness, v => act.pick('harness', v))])}
           <Box paddingLeft={2 + LABEL + 1} height={1} overflow="hidden">
             <Text color={P.secondary} wrap="truncate-end">
-              tak junkd wywołuje inne harnessy · klucze i endpointy trzyma sam harness
+              how junkd invokes other harnesses · keys and endpoints stay in the harness
             </Text>
           </Box>
         </Box>
-        {line('egm-field:effort', [label('egm-key:d', 'effort', 'd', () => act.cycle('effort')), opts('egm-choice:effort', EFFORTS, e.effort, v => act.pick('effort', v)), hint('default: jak harness · none: brak')])}
+        {line('egm-field:effort', [label('egm-key:d', 'effort', 'd', () => act.cycle('effort')), opts('egm-choice:effort', EFFORTS, e.effort, v => act.pick('effort', v)), hint('default: per harness · none: off')])}
         {line('egm-field:thinking', [
           label('egm-key:e', 'thinking', 'e', () => act.cycle('thinking')),
           opts('egm-choice:thinking', levelLabels, level === '-' ? DASH : level, v => act.pick('thinking', v === DASH ? '-' : v)),
-          hint(`${DASH} = nie obsługuje`),
+          hint(`${DASH} = unsupported`),
         ])}
         {hasPass &&
           line('egm-field:pass', [
-            label('egm-key:f', 'jak przekazać', 'f', () => act.cycle('pass')),
+            label('egm-key:f', 'how to pass', 'f', () => act.cycle('pass')),
             opts('egm-choice:pass', [SUFFIX, PARAM], e.thinking.pass === 'param' ? PARAM : SUFFIX, v => act.pick('pass', v === PARAM ? 'param' : 'suffix')),
-            hint(e.thinking.pass === 'param' ? 'parametr w żądaniu' : '<id>:<level>'),
+            hint(e.thinking.pass === 'param' ? 'request parameter' : '<id>:<level>'),
           ])}
         {buttons}
       </Box>
     )
-    defaultNote = 'enter w polu zapisuje pole · s dopisuje model do models.json'
-    keys = ['tab move', 'enter save field', 'a-f pole', '←→ wybór', 's zapisz', `${CANCEL} anuluj`, 'q close']
+    defaultNote = 'enter in field saves field · s appends model to models.json'
+    keys = ['tab move', 'enter save field', 'a-f field', '←→ select', 's save', `${CANCEL} cancel`, 'q close']
   }
   return frame(false, body, [noteLine('note', E.note || defaultNote)], keys)
 }
