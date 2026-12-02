@@ -2,7 +2,7 @@
 // tabs (tools only while tools_enabled is on, egm while egm_enabled is); the junkd pane has the marketplace's plugins
 // (on/off at user scope), every settings group of this plugin (core, handoff, orch, tldr, ctx, statusline, tools, egm)
 // and the commands. The drawing is junkd-views.tsx, fed closures over
-// `$`. egm.models is drawn dim, titled ` · wymaga enabled`, while egm.enabled is off; its pill shows the stored value.
+// `$`. egm.models is drawn dim, titled ` · requires enabled`, while egm.enabled is off; its pill shows the stored value.
 // - Plugins: the marketplace's plugins, each on or off in the user's settings.json; junkd is this pane. handoff,
 //   orch, tldr, ctx and statusline are no plugins of their own: each is switched by its group's `enabled` row.
 // - The set: each feature pane through dispatch.ts's showPane/hidePane, marked as the set's (SET_OWNER), so closing
@@ -101,7 +101,7 @@ async function readGroups($: $): Promise<Section[]> {
     for (const f of rowsOf(group).filter(f => f.main)) {
       const value = await getSetting($, f.key).catch(() => f.default)
       const dim = group === 'egm' && f.field === 'models' && !EGM.enabled // works only with egm.enabled on
-      const title = dim ? `${f.title} · wymaga enabled` : f.title
+      const title = dim ? `${f.title} · requires enabled` : f.title
       fields.push({ key: f.field, type: f.type, title, ...(f.options ? { options: [...f.options] } : {}), value, ...(dim ? { dim } : {}) })
     }
     groups.push({ group, fields, hasPane: hasPane(group) && (group !== 'egm' || EGM.enabled) })

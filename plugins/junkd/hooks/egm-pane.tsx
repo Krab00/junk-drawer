@@ -21,8 +21,8 @@ import { egmView, type EgmActs, type Els, type Field } from './egm-views'
 
 export const EGM_PANE_ID = 'junkd-egm'
 export const OFF_TEXT = 'junkd: the egm tab is off: /junkd → egm → enabled'
-const MODELS_DENY = 'egm.models działa dopiero przy egm.enabled = on'
-const FIX = 'popraw plik ręcznie'
+const MODELS_DENY = 'egm.models requires egm.enabled = on'
+const FIX = 'fix the file manually'
 
 let owner: string | undefined
 let isOpen = false
@@ -74,7 +74,7 @@ async function writeNow($: $, list: readonly Entry[]): Promise<void> {
   await run($, ['mkdir', '-p', '--', dir])
   const root = (await $.fs.stat(cfg, { resolve: true })).realPath
   const real = linked ?? `${(await $.fs.stat(dir, { resolve: true })).realPath}/models.json`
-  if (!real.startsWith(`${root}/junkd/`)) throw new Error(`models.json wskazuje poza ${root}/junkd: ${real}`)
+  if (!real.startsWith(`${root}/junkd/`)) throw new Error(`models.json points outside ${root}/junkd: ${real}`)
   const tmp = `${real}.junkd-tmp`
   await $.fs.write(tmp, serialize(list))
   if (linked !== undefined) await run($, ['/bin/cp', '-f', real, `${real}.bak`])
@@ -151,11 +151,11 @@ async function remove($: $) {
   const gone = E.list[sel]!
   if (E.pendX !== sel) {
     E.pendX = sel
-    E.note = `x jeszcze raz usuwa ${gone.id}`
+    E.note = `press x again to remove ${gone.id}`
     return
   }
   E.pendX = null
-  if (await commit($, E.list.filter((_, i) => i !== sel))) E.note = `✓ usunięto ${gone.id}`
+  if (await commit($, E.list.filter((_, i) => i !== sel))) E.note = `✓ removed ${gone.id}`
   E.sel = Math.max(0, Math.min(sel, E.list.length - 1))
 }
 
@@ -168,7 +168,7 @@ async function save($: $) {
   else {
     f.entry.id = f.idText.trim()
     if (f.entry.id === '') {
-      E.note = '✗ id jest puste: wpisz id (b)'
+      E.note = '✗ id is empty: enter id (b)'
       void $.ui.focus({ requestId: EGM_PANE_ID, key: 'egm-field:id' }).catch(() => undefined)
       return
     }
@@ -180,7 +180,7 @@ async function save($: $) {
   }
   const entry = r.entry
   if (isDuplicate(E.list, entry, f.editIndex)) {
-    E.note = `✗ taki model już jest: ${entry.id} (klasa ${entry.class}, ${entry.harness})`
+    E.note = `✗ duplicate model entry: ${entry.id} (class ${entry.class}, ${entry.harness})`
     return
   }
   const isEdit = f.editIndex !== null
@@ -190,10 +190,10 @@ async function save($: $) {
   E.view = 'list'
   E.form = null
   E.pendX = null
-  E.note = `✓ ${isEdit ? 'zapisano' : 'dodano'} ${entry.id} (klasa ${entry.class}) ${isJson ? 'z JSON ' : ''}w ${shown}`
+  E.note = `✓ ${isEdit ? 'saved' : 'added'} ${entry.id} (class ${entry.class}) ${isJson ? 'from JSON ' : ''}in ${shown}`
 }
 
-// sposób: the entry goes along. To JSON: the current entry as JSON, or the example for a new one whose id is empty.
+// mode: the entry goes along. To JSON: the current entry as JSON, or the example for a new one whose id is empty.
 // Back to the form: the JSON's entry when it parses; else the form keeps what it had.
 function setMode(m: 'form' | 'json') {
   const f = E.form
@@ -268,7 +268,7 @@ function acts($: $): EgmActs {
       if (!E.form) return
       E.form.idText = text
       E.form.entry.id = text.trim()
-      E.note = `✓ id = ${E.form.entry.id || '(puste)'}`
+      E.note = `✓ id = ${E.form.entry.id || '(empty)'}`
     })(),
     setJson: text => act(() => {
       if (E.form) E.form.json = text
@@ -277,7 +277,7 @@ function acts($: $): EgmActs {
     cancel: act(() => {
       E.view = 'list'
       E.form = null
-      E.note = 'anulowano'
+      E.note = 'cancelled'
     }),
     focus: key => void $.ui.focus({ requestId: EGM_PANE_ID, key }).catch(() => undefined), // a refused ring is no error
   }

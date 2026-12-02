@@ -238,23 +238,23 @@ def parse_egm_entry(raw: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
             msg = re.sub(r"\s+", " ", str(exc)).strip()
             return None, f"JSON: {msg}"
     if not isinstance(value, dict):
-        return None, "JSON: oczekiwany jeden obiekt {...}"
+        return None, "JSON: expected a single object {...}"
     for key in ("class", "id", "harness"):
         v = value.get(key)
         if v is None or (isinstance(v, str) and v.strip() == ""):
-            return None, f"JSON: brak pola {key}"
+            return None, f"JSON: missing field {key}"
     cls = value["class"]
     if isinstance(cls, str) and cls in RESERVED:
-        return None, f"JSON: class {cls} to rezerwa, uzyj A, B, C albo F"
+        return None, f"JSON: class {cls} is reserved, use A, B, C, or F"
     if not (isinstance(cls, str) and cls in CLASSES):
-        return None, f"JSON: class musi byc A, B, C albo F, jest {json.dumps(cls, ensure_ascii=False)}"
+        return None, f"JSON: class must be A, B, C, or F, got {json.dumps(cls, ensure_ascii=False)}"
     if not isinstance(value["id"], str):
-        return None, "JSON: id musi byc tekstem"
+        return None, "JSON: id must be a string"
     if not (isinstance(value["harness"], str) and value["harness"] in HARNESSES):
-        return None, "JSON: harness spoza listy: " + ", ".join(HARNESSES)
+        return None, "JSON: unknown harness: " + ", ".join(HARNESSES)
     effort = value.get("effort", "default")
     if not (isinstance(effort, str) and effort in EFFORTS):
-        return None, "JSON: effort spoza listy: " + ", ".join(EFFORTS)
+        return None, "JSON: unknown effort: " + ", ".join(EFFORTS)
     t = value.get("thinking")
     if "thinking" not in value or t is None:
         level, pas = "-", None
@@ -263,10 +263,10 @@ def parse_egm_entry(raw: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     else:
         level, pas = t, None
     if not (isinstance(level, str) and level in LEVELS):
-        return None, "JSON: thinking.level spoza listy: " + ", ".join(LEVELS)
+        return None, "JSON: unknown thinking.level: " + ", ".join(LEVELS)
     pas = "suffix" if pas is None else pas
     if not (isinstance(pas, str) and pas in PASSES):
-        return None, "JSON: thinking.pass musi byc suffix albo param"
+        return None, "JSON: thinking.pass must be suffix or param"
     return {
         "class": cls,
         "id": value["id"].strip(),
@@ -283,7 +283,7 @@ def parse_egm_file_text(text: str) -> Tuple[Optional[List[Dict[str, Any]]], Opti
         msg = re.sub(r"\s+", " ", str(exc)).strip()
         return None, f"models.json: {msg}"
     if not isinstance(parsed, list):
-        return None, "models.json: oczekiwana tablica [...]"
+        return None, "models.json: expected an array [...]"
     entries: List[Dict[str, Any]] = []
     for idx, item in enumerate(parsed):
         # Match egm.ts: string inside array is not parsed a second time as JSON object
@@ -1170,7 +1170,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
 
   <nav class="tabs" role="tablist" aria-label="junkd panels">
     <button type="button" class="tab-btn active" data-tab="junkd">1. Junkd</button>
-    <button type="button" class="tab-btn" data-tab="handoff">2. Handoff / Fabryka 24/7</button>
+    <button type="button" class="tab-btn" data-tab="handoff">2. Handoff / Factory 24/7</button>
     <button type="button" class="tab-btn" data-tab="orch">3. Orch</button>
     <button type="button" class="tab-btn" data-tab="statusline">4. Statusline</button>
     <button type="button" class="tab-btn" data-tab="tools">5. Tools</button>
@@ -1196,10 +1196,10 @@ HTML_DOCUMENT = """<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 2: HANDOFF / FABRYKA 24/7 -->
+  <!-- TAB 2: HANDOFF / FACTORY 24/7 -->
   <section id="panel-handoff" class="tab-panel">
     <div class="card">
-      <h2><span>Fabryka 24/7 Live Telemetry</span><span class="badge" id="factory-phase-badge">IDLE</span></h2>
+      <h2><span>Factory 24/7 Live Telemetry</span><span class="badge" id="factory-phase-badge">IDLE</span></h2>
       <p class="sub">Reads .orch/factory/state.json and writes live control commands to .orch/factory/inbox.json.</p>
       <div class="grid-stats" id="factory-stats"></div>
       <div id="factory-question-box" style="display:none; margin: 12px 0; padding: 12px; border: 1px solid var(--warn); border-radius: var(--radius-sm); background: var(--warn-soft);">
@@ -1292,7 +1292,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
   <section id="panel-egm" class="tab-panel">
     <div class="card">
       <h2>EGM Task-Draft Settings</h2>
-      <p class="sub">egm_models requires egm_enabled = true.</p>
+      <p class="sub">Draft tasks upfront with /junkd:task-draft &lt;id&gt; to review specs and freeze .orch/tasks/&lt;id&gt;.md before starting Factory 24/7, or turn on egm_enabled to draft undrafted tasks during orch. Note: egm_models requires egm_enabled = true.</p>
       <div id="rows-egm"></div>
     </div>
 
@@ -1309,7 +1309,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
 
       <h3 style="margin:18px 0 6px; font-size:0.95rem;" id="egm-form-heading">Add / Edit Model Entry</h3>
       <div class="form-grid">
-        <label>klasa (Class)<select id="egm-f-class"></select></label>
+        <label>Class<select id="egm-f-class"></select></label>
         <label>id (Model ID)<input type="text" id="egm-f-id" placeholder="flash / pro / ..."></label>
         <label>harness<select id="egm-f-harness"></select></label>
         <label>effort<select id="egm-f-effort"></select></label>
@@ -1417,7 +1417,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
       info.className = "setting-info";
       var t = document.createElement("div");
       t.className = "setting-title";
-      t.textContent = row.title + (isDim ? " · wymaga " + row.requires : "");
+      t.textContent = row.title + (isDim ? " · requires " + row.requires : "");
       var kspan = document.createElement("span");
       kspan.className = "setting-key";
       kspan.textContent = row.key;
@@ -1684,7 +1684,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
     var errBanner = document.getElementById("egm-error-banner");
     if (egm.file_error) {
       errBanner.style.display = "block";
-      errBanner.textContent = "✗ " + egm.file_error + " · popraw plik lub wklej poprawny JSON ponizej";
+      errBanner.textContent = "✗ " + egm.file_error + " · fix the file or paste valid JSON below";
     } else {
       errBanner.style.display = "none";
     }
@@ -1700,7 +1700,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
     }
     var tbl = document.createElement("table");
     tbl.className = "data-table";
-    tbl.innerHTML = "<thead><tr><th>klasa</th><th>id</th><th>harness</th><th>effort</th><th>thinking</th><th>Actions</th></tr></thead>";
+    tbl.innerHTML = "<thead><tr><th>Class</th><th>id</th><th>harness</th><th>effort</th><th>thinking</th><th>Actions</th></tr></thead>";
     var tb = document.createElement("tbody");
     list.forEach(function(e, idx) {
       var tr = document.createElement("tr");
@@ -2035,7 +2035,7 @@ class JunkdWebContext:
 
             if action == "seed_gemini":
                 if cur["file_error"] is not None and not body.get("force"):
-                    raise WebError(f"{cur['file_error']} · popraw plik przed nadpisaniem", 400)
+                    raise WebError(f"{cur['file_error']} · fix the file before overwriting", 400)
                 write_egm_entries(self.data_dir, list(GEMINI_LADDER_SEED))
                 return read_egm_state(self.data_dir)
 
@@ -2051,7 +2051,7 @@ class JunkdWebContext:
                 for idx, item in enumerate(entries):
                     if has_egm_duplicate(entries, item, except_index=idx):
                         raise WebError(
-                            f"taki model juz jest: {item['id']} (klasa {item['class']}, {item['harness']})",
+                            f"duplicate model entry: {item['id']} (class {item['class']}, {item['harness']})",
                             400,
                         )
                 write_egm_entries(self.data_dir, entries)
@@ -2059,7 +2059,7 @@ class JunkdWebContext:
 
             # add / update / delete refuse to clobber a broken file on disk
             if cur["file_error"] is not None:
-                raise WebError(f"{cur['file_error']} · popraw plik recznie", 400)
+                raise WebError(f"{cur['file_error']} · fix the file manually", 400)
             current_list: List[Dict[str, Any]] = list(cur["list"])
 
             if action == "add":
@@ -2068,7 +2068,7 @@ class JunkdWebContext:
                     raise WebError(err or "invalid entry", 400)
                 if has_egm_duplicate(current_list, entry):
                     raise WebError(
-                        f"taki model juz jest: {entry['id']} (klasa {entry['class']}, {entry['harness']})",
+                        f"duplicate model entry: {entry['id']} (class {entry['class']}, {entry['harness']})",
                         400,
                     )
                 current_list.append(entry)
@@ -2084,7 +2084,7 @@ class JunkdWebContext:
                     raise WebError(err or "invalid entry", 400)
                 if has_egm_duplicate(current_list, entry, except_index=idx):
                     raise WebError(
-                        f"taki model juz jest: {entry['id']} (klasa {entry['class']}, {entry['harness']})",
+                        f"duplicate model entry: {entry['id']} (class {entry['class']}, {entry['harness']})",
                         400,
                     )
                 current_list[idx] = entry
