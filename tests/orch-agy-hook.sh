@@ -397,6 +397,7 @@ for ctool in exit_plan_mode enter_plan_mode ExitPlanMode EnterPlanMode; do
     jq -e 'keys == ["decision"] and .decision == "allow"' <<<"$ctool_res" >/dev/null ||
         fail "root $ctool expected exact {\"decision\":\"allow\"}, got $ctool_res"
 done
+expect_allow "root define_subagent in orchestrator mode" "$(ptu root-conv-1 define_subagent '{"TypeName":"implementer"}')"
 expect_allow "root schedule /junkd:orch all" "$(ptu root-conv-1 schedule '{"Prompt":"/junkd:orch all"}')"
 expect_deny "root schedule /junkd:tldr" "/junkd:orch, /junkd:ahandoff" "$(ptu root-conv-1 schedule '{"Prompt":"/junkd:tldr"}')"
 expect_deny "root write src/app.ts" "Orchestrator mode" "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Content:"bad"}')")"
@@ -544,6 +545,39 @@ printf '{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DON
     >> "$worker_5k_tx"
 expect_deny "5000 raw token threshold blocks at 6k (6k >= 5k)" "6k >= 5k tokens" \
     "$(ptu worker-conv-5k invoke_subagent '{"TypeName":"implementer","Role":"Impl","Prompt":"go"}' "gemini-4-carbon-medium" JUNKD_FACTORY_WORKER=1)"
+
+# Interactive arming and factory matching use independent thresholds and usage.
+root_tx="$app_dir/brain/root-conv-1/.system_generated/logs/transcript.jsonl"
+mkdir -p "${root_tx%/*}"
+printf '{"type":"PLANNER_RESPONSE","input_tokens":50000,"cache_read_tokens":270000}\n' > "$root_tx"
+printf '{"handoff_enabled":true,"handoff_threshold":300,"handoff_autoOn":false}\n' > "$jd_data/settings.json"
+printf '{"phase":"HANDOFF_DUE","worker_conversation_id":"worker-conv-1","threshold":500000,"used_tokens":400000}\n' > "$ws/.orch/factory/state.json"
+expect_allow "unarmed interactive session ignores saved handoff settings and unrelated HANDOFF_DUE" \
+    "$(ptu root-conv-1 invoke_subagent '{}')"
+expect_deny "matching worker without env flag honors HANDOFF_DUE below threshold" "305k >= 500k tokens" \
+    "$(ptu worker-conv-1 invoke_subagent '{}')"
+
+printf '{"phase":"RUNNING","worker_conversation_id":"","threshold":5000,"used_tokens":400000}\n' > "$ws/.orch/factory/state.json"
+expect_allow "unarmed interactive session ignores RUNNING factory without a recorded worker" \
+    "$(ptu root-conv-1 invoke_subagent '{}')"
+expect_deny "fresh worker uses factory fallback usage before worker ID is recorded" "400k >= 5k tokens" \
+    "$(ptu worker-fresh invoke_subagent '{}' "pro" JUNKD_FACTORY_WORKER=1)"
+
+printf '{"handoff_enabled":true,"handoff_threshold":300,"handoff_autoOn":true}\n' > "$jd_data/settings.json"
+expect_deny "armed interactive session uses its live usage and settings threshold" "320k >= 300k tokens" \
+    "$(ptu root-conv-1 invoke_subagent '{}')"
+expect_allow "armed interactive session without live usage ignores factory fallback" \
+    "$(ptu interactive-fresh invoke_subagent '{}')"
+
+printf '{"phase":"HANDOFF_DUE","worker_conversation_id":"worker-conv-1","threshold":5000,"used_tokens":400000}\n' > "$ws/.orch/factory/state.json"
+printf '{"handoff_enabled":true,"handoff_threshold":350,"handoff_autoOn":true}\n' > "$jd_data/settings.json"
+expect_allow "armed interactive session below its threshold ignores unrelated HANDOFF_DUE" \
+    "$(ptu root-conv-1 invoke_subagent '{}')"
+
+printf '{"handoff_enabled":false,"handoff_threshold":300,"handoff_autoOn":true}\n' > "$jd_data/settings.json"
+expect_allow "master disable leaves armed interactive session ungated" "$(ptu root-conv-1 invoke_subagent '{}')"
+expect_allow "master disable leaves matching factory worker ungated" "$(ptu worker-conv-1 invoke_subagent '{}')"
+rm -f "$jd_data/settings.json"
 ok
 
 # ---------------------------------------------------------------- 7. E2E Dashboard Parity (orch-status <-> orch-agy-hook refresh_open_dashboard)
