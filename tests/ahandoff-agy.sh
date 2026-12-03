@@ -147,7 +147,7 @@ def emit(obj):
     sys.stdout.flush()
 
 
-def emit_turn(cid, response, inp=12000, cread=3000, out=50, status="SUCCESS", error="", extra_res=None, ask_q=None):
+def emit_turn(cid, response, inp=12000, cread=3000, out=50, status="SUCCESS", error="", extra_res=None, ask_q=None, res_inp=None, res_cread=None, emit_step_usage=True):
     # Deliberate non-JSON warning line before JSON to verify parser resilience
     sys.stdout.write("warning: --mode auto is experimental in headless mode\n")
     sys.stdout.flush()
@@ -165,25 +165,26 @@ def emit_turn(cid, response, inp=12000, cread=3000, out=50, status="SUCCESS", er
                 "questions": [{"question": ask_q, "options": ["PostgreSQL 16", "SQLite"]}],
             },
         })
-    emit({
-        "event": "step_update",
-        "step_update": {
-            "conversation_id": cid,
-            "step_index": 2,
-            "state": "DONE",
-            "step_type": "agent_response",
-            "text_delta": response,
-            "duration_seconds": 0.05,
-            "usage": {"input_tokens": inp, "output_tokens": out, "thinking_tokens": 0, "cache_read_tokens": cread, "total_tokens": inp + cread + out},
-        },
-    })
+    step_body = {
+        "conversation_id": cid,
+        "step_index": 2,
+        "state": "DONE",
+        "step_type": "agent_response",
+        "text_delta": response,
+        "duration_seconds": 0.05,
+    }
+    if emit_step_usage:
+        step_body["usage"] = {"input_tokens": inp, "output_tokens": out, "thinking_tokens": 0, "cache_read_tokens": cread, "total_tokens": inp + cread + out}
+    emit({"event": "step_update", "step_update": step_body})
+    res_inp = inp if res_inp is None else res_inp
+    res_cread = cread if res_cread is None else res_cread
     res_body = {
         "conversation_id": cid,
         "status": status,
         "response": response,
         "duration_seconds": 0.06,
         "num_turns": 1,
-        "usage": {"input_tokens": inp, "output_tokens": out, "thinking_tokens": 0, "cache_read_tokens": cread, "total_tokens": inp + cread + out},
+        "usage": {"input_tokens": res_inp, "output_tokens": out, "thinking_tokens": 0, "cache_read_tokens": res_cread, "total_tokens": res_inp + res_cread + out},
     }
     if error:
         res_body["error"] = error
@@ -239,6 +240,18 @@ elif scenario == "rotate_transcript_midturn":
         emit_turn("conv-tx2-2222", "All remaining tasks blocked.\nBACKLOG: BLOCKED\n", inp=9000, cread=1000)
     else:
         sys.exit(2)
+
+elif scenario == "cumulative_result_with_transcript":
+    cid = "conv-low-transcript"
+    tx_dir = os.path.join(app_dir, "brain", cid, ".system_generated", "logs")
+    os.makedirs(tx_dir, exist_ok=True)
+    with open(os.path.join(tx_dir, "transcript.jsonl"), "w", encoding="utf-8") as tf:
+        tf.write(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 2904, "cache_read_tokens": 69376}) + "\n")
+        tf.write(json.dumps({"type": "OTHER", "usage": {"input_tokens": 556311}}) + "\n")
+    emit_turn(cid, "BACKLOG: DRAINED\n", res_inp=56311, res_cread=500000, emit_step_usage=False)
+
+elif scenario == "cumulative_result_with_step":
+    emit_turn("conv-low-step", "BACKLOG: DRAINED\n", inp=10000, cread=70000, res_inp=56311, res_cread=500000)
 
 elif scenario == "quota_5h":
     if call_idx == 1:
@@ -361,6 +374,7 @@ jq -s -e '
     all(.[];
         .p_is_last == true and
         .stdin_empty == true and
+        (.argv | index("--dangerously-skip-permissions") != null) and
         .env.ANTIGRAVITY_CONVERSATION_ID == null and
         .env.ANTIGRAVITY_TRAJECTORY_ID == null and
         .env.ANTIGRAVITY_AGENT == null and
@@ -371,7 +385,7 @@ jq -s -e '
     .[1].resume_id == "conv-w1-aaaa" and
     .[2].resume_id == "" and
     (.[2].prompt | startswith("/junkd:handon a1b2c3d4"))
-' "$calls1" >/dev/null || fail "worker calls failed env-scrubbing or rotation assertions: $(cat "$calls1")"
+' "$calls1" >/dev/null || fail "worker calls failed argv, env-scrubbing, or rotation assertions: $(cat "$calls1")"
 
 rg -q '\[HANDOFF_DUE\]' "$repo1/.orch/factory/factory.log" || fail "factory.log missing [HANDOFF_DUE]"
 rg -q '\[ROTATING\]' "$repo1/.orch/factory/factory.log" || fail "factory.log missing [ROTATING]"
@@ -396,6 +410,25 @@ jq -e '
 ' "$repo1b/.orch/factory/state.json" >/dev/null ||
     fail "unexpected state.json in 1b: $(cat "$repo1b/.orch/factory/state.json")"
 ok
+
+# Cumulative result totals cannot trigger handoff when live usage is available.
+for source in transcript step; do
+    expected_used=80000
+    [ "$source" != transcript ] || expected_used=72280
+    repo_usage=$(new_repo "repo cumulative result with $source")
+    calls_usage="$tmp/calls-usage-$source.jsonl"
+    "${dirty_env[@]}" MOCK_SCENARIO="cumulative_result_with_$source" MOCK_AGY_CALLS="$calls_usage" \
+        "$run_bin" --repo "$repo_usage" --foreground --poll-interval 0.05 --threshold 300k
+
+    state_usage="$repo_usage/.orch/factory/state.json"
+    jq -e --argjson used "$expected_used" '.phase == "DRAINED" and .used_tokens == $used and .handoff_count == 0' \
+        "$state_usage" >/dev/null || fail "unexpected $source usage state: $(cat "$state_usage")"
+    jq -se 'length == 1' "$calls_usage" >/dev/null || fail "$source usage triggered another worker invocation"
+    if rg -q '\[HANDOFF_DUE\]' "$repo_usage/.orch/factory/factory.log"; then
+        fail "$source usage triggered HANDOFF_DUE"
+    fi
+    ok
+done
 
 # ---------------------------------------------------------------- 4. Transition 2: 5h Quota Sleep & Same-Worker Resume
 repo2=$(new_repo "repo 2 quota")
@@ -634,4 +667,4 @@ done
 [ "$(cat "$victim")" = "SAFE_CONTENT" ] || fail "symlink target victim file was modified!"
 ok
 
-echo "ahandoff-agy tests passed ($pass_n/10 checks)"
+echo "ahandoff-agy tests passed ($pass_n/12 checks)"
