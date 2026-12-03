@@ -48,8 +48,8 @@ SCHEMA: List[Dict[str, Any]] = [
         "type": "boolean",
         "default": True,
         "main": True,
-        "title": "Auto handoff: enabled",
-        "description": "Enable automatic context handoff and 5h rate-limit resume; manual /handoff and /handon remain available when off.",
+        "title": "Auto handoff: master enable",
+        "description": "Enable Auto Handoff for armed interactive sessions and factory workers. Arm the interactive TUI separately with the session-start setting or /junkd:ahandoff arm.",
     },
     {
         "key": "handoff_threshold",
@@ -86,8 +86,8 @@ SCHEMA: List[Dict[str, Any]] = [
         "type": "boolean",
         "default": False,
         "main": True,
-        "title": "Auto handoff: armed at session start",
-        "description": "Start every session with the auto handoff loop armed.",
+        "title": "Auto handoff: arm interactive TUI at session start",
+        "description": "Arm new interactive TUI sessions when the master enable is on. Use /junkd:ahandoff arm or /junkd:ahandoff disarm to set the current session’s state.",
     },
     {
         "key": "handoff_resumeAfterLimit",
@@ -395,7 +395,7 @@ SCHEMA: List[Dict[str, Any]] = [
         "default": False,
         "main": True,
         "title": "Context limit: enabled",
-        "description": "Enforce per-prompt context threshold via ctx-limit-hook.",
+        "description": "On Antigravity CLI, ctx-limit-hook runs on PreInvocation before each user prompt. Arm Auto Handoff for mid-turn tool gating.",
     },
     {
         "key": "ctx_threshold",

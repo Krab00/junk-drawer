@@ -1191,13 +1191,19 @@ HTML_DOCUMENT = """<!DOCTYPE html>
     </div>
     <div class="card">
       <h2>Context Limit Guard</h2>
-      <p class="sub">Enforce per-prompt context token threshold via ctx-limit-hook.</p>
+      <p class="sub">Checked on PreInvocation (before each user prompt) via ctx-limit-hook. For mid-turn tool gating, arm Auto Handoff in Tab 2 or run /junkd:ahandoff arm.</p>
       <div id="rows-ctx"></div>
     </div>
   </section>
 
   <!-- TAB 2: HANDOFF / FACTORY 24/7 -->
   <section id="panel-handoff" class="tab-panel">
+    <div class="card" id="card-interactive-handoff">
+      <h2><span>Interactive TUI Auto Handoff</span><span class="badge" id="interactive-handoff-badge"></span></h2>
+      <p class="sub">When the mid-turn PreToolUse gate in an armed Antigravity CLI session reaches the threshold, save a handoff. Run /junkd:handon &lt;id&gt; in a fresh session or /junkd:ahandoff start "/junkd:handon &lt;id&gt;" to continue with the factory. Use /junkd:ahandoff arm or /junkd:ahandoff disarm for the current session.</p>
+      <div class="grid-stats" id="interactive-handoff-stats"></div>
+    </div>
+
     <div class="card">
       <h2><span>Factory 24/7 Live Telemetry</span><span class="badge" id="factory-phase-badge">IDLE</span></h2>
       <p class="sub">Reads .orch/factory/state.json and writes live control commands to .orch/factory/inbox.json.</p>
@@ -1487,6 +1493,20 @@ HTML_DOCUMENT = """<!DOCTYPE html>
   }
 
   function renderHandoff(h) {
+    var enabled = APP.settings.handoff_enabled !== false;
+    var autoArm = APP.settings.handoff_autoOn === true;
+    var interactiveBadge = document.getElementById("interactive-handoff-badge");
+    interactiveBadge.textContent = !enabled ? "DISABLED" : (autoArm ? "AUTO-ARMED" : "MANUAL ARM");
+    interactiveBadge.className = "badge " + (!enabled ? "danger" : (autoArm ? "ok" : "info"));
+
+    var interactiveStats = document.getElementById("interactive-handoff-stats");
+    interactiveStats.innerHTML = "";
+    var interactiveThr = APP.settings.handoff_threshold || 300;
+    var interactiveThrK = interactiveThr <= 100 ? interactiveThr * 10 : (interactiveThr > 10000 ? Math.floor(interactiveThr / 1000) : interactiveThr);
+    addStat(interactiveStats, "Master Enable", enabled ? "ON" : "OFF");
+    addStat(interactiveStats, "Auto-Arm TUI", autoArm ? "ON" : "OFF");
+    addStat(interactiveStats, "Threshold", interactiveThrK + "k");
+
     var st = h.state;
     var badge = document.getElementById("factory-phase-badge");
     var phase = (st && st.phase) ? String(st.phase) : "INACTIVE";

@@ -519,6 +519,47 @@ cmp -s "$tmp/line" "$tmp/agy-golden" || fail "agy followed symlinked JD_DATA: $(
 rm -f "$tmp/sym-jd" "$agy_jd/settings.json" "$cfg/settings.json"
 rm -rf "$home/.claude"
 
+# T4 (AC5): the boomerang is the last segment, with independent factory telemetry.
+expect_agy_handoff() {
+    local expected="$1" actual
+    actual=$(draw_agy ANTIGRAVITY_CONVERSATION_ID=sess-env | sed 's/\x1b\[[0-9;]*m//g')
+    [ "$actual" = "$agy_plain${expected:+ │ $expected}" ] ||
+        fail "agy handoff expected '$expected': got '$actual'"
+}
+arm_dir="$agy_jd/handoff/armed"
+state_dir="$tmp/wt-golden/.orch/factory"
+mkdir -p "$arm_dir" "$state_dir" "$tmp/wt-golden/subdir"
+original_agy_input=$agy_input
+agy_input=$(jq -c --arg cwd "$tmp/wt-golden/subdir" '.cwd = $cwd | .workspace_paths = [$cwd]' <<<"$agy_input")
+expect_agy_handoff ""
+printf '{"handoff_autoOn":true}\n' > "$agy_jd/settings.json"
+expect_agy_handoff "🪃 300k"
+printf '{"armed":false}\n' > "$arm_dir/sess-env.json"
+expect_agy_handoff ""
+agy_input=$(jq -c '.conversation_id = "sess-payload"' <<<"$agy_input")
+printf '{"armed":true}\n' > "$arm_dir/sess-payload.json"
+printf '{}\n' > "$agy_jd/settings.json"
+expect_agy_handoff "🪃 300k"
+printf '{"handoff_segment":false}\n' > "$agy_jd/settings.json"
+expect_agy_handoff ""
+printf '{"handoff_enabled":false}\n' > "$agy_jd/settings.json"
+expect_agy_handoff ""
+printf '{}\n' > "$agy_jd/settings.json"
+mv "$arm_dir/sess-payload.json" "$tmp/arm-target.json"
+ln -s "$tmp/arm-target.json" "$arm_dir/sess-payload.json"
+expect_agy_handoff ""
+
+printf '{"phase":"RUNNING"}\n' > "$state_dir/state.json"
+expect_agy_handoff "🪃 factory:RUNNING 300k"
+printf '{"phase":"WAITING_HUMAN","threshold":250000}\n' > "$state_dir/state.json"
+expect_agy_handoff "🪃 factory:WAITING_HUMAN 250k"
+mv "$state_dir/state.json" "$tmp/factory-state.json"
+ln -s "$tmp/factory-state.json" "$state_dir/state.json"
+expect_agy_handoff ""
+rm -rf "$agy_jd/handoff" "$tmp/wt-golden/.orch" "$tmp/wt-golden/subdir"
+rm -f "$agy_jd/settings.json"
+agy_input=$original_agy_input
+
 # T1 (AC1): Multi-turn context occupancy prioritizes current_usage / used_percentage over cumulative total_in + total_out.
 agy_cu=$(jq -nc '{
     agent_state: "working",
