@@ -1018,9 +1018,11 @@ def is_ahandoff_ctl_escape_command(cmd_line: str, cwd: str) -> bool:
 
     exe = parts[0]
     if "/" in exe:
-        # Both the skill executable and the installed bin symlink resolve here.
-        skill_ctl = pathlib.Path(__file__).resolve().parents[2] / "ahandoff" / "bin" / "ahandoff-ctl"
-        if os.path.realpath(os.path.join(cwd, exe)) != str(skill_ctl):
+        orch_skill = pathlib.Path(__file__).resolve().parents[1]
+        skills = orch_skill.parent
+        ctl_skills = ("junkd:ahandoff", "junkd:junkd") if orch_skill.name == "junkd:orch" else ("ahandoff",)
+        target = pathlib.Path(os.path.realpath(os.path.join(cwd, exe)))
+        if not any(target == skills / name / "bin" / "ahandoff-ctl" for name in ctl_skills):
             return False
 
     # --repo is global. --session and --json belong to the subcommand.
@@ -1046,6 +1048,7 @@ def check_ahandoff_gate(
     tool_args: Dict[str, Any],
     conv_id: str,
     cwd: str,
+    command_cwd: str,
     repo: str,
     jd_data: str,
     app_dir: str,
@@ -1103,7 +1106,7 @@ def check_ahandoff_gate(
     # Limit tools to saving the handoff and inspecting or disarming the gate.
     if tool_name in ("run_command", "Bash"):
         cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
-        if is_handoff_path_command(cmd) or is_ahandoff_ctl_escape_command(cmd, cwd):
+        if is_handoff_path_command(cmd) or is_ahandoff_ctl_escape_command(cmd, command_cwd):
             return None
 
     if tool_name in ("write_file", "edit_file", "Write", "Edit"):
@@ -1525,12 +1528,17 @@ def handle_pre_tool_use(
     repo = find_repo_root(cwd)
     plugin_root = os.environ.get("PLUGIN_ROOT") or str(script_real.parent.parent.parent.parent)
 
+    # The hook process can run from the plugin directory while the command uses its own cwd.
+    tool_cwd = tool_args.get("Cwd") or tool_args.get("cwd")
+    command_cwd = os.path.join(cwd, tool_cwd) if isinstance(tool_cwd, str) else cwd
+
     # 1. Mid-turn ahandoff 300k gate
     handoff_deny = check_ahandoff_gate(
         tool_name=tool_name,
         tool_args=tool_args,
         conv_id=conv_id,
         cwd=cwd,
+        command_cwd=command_cwd,
         repo=repo,
         jd_data=jd_data,
         app_dir=app_dir,
@@ -1618,7 +1626,7 @@ def handle_pre_tool_use(
 
     if tool_name in ("run_command", "Bash"):
         cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
-        if check_run_command_allowed(cmd, cwd, repo, plugin_root):
+        if is_ahandoff_ctl_escape_command(cmd, command_cwd) or check_run_command_allowed(cmd, cwd, repo, plugin_root):
             return {"decision": "allow"}
         return {
             "decision": "deny",
