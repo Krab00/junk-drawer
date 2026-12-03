@@ -550,6 +550,9 @@ expect_deny "5000 raw token threshold blocks at 6k (6k >= 5k)" "6k >= 5k tokens"
 root_tx="$app_dir/brain/root-conv-1/.system_generated/logs/transcript.jsonl"
 mkdir -p "${root_tx%/*}"
 printf '{"type":"PLANNER_RESPONSE","input_tokens":50000,"cache_read_tokens":270000}\n' > "$root_tx"
+printf '{}\n' > "$jd_data/settings.json"
+expect_allow "interactive gate stays off by default above threshold" \
+    "$(ptu root-conv-1 invoke_subagent '{}')"
 printf '{"handoff_enabled":true,"handoff_threshold":300,"handoff_autoOn":false}\n' > "$jd_data/settings.json"
 printf '{"phase":"HANDOFF_DUE","worker_conversation_id":"worker-conv-1","threshold":500000,"used_tokens":400000}\n' > "$ws/.orch/factory/state.json"
 expect_allow "unarmed interactive session ignores saved handoff settings and unrelated HANDOFF_DUE" \
@@ -574,9 +577,51 @@ printf '{"handoff_enabled":true,"handoff_threshold":350,"handoff_autoOn":true}\n
 expect_allow "armed interactive session below its threshold ignores unrelated HANDOFF_DUE" \
     "$(ptu root-conv-1 invoke_subagent '{}')"
 
+printf '{"phase":"STOPPED","worker_conversation_id":"worker-conv-1","threshold":5000,"used_tokens":400000}\n' > "$ws/.orch/factory/state.json"
+expect_allow "armed fresh interactive session ignores stale STOPPED factory usage" \
+    "$(ptu interactive-fresh invoke_subagent '{}')"
+printf '{"phase":"HANDOFF_DUE","worker_conversation_id":"worker-conv-1","threshold":5000,"used_tokens":400000}\n' > "$ws/.orch/factory/state.json"
+
+printf '{"type":"PLANNER_RESPONSE","input_tokens":50000,"cache_read_tokens":250000}\n' > "$root_tx"
+printf '{"handoff_threshold":300,"handoff_autoOn":true}\n' > "$jd_data/settings.json"
+interactive_deny=$(ptu root-conv-1 invoke_subagent '{}')
+expect_deny "interactive gate closes at the threshold" "300k >= 300k tokens" "$interactive_deny"
+expect_deny "interactive gate gives the new-session command" "/junkd:handon <id>" "$interactive_deny"
+expect_deny "interactive gate gives the unattended continuation command" '/junkd:ahandoff start "/junkd:handon <id>"' "$interactive_deny"
+expect_allow "interactive gate allows handoff-path" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"handoff-path"}')"
+expect_allow "interactive gate allows a handoff markdown write" \
+    "$(ptu root-conv-1 write_file '{"Path":"handoffs/2026-11-28_abcd1234.md","Content":"# Handoff\n"}')"
+expect_allow "interactive gate allows disarm from the skill directory" \
+    "$(ptu root-conv-1 run_command "$(jq -cn --arg c "'$root/plugins/junkd/skills/ahandoff/bin/ahandoff-ctl' disarm --session root-conv-1" '{CommandLine:$c}')")"
+expect_allow "interactive gate allows installed status with options" \
+    "$(ptu root-conv-1 Bash "$(jq -cn --arg c "'$root/plugins/junkd/bin/ahandoff-ctl' --repo '$ws' status --json --session=root-conv-1" '{command:$c}')")"
+expect_deny "interactive gate blocks chained disarm" "ahandoff:" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"ahandoff-ctl disarm && npm test"}')"
+expect_deny "interactive gate blocks start with status as an argument" "ahandoff:" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"ahandoff-ctl start status"}')"
+
+expect_deny "interactive gate blocks unrelated executables with the controller basename" "ahandoff:" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"./bin/ahandoff-ctl status"}')"
+
+armed_dir="$jd_data/handoff/armed"
+mkdir -p "$armed_dir"
+printf '{"armed":false}\n' > "$armed_dir/root-conv-1.json"
+expect_allow "per-session disarm overrides autoOn" "$(ptu root-conv-1 invoke_subagent '{}')"
+
+printf '{"handoff_threshold":300,"handoff_autoOn":false}\n' > "$jd_data/settings.json"
+printf '{"armed":true}\n' > "$tmp/armed.json"
+rm "$armed_dir/root-conv-1.json"
+ln -s "$tmp/armed.json" "$armed_dir/root-conv-1.json"
+expect_allow "interactive gate ignores a symlinked arm file" "$(ptu root-conv-1 invoke_subagent '{}')"
+rm "$armed_dir/root-conv-1.json"
+cp "$tmp/armed.json" "$armed_dir/root-conv-1.json"
+expect_deny "per-session arm overrides autoOn=false" "ahandoff:" "$(ptu root-conv-1 invoke_subagent '{}')"
+
 printf '{"handoff_enabled":false,"handoff_threshold":300,"handoff_autoOn":true}\n' > "$jd_data/settings.json"
-expect_allow "master disable leaves armed interactive session ungated" "$(ptu root-conv-1 invoke_subagent '{}')"
+expect_allow "master disable overrides autoOn and the session arm file" "$(ptu root-conv-1 invoke_subagent '{}')"
 expect_allow "master disable leaves matching factory worker ungated" "$(ptu worker-conv-1 invoke_subagent '{}')"
+rm "$armed_dir/root-conv-1.json"
 rm -f "$jd_data/settings.json"
 ok
 
