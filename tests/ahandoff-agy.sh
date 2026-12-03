@@ -241,13 +241,19 @@ elif scenario == "rotate_transcript_midturn":
     else:
         sys.exit(2)
 
-elif scenario == "cumulative_result_with_transcript":
+elif scenario in ("cumulative_result_with_transcript", "cumulative_result_with_transcript_before_step"):
     cid = "conv-low-transcript"
     tx_dir = os.path.join(app_dir, "brain", cid, ".system_generated", "logs")
     os.makedirs(tx_dir, exist_ok=True)
     with open(os.path.join(tx_dir, "transcript.jsonl"), "w", encoding="utf-8") as tf:
         tf.write(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 2904, "cache_read_tokens": 69376}) + "\n")
         tf.write(json.dumps({"type": "OTHER", "usage": {"input_tokens": 556311}}) + "\n")
+    if scenario == "cumulative_result_with_transcript_before_step":
+        # Announce the conversation in this event so polling cannot read the transcript first.
+        emit({"event": "step_update", "step_update": {
+            "conversation_id": cid,
+            "usage": {"input_tokens": 50000, "cache_read_tokens": 300000},
+        }})
     emit_turn(cid, "BACKLOG: DRAINED\n", res_inp=56311, res_cread=500000, emit_step_usage=False)
 
 elif scenario == "cumulative_result_with_step":
@@ -412,9 +418,9 @@ jq -e '
 ok
 
 # Cumulative result totals cannot trigger handoff when live usage is available.
-for source in transcript step; do
-    expected_used=80000
-    [ "$source" != transcript ] || expected_used=72280
+for usage_case in transcript:72280 step:80000 transcript_before_step:72280; do
+    source="${usage_case%:*}"
+    expected_used="${usage_case#*:}"
     repo_usage=$(new_repo "repo cumulative result with $source")
     calls_usage="$tmp/calls-usage-$source.jsonl"
     "${dirty_env[@]}" MOCK_SCENARIO="cumulative_result_with_$source" MOCK_AGY_CALLS="$calls_usage" \
@@ -667,4 +673,4 @@ done
 [ "$(cat "$victim")" = "SAFE_CONTENT" ] || fail "symlink target victim file was modified!"
 ok
 
-echo "ahandoff-agy tests passed ($pass_n/12 checks)"
+echo "ahandoff-agy tests passed ($pass_n/13 checks)"

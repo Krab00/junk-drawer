@@ -927,18 +927,11 @@ class FactorySupervisor:
                     self._process_stream_event(ev_obj, outcome, step_deltas)
 
                 # Also check worker transcript.jsonl for token usage and liveness
-                eff_cid = outcome.conversation_id or self.state["worker_conversation_id"]
-                if eff_cid:
-                    tx_used, tx_mtime = read_transcript_tokens(self.app_dir, eff_cid)
-                    if tx_mtime > last_tx_mtime:
-                        if last_tx_mtime > 0.0:
-                            last_activity = time.monotonic()
-                        last_tx_mtime = tx_mtime
-                    if tx_used > 0:
-                        outcome.has_transcript_usage = True
-                        if tx_used != outcome.used_tokens:
-                            outcome.used_tokens = tx_used
-                            self._update_used_tokens(tx_used)
+                tx_mtime = self._sample_transcript_usage(outcome)
+                if tx_mtime > last_tx_mtime:
+                    if last_tx_mtime > 0.0:
+                        last_activity = time.monotonic()
+                    last_tx_mtime = tx_mtime
 
                 if not (stdout_eof and stderr_eof):
                     if time.monotonic() - last_activity > self.stall_timeout_sec:
@@ -995,16 +988,18 @@ class FactorySupervisor:
         if not outcome.response_text and step_deltas:
             outcome.response_text = "".join(step_deltas)
 
-        eff_cid = outcome.conversation_id or self.state["worker_conversation_id"]
-        if eff_cid:
-            tx_used, _ = read_transcript_tokens(self.app_dir, eff_cid)
-            if tx_used > 0:
-                outcome.has_transcript_usage = True
-                if tx_used != outcome.used_tokens:
-                    outcome.used_tokens = tx_used
-                    self._update_used_tokens(tx_used)
-
+        self._sample_transcript_usage(outcome)
         return outcome
+
+    def _sample_transcript_usage(self, outcome: TurnOutcome) -> float:
+        cid = outcome.conversation_id or self.state["worker_conversation_id"]
+        used, mtime = read_transcript_tokens(self.app_dir, cid)
+        if used > 0:
+            outcome.has_transcript_usage = True
+            if used != outcome.used_tokens:
+                outcome.used_tokens = used
+                self._update_used_tokens(used)
+        return mtime
 
     def _update_used_tokens(self, tokens: int) -> None:
         if tokens <= 0:
@@ -1058,6 +1053,9 @@ class FactorySupervisor:
                 used = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)
                 if used > 0:
                     outcome.has_step_usage = True
+                    # A queued step can arrive before the first transcript poll.
+                    if not outcome.has_transcript_usage:
+                        self._sample_transcript_usage(outcome)
                     if not outcome.has_transcript_usage:
                         outcome.used_tokens = used
                         self._update_used_tokens(used)
@@ -1085,12 +1083,8 @@ class FactorySupervisor:
                 usage.get("input_tokens") is not None or usage.get("cache_read_tokens") is not None
             ):
                 # Result totals are cumulative, so prefer a live reading even on a fast turn.
-                eff_cid = outcome.conversation_id or self.state["worker_conversation_id"]
-                tx_used, _ = read_transcript_tokens(self.app_dir, eff_cid)
-                if tx_used > 0:
-                    outcome.has_transcript_usage = True
-                    outcome.used_tokens = tx_used
-                    self._update_used_tokens(tx_used)
+                self._sample_transcript_usage(outcome)
+                if outcome.has_transcript_usage:
                     return
                 used = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)
                 if used > 0:
