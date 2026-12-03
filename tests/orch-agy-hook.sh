@@ -596,6 +596,20 @@ expect_allow "interactive gate allows disarm from the skill directory" \
     "$(ptu root-conv-1 run_command "$(jq -cn --arg c "'$root/plugins/junkd/skills/ahandoff/bin/ahandoff-ctl' disarm --session root-conv-1" '{CommandLine:$c}')")"
 expect_allow "interactive gate allows installed status with options" \
     "$(ptu root-conv-1 Bash "$(jq -cn --arg c "'$root/plugins/junkd/bin/ahandoff-ctl' --repo '$ws' status --json --session=root-conv-1" '{command:$c}')")"
+installed_plugins="$tmp/native plugins"
+bash "$root/bin/agy-plugin.sh" --plugin junkd --out "$installed_plugins" >/dev/null
+installed_skills="$installed_plugins/junkd/skills"
+installed_ahandoff="$installed_skills/junkd:ahandoff"
+(
+    hook="$installed_skills/junkd:orch/bin/orch-agy-hook"
+    cd "$installed_plugins/junkd"
+    expect_allow "installed cockpit disarm uses the command working directory" \
+        "$(ptu root-conv-1 run_command "$(jq -cn --arg cwd "$installed_ahandoff" '{CommandLine:"./bin/ahandoff-ctl disarm",Cwd:$cwd}')")"
+    expect_allow "installed junkd controller copy can report status" \
+        "$(ptu root-conv-1 Bash "$(jq -cn --arg c "'$installed_skills/junkd:junkd/bin/ahandoff-ctl' status --json" '{command:$c}')")"
+    expect_deny "installed cockpit start stays gated" "ahandoff:" \
+        "$(ptu root-conv-1 run_command "$(jq -cn --arg cwd "$installed_ahandoff" '{CommandLine:"./bin/ahandoff-ctl start status",Cwd:$cwd}')")"
+)
 expect_deny "interactive gate blocks chained disarm" "ahandoff:" \
     "$(ptu root-conv-1 run_command '{"CommandLine":"ahandoff-ctl disarm && npm test"}')"
 expect_deny "interactive gate blocks start with status as an argument" "ahandoff:" \
