@@ -15,7 +15,15 @@ tokens="$plugin/bin/ctx-tokens"
 # The physical path, once: a TMPDIR ending in `/` (stock macOS) gives mktemp a `//`, and the paths derived from it
 # (the Claude Code project folder name) would differ from the $PWD a `cd` normalises.
 tmp=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/T16-ctx-$$.XXXXXX")" && pwd -P)
-trap 'rm -rf "$tmp"' EXIT
+agy_rpc_pid=
+stop_agy_rpc() {
+    if [ -n "$agy_rpc_pid" ]; then
+        kill "$agy_rpc_pid" 2>/dev/null || true
+        wait "$agy_rpc_pid" 2>/dev/null || true
+        agy_rpc_pid=
+    fi
+}
+trap 'stop_agy_rpc; rm -rf "$tmp"' EXIT
 
 fail() { echo "ctx tests: $*" >&2; exit 1; }
 
@@ -39,7 +47,7 @@ mkdir -p "$home"
 noh=(env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT -u CLAUDE_CONFIG_DIR -u CODEX_THREAD_ID -u CODEX_HOME -u PLUGIN_ROOT
     -u KIMI_PLUGIN_ROOT -u KIMI_CODE_HOME -u KIMI_SESSION_ID -u OPENCODE -u OPENCODE_PID -u JUNK_DRAWER_RUNTIME
     -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR
-    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA
+    -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CSRF_TOKEN -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA
     -u XDG_DATA_HOME HOME="$home")
 # The variables each host exports to a skill's Bash call and to its hooks.
 on_claude=(CLAUDECODE=1 CLAUDE_CONFIG_DIR="$ccfg")
@@ -448,6 +456,102 @@ hook_agy "continue"
     fail "agy cmd hook output: rc $rc, out $out, err $err"
 [ "$(cat "$tmp/cmd-agy")" = "$CTX 100000" ] || fail "agy cmd did not receive CTX_TOKENS and CTX_LIMIT"
 cli agy action block
+
+# Subagents above the limit pass before the selected action can run.
+agy_over_limit=$(agy_input continue "$tmp/agy.jsonl")
+rm -f "$tmp/cmd-agy"
+cli agy action cmd
+run_hook "$(jq -c '.parentConversationId = "root-session"' <<<"$agy_over_limit")" \
+    "${noh[@]}" "${on_agy[@]}" bash "$skillhook"
+agy_passed "agy subagent from stdin parent"
+[ ! -e "$tmp/cmd-agy" ] || fail "agy subagent ran ctx_cmd"
+
+cli agy action warn
+run_hook "$(jq -c '.isSubagent = true' <<<"$agy_over_limit")" "${noh[@]}" "${on_agy[@]}" bash "$skillhook"
+agy_passed "agy subagent from stdin flag"
+
+cli agy action block
+agy_orch="$ahome/junk-drawer/orch"
+agy_cache="$agy_orch/_conv_cache"
+agy_record="$agy_orch/_agents/root-session/$agy_cid.json"
+mkdir -p "$agy_cache" "${agy_record%/*}"
+printf '{"parentConversationId":"root-session"}\n' > "$agy_cache/$agy_cid.json"
+run_hook "$(jq -c 'del(.conversationId)' <<<"$agy_over_limit")" "${noh[@]}" "${on_agy[@]}" bash "$skillhook"
+agy_passed "agy subagent from cache using environment conversation id"
+
+printf '{}\n' > "$agy_record"
+printf '{"parentConversationId":""}\n' > "$agy_cache/$agy_cid.json"
+hook_agy continue
+blocked agy "agy known root despite stale agent record"
+rm "$agy_cache/$agy_cid.json"
+hook_agy continue
+agy_passed "agy subagent from agent record"
+rm "$agy_record"
+
+printf '{"parentConversationId":"root-session"}\n' > "$tmp/misleading-cache.json"
+ln -s "$tmp/misleading-cache.json" "$agy_cache/$agy_cid.json"
+hook_agy continue
+blocked agy "agy root with symlinked cache entry"
+rm "$agy_cache/$agy_cid.json"
+
+# Serve GetConversation on an ephemeral loopback port and validate the request.
+python3 - "$tmp/agy-rpc.port" "$agy_cid" <<'PYTHON' &
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import sys
+
+port_file, subagent_id = sys.argv[1:]
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        cid = body.get("conversationId")
+        if (self.path != "/product.v1.ConversationService/GetConversation"
+                or self.headers.get("Content-Type") != "application/json"
+                or self.headers.get("Connect-Protocol-Version") != "1"
+                or self.headers.get("x-antigravity-csrf-token") != "test-csrf"
+                or cid not in (subagent_id, "rpc-root")):
+            self.send_error(400)
+            return
+        parent = "root-session" if cid == subagent_id else ""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"conversation": {"metadata": {"parentConversationId": parent}}}).encode())
+
+with HTTPServer(("127.0.0.1", 0), Handler) as server:
+    Path(port_file).write_text(f"{server.server_port}\n")
+    server.serve_forever()
+PYTHON
+agy_rpc_pid=$!
+for _ in {1..100}; do
+    [ -s "$tmp/agy-rpc.port" ] && break
+    sleep 0.02
+done
+read -r agy_rpc_port < "$tmp/agy-rpc.port" || fail "agy mock GetConversation server did not start"
+agy_rpc="127.0.0.1:$agy_rpc_port"
+
+run_hook "$agy_over_limit" "${noh[@]}" "${on_agy[@]}" ANTIGRAVITY_LS_ADDRESS="$agy_rpc/" ANTIGRAVITY_CSRF_TOKEN=test-csrf bash "$skillhook"
+agy_passed "agy subagent from GetConversation"
+jq -e --arg c "$agy_cid" '.conversationId == $c and .parentConversationId == "root-session"' "$agy_cache/$agy_cid.json" >/dev/null ||
+    fail "agy GetConversation did not cache the subagent"
+
+agy_root_input=$(agy_input continue "$tmp/agy.jsonl" rpc-root)
+run_hook "$agy_root_input" "${noh[@]}" "${on_agy[@]}" ANTIGRAVITY_LS_ADDRESS="http://$agy_rpc" ANTIGRAVITY_CSRF_TOKEN=test-csrf bash "$skillhook"
+blocked agy "agy root from GetConversation"
+jq -e '.conversationId == "rpc-root" and .parentConversationId == ""' "$agy_cache/rpc-root.json" >/dev/null ||
+    fail "agy GetConversation did not cache the root"
+
+stop_agy_rpc
+hook_agy continue
+agy_passed "agy subagent cached by GetConversation works offline"
+rm "$agy_cache/$agy_cid.json" "$agy_cache/rpc-root.json"
+run_hook "$agy_root_input" "${noh[@]}" "${on_agy[@]}" ANTIGRAVITY_LS_ADDRESS="$agy_rpc" bash "$skillhook"
+blocked agy "agy root with unreachable GetConversation"
 
 # Escape hatches on agy (both /junkd:* and bare forms, plus /ahandoff, /compact, /clear) vs lookalikes
 for p in '/junkd:ctx-limit' '/junkd:ctx-limit off' '/junkd:handoff' '/junkd:handoff save' '/junkd:handon abc' \
