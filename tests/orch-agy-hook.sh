@@ -596,20 +596,28 @@ expect_allow "interactive gate allows disarm from the skill directory" \
     "$(ptu root-conv-1 run_command "$(jq -cn --arg c "'$root/plugins/junkd/skills/ahandoff/bin/ahandoff-ctl' disarm --session root-conv-1" '{CommandLine:$c}')")"
 expect_allow "interactive gate allows installed status with options" \
     "$(ptu root-conv-1 Bash "$(jq -cn --arg c "'$root/plugins/junkd/bin/ahandoff-ctl' --repo '$ws' status --json --session=root-conv-1" '{command:$c}')")"
-installed_plugins="$tmp/native plugins"
+installed_plugins="$tmp/extensions München"
 bash "$root/bin/agy-plugin.sh" --plugin junkd --out "$installed_plugins" >/dev/null
 installed_skills="$installed_plugins/junkd/skills"
 installed_ahandoff="$installed_skills/junkd:ahandoff"
 (
     hook="$installed_skills/junkd:orch/bin/orch-agy-hook"
     cd "$installed_plugins/junkd"
-    expect_allow "installed cockpit disarm uses the command working directory" \
-        "$(ptu root-conv-1 run_command "$(jq -cn --arg cwd "$installed_ahandoff" '{CommandLine:"./bin/ahandoff-ctl disarm",Cwd:$cwd}')")"
+    printf '{"handoff_threshold":300,"handoff_autoOn":true,"orch_guard":"always"}\n' > "$jd_data/settings.json"
+    installed_disarm=$(jq -cn --arg cwd "$installed_ahandoff" '{CommandLine:"./bin/ahandoff-ctl disarm",Cwd:$cwd}')
+    expect_allow "installed cockpit disarm uses the command working directory with orchGuard active" \
+        "$(ptu root-conv-1 run_command "$installed_disarm")"
+    installed_status=$(jq -cn --arg c "'$installed_skills/junkd:junkd/bin/ahandoff-ctl' status --json" '{command:$c}')
     expect_allow "installed junkd controller copy can report status" \
-        "$(ptu root-conv-1 Bash "$(jq -cn --arg c "'$installed_skills/junkd:junkd/bin/ahandoff-ctl' status --json" '{command:$c}')")"
+        "$(ptu root-conv-1 Bash "$installed_status")"
     expect_deny "installed cockpit start stays gated" "ahandoff:" \
         "$(ptu root-conv-1 run_command "$(jq -cn --arg cwd "$installed_ahandoff" '{CommandLine:"./bin/ahandoff-ctl start status",Cwd:$cwd}')")"
+    printf '{"handoff_threshold":301,"handoff_autoOn":true,"orch_guard":"always"}\n' > "$jd_data/settings.json"
+    # The standalone guard restricts executable paths to ASCII.
+    expect_deny "installed status follows orchGuard path rules below the handoff threshold" "Orchestrator mode" \
+        "$(ptu root-conv-1 Bash "$installed_status")"
 )
+printf '{"handoff_threshold":300,"handoff_autoOn":true}\n' > "$jd_data/settings.json"
 expect_deny "interactive gate blocks chained disarm" "ahandoff:" \
     "$(ptu root-conv-1 run_command '{"CommandLine":"ahandoff-ctl disarm && npm test"}')"
 expect_deny "interactive gate blocks start with status as an argument" "ahandoff:" \

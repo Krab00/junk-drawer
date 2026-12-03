@@ -1054,9 +1054,10 @@ def check_ahandoff_gate(
     app_dir: str,
     transcript_path: str,
     settings: Dict[str, Any],
-) -> Optional[str]:
+) -> Tuple[bool, Optional[str]]:
+    # A triggered gate can grant controller access through orchGuard.
     if not settings["handoff_enabled"]:
-        return None
+        return False, None
 
     fstate_path = find_factory_state_path(cwd)
     fstate = safe_read_json(fstate_path) if fstate_path else None
@@ -1071,7 +1072,7 @@ def check_ahandoff_gate(
         arm_override = read_session_arm_state(jd_data, conv_id)
         interactive_armed = settings["handoff_autoOn"] if arm_override is None else arm_override
         if not interactive_armed:
-            return None
+            return False, None
 
     # Resolve threshold in tokens
     thr_tokens: int
@@ -1101,24 +1102,26 @@ def check_ahandoff_gate(
         used_tokens = int((fstate or {}).get("used_tokens") or 0) if is_factory else 0
 
     if not ((is_factory and phase == "HANDOFF_DUE") or used_tokens >= thr_tokens):
-        return None
+        return False, None
 
     # Limit tools to saving the handoff and inspecting or disarming the gate.
     if tool_name in ("run_command", "Bash"):
         cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
-        if is_handoff_path_command(cmd) or is_ahandoff_ctl_escape_command(cmd, command_cwd):
-            return None
+        if is_ahandoff_ctl_escape_command(cmd, command_cwd):
+            return True, None
+        if is_handoff_path_command(cmd):
+            return False, None
 
     if tool_name in ("write_file", "edit_file", "Write", "Edit"):
         raw_p = str(tool_args.get("Path") or tool_args.get("TargetFile") or tool_args.get("file_path") or "")
         if is_valid_handoff_write(raw_p, cwd, repo, jd_data):
-            return None
+            return False, None
 
     used_k = used_tokens // 1000
     thr_k = thr_tokens // 1000
     limit = f"ahandoff: context limit reached ({used_k}k >= {thr_k}k tokens). "
     if not is_factory:
-        return (
+        return False, (
             limit
             + "Stop current work immediately: run handoff-path, write the handoff file to "
             "handoffs/<date>_<id>.md (or $JD_DATA/handoffs/<date>_<id>.md), and end the turn by showing "
@@ -1126,7 +1129,7 @@ def check_ahandoff_gate(
             'or continue unattended with /junkd:ahandoff start "/junkd:handon <id>". '
             "(Run /junkd:ahandoff disarm to override for this session.)"
         )
-    return (
+    return False, (
         limit
         + "Stop current work immediately: run handoff-path, write the handoff file to handoffs/<date>_<id>.md, "
         "and end the turn. All other tool calls are denied until the handoff is saved."
@@ -1533,7 +1536,7 @@ def handle_pre_tool_use(
     command_cwd = os.path.join(cwd, tool_cwd) if isinstance(tool_cwd, str) else cwd
 
     # 1. Mid-turn ahandoff 300k gate
-    handoff_deny = check_ahandoff_gate(
+    handoff_ctl_allowed, handoff_deny = check_ahandoff_gate(
         tool_name=tool_name,
         tool_args=tool_args,
         conv_id=conv_id,
@@ -1626,7 +1629,7 @@ def handle_pre_tool_use(
 
     if tool_name in ("run_command", "Bash"):
         cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
-        if is_ahandoff_ctl_escape_command(cmd, command_cwd) or check_run_command_allowed(cmd, cwd, repo, plugin_root):
+        if handoff_ctl_allowed or check_run_command_allowed(cmd, cwd, repo, plugin_root):
             return {"decision": "allow"}
         return {
             "decision": "deny",
