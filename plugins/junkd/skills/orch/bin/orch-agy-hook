@@ -186,13 +186,17 @@ def has_symlink_under(root: str, target: str) -> bool:
     return False
 
 
+def _open_nofollow(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW)
+
+
 def safe_read_json(path: str, root_check: Optional[str] = None) -> Optional[Dict[str, Any]]:
     try:
         if root_check and has_symlink_under(root_check, path):
             return None
         if os.path.islink(path) or not os.path.isfile(path):
             return None
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8", opener=_open_nofollow) as fh:
             data = json.load(fh)
         return data if isinstance(data, dict) else None
     except Exception:
@@ -270,7 +274,7 @@ def _as_int_clamped(val: Any, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, n))
 
 
-def load_settings(jd_data: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def load_settings(jd_data: str) -> Dict[str, Any]:
     settings_path = os.path.join(jd_data, "settings.json")
     raw = safe_read_json(settings_path, root_check=jd_data) or {}
 
@@ -314,7 +318,7 @@ def load_settings(jd_data: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         "orch_stall_minutes": _as_int_clamped(raw.get("orch_stall_minutes"), 15, 1, 120),
         "orch_dashboard_window_h": _as_int_clamped(raw.get("orch_dashboard_window_h"), 24, 1, 168),
     }
-    return eff, raw
+    return eff
 
 
 def call_conversation_service(method: str, payload: Dict[str, Any], timeout: float = 1.5) -> Optional[Dict[str, Any]]:
@@ -401,7 +405,7 @@ def find_factory_state_path(cwd: str) -> Optional[str]:
     while cur and cur not in visited:
         visited.add(cur)
         cand = os.path.join(cur, ".orch", "factory", "state.json")
-        if os.path.isfile(cand) and not os.path.islink(cand):
+        if os.path.isfile(cand) and not has_symlink_under(cur, cand):
             return cand
         if "/.worktrees/" in cur:
             cur = cur[: cur.rfind("/.worktrees/")]
@@ -994,6 +998,49 @@ def handle_pre_invocation(
     }
 
 
+def read_session_arm_state(jd_data: str, conv_id: str) -> Optional[bool]:
+    if not PLAIN_ID_RE.fullmatch(conv_id):
+        return None
+    path = os.path.join(jd_data, "handoff", "armed", f"{conv_id}.json")
+    armed = (safe_read_json(path, root_check=jd_data) or {}).get("armed")
+    return armed if isinstance(armed, bool) else None
+
+
+def is_ahandoff_ctl_escape_command(cmd_line: str, cwd: str) -> bool:
+    if SHELL_META_RE.search(cmd_line) or any(ch in cmd_line for ch in "*?[]{}"):
+        return False
+    try:
+        parts = shlex.split(cmd_line)
+    except ValueError:
+        return False
+    if not parts or DOTDOT_RE.search(parts[0]) or os.path.basename(parts[0]) != "ahandoff-ctl":
+        return False
+
+    exe = parts[0]
+    if "/" in exe:
+        # Both the skill executable and the installed bin symlink resolve here.
+        skill_ctl = pathlib.Path(__file__).resolve().parents[2] / "ahandoff" / "bin" / "ahandoff-ctl"
+        if os.path.realpath(os.path.join(cwd, exe)) != str(skill_ctl):
+            return False
+
+    # --repo is global. --session and --json belong to the subcommand.
+    subcommand = ""
+    args = iter(parts[1:])
+    for arg in args:
+        flag, equals, value = arg.partition("=")
+        if flag in ("--repo", "--session") and (flag == "--repo" or subcommand):
+            value = value if equals else next(args, "")
+            if not value or value.startswith("-"):
+                return False
+        elif arg == "--json" and subcommand == "status":
+            continue
+        elif not subcommand and arg in ("disarm", "status"):
+            subcommand = arg
+        else:
+            return False
+    return bool(subcommand)
+
+
 def check_ahandoff_gate(
     tool_name: str,
     tool_args: Dict[str, Any],
@@ -1017,8 +1064,11 @@ def check_ahandoff_gate(
     factory_active = phase in ("RUNNING", "HANDOFF_DUE") and bool(state_worker_id) and conv_id == state_worker_id
     is_factory = worker_env or factory_active
 
-    if not (is_factory or settings["handoff_autoOn"]):
-        return None
+    if not is_factory:
+        arm_override = read_session_arm_state(jd_data, conv_id)
+        interactive_armed = settings["handoff_autoOn"] if arm_override is None else arm_override
+        if not interactive_armed:
+            return None
 
     # Resolve threshold in tokens
     thr_tokens: int
@@ -1050,10 +1100,10 @@ def check_ahandoff_gate(
     if not ((is_factory and phase == "HANDOFF_DUE") or used_tokens >= thr_tokens):
         return None
 
-    # Gate triggered (>= threshold or HANDOFF_DUE): allow ONLY handoff-path and handoff markdown write/edit
+    # Limit tools to saving the handoff and inspecting or disarming the gate.
     if tool_name in ("run_command", "Bash"):
         cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
-        if is_handoff_path_command(cmd):
+        if is_handoff_path_command(cmd) or is_ahandoff_ctl_escape_command(cmd, cwd):
             return None
 
     if tool_name in ("write_file", "edit_file", "Write", "Edit"):
@@ -1063,9 +1113,19 @@ def check_ahandoff_gate(
 
     used_k = used_tokens // 1000
     thr_k = thr_tokens // 1000
+    limit = f"ahandoff: context limit reached ({used_k}k >= {thr_k}k tokens). "
+    if not is_factory:
+        return (
+            limit
+            + "Stop current work immediately: run handoff-path, write the handoff file to "
+            "handoffs/<date>_<id>.md (or $JD_DATA/handoffs/<date>_<id>.md), and end the turn by showing "
+            "the user both continuation commands: start a new agy session with /junkd:handon <id>, "
+            'or continue unattended with /junkd:ahandoff start "/junkd:handon <id>". '
+            "(Run /junkd:ahandoff disarm to override for this session.)"
+        )
     return (
-        f"ahandoff: context limit reached ({used_k}k >= {thr_k}k tokens). "
-        "Stop current work immediately: run handoff-path, write the handoff file to handoffs/<date>_<id>.md, "
+        limit
+        + "Stop current work immediately: run handoff-path, write the handoff file to handoffs/<date>_<id>.md, "
         "and end the turn. All other tool calls are denied until the handoff is saved."
     )
 
@@ -1917,7 +1977,7 @@ def main() -> int:
         script_real = pathlib.Path(__file__).resolve()
         app_dir = resolve_app_dir()
         jd_data = resolve_jd_data()
-        settings, _ = load_settings(jd_data)
+        settings = load_settings(jd_data)
 
         conv_id = str(data.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
         ws_paths = data.get("workspacePaths")
