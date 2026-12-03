@@ -251,9 +251,10 @@ assert "<th>Class</th>" in html and " · requires " in html, "missing English EG
 # T4 (AC6): interactive arming and factory telemetry have separate cards.
 handoff_panel = html.split('id="panel-handoff"', 1)[1].split("</section>", 1)[0]
 assert 'id="card-interactive-handoff"' in handoff_panel
-assert 'id="interactive-handoff-badge"' in handoff_panel
 assert handoff_panel.index("Interactive TUI Auto Handoff") < handoff_panel.index("Factory 24/7 Live Telemetry")
-ctx_card = html.split("Context Limit Guard", 1)[1].split("</p>", 1)[0]
+assert 'Run /junkd:handon &lt;id&gt; in a fresh session or /junkd:ahandoff start "/junkd:handon &lt;id&gt;" to continue with the factory.' in handoff_panel
+junkd_panel = html.split('id="panel-junkd"', 1)[1].split("</section>", 1)[0]
+ctx_card = junkd_panel.split("Context Limit Guard", 1)[1].split("</p>", 1)[0]
 assert "Checked on PreInvocation (before each user prompt) via ctx-limit-hook." in ctx_card
 assert "For mid-turn tool gating, arm Auto Handoff in Tab 2 or run /junkd:ahandoff arm." in ctx_card
 
