@@ -248,6 +248,15 @@ assert "Factory 24/7 Live Telemetry" in html, "missing Factory 24/7 Live Telemet
 assert "Draft tasks upfront with /junkd:task-draft &lt;id&gt; to review specs and freeze .orch/tasks/&lt;id&gt;.md before starting Factory 24/7, or turn on egm_enabled to draft undrafted tasks during orch. Note: egm_models requires egm_enabled = true." in html, "missing clarified EGM Task-Draft Settings intro text"
 assert "<th>Class</th>" in html and " · requires " in html, "missing English EGM table/requires labels"
 
+# T4 (AC6): interactive arming and factory telemetry have separate cards.
+handoff_panel = html.split('id="panel-handoff"', 1)[1].split("</section>", 1)[0]
+assert 'id="card-interactive-handoff"' in handoff_panel
+assert 'id="interactive-handoff-badge"' in handoff_panel
+assert handoff_panel.index("Interactive TUI Auto Handoff") < handoff_panel.index("Factory 24/7 Live Telemetry")
+ctx_card = html.split("Context Limit Guard", 1)[1].split("</p>", 1)[0]
+assert "Checked on PreInvocation (before each user prompt) via ctx-limit-hook." in ctx_card
+assert "For mid-turn tool gating, arm Auto Handoff in Tab 2 or run /junkd:ahandoff arm." in ctx_card
+
 # B. GET /api/state & schema
 st, state_raw, _ = req("/api/state")
 assert st == 200, state_raw
@@ -260,6 +269,8 @@ assert state["settings"]["core_output_style"] == "off"
 assert state["settings"]["handoff_threshold"] == 300
 assert len(state["schema"]) == 47, f"expected 47 schema entries, got {len(state['schema'])}"
 by_key = {row["key"]: row for row in state["schema"]}
+assert by_key["handoff_enabled"]["title"] == "Auto handoff: master enable"
+assert by_key["handoff_autoOn"]["title"] == "Auto handoff: arm interactive TUI at session start"
 assert by_key["egm_enabled"]["title"] == "EGM task drafting", by_key["egm_enabled"]
 assert by_key["egm_models"]["title"] == "EGM model comprehension loop", by_key["egm_models"]
 assert by_key["egm_models"]["description"] == "Requires egm_enabled = true (on) — probe the lowest class of models in models.json for comprehension before writing task files.", by_key["egm_models"]
