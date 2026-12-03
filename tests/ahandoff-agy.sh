@@ -9,6 +9,7 @@
 #   6. Transition 4a & 4b: Stall process-group kill -> 3 retries -> CIRCUIT_OPEN, plus retry_count reset on recovery
 #   7. Detached cockpit lifecycle: ahandoff-ctl start, status (--json), threshold, pause, resume, logs, stop/off
 #   8. Strict symlink rejection on .orch, .orch/factory, state.json, inbox.json, runner.pid, factory.log
+#   9. Interactive arming outside Git: CLI and status, state overrides, security, and pruning
 # Bash 3.2 / BSD portable.
 set -euo pipefail
 
@@ -673,4 +674,75 @@ done
 [ "$(cat "$victim")" = "SAFE_CONTENT" ] || fail "symlink target victim file was modified!"
 ok
 
-echo "ahandoff-agy tests passed ($pass_n/13 checks)"
+# ---------------------------------------------------------------- 9. Interactive Arming Outside Git
+(
+    cd "$tmp"
+    export GIT_CEILING_DIRECTORIES="${tmp%/*}"
+    export JD_DATA="$tmp/interactive-data" ANTIGRAVITY_CONVERSATION_ID="sess-1"
+    armed="$JD_DATA/handoff/armed"
+    umask 022
+    "$root_ctl" arm | rg -qxF 'ahandoff: armed interactive session sess-1 (threshold 300k)' ||
+        fail "interactive arm failed outside Git"
+    [ -f "$armed/sess-1.json" ] || fail "interactive arm state missing"
+    jq -e '.armed == true and (.updated_at | type == "string")' "$armed/sess-1.json" >/dev/null ||
+        fail "interactive arm state invalid"
+    python3 - "$armed" <<'PY_CHECK_MODES' || fail "interactive arm permissions are not private"
+import pathlib
+import stat
+import sys
+armed = pathlib.Path(sys.argv[1])
+for directory in (armed, armed.parent, armed.parent.parent):
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700, directory
+assert stat.S_IMODE((armed / "sess-1.json").stat().st_mode) == 0o600
+PY_CHECK_MODES
+    status_json=$("$root_ctl" status --json --session sess-1)
+    jq -e '.interactive == {handoff_enabled:true,handoff_autoOn:false,session_id:"sess-1",
+        session_armed:true,effective_armed:true,threshold:300000}' <<<"$status_json" >/dev/null ||
+        fail "interactive status --json incorrect: $status_json"
+    "$root_ctl" status | rg -qxF 'interactive: armed=yes (enabled=on, autoOn=off, threshold=300k, session=sess-1)' ||
+        fail "interactive text status missing"
+
+    printf '{"handoff_autoOn":true,"handoff_staleDays":1,"handoff_threshold":250000}
+' > "$JD_DATA/settings.json"
+    cp "$armed/sess-1.json" "$armed/stale.json"
+    touch -t 200001010000 "$armed/stale.json"
+    ln -s "$victim" "$armed/symlink-kept.json"
+    "$root_ctl" disarm --session sess-1 >/dev/null
+    [ ! -e "$armed/stale.json" ] && [ -L "$armed/symlink-kept.json" ] ||
+        fail "interactive pruning did not remove only stale regular files"
+    jq -e '.armed == false' "$armed/sess-1.json" >/dev/null || fail "interactive disarm override missing"
+    "$root_ctl" status --json |
+        jq -e '.interactive | .handoff_autoOn and .session_armed == false and .effective_armed == false and .threshold == 250000' >/dev/null ||
+        fail "interactive override or raw threshold missing from status"
+
+    printf '{"handoff_autoOn":false,"handoff_enabled":false}
+' > "$JD_DATA/settings.json"
+    exit_code=0
+    "$root_ctl" arm >/dev/null 2>&1 || exit_code=$?
+    [ "$exit_code" -eq 1 ] || fail "interactive arm when disabled returned $exit_code, expected 1"
+    jq -e '.armed == false' "$armed/sess-1.json" >/dev/null || fail "disabled arm changed state"
+    "$root_ctl" disarm >/dev/null
+    [ ! -e "$armed/sess-1.json" ] || fail "interactive disarm left state with autoOn off"
+
+    printf '{}
+' > "$JD_DATA/settings.json"
+    exit_code=0
+    "$root_ctl" arm --session '../escaped' >/dev/null 2>&1 || exit_code=$?
+    [ "$exit_code" -eq 2 ] || fail "interactive arm accepted an invalid ID"
+    exit_code=0
+    ANTIGRAVITY_CONVERSATION_ID='' "$root_ctl" disarm >/dev/null 2>&1 || exit_code=$?
+    [ "$exit_code" -eq 2 ] || fail "interactive disarm accepted a missing ID"
+    exit_code=0
+    "$root_ctl" arm --session symlink-kept >/dev/null 2>&1 || exit_code=$?
+    [ "$exit_code" -eq 2 ] && [ -L "$armed/symlink-kept.json" ] ||
+        fail "interactive arm accepted or replaced a symlink"
+    [ "$(cat "$victim")" = "SAFE_CONTENT" ] || fail "interactive arm changed the symlink target"
+    mv "$armed" "$armed.saved"
+    ln -s "$armed.saved" "$armed"
+    exit_code=0
+    "$root_ctl" disarm --session clean-id >/dev/null 2>&1 || exit_code=$?
+    [ "$exit_code" -eq 2 ] || fail "interactive disarm accepted a symlinked directory"
+)
+ok
+
+echo "ahandoff-agy tests passed ($pass_n/14 checks)"
