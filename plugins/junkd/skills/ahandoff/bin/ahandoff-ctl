@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""CLI cockpit controller for the Antigravity CLI (agy) 24/7 ahandoff factory.
+"""Manage interactive arming and the Antigravity CLI (agy) 24/7 handoff factory.
 
 Subcommands:
   start [prompt] [--threshold ...] [--foreground]
-  status [--json]
+  status [--json] [--session <id>]
+  arm | disarm [--session <id>]
   answer "<text>"
   pause
   resume [prompt]
@@ -16,6 +17,7 @@ Python 3 standard library only.
 """
 
 import argparse
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -25,19 +27,21 @@ import pathlib
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 
+SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 TOKEN_SUFFIX_RE = re.compile(r"^(\d+)([kKmM]?)$")
 
 
 class SymlinkSecurityError(RuntimeError):
-    """Raised when any path in .orch/factory is a symlink."""
+    """Raised when a handoff state path fails a symlink or file-type check."""
 
 
 def die(msg: str, code: int = 1) -> "NoReturn":  # type: ignore[name-defined]
@@ -260,30 +264,61 @@ def normalize_threshold_tokens(raw: str) -> int:
     return base
 
 
-def default_state_snapshot() -> Dict[str, Any]:
-    jd_data = resolve_jd_data()
-    thr = 300000
-    stall_m = 15
-    q_m = 10
-    retries = 3
-    if jd_data and not os.path.islink(jd_data):
-        sp = os.path.join(jd_data, "settings.json")
-        if os.path.isfile(sp) and not os.path.islink(sp):
-            try:
-                with open(sp, "r", encoding="utf-8") as fh:
-                    cfg = json.load(fh)
-                if isinstance(cfg, dict):
-                    raw_t = cfg.get("handoff_threshold")
-                    if isinstance(raw_t, int) and not isinstance(raw_t, bool) and raw_t > 0:
-                        thr = raw_t * 10000 if raw_t <= 100 else raw_t * 1000
-                    if isinstance(cfg.get("handoff_stall_minutes"), int):
-                        stall_m = cfg["handoff_stall_minutes"]
-                    if isinstance(cfg.get("handoff_question_timeout"), int):
-                        q_m = cfg["handoff_question_timeout"]
-                    if isinstance(cfg.get("handoff_circuit_retries"), int):
-                        retries = cfg["handoff_circuit_retries"]
-            except Exception:
-                pass
+def read_regular_json(dir_fd: int, name: str) -> Any:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        if stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return json.load(fh)
+    return None
+
+
+def read_handoff_settings(jd_data: str) -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {}
+    try:
+        fd = os.open(os.path.abspath(jd_data), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            raw = read_regular_json(fd, "settings.json")
+            if isinstance(raw, dict):
+                cfg = raw
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        pass
+
+    for key, default in (("handoff_enabled", True), ("handoff_autoOn", False)):
+        value = str(cfg.get(key)).strip().lower()
+        if value in ("true", "on", "1"):
+            cfg[key] = True
+        elif value in ("false", "off", "0"):
+            cfg[key] = False
+        else:
+            cfg[key] = default
+
+    threshold = cfg.get("handoff_threshold")
+    try:
+        threshold = 300 if isinstance(threshold, bool) else int(threshold)
+    except (TypeError, ValueError, OverflowError):
+        threshold = 300
+    threshold = max(1, threshold)
+    if threshold <= 100:
+        threshold *= 10000
+    elif threshold <= 10000:
+        threshold *= 1000
+    cfg["handoff_threshold"] = threshold
+
+    stale_days = cfg.get("handoff_staleDays")
+    if type(stale_days) is not int or stale_days < 1:
+        cfg["handoff_staleDays"] = 30
+    return cfg
+
+
+def default_state_snapshot(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    cfg = read_handoff_settings(resolve_jd_data()) if settings is None else settings
+
+    def int_setting(key: str, default: int) -> int:
+        value = cfg.get(key)
+        return value if isinstance(value, int) else default
+
     return {
         "phase": "IDLE",
         "prompt": "",
@@ -291,14 +326,14 @@ def default_state_snapshot() -> Dict[str, Any]:
         "worker_pid": 0,
         "supervisor_pid": 0,
         "used_tokens": 0,
-        "threshold": thr,
+        "threshold": cfg["handoff_threshold"],
         "handoff_count": 0,
         "last_handoff_id": "",
         "last_handoff_path": "",
         "retry_count": 0,
-        "circuit_retries": retries,
-        "stall_minutes": stall_m,
-        "question_timeout_minutes": q_m,
+        "circuit_retries": int_setting("handoff_circuit_retries", 3),
+        "stall_minutes": int_setting("handoff_stall_minutes", 15),
+        "question_timeout_minutes": int_setting("handoff_question_timeout", 10),
         "resume_at": "",
         "question": None,
         "question_asked_at": "",
@@ -398,13 +433,142 @@ def cmd_start(repo_root: str, argv: List[str]) -> int:
     return 0
 
 
+@contextmanager
+def open_armed_dir(jd_data: str, create: bool = False) -> Iterator[int]:
+    """Anchor state operations to directory handles so renames cannot redirect them."""
+    root = os.path.abspath(jd_data)
+    if create:
+        os.makedirs(os.path.dirname(root), exist_ok=True)
+    with ExitStack() as stack:
+        parent_fd = None
+        for part in (root, "handoff", "armed"):
+            if create:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+            try:
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SymlinkSecurityError(f"refusing symlink or non-directory in armed state path: {part}") from exc
+                raise
+            stack.callback(os.close, fd)
+            parent_fd = fd
+        yield fd
+
+
+def check_arm_file(armed_fd: int, name: str) -> None:
+    try:
+        mode = os.stat(name, dir_fd=armed_fd, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(mode):
+        raise SymlinkSecurityError(f"refusing symlink or non-regular arm file: {name}")
+
+
+def write_arm_file(armed_fd: int, name: str, armed: bool) -> None:
+    tmp = f".{uuid.uuid4().hex}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=armed_fd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"armed": armed, "updated_at": utc_now_iso()}, fh)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        check_arm_file(armed_fd, name)
+        os.replace(tmp, name, src_dir_fd=armed_fd, dst_dir_fd=armed_fd)
+    finally:
+        try:
+            os.unlink(tmp, dir_fd=armed_fd)
+        except FileNotFoundError:
+            pass
+
+
+def prune_stale_arm_files(armed_fd: int, stale_days: int, current: str) -> None:
+    cutoff = time.time_ns() - stale_days * 86400 * 10**9
+    with os.scandir(armed_fd) as entries:
+        for entry in entries:
+            if entry.name == current or not entry.name.endswith(".json"):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_mtime_ns < cutoff:
+                    os.unlink(entry.name, dir_fd=armed_fd)
+            except OSError:
+                pass
+
+
+def read_session_armed(jd_data: str, session_id: str) -> Optional[bool]:
+    try:
+        with open_armed_dir(jd_data) as armed_fd:
+            data = read_regular_json(armed_fd, f"{session_id}.json")
+            if isinstance(data, dict) and isinstance(data.get("armed"), bool):
+                return data["armed"]
+    except (OSError, ValueError, SymlinkSecurityError):
+        pass
+    return None
+
+
+def cmd_set_armed(subcmd: str, argv: List[str]) -> int:
+    p = argparse.ArgumentParser(prog=f"ahandoff-ctl {subcmd}")
+    p.add_argument("--session", default=os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+    args = p.parse_args(argv)
+    session_id = args.session
+    if not SESSION_ID_RE.fullmatch(session_id):
+        p.error("provide a valid session ID via --session or ANTIGRAVITY_CONVERSATION_ID")
+
+    jd_data = resolve_jd_data()
+    settings = read_handoff_settings(jd_data)
+    armed = subcmd == "arm"
+    if armed and not settings["handoff_enabled"]:
+        die("auto handoff is disabled (handoff_enabled=false)")
+
+    name = f"{session_id}.json"
+    write_override = armed or settings["handoff_autoOn"]
+    try:
+        with open_armed_dir(jd_data, create=write_override) as armed_fd:
+            # Serialize pruning with state changes from other controller processes.
+            fcntl.flock(armed_fd, fcntl.LOCK_EX)
+            check_arm_file(armed_fd, name)
+            if write_override:
+                write_arm_file(armed_fd, name, armed)
+            else:
+                try:
+                    os.unlink(name, dir_fd=armed_fd)
+                except FileNotFoundError:
+                    pass
+            prune_stale_arm_files(armed_fd, settings["handoff_staleDays"], name)
+    except FileNotFoundError as exc:
+        if write_override:
+            die(str(exc))
+    except OSError as exc:
+        die(str(exc))
+
+    if armed:
+        print(f"ahandoff: armed interactive session {session_id} (threshold {fmt_k(settings['handoff_threshold'])})")
+    else:
+        print(f"ahandoff: disarmed interactive session {session_id}")
+    return 0
+
+
 def cmd_status(repo_root: str, argv: List[str]) -> int:
     p = argparse.ArgumentParser(prog="ahandoff-ctl status")
     p.add_argument("--json", dest="as_json", action="store_true")
+    p.add_argument("--session", default=os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
     args = p.parse_args(argv)
 
+    jd_data = resolve_jd_data()
+    settings = read_handoff_settings(jd_data)
+    session_id = args.session if SESSION_ID_RE.fullmatch(args.session) else None
+    session_armed = read_session_armed(jd_data, session_id) if session_id else None
+    enabled = settings["handoff_enabled"]
+    auto_on = settings["handoff_autoOn"]
+    effective = enabled and (auto_on if session_armed is None else session_armed)
+    threshold = settings["handoff_threshold"]
+
     factory_dir = check_factory_no_symlinks(repo_root)
-    base = default_state_snapshot()
+    base = default_state_snapshot(settings)
     stored = read_factory_json(repo_root, "state.json", {})
     if isinstance(stored, dict):
         base.update(stored)
@@ -421,6 +585,14 @@ def cmd_status(repo_root: str, argv: List[str]) -> int:
         out["supervisor_alive"] = alive
         out["pending_inbox"] = inbox_len
         out["log_path"] = log_path
+        out["interactive"] = {
+            "handoff_enabled": enabled,
+            "handoff_autoOn": auto_on,
+            "session_id": session_id,
+            "session_armed": session_armed,
+            "effective_armed": effective,
+            "threshold": threshold,
+        }
         sys.stdout.write(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
         return 0
 
@@ -448,6 +620,11 @@ def cmd_status(repo_root: str, argv: List[str]) -> int:
     if base.get("last_message"):
         lines.append(f"last_message: {base['last_message']}")
     lines.append(f"log: {log_path}")
+    lines.append(
+        f"interactive: armed={'yes' if effective else 'no'} "
+        f"(enabled={'on' if enabled else 'off'}, autoOn={'on' if auto_on else 'off'}, "
+        f"threshold={fmt_k(threshold)}, session={session_id or 'none'})"
+    )
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
 
@@ -715,7 +892,9 @@ def print_help() -> None:
 
 Subcommands:
   start [prompt] [--threshold <val>] [--foreground]   Start detached 24/7 factory supervisor
-  status [--json]                                     Show factory state, tokens, worker ID, and log path
+  status [--json] [--session <id>]                    Show factory state and interactive arming
+  arm [--session <id>]                               Arm an interactive Antigravity session
+  disarm [--session <id>]                            Disarm an interactive Antigravity session
   answer "<text>"                                     Answer a pending worker question (WAITING_HUMAN)
   pause                                               Pause active factory supervisor
   resume [prompt]                                     Resume paused or stopped factory session
@@ -745,8 +924,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if subcmd == "web":
         return cmd_web(sub_argv, repo_arg)
 
-    repo_root = find_repo_root(repo_arg)
     try:
+        if subcmd in ("arm", "disarm"):
+            return cmd_set_armed(subcmd, sub_argv)
+        repo_root = find_repo_root(repo_arg)
         if subcmd == "start":
             return cmd_start(repo_root, sub_argv)
         if subcmd == "status":
@@ -766,7 +947,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except SymlinkSecurityError as exc:
         die(str(exc), 2)
 
-    die(f"unknown subcommand {subcmd!r} (expected start, status, answer, pause, resume, stop, off, threshold, logs, or web)", 2)
+    die(f"unknown subcommand {subcmd!r} (expected start, status, arm, disarm, answer, pause, resume, stop, off, threshold, logs, or web)", 2)
 
 
 if __name__ == "__main__":

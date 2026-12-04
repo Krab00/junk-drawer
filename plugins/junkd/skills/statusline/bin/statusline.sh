@@ -68,17 +68,32 @@ fi
 # ── Segment switches ──────────────────────────────────────────────────────────
 show_ctx=on show_branch=on show_worktree=on show_model=on show_effort=on show_limits=on
 if [ "$is_agy" -eq 1 ]; then
+    handoff_enabled=on handoff_autoOn=off handoff_segment=on handoff_thr_k=300
+    thr_to_k='def thr_to_k($max_k):
+      if . <= 100 then . * 10 elif . <= $max_k then . else (. / 1000 | floor) end;'
     agy_data_dir="${JD_DATA:-${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer}"
     agy_data_dir="${agy_data_dir%/}"
     [ -n "$agy_data_dir" ] || agy_data_dir="/"
     agy_settings_file="$agy_data_dir/settings.json"
     if command -v jq >/dev/null 2>&1 && [ ! -L "$agy_data_dir" ] && [ ! -L "$agy_settings_file" ] && [ -f "$agy_settings_file" ]; then
-        switches=$(jq -r 'if type == "object" then
-            [.statusline_ctx, .statusline_branch, .statusline_worktree, .statusline_model, .statusline_effort, .statusline_limits]
-            | map(if . == null or . == true or . == 1 or ((type == "string") and (ascii_downcase | . == "true" or . == "on" or . == "1")) then "on" else "off" end)
+        switches=$(jq -r "$thr_to_k"'
+          def segment_switch:
+            if . == null or . == true or . == 1 or ((type == "string") and (ascii_downcase | . == "true" or . == "on" or . == "1")) then "on" else "off" end;
+          def handoff_switch($default):
+            (if type == "string" then ascii_downcase | gsub("^\\s+|\\s+$"; "") else . end)
+            | if . == true or . == 1 or . == "true" or . == "on" or . == "1" then "on"
+              elif . == false or . == 0 or . == "false" or . == "off" or . == "0" then "off"
+              else $default end;
+          if type == "object" then
+            ([.statusline_ctx, .statusline_branch, .statusline_worktree, .statusline_model, .statusline_effort, .statusline_limits]
+              | map(segment_switch))
+            + [(.handoff_enabled | handoff_switch("on")), (.handoff_segment | handoff_switch("on")),
+               (.handoff_autoOn | handoff_switch("off")),
+               (.handoff_threshold | (tonumber? // 300) | if . > 0 then thr_to_k(10000) else 300 end)]
             | join(" ")
           else empty end' "$agy_settings_file" 2>/dev/null) || switches=""
-        [ -z "$switches" ] || read -r show_ctx show_branch show_worktree show_model show_effort show_limits <<<"$switches"
+        [ -z "$switches" ] || read -r show_ctx show_branch show_worktree show_model show_effort show_limits \
+            handoff_enabled handoff_segment handoff_autoOn handoff_thr_k <<<"$switches"
     fi
 elif command -v jq >/dev/null 2>&1 && [ -f "$settings_file" ]; then
     jd_warn "$settings_file" "$config_key"
@@ -167,8 +182,16 @@ elif [ -n "$used_pct" ]; then
 fi
 
 # ── Git branch ────────────────────────────────────────────────────────────────
-cwd=$(echo "$input" | jq -r '.workspace.current_dir // .cwd // .workspace_paths[0] // empty' 2>/dev/null) || cwd=""
+workspace=$(printf '%s' "$input" | jq -r '
+    (.workspace.current_dir // .cwd // .workspace_paths[0] // "") as $cwd
+    | (.conversation_id // .conversationId // .session_id // "") as $session
+    | $cwd + "\u001f" + ($session | if type == "string" and test("^[A-Za-z0-9_-]*$") then . else "/" end)
+' 2>/dev/null) || workspace=""
+cwd=${workspace%$'\037'*}
+conv_id=${workspace##*$'\037'}
+conv_id=${conv_id:-${ANTIGRAVITY_CONVERSATION_ID:-}}
 
+repo_root=""
 git_segment=""
 worktree_segment=""
 if [ -n "$cwd" ]; then
@@ -186,8 +209,11 @@ if [ -n "$cwd" ]; then
     # ponytail: skip in the main worktree — it'd just repeat the repo folder name.
     git_dir=$(git -C "$cwd" rev-parse --git-dir 2>/dev/null)
     common_dir=$(git -C "$cwd" rev-parse --git-common-dir 2>/dev/null)
+    if [ -n "$git_dir" ] && { [ "$is_agy" -eq 1 ] || [ "$git_dir" != "$common_dir" ]; }; then
+        repo_root=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)
+    fi
     if [ -n "$git_dir" ] && [ "$git_dir" != "$common_dir" ]; then
-        worktree_segment="⑂$(basename "$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)")"
+        worktree_segment="⑂$(basename "$repo_root")"
     fi
 fi
 if [ -z "$git_segment" ]; then
@@ -311,6 +337,47 @@ elif [ -n "$rl_pool" ]; then
     limits_segment="${C_SEP}quota:${RST}$(pct_color "$rl_pool")$(LC_NUMERIC=C printf '%.0f' "$rl_pool")%${RST}"
 fi
 
+# ── Auto handoff (Antigravity CLI) ─────────────────────────────────────────────
+handoff_seg=""
+if [ "$is_agy" -eq 1 ] && [ "$handoff_enabled" = on ] && [ "$handoff_segment" = on ]; then
+    factory_file=/dev/null
+    orch_dir="${repo_root:-$cwd}/.orch"
+    state_file="$orch_dir/factory/state.json"
+    if [ -n "$cwd" ] && [ ! -L "$orch_dir" ] && [ ! -L "$orch_dir/factory" ] &&
+        [ ! -L "$state_file" ] && [ -f "$state_file" ]; then
+        factory_file=$state_file
+    fi
+
+    arm_file=/dev/null
+    arm_dir="$agy_data_dir/handoff/armed"
+    if [[ "$conv_id" =~ ^[A-Za-z0-9_-]+$ ]] && [ ! -L "$agy_data_dir" ] &&
+        [ ! -L "$agy_data_dir/handoff" ] && [ ! -L "$arm_dir" ] &&
+        [ ! -L "$arm_dir/$conv_id.json" ] && [ -f "$arm_dir/$conv_id.json" ]; then
+        arm_file="$arm_dir/$conv_id.json"
+    fi
+
+    handoff_color=$C_CTX
+    factory_phase=""
+    armed=$handoff_autoOn
+    if [ "$factory_file" != /dev/null ] || [ "$arm_file" != /dev/null ]; then
+        state=$(jq -rn --rawfile factory "$factory_file" --rawfile arm "$arm_file" \
+            --arg armed "$armed" --arg threshold "$handoff_thr_k" "$thr_to_k"'
+            def record: (try fromjson catch null) | objects // {};
+            ($factory | record) as $f
+            | ($arm | record | .armed) as $a
+            | [($f.phase | if IN("RUNNING", "HANDOFF_DUE", "ROTATING", "WAITING_QUOTA", "WAITING_HUMAN", "PAUSED", "RECOVERING") then . else "" end),
+               ($f.threshold | if type == "number" and . > 0 then thr_to_k(1000) else $threshold end),
+               (if $a == true then "on" elif $a == false then "off" else $armed end)]
+            | join("|")' 2>/dev/null) && IFS='|' read -r factory_phase factory_thr_k armed <<<"$state"
+    fi
+    if [ -n "$factory_phase" ]; then
+        handoff_seg="🪃 factory:$factory_phase ${factory_thr_k}k"
+        [ "$factory_phase" = RUNNING ] || handoff_color=$C_EFFORT
+    elif [ "$armed" = on ]; then
+        handoff_seg="🪃 ${handoff_thr_k}k"
+    fi
+fi
+
 # ── Assemble ──────────────────────────────────────────────────────────────────
 parts=()
 [ "$show_ctx" = on ]      && [ -n "$ctx_segment" ]      && parts+=("${C_CTX}${ctx_segment}${RST}")
@@ -319,6 +386,7 @@ parts=()
 [ "$show_model" = on ]    && [ -n "$model"       ]      && parts+=("${C_MODEL}${model}${RST}")
 [ "$show_effort" = on ]   && [ -n "$effort_segment" ]   && parts+=("${C_EFFORT}${effort_segment}${RST}")
 [ "$show_limits" = on ]   && [ -n "$limits_segment" ]   && parts+=("${limits_segment}")
+[ -n "$handoff_seg" ] && parts+=("${handoff_color}${handoff_seg}${RST}")
 
 sep="${C_SEP} │ ${RST}"
 out=""

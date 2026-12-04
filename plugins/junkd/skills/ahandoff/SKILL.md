@@ -1,7 +1,7 @@
 ---
 name: ahandoff
-description: Arm and control the 24/7 auto handoff loop (context-threshold rotation via handoff and handon, 5h rate-limit sleep and resume, question handling, and stall recovery): detached supervisor cockpit on Antigravity CLI (agy) and hooks module pane on Claude Code.
-argument-hint: "[start [prompt] | status | answer <text> | pause | resume | stop | off | threshold <tokens> | logs | web | panel]"
+description: Arm or disarm the Antigravity CLI interactive TUI gate and control the 24/7 auto handoff loop (context-threshold rotation via handoff and handon, 5h rate-limit sleep and resume, question handling, and stall recovery): detached supervisor cockpit on Antigravity CLI (agy) and hooks module pane on Claude Code.
+argument-hint: "[arm | disarm | start [prompt] | status | answer <text> | pause | resume | stop | off | threshold <tokens> | logs | web | panel]"
 ---
 
 # Auto handoff
@@ -16,16 +16,18 @@ Choose the behavior for the host running this skill:
 
 ## Antigravity CLI
 
-On Antigravity CLI (`agy`), your interactive TUI stays a lightweight **Cockpit** while the detached supervisor (`./bin/ahandoff-run`, controlled via `./bin/ahandoff-ctl` from this skill directory) drives headless `agy -p --mode auto --output-format stream-json` workers in the background across terminal closures:
+- **Interactive TUI gate.** On Antigravity CLI (`agy`), `ctx-limit-hook` runs on `PreInvocation` before each user prompt. Auto Handoff gates tools mid-turn at the context threshold via `PreToolUse`. With master enable (`handoff_enabled`) on, `handoff_autoOn` arms each interactive session at start. Use `/junkd:ahandoff arm` or `/junkd:ahandoff disarm` for the current session.
+- **24/7 detached factory.** The supervisor (`./bin/ahandoff-run`, controlled via `./bin/ahandoff-ctl`) drives headless `agy -p --mode auto --output-format stream-json` workers across terminal closures. Use `start`, `pause`, `resume`, and `stop` to control the factory.
 
 - **No argument (`/junkd:ahandoff`) — Arrow-key Cockpit menu:**
-  1. Run `./bin/ahandoff-ctl status --json` from this skill directory to inspect the current `phase`, `used_tokens`, `threshold`, `worker_conversation_id`, and any pending `question`.
-  2. Call `ask_question` with concise options matched to the live state (for example: `(Recommended) Show factory status & recent logs`, `Start 24/7 factory (/junkd:orch all)`, `Answer pending worker question` when `phase` is `WAITING_HUMAN`, `Pause factory` or `Resume factory`, `Stop factory`, `Change context threshold`, `Open web panel`).
+  1. Run `./bin/ahandoff-ctl status --json` from this skill directory to inspect `interactive.effective_armed` and the current factory `phase`, `used_tokens`, `threshold`, `worker_conversation_id`, and any pending `question`.
+  2. Call `ask_question` with concise options matched to the live state (for example: `(Recommended) Show factory status & recent logs`, `Arm interactive session` or `Disarm interactive session`, `Start 24/7 factory (/junkd:orch all)`, `Answer pending worker question` when `phase` is `WAITING_HUMAN`, `Pause factory` or `Resume factory`, `Stop factory`, `Change context threshold`, `Open web panel`).
   3. Run the corresponding `./bin/ahandoff-ctl` subcommand and report the result concisely.
 
 - **Direct subcommands (run from this skill directory):**
+  - `./bin/ahandoff-ctl arm` / `./bin/ahandoff-ctl disarm` (optional `--session <id>`): arm or disarm the current interactive TUI session's mid-turn gate.
   - `./bin/ahandoff-ctl start "<prompt>"` (for example `/junkd:ahandoff start "/junkd:orch all"` or `/junkd:ahandoff /junkd:orch all` — treat a bare prompt that is not a subcommand keyword as `start "<prompt>"`): launches `./bin/ahandoff-run --daemon` detached with `setsid` and clean environment (`ANTIGRAVITY_*` session variables scrubbed, `JUNKD_FACTORY_WORKER=1` set). Note: when sandboxed execution prevents spawning detached background `agy` workers with network access, run the `start` or `resume` command outside the sandbox (`BypassSandbox: true`).
-  - `./bin/ahandoff-ctl status` (or `--json`): prints `phase`, supervisor liveness, `worker_conversation_id`, `used_tokens / threshold`, `handoff_count`, `resume_at`, any pending `question`, and log path.
+  - `./bin/ahandoff-ctl status` (or `--json`): prints the interactive arming state, factory `phase`, supervisor liveness, `worker_conversation_id`, `used_tokens / threshold`, `handoff_count`, `resume_at`, any pending `question`, and log path.
   - `./bin/ahandoff-ctl answer "<text>"`: queues an answer in `.orch/factory/inbox.json` when `phase` is `WAITING_HUMAN` so the worker resumes immediately; if unanswered past `question_timeout_minutes` (default 10m in unattended night mode), the supervisor instructs the worker to mark the task `blocked` with that question and advance to the next ready task.
   - `./bin/ahandoff-ctl pause` / `./bin/ahandoff-ctl resume`: pauses the active worker cleanly or resumes from `PAUSED` / `STOPPED`.
   - `./bin/ahandoff-ctl stop` (alias `off`): stops the supervisor and active worker cleanly and removes `.orch/factory/runner.pid`.
