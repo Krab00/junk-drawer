@@ -68,6 +68,7 @@ COORDINATION_TOOLS = frozenset(
     {
         "update_steps",
         "ask_question",
+        "define_subagent",
         "manage_subagents",
         "manage_task",
         "ListAgents",
@@ -1003,7 +1004,6 @@ def check_ahandoff_gate(
     app_dir: str,
     transcript_path: str,
     settings: Dict[str, Any],
-    raw_settings: Dict[str, Any],
 ) -> Optional[str]:
     if not settings["handoff_enabled"]:
         return None
@@ -1012,20 +1012,17 @@ def check_ahandoff_gate(
     fstate = safe_read_json(fstate_path) if fstate_path else None
     phase = str((fstate or {}).get("phase") or (fstate or {}).get("state") or "").strip().upper()
 
-    factory_active = phase in ("RUNNING", "HANDOFF_DUE")
     worker_env = os.environ.get("JUNKD_FACTORY_WORKER") == "1"
-    explicit_handoff_cfg = (
-        settings["handoff_autoOn"]
-        or raw_settings.get("handoff_enabled") is True
-        or "handoff_threshold" in raw_settings
-    )
+    state_worker_id = str((fstate or {}).get("worker_conversation_id") or "").strip()
+    factory_active = phase in ("RUNNING", "HANDOFF_DUE") and bool(state_worker_id) and conv_id == state_worker_id
+    is_factory = worker_env or factory_active
 
-    if not (factory_active or worker_env or explicit_handoff_cfg):
+    if not (is_factory or settings["handoff_autoOn"]):
         return None
 
     # Resolve threshold in tokens
     thr_tokens: int
-    raw_state_thr = (fstate or {}).get("threshold")
+    raw_state_thr = (fstate or {}).get("threshold") if is_factory else None
     if isinstance(raw_state_thr, (int, float)) and not isinstance(raw_state_thr, bool) and raw_state_thr > 0:
         st_n = int(raw_state_thr)
         if st_n <= 100:
@@ -1045,9 +1042,12 @@ def check_ahandoff_gate(
 
     tp = transcript_path_for(conv_id, given_path=transcript_path, app_dir=app_dir)
     tsum = parse_transcript_summary(tp)
-    used_tokens = int(tsum["used_tokens"]) if tsum["has_usage"] else int((fstate or {}).get("used_tokens") or 0)
+    if tsum["has_usage"]:
+        used_tokens = int(tsum["used_tokens"])
+    else:
+        used_tokens = int((fstate or {}).get("used_tokens") or 0) if is_factory else 0
 
-    if phase != "HANDOFF_DUE" and used_tokens < thr_tokens:
+    if not ((is_factory and phase == "HANDOFF_DUE") or used_tokens >= thr_tokens):
         return None
 
     # Gate triggered (>= threshold or HANDOFF_DUE): allow ONLY handoff-path and handoff markdown write/edit
@@ -1443,7 +1443,6 @@ def handle_pre_tool_use(
     app_dir: str,
     script_real: pathlib.Path,
     settings: Dict[str, Any],
-    raw_settings: Dict[str, Any],
 ) -> Dict[str, Any]:
     if is_subagent:
         return {"decision": "allow"}
@@ -1477,7 +1476,6 @@ def handle_pre_tool_use(
         app_dir=app_dir,
         transcript_path=transcript_path,
         settings=settings,
-        raw_settings=raw_settings,
     )
     if handoff_deny:
         return {"decision": "deny", "reason": handoff_deny}
@@ -1919,7 +1917,7 @@ def main() -> int:
         script_real = pathlib.Path(__file__).resolve()
         app_dir = resolve_app_dir()
         jd_data = resolve_jd_data()
-        settings, raw_settings = load_settings(jd_data)
+        settings, _ = load_settings(jd_data)
 
         conv_id = str(data.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
         ws_paths = data.get("workspacePaths")
@@ -1943,7 +1941,6 @@ def main() -> int:
                     app_dir,
                     script_real,
                     settings,
-                    raw_settings,
                 )
             )
         if event == "post-tool-use":

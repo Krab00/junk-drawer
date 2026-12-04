@@ -33,6 +33,74 @@ parse_tokens() {
     echo $((v * mult))
 }
 
+agy_is_subagent() {
+    local LC_ALL=C scid pid cachedir cache agent root base_url csrf response tmp
+    if jq -e 'type == "object" and (.isSubagent == true or (.parentConversationId | strings | length > 0))' \
+        <<<"$input" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    scid=$(jq -r '
+        (.conversationId // "") |
+        if . == "" then "" elif type == "string" and test("\\A[A-Za-z0-9_-]+\\z") then . else "!" end
+    ' <<<"$input" 2>/dev/null)
+    scid=${scid:-${ANTIGRAVITY_CONVERSATION_ID:-}}
+    [[ "$scid" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+
+    cachedir="$JD_DATA/orch/_conv_cache"
+    cache="$cachedir/$scid.json"
+    if [ ! -L "$JD_DATA" ] && [ ! -L "$JD_DATA/orch" ]; then
+        if [ ! -L "$cachedir" ] && [ ! -L "$cache" ] && [ -f "$cache" ] &&
+            pid=$(jq -ce '.parentConversationId | strings' "$cache" 2>/dev/null) && [ -n "$pid" ]; then
+            # An explicit empty parent denotes a known root, even if an agent record is stale.
+            [ "$pid" != '""' ]
+            return
+        fi
+
+        if [ ! -L "$JD_DATA/orch/_agents" ]; then
+            for root in "$JD_DATA/orch/_agents"/*; do
+                agent="$root/$scid.json"
+                if [ "${root##*/}" != "$scid" ] && [ ! -L "$root" ] && [ ! -L "$agent" ] && [ -f "$agent" ]; then
+                    return 0
+                fi
+            done
+        fi
+    fi
+
+    base_url=${ANTIGRAVITY_LS_ADDRESS:-}
+    [ -n "$base_url" ] && command -v curl >/dev/null 2>&1 || return 1
+    while [[ "$base_url" == */ ]]; do base_url=${base_url%/}; done
+    case "$base_url" in http://*|https://*) ;; *) base_url="http://$base_url" ;; esac
+
+    csrf=${ANTIGRAVITY_CSRF_TOKEN:-}
+    case "$csrf" in *$'\r'*|*$'\n'*) return 1 ;; esac
+    # Escape curl config quoting so the token can stay off the command line.
+    csrf=${csrf//\\/\\\\}
+    csrf=${csrf//\"/\\\"}
+    response=$(curl -q --silent --fail --max-time 1.5 --noproxy '*' --globoff -K - \
+        --url "$base_url/product.v1.ConversationService/GetConversation" \
+        --data-binary "{\"conversationId\":\"$scid\"}" 2>/dev/null <<CURL_CONFIG
+header = "Content-Type: application/json"
+header = "Connect-Protocol-Version: 1"
+header = "x-antigravity-csrf-token: $csrf"
+CURL_CONFIG
+    ) || return 1
+    pid=$(jq -ce '
+        select(type == "object" and (.conversation or .metadata or .id)) |
+        ((.conversation.metadata.parentConversationId // .metadata.parentConversationId // "") | strings)
+    ' <<<"$response" 2>/dev/null) && [ -n "$pid" ] || return 1
+
+    if [ ! -L "$JD_DATA" ] && [ ! -L "$JD_DATA/orch" ] && [ ! -L "$cachedir" ] &&
+        [ ! -L "$cache" ] && [ ! -d "$cache" ] && mkdir -p "$cachedir" 2>/dev/null &&
+        tmp=$(mktemp "$cachedir/$scid.XXXXXX" 2>/dev/null); then
+        if ! { jq -cn --arg c "$scid" --argjson p "$pid" '{conversationId:$c, parentConversationId:$p}' >"$tmp" &&
+            mv -f "$tmp" "$cache"; } 2>/dev/null; then
+            rm -f "$tmp" 2>/dev/null
+        fi
+    fi
+    [ "$pid" != '""' ]
+}
+
 if [ "$JD_HOST" = claude ]; then cfg="$JD_CFG/junkd"; else cfg="$JD_FLAGS/junkd"; fi
 thrf="$cfg/ctx-limit-threshold"
 thr="" agy_act="" agy_cmd="" agy_has_cmd=0
@@ -87,6 +155,9 @@ fi
 case "$thr" in ''|*[!0-9]*) pass_open ;; esac
 
 input=$(cat)
+if [ "$JD_HOST" = agy ] && agy_is_subagent; then
+    pass_open
+fi
 # Escape hatches: the control and handoff commands, /clear and /compact (the block message names it) pass even over the limit, else the guard could lock you out
 # (no /junkd:ctx-limit off, no /junkd:handoff to recover). Slash commands arrive in .prompt as
 # "/<plugin>:<command> [args]" (e.g. /junkd:ctx-limit 300k); /ctx-limit, /handoff and /handon are the OpenCode
