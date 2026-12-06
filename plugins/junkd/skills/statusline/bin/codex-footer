@@ -8,7 +8,10 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    raise SystemExit("Python 3.11+ is required by codex-footer; edit tui.status_line manually.")
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--five-hour-limit", action="store_true")
