@@ -206,6 +206,23 @@ settings_json '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"egm_enabled":t
 settings_json '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"egm_answers":"auto"}}}}'
 [ "$("$state" settings)" = $'enabled=false\nmodels=false\nanswers=auto\nhost=claude' ] || fail "egm_answers is not read while egm_enabled is off"
 [ "$(JUNKD_EGM_ANSWERS=manual "$state" settings | sed -n 3p)" = 'answers=auto' ] || fail "JUNKD_EGM_ANSWERS changed answers on claude"
+case_ "Codex opts in before orch criteria freeze"
+codex_cfg="$tmp/codex-settings"
+codex_settings() {
+    CODEX_HOME="$codex_cfg" "$plugin/bin/junkd-cfg" --codex "$@"
+}
+codex_state() {
+    CODEX_HOME="$codex_cfg" "$state" settings --host codex
+}
+[ "$(codex_state)" = $'enabled=false\nmodels=false\nanswers=manual\nhost=codex' ] || fail "Codex default routing"
+codex_settings set egm_enabled=true egm_answers=auto
+[ "$(codex_state)" = $'enabled=true\nmodels=false\nanswers=auto\nhost=codex' ] || fail "Codex enabled routing"
+codex_settings set egm_enabled=false
+[ "$(codex_state | head -1)" = 'enabled=false' ] || fail "Codex disabled routing"
+grep -qF 'With `enabled=true`, follow §1b by reading and following the sibling task-draft skill with the chosen ID and input file before criteria freeze.' "$plugin/skills/orch/SKILL.md" || fail "enabled Codex draft route"
+grep -qF 'While `enabled=false`, free-text mode runs `orch-state new` and the interactive criteria freeze ladder (§2), without automatically invoking task-draft.' "$plugin/skills/orch/commands/orch.md" || fail "disabled Codex freeze route"
+grep -qF 'On Codex, the explicit `$task-draft` invocation works with either value of `enabled`.' "$skill_md" || fail "explicit task-draft Codex gate"
+
 case_ "settings other host"
 [ "$(JUNK_DRAWER_RUNTIME=codex JUNKD_EGM_MODELS=1 "$state" settings)" = $'enabled=false\nmodels=true\nanswers=manual\nhost=codex' ] || fail "settings on codex with JUNKD_EGM_MODELS=1"
 [ "$(JUNK_DRAWER_RUNTIME=codex "$state" settings)" = $'enabled=false\nmodels=false\nanswers=manual\nhost=codex' ] || fail "settings on codex without JUNKD_EGM_MODELS"

@@ -5,7 +5,8 @@
 #                                            # claude: pluginConfigs of ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json,
 #                                            # the jd-rule entry, options.egm_enabled / egm_models (true, "true" or
 #                                            # "on" is true; models is false while enabled is; defaults false) and
-#                                            # egm_answers (auto in any case is auto, anything else manual). Other hosts:
+#                                            # egm_answers (auto in any case is auto, anything else manual). Codex:
+#                                            # read junkd-cfg --codex. Other hosts:
 #                                            # enabled=false, models=true only with JUNKD_EGM_MODELS=1, answers=auto only
 #                                            # with JUNKD_EGM_ANSWERS=auto (any case).
 #   task-draft-state egm [--host <h>]        # egm: installed + root=<abs> (exit 0), else one install hint (exit 1).
@@ -142,6 +143,20 @@ _settings() {
   local explicit host out answers agy_s
   explicit=$(_host_arg settings "$@")
   host=$(_host "$explicit")
+  if [ "$host" = codex ]; then
+    local cfg enabled=false models=false
+    cfg="$(dirname "${BASH_SOURCE[0]}")/junkd-cfg"
+    # This helper is also reached directly from its own skill directory.
+    if [ ! -x "$cfg" ]; then cfg="$(dirname "${BASH_SOURCE[0]}")/../../junkd/bin/junkd-cfg"; fi
+    enabled=$("$cfg" --codex get egm_enabled 2>/dev/null) || enabled=false
+    models=$("$cfg" --codex get egm_models 2>/dev/null) || models=false
+    answers=$("$cfg" --codex get egm_answers 2>/dev/null) || answers=manual
+    if [ "$enabled" != true ]; then models=false; fi
+    if [ "${JUNKD_EGM_MODELS:-}" = 1 ]; then models=true; fi
+    if [ "$(printf '%s' "${JUNKD_EGM_ANSWERS:-}" | tr '[:upper:]' '[:lower:]')" = auto ]; then answers=auto; fi
+    printf 'enabled=%s\nmodels=%s\nanswers=%s\nhost=codex\n' "$enabled" "$models" "$answers"
+    return 0
+  fi
   if [ "$host" = agy ]; then
     agy_s="$(_agy_data)/settings.json"
     out=$(jq -rs --arg m_env "${JUNKD_EGM_MODELS:-}" --arg a_env "${JUNKD_EGM_ANSWERS:-}" --arg mk "$jd_mk" "$jd_rule"'
@@ -191,6 +206,8 @@ _egm() {
     for cand in "${EGM_ROOT:-}" "${AGY_PLUGINS_DIR:-${HOME:-}/.gemini/config/plugins}/egm" "${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}/plugins/egm"; do
       if [ -n "$cand" ] && [ -f "$cand/skills/egm-draft/SKILL.md" ]; then root="$cand"; break; fi
     done
+  elif [ "$host" = codex ]; then
+    if [ -n "${EGM_ROOT:-}" ] && [ -f "$EGM_ROOT/skills/egm-draft/SKILL.md" ]; then root="$EGM_ROOT"; fi
   else
     root=$(jq -r '.plugins["egm@egm"] // [] | (map(select(.scope == "user")) + .)[0].installPath // empty' "$f" 2>/dev/null) || root=""
     if [ -z "$root" ] || [ ! -f "$root/skills/egm-draft/SKILL.md" ]; then
@@ -222,6 +239,9 @@ _models() {
       if [ -e "$cand" ]; then f="$cand"; break; fi
     done
     [ -n "$f" ] || return 0
+  elif [ "$host" = codex ]; then
+    f="${CODEX_HOME:-$HOME/.codex}/junk-drawer/egm/models.json"
+    [ -e "$f" ] || return 0
   else
     f="$CFG/junkd/models.json"
     [ -e "$f" ] || return 0

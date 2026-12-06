@@ -219,9 +219,10 @@ files + git; the loop keys off the final `BACKLOG:` line and stops on `DRAINED`,
 ### 1b. Task drafting (egm)
 
 On Claude Code, run
-`${CLAUDE_PLUGIN_ROOT}/bin/task-draft-state settings` once per run. On a host
-without junkd userConfig (Codex, Kimi Code, OpenCode) this rule is off; there
-task-draft runs only when the user invokes it. While `enabled=true`, a task is drafted before the freeze ladder reads it when its
+`${CLAUDE_PLUGIN_ROOT}/bin/task-draft-state settings` once per run before selecting a mode.
+On Codex, run the sibling task-draft skill's `./bin/task-draft-state settings --host codex` once per run before selecting a mode.
+On Kimi Code and OpenCode this rule is off; there task-draft runs only when the user invokes it.
+While `enabled=true`, a task is drafted before the freeze ladder reads it when its
 task file is missing, or when it was `todo` when §1 picked it (§1 step 4 has
 just set it `in_progress`) and it has no `spec:` key and no
 `## Verification` section. Any other task is frozen or drafted; never draft
@@ -254,7 +255,7 @@ it again.
     answered there or in the spec's `## Decisions` is not asked again. Never
     write `.orch/decisions.md` yourself; task-draft does.
 
-While `enabled=false`, nothing changes.
+While `enabled=false`, free-text mode runs `orch-state new` and the interactive criteria freeze ladder (§2), without automatically invoking task-draft.
 
 ### 2. Criteria freeze ladder (runs BEFORE any implementation — criteria are immutable after)
 
