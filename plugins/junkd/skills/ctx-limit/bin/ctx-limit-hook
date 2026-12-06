@@ -207,6 +207,12 @@ if [ "$JD_HOST" = agy ]; then
         [ .[] | select(.type == "PLANNER_RESPONSE" and (.input_tokens != null or .cache_read_tokens != null)) ][-1]
         | if . == null then empty else ((.input_tokens // 0) + (.cache_read_tokens // 0)) end
     ' 2>/dev/null)
+elif [ "$JD_HOST" = codex ]; then
+    ctx=$(jq -rs '
+        [ .[] | select(.type == "event_msg" and .payload.type == "token_count" and
+            (.payload.info.last_token_usage.input_tokens | tostring | test("^[0-9]+$"))) ][-1]
+        | .payload.info.last_token_usage.input_tokens // empty
+    ' "$tp" 2>/dev/null)
 else
     ctx=$(jq -rs '
         [ .[] | select(.type == "event_msg" and .payload.type == "token_count") ][-1]
