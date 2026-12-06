@@ -51,7 +51,10 @@ elif [ -z "${JUNK_DRAWER_RUNTIME:-}" ] && [ -n "$caller_jd_host" ] &&
     JUNK_DRAWER_RUNTIME="$caller_jd_host"
 fi
 
-. "$here/host-lib" || exit 2
+hostlib="$here/host-lib"
+# Codex plugin installation may drop plugin-owned symlinks.
+[ -f "$hostlib" ] || hostlib="$here/../../handoff/bin/host-lib"
+. "$hostlib" || exit 2
 jd_host || exit 2
 
 fails=0

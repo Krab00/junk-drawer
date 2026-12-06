@@ -217,7 +217,7 @@ files + git; the loop keys off the final `BACKLOG:` line and stops on `DRAINED`,
 
 On Claude Code, run
 `${CLAUDE_PLUGIN_ROOT}/bin/task-draft-state settings` once per run before selecting a mode.
-On Codex, run the sibling helper `../task-draft/bin/task-draft-state settings --host codex` (relative to the orch skill directory) once per run before selecting a mode.
+On Codex, run the installed task-draft skill's `bin/task-draft-state settings --host codex` (resolve that skill directory from the available skills) once per run before selecting a mode.
 On Kimi Code and OpenCode this rule is off; there task-draft runs only when the user invokes it.
 While `enabled=true`, a task is drafted before the freeze ladder reads it when its
 task file is missing, or when it was `todo` when §1 picked it (§1 step 4 has

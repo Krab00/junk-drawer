@@ -208,11 +208,14 @@ settings_json '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"egm_answers":"
 [ "$(JUNKD_EGM_ANSWERS=manual "$state" settings | sed -n 3p)" = 'answers=auto' ] || fail "JUNKD_EGM_ANSWERS changed answers on claude"
 case_ "Codex opts in before orch criteria freeze"
 codex_cfg="$tmp/codex-settings"
+codex_legacy="$tmp/codex-conflicting-agy"
+mkdir "$codex_legacy"
+printf '{"egm_enabled":true,"egm_answers":"auto"}\n' > "$codex_legacy/settings.json"
 codex_settings() {
     CODEX_HOME="$codex_cfg" "$plugin/bin/junkd-cfg" --codex "$@"
 }
 codex_state() {
-    CODEX_HOME="$codex_cfg" "$state" settings --host codex
+    CODEX_HOME="$codex_cfg" JD_HOST=agy JD_DATA="$codex_legacy" "$state" settings --host codex
 }
 [ "$(codex_state)" = $'enabled=false\nmodels=false\nanswers=manual\nhost=codex' ] || fail "Codex default routing"
 codex_settings set egm_enabled=true egm_answers=auto
@@ -221,6 +224,7 @@ codex_settings set egm_enabled=false
 [ "$(codex_state | head -1)" = 'enabled=false' ] || fail "Codex disabled routing"
 grep -qF 'With `enabled=true`, follow §1b by reading and following the sibling task-draft skill with the chosen ID and input file before criteria freeze.' "$plugin/skills/orch/SKILL.md" || fail "enabled Codex draft route"
 grep -qF 'While `enabled=false`, free-text mode runs `orch-state new` and the interactive criteria freeze ladder (§2), without automatically invoking task-draft.' "$plugin/skills/orch/commands/orch.md" || fail "disabled Codex freeze route"
+grep -qF 'On Codex, append `--host codex` to the `task-draft-state settings`, `egm` and `models` commands.' "$skill_md" || fail "Codex explicit dispatch host"
 grep -qF 'On Codex, the explicit `$task-draft` invocation works with either value of `enabled`.' "$skill_md" || fail "explicit task-draft Codex gate"
 
 case_ "settings other host"

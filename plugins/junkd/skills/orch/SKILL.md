@@ -40,7 +40,7 @@ Read `./commands/orch.md` from this skill directory completely before acting. Tr
 
 ## Codex delegation rules
 
-- Resolve the EGM setting via the sibling helper `../task-draft/bin/task-draft-state settings --host codex` (relative to the orch skill directory) before processing free text. With `enabled=true`, follow §1b by reading and following the sibling task-draft skill with the chosen ID and input file before criteria freeze. With `enabled=false`, use the interactive freeze ladder. Explicit `$task-draft` is available in both states.
+- Resolve the EGM setting via the installed task-draft skill's `bin/task-draft-state settings --host codex` (resolve that skill directory from the available skills) before processing free text. With `enabled=true`, follow §1b by reading and following the sibling task-draft skill with the chosen ID and input file before criteria freeze. With `enabled=false`, use the interactive freeze ladder. Explicit `$task-draft` is available in both states.
 
 - Spawn independent task implementers in parallel only when their expected files do not overlap.
 - Spawn one `verify-coordinator` per implemented task and keep verification independent from implementation.
