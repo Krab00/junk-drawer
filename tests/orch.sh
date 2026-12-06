@@ -739,7 +739,7 @@ needs "ORCHESTRATOR.md (auto-merge)" "$(flat "$(cat "$sheet")")" \
     'the base branch is never touched; PRs are draft only and humans merge.' \
     'The one exception is `auto_merge` on (setting or `--auto-merge`): orch-ops marks ready and merges a task PR whose pre-merge gate passed (`/junkd:orch` §5); the `orch/run` task-files PR is never merged.'
 needs "orch-ops (auto-merge default)" "$(flat "$(cat "$ops_md")")" \
-    '- Git: never commit to, push, merge into or rebase the base branch; never merge a PR or mark one ready, except as the next item allows. A `gh pr create` is always `--draft`.'
+    '- Git: never commit to, push, merge into or rebase the base branch; never merge a PR or mark one ready, except as the next item allows. A `gh pr create` is always `--draft`. No Claude attribution in commit messages or PR bodies'
 needs "orch.md Free mode (auto-merge)" "$(flat "$(section "$orch_md" '^## Free mode' '^## 7[.] ')")" \
     'A `free` run has no auto-merge: its PR stays draft whatever `auto_merge` or `--auto-merge` says.'
 needs "SKILL.md Kimi (auto-merge)" "$(cat "$skill_md")" \
