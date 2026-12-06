@@ -859,7 +859,9 @@ needs "orch.md §5 no checks (ADHOC-2)" "$s5" \
     'exit 0 is required. The one exception is a PR with no checks: an `orch-ops` read of the PR'"'"'s check list (`gh pr view <pr> --json headRefOid,statusCheckRollup`) and of the base'"'"'s required checks (`gh api repos/<o>/<r>/branches/<base> --jq .protection.required_status_checks` and `gh api repos/<o>/<r>/rules/branches/<base>`), on the verified head, decides.' \
     'An empty `statusCheckRollup`, no required `contexts` or `checks` and no `required_status_checks` rule → `pr-wait` is not run, the line `checks: none` goes into the task file'"'"'s verification section and §7, and the gate goes on to condition 5.' \
     'A read that fails, is cut short or answers for another head is a gap (fail-closed). Checks reported or required → `pr-wait` exit 0 stays required.' \
-    'A check that appears later still meets the post-ready read of condition 5.'
+    'A check that appears later and is not passing at the post-ready read keeps the merge state from `CLEAN`, a gap there.'
+needs "orch.md §0a no checks (ADHOC-2)" "$s0a" \
+    'the **Pre-merge gate** of §5 still runs it, except for a PR with no checks, its condition 4);'
 needs "orch.md §7 checks: none (ADHOC-2)" "$(flat "$(section "$orch_md" '^## 7[.] ' '^```')")" \
     'the `checks: none` line of each task whose gate found no checks (§5 gate condition 4),'
 needs "README.md no checks (ADHOC-2)" "$readme" \

@@ -136,7 +136,7 @@ The settled set holds for the whole run, re-verify rounds included. A skipped st
 - `security` skipped → the **Security gate** does not run: each finished task gets the line
   `security: SKIPPED (user)` in its verification section, and §7 prints `SECURITY: SKIPPED (user)`.
 - `direction` skipped → §6 does not run it. `pr-monitor` skipped → no `pr-wait`, whatever `monitor_pr` says (with
-  `auto_merge` on, the **Pre-merge gate** of §5 still runs it);
+  `auto_merge` on, the **Pre-merge gate** of §5 still runs it, except for a PR with no checks, its condition 4);
   `pr-monitor` on → monitor the PR, whatever `monitor_pr` says.
 - Every PR body and the final summary (§7) carry the line `Stages skipped (user): <ids>` when any was skipped.
 - A skipped stage produces no `PASS` and no `FAIL` row and never blocks `done` by itself; `implement` and
@@ -400,7 +400,8 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
      required `contexts` or `checks` and no `required_status_checks` rule → `pr-wait` is not run, the line
      `checks: none` goes into the task file's verification section and §7, and the gate goes on to condition 5. A read
      that fails, is cut short or answers for another head is a gap (fail-closed). Checks reported or required →
-     `pr-wait` exit 0 stays required. A check that appears later still meets the post-ready read of condition 5.
+     `pr-wait` exit 0 stays required. A check that appears later and is not passing at the post-ready read keeps the
+     merge state from `CLEAN`, a gap there.
   5. A read independent of `pr-wait` confirms the PR head equals the verified sha (the head the last
      `verify-coordinator` PASSed) and the merge state is not BEHIND / DIRTY / BLOCKED. `pr-wait` exit 0 does not assert
      the merge state, and GitHub blocks the merge of a draft PR (a draft reads `BLOCKED` or `UNSTABLE`, so its merge
