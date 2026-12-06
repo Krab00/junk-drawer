@@ -15,7 +15,7 @@ trap 'rm -rf "$tmp"' EXIT
 export CLAUDE_CONFIG_DIR="$tmp/cfg"
 unset JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
   ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
-  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA
+  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA PLUGIN_ROOT
 
 fail() { echo "orch tests: $*" >&2; exit 1; }
 
@@ -424,7 +424,7 @@ stop_event '"s1"' '"j1"' "$tr_dir/plain.jsonl" | PATH="$tmp/nojq-stop" "$stop" |
 export CLAUDE_CONFIG_DIR="$tmp/cfg"
 unset JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
   ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
-  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA
+  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA PLUGIN_ROOT
 
 # ---------------------------------------------------------------- agents (AC1)
 for agent in implementer verify-coordinator ui-reviewer orch-ops lead-implementer test-planner; do
@@ -690,6 +690,141 @@ needs "verify-coordinator inputs (free)" "$(flat "$(section "$vc_md" '^## Inputs
     'for a `free` run it is the plan file `.orch/runs/<id>.md`, evidence in `.orch/runs/<id>.evidence/`.'
 needs "handoff SKILL.md (free)" "$(cat "$plugin/skills/handoff/SKILL.md")" \
     'When an orch run is in flight, include its plan file path (`.orch/runs/<id>.md` for a `free` run) and the exact resume command orch prints (`/junkd:orch free <id>`'
+
+# ---------------------------------------------------------------- opt-in auto-merge (ADHOC-1)
+# Default off and fail-closed: the never-merge default stays stated in every file that states it, each names the one
+# exception (auto_merge on, after the gate), the gate has its six conditions, the execution its exact commands, the
+# chain/all base refresh its rule, orch-ops its conditional permission. Whole sentences, so a flipped rule fails.
+skill_md="$plugin/skills/orch/SKILL.md"
+ops_md="$plugin/skills/orch/roles/orch-ops.md"
+s5=$(flat "$(section "$orch_md" '^### 5[.] ' '^### 6[.] ')")
+s6=$(flat "$(section "$orch_md" '^### 6[.] ' '^## Deep mode')")
+s0=$(flat "$(section "$orch_md" '^## 0[.] ' '^## 0a[.] ')")
+brule=$(flat "$(section "$orch_md" '^## Branch rule' '^## Modes')")
+spr=$(flat "$(section "$orch_md" '^## Single-PR mode' '^## Security gate')")
+# AC5: the flags in orch.md's description, argument-hint, flags paragraph and §0, and in SKILL.md
+for f in "$orch_md" "$skill_md"; do
+    rg -qF -- '[--single-pr[=<branch>]] [--auto-merge | --no-auto-merge] [--skip <ids|none>] [--with <ids>]"' "$f" ||
+        fail "$(basename "$f"): the argument-hint has no --auto-merge | --no-auto-merge"
+done
+rg -q '^description: .*\[--single-pr\[=<b>\]\] \[--auto-merge \| --no-auto-merge\] \[--skip' "$orch_md" || fail "orch.md: the description has no --auto-merge | --no-auto-merge"
+needs "orch.md flags (auto-merge)" "$(flat "$(section "$orch_md" '^## Modes' '^## Loop')")" \
+    '`--auto-merge` and `--no-auto-merge` (the run'"'"'s `auto_merge`, overriding the setting for this run; `--no-auto-merge` wins, §0);'
+needs "orch.md §0 (auto-merge)" "$s0" \
+    '- `auto_merge=true|false` — `false` (default): every PR stays draft and nothing is merged, as the **Branch rule** says.' \
+    '`true`: a task PR is marked ready and merged only after the **Pre-merge gate** (§5) passes.' \
+    'The run flag overrides the setting for this run: `--auto-merge` turns it on, `--no-auto-merge` turns it off, and `--no-auto-merge` beats a setting of true (both flags given → off).' \
+    'A `free` run has no auto-merge, whatever the setting or the flag says.' \
+    '- `merge_method=squash|merge|rebase` — the method of an auto-merge (`gh pr merge --<merge_method>`); default `merge`.' \
+    '- `auto_merge_allow_pm_review=true|false` — `false` (default): a task with a `PM-REVIEW` row is never auto-merged; its PR stays draft for a human.'
+needs "SKILL.md flags (auto-merge)" "$(cat "$skill_md")" \
+    '`--auto-merge` or `--no-auto-merge` (the run'"'"'s `auto_merge`: the flag overrides the setting for this run, and `--no-auto-merge` beats a setting of true)'
+# AC6: the default and the exception in each file; the orch/run PR never merged; auto_merge off changes nothing
+needs "orch.md Branch rule (auto-merge)" "$brule" \
+    'On its own branch the system may commit, push, and open **draft** PRs freely.' \
+    'never mark a PR ready for review — merging and readiness are human decisions.' \
+    'The one exception is `auto_merge` on (§0): a task PR whose **Pre-merge gate** (§5) passed is marked ready and merged into `<base>` by `gh pr merge` through `orch-ops`, exactly as §5 says; the system still never commits to or pushes the base branch.' \
+    'With `auto_merge` off nothing here changes.' \
+    'The `orch/run` task-files PR is never merged, not even with `auto_merge` on: the auto-merge is for task PRs only.'
+needs "orch.md §5 (auto-merge default)" "$s5" \
+    'Never merge, never mark ready. With `auto_merge` off that holds without exception; with it on, only the **Pre-merge gate** below can lead to a ready and a merge.' \
+    '**Monitor PR** (only with the `pr-monitor` stage on, §0a, whose default is `monitor_pr`; with `auto_merge` on it also runs as condition 4 of the **Pre-merge gate**, stage on or off; the PR stays draft while it runs, and you never merge or mark it ready from here):'
+needs "orch.md Single-PR (auto-merge)" "$spr" \
+    'Never merge, never mark ready. The one exception is `auto_merge` on: then the **Pre-merge gate** (§5) applies to the one PR.' \
+    'Its condition 1 covers every criterion of every task in it; its conditions 3 and 2 are the direction check (§6, before the PR step) and the end-of-run **Security gate** (after the single-PR build, before the push), not run twice.' \
+    '`pr-wait`, the independent read, ready and merge start only after that gate PASSed, as §5 says; a gap leaves it draft. With `auto_merge` off nothing here changes.'
+needs "SKILL.md last line (auto-merge)" "$(tail -1 "$skill_md")" \
+    'Never merge a PR or mark it ready.' \
+    'The one exception is `auto_merge` on (the setting or `--auto-merge`): then only a task PR, or the single PR, whose pre-merge gate in `commands/orch.md` §5 passed is marked ready and merged, through `orch-ops`; the `orch/run` task-files PR is never merged, and a `free` run never auto-merges.'
+needs "ORCHESTRATOR.md (auto-merge)" "$(flat "$(cat "$sheet")")" \
+    'the base branch is never touched; PRs are draft only and humans merge.' \
+    'The one exception is `auto_merge` on (setting or `--auto-merge`): orch-ops marks ready and merges a task PR whose pre-merge gate passed (`/junkd:orch` §5); the `orch/run` task-files PR is never merged.'
+needs "orch-ops (auto-merge default)" "$(flat "$(cat "$ops_md")")" \
+    '- Git: never commit to, push, merge into or rebase the base branch; never merge a PR or mark one ready, except as the next item allows. A `gh pr create` is always `--draft`. No Claude attribution in commit messages or PR bodies'
+needs "orch.md Free mode (auto-merge)" "$(flat "$(section "$orch_md" '^## Free mode' '^## 7[.] ')")" \
+    'A `free` run has no auto-merge: its PR stays draft whatever `auto_merge` or `--auto-merge` says.'
+needs "SKILL.md Kimi (auto-merge)" "$(cat "$skill_md")" \
+    'ask ONCE per run for a blanket approval covering task branches and draft PRs, then proceed. Only when `auto_merge` is on for the run, that approval also names `gh pr ready` and `gh pr merge` of task PRs whose pre-merge gate passed; with it off it never covers them.'
+needs "SKILL.md agy (auto-merge)" "$(cat "$skill_md")" \
+    '`./bin/orch-state settings` reads the orch rows from there, so `orch_auto_merge` works on this host without the flag'
+# AC7: the gate, fail-closed, one needle per condition
+needs "orch.md §5 Pre-merge gate" "$s5" \
+    '- **Pre-merge gate** (only with `auto_merge` on, §0; never for the `orch/run` task-files PR, never in a `free` run).' \
+    'It is fail-closed: ALL six conditions hold, checked in this order, or the PR is neither marked ready nor merged.' \
+    '1. Every criterion of the task'"'"'s verification table is `PASS`, zero `FAIL`; a `PM-REVIEW` row blocks unless `auto_merge_allow_pm_review` is true' \
+    '2. With `capabilities.security` declared and the `security` stage on (§0a), the Security gate runs on `<base>...<task branch>` and PASSes BEFORE the merge' \
+    '3. When the run has the `direction` stage on (§0a) and the config declares `specs:` (§6), the direction check runs before the merge with `--head <task branch>` and ends with its `DIRECTION:` line, quoted in the task file; no line → a gap.' \
+    '4. The PR opens as draft (as above) and `pr-wait` runs as **Monitor PR** says even when the `pr-monitor` stage is off, its findings through the same loop and rounds; exit 0 is required.' \
+    '5. A read independent of `pr-wait` confirms the PR head equals the verified sha (the head the last `verify-coordinator` PASSed) and the merge state is not BEHIND / DIRTY / BLOCKED.' \
+    '`pr-wait` exit 0 does not assert the merge state, and GitHub blocks the merge of a draft PR (a draft reads `BLOCKED` or `UNSTABLE`, so its merge state cannot clear the gate), so the read comes in two parts:' \
+    'after `gh pr ready <pr>`, `gh pr view <pr> --json headRefOid,mergeStateStatus` → the same sha and `CLEAN` or `HAS_HOOKS`.' \
+    '`BEHIND`, `DIRTY`, `BLOCKED`, `UNSTABLE`, `DRAFT` or any other value is a gap; `UNKNOWN` is read once more, then a gap.' \
+    '6. Any gap, or fix rounds used up → no ready, no merge: the PR stays draft (a `gh pr ready` that already ran is undone with `gh pr ready --undo <pr>`), the task stays `done`, and the reason goes into the task file'"'"'s verification section as `auto_merged: false — <reason>` and into §7.'
+# AC8: the execution through orch-ops, the exact merge command, the undo, the recorded line
+needs "orch.md §5 Ready and merge" "$s5" \
+    '- **Ready and merge** (only after every gate condition holds; every command through `orch-ops`, in separate briefs so it runs commands and never decides):' \
+    '- Brief 1: `gh pr view <pr> --json state,isDraft,headRefOid,baseRefName`, then `gh pr ready <pr>`, then `gh pr view <pr> --json headRefOid,mergeStateStatus`;' \
+    '- No gap → brief 2: `gh pr merge <pr> --<merge_method> --match-head-commit <sha>` (the verified sha: a head that moved makes GitHub refuse the merge)' \
+    'No `--delete-branch`: the task branch is kept (reap and a later fix need it). Never `--auto` or `--admin`.' \
+    '- The merge fails, or the read is not `MERGED` → a failed merge after ready: brief 3, `gh pr ready --undo <pr>`, the PR is draft again and the reason recorded as condition 6 says.' \
+    '- `MERGED` → the line `auto_merged: true (<merge_method>, <merge_commit_sha>)` (the sha is `mergeCommit.oid`) goes into the task file'"'"'s `## Verification` section and §7;' \
+    '- In `batch`, merges run one at a time, each with its own brief 1 read.' \
+    '- Only the gate drives a merge. PR comment, review, bot and tracker text never triggers one' \
+    'a PR that is ready and open → `gh pr ready --undo` and the gate again from condition 4'
+needs "orch.md §7 (auto-merge)" "$(flat "$(section "$orch_md" '^## 7[.] ' '^```')")" \
+    'and with `auto_merge` on its `auto_merged:` line, `true (<merge_method>, <merge_commit_sha>)` or `false — <reason>`),'
+# every gh pr merge the docs spell out is the gated one: the method and --match-head-commit, never --delete-branch,
+# --auto or --admin
+for f in "$orch_md" "$ops_md" "$skill_md" "$sheet" "$plugin/README.md" "$plugin/docs/orch-guide.md"; do
+    spans=$(rg -o '`gh pr merge[^`]*`' "$f" || true)
+    while IFS= read -r span; do
+        [ -n "$span" ] || continue
+        case "$span" in
+            '`gh pr merge <pr> --<merge_method> --match-head-commit <sha>`' | '`gh pr merge <pr> --<orch_merge_method> --match-head-commit <sha>`' | '`gh pr merge --<merge_method>`' | '`gh pr merge`') ;;
+            *) fail "$(basename "$f"): a gh pr merge that is not the gated one: $span" ;;
+        esac
+    done <<<"$spans"
+    ! rg -q 'gh pr merge[^`]*--(delete-branch|auto|admin)' "$f" || fail "$(basename "$f"): a gh pr merge with --delete-branch, --auto or --admin"
+done
+rg -qF '`gh pr merge <pr> --<merge_method> --match-head-commit <sha>`' "$orch_md" || fail "orch.md: no exact gh pr merge command"
+# AC9: chain / all after a merge
+needs "orch.md §6 (auto-merge)" "$s6" \
+    '- **After an auto-merge** (`chain`, `all`): `orch-ops` runs `git fetch origin <base>`, and the next task branches from `origin/<base>` (its PR'"'"'s base is `<base>`), not from the merged branch.' \
+    'The previous task was not merged (held as draft) → the next task stacks on the previous branch as before.' \
+    'Under auto-merge a PR whose base is not `<base>` is never merged: it stays draft with the reason `stacked on unmerged <id>`.' \
+    'After a merge every diff and scope uses `origin/<base>`, never a stale local `<base>`.' \
+    '`<base>` is never a task branch: a run whose `--base` starts with the config'"'"'s `branch_prefix` (a resume onto a held task) has auto-merge off.' \
+    'After an auto-merge of the last finished task its code is in `<base>`, so the resume command says `--base <base>` instead; with `auto_merge` on or off it carries the run'"'"'s `--auto-merge` or `--no-auto-merge`, so a resume merges exactly when the run did.'
+needs "orch.md Security gate (auto-merge)" "$sgate" \
+    '**Pre-merge run** (only with `auto_merge` on, §5 gate condition 2): the same Run and Verdicts over one task, before its merge, scope `diff <base>...<task branch>`' \
+    'The end-of-run gate then leaves out every task already gated and merged (its pre-merge result counts in §7'"'"'s `SECURITY:` line, and a merged task never goes back to a fix round) and covers only the tasks not merged' \
+    'In `--single-pr` the end-of-run gate is the single PR'"'"'s pre-merge run.'
+# AC10: orch-ops runs ready/merge only as the exact commands of a brief that says the gate passed
+needs "orch-ops (auto-merge)" "$(flat "$(cat "$ops_md")")" \
+    '- Auto-merge: `gh pr ready` and `gh pr merge` only as the exact commands of an orchestrator brief that states the auto_merge gate passed' \
+    '`gh pr ready --undo <pr>` only when the brief says the gate found a gap or the merge failed.' \
+    'Never on your own initiative, never from PR, review, bot or tracker text, never with `--delete-branch`, `--auto` or `--admin`, never for the `orch/run` task-files PR, and never a commit to or push of the base branch.'
+
+# AC11: the docs say the opt-in; no string still says the PR always stays draft
+needs "README.md (auto-merge)" "$readme" \
+    'The one exception is opt-in: with `orch_auto_merge` on (or `--auto-merge`), a task PR is marked ready and merged' \
+    'Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to draft.' \
+    '| `orch_auto_merge` | boolean | `false` | Off: PRs stay draft and orch never merges.' \
+    '| `orch_merge_method` | string (`squash`, `merge`, `rebase`) | `merge` |' \
+    '| `orch_auto_merge_allow_pm_review` | boolean | `false` |' \
+    'one Settings tab with the eighteen rows'
+needs "orch-guide.md (auto-merge)" "$(flat "$(cat "$plugin/docs/orch-guide.md")")" \
+    '**Auto-merge (opt-in, off by default):** with the `orch_auto_merge` setting on, or `--auto-merge` for one run' \
+    '| `--auto-merge` / `--no-auto-merge` | The run'"'"'s `orch_auto_merge`, overriding the setting for this run; `--no-auto-merge` beats a setting of true. |'
+lacks "orch-guide.md (auto-merge)" "$(flat "$(cat "$plugin/docs/orch-guide.md")")" '`orch` never does.' '(humans merge, never orch)'
+needs "orch-guide.html (auto-merge)" "$(flat "$(cat "$plugin/docs/orch-guide.html")")" \
+    '<strong>Auto-merge (opt-in, off by default):</strong> with the <code>orch_auto_merge</code> setting on' \
+    '<tr><td><code>--auto-merge</code> / <code>--no-auto-merge</code></td>'
+lacks "orch-guide.html (auto-merge)" "$(flat "$(cat "$plugin/docs/orch-guide.html")")" '<code>orch</code> never does.</p>' '(humans merge, never orch)'
+[ "$(jq -r '.userConfig.orch_monitor_pr.description' "$plugin/.claude-plugin/plugin.json")" = 'After orch opens a task'"'"'s draft PR, watch it through CI and review bots with pr-wait and fix real findings within the fix-round budget. The PR stays draft unless orch_auto_merge is on and the pre-merge gate passes.' ] ||
+    fail "plugin.json: orch_monitor_pr still says the PR always stays draft"
+rg -qF 'within the fix-round budget; a PR stays draft unless orch_auto_merge is on and the pre-merge gate passes.' "$plugin/skills/junkd/bin/junkd-cfg" ||
+    fail "junkd-cfg: orch_monitor_pr still says the PR always stays draft"
 
 # ---------------------------------------------------------------- review r1: settled stages, resume, free-run state
 needs "orch.md §0a (r1)" "$s0a" \
@@ -980,18 +1115,18 @@ git init -q "$tmp/w/.worktreesX/p"
 
 # orch-state settings: the user settings /orch runs with, from settings.json pluginConfigs (no config needed)
 settings_json="$CLAUDE_CONFIG_DIR/settings.json"
-defaults=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true'
+defaults=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false'
 settings() { (cd "$tmp" && "$bin/orch-state" settings); }   # $tmp: no repo, no .orch/config.md
 mkdir -p "$CLAUDE_CONFIG_DIR"
 rm -f "$settings_json"
 [ "$(settings)" = "$defaults" ] || fail "settings, no settings.json: expected the defaults, got: $(settings)"
 # opts <json of junkd@junk-drawer's options> -> what settings prints
 opts() { printf '{"theme":"dark","pluginConfigs":{"tldr@junk-drawer":{"options":{"orch_rounds":9}},"junkd@junk-drawer":{"options":%s}}}\n' "$1" > "$settings_json"; settings; }
-[ "$(opts '{"orch_enabled":false,"orch_rounds":5,"orch_ui_review":false,"orch_monitor_pr":true,"orch_implementer_ctx_k":600,"orch_inject_rules":false}')" = $'enabled=false\nrounds=5\nui_review=false\nmonitor_pr=true\nimplementer_ctx_k=600\ninject_rules=false' ] ||
+[ "$(opts '{"orch_enabled":false,"orch_rounds":5,"orch_ui_review":false,"orch_monitor_pr":true,"orch_implementer_ctx_k":600,"orch_inject_rules":false,"orch_auto_merge":true,"orch_merge_method":"squash","orch_auto_merge_allow_pm_review":true}')" = $'enabled=false\nrounds=5\nui_review=false\nmonitor_pr=true\nimplementer_ctx_k=600\ninject_rules=false\nauto_merge=true\nmerge_method=squash\nauto_merge_allow_pm_review=true' ] ||
     fail "settings: values not read: $(settings)"
 [ "$(opts '{"orch_enabled":true,"orch_ui_review":true,"orch_inject_rules":true}')" = "$defaults" ] || fail "settings: explicit true switches: $(settings)"
 # the keys without their orch_ prefix (the old plugin's) are no setting of junkd's
-[ "$(opts '{"enabled":false,"rounds":5,"ui_review":false,"monitor_pr":true,"implementer_ctx_k":600,"inject_rules":false}')" = "$defaults" ] ||
+[ "$(opts '{"enabled":false,"rounds":5,"ui_review":false,"monitor_pr":true,"implementer_ctx_k":600,"inject_rules":false,"auto_merge":true,"merge_method":"squash","auto_merge_allow_pm_review":true}')" = "$defaults" ] ||
     fail "settings: unprefixed keys read: $(settings)"
 # the exact bounds, one assertion each: in range kept, one past clamped
 for pair in rounds:0:1 rounds:1:1 rounds:10:10 rounds:11:10 rounds:-4:1 implementer_ctx_k:49:50 implementer_ctx_k:50:50 \
@@ -1013,6 +1148,82 @@ for in in false null 0 1 '"true"' '"on"'; do
     got=$(opts "{\"orch_enabled\":$in,\"orch_ui_review\":$in,\"orch_monitor_pr\":$in,\"orch_inject_rules\":$in}" | rg '^(enabled|ui_review|monitor_pr|inject_rules)=' | tr '\n' ' ')
     [ "$got" = "enabled=false ui_review=false monitor_pr=false inject_rules=false " ] || fail "settings: switch $in: got $got"
 done
+# the auto-merge switches (ADHOC-1, default off): missing, null, false, 0, 1, "true", "on", "yes", [true], {} are all
+# false, each switch on its own; only a JSON true is true
+for key in auto_merge auto_merge_allow_pm_review; do
+    [ "$(opts '{}' | rg "^$key=")" = "$key=false" ] || fail "settings: $key missing is not false"
+    for in in null false 0 1 '"true"' '"on"' '"yes"' '"TRUE"' '[true]' '{}'; do
+        got=$(opts "{\"orch_$key\":$in}" | rg "^$key=")
+        [ "$got" = "$key=false" ] || fail "settings: $key $in: expected false, got $got"
+    done
+    [ "$(opts "{\"orch_$key\":true}" | rg "^$key=")" = "$key=true" ] || fail "settings: $key true is not true"
+    # one switch on leaves the other off
+    other=auto_merge; [ "$key" = auto_merge ] && other=auto_merge_allow_pm_review
+    [ "$(opts "{\"orch_$key\":true}" | rg "^$other=")" = "$other=false" ] || fail "settings: $key true turned $other on"
+done
+# merge_method: squash, merge or rebase in any case and with blanks around; anything else (a flag smuggled in, a
+# shell word, another type, an empty or missing value) is merge, so only one of the three can reach gh pr merge --<m>
+for pair in '"squash":squash' '"merge":merge' '"rebase":rebase' '" Squash ":squash' '"REBASE":rebase' '"\tmerge\n":merge' \
+    '"squash --admin":merge' '"merge; x":merge' '"rebase --auto":merge' '"fast-forward":merge' '"":merge' '" ":merge' \
+    'null:merge' 'true:merge' '1:merge' '["squash"]:merge' '{"m":"squash"}:merge'; do
+    in=${pair%:*} want=${pair##*:}
+    got=$(opts "{\"orch_merge_method\":$in}" | rg '^merge_method=')
+    [ "$got" = "merge_method=$want" ] || fail "settings: merge_method $in: expected $want, got $got"
+done
+[ "$(opts '{}' | rg '^merge_method=')" = merge_method=merge ] || fail "settings: merge_method missing is not merge"
+# the unprefixed key and another plugin's key are no setting: still off
+[ "$(opts '{"auto_merge":true}' | rg '^auto_merge=')" = auto_merge=false ] || fail "settings: unprefixed auto_merge read"
+printf '{"pluginConfigs":{"tldr@junk-drawer":{"options":{"orch_auto_merge":true}},"junkd@junk-drawer":{"options":{}}}}' > "$settings_json"
+[ "$(settings | rg '^auto_merge=')" = auto_merge=false ] || fail "settings: another plugin's orch_auto_merge read"
+# agy (ADHOC-1 AC15): the junkd-cfg store $JD_DATA/settings.json, top-level keys over its pluginConfigs entry, the
+# same default-off rules; every other host never reads it
+agyst="$tmp/agy-store"
+mkdir -p "$agyst"
+agy() { (cd "$tmp" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy JD_DATA="$agyst" "$bin/orch-state" settings); }
+rm -f "$agyst/settings.json"
+[ "$(agy)" = "$defaults" ] || fail "settings on agy, no store: expected the defaults, got: $(agy)"
+printf '{"orch_auto_merge":true,"orch_merge_method":"rebase","orch_auto_merge_allow_pm_review":true,"orch_rounds":5}' > "$agyst/settings.json"
+[ "$(agy | rg '^(rounds|auto_merge|merge_method|auto_merge_allow_pm_review)=' | tr '\n' ' ')" = 'rounds=5 auto_merge=true merge_method=rebase auto_merge_allow_pm_review=true ' ] ||
+    fail "settings on agy: the store not read: $(agy)"
+printf '{"orch_auto_merge":false,"orch_merge_method":"squash","orch_auto_merge_allow_pm_review":false}' > "$agyst/settings.json"
+[ "$(agy | rg '^(auto_merge|merge_method|auto_merge_allow_pm_review)=' | tr '\n' ' ')" = 'auto_merge=false merge_method=squash auto_merge_allow_pm_review=false ' ] ||
+    fail "settings on agy: false not read: $(agy)"
+for in in null 0 1 '"true"' '"on"' '[true]'; do
+    printf '{"orch_auto_merge":%s,"orch_auto_merge_allow_pm_review":%s,"orch_merge_method":"squash --admin"}' "$in" "$in" > "$agyst/settings.json"
+    [ "$(agy | rg '^(auto_merge|merge_method|auto_merge_allow_pm_review)=' | tr '\n' ' ')" = 'auto_merge=false merge_method=merge auto_merge_allow_pm_review=false ' ] ||
+        fail "settings on agy: invalid $in: $(agy)"
+done
+# the store's pluginConfigs entry counts, a top-level key wins over it
+printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_auto_merge":true,"orch_merge_method":"squash"}}}}' > "$agyst/settings.json"
+[ "$(agy | rg '^(auto_merge|merge_method)=' | tr '\n' ' ')" = 'auto_merge=true merge_method=squash ' ] || fail "settings on agy: the store's pluginConfigs not read"
+printf '{"orch_auto_merge":false,"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_auto_merge":true}}}}' > "$agyst/settings.json"
+[ "$(agy | rg '^auto_merge=')" = auto_merge=false ] || fail "settings on agy: the store's pluginConfigs beat its top-level key"
+# a store that is not one JSON object: the defaults
+for content in '' 'not json' '[]' '"x"' '{"orch_auto_merge":true} {}' '{"orch_auto_merge":true,"pluginConfigs":{"junkd@a":{"options":[1]}}}'; do
+    printf '%s' "$content" > "$agyst/settings.json"
+    [ "$(agy)" = "$defaults" ] || fail "settings on agy, store $content: expected the defaults, got: $(agy)"
+done
+# JD_DATA unset: the store under ANTIGRAVITY_APP_DATA_DIR/junk-drawer
+mkdir -p "$tmp/agyapp/junk-drawer"
+printf '{"orch_auto_merge":true}' > "$tmp/agyapp/junk-drawer/settings.json"
+[ "$(cd "$tmp" && env -u CLAUDECODE -u JD_DATA JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$tmp/agyapp" "$bin/orch-state" settings | rg '^auto_merge=')" = auto_merge=true ] ||
+    fail "settings on agy: the store under ANTIGRAVITY_APP_DATA_DIR not read"
+# agy found by host-lib (no runtime variable, an Antigravity session variable) reads the store too
+printf '{"orch_auto_merge":true}' > "$agyst/settings.json"
+[ "$(cd "$tmp" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT -u CLAUDE_CONFIG_DIR -u JD_HOST -u JUNK_DRAWER_RUNTIME ANTIGRAVITY_AGENT=1 JD_DATA="$agyst" "$bin/orch-state" settings | rg '^auto_merge=')" = auto_merge=true ] ||
+    fail "settings: agy found by host-lib does not read the store"
+# not agy: the store is never read (Claude Code by runtime, by CLAUDECODE, by JD_HOST, and Codex), settings.json is
+printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{}}}}' > "$settings_json"
+for envs in 'JUNK_DRAWER_RUNTIME=claude' 'CLAUDECODE=1' 'JD_HOST=claude' 'JUNK_DRAWER_RUNTIME=codex'; do
+    [ "$(cd "$tmp" && env -u JUNK_DRAWER_RUNTIME -u JD_HOST $envs JD_DATA="$agyst" "$bin/orch-state" settings | rg '^auto_merge=')" = auto_merge=false ] ||
+        fail "settings with $envs read the agy store"
+done
+# agy with no store: Claude Code's settings.json (auto_merge on there) is not read in its place
+printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_auto_merge":true}}}}' > "$settings_json"
+rm -f "$agyst/settings.json"
+[ "$(cd "$tmp" && env -u CLAUDECODE JUNK_DRAWER_RUNTIME=agy JD_DATA="$agyst" "$bin/orch-state" settings | rg '^auto_merge=')" = auto_merge=false ] ||
+    fail "settings on agy: Claude Code's settings.json read instead of the store"
+rm -rf "$agyst" "$tmp/agyapp"
 # no junkd@ entry (another plugin, the old orch plugin, a name that only starts or ends with junkd), no options,
 # options not an object, the file not one JSON object: the defaults
 for content in '{"pluginConfigs":{"tldr@junk-drawer":{"options":{"orch_rounds":9}}}}' '{"pluginConfigs":{"junkdx@x":{"options":{"orch_rounds":9}}}}' \

@@ -39,6 +39,9 @@ const HINTS: Record<OrchField, string> = {
   idle_stop: 'stop a finished agent nobody needs; off: report it',
   idle_stop_minutes: 'idle minutes of a finished agent before a stop',
   stall_minutes: 'minutes without a tool call (reviewers +5)',
+  auto_merge: 'ready + merge a task PR after the pre-merge gate; off: draft only',
+  merge_method: 'gh pr merge --<method>; the task branch is kept',
+  auto_merge_allow_pm_review: 'PM-REVIEW rows may pass an auto-merge; off: draft',
 }
 
 // The engine empties a field on Enter and only puts `value` back when it changed, so every Enter draws the field

@@ -1,7 +1,7 @@
 {
   "name": "junkd",
   "description": "One plugin for handoff, orch, tldr, ctx-limit, ctx-tokens, the status line and the tools pane, plus the /junkd frame. /junkd:handoff saves a session handoff and /junkd:handon <id> resumes it; /junkd:ahandoff hands off automatically at a context threshold and resumes after the 5h rate limit. /junkd:orch runs the orchestration loop (/junkd:orch-init writes its .orch/config.md); the hooks module guards the main loop on Fable. /junkd:direction scores the code against the spec files the config names and lists the drift for a human decision. /junkd:deep-research <question> researches a broad question with parallel research sub-agents, checks the key facts against primary sources and writes one cited report. /junkd:security-audit [full|last] audits the whole repo in parallel units or only the changes since the committed checkpoint, source to sink, with the security-auditor role, and bin/security-gate gives the verdict. /junkd:tldr N summarizes, /junkd:tldr on|off keeps every reply terse. /junkd:ctx-limit sets a context-size limit a prompt hook enforces (block, warn or a command); /junkd:ctx-tokens reads the live context usage. /junkd:statusline wires a colored status line (context, branch, worktree, model, effort, rate limits; each segment a setting) into settings.json. /junkd:tools opens the tools pane: this session's agents over the repo's git worktrees, and the tools, MCP servers and skills the session used. /junkd:task-draft turns a task into a reviewed EGM spec (needs the optional egm plugin: claude plugin marketplace add google/elephant-goldfish-model && claude plugin install egm@egm) and an orch task file; with egm_models on it first checks that the lowest class of the model registry understands it. /junkd (and the ✚ junkd segment under the prompt) opens the junkd, handoff, orch, statusline, tools and egm tabs together (egm only while egm_enabled is on): the marketplace's plugins, every setting group (core, handoff, orch, tldr, ctx, statusline, tools, egm) and the commands. The hooks module exports $.junkd for other mods.",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "author": {
     "name": "Krab00"
   },
@@ -103,7 +103,7 @@
     "orch_monitor_pr": {
       "type": "boolean",
       "title": "Monitor PR",
-      "description": "After orch opens a task's draft PR, watch it through CI and review bots with pr-wait and fix real findings within the fix-round budget. The PR stays draft.",
+      "description": "After orch opens a task's draft PR, watch it through CI and review bots with pr-wait and fix real findings within the fix-round budget. The PR stays draft unless orch_auto_merge is on and the pre-merge gate passes.",
       "default": false
     },
     "orch_inject_rules": {
@@ -159,6 +159,25 @@
       "title": "Watchdog: stall after N minutes",
       "description": "Minutes a running agent may go without a tool call (none in flight) before it counts as stalled; a reviewer gets 5 more. A value under 1 is read as 1, one over 120 as 120.",
       "default": 15
+    },
+    "orch_auto_merge": {
+      "type": "boolean",
+      "title": "Auto-merge",
+      "description": "Off (default): orch opens draft PRs and never merges. On: a task PR is marked ready and merged only after the fail-closed pre-merge gate of /junkd:orch passes; any gap leaves it draft. --auto-merge / --no-auto-merge override it for one run.",
+      "default": false
+    },
+    "orch_merge_method": {
+      "type": "string",
+      "title": "Auto-merge: method",
+      "description": "The gh pr merge method of an auto-merge: merge (a merge commit, the default), squash or rebase. The task branch is never deleted.",
+      "options": ["squash", "merge", "rebase"],
+      "default": "merge"
+    },
+    "orch_auto_merge_allow_pm_review": {
+      "type": "boolean",
+      "title": "Auto-merge: allow PM-REVIEW rows",
+      "description": "Off (default): a task with a PM-REVIEW row is never auto-merged; its PR stays draft for a human. On: PM-REVIEW rows do not block an auto-merge.",
+      "default": false
     },
     "tldr_enabled": {
       "type": "boolean",

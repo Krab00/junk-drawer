@@ -2,8 +2,8 @@
 
 `orch` is a **project-agnostic orchestration loop** for Claude Code. Point it at a repo and it
 picks tasks from a canonical store, delegates each one to subagents, verifies **every acceptance
-criterion against real tool evidence**, round-caps the fix loop, and opens **draft PRs** — while
-keeping the base branch untouchable and the heavy build/test/screenshot output out of the
+criterion against real tool evidence**, round-caps the fix loop, and opens **draft PRs** (merged only by the opt-in auto-merge,
+after its fail-closed gate) — while keeping the base branch untouchable and the heavy build/test/screenshot output out of the
 orchestrator's own context.
 
 orch is part of the **junkd** plugin. This is the long-form companion to the orch section of [junkd's README](../README.md#orch), the
@@ -79,7 +79,7 @@ Two more principles hold the whole thing together:
                   └───────────┬───────────┘        final round FRESH impl. + diff + why
                               │                     still failing after R → blocked + escalate
                     ┌─────────▼──────────┐
-                    │  6. DRAFT PR        │  gh pr create --draft  (humans merge, never orch)
+                    │  6. DRAFT PR        │  gh pr create --draft  (humans merge; orch only with orch_auto_merge, after its gate)
                     └─────────┬──────────┘
                               │
                   next task (chain/batch/all)  … then  BACKLOG: DRAINED | REMAINING | BLOCKED
@@ -107,7 +107,7 @@ Step by step, as the shipped `commands/orch.md` runs it:
    **one merged verdict table plus a `FAILING:` list**. See the subagent roles below.
 
 5. **Resolve — round strategy.** All criteria PASS (or PM-REVIEW) → the task is `done` and a
-   **draft PR** is opened. Any FAIL → the fix loop runs, handing back **only** the failing
+   **draft PR** is opened (merged only with `orch_auto_merge` on, after the pre-merge gate; see Auto-merge below). Any FAIL → the fix loop runs, handing back **only** the failing
    criteria, capped at `--rounds R` (default 3):
    - **Round 1** — the implementer's first build.
    - **Middle rounds** — the **same** implementer, given only the failing criteria.
@@ -269,6 +269,17 @@ rule adds its check in the same branch. The loop never edits the config silently
 | `--deep` | Force the `lead-implementer` contract-freeze + file-disjoint fan-out for a big task. |
 | `--skip <ids\|none>` / `--with <ids>` | The run's stages (`test-audit`, `ui`, `e2e`, `test-plan`, `security`, `direction`, `pr-monitor`; `implement` and `verify` are locked on). Without them Claude Code opens the stage picker pane and other hosts ask once; a skipped stage is a `SKIPPED (user)` row, never a pass. |
 | `--single-pr[=<branch>]` | Ship the whole run as **one** integration branch + **one** draft PR (each task is still independently verified; only the PR tail changes). |
+| `--auto-merge` / `--no-auto-merge` | The run's `orch_auto_merge`, overriding the setting for this run; `--no-auto-merge` beats a setting of true. |
+
+**Auto-merge (opt-in, off by default):** with the `orch_auto_merge` setting on, or `--auto-merge` for one run
+(`--no-auto-merge` beats a setting of true), a task PR is marked ready and merged
+(`gh pr merge <pr> --<orch_merge_method> --match-head-commit <sha>`, `merge` by default, the task branch kept) only
+after a fail-closed pre-merge gate: every criterion PASS (a `PM-REVIEW` row blocks unless
+`orch_auto_merge_allow_pm_review` is on), the security gate and the direction check before the merge when the run
+has them, `pr-wait` exit 0, and a read of the PR's head sha and merge state after it is marked ready. Any gap leaves
+the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to
+draft. In `chain` and `all` the next task then branches from the refreshed base. The `orch/run` task-files PR is
+never merged, and a `free` run never auto-merges.
 
 **Autonomous drain:** `/loop /junkd:orch all` runs a fresh cycle each iteration, keying off the final
 `BACKLOG:` line and stopping on `DRAINED` or `BLOCKED`.
@@ -432,7 +443,7 @@ Evidence files land in `<tasks_dir>/<ID>.evidence/`.
    (`gh pr create --draft …`). The run prints
    `BACKLOG: DRAINED`.
 
-You review and merge the PR — `orch` never does.
+You review and merge the PR — `orch` never does, unless you turned `orch_auto_merge` on (see Auto-merge above).
 
 ---
 

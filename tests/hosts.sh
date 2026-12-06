@@ -368,6 +368,9 @@ cfgd="$tmp/cfg-store"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get handoff_circuit_retries)" = "3" ] || fail "junkd-cfg default handoff_circuit_retries is not 3"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get statusline_ctx)" = "true" ] || fail "junkd-cfg default statusline_ctx is not true"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get egm_enabled)" = "false" ] || fail "junkd-cfg default egm_enabled is not false"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_auto_merge)" = "false" ] || fail "junkd-cfg default orch_auto_merge is not false"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_merge_method)" = "merge" ] || fail "junkd-cfg default orch_merge_method is not merge"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_auto_merge_allow_pm_review)" = "false" ] || fail "junkd-cfg default orch_auto_merge_allow_pm_review is not false"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get unknown_future_key --default fallback)" = "fallback" ] ||
     fail "junkd-cfg get --default did not return fallback for unknown key"
 [ ! -e "$cfgd" ] || fail "junkd-cfg read-only commands created $cfgd"
@@ -389,6 +392,9 @@ jq -e '
     and (.[] | select(.key == "core_output_style") | .default == "off" and .options == ["ste","off"])
     and (.[] | select(.key == "handoff_threshold") | .default == 300 and .unit == "k_tokens")
     and (.[] | select(.key == "ctx_threshold") | .default == 300000 and .unit == "tokens")
+    and (.[] | select(.key == "orch_auto_merge") | .default == false and .type == "boolean" and .tab == "orch")
+    and (.[] | select(.key == "orch_merge_method") | .default == "merge" and .options == ["squash","merge","rebase"] and .tab == "orch")
+    and (.[] | select(.key == "orch_auto_merge_allow_pm_review") | .default == false and .type == "boolean" and .tab == "orch")
 ' <<<"$schema_json" >/dev/null || fail "junkd-cfg schema missing expected metadata"
 
 # Set (<key>=<val> and <key> <val>), list --json, unset, reset.
@@ -414,6 +420,9 @@ for bad_args in \
     "set core_cache_check_sessions=99" \
     "set ctx_threshold=500" \
     "set handoff_enabled=maybe" \
+    "set orch_auto_merge=maybe" \
+    "set orch_merge_method=fast-forward" \
+    "set orch_merge_method=squash--admin" \
     "set egm_models=true"; do
     set +e
     # shellcheck disable=SC2086
@@ -423,6 +432,16 @@ for bad_args in \
     [ "$rc" != 0 ] && [ -n "$err_out" ] || fail "junkd-cfg accepted invalid '$bad_args' (rc=$rc)"
     cmp -s "$cfgd/settings.json" "$tmp/settings.before" || fail "junkd-cfg modified settings.json on rejected '$bad_args'"
 done
+
+# The auto-merge rows written by junkd-cfg are what orch-state settings reads on agy (ADHOC-1 AC15): on, a method in
+# any case, and reset back to the defaults (off, merge).
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" set orch_auto_merge=on orch_merge_method=Squash orch_auto_merge_allow_pm_review=true
+am_state() { env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy JD_DATA="$cfgd" "$skills/orch/bin/orch-state" settings | rg '^(auto_merge|merge_method|auto_merge_allow_pm_review)=' | tr '\n' ' '; }
+[ "$(am_state)" = 'auto_merge=true merge_method=squash auto_merge_allow_pm_review=true ' ] || fail "orch-state on agy does not read junkd-cfg's auto-merge rows: $(am_state)"
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" reset orch_auto_merge
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" reset orch_merge_method
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" reset orch_auto_merge_allow_pm_review
+[ "$(am_state)" = 'auto_merge=false merge_method=merge auto_merge_allow_pm_review=false ' ] || fail "orch-state on agy after a junkd-cfg reset: $(am_state)"
 
 # Cross-field constraint: egm_enabled=true + egm_models=true together succeeds.
 "${noh[@]}" "$jcfg_link" --data-dir "$cfgd" set egm_enabled=true egm_models=true

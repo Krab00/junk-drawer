@@ -196,7 +196,7 @@ Every setting is a `userConfig` row of junkd, keyed `<group>_<field>`, and a `/c
 |---|---|---|
 | core | `core_output_style`, `core_cache_check_sessions` | [Output style](#output-style-ste), [prompt-cache check](#prompt-cache-check-claude-code-only) |
 | handoff | `handoff_enabled`, `handoff_threshold`, `handoff_checkEvery`, `handoff_autoOn`, `handoff_resumeAfterLimit`, `handoff_staleDays`, `handoff_segment` | [handoff settings](#settings-1) |
-| orch | `orch_enabled`, `orch_guard`, `orch_allow_fable_agents`, `orch_implementer_ctx_k`, `orch_ui_review`, `orch_monitor_pr`, `orch_inject_rules`, `orch_rounds`, `orch_claude_md`, `orch_dashboard_refresh`, `orch_dashboard_window_h`, `orch_watchdog`, `orch_idle_stop`, `orch_idle_stop_minutes`, `orch_stall_minutes` | [orch settings](#settings-2), [dashboard](#dashboard), [watchdog settings](#settings-7) |
+| orch | `orch_enabled`, `orch_guard`, `orch_allow_fable_agents`, `orch_implementer_ctx_k`, `orch_ui_review`, `orch_monitor_pr`, `orch_inject_rules`, `orch_rounds`, `orch_claude_md`, `orch_dashboard_refresh`, `orch_dashboard_window_h`, `orch_watchdog`, `orch_idle_stop`, `orch_idle_stop_minutes`, `orch_stall_minutes`, `orch_auto_merge`, `orch_merge_method`, `orch_auto_merge_allow_pm_review` | [orch settings](#settings-2), [dashboard](#dashboard), [watchdog settings](#settings-7) |
 | tldr | `tldr_enabled`, `tldr_terse`, `tldr_sentences` | [tldr settings](#settings-3) |
 | ctx | `ctx_enabled`, `ctx_threshold`, `ctx_action`, `ctx_cmd` | [ctx-limit settings](#settings-4) |
 | statusline | `statusline_enabled`, `statusline_ctx`, `statusline_branch`, `statusline_worktree`, `statusline_model`, `statusline_effort`, `statusline_limits` | [statusline settings](#settings-5) |
@@ -618,7 +618,7 @@ helper scripts.
 A **project-agnostic orchestration loop** for Claude Code. Point it at a repo, and it picks tasks
 from a canonical store, delegates each to an `implementer` subagent, verifies **every acceptance
 criterion against real tool evidence** (not the implementer's word) through a `verify-coordinator`,
-round-caps the fix loop, and opens **draft PRs** — while keeping the base branch untouchable and
+round-caps the fix loop, and opens **draft PRs** (merged only by the opt-in auto-merge) — while keeping the base branch untouchable and
 the heavy build/test/screenshot output out of the orchestrator's own context.
 
 It's a portable extraction of a loop proven on a real product backlog. Every project fact (task
@@ -706,7 +706,8 @@ above is the run's security verdict.
 
 Flags (any mode): `--rounds R` (fix-loop cap, default the `rounds` setting) · `--base <branch>` · `--deep` (fan-out a
 big task via `lead-implementer`) · `--single-pr[=<branch>]` (one integration branch + one draft PR
-for the whole run) · `--skip <ids|none>` / `--with <ids>` (the run's stages: `test-audit`, `ui`, `e2e`, `test-plan`,
+for the whole run) · `--auto-merge` / `--no-auto-merge` (the run's `orch_auto_merge`, overriding the setting for this
+run; `--no-auto-merge` beats a setting of true) · `--skip <ids|none>` / `--with <ids>` (the run's stages: `test-audit`, `ui`, `e2e`, `test-plan`,
 `security`, `direction`, `pr-monitor`; without them Claude Code opens the stage picker pane and other hosts ask; a
 skipped stage is a `SKIPPED (user)` row, never a pass).
 
@@ -730,7 +731,14 @@ An `all` or `--single-pr` run whose config declares `specs:` ends with the direc
    `blocked` and escalated.
 
 The base branch is untouchable throughout: all work lands on task branches in worktrees, only draft
-PRs are opened, and **humans merge**.
+PRs are opened, and **humans merge**. The one exception is opt-in: with `orch_auto_merge` on (or `--auto-merge`), a
+task PR is marked ready and merged (`gh pr merge <pr> --<orch_merge_method> --match-head-commit <sha>`, the task branch
+kept) only after a fail-closed pre-merge gate: every criterion PASS (a `PM-REVIEW` row blocks unless
+`orch_auto_merge_allow_pm_review`), the security gate and the direction check before the merge when the run has them,
+`pr-wait` exit 0, and a read of the PR's head sha and merge state. Any gap leaves the PR draft, with the reason in the
+task file and the summary; a merge that fails after ready puts the PR back to draft. In `chain` and `all` the next
+task then branches from the refreshed base. The `orch/run` task-files PR is never merged, and a `free` run never
+auto-merges. Off (the default), nothing changes.
 
 ### Autonomous drain
 
@@ -904,8 +912,8 @@ session folders can be removed by hand.
 
 #### Settings
 
-`/junkd:orch panel` toggles the pane: one Settings tab with the fourteen rows (`tab` moves, `enter` saves a
-field, a letter flips a switch or focuses a field, the guard's options are buttons, `q` closes) and the
+`/junkd:orch panel` toggles the pane: one Settings tab with the eighteen rows (`tab` moves, `enter` saves a
+field, a letter flips a switch or focuses a field, the guard's and the merge method's options are buttons, `q` closes) and the
 `dashboard: open ▸` line, which opens [the dashboard](#dashboard) as `/junkd:dashboard` does.
 The same rows are in `/config` under plugin `junkd` (`junkd.orch_<field>`), and the first four and
 `orch_claude_md` in the /junkd pane.
@@ -917,7 +925,7 @@ The same rows are in `/config` under plugin `junkd` (`junkd.orch_<field>`), and 
 | `orch_allow_fable_agents` | boolean | `false` | Let the main loop spawn a subagent on an explicit Fable model (the user asked) |
 | `orch_implementer_ctx_k` | number | `400` | Reuse an implementer for a fix round only while its context is under this many k tokens (50–1000) |
 | `orch_ui_review` | boolean | `true` | Run `ui-reviewer` on the UI criteria when the config declares `web`; off, they are `PM-REVIEW` rows |
-| `orch_monitor_pr` | boolean | `false` | After a task's draft PR opens, watch it through CI and review bots with `bin/pr-wait` and fix real findings within the fix-round budget; false positives get a reply and are resolved. The PR stays draft |
+| `orch_monitor_pr` | boolean | `false` | After a task's draft PR opens, watch it through CI and review bots with `bin/pr-wait` and fix real findings within the fix-round budget; false positives get a reply and are resolved. The PR stays draft (an auto-merge comes only from `orch_auto_merge` and its gate) |
 | `orch_inject_rules` | boolean | `true` | Print `ORCHESTRATOR.md` into the main session at start (the flag file `junkd/orch-rules-off` while off) |
 | `orch_rounds` | number | `3` | Fix rounds per task; `--rounds` overrides it for one run (1–10) |
 | `orch_claude_md` | boolean | `false` | On: the `## Orchestrator mode` section of `~/.claude/CLAUDE.md` becomes the `junkd:orch` pointer block; off: the block is removed (the original section only from the backup). Runs at once and at every session start while `orch_enabled` is on; see [the CLAUDE.md pointer block](#the-claudemd-pointer-block-orch_claude_md) |
@@ -927,10 +935,13 @@ The same rows are in `/config` under plugin `junkd` (`junkd.orch_<field>`), and 
 | `orch_idle_stop` | boolean | `true` | The watchdog stops idle leftovers; off: it reports them only |
 | `orch_idle_stop_minutes` | number | `10` | Idle minutes before a finished agent with no task in progress is stopped (1–120) |
 | `orch_stall_minutes` | number | `15` | Minutes without a tool call before a running agent counts as stalled; a reviewer gets 5 more (1–120) |
+| `orch_auto_merge` | boolean | `false` | Off: PRs stay draft and orch never merges. On: a task PR is marked ready and merged only after the fail-closed pre-merge gate of `/junkd:orch` passes; any gap leaves it draft. `--auto-merge` / `--no-auto-merge` override it for one run. Only a JSON `true` turns it on when read |
+| `orch_merge_method` | string (`squash`, `merge`, `rebase`) | `merge` | The `gh pr merge` method of an auto-merge; any other value reads as `merge`. The task branch is never deleted |
+| `orch_auto_merge_allow_pm_review` | boolean | `false` | Off: a task with a `PM-REVIEW` row is never auto-merged; its PR stays draft for a human. On: `PM-REVIEW` rows do not block the gate |
 
 Scope: user-global; project/session overrides: planned.
 
-A value that does not fit (a guard word other than the three, a number out of range or not whole)
+A value that does not fit (a guard word other than the three, a merge method other than the three, a number out of range or not whole)
 is refused on every write path: the pane, `$.junkd.set` and the `/config` menu alike; a switch takes
 `true`, `'true'` or `'on'` as on, anything else as off.
 
@@ -944,7 +955,7 @@ as `Junkd`) beside the API reference, typed. The orch part:
 
 - `schema()` — one entry per setting of every group; orch's are `group: 'orch'`, keyed `orch_<field>`:
   `{ key, group, field, type, title, default, main, options? }`; `main` marks `orch_enabled`,
-  `orch_guard`, `orch_allow_fable_agents`, `orch_implementer_ctx_k` and `orch_claude_md`; `orch_guard` carries its `options`.
+  `orch_guard`, `orch_allow_fable_agents`, `orch_implementer_ctx_k` and `orch_claude_md`; `orch_guard` and `orch_merge_method` carry their `options`.
 - `get({ key })` — the current value of a setting (`get({ key: 'orch_rounds' })`).
 - `set({ key, value, scope? })` — writes `junkd.orch_<field>` through `$.config` and resolves to the
   stored value; refused (unknown key, a value that does not fit, a `config.set` hook's deny) it rejects
@@ -967,8 +978,10 @@ of truth — no separate manifest to drift):
 
 - `bin/orch-state` — task-store CRUD (`list` / `set` / `reset-stale [--blocked]` / `new` /
   `cfg <key>` / `id <id>` / `settings`). `settings` prints `enabled`, `rounds`, `ui_review`,
-  `monitor_pr`, `implementer_ctx_k` and `inject_rules` as `/junkd:orch` uses them (read from `settings.json`, the `orch_*`
-  options of [the shell rule](#settings)'s entry, clamped like the hooks module).
+  `monitor_pr`, `implementer_ctx_k`, `inject_rules`, `auto_merge`, `merge_method` and `auto_merge_allow_pm_review` as
+  `/junkd:orch` uses them (read from `settings.json`, the `orch_*` options of [the shell rule](#settings)'s entry,
+  clamped like the hooks module; on Antigravity CLI from the `junkd-cfg` store `$JD_DATA/settings.json`). The
+  auto-merge switches are true only for a JSON `true`, and `merge_method` is `merge` unless it is one of the three.
   All three scripts work on the checkout they run in; from a task worktree (`<project>/.worktrees/<id>`,
   which has no `.orch/`) on the nearest enclosing checkout that has one (`orch-state root` prints it). The config's `tasks_dir` must be a relative path to a folder under the project's `.orch/` (no `..` segment, and its real path, symlinks resolved, below `.orch/`; never `.orch/` itself), or the scripts stop. `list` hides every `_`-prefixed file (they are
   not tasks) and marks a file without a closed frontmatter block `invalid`; `set` refuses it.
