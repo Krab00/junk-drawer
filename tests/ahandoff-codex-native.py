@@ -16,6 +16,38 @@ def dispatch(server, request_id, method, params):
     raise RuntimeError(f"server exited during {method}")
 
 
+def check_settings_package(project, env):
+    codex = Path(env["CODEX_HOME"])
+    [bundle] = (codex / "plugins/cache/junk-drawer/junkd").iterdir()
+    junkd = bundle / "skills/junkd/bin"
+    state = bundle / "skills/task-draft/bin/task-draft-state"
+    agy = codex.parent / "agy"
+    agy.mkdir()
+    (agy / "settings.json").write_text('{"egm_enabled":true,"egm_answers":"auto"}')
+    egm = codex.parent / "egm"
+    (egm / "skills/egm-draft").mkdir(parents=True)
+    (egm / "skills/egm-draft/SKILL.md").touch()
+    conflicting = {**env, "JD_HOST": "agy", "JD_DATA": str(agy), "EGM_ROOT": str(egm)}
+
+    def run(*args):
+        return subprocess.check_output(args, cwd=project, env=conflicting, text=True, timeout=10)
+
+    assert run(state, "settings", "--host", "codex") == (
+        "enabled=false\nmodels=false\nanswers=manual\nhost=codex\n"
+    )
+    run(junkd / "junkd-cfg", "--codex", "set", "egm_enabled=true")
+    assert run(state, "settings", "--host", "codex") == (
+        "enabled=true\nmodels=false\nanswers=manual\nhost=codex\n"
+    )
+    assert run(state, "egm", "--host", "codex") == f"egm: installed\nroot={egm}\n"
+    assert run(state, "models", "--host", "codex") == ""
+    out = run(junkd / "junkd-doctor", "--codex")
+    assert "junkd plugin hooks listed in working-directory inventory" in out
+    assert "untrusted:" in out
+    assert "unknown" not in out
+    assert (agy / "settings.json").read_text() == '{"egm_enabled":true,"egm_answers":"auto"}'
+
+
 def check(project, env):
     proc = subprocess.Popen(["codex", "app-server", "--stdio"], cwd=project, env=env,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -86,5 +118,6 @@ if __name__ == "__main__":
         for args in (["marketplace", "add", str(repo)], ["add", "junkd@junk-drawer"]):
             subprocess.run(["codex", "plugin", *args], env=env, cwd=project,
                            check=True, stdout=subprocess.PIPE, timeout=30)
+        check_settings_package(project, env)
         check(project, env)
         print("Native Codex 0.174.0 withheld the untrusted hook and dispatched the approved hook")
