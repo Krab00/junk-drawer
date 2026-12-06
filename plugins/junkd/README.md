@@ -865,7 +865,9 @@ toast), and again at every session start from `scripts/setup.sh`, which reads `o
 while `junkd/orch-off` is there), nor while `settings.json` is missing or does not parse. `tests/claude-md.sh`
 (run by `tests/smoke.sh`) covers both modes and the session-start run.
 
-### The main-loop guard (Claude Code only)
+### The Claude Code hooks-module main-loop guard
+
+For the separate opt-in Codex delegation guard, see [Codex CLI parity](#codex-cli-01740-parity).
 
 `hooks/orch.tsx` is orch's part of junkd's hooks module (`hooks/index.tsx`). On a Fable main loop the rule
 sheet says "plan and delegate"; the guard enforces it. It checks the main loop's own tool calls only: a
@@ -1530,7 +1532,7 @@ A watchdog over the agents of this session, part of orch. It costs no tokens: on
 a 30 s timer in the hooks module; on the other hosts it is the bash script `bin/orch-watch`. No model is in the
 loop, and it never respawns anything.
 
-### The rules
+### The Claude Code watchdog rules
 
 The watchdog looks at each agent the main loop spawned. An agent spawned by another agent is its parent's
 business and is skipped, and the main loop itself is never watched or stopped.
@@ -1581,7 +1583,18 @@ Every stop, death, stall and reported leftover is also one JSON line `{t, agent,
 ${CLAUDE_CONFIG_DIR:-~/.claude}/junkd/orch/watchdog/<session id>.log
 ```
 
-### The other hosts: `bin/orch-watch`
+### Codex CLI: `bin/orch-watch`
+
+`$junkd:orch watchdog` reports the selected project and session’s spawn edges and registered Git worktrees.
+It prints agent, role, edge status (`open` or `closed`), worktree, branch and worktree state. Edge status describes
+the recorded relationship and cannot establish liveness, idle time or a stop verdict. Select a session with `--session ID`,
+`ORCH_SESSION` or `CODEX_THREAD_ID`, in that order. `--once` refreshes the report and exits; otherwise the helper polls
+at `--interval` seconds. `--all` retains the same project and session scope. An unavailable database, missing session
+or foreign session yields an empty agent list. The Codex path is read-only and has no agent-control commands.
+
+### Process-based hosts: `bin/orch-watch`
+
+On Kimi Code, OpenCode, Antigravity CLI and headless Claude Code, the script uses process and stop-record metadata.
 
 ```
 orch-watch [--once] [--all] [--interval S] [--idle-minutes N] [--no-stop] [--session ID]
@@ -1597,8 +1610,8 @@ verdict, by the rules above.
 The records hold no project, so a session belongs to the project whose folder in `projects/` holds its transcript
 (`<session>.jsonl`): this project's folder or one of its worktrees'; a session with no transcript found counts as this
 project's. By default the table has the live agents of this project only (status `idle`, `running`, `alive`), the
-ones marked `stop, report only` included: on these hosts the table is the only place that shows which live agents
-need a manual stop. A last line counts the finished ones (`done`, `gone` rows) and the live agents of other
+ones marked `stop, report only` included. Those verdicts are available only in the process-based report; the
+separate Codex graph report has no stop verdicts. A last line counts the finished ones (`done`, `gone` rows) and the live agents of other
 projects (`5 finished · 2 other projects`). A process in a task worktree belongs to the task's implementer record
 when it has one, not to a newer reviewer record of the same task (a fix round). `--all` lists everything: the
 finished agents, the live agents of other projects
@@ -1611,7 +1624,7 @@ row of `settings.json`, else 10. Without `jq` it says so and exits 0.
 |---|---|---|
 | Claude Code | the hooks module (and `bin/orch-watch` in a headless run) | Yes, through `TaskStop`, while `orch_idle_stop` is on |
 | Codex CLI | `bin/orch-watch` (scoped spawn edges and registered worktrees) | Report only; no agent control in junkd |
-| Kimi Code, OpenCode | `bin/orch-watch` (the `orch` skill's `./bin/orch-watch`) | Report only |
+| Kimi Code, OpenCode, Antigravity CLI | `bin/orch-watch` (the `orch` skill's `./bin/orch-watch`) | Report only |
 
 `--no-stop` says the same on any host. On Claude Code the plugin root's `bin/orch-watch` is the same script.
 
