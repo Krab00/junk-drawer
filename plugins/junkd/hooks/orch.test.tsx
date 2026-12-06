@@ -11,6 +11,8 @@ import { orchCatchDeny } from './orch'
 import { rowsOf } from './settings'
 import { declaresSecurity, hasStageFlags, isRun, isUnattended, stageArgs, stageRows, unsupportedBackend } from './orch-stages'
 
+// O as the module defines it, before any test or load writes to it: the auto-merge rows start off.
+const O_AT_IMPORT = { ...O }
 const CFG = '/fake/claude'
 const FABLE = 'claude-fable-5-1'
 const OPUS = 'claude-opus-5-5'
@@ -471,6 +473,10 @@ test('settings: defaults for missing or wrong types, the number rows clamped to 
   applyOrchSettings({ guard: 'off', implementer_ctx_k: '600', rounds: '2' })
   expect({ ...O }).toMatchObject({ guard: 'off', implementer_ctx_k: 600, rounds: 2 })
   applyOrchSettings({})
+})
+
+test('settings: before any load the auto-merge rows are off and the method is merge', () => {
+  expect(O_AT_IMPORT).toMatchObject({ auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false })
 })
 
 test('settings: the auto-merge rows at load are off unless a JSON true says so; merge_method is one of three, else merge', () => {
