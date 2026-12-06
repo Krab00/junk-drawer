@@ -414,7 +414,7 @@ function agentCard(a){
   var r=el("div","row");r.appendChild(el("span",null,"last tool call"));r.appendChild(el("span",null,agoN(a.lastCallSec)));c.appendChild(r);
   r=el("div","row");r.appendChild(el("span",null,"last step"));var ls=el("span",null,a.lastStep||"—");ls.title=ls.textContent;r.appendChild(ls);c.appendChild(r);
   r=el("div","row");r.appendChild(el("span",null,"context"));r.appendChild(el("span",null,a.ctx));c.appendChild(r);
-  var w=el("div","wt",a.worktree+(a.worktreeState?" · "+a.worktreeState:""));w.title=w.textContent;c.appendChild(w);
+  var w=el("div","wt",(a.worktree||"")+(a.worktreeState?" · "+a.worktreeState:""));w.title=w.textContent;c.appendChild(w);
   if(a.deadNote)c.appendChild(el("div","deadnote",a.deadNote));
   if(a.status==="dead")c.appendChild(el("div","deadnote","SendMessage resumes it from its transcript"));
   activator(c,function(){openAgent(a.name,c)});
