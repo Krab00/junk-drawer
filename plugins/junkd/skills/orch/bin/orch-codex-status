@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Read the Codex 0.174.0 thread graph and current Git worktree metadata."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+
+
+def git(cwd, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(cwd), *args], stderr=subprocess.DEVNULL
+    ).decode()
+
+
+def agents(session):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session):
+        return []
+
+    # Git's registered worktrees identify the project even from a linked checkout
+    # outside the root. A nested unrelated repository is not one of these.
+    worktrees = {}
+    for entry in git(".", "worktree", "list", "--porcelain", "-z").split("\0\0"):
+        fields = entry.split("\0")
+        if fields[0].startswith("worktree "):
+            path = Path(fields[0][9:]).resolve()
+            branch = next((v[18:] for v in fields if v.startswith("branch refs/heads/")), None)
+            worktrees[path] = branch or "(detached)"
+
+    def worktree(cwd):
+        path = Path(cwd)
+        if not path.is_absolute():
+            return None
+        path = path.resolve()
+        if path in worktrees and not path.is_dir():
+            return path
+        try:
+            top = Path(git(path, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+        return top if top in worktrees else None
+
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    db = (home / "state_5.sqlite").resolve()
+    # URI mode=ro refuses to create a cold database and observes WAL updates.
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        parent = conn.execute("SELECT cwd FROM threads WHERE id = ?", (session,)).fetchone()
+        if not parent or not worktree(parent[0]):
+            return []
+        pending = [session]
+        seen = {session}
+        result = []
+        while pending:
+            rows = conn.execute("""
+                SELECT t.id, t.cwd, t.agent_nickname, t.agent_role, t.model, e.status
+                FROM thread_spawn_edges e JOIN threads t ON t.id = e.child_thread_id
+                WHERE e.parent_thread_id = ?
+                ORDER BY t.id
+            """, (pending.pop(),))
+            for thread, cwd, nickname, role, model, status in rows:
+                if thread in seen:
+                    continue
+                seen.add(thread)
+                path = worktree(cwd)
+                if path is None:
+                    continue
+                pending.append(thread)
+                result.append({
+                    "name": f"{nickname} ({thread})" if nickname else thread,
+                    "role": role or "subagent",
+                    "model": model or "—",
+                    "status": status if status in ("open", "closed") else "unknown",
+                    "worktree": str(path),
+                    "branch": worktrees[path],
+                    "worktreeState": "present" if path.is_dir() else "missing",
+                })
+        return result
+
+
+try:
+    print(json.dumps(agents(sys.argv[1])))
+except (OSError, sqlite3.Error, subprocess.CalledProcessError, ValueError, TypeError):
+    print("[]")

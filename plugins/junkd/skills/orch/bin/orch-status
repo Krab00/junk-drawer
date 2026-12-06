@@ -15,6 +15,8 @@
 # junkd/orch/_agents/<session>/ (or $JD_DATA/orch/_agents/ on agy; ORCH_SESSION, else the newest folder), the OAuth usage endpoint (macOS keychain on Claude only; any
 # failure is no usage), git for repo and branch. Env: ORCH_DASHBOARD_WINDOW_H (hours the timeline shows, 1-168; else the
 # orch_dashboard_window_h setting, else 24), ORCH_NOW_MS (the clock), ORCH_STATUS_NO_USAGE=1 (no keychain, no network).
+# On Codex: reads only the selected thread’s spawn-edge and Git worktree metadata (ORCH_SESSION, else CODEX_THREAD_ID);
+# default output is ${CODEX_HOME:-$HOME/.codex}/junk-drawer/orch/dashboard/<hash>/<session>/.
 # Exit 0 with a partial file rather than nothing (no jq: an empty status and a note on stderr); 2 on bad arguments.
 set -u
 
@@ -52,6 +54,12 @@ hostlib="$here/../../junkd:handoff/bin/host-lib"
 cfg="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
 agy_app="${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}"
 jd_data="${JD_DATA:-$agy_app/junk-drawer}"
+is_codex=0
+if [ "${JD_HOST:-}" = codex ] || [ "${JUNK_DRAWER_RUNTIME:-}" = codex ]; then
+  is_codex=1
+elif [ -z "${JD_HOST:-}" ] && [ -z "${JUNK_DRAWER_RUNTIME:-}" ]; then
+  if ( . "$hostlib" 2>/dev/null && jd_host 2>/dev/null && [ "${JD_HOST:-}" = codex ] ); then is_codex=1; fi
+fi
 is_agy=0
 if [ "${JD_HOST:-}" = agy ] || [ "${JUNK_DRAWER_RUNTIME:-}" = agy ]; then
   is_agy=1
@@ -69,7 +77,11 @@ if [ -z "$out" ]; then
     hash=$( . "$hostlib" 2>/dev/null && jd_hash8 "$top" ) || hash=""
     [[ "$hash" =~ ^[0-9a-f]{8}$ ]] || { echo "orch-status: the repo folder could not be hashed (host-lib: no shasum, md5sum or md5)" >&2; exit 1; }
   fi
-  if [ "$is_agy" = 1 ]; then
+  if [ "$is_codex" = 1 ]; then
+    sid="${ORCH_SESSION:-${CODEX_THREAD_ID:-}}"
+    [[ "$sid" =~ ^[A-Za-z0-9_-]+$ ]] || sid=_none
+    out="${CODEX_HOME:-${HOME:-}/.codex}/junk-drawer/orch/dashboard/$hash/$sid"
+  elif [ "$is_agy" = 1 ]; then
     out="$jd_data/orch/dashboard/$hash"
   else
     out="$cfg/junkd/orch/dashboard/$hash"
@@ -98,6 +110,7 @@ fi
 
 # The usage windows from the OAuth endpoint, `{}` on any failure. The token goes to curl on stdin, never in argv.
 usage_json() {
+  [ "$is_codex" = 1 ] && { echo '{}'; return; }
   [ "$is_agy" = 1 ] && { echo '{}'; return; }
   [ "${ORCH_STATUS_NO_USAGE:-}" = 1 ] && { echo '{}'; return; }
   [ "$(uname -s 2>/dev/null)" = Darwin ] || { echo '{}'; return; }
@@ -151,6 +164,12 @@ inputs() {
       n=${f##*/}
       jq -Rsc --arg n "$n" '{kind: "task", name: $n, text: .}' 2>/dev/null <"$f"
     done
+  fi
+  if [ "$is_codex" = 1 ]; then
+    if command -v python3 >/dev/null 2>&1; then
+      python3 "$here/orch-codex-status" "${ORCH_SESSION:-${CODEX_THREAD_ID:-}}" | jq -c '.[] | {kind: "codex", rec: .}'
+    fi
+    return 0
   fi
   if [ "$is_agy" = 1 ]; then
     adir="$jd_data/orch/_agents"
@@ -245,7 +264,9 @@ build() {
       | if ($d | test("^\\.orch/[^/]")) and ($d | split("/") | index("..") | not) then $d else ".orch/tasks" end')"
   fi
   [ -n "$top" ] && { branch=$(git -C "$top" rev-parse --abbrev-ref HEAD 2>/dev/null) || branch=""; }
-  if [ "$is_agy" = 1 ]; then
+  if [ "$is_codex" = 1 ]; then
+    settings=null
+  elif [ "$is_agy" = 1 ]; then
     settings=$(jq -cs 'if length == 1 then .[0] else null end' "$jd_data/settings.json" 2>/dev/null) || settings=null
     [ -n "$settings" ] || settings=null
   else
@@ -256,7 +277,7 @@ build() {
   local repo="${root:-$top}"
   repo="${repo%/}"; repo="${repo##*/}"
   inputs | jq -sc \
-    --argjson now "$now" --arg repo "$repo" --arg branch "$branch" --arg is_agy "$is_agy" \
+    --argjson now "$now" --arg repo "$repo" --arg branch "$branch" --arg is_agy "$is_agy" --arg is_codex "$is_codex" \
     --arg winenv "${ORCH_DASHBOARD_WINDOW_H-}" --arg haswin "${ORCH_DASHBOARD_WINDOW_H+1}" \
     --argjson settings "$settings" --argjson usage "$(usage_json)" --arg mk "$jd_mk" "$jd_rule"'
     def trim: sub("^\\s+"; "") | sub("\\s+$"; "");
@@ -323,7 +344,7 @@ build() {
      elif $is_agy == "1" then (($settings | objects) // {} | (.orch_dashboard_window_h // (((.pluginConfigs? | objects) // {}) | (jd_opts($mk)?).orch_dashboard_window_h?)) // null)
      else (($settings | objects) // {} | ((.pluginConfigs? | objects) // {}) | (jd_opts($mk)?).orch_dashboard_window_h? // null) end
       | hours) as $h
-    | {
+    | (if $is_codex == "1" then {agentStatusSource: "codex"} else {} end) + {
       mock: false,
       generatedAt: $now,
       repo: $repo,
@@ -336,8 +357,9 @@ build() {
         | {id: $t.id, title: $t.title, column: ($t.status | column)}
           + (if ($t.deps | length) > 0 then {deps: $t.deps} else {} end)
           + (if $v != null then $v else {} end)],
-      agents: [.[] | select(.kind == "agent" and (.rec | type) == "object")
-        | if $is_agy == "1" then
+      agents: [.[] | select(.kind == "codex" or (.kind == "agent" and (.rec | type) == "object"))
+        | if .kind == "codex" then .rec
+          elif $is_agy == "1" then
             {name: (((if (.rec.name? | type) == "string" and .rec.name != "" then .rec.name
                       elif (.rec.role? | type) == "string" and .rec.role != "" and (((.rec.type? | type) == "string" and .rec.type != "") or .rec.status == "running" or .rec.id != null) then .rec.role
                       else .id end)) | tostring),

@@ -15,8 +15,10 @@
        phases[]   {agent, model, kind: implement | verify | fix | done, start, end, ctx, killed, note}
                   start/end: epoch ms, "HH:MM" (today, or yesterday when later than now) or "YYYY-MM-DD HH:MM";
                   an open phase has end = window.end (drawn live). The writers add {id, open} for their own merge.
-     agents[]     {name, role, model, status: running | waiting | done | dead | queued, lastCallSec, ctx, task, round,
-                   branch, worktree, lastStep, deadNote, events[]}
+     agentStatusSource  "codex" when agent status is spawn edge metadata
+     agents[]     {name, role, model, status: running | waiting | done | dead | queued | open | closed | unknown, lastCallSec, ctx, task, round,
+                   branch, worktree, worktreeState, lastStep, deadNote, events[]}
+                  open/closed/unknown are Codex spawn edge states; worktreeState is present or missing.
      events[]     {t, text, kind: info | pass | fail}, newest first; t is "HH:MM" or epoch ms (an agent's events too)
      usage        {fiveHour, week}: percent of the rate-limit windows
      watchdog     {on, minutes}
