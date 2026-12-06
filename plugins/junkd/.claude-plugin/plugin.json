@@ -163,7 +163,7 @@
     "orch_auto_merge": {
       "type": "boolean",
       "title": "Auto-merge",
-      "description": "Off (default): orch opens draft PRs and never merges. On: a task PR is marked ready and merged only after the fail-closed pre-merge gate of /junkd:orch passes; any gap leaves it draft. --auto-merge / --no-auto-merge override it for one run.",
+      "description": "Off (default): orch opens draft PRs and never merges. On: a task PR is marked ready only after the pre-ready phase of the fail-closed pre-merge gate of /junkd:orch passes and merged only after its post-ready read passes; any gap leaves it draft (a gap after ready undoes the ready). --auto-merge / --no-auto-merge override it for one run.",
       "default": false
     },
     "orch_merge_method": {

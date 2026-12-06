@@ -399,7 +399,9 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
      `gh api repos/<o>/<r>/rules/branches/<base>`), on the verified head, decides. An empty `statusCheckRollup`, no
      required `contexts` or `checks` and no `required_status_checks` rule → `pr-wait` is not run, the line
      `checks: none` goes into the task file's verification section and §7, and the gate goes on to condition 5. A read
-     that fails, is cut short or answers for another head is a gap (fail-closed). Checks reported or required →
+     that fails, is cut short or answers for another head is a gap (fail-closed). Only an explicit empty list reads as
+     none: a `statusCheckRollup`, `required_status_checks`, `contexts` or `checks` field that is null or missing in the
+     read is a gap (fail-closed), never "none". Checks reported or required →
      `pr-wait` exit 0 stays required. A check that appears later and is not passing at the post-ready read keeps the
      merge state from `CLEAN`, a gap there.
   5. A read independent of `pr-wait` confirms the PR head equals the verified sha (the head the last

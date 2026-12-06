@@ -858,7 +858,9 @@ lacks "orch-ops brief phrases (ADHOC-2)" "$(flat "$(cat "$ops_md")")" 'states th
 needs "orch.md §5 no checks (ADHOC-2)" "$s5" \
     'exit 0 is required. The one exception is a PR with no checks: an `orch-ops` read of the PR'"'"'s check list (`gh pr view <pr> --json headRefOid,statusCheckRollup`) and of the base'"'"'s required checks (`gh api repos/<o>/<r>/branches/<base> --jq .protection.required_status_checks` and `gh api repos/<o>/<r>/rules/branches/<base>`), on the verified head, decides.' \
     'An empty `statusCheckRollup`, no required `contexts` or `checks` and no `required_status_checks` rule → `pr-wait` is not run, the line `checks: none` goes into the task file'"'"'s verification section and §7, and the gate goes on to condition 5.' \
-    'A read that fails, is cut short or answers for another head is a gap (fail-closed). Checks reported or required → `pr-wait` exit 0 stays required.' \
+    'A read that fails, is cut short or answers for another head is a gap (fail-closed).' \
+    'Only an explicit empty list reads as none: a `statusCheckRollup`, `required_status_checks`, `contexts` or `checks` field that is null or missing in the read is a gap (fail-closed), never "none".' \
+    'Checks reported or required → `pr-wait` exit 0 stays required.' \
     'A check that appears later and is not passing at the post-ready read keeps the merge state from `CLEAN`, a gap there.'
 needs "orch.md §0a no checks (ADHOC-2)" "$s0a" \
     'the **Pre-merge gate** of §5 still runs it, except for a PR with no checks, its condition 4);'
@@ -879,6 +881,18 @@ needs "orch.md §5 stale security (ADHOC-2)" "$s5" \
     'and the gate again from condition 4 (from condition 2 when its head is not the sha of the last PASSed Security run)'
 needs "orch.md Security gate stale (ADHOC-2)" "$sgate" \
     'PASS → its `security: PASS` line with the audited head sha, the task is covered while its head stays that sha; FAIL → its security fix rounds as below (a pushed fix makes the run stale, so the gate runs again on the new head, and it restarts `pr-wait`)'
+
+# r2: the orch_auto_merge description and the pane hint follow the two-phase gate in every mirror
+am_desc='Off (default): orch opens draft PRs and never merges. On: a task PR is marked ready only after the pre-ready phase of the fail-closed pre-merge gate of /junkd:orch passes and merged only after its post-ready read passes; any gap leaves it draft (a gap after ready undoes the ready). --auto-merge / --no-auto-merge override it for one run.'
+[ "$(jq -r '.userConfig.orch_auto_merge.description' "$plugin/.claude-plugin/plugin.json")" = "$am_desc" ] ||
+    fail "plugin.json: orch_auto_merge description is not the two-phase one"
+rg -qF -- "\"description\": \"$am_desc\"" "$plugin/skills/junkd/bin/junkd-cfg" || fail "junkd-cfg: orch_auto_merge description is not the two-phase one"
+needs "README.md orch_auto_merge row (ADHOC-2 r2)" "$readme" \
+    'On: a task PR is marked ready only after the pre-ready phase of the fail-closed pre-merge gate of `/junkd:orch` passes and merged only after its post-ready read passes; any gap leaves it draft (a gap after ready undoes the ready).'
+rg -qF "auto_merge: 'ready: pre-ready gate; merge: post-ready read; off: draft'," "$plugin/hooks/orch-views.tsx" || fail "orch-views.tsx: the auto_merge hint is not the two-phase one"
+for f in "$plugin/.claude-plugin/plugin.json" "$plugin/skills/junkd/bin/junkd-cfg" "$plugin/README.md" "$plugin/hooks/orch-views.tsx"; do
+    lacks "$(basename "$f") one-phase wording (ADHOC-2 r2)" "$(cat "$f")" 'marked ready and merged only after the fail-closed pre-merge gate' 'ready + merge a task PR after the pre-merge gate'
+done
 
 # ---------------------------------------------------------------- review r1: settled stages, resume, free-run state
 needs "orch.md §0a (r1)" "$s0a" \
