@@ -1637,26 +1637,31 @@ echo "orch tests passed"
         jq -cn --arg event "$event" --arg cwd "$PWD" --argjson extra "$extra" \
             '{hook_event_name:$event,session_id:"root",turn_id:"turn1",cwd:$cwd}+$extra' | bash -c "$command"
     }
+    assert_allow() {
+        local output
+        output=$(hook_event "$1" "$2") || fail "$3 (nonzero hook exit)"
+        [ -z "$output" ] || fail "$3 (unexpected hook output)"
+    }
     prompt='{"prompt":"$junkd:orch say hello"}'
     patch='{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Add File: hello.txt\n+hello world\n*** End Patch"}}'
     child=$(jq -c '. + {agent_id:"child"}' <<< "$patch")
-    [ -z "$(hook_event UserPromptSubmit "$prompt")" ]
-    [ -z "$(hook_event PreToolUse "$patch")" ] || fail "Codex guard enabled by default"
+    assert_allow UserPromptSubmit "$prompt" "Codex default prompt blocked"
+    assert_allow PreToolUse "$patch" "Codex guard enabled by default"
     "$cfg" --codex set orch_guard=always >/dev/null
-    [ -z "$(hook_event PreToolUse "$patch")" ] || fail "Codex ordinary root blocked"
-    hook_event UserPromptSubmit "$prompt" >/dev/null
+    assert_allow PreToolUse "$patch" "Codex ordinary root blocked"
+    assert_allow UserPromptSubmit "$prompt" "Codex explicit orch prompt blocked"
     hook_event PreToolUse "$patch" | jq -e '.hookSpecificOutput | .hookEventName == "PreToolUse" and .permissionDecision == "deny" and (.permissionDecisionReason | contains("delegate implementation"))' >/dev/null
-    [ -z "$(hook_event PreToolUse '{"tool_name":"Bash","tool_input":{"command":"cat hello.txt"}}')" ] || fail "Codex root read blocked"
-    [ -z "$(hook_event PreToolUse '{"tool_name":"spawn_agent","tool_input":{}}')" ] || fail "Codex delegation blocked"
+    assert_allow PreToolUse '{"tool_name":"Bash","tool_input":{"command":"cat hello.txt"}}' "Codex root read blocked"
+    assert_allow PreToolUse '{"tool_name":"spawn_agent","tool_input":{}}' "Codex delegation blocked"
     book=$(jq -c '.tool_input.command |= sub("hello.txt";".orch/tasks/hello.md")' <<< "$patch")
-    [ -z "$(hook_event PreToolUse "$book")" ] || fail "Codex root task bookkeeping blocked"
-    [ -z "$(hook_event PreToolUse "$child")" ] || fail "Codex child edit blocked"
+    assert_allow PreToolUse "$book" "Codex root task bookkeeping blocked"
+    assert_allow PreToolUse "$child" "Codex child edit blocked"
     "$cfg" --codex set orch_guard=off >/dev/null
-    [ -z "$(hook_event PreToolUse "$patch")" ] || fail "Codex opt-out root blocked"
-    [ -z "$(hook_event PreToolUse "$child")" ] || fail "Codex opt-out child blocked"
+    assert_allow PreToolUse "$patch" "Codex opt-out root blocked"
+    assert_allow PreToolUse "$child" "Codex opt-out child blocked"
     "$cfg" --codex set orch_guard=always >/dev/null
-    hook_event UserPromptSubmit '{"prompt":"please say hello"}' >/dev/null
-    [ -z "$(hook_event PreToolUse "$patch")" ] || fail "Codex ordinary prompt kept guard active"
+    assert_allow UserPromptSubmit '{"prompt":"please say hello"}' "Codex ordinary prompt blocked"
+    assert_allow PreToolUse "$patch" "Codex ordinary prompt kept guard active"
     [ ! -e "$CODEX_HOME/config.toml" ] || fail "Codex workflow guard changed hook trust"
 )
 
