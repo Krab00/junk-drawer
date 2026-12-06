@@ -513,4 +513,76 @@ rg -qF 'Antigravity CLI' <<<"$jd_inst" && rg -q '^junkd  v' <<<"$jd_inst" &&
 ! rg -q '/(junkd|junk-drawer):(junkd|junk-drawer):' <<<"$jd_inst" ||
     fail "bin/junk-drawer installed agy double-prefixed a command: $jd_inst"
 
+# ---------------------------------------------------------------- native Codex CLI footer
+footer="$skills/statusline/bin/codex-footer"
+footer_cfg="$tmp/footer-codex/config.toml"
+mkdir -p "$(dirname "$footer_cfg")" "$H/.claude" "$H/.kimi-code"
+printf '{"statusLine":{"type":"command","command":"custom"}}\n' > "$tmp/footer-other-host"
+cp "$tmp/footer-other-host" "$H/.claude/settings.json"
+printf 'theme = "custom"\n' > "$tmp/footer-kimi"
+cp "$tmp/footer-kimi" "$H/.kimi-code/tui.toml"
+cat > "$footer_cfg" <<'TOML'
+# Keep the original config and formatting.
+model = "gpt-5"
+[tui]
+animations = false
+[features]
+shell_tool = true
+TOML
+cp "$footer_cfg" "$tmp/footer-original"
+"${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" >/dev/null
+cmp "$tmp/footer-original" "$footer_cfg.bak" || fail "Codex footer backup changed"
+python3 - "$footer_cfg" "$tmp/footer-original" <<'PYTEST'
+import sys
+import tomllib
+from pathlib import Path
+
+actual, original = (tomllib.loads(Path(p).read_text()) for p in sys.argv[1:])
+original["tui"]["status_line"] = [
+    "model-with-reasoning", "context-remaining", "git-branch", "current-dir"
+]
+assert actual == original, actual
+PYTEST
+
+# An existing (including intentionally disabled) selection survives installation.
+for selected in '["model-name"]' '[]'; do
+    printf '[tui]\nstatus_line = %s\nanimations = false\n' "$selected" > "$footer_cfg"
+    cp "$footer_cfg" "$tmp/footer-selected"
+    "${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" >/dev/null
+    cmp "$tmp/footer-selected" "$footer_cfg" || fail "Codex footer replaced an existing selection"
+done
+
+# Opt-in quota items use the native IDs and follow the defaults.
+rm "$footer_cfg"
+"${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" --five-hour-limit --weekly-limit >/dev/null
+python3 - "$footer_cfg" <<'PYTEST'
+import sys
+import tomllib
+from pathlib import Path
+assert tomllib.loads(Path(sys.argv[1]).read_text())["tui"]["status_line"] == [
+    "model-with-reasoning", "context-remaining", "git-branch", "current-dir",
+    "five-hour-limit", "weekly-limit",
+]
+PYTEST
+
+cmp "$tmp/footer-other-host" "$H/.claude/settings.json" || fail "Codex footer changed Claude config"
+cmp "$tmp/footer-kimi" "$H/.kimi-code/tui.toml" || fail "Codex footer changed Kimi config"
+
+# Host-doc fixture for Codex CLI 0.174.0 native item behavior. The agent's skill
+# is the public entrypoint; the helper configures native items only.
+# Upstream implementation: https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/tui/src/chatwidget/status_surfaces.rs
+# Upstream item reference: https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/skills/src/assets/samples/create-statusline/references/statusline.d.ts
+codex_section=$(sed -n '/^## Codex$/,/^## Antigravity CLI$/p' "$skills/statusline/SKILL.md")
+rg -qF 'The optional native items `five-hour-limit` and `weekly-limit` display remaining percent.' <<<"$codex_section" ||
+    fail "Codex footer quota semantics changed"
+rg -qF 'Each disappears when Codex supplies no matching rate-limit snapshot. Offer them only as opt-ins.' <<<"$codex_section" ||
+    fail "Codex footer missing-snapshot behavior changed"
+rg -qF 'The footer applies to Codex CLI only. Codex Desktop does not render this CLI footer.' <<<"$codex_section" ||
+    fail "Codex footer host scope changed"
+rg -qF 'Do not install or invoke `bin/statusline.sh` or an experimental MCP statusline provider for Codex.' <<<"$codex_section" ||
+    fail "Codex footer native-rendering boundary changed"
+rg -qF './bin/codex-footer' <<<"$codex_section" || fail "Codex footer helper absent from entrypoint"
+rg -qF "Show the exact proposed list and obtain the user's approval before writing it." <<<"$codex_section" ||
+    fail "Codex footer approval absent from entrypoint"
+
 echo "hosts tests passed"
