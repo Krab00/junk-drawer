@@ -1,19 +1,61 @@
 #!/usr/bin/env python3
 """Read the Codex 0.174.0 thread graph and current Git worktree metadata."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 
 
 def git(cwd, *args):
     return subprocess.check_output(
         ["git", "-C", str(cwd), *args], stderr=subprocess.DEVNULL
     ).decode()
+
+
+SNAPSHOT_ATTEMPTS = 3
+
+
+def fingerprint(path):
+    try:
+        st = path.stat()
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def local_snapshot(db):
+    # Even a read-only SQLite connection can create or update source WAL/SHM
+    # sidecars. Copy the database and WAL into a private scratch directory;
+    # SQLite reconstructs the WAL index there. Reject a copy overlapping a
+    # commit, checkpoint or WAL rotation and retry against the newer files.
+    wal = db.with_name(db.name + "-wal")
+    sources = (db, wal)
+    with tempfile.TemporaryDirectory(prefix="orch-codex-") as directory:
+        for _ in range(SNAPSHOT_ATTEMPTS):
+            before = [fingerprint(path) for path in sources]
+            if before[0] is None:
+                raise FileNotFoundError(db)
+            try:
+                for path, state in zip(sources, before):
+                    target = Path(directory) / path.name
+                    if state is None:
+                        if target.exists():
+                            target.unlink()
+                    else:
+                        shutil.copyfile(path, target)
+            except FileNotFoundError:
+                continue
+            if before == [fingerprint(path) for path in sources]:
+                yield Path(directory) / db.name
+                return
+        raise OSError("Codex state changed during snapshot")
 
 
 def agents(session):
@@ -45,8 +87,9 @@ def agents(session):
 
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     db = (home / "state_5.sqlite").resolve()
-    # URI mode=ro refuses to create a cold database and observes WAL updates.
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+    with local_snapshot(db) as copy, closing(
+        sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)
+    ) as conn:
         conn.execute("BEGIN")
         parent = conn.execute("SELECT cwd FROM threads WHERE id = ?", (session,)).fetchone()
         if not parent or not worktree(parent[0]):

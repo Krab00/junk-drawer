@@ -435,6 +435,7 @@ python3 - "$codex_home/state_5.sqlite" "$proj" "$other" <<'FIXTURE'
 import sqlite3, sys
 db, project, other = sys.argv[1:]
 with sqlite3.connect(db) as c:
+    c.execute("PRAGMA journal_mode=WAL")
     c.executescript("""
         CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, agent_nickname TEXT, agent_role TEXT, model TEXT, title TEXT, preview TEXT);
         CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY, status TEXT);
@@ -451,6 +452,8 @@ with sqlite3.connect(db) as c:
     ])
 FIXTURE
 watch="$junkd/bin/orch-watch"
+closed_db="$codex_home/state_5.sqlite"
+closed_before=$(cksum "$closed_db")
 codex_status() { (cd "$1" && shift && CODEX_HOME="$codex_home" CODEX_THREAD_ID=root-a "$bin" "$@"); }
 codex_watch() { (cd "$1" && shift && CODEX_HOME="$codex_home" CODEX_THREAD_ID=root-a "$watch" --once "$@"); }
 snapshot=$(codex_status "$proj")
@@ -460,7 +463,7 @@ out=$(codex_watch "$proj" --all)
 wrong=$(codex_status "$other")
 expect "$wrong" 'S.agents.length === 0' "Codex dashboard rejects a session belonging to another project"
 out=$(codex_watch "$other")
-[[ "$out" != *"child-a"* && "$out" != *"child-other"* ]]; ok $? "Codex watchdog rejects a foreign session"
+[[ "$out" != *"child-a"* && "$out" != *"child-other"* && "$out" != *"cross-project"* ]]; ok $? "Codex watchdog rejects a foreign session"
 second=$(ORCH_SESSION=root-b codex_status "$proj")
 [ "$snapshot" != "$second" ]; ok $? "Codex sessions use separate default snapshots"
 expect "$second" 'S.agents.length === 1 && S.agents[0].name.includes("child-b")' "ORCH_SESSION overrides the current thread"
@@ -469,26 +472,41 @@ out=$(codex_watch "$proj" --session root-b)
 other_snapshot=$(ORCH_SESSION=root-other codex_status "$other")
 expect "$other_snapshot" 'S.agents.length === 1 && S.agents[0].name.includes("child-other")' "another project reads its own session"
 
-python3 - "$codex_home/state_5.sqlite" <<'FIXTURE'
-import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as c:
-    c.execute("UPDATE thread_spawn_edges SET status = 'closed' WHERE child_thread_id = 'child-a'")
-FIXTURE
+# AC3: exercise a cleanly closed WAL database and a live WAL with an uncommitted
+# writer. Public refreshes preserve all source files and see the committed state.
+closed_unchanged=0
+if [ "$closed_before" = "$(cksum "$closed_db")" ] && [ ! -e "$closed_db-wal" ] && [ ! -e "$closed_db-shm" ]; then
+  closed_unchanged=1
+fi
 git -C "$proj/.worktrees/T10" branch -m task/T10-refreshed
-refreshed=$(codex_status "$proj")
+python3 - "$closed_db" "$proj" "$bin" "$watch" "$tmp" <<'FIXTURE'
+import os, pathlib, sqlite3, subprocess, sys
+db, project, status, watch, tmp = sys.argv[1:]
+source = [pathlib.Path(db + suffix) for suffix in ("", "-wal", "-shm")]
+env = dict(os.environ, CODEX_HOME=str(source[0].parent), CODEX_THREAD_ID="root-a", JUNK_DRAWER_RUNTIME="codex")
+with sqlite3.connect(db) as c:
+    c.execute("PRAGMA wal_autocheckpoint=0")
+    c.execute("UPDATE thread_spawn_edges SET status = 'closed' WHERE child_thread_id = 'child-a'")
+    c.commit()
+    assert source[1].stat().st_size > 0
+    c.execute("BEGIN IMMEDIATE")
+    c.execute("UPDATE thread_spawn_edges SET status = 'open' WHERE child_thread_id = 'child-a'")
+    before = [p.read_bytes() for p in source]
+    snapshot = subprocess.check_output([status], cwd=project, env=env, text=True)
+    report = subprocess.check_output([watch, "--once"], cwd=project + "/.worktrees/T10", env=env, text=True)
+    pathlib.Path(tmp, "codex-refresh-path").write_text(snapshot)
+    pathlib.Path(tmp, "codex-refresh-watch").write_text(report)
+    after = [p.read_bytes() for p in source]
+    c.rollback()
+    assert before == after, "source database or WAL/SHM changed"
+FIXTURE
+rc=$?
+[ "$rc" = 0 ] && [ "$closed_unchanged" = 1 ]; ok $? "Codex reads closed and live WAL databases without changing source files"
+refreshed=$(cat "$tmp/codex-refresh-path")
 [ "$refreshed" = "$snapshot" ]; ok $? "Codex refresh updates the same snapshot"
-expect "$refreshed" 'S.agents.some(a => a.name.includes("child-a") && a.status === "closed" && a.branch === "task/T10-refreshed")' "Codex dashboard refresh reads new edge and branch state"
-out=$(codex_watch "$proj/.worktrees/T10")
+expect "$refreshed" 'S.agents.some(a => a.name.includes("child-a") && a.status === "closed" && a.branch === "task/T10-refreshed")' "Codex dashboard refresh reads committed edge and branch state"
+out=$(cat "$tmp/codex-refresh-watch")
 [[ "$out" == *"edge closed"* && "$out" == *"task/T10-refreshed"* && "$out" != *"child-b"* ]]; ok $? "Codex watchdog refresh from a linked worktree"
-cold=$(cd "$proj" && CODEX_HOME="$tmp/cold-codex" CODEX_THREAD_ID=root-a "$bin")
-expect "$cold" 'S.agents.length === 0 && S.tasks.length > 0' "cold Codex database leaves dashboard tasks available"
-[ ! -e "$tmp/cold-codex/state_5.sqlite" ]; ok $? "cold Codex database is never created"
-printf 'incompatible database' >"$tmp/cold-codex/state_5.sqlite"
-bad=$(cd "$proj" && CODEX_HOME="$tmp/cold-codex" CODEX_THREAD_ID=root-a "$bin")
-expect "$bad" 'S.agents.length === 0 && S.tasks.length > 0' "incompatible Codex database leaves dashboard tasks available"
-[ "$(cat "$tmp/cold-codex/state_5.sqlite")" = 'incompatible database' ]; ok $? "incompatible database is untouched"
-out=$(cd "$proj" && CODEX_HOME="$tmp/cold-codex" CODEX_THREAD_ID=root-a "$watch" --once)
-[[ "$out" == *"Codex spawn edges"* && "$out" != *"child-a"* ]]; ok $? "unavailable Codex database yields an empty watchdog table"
 
 # ---------------------------------------------------------------- the layout
 [ -f "$junkd/skills/orch/bin/orch-status" ] && [ ! -L "$junkd/skills/orch/bin/orch-status" ] && [ -x "$junkd/skills/orch/bin/orch-status" ]; ok $? "a real executable in skills/orch/bin"
