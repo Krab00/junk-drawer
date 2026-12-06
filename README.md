@@ -91,15 +91,19 @@ re-run `codex plugin add junkd@junk-drawer` (and any other changed plugin), then
 new skills and hooks. `codex plugin marketplace upgrade junk-drawer` refreshes only a Git marketplace; for a local
 source it fails with "not configured as a Git marketplace".
 
-Invoke Codex workflows by mentioning their skill, for example `$orch-init`, `$orch`, `$tldr`, or
-`$handoff`; the model sees them as `junkd:<name>`.
+Invoke Codex workflows by their qualified skill names, for example `$junkd:orch-init`, `$junkd:orch`, `$junkd:tldr`,
+or `$junkd:handoff` (bare names also work when resolved uniquely). Save a handoff, open a fresh thread, and invoke
+`$junkd:handon <id>` to load it; then choose whether to continue. The tested host is Codex CLI 0.174.0. See the
+[junkd host parity matrix](plugins/junkd/README.md#codex-cli-01740-parity) for tests and limits. Desktop integration
+is unverified, and Desktop does not render the native CLI footer.
 
 Codex notes:
 
 - Codex's installer drops every symlink: junkd's plugin-root `bin/`, `agents/` and `scripts/`, and orch-init's
   sibling links. The skills' own `bin/` are real files and work; orch-init falls back to the `orch` skill's copies.
-- junkd's hooks (terse mode, the ctx-limit guard) are in `.codex-plugin/hooks.json` (the manifest names it),
-  because Codex refuses the Claude Code-only `modules` key of `hooks/hooks.json`. Codex runs a plugin hook only
+- junkd's hooks are in `.codex-plugin/hooks.json` (the manifest names it): `UserPromptSubmit`, `PreCompact` and
+  `PreToolUse` (matched `apply_patch` and `Bash`).
+  Codex refuses the Claude Code-only `modules` key of `hooks/hooks.json`. Codex runs a plugin hook only
   once you trust it: a new session asks you to review the plugin's hooks ("Trust all and continue"). `codex exec` never asks, so an
   untrusted hook stays silent there.
 - Skills in `~/.agents/skills` shadow the plugin's skills of the same name here too: a stale `npx skills add -g`
@@ -160,12 +164,16 @@ any FAIL. Run it through the Bash tool of a session, so it sees `CLAUDE_CODE_SES
 
 On Codex, `$junkd doctor` queries the configured hooks and their trust status for the current working directory.
 Unavailable inventory is reported as unknown. `$junkd set egm_enabled=true` enables automatic EGM drafting before
-criteria freeze. The settings file is `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`, managed by
+criteria freeze (default off). Codex requires `EGM_ROOT` pointing to the folder holding `skills/egm-draft/SKILL.md`.
+The settings file is `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`, managed by
 `junkd-cfg --codex`. Explicit `$task-draft` works in either state.
 With trusted Codex hooks, `$junkd set orch_guard=always` opts in to the root delegation guard for turns initiated with
 `$orch` or `$junkd:orch`. It blocks root source patches and recognized direct implementation/test commands while
 allowing children and orchestration bookkeeping. A new ordinary user turn deactivates it; `$junkd set orch_guard=off`
-disables it. Shell recognition is limited to common direct commands.
+disables it. Shell recognition is limited to common direct commands. Interactive checkpoint requests require explicit
+arming with `$junkd:ahandoff arm`; the explicitly selected task factory can resume the recorded CLI thread. Automatic
+quota recovery is unavailable on Codex. The dashboard and watchdog report scoped spawn edges and Git worktree state,
+with explicit refresh.
 
 ## junkd
 
