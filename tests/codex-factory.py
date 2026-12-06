@@ -58,18 +58,25 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), 
     def state():
         return json.loads(ctl("status").stdout)
 
+    mode.write_text("partial")
+    assert ctl("start", "--foreground", check=False).returncode
+    assert state()["phase"] == "WAITING_HUMAN" and not state().get("thread_id")
+    assert ctl("resume", check=False).returncode
+    mode.write_text("start")
     ctl("start")
     for _ in range(60):
         if state().get("thread_id") == old:
             break
         time.sleep(.05)
     assert state()["thread_id"] == old
+    assert ctl("start", check=False).returncode
     ctl("pause")
     for _ in range(60):
         if state()["phase"] == "PAUSED":
             break
         time.sleep(.05)
     assert state()["phase"] == "PAUSED"
+    assert ctl("start", check=False).returncode
     mode.write_text("crash")
     runner = subprocess.Popen([bin_dir / "ahandoff-ctl", "codex", "resume", "--task", "T1", "--foreground"],
                               cwd=tmp, env=env)

@@ -120,7 +120,7 @@ def main():
             return
         thread = state.get("thread_id")
         if args.command == "start":
-            if state["phase"] != "IDLE":
+            if thread or state["phase"] not in ("IDLE", "WAITING_HUMAN", "PAUSED", "INTERRUPTED"):
                 sys.exit("task already started")
             spec = project / ".orch" / "tasks" / (task + ".md")
             if not spec.is_file():
