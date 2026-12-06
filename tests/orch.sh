@@ -1625,3 +1625,41 @@ lcfg $'worktree_links: [".venv", mobile/node_modules]  # note\n'
     fail "worktree_links: remove followed a link into the main checkout"
 
 echo "orch tests passed"
+
+# Codex guard: replay the public hook contract through the manifest command, with isolated settings.
+(
+    export CODEX_HOME="$tmp/codex-guard" PLUGIN_ROOT="$plugin"
+    cfg="$plugin/skills/junkd/bin/junkd-cfg"
+    cd "$tmp"
+    hook_event() {
+        local event=$1 extra=$2 command
+        command=$(jq -er --arg event "$event" '.hooks[$event][].hooks[] | select(.command | contains("orch-codex-hook")) | .command' "$plugin/.codex-plugin/hooks.json")
+        jq -cn --arg event "$event" --arg cwd "$PWD" --argjson extra "$extra" \
+            '{hook_event_name:$event,session_id:"root",turn_id:"turn1",cwd:$cwd}+$extra' | bash -c "$command"
+    }
+    prompt='{"prompt":"$junkd:orch say hello"}'
+    patch='{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Add File: hello.txt\n+hello world\n*** End Patch"}}'
+    child=$(jq -c '. + {agent_id:"child"}' <<< "$patch")
+    [ -z "$(hook_event UserPromptSubmit "$prompt")" ]
+    [ -z "$(hook_event PreToolUse "$patch")" ] || fail "Codex guard enabled by default"
+    "$cfg" --codex set orch_guard=always >/dev/null
+    [ -z "$(hook_event PreToolUse "$patch")" ] || fail "Codex ordinary root blocked"
+    hook_event UserPromptSubmit "$prompt" >/dev/null
+    hook_event PreToolUse "$patch" | jq -e '.hookSpecificOutput | .hookEventName == "PreToolUse" and .permissionDecision == "deny" and (.permissionDecisionReason | contains("delegate implementation"))' >/dev/null
+    [ -z "$(hook_event PreToolUse '{"tool_name":"Bash","tool_input":{"command":"cat hello.txt"}}')" ] || fail "Codex root read blocked"
+    [ -z "$(hook_event PreToolUse '{"tool_name":"spawn_agent","tool_input":{}}')" ] || fail "Codex delegation blocked"
+    book=$(jq -c '.tool_input.command |= sub("hello.txt";".orch/tasks/hello.md")' <<< "$patch")
+    [ -z "$(hook_event PreToolUse "$book")" ] || fail "Codex root task bookkeeping blocked"
+    [ -z "$(hook_event PreToolUse "$child")" ] || fail "Codex child edit blocked"
+    "$cfg" --codex set orch_guard=off >/dev/null
+    [ -z "$(hook_event PreToolUse "$patch")" ] || fail "Codex opt-out root blocked"
+    [ -z "$(hook_event PreToolUse "$child")" ] || fail "Codex opt-out child blocked"
+    "$cfg" --codex set orch_guard=always >/dev/null
+    hook_event UserPromptSubmit '{"prompt":"please say hello"}' >/dev/null
+    [ -z "$(hook_event PreToolUse "$patch")" ] || fail "Codex ordinary prompt kept guard active"
+    [ ! -e "$CODEX_HOME/config.toml" ] || fail "Codex workflow guard changed hook trust"
+)
+
+if command -v codex >/dev/null && [ "$(codex --version)" = "codex-cli 0.174.0" ]; then
+    python3 "$root/tests/orch-codex-native.py"
+fi

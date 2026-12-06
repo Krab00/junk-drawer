@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Opt-in, turn-scoped delegation guard for Codex's orch skill."""
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+
+skills = Path(__file__).resolve().parents[2]
+data = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "junk-drawer"
+
+
+def enabled():
+    settings = json.loads(subprocess.check_output(
+        [skills / "junkd/bin/junkd-cfg", "--codex", "list", "--json"], text=True
+    ))
+    return settings["orch_enabled"] and settings["orch_guard"] == "always"
+
+
+def orch_prompt(prompt):
+    return re.match(r"\s*(?:\$(?:junkd:)?orch(?=\s|$)|\[\$(?:junkd:)?orch\]\()", prompt)
+
+
+def implementation(event):
+    tool = event.get("tool_name")
+    inputs = event.get("tool_input") or {}
+    if tool == "apply_patch":
+        patch = inputs.get("command", "")
+        paths = re.findall(r"^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$", patch, re.M)
+        cwd = Path(event["cwd"]).resolve()
+        # Task records remain editable by the orchestrator in its current project.
+        return not paths or any(cwd / ".orch" not in (cwd / path).resolve().parents for path in paths)
+    if tool != "Bash":
+        return False
+    try:
+        words = shlex.split(inputs.get("command", ""))
+    except ValueError:
+        return False
+    # Recognize common direct implementation/verification commands. This is a workflow hint.
+    return bool(words) and (
+        (words[0] == "sed" and any(word.startswith("-i") for word in words[1:]))
+        or words[0] in ("pytest", "make")
+        or words[:2] in (["npm", "test"], ["cargo", "test"], ["go", "test"])
+        or (words[0] == "bash" and len(words) > 1 and words[1].startswith("tests/"))
+    )
+
+
+def main():
+    event = json.load(sys.stdin)
+    if "agent_id" in event or "agent_type" in event or not enabled():
+        return
+    session, turn = event.get("session_id", ""), event.get("turn_id", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session) or not turn:
+        return
+    marker = data / "orch" / "codex-turns" / session
+    if event.get("hook_event_name") == "UserPromptSubmit":
+        if orch_prompt(event.get("prompt", "")):
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(turn)
+        elif marker.exists():
+            marker.unlink()
+        return
+    if event.get("hook_event_name") != "PreToolUse" or not marker.is_file() or marker.read_text() != turn:
+        return
+    if implementation(event):
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": "orch: delegate implementation or verification to a child agent. "
+            "Use $junkd set orch_guard=off to disable the delegation guard.",
+        }}))
+
+
+if __name__ == "__main__":
+    main()
