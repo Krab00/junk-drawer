@@ -17,7 +17,7 @@ command -v jq >/dev/null || { echo "orch-status tests: jq is needed"; exit 1; }
 tmp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/cfg" ORCH_STATUS_NO_USAGE=1 ORCH_NOW_MS=1800000000000
-unset ORCH_SESSION ORCH_DASHBOARD_WINDOW_H JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+unset CODEX_THREAD_ID CODEX_HOME ORCH_SESSION ORCH_DASHBOARD_WINDOW_H JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
   ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
   ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA SSH_CONNECTION SSH_TTY
 mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR"
@@ -425,6 +425,70 @@ ok "$rc" "agy without settings.json: exit 0"
 expect "$fresh_printed" 'S.window.end - S.window.start === 24 * 3600000' "agy without settings.json: defaults to 24h window"
 expect "$fresh_printed" 'S.tasks.length >= 3 && S.tasks[1].id === "T2" && S.tasks[2].id === "T10" && S.tasks[2].round === 2' "agy without settings.json: renders non-empty tasks with verification rounds"
 expect "$fresh_printed" 'S.agents.length === 1 && S.agents[0].name === "Implementer T10" && S.agents[0].role === "implementer" && S.agents[0].model === "gemini-2.5-pro" && S.agents[0].status === "running" && S.agents[0].ctx === "27k"' "agy without settings.json: renders running agent with role label and live transcript tokens"
+
+# ---------------------------------------------------------------- Codex thread graph: both public seams refresh only the selected project/session.
+codex_home="$tmp/codex"
+other="$tmp/other"
+mkdir -p "$codex_home" "$other"
+git -C "$other" init -q
+python3 - "$codex_home/state_5.sqlite" "$proj" "$other" <<'FIXTURE'
+import sqlite3, sys
+db, project, other = sys.argv[1:]
+with sqlite3.connect(db) as c:
+    c.executescript("""
+        CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, agent_nickname TEXT, agent_role TEXT, model TEXT, title TEXT, preview TEXT);
+        CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY, status TEXT);
+    """)
+    for id, cwd in [
+        ("root-a", project), ("child-a", project + "/.worktrees/T10"),
+        ("grandchild-a", project), ("root-b", project), ("child-b", project),
+        ("root-other", other), ("child-other", other), ("cross-project", other),
+    ]:
+        c.execute("INSERT INTO threads VALUES (?, ?, ?, 'implementer', 'codex-model', 'private-title', 'private-preview')", (id, cwd, id))
+    c.executemany("INSERT INTO thread_spawn_edges VALUES (?, ?, 'open')", [
+        ("root-a", "child-a"), ("child-a", "grandchild-a"),
+        ("root-b", "child-b"), ("root-other", "child-other"), ("root-a", "cross-project"),
+    ])
+FIXTURE
+watch="$junkd/bin/orch-watch"
+codex_status() { (cd "$1" && shift && CODEX_HOME="$codex_home" CODEX_THREAD_ID=root-a "$bin" "$@"); }
+codex_watch() { (cd "$1" && shift && CODEX_HOME="$codex_home" CODEX_THREAD_ID=root-a "$watch" --once "$@"); }
+snapshot=$(codex_status "$proj")
+expect "$snapshot" 'S.agentStatusSource === "codex" && S.agents.length === 2 && S.agents.some(a => a.name.includes("child-a") && a.status === "open" && a.branch === "task/T10" && a.worktree.endsWith("/.worktrees/T10") && a.worktreeState === "present") && S.agents.some(a => a.name.includes("grandchild-a")) && !JSON.stringify(S.agents).includes("private-")' "Codex dashboard scopes the spawn graph and shows worktree metadata"
+out=$(codex_watch "$proj" --all)
+[[ "$out" == *"child-a"* && "$out" == *"grandchild-a"* && "$out" == *"edge open"* && "$out" == *"task/T10"* && "$out" != *"child-b"* && "$out" != *"other"* && "$out" != *"cross-project"* ]]; ok $? "Codex watchdog --all remains scoped"
+wrong=$(codex_status "$other")
+expect "$wrong" 'S.agents.length === 0' "Codex dashboard rejects a session belonging to another project"
+out=$(codex_watch "$other")
+[[ "$out" != *"child-a"* && "$out" != *"child-other"* ]]; ok $? "Codex watchdog rejects a foreign session"
+second=$(ORCH_SESSION=root-b codex_status "$proj")
+[ "$snapshot" != "$second" ]; ok $? "Codex sessions use separate default snapshots"
+expect "$second" 'S.agents.length === 1 && S.agents[0].name.includes("child-b")' "ORCH_SESSION overrides the current thread"
+out=$(codex_watch "$proj" --session root-b)
+[[ "$out" == *"child-b"* && "$out" != *"child-a"* ]]; ok $? "Codex watchdog accepts an explicit session"
+other_snapshot=$(ORCH_SESSION=root-other codex_status "$other")
+expect "$other_snapshot" 'S.agents.length === 1 && S.agents[0].name.includes("child-other")' "another project reads its own session"
+
+python3 - "$codex_home/state_5.sqlite" <<'FIXTURE'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as c:
+    c.execute("UPDATE thread_spawn_edges SET status = 'closed' WHERE child_thread_id = 'child-a'")
+FIXTURE
+git -C "$proj/.worktrees/T10" branch -m task/T10-refreshed
+refreshed=$(codex_status "$proj")
+[ "$refreshed" = "$snapshot" ]; ok $? "Codex refresh updates the same snapshot"
+expect "$refreshed" 'S.agents.some(a => a.name.includes("child-a") && a.status === "closed" && a.branch === "task/T10-refreshed")' "Codex dashboard refresh reads new edge and branch state"
+out=$(codex_watch "$proj/.worktrees/T10")
+[[ "$out" == *"edge closed"* && "$out" == *"task/T10-refreshed"* && "$out" != *"child-b"* ]]; ok $? "Codex watchdog refresh from a linked worktree"
+cold=$(cd "$proj" && CODEX_HOME="$tmp/cold-codex" CODEX_THREAD_ID=root-a "$bin")
+expect "$cold" 'S.agents.length === 0 && S.tasks.length > 0' "cold Codex database leaves dashboard tasks available"
+[ ! -e "$tmp/cold-codex/state_5.sqlite" ]; ok $? "cold Codex database is never created"
+printf 'incompatible database' >"$tmp/cold-codex/state_5.sqlite"
+bad=$(cd "$proj" && CODEX_HOME="$tmp/cold-codex" CODEX_THREAD_ID=root-a "$bin")
+expect "$bad" 'S.agents.length === 0 && S.tasks.length > 0' "incompatible Codex database leaves dashboard tasks available"
+[ "$(cat "$tmp/cold-codex/state_5.sqlite")" = 'incompatible database' ]; ok $? "incompatible database is untouched"
+out=$(cd "$proj" && CODEX_HOME="$tmp/cold-codex" CODEX_THREAD_ID=root-a "$watch" --once)
+[[ "$out" == *"Codex spawn edges"* && "$out" != *"child-a"* ]]; ok $? "unavailable Codex database yields an empty watchdog table"
 
 # ---------------------------------------------------------------- the layout
 [ -f "$junkd/skills/orch/bin/orch-status" ] && [ ! -L "$junkd/skills/orch/bin/orch-status" ] && [ -x "$junkd/skills/orch/bin/orch-status" ]; ok $? "a real executable in skills/orch/bin"

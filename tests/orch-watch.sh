@@ -25,7 +25,7 @@ wt="$repo/.worktrees"
 # The records of session s1 as orch-agent-stop.sh writes them; the times by touch (OLD = 2020, an hour of idle and
 # more; the rest now).
 export CLAUDE_CONFIG_DIR="$tmp/cfg"
-unset JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+unset CODEX_THREAD_ID CODEX_HOME JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
   ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
   ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA
 recs="$CLAUDE_CONFIG_DIR/junkd/orch/_agents/s1"
