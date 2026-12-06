@@ -8,7 +8,7 @@ argument-hint: "[id]"
 
 Argument: "$ARGUMENTS"
 
-On Codex, for an explicit `ah-` checkpoint id run this skill’s `bin/handoff-load <id>` by absolute path from the project working directory. Load it once in the current thread. These checkpoints require an exact id and are excluded from newest-handoff lookup.
+On Codex, for an explicit `ah-` checkpoint id run this skill’s `bin/handoff-load <id>` by absolute path from the project working directory. Load it once in the current thread. A write error leaves the checkpoint available for retry. A process crash between flushing the output and committing the receipt can replay the checkpoint. These checkpoints require an exact id and are excluded from newest-handoff lookup.
 
 For manual handoffs, load the handoff with that id (a fragment is enough), or the newest one when the argument is empty (on a host that leaves the placeholder above unfilled, the argument is the id the user gave, if any):
 

@@ -42,6 +42,18 @@ if "$load" "$id" > /dev/null 2>&1; then exit 1; fi
 export CODEX_THREAD_ID=recipient
 if (cd "$tmp/other" && "$load" "$id") >/dev/null 2>&1; then exit 1; fi
 if "$load" >/dev/null 2>&1; then exit 1; fi
+# A closed output pipe forces even a buffered write to fail; a later load can retry.
+python3 - "$load" "$id" <<'PYPIPE'
+import os
+import subprocess
+import sys
+reader, writer = os.pipe()
+os.close(reader)
+try:
+    assert subprocess.run(sys.argv[1:], stdout=writer, stderr=subprocess.PIPE).returncode != 0
+finally:
+    os.close(writer)
+PYPIPE
 # Two identical concurrent explicit requests can return the Markdown just once.
 "$load" "$id" >"$tmp/one" 2>"$tmp/e1" & a=$!
 "$load" "$id" >"$tmp/two" 2>"$tmp/e2" & b=$!
@@ -52,4 +64,7 @@ if wait "$b"; then success=$((success+1)); fi
 [ "$(cat "$tmp/one" "$tmp/two")" = '# Restore this task' ]
 rg -q 'already loaded' "$tmp/e1" "$tmp/e2"
 [ ! -e "$CODEX_HOME/config.toml" ]
+if command -v codex >/dev/null && [ "$(codex --version)" = "codex-cli 0.174.0" ]; then
+    python3 "$PLUGIN_ROOT/../../tests/ahandoff-codex-native.py"
+fi
 echo "Codex interactive handoff tests passed"

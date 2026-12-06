@@ -103,8 +103,8 @@ def main():
                 claim = db.execute("INSERT OR IGNORE INTO receipt VALUES (?,?)", (args.id, thread))
                 if not claim.rowcount:
                     sys.exit("checkpoint already loaded in this thread")
-                db.commit()
-                print(row[0], end="")
+                # Commit the receipt only after the buffered Markdown reaches stdout.
+                print(row[0], end="", flush=True)
 
 
 if __name__ == "__main__":
