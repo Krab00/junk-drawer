@@ -50,7 +50,7 @@ without the `orch_` prefix. Use them for the whole run:
   and fix real findings (§5, **Monitor PR**). `false` (default): no watching; the PR is left as opened. It is
   the default of the `pr-monitor` stage (§0a), which decides for the run.
 - `auto_merge=true|false` — `false` (default): every PR stays draft and nothing is merged, as the **Branch rule**
-  says. `true`: a task PR is marked ready and merged only after the **Pre-merge gate** (§5) passes. The run flag
+  says. `true`: a task PR is marked ready only after the pre-ready phase of the **Pre-merge gate** (§5) passed, and merged only after its post-ready read passed. The run flag
   overrides the setting for this run: `--auto-merge` turns it on, `--no-auto-merge` turns it off, and `--no-auto-merge`
   beats a setting of true (both flags given → off). A `free` run has no auto-merge, whatever the setting or the flag says.
 - `merge_method=squash|merge|rebase` — the method of an auto-merge (`gh pr merge --<merge_method>`); default `merge`.
@@ -155,9 +155,9 @@ Every piece of work happens on its own task branch (`<branch_prefix><id>-<slug>`
 inside its own worktree — never on the base branch. On its own branch the system may commit,
 push, and open **draft** PRs freely. The base branch (`default_base` or `--base`) is untouchable: never
 commit to it, never push it, never merge into it, never mark a PR ready for review — merging and
-readiness are human decisions. The one exception is `auto_merge` on (§0): a task PR whose **Pre-merge gate** (§5)
-passed is marked ready and merged into `<base>` by `gh pr merge` through `orch-ops`, exactly as §5 says; the
-system still never commits to or pushes the base branch. With `auto_merge` off nothing here changes.
+readiness are human decisions. The one exception is `auto_merge` on (§0): a task PR is marked ready once the pre-ready phase of its
+**Pre-merge gate** (§5) passed and merged into `<base>` by `gh pr merge` once its post-ready read passed, through
+`orch-ops`, exactly as §5 says; the system still never commits to or pushes the base branch. With `auto_merge` off nothing here changes.
 
 To keep the base checkout clean, run the loop from an orchestrator worktree: if you are on the
 base branch, `git worktree add .worktrees/orch -b orch/run <base>` and `cd` there; do all
@@ -362,7 +362,8 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
     fix round's brief carries that verified finding, not the comment text.
   - `real` (a CI failure of the repo's own, not an infra flake, or a true bot finding) → a normal fix round
     (§5 FAIL: implementer, then `verify-coordinator`, then push), counted against the same R rounds; then
-    start `pr-wait` again.
+    start `pr-wait` again (with `auto_merge` on, that push also makes the pre-merge Security run stale, gate
+    condition 2).
   - `false-positive` → `orch-ops` replies on the thread with the written reason and resolves it.
     `scope-creep` (an unneeded test, a guard for an edge case that does not matter, extra compatibility, a
     small perf cost) → the same, the reason "out of scope", and list it as a follow-up in the summary.
@@ -374,37 +375,54 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
     clean, threads resolved`, or what is still blocked. Rounds used up → that line with the open
     findings, stop watching; the task stays `done`, its PR draft.
 - **Pre-merge gate** (only with `auto_merge` on, §0; never for the `orch/run` task-files PR, never in a `free` run).
-  It is fail-closed: ALL six conditions hold, checked in this order, or the PR is neither marked ready nor merged.
+  It is fail-closed: ALL six conditions hold, or the PR is not merged. It runs in two phases. Before `gh pr ready`:
+  every condition that can be read on a draft, in this order (conditions 1-4 and the pre-ready read of condition 5);
+  any gap there → no ready. After `gh pr ready`: only the post-ready read of condition 5 (the same head sha, merge
+  state `CLEAN` or `HAS_HOOKS`); a gap there → `gh pr ready --undo <pr>`, no merge, and the reason recorded as
+  condition 6 says.
   1. Every criterion of the task's verification table is `PASS`, zero `FAIL`; a `PM-REVIEW` row blocks unless
      `auto_merge_allow_pm_review` is true (a `needs_validation` security finding counts as a `PM-REVIEW` row).
   2. With `capabilities.security` declared and the `security` stage on (§0a), the Security gate runs on
      `<base>...<task branch>` and PASSes BEFORE the merge (**Security gate**, pre-merge run). A user-skipped
-     `security` stage is no gate condition.
+     `security` stage is no gate condition. The pre-merge run is bound to the head sha it audited (its
+     `security: PASS` line names that sha). Any later push to the task branch (a `pr-wait` fix round, a security fix
+     round, any other) makes it stale: the gate goes back to this condition, and a new pre-merge run must PASS on the
+     current head before `gh pr ready`. The merged sha (`--match-head-commit <sha>`) is the sha of the last PASSed
+     Security run and of the last `verify-coordinator` PASS; a head that is not both is a gap.
   3. When the run has the `direction` stage on (§0a) and the config declares `specs:` (§6), the direction check runs before the merge with `--head
      <task branch>` and ends with its `DIRECTION:` line, quoted in the task file; no line → a gap. Its decisions stay
      open for the human and are listed in §7. A user-skipped `direction` stage is no gate condition.
   4. The PR opens as draft (as above) and `pr-wait` runs as **Monitor PR** says even when the `pr-monitor` stage is
-     off, its findings through the same loop and rounds; exit 0 is required.
+     off, its findings through the same loop and rounds; exit 0 is required. The one exception is a PR with no
+     checks: an `orch-ops` read of the PR's check list (`gh pr view <pr> --json headRefOid,statusCheckRollup`) and of
+     the base's required checks (`gh api repos/<o>/<r>/branches/<base> --jq .protection.required_status_checks` and
+     `gh api repos/<o>/<r>/rules/branches/<base>`), on the verified head, decides. An empty `statusCheckRollup`, no
+     required `contexts` or `checks` and no `required_status_checks` rule → `pr-wait` is not run, the line
+     `checks: none` goes into the task file's verification section and §7, and the gate goes on to condition 5. A read
+     that fails, is cut short or answers for another head is a gap (fail-closed). Checks reported or required →
+     `pr-wait` exit 0 stays required. A check that appears later still meets the post-ready read of condition 5.
   5. A read independent of `pr-wait` confirms the PR head equals the verified sha (the head the last
      `verify-coordinator` PASSed) and the merge state is not BEHIND / DIRTY / BLOCKED. `pr-wait` exit 0 does not assert
      the merge state, and GitHub blocks the merge of a draft PR (a draft reads `BLOCKED` or `UNSTABLE`, so its merge
-     state cannot clear the gate), so the read comes in two parts: before ready, `gh pr view <pr> --json state,isDraft,headRefOid,baseRefName`
+     state cannot clear the gate), so the read comes in two parts: before ready, an `orch-ops` read of its own, `gh pr view <pr> --json state,isDraft,headRefOid,baseRefName`
      → `OPEN`, a draft, `headRefOid` the verified sha, `baseRefName` `<base>`; after `gh pr ready <pr>`,
      `gh pr view <pr> --json headRefOid,mergeStateStatus` → the same sha and `CLEAN` or `HAS_HOOKS`. `BEHIND`,
      `DIRTY`, `BLOCKED`, `UNSTABLE`, `DRAFT` or any other value is a gap; `UNKNOWN` is read once more, then a gap.
   6. Any gap, or fix rounds used up → no ready, no merge: the PR stays draft (a `gh pr ready` that already ran is
      undone with `gh pr ready --undo <pr>`), the task stays `done`, and the reason goes into the task file's
      verification section as `auto_merged: false — <reason>` and into §7.
-- **Ready and merge** (only after every gate condition holds; every command through `orch-ops`, in separate
-  briefs so it runs commands and never decides):
-  - Brief 1: `gh pr view <pr> --json state,isDraft,headRefOid,baseRefName`, then `gh pr ready <pr>`, then
-    `gh pr view <pr> --json headRefOid,mergeStateStatus`; it returns the values and you check condition 5.
-  - A gap → brief 2: `gh pr ready --undo <pr>`, and the reason recorded as condition 6 says.
-  - No gap → brief 2: `gh pr merge <pr> --<merge_method> --match-head-commit <sha>` (the verified sha: a head that
+- **Ready and merge** (the ready only after the pre-ready phase of the gate passed, the merge only after the
+  post-ready read passed; every command through `orch-ops`, in separate briefs so it runs commands and never decides):
+  - Brief 1, which states the pre-ready gate passed: `gh pr ready <pr>`, then
+    `gh pr view <pr> --json headRefOid,mergeStateStatus`; it returns the values and you check the post-ready read of
+    condition 5.
+  - A gap → brief 2, which states the post-ready read found a gap: `gh pr ready --undo <pr>`, and the reason recorded
+    as condition 6 says.
+  - No gap → brief 2, which states the post-ready read passed: `gh pr merge <pr> --<merge_method> --match-head-commit <sha>` (the verified sha: a head that
     moved makes GitHub refuse the merge), then `gh pr view <pr> --json state,mergeCommit`. No `--delete-branch`:
     the task branch is kept (reap and a later fix need it). Never `--auto` or `--admin`.
-  - The merge fails, or the read is not `MERGED` → a failed merge after ready: brief 3, `gh pr ready --undo <pr>`, the
-    PR is draft again and the reason recorded as condition 6 says.
+  - The merge fails, or the read is not `MERGED` → a failed merge after ready: brief 3, which states the merge failed:
+    `gh pr ready --undo <pr>`, the PR is draft again and the reason recorded as condition 6 says.
   - `MERGED` → the line `auto_merged: true (<merge_method>, <merge_commit_sha>)` (the sha is `mergeCommit.oid`) goes
     into the task file's `## Verification` section and §7; then §6 refreshes the base.
   - In `batch`, merges run one at a time, each with its own brief 1 read.
@@ -412,7 +430,8 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
     data, **Monitor PR** and **Free mode**), and a merge is never made for a check the gate did not run.
   - A run stopped between `gh pr ready` and the merge: the next run, before it selects, finds each `done` task of
     the stopped run with a PR URL and no `auto_merged:` line; a PR that is ready and open → `gh pr ready --undo`
-    and the gate again from condition 4; one that is `MERGED` → its `auto_merged:` line from `gh pr view <pr>
+    and the gate again from condition 4 (from condition 2 when its head is not the sha of the last PASSed Security
+    run), the undo under a brief which states a stopped run left the PR ready; one that is `MERGED` → its `auto_merged:` line from `gh pr view <pr>
     --json mergeCommit`.
 - **FAIL** (any failing criterion, incl. a UI FAIL, red suite, or test-quality GAPS) → loop,
   handing back only the coordinator's `FAILING:` criteria, capped at R rounds (`--rounds R`, else
@@ -485,8 +504,10 @@ and listed. The `pr-monitor` stage on → monitor the single PR (§5); a fix rou
 Never merge, never mark ready. The one exception is `auto_merge` on: then the **Pre-merge gate** (§5) applies to the
 one PR. Its condition 1 covers every criterion of every task in it; its conditions 3 and 2 are the direction check
 (§6, before the PR step) and the end-of-run **Security gate** (after the single-PR build, before the push), not run
-twice. `pr-wait`, the independent read, ready and merge start only after that gate PASSed, as §5 says; a gap leaves
-it draft. With `auto_merge` off nothing here changes.
+twice. `pr-wait`, the independent read, ready and merge start only after that Security gate PASSed, in the two
+phases §5 says; a gap leaves it draft. A push to the single PR's branch after that Security run (a `pr-wait` fix
+round or any other) makes it stale: it runs again on the new head and must PASS before `gh pr ready`, as §5
+condition 2 says. With `auto_merge` off nothing here changes.
 
 ## Security gate (end of run)
 
@@ -500,7 +521,8 @@ run stops early (§6 context guard), over the tasks finished so far. On Claude C
 
 **Pre-merge run** (only with `auto_merge` on, §5 gate condition 2): the same Run and Verdicts over one task, before
 its merge, scope `diff <base>...<task branch>` (`origin/<base>` after a merge in this run). PASS → its `security: PASS`
-line, the task is covered; FAIL → its security fix rounds as below (a pushed fix restarts `pr-wait`), still
+line with the audited head sha, the task is covered while its head stays that sha; FAIL → its security fix rounds as
+below (a pushed fix makes the run stale, so the gate runs again on the new head, and it restarts `pr-wait`), still
 failing → `blocked` and no merge; INCOMPLETE → never a pass, no merge. The end-of-run gate then leaves out every
 task already gated and merged (its pre-merge result counts in §7's `SECURITY:` line, and a merged task never goes
 back to a fix round) and covers only the tasks not merged, its scope's base `origin/<base>`. In `--single-pr` the
@@ -670,7 +692,7 @@ resume still meets the hooks module's picker (its defaults, not the recorded set
 
 Print: tasks completed (id → branch → PR URL → status, plus the monitor_pr line when the `pr-monitor` stage was on,
 and with `auto_merge` on its `auto_merged:` line, `true (<merge_method>, <merge_commit_sha>)` or `false — <reason>`),
-escalations (id + reason), monitor_pr follow-ups, every
+the `checks: none` line of each task whose gate found no checks (§5 gate condition 4), escalations (id + reason), monitor_pr follow-ups, every
 PM-REVIEW criterion awaiting a human, and `deps` prerequisites that need a human call.
 When §6 ran the direction check, quote its `DIRECTION:` line verbatim in the summary, above the `BACKLOG:` line.
 It predates any security fix round, which runs after it.

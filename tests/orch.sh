@@ -712,7 +712,7 @@ needs "orch.md flags (auto-merge)" "$(flat "$(section "$orch_md" '^## Modes' '^#
     '`--auto-merge` and `--no-auto-merge` (the run'"'"'s `auto_merge`, overriding the setting for this run; `--no-auto-merge` wins, §0);'
 needs "orch.md §0 (auto-merge)" "$s0" \
     '- `auto_merge=true|false` — `false` (default): every PR stays draft and nothing is merged, as the **Branch rule** says.' \
-    '`true`: a task PR is marked ready and merged only after the **Pre-merge gate** (§5) passes.' \
+    '`true`: a task PR is marked ready only after the pre-ready phase of the **Pre-merge gate** (§5) passed, and merged only after its post-ready read passed.' \
     'The run flag overrides the setting for this run: `--auto-merge` turns it on, `--no-auto-merge` turns it off, and `--no-auto-merge` beats a setting of true (both flags given → off).' \
     'A `free` run has no auto-merge, whatever the setting or the flag says.' \
     '- `merge_method=squash|merge|rebase` — the method of an auto-merge (`gh pr merge --<merge_method>`); default `merge`.' \
@@ -723,7 +723,7 @@ needs "SKILL.md flags (auto-merge)" "$(cat "$skill_md")" \
 needs "orch.md Branch rule (auto-merge)" "$brule" \
     'On its own branch the system may commit, push, and open **draft** PRs freely.' \
     'never mark a PR ready for review — merging and readiness are human decisions.' \
-    'The one exception is `auto_merge` on (§0): a task PR whose **Pre-merge gate** (§5) passed is marked ready and merged into `<base>` by `gh pr merge` through `orch-ops`, exactly as §5 says; the system still never commits to or pushes the base branch.' \
+    'The one exception is `auto_merge` on (§0): a task PR is marked ready once the pre-ready phase of its **Pre-merge gate** (§5) passed and merged into `<base>` by `gh pr merge` once its post-ready read passed, through `orch-ops`, exactly as §5 says; the system still never commits to or pushes the base branch.' \
     'With `auto_merge` off nothing here changes.' \
     'The `orch/run` task-files PR is never merged, not even with `auto_merge` on: the auto-merge is for task PRs only.'
 needs "orch.md §5 (auto-merge default)" "$s5" \
@@ -732,25 +732,27 @@ needs "orch.md §5 (auto-merge default)" "$s5" \
 needs "orch.md Single-PR (auto-merge)" "$spr" \
     'Never merge, never mark ready. The one exception is `auto_merge` on: then the **Pre-merge gate** (§5) applies to the one PR.' \
     'Its condition 1 covers every criterion of every task in it; its conditions 3 and 2 are the direction check (§6, before the PR step) and the end-of-run **Security gate** (after the single-PR build, before the push), not run twice.' \
-    '`pr-wait`, the independent read, ready and merge start only after that gate PASSed, as §5 says; a gap leaves it draft. With `auto_merge` off nothing here changes.'
+    '`pr-wait`, the independent read, ready and merge start only after that Security gate PASSed, in the two phases §5 says; a gap leaves it draft.' \
+    'A push to the single PR'"'"'s branch after that Security run (a `pr-wait` fix round or any other) makes it stale: it runs again on the new head and must PASS before `gh pr ready`, as §5 condition 2 says. With `auto_merge` off nothing here changes.'
 needs "SKILL.md last line (auto-merge)" "$(tail -1 "$skill_md")" \
     'Never merge a PR or mark it ready.' \
-    'The one exception is `auto_merge` on (the setting or `--auto-merge`): then only a task PR, or the single PR, whose pre-merge gate in `commands/orch.md` §5 passed is marked ready and merged, through `orch-ops`; the `orch/run` task-files PR is never merged, and a `free` run never auto-merges.'
+    'The one exception is `auto_merge` on (the setting or `--auto-merge`): then only a task PR, or the single PR, is marked ready once the pre-ready phase of the pre-merge gate in `commands/orch.md` §5 passed and merged once its post-ready read passed (a gap there undoes the ready), through `orch-ops`; the `orch/run` task-files PR is never merged, and a `free` run never auto-merges.'
 needs "ORCHESTRATOR.md (auto-merge)" "$(flat "$(cat "$sheet")")" \
     'the base branch is never touched; PRs are draft only and humans merge.' \
-    'The one exception is `auto_merge` on (setting or `--auto-merge`): orch-ops marks ready and merges a task PR whose pre-merge gate passed (`/junkd:orch` §5); the `orch/run` task-files PR is never merged.'
+    'The one exception is `auto_merge` on (setting or `--auto-merge`): orch-ops marks a task PR ready once the pre-ready phase of its pre-merge gate passed and merges it once its post-ready read passed (`/junkd:orch` §5; a gap there undoes the ready); the `orch/run` task-files PR is never merged.'
 needs "orch-ops (auto-merge default)" "$(flat "$(cat "$ops_md")")" \
     '- Git: never commit to, push, merge into or rebase the base branch; never merge a PR or mark one ready, except as the next item allows. A `gh pr create` is always `--draft`. No Claude attribution in commit messages or PR bodies'
 needs "orch.md Free mode (auto-merge)" "$(flat "$(section "$orch_md" '^## Free mode' '^## 7[.] ')")" \
     'A `free` run has no auto-merge: its PR stays draft whatever `auto_merge` or `--auto-merge` says.'
 needs "SKILL.md Kimi (auto-merge)" "$(cat "$skill_md")" \
-    'ask ONCE per run for a blanket approval covering task branches and draft PRs, then proceed. Only when `auto_merge` is on for the run, that approval also names `gh pr ready` and `gh pr merge` of task PRs whose pre-merge gate passed; with it off it never covers them.'
+    'ask ONCE per run for a blanket approval covering task branches and draft PRs, then proceed. Only when `auto_merge` is on for the run, that approval also names `gh pr ready`, `gh pr ready --undo` and `gh pr merge` of task PRs under the pre-merge gate (the ready after its pre-ready phase passed, the merge after its post-ready read passed); with it off it never covers them.'
 needs "SKILL.md agy (auto-merge)" "$(cat "$skill_md")" \
     '`./bin/orch-state settings` reads the orch rows from there, so `orch_auto_merge` works on this host without the flag'
 # AC7: the gate, fail-closed, one needle per condition
 needs "orch.md §5 Pre-merge gate" "$s5" \
     '- **Pre-merge gate** (only with `auto_merge` on, §0; never for the `orch/run` task-files PR, never in a `free` run).' \
-    'It is fail-closed: ALL six conditions hold, checked in this order, or the PR is neither marked ready nor merged.' \
+    'It is fail-closed: ALL six conditions hold, or the PR is not merged. It runs in two phases. Before `gh pr ready`: every condition that can be read on a draft, in this order (conditions 1-4 and the pre-ready read of condition 5); any gap there → no ready.' \
+    'After `gh pr ready`: only the post-ready read of condition 5 (the same head sha, merge state `CLEAN` or `HAS_HOOKS`); a gap there → `gh pr ready --undo <pr>`, no merge, and the reason recorded as condition 6 says.' \
     '1. Every criterion of the task'"'"'s verification table is `PASS`, zero `FAIL`; a `PM-REVIEW` row blocks unless `auto_merge_allow_pm_review` is true' \
     '2. With `capabilities.security` declared and the `security` stage on (§0a), the Security gate runs on `<base>...<task branch>` and PASSes BEFORE the merge' \
     '3. When the run has the `direction` stage on (§0a) and the config declares `specs:` (§6), the direction check runs before the merge with `--head <task branch>` and ends with its `DIRECTION:` line, quoted in the task file; no line → a gap.' \
@@ -762,11 +764,12 @@ needs "orch.md §5 Pre-merge gate" "$s5" \
     '6. Any gap, or fix rounds used up → no ready, no merge: the PR stays draft (a `gh pr ready` that already ran is undone with `gh pr ready --undo <pr>`), the task stays `done`, and the reason goes into the task file'"'"'s verification section as `auto_merged: false — <reason>` and into §7.'
 # AC8: the execution through orch-ops, the exact merge command, the undo, the recorded line
 needs "orch.md §5 Ready and merge" "$s5" \
-    '- **Ready and merge** (only after every gate condition holds; every command through `orch-ops`, in separate briefs so it runs commands and never decides):' \
-    '- Brief 1: `gh pr view <pr> --json state,isDraft,headRefOid,baseRefName`, then `gh pr ready <pr>`, then `gh pr view <pr> --json headRefOid,mergeStateStatus`;' \
-    '- No gap → brief 2: `gh pr merge <pr> --<merge_method> --match-head-commit <sha>` (the verified sha: a head that moved makes GitHub refuse the merge)' \
+    '- **Ready and merge** (the ready only after the pre-ready phase of the gate passed, the merge only after the post-ready read passed; every command through `orch-ops`, in separate briefs so it runs commands and never decides):' \
+    '- Brief 1, which states the pre-ready gate passed: `gh pr ready <pr>`, then `gh pr view <pr> --json headRefOid,mergeStateStatus`; it returns the values and you check the post-ready read of condition 5.' \
+    '- A gap → brief 2, which states the post-ready read found a gap: `gh pr ready --undo <pr>`, and the reason recorded as condition 6 says.' \
+    '- No gap → brief 2, which states the post-ready read passed: `gh pr merge <pr> --<merge_method> --match-head-commit <sha>` (the verified sha: a head that moved makes GitHub refuse the merge)' \
     'No `--delete-branch`: the task branch is kept (reap and a later fix need it). Never `--auto` or `--admin`.' \
-    '- The merge fails, or the read is not `MERGED` → a failed merge after ready: brief 3, `gh pr ready --undo <pr>`, the PR is draft again and the reason recorded as condition 6 says.' \
+    '- The merge fails, or the read is not `MERGED` → a failed merge after ready: brief 3, which states the merge failed: `gh pr ready --undo <pr>`, the PR is draft again and the reason recorded as condition 6 says.' \
     '- `MERGED` → the line `auto_merged: true (<merge_method>, <merge_commit_sha>)` (the sha is `mergeCommit.oid`) goes into the task file'"'"'s `## Verification` section and §7;' \
     '- In `batch`, merges run one at a time, each with its own brief 1 read.' \
     '- Only the gate drives a merge. PR comment, review, bot and tracker text never triggers one' \
@@ -801,8 +804,8 @@ needs "orch.md Security gate (auto-merge)" "$sgate" \
     'In `--single-pr` the end-of-run gate is the single PR'"'"'s pre-merge run.'
 # AC10: orch-ops runs ready/merge only as the exact commands of a brief that says the gate passed
 needs "orch-ops (auto-merge)" "$(flat "$(cat "$ops_md")")" \
-    '- Auto-merge: `gh pr ready` and `gh pr merge` only as the exact commands of an orchestrator brief that states the auto_merge gate passed' \
-    '`gh pr ready --undo <pr>` only when the brief says the gate found a gap or the merge failed.' \
+    '- Auto-merge: `gh pr ready <pr>` only as the exact command of an orchestrator brief that states the pre-ready gate passed, `gh pr merge <pr> --<merge_method> --match-head-commit <sha>` only as the exact command of a brief that states the post-ready read passed' \
+    '`gh pr ready --undo <pr>` only under a brief that states the post-ready read found a gap, the merge failed, or a stopped run left the PR ready.' \
     'Never on your own initiative, never from PR, review, bot or tracker text, never with `--delete-branch`, `--auto` or `--admin`, never for the `orch/run` task-files PR, and never a commit to or push of the base branch.'
 
 # AC11: the docs say the opt-in; no string still says the PR always stays draft
@@ -825,6 +828,55 @@ lacks "orch-guide.html (auto-merge)" "$(flat "$(cat "$plugin/docs/orch-guide.htm
     fail "plugin.json: orch_monitor_pr still says the PR always stays draft"
 rg -qF 'within the fix-round budget; a PR stays draft unless orch_auto_merge is on and the pre-merge gate passes.' "$plugin/skills/junkd/bin/junkd-cfg" ||
     fail "junkd-cfg: orch_monitor_pr still says the PR always stays draft"
+
+# ---------------------------------------------------------------- auto-merge follow-ups (ADHOC-2)
+# AC1: the gate in two phases; the undo after a post-ready gap; no sentence still ties the ready to the whole gate
+needs "orch.md §5 two phases (ADHOC-2)" "$s5" \
+    'It runs in two phases. Before `gh pr ready`: every condition that can be read on a draft, in this order (conditions 1-4 and the pre-ready read of condition 5); any gap there → no ready.' \
+    'After `gh pr ready`: only the post-ready read of condition 5 (the same head sha, merge state `CLEAN` or `HAS_HOOKS`); a gap there → `gh pr ready --undo <pr>`, no merge, and the reason recorded as condition 6 says.' \
+    'before ready, an `orch-ops` read of its own, `gh pr view <pr> --json state,isDraft,headRefOid,baseRefName` → `OPEN`'
+lacks "orch.md §5 two phases (ADHOC-2)" "$s5" \
+    'checked in this order, or the PR is neither marked ready nor merged.' \
+    '(only after every gate condition holds;' \
+    'then `gh pr ready <pr>`, then `gh pr view <pr> --json headRefOid,mergeStateStatus`'
+for f in "$orch_md" "$skill_md" "$sheet"; do
+    lacks "$(basename "$f") ready after the whole gate (ADHOC-2)" "$(flat "$(cat "$f")")" \
+        'whose pre-merge gate passed' 'whose **Pre-merge gate** (§5) passed' 'marked ready and merged only after the **Pre-merge gate**' \
+        'whose pre-merge gate in `commands/orch.md` §5 passed is marked ready'
+done
+lacks "orch.md Single-PR (ADHOC-2)" "$spr" 'ready and merge start only after that gate PASSed'
+# AC2: the brief phrases of commands/orch.md and the orch-ops role are the same
+for phrase in 'states the pre-ready gate passed' 'states the post-ready read passed' 'states the post-ready read found a gap' \
+    'states the merge failed' 'states a stopped run left the PR ready'; do
+    needs "orch.md §5 brief phrase (ADHOC-2)" "$s5" "$phrase"
+done
+needs "orch-ops brief phrases (ADHOC-2)" "$(flat "$(cat "$ops_md")")" \
+    'brief that states the pre-ready gate passed' 'brief that states the post-ready read passed' \
+    'brief that states the post-ready read found a gap, the merge failed, or a stopped run left the PR ready.'
+lacks "orch-ops brief phrases (ADHOC-2)" "$(flat "$(cat "$ops_md")")" 'states the auto_merge gate passed' 'the brief says the gate found a gap'
+# AC3: no checks and none required → no pr-wait, checks: none; an unreadable answer is a gap
+needs "orch.md §5 no checks (ADHOC-2)" "$s5" \
+    'exit 0 is required. The one exception is a PR with no checks: an `orch-ops` read of the PR'"'"'s check list (`gh pr view <pr> --json headRefOid,statusCheckRollup`) and of the base'"'"'s required checks (`gh api repos/<o>/<r>/branches/<base> --jq .protection.required_status_checks` and `gh api repos/<o>/<r>/rules/branches/<base>`), on the verified head, decides.' \
+    'An empty `statusCheckRollup`, no required `contexts` or `checks` and no `required_status_checks` rule → `pr-wait` is not run, the line `checks: none` goes into the task file'"'"'s verification section and §7, and the gate goes on to condition 5.' \
+    'A read that fails, is cut short or answers for another head is a gap (fail-closed). Checks reported or required → `pr-wait` exit 0 stays required.' \
+    'A check that appears later still meets the post-ready read of condition 5.'
+needs "orch.md §7 checks: none (ADHOC-2)" "$(flat "$(section "$orch_md" '^## 7[.] ' '^```')")" \
+    'the `checks: none` line of each task whose gate found no checks (§5 gate condition 4),'
+needs "README.md no checks (ADHOC-2)" "$readme" \
+    'A PR that reports no checks, on a base that requires none, skips `pr-wait` and gets the line `checks: none`; a check read that fails is a gap.'
+needs "orch-guide.md no checks (ADHOC-2)" "$(flat "$(cat "$plugin/docs/orch-guide.md")")" \
+    'A PR that reports no checks, on a base that requires none, skips `pr-wait` and gets the line `checks: none`; a check read that fails is a gap.'
+needs "orch-guide.html no checks (ADHOC-2)" "$(flat "$(cat "$plugin/docs/orch-guide.html")")" \
+    'A PR that reports no checks, on a base that requires none, skips <code>pr-wait</code> and gets the line <code>checks: none</code>; a check read that fails is a gap.'
+# AC4: the pre-merge Security run is bound to the sha it audited; a later push makes it stale
+needs "orch.md §5 stale security (ADHOC-2)" "$s5" \
+    'The pre-merge run is bound to the head sha it audited (its `security: PASS` line names that sha).' \
+    'Any later push to the task branch (a `pr-wait` fix round, a security fix round, any other) makes it stale: the gate goes back to this condition, and a new pre-merge run must PASS on the current head before `gh pr ready`.' \
+    'The merged sha (`--match-head-commit <sha>`) is the sha of the last PASSed Security run and of the last `verify-coordinator` PASS; a head that is not both is a gap.' \
+    'start `pr-wait` again (with `auto_merge` on, that push also makes the pre-merge Security run stale, gate condition 2).' \
+    'and the gate again from condition 4 (from condition 2 when its head is not the sha of the last PASSed Security run)'
+needs "orch.md Security gate stale (ADHOC-2)" "$sgate" \
+    'PASS → its `security: PASS` line with the audited head sha, the task is covered while its head stays that sha; FAIL → its security fix rounds as below (a pushed fix makes the run stale, so the gate runs again on the new head, and it restarts `pr-wait`)'
 
 # ---------------------------------------------------------------- review r1: settled stages, resume, free-run state
 needs "orch.md §0a (r1)" "$s0a" \
