@@ -40,6 +40,8 @@ Read `./commands/orch.md` from this skill directory completely before acting. Tr
 
 ## Codex delegation rules
 
+- Resolve the EGM setting via the sibling task-draft skill's `./bin/task-draft-state settings --host codex` before processing free text. With `enabled=true`, follow §1b by reading and following the sibling task-draft skill with the chosen ID and input file before criteria freeze. With `enabled=false`, use the interactive freeze ladder. Explicit `$task-draft` is available in both states.
+
 - Spawn independent task implementers in parallel only when their expected files do not overlap.
 - Spawn one `verify-coordinator` per implemented task and keep verification independent from implementation.
 - Current Codex defaults allow the root to spawn direct children. For deep mode, keep the root as the fan-out owner unless `agents.max_depth >= 2` is explicitly configured; do not assume a lead child can create grandchildren.

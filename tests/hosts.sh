@@ -358,6 +358,22 @@ rm -rf "$H" && mkdir -p "$H"
 [ "$("${noh[@]}" JD_DATA="$tmp/jdd" "$jcfg_link" --data-dir "$tmp/jdd2" path)" = "$tmp/jdd2/settings.json" ] ||
     fail "junkd-cfg --data-dir did not override JD_DATA"
 
+# Codex has an opt-in store under CODEX_HOME, even with stale agy/Claude signals.
+codex_cfg="$tmp/codex-settings"
+agy_cfg="$tmp/agy-settings"
+mkdir "$agy_cfg"
+printf '{"egm_enabled":true}\n' > "$agy_cfg/settings.json"
+cp "$agy_cfg/settings.json" "$tmp/agy-before.json"
+codex_setting() {
+    "${noh[@]}" CODEX_HOME="$codex_cfg" JD_DATA="$agy_cfg" ANTIGRAVITY_APP_DATA_DIR="$tmp/agy-app" "$jcfg_link" --codex "$@"
+}
+[ "$(codex_setting path)" = "$codex_cfg/junk-drawer/settings.json" ] || fail "Codex settings path"
+[ "$(codex_setting get egm_enabled)" = false ] || fail "Codex read agy setting"
+codex_setting set egm_enabled=true
+[ "$(codex_setting get egm_enabled)" = true ] || fail "Codex did not save setting"
+[ -f "$codex_cfg/junk-drawer/settings.json" ] || fail "Codex setting file missing"
+cmp -s "$agy_cfg/settings.json" "$tmp/agy-before.json" || fail "Codex changed agy settings"
+
 cfgd="$tmp/cfg-store"
 # Read-only commands check critical agy defaults and create nothing on disk.
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get core_output_style)" = "off" ] || fail "junkd-cfg default core_output_style is not off"

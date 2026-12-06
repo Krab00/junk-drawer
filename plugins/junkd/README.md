@@ -85,12 +85,16 @@ The install is live when:
 - `~/.claude/junkd/orch/_agents/<session>/` fills after a subagent of the session stops (the SubagentStop record
   the main-loop guard reads).
 
-`bin/junkd-doctor` checks the same from a shell (Claude Code only; on Codex, Kimi Code and OpenCode it
-prints "Claude Code only" and exits 0). One PASS/FAIL line each: junkd enabled in `settings.json`, its
+`bin/junkd-doctor` checks the same from a Claude Code shell. One PASS/FAIL line each: junkd enabled in `settings.json`, its
 `installed_plugins.json` entry, the `junk-drawer` marketplace a directory source at an existing checkout, the
 checkout's plugin-root `bin`, `agents` and `scripts` links resolving, and this session's `_agents` folder (INFO, not a
 FAIL, when no subagent stopped yet). It reads `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`, writes nothing and exits 1 on
 any FAIL. Run it through the Bash tool of a session, so it sees `CLAUDE_CODE_SESSION_ID`.
+
+On Codex, `$junkd doctor` queries the configured hooks and their trust status for the current working directory.
+Unavailable inventory is reported as unknown. `$junkd set egm_enabled=true` enables automatic EGM drafting before
+criteria freeze. The settings file is `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`, managed by
+`junkd-cfg --codex`. Explicit `$task-draft` works in either state.
 
 ### Hosts and data roots
 
@@ -1815,14 +1819,14 @@ Found, it prints `egm: installed` and `root=<abs>` (exit 0). The hint line per h
 
 | Capability | Claude Code | Antigravity CLI (`agy`) | Codex, Kimi Code, OpenCode |
 |---|---|---|---|
-| `egm_enabled`, `egm_models`, `egm_answers` | userConfig rows, `/junkd` pane and `/config` | `settings.json` under `ANTIGRAVITY_APP_DATA_DIR/junk-drawer`, managed via `junkd-cfg`, `/junkd:junkd` or `junkd-web` Tab 6 (`JUNKD_EGM_MODELS=1` / `JUNKD_EGM_ANSWERS=auto` also override) | none; an explicit `/junkd:task-draft` skips the gate; `egm_models` = `JUNKD_EGM_MODELS=1` (default off); `egm_answers` = `JUNKD_EGM_ANSWERS=auto` (default manual) |
+| `egm_enabled`, `egm_models`, `egm_answers` | userConfig rows, `/junkd` pane and `/config` | `settings.json` under `ANTIGRAVITY_APP_DATA_DIR/junk-drawer`, managed via `junkd-cfg`, `/junkd:junkd` or `junkd-web` Tab 6 (`JUNKD_EGM_MODELS=1` / `JUNKD_EGM_ANSWERS=auto` also override) | Codex: settings under `CODEX_HOME/junk-drawer` via `junkd-cfg --codex`. Kimi and OpenCode: env overrides only. An explicit run skips the gate; `egm_models` = `JUNKD_EGM_MODELS=1` (default off); `egm_answers` = `JUNKD_EGM_ANSWERS=auto` (default manual) |
 | `egm` tab / UI | yes (`egm` tab in `/junkd`) | `junkd-web` Tab 6 (`EGM models.json`, including Gemini ladder seeding) | no |
-| `models.json` | edited in the tab (`~/.claude/junkd/models.json`) | edited in `junkd-web` Tab 6 or by hand (`egm/models.json`, supports `harness: "agy"`) | read only; the user edits the file by hand |
-| EGM detection | `installed_plugins.json`, else `EGM_ROOT` | `$EGM_ROOT`, `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}/egm`, or `ANTIGRAVITY_APP_DATA_DIR/plugins/egm` | `installed_plugins.json` (when Claude Code is also installed), else `EGM_ROOT` |
+| `models.json` | edited in the tab (`~/.claude/junkd/models.json`) | edited in `junkd-web` Tab 6 or by hand (`egm/models.json`, supports `harness: "agy"`) | Codex: `CODEX_HOME/junk-drawer/egm/models.json`; other hosts: user edits the file by hand |
+| EGM detection | `installed_plugins.json`, else `EGM_ROOT` | `$EGM_ROOT`, `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}/egm`, or `ANTIGRAVITY_APP_DATA_DIR/plugins/egm` | Codex: `EGM_ROOT`; others: `installed_plugins.json` (when Claude Code is also installed), else `EGM_ROOT` |
 | Roles | agent types `junkd:task-egm`, `junkd:task-elephant`, `junkd:task-judge`, `junkd:task-goldfish` | `invoke_subagent` with native `TypeName` (`task-egm`, `task-elephant`, `task-judge`, `task-goldfish`) when installed via `bin/agy-plugin.sh` (else `self` with `./roles/<file>` inlined), resumed via `send_message` | the skill reads `./roles/<file>` and inlines its text into a generic subagent; with no subagents, it follows the role in its own thread |
 | EGM reviewers | agent types `egm:egm-*` | `invoke_subagent` (`TypeName: "self"` with `<root>/agents/<file>.md` inlined, or native EGM agents if installed) | generic subagents with `<root>/agents/<file>.md` inlined |
 | Harness `claude` entries | `junkd:task-goldfish` with `model: <id>` | skipped, no message (`agy` entries run via `./bin/harness-agy`) | skipped, no message |
-| orch rule | yes | yes (`orch` checks `task-draft-state settings`) | the text ships, but the rule is off (no junkd userConfig); task-draft runs only when the user invokes it |
+| orch rule | yes | yes (`orch` checks `task-draft-state settings`) | Codex: opt in with `egm_enabled=true`; Kimi and OpenCode: explicit task-draft only |
 | helper path | `${CLAUDE_PLUGIN_ROOT}/bin/<name>` | `./bin/<name>` inside the skill folder (including `./bin/harness-agy`) | `./bin/<name>` inside the skill folder |
 
 The four roles live in `skills/orch/roles/` (the plugin-root `agents/` link); `skills/task-draft/roles/` holds

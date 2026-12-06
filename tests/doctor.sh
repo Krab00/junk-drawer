@@ -263,15 +263,49 @@ $out"
 
 # ---------------------------------------------------------------- hosts
 world
-for host in codex kimi opencode; do
+for host in kimi opencode; do
     rc=0
     out=$("${noh[@]}" JUNK_DRAWER_RUNTIME=$host CLAUDE_CONFIG_DIR="$cfg" "$doctor" 2>&1) || rc=$?
     [ "$rc" = 0 ] || fail "$host: exit $rc"
     [ "$out" = "junkd-doctor: Claude Code only (this host is $host)" ] || fail "$host: got $out"
 done
-rc=0
-out=$("${noh[@]}" CODEX_THREAD_ID=t1 CLAUDE_CONFIG_DIR="$cfg" "$doctor" 2>&1) || rc=$?
-[ "$rc" = 0 ] && [ "$out" = "junkd-doctor: Claude Code only (this host is codex)" ] || fail "Codex detected by CODEX_THREAD_ID: $rc $out"
+# Codex host inventory is independent of Claude's healthy fixture.
+codex_bin="$tmp/codex-bin"
+mkdir "$codex_bin"
+cat > "$codex_bin/codex" <<'PYCODEX'
+#!/usr/bin/env python3
+import json
+import sys
+
+assert sys.argv[1:] == ["app-server", "--stdio"]
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialize":
+        print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+    elif request["method"] == "hooks/list":
+        cwd, = request["params"]["cwds"]
+        hooks = [
+            {"source": "plugin", "pluginId": "junkd@junk-drawer", "enabled": True, "trustStatus": "untrusted"},
+            {"source": "plugin", "pluginId": "junkd@junk-drawer", "enabled": False, "trustStatus": "trusted"},
+            {"source": "plugin", "pluginId": "other@market", "enabled": True, "trustStatus": "trusted"},
+        ]
+        print(json.dumps({"id": request["id"], "result": {"data": [
+            {"cwd": cwd, "hooks": hooks, "warnings": [], "errors": []}
+        ]}}), flush=True)
+PYCODEX
+chmod +x "$codex_bin/codex"
+codex_doctor() {
+    "${noh[@]}" PATH="$codex_bin:$PATH" CODEX_HOME="$tmp/codex-home" CLAUDE_CONFIG_DIR="$cfg" "$@"
+}
+out=$(codex_doctor CODEX_THREAD_ID=t1 "$doctor")
+rg -qF '2 junkd plugin hooks listed in working-directory inventory (1 enabled)' <<<"$out" || fail "Codex inventory: $out"
+rg -q '^INFO +trust +trusted: 1$' <<<"$out" || fail "Codex trusted hook missing: $out"
+rg -q '^INFO +trust +untrusted: 1$' <<<"$out" || fail "Codex untrusted hook missing: $out"
+# An unavailable server must not use other-host settings as evidence.
+printf '#!/bin/sh\nexit 1\n' > "$codex_bin/codex"
+out=$(codex_doctor JUNK_DRAWER_RUNTIME=codex "$doctor")
+rg -q '^INFO +hooks +registration unknown ' <<<"$out" && rg -q '^INFO +trust +unknown$' <<<"$out" || fail "Codex unknown: $out"
+[ "$(count PASS)" = 0 ] || fail "Codex unavailable returned PASS: $out"
 rc=0
 out=$("${noh[@]}" JUNK_DRAWER_RUNTIME=claude CLAUDE_CONFIG_DIR="$cfg" CLAUDE_CODE_SESSION_ID="$sid" "$doctor" 2>&1) || rc=$?
 expect 0 5 0 "JUNK_DRAWER_RUNTIME=claude"
@@ -383,8 +417,8 @@ expect 0 7 0 "agy healthy via ANTIGRAVITY_AGENT=1"
 
 # Claude/Codex signals still win over JD_HOST=agy when explicitly running under Codex
 rc=0
-out=$("${noh[@]}" CODEX_THREAD_ID=t99 JD_HOST=agy "$doctor" 2>&1) || rc=$?
-[ "$rc" = 0 ] && [ "$out" = "junkd-doctor: Claude Code only (this host is codex)" ] ||
+out=$(codex_doctor CODEX_THREAD_ID=t99 JD_HOST=agy "$doctor" 2>&1) || rc=$?
+[ "$rc" = 0 ] && rg -q '^INFO +hooks +registration unknown ' <<<"$out" ||
     fail "CODEX_THREAD_ID should win over JD_HOST=agy: $rc $out"
 
 # 2. Missing plugin bundle -> FAIL plugin naming repo checkout & bin/agy-plugin.sh

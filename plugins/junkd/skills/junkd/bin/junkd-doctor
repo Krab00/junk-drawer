@@ -19,8 +19,9 @@
 #   PASS|FAIL|INFO statusline  statusLine state in ${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/settings.json
 #   PASS|INFO  agents       $JD_DATA/orch/_agents/<ANTIGRAVITY_CONVERSATION_ID>/ subagent records folder
 #
-# On Codex, Kimi Code and OpenCode it prints "junkd-doctor: Claude Code only (this host is <host>)" and exits 0;
-# with no host signal at all it exits 2. Exits 1 on any FAIL, 0 otherwise. Reads only, writes nothing.
+# Codex: inspect the local app-server hook inventory using a read-only working-directory inventory.
+# On Kimi Code and OpenCode it prints "junkd-doctor: Claude Code only (this host is <host>)" and exits 0;
+# with no host signal at all it exits 2. Exits 1 on any FAIL, 0 otherwise. Does not change plugin settings or trust.
 
 case "$0" in */*) here=${0%/*} ;; *) here=. ;; esac # no dirname: a hook may run with a bare PATH
 
@@ -29,13 +30,14 @@ caller_jd_host="${JD_HOST:-}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --agy) doc_force_host=agy ;;
+        --codex) doc_force_host=codex ;;
         --claude) doc_force_host=claude ;;
         -h | --help)
-            echo "usage: junkd-doctor [--agy | --claude]"
+            echo "usage: junkd-doctor [--agy | --claude | --codex]"
             exit 0
             ;;
         *)
-            echo "junkd-doctor: unknown argument '$1' (expected --agy or --claude)" >&2
+            echo "junkd-doctor: unknown argument '$1' (expected --agy, --claude or --codex)" >&2
             exit 2
             ;;
     esac
@@ -247,6 +249,94 @@ if [ "$JD_HOST" = agy ]; then
 
     [ "$fails" -eq 0 ] || exit 1
     exit 0
+fi
+
+if [ "$JD_HOST" = codex ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        info hooks "registration unknown (python3 unavailable)"
+        info trust "unknown"
+        exit 0
+    fi
+    # Inspect configured hooks for the working directory. No thread starts or trust changes.
+    python3 - <<'PYCODEX'
+import json
+import os
+import subprocess
+import select
+import time
+
+def report_unknown():
+    print("INFO  hooks        registration unknown (Codex working-directory inventory unavailable)")
+    print("INFO  trust        unknown")
+
+INVENTORY_TIMEOUT_SECONDS = 5
+params = {"cwds": [os.getcwd()]}
+messages = [
+    {"id": 1, "method": "initialize", "params": {
+        "clientInfo": {"name": "junkd-doctor", "version": "1"},
+        "capabilities": {"experimentalApi": True, "requestAttestation": False}
+    }},
+    {"method": "initialized"},
+    {"id": 2, "method": "hooks/list", "params": params},
+]
+try:
+    with subprocess.Popen(
+        ["codex", "app-server", "--stdio"], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
+        deadline = time.monotonic() + INVENTORY_TIMEOUT_SECONDS
+        pending = b""
+
+        def send(message):
+            process.stdin.write((json.dumps(message) + "\n").encode())
+            process.stdin.flush()
+
+        def receive(request_id):
+            global pending
+            while True:
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    response = json.loads(line)
+                    if response.get("id") == request_id:
+                        return response["result"]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    raise ValueError("inventory timed out")
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    raise ValueError("inventory closed")
+                pending += chunk
+
+        try:
+            send(messages[0])
+            receive(1)
+            send(messages[1])
+            send(messages[2])
+            entries = receive(2)["data"]
+        finally:
+            process.kill()
+    if not entries or any(e["errors"] or e["warnings"] for e in entries):
+        raise ValueError("incomplete inventory")
+    hooks = [
+        h for e in entries for h in e["hooks"]
+        if h["source"] == "plugin" and (h["pluginId"] or "").startswith("junkd@")
+    ]
+    statuses = {"managed", "trusted", "untrusted", "modified"}
+    if any(h["trustStatus"] not in statuses or not isinstance(h["enabled"], bool) for h in hooks):
+        raise ValueError("unsupported hook metadata")
+except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, StopIteration, AttributeError):
+    report_unknown()
+    raise SystemExit(0)
+
+if not hooks:
+    print("INFO  hooks        no junkd plugin hooks listed in working-directory inventory")
+    print("INFO  trust        unknown")
+else:
+    print(f"INFO  hooks        {len(hooks)} junkd plugin hooks listed in working-directory inventory ({sum(h['enabled'] for h in hooks)} enabled)")
+    for status in sorted({h["trustStatus"] for h in hooks}):
+        print(f"INFO  trust        {status}: {sum(h['trustStatus'] == status for h in hooks)}")
+PYCODEX
+    exit $?
 fi
 
 if [ "$JD_HOST" != claude ]; then
