@@ -1,6 +1,6 @@
 ---
 name: ahandoff
-description: Arm or disarm the Antigravity CLI interactive TUI gate and control the 24/7 auto handoff loop (context-threshold rotation via handoff and handon, 5h rate-limit sleep and resume, question handling, and stall recovery): detached supervisor cockpit on Antigravity CLI (agy) and hooks module pane on Claude Code.
+description: Arm or disarm Codex interactive checkpoint requests or the Antigravity CLI interactive TUI gate and control the 24/7 auto handoff loop (context-threshold rotation via handoff and handon, 5h rate-limit sleep and resume, question handling, and stall recovery): detached supervisor cockpit on Antigravity CLI (agy) and hooks module pane on Claude Code.
 argument-hint: "[arm | disarm | start [prompt] | status | answer <text> | pause | resume | stop | off | threshold <tokens> | logs | web | panel]"
 ---
 
@@ -10,7 +10,8 @@ Argument: "$ARGUMENTS"
 
 Choose the behavior for the host running this skill:
 
-- Codex, Kimi Code, OpenCode or any other host that is not Claude Code or Antigravity CLI: tell the user in one line that the auto handoff loop requires Antigravity CLI (`agy`) or Claude Code, and that the `handoff` and `handon` skills save and resume handoffs by hand; do nothing else.
+- Codex: from the project working directory, invoke this skill’s `bin/codex-handoff arm`, `disarm` or `status` by absolute path. Default to status. An armed root thread requests a checkpoint on the configured context threshold or displays a checkpoint reminder at compaction. Open a fresh thread yourself and invoke `$handon <id>` to load it.
+- Kimi Code, OpenCode or any other host that is not Claude Code or Antigravity CLI: tell the user in one line that the auto handoff loop requires Antigravity CLI (`agy`) or Claude Code, and that the `handoff` and `handon` skills save and resume handoffs by hand; do nothing else.
 - Antigravity CLI: follow the **Antigravity CLI** cockpit instructions below using `./bin/ahandoff-ctl` (and `./bin/ahandoff-run`).
 - Claude Code: the junkd plugin's hooks module answers `/junkd:ahandoff` before this text is reached (a prompt or nothing arms the loop and runs the prompt, `off` disarms it, `panel` toggles the handoff pane, `status` prints the loop's state, the last measurement and the log path). If you read this on Claude Code, the hooks module is not loaded: tell the user in one line to run `/reload-plugins` after enabling `junkd@junk-drawer`, and do nothing else.
 

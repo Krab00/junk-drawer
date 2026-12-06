@@ -7,6 +7,9 @@
 case "$0" in */*) here=${0%/*} ;; *) here=. ;; esac # no dirname: a hook may run with a bare PATH
 . "$here/host-lib" || exit 2
 jd_host || exit 2
+if [ "$JD_HOST" = codex ] && [[ ${1:-} == ah-* ]]; then
+    exec "$here/../../ahandoff/bin/codex-handoff" load "$1"
+fi
 dir=$JD_HANDOFFS
 q="${1:-}"
 id_of() { local b; b=$(basename "$1" .md); printf '%s' "${b##*_}"; }

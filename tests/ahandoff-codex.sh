@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Replay public Codex hook payloads against the commands in the installed manifest.
+set -euo pipefail
+export PLUGIN_ROOT
+PLUGIN_ROOT=$(cd "$(dirname "$0")/../plugins/junkd" && pwd -P)
+tmp=$(cd "$(mktemp -d)" && pwd -P)
+trap 'rm -rf "$tmp"' EXIT
+export CODEX_HOME="$tmp/codex" CODEX_THREAD_ID=sender JUNK_DRAWER_RUNTIME=codex
+mkdir -p "$tmp/project" "$tmp/other" "$CODEX_HOME/sessions"
+cd "$tmp/project"
+ctl="$PLUGIN_ROOT/skills/ahandoff/bin/codex-handoff"
+load="$PLUGIN_ROOT/skills/handon/bin/handoff-load"
+hook() {
+    local event=$1 extra=${2:-'{}'} command
+    command=$(jq -er --arg e "$event" '.hooks[$e][].hooks[] | select(.command | contains("codex-handoff")) | .command' "$PLUGIN_ROOT/.codex-plugin/hooks.json")
+    jq -cn --arg event "$event" --arg cwd "$PWD" --argjson extra "$extra" \
+        '{hook_event_name:$event, session_id:"sender", cwd:$cwd, permission_mode:"default"} + $extra' | bash -c "$command"
+}
+usage() {
+    jq -cn --arg cwd "$PWD" '{type:"session_meta",payload:{id:"sender",cwd:$cwd}}' > "$CODEX_HOME/sessions/root.jsonl"
+    jq -cn --argjson n "$1" '{type:"event_msg",payload:{type:"token_count",info:{last_token_usage:{input_tokens:$n}}}}' >> "$CODEX_HOME/sessions/root.jsonl"
+}
+
+usage 299999
+[ "$("$ctl" status)" = disarmed ]
+[ -z "$(hook PreCompact '{"trigger":"auto"}')" ]
+"$ctl" arm >/dev/null
+[ "$("$ctl" status)" = armed ]
+[ -z "$(hook UserPromptSubmit)" ]
+usage 300000
+# Hooks may only supply additional context or a visible message. They cannot change an approval decision.
+hook UserPromptSubmit | jq -e 'keys == ["hookSpecificOutput"] and (.hookSpecificOutput | keys == ["additionalContext","hookEventName"] and .hookEventName == "UserPromptSubmit" and (.additionalContext | contains("$handoff checkpoint")))' >/dev/null
+hook PreCompact '{"trigger":"manual"}' | jq -e 'keys == ["systemMessage"] and (.systemMessage | contains("$handoff checkpoint"))' >/dev/null
+[ -z "$(hook UserPromptSubmit '{"agent_id":"child"}')" ]
+[ -z "$(hook PreCompact '{"agent_type":"worker","trigger":"auto"}')" ]
+(cd "$tmp/other" && [ -z "$(hook PreCompact '{"trigger":"auto"}')" ])
+"$ctl" disarm >/dev/null
+[ -z "$(hook UserPromptSubmit)" ]
+
+id=$(printf '# Restore this task\n' | "$ctl" save)
+if "$load" "$id" > /dev/null 2>&1; then exit 1; fi
+export CODEX_THREAD_ID=recipient
+if (cd "$tmp/other" && "$load" "$id") >/dev/null 2>&1; then exit 1; fi
+if "$load" >/dev/null 2>&1; then exit 1; fi
+# Two identical concurrent explicit requests can return the Markdown just once.
+"$load" "$id" >"$tmp/one" 2>"$tmp/e1" & a=$!
+"$load" "$id" >"$tmp/two" 2>"$tmp/e2" & b=$!
+success=0
+if wait "$a"; then success=$((success+1)); fi
+if wait "$b"; then success=$((success+1)); fi
+[ "$success" = 1 ]
+[ "$(cat "$tmp/one" "$tmp/two")" = '# Restore this task' ]
+rg -q 'already loaded' "$tmp/e1" "$tmp/e2"
+[ ! -e "$CODEX_HOME/config.toml" ]
+echo "Codex interactive handoff tests passed"
