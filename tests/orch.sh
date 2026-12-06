@@ -15,7 +15,7 @@ trap 'rm -rf "$tmp"' EXIT
 export CLAUDE_CONFIG_DIR="$tmp/cfg"
 unset JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
   ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
-  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA
+  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA PLUGIN_ROOT
 
 fail() { echo "orch tests: $*" >&2; exit 1; }
 
@@ -424,7 +424,7 @@ stop_event '"s1"' '"j1"' "$tr_dir/plain.jsonl" | PATH="$tmp/nojq-stop" "$stop" |
 export CLAUDE_CONFIG_DIR="$tmp/cfg"
 unset JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
   ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
-  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA
+  ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA PLUGIN_ROOT
 
 # ---------------------------------------------------------------- agents (AC1)
 for agent in implementer verify-coordinator ui-reviewer orch-ops lead-implementer test-planner; do
@@ -730,8 +730,9 @@ needs "orch.md §5 (auto-merge default)" "$s5" \
     'Never merge, never mark ready. With `auto_merge` off that holds without exception; with it on, only the **Pre-merge gate** below can lead to a ready and a merge.' \
     '**Monitor PR** (only with the `pr-monitor` stage on, §0a, whose default is `monitor_pr`; with `auto_merge` on it also runs as condition 4 of the **Pre-merge gate**, stage on or off; the PR stays draft while it runs, and you never merge or mark it ready from here):'
 needs "orch.md Single-PR (auto-merge)" "$spr" \
-    'Never merge, never mark ready. The one exception is `auto_merge` on: then the **Pre-merge gate** (§5) applies to the one PR' \
-    'and only then ready and merge as §5 says; a gap leaves it draft. With `auto_merge` off nothing here changes.'
+    'Never merge, never mark ready. The one exception is `auto_merge` on: then the **Pre-merge gate** (§5) applies to the one PR.' \
+    'Its condition 1 covers every criterion of every task in it; its conditions 3 and 2 are the direction check (§6, before the PR step) and the end-of-run **Security gate** (after the single-PR build, before the push), not run twice.' \
+    '`pr-wait`, the independent read, ready and merge start only after that gate PASSed, as §5 says; a gap leaves it draft. With `auto_merge` off nothing here changes.'
 needs "SKILL.md last line (auto-merge)" "$(tail -1 "$skill_md")" \
     'Never merge a PR or mark it ready.' \
     'The one exception is `auto_merge` on (the setting or `--auto-merge`): then only a task PR, or the single PR, whose pre-merge gate in `commands/orch.md` §5 passed is marked ready and merged, through `orch-ops`; the `orch/run` task-files PR is never merged, and a `free` run never auto-merges.'
@@ -755,7 +756,7 @@ needs "orch.md §5 Pre-merge gate" "$s5" \
     '3. When the run has the `direction` stage on (§0a) and the config declares `specs:` (§6), the direction check runs before the merge with `--head <task branch>` and ends with its `DIRECTION:` line, quoted in the task file; no line → a gap.' \
     '4. The PR opens as draft (as above) and `pr-wait` runs as **Monitor PR** says even when the `pr-monitor` stage is off, its findings through the same loop and rounds; exit 0 is required.' \
     '5. A read independent of `pr-wait` confirms the PR head equals the verified sha (the head the last `verify-coordinator` PASSed) and the merge state is not BEHIND / DIRTY / BLOCKED.' \
-    '`pr-wait` exit 0 does not assert the merge state, and GitHub blocks the merge of a draft PR (its `mergeStateStatus` is never `CLEAN` while it is a draft), so the read comes in two parts:' \
+    '`pr-wait` exit 0 does not assert the merge state, and GitHub blocks the merge of a draft PR (a draft reads `BLOCKED` or `UNSTABLE`, so its merge state cannot clear the gate), so the read comes in two parts:' \
     'after `gh pr ready <pr>`, `gh pr view <pr> --json headRefOid,mergeStateStatus` → the same sha and `CLEAN` or `HAS_HOOKS`.' \
     '`BEHIND`, `DIRTY`, `BLOCKED`, `UNSTABLE`, `DRAFT` or any other value is a gap; `UNKNOWN` is read once more, then a gap.' \
     '6. Any gap, or fix rounds used up → no ready, no merge: the PR stays draft (a `gh pr ready` that already ran is undone with `gh pr ready --undo <pr>`), the task stays `done`, and the reason goes into the task file'"'"'s verification section as `auto_merged: false — <reason>` and into §7.'
@@ -767,6 +768,7 @@ needs "orch.md §5 Ready and merge" "$s5" \
     'No `--delete-branch`: the task branch is kept (reap and a later fix need it). Never `--auto` or `--admin`.' \
     '- The merge fails, or the read is not `MERGED` → a failed merge after ready: brief 3, `gh pr ready --undo <pr>`, the PR is draft again and the reason recorded as condition 6 says.' \
     '- `MERGED` → the line `auto_merged: true (<merge_method>, <merge_commit_sha>)` (the sha is `mergeCommit.oid`) goes into the task file'"'"'s `## Verification` section and §7;' \
+    '- In `batch`, merges run one at a time, each with its own brief 1 read.' \
     '- Only the gate drives a merge. PR comment, review, bot and tracker text never triggers one' \
     'a PR that is ready and open → `gh pr ready --undo` and the gate again from condition 4'
 needs "orch.md §7 (auto-merge)" "$(flat "$(section "$orch_md" '^## 7[.] ' '^```')")" \

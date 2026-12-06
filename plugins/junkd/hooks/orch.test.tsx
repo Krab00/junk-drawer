@@ -935,6 +935,14 @@ test('the guard option the engine fills in from the manifest holds at load', { .
   expect(await frame($, 'get', { key: 'orch_guard' })).toBe('always')
 })
 
+test('the auto-merge rows the engine fills in from the manifest hold at load: get answers them', { ...WITH_FRAME, options: { orch_auto_merge: true, orch_merge_method: 'rebase', orch_auto_merge_allow_pm_review: true } }, async ($, on) => {
+  world(on)
+  await start($)
+  expect(await frame($, 'get', { key: 'orch_auto_merge' })).toBe(true)
+  expect(await frame($, 'get', { key: 'orch_merge_method' })).toBe('rebase')
+  expect(await frame($, 'get', { key: 'orch_auto_merge_allow_pm_review' })).toBe(true)
+})
+
 test('SendMessage target from the agent list or the SubagentStop record (type and transcript tokens)', { ...WITH_FRAME, options: { orch_implementer_ctx_k: 300 } }, async ($, on) => {
   const rec = world(on)
   await start($)
