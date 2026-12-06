@@ -701,6 +701,7 @@ bash "$root/tests/agy-plugin.sh" >/dev/null 2>&1 || { echo "tests/agy-plugin.sh 
 bash "$root/tests/orch-agy-hook.sh" >/dev/null 2>&1 || { echo "tests/orch-agy-hook.sh failed; run it alone for the reason"; exit 1; }
 bash "$root/tests/junkd-web.sh" >/dev/null 2>&1 || { echo "tests/junkd-web.sh failed; run it alone for the reason"; exit 1; }
 bash "$root/tests/ahandoff-codex.sh" || exit 1
+python3 "$root/tests/codex-factory.py" || exit 1
 bash "$root/tests/ahandoff-agy.sh" >/dev/null 2>&1 || { echo "tests/ahandoff-agy.sh failed; run it alone for the reason"; exit 1; }
 
 # Ported behaviour is written in junk-drawer's own words: the name of the code it was ported from appears in no file

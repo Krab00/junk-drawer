@@ -891,6 +891,7 @@ def print_help() -> None:
         """Usage: ahandoff-ctl [--repo <dir>] <subcommand> [options]
 
 Subcommands:
+  codex {start,status,pause,resume} --task <id>       Control an explicitly selected Codex task
   start [prompt] [--threshold <val>] [--foreground]   Start detached 24/7 factory supervisor
   status [--json] [--session <id>]                    Show factory state and interactive arming
   arm [--session <id>]                               Arm an interactive Antigravity session
@@ -920,6 +921,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if subcmd in ("-h", "--help", "help"):
         print_help()
         return 0
+
+    if subcmd == "codex":
+        if repo_arg:
+            os.chdir(repo_arg)
+        adapter = pathlib.Path(__file__).resolve().with_name("codex-factory")
+        os.execv(adapter, [str(adapter), *sub_argv])
 
     if subcmd == "web":
         return cmd_web(sub_argv, repo_arg)

@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Run or control one explicitly selected Codex factory task."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["start", "resume", "pause", "status"])
+    parser.add_argument("--task", required=True)
+    parser.add_argument("--fresh", metavar="CHECKPOINT")
+    parser.add_argument("--foreground", action="store_true")
+    args = parser.parse_args()
+    task = args.task
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", task):
+        parser.error("invalid task id")
+    if args.fresh and args.command != "resume":
+        parser.error("--fresh requires resume")
+    os.umask(0o077)
+    project = Path.cwd()
+    data = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "junk-drawer"
+    directory = data / "factory" / hashlib.sha256(os.fsencode(project)).hexdigest() / task
+    directory.mkdir(parents=True, exist_ok=True)
+    state_file = directory / "state.json"
+    events = directory / "worker.jsonl"
+    pause = directory / "pause"
+
+    def read():
+        return json.loads(state_file.read_text()) if state_file.exists() else {"task": task, "phase": "IDLE"}
+
+    def save():
+        tmp = state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state) + "\n")
+        tmp.replace(state_file)
+
+    def consume(stream):
+        while True:
+            pos = stream.tell()
+            line = stream.readline()
+            if not line.endswith(b"\n"):
+                stream.seek(pos)
+                return
+            event = json.loads(line)
+            if event.get("type") == "thread.started":
+                thread = str(uuid.UUID(event["thread_id"]))
+                if state.get("expected") and thread != state["expected"]:
+                    raise ValueError("unexpected resumed thread id")
+                if state.get("source") == thread:
+                    raise ValueError("fresh worker reused source thread")
+                if state.get("checkpoint"):
+                    with sqlite3.connect(data / "codex-handoff.sqlite3") as db:
+                        db.execute("INSERT OR IGNORE INTO receipt VALUES (?,?)", (state["checkpoint"], thread))
+                    state.pop("checkpoint")
+                state["thread_id"] = state["expected"] = thread
+                state.pop("source", None)
+                save()
+            elif event.get("type") == "turn.completed":
+                state["completed"] = True
+                save()
+            elif event.get("type") in ("error", "turn.failed"):
+                state["error"] = event.get("message") or event.get("error") or "Codex worker failed"
+                save()
+
+    with (directory / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if args.command == "pause":
+                pause.touch()
+                return
+            if args.command == "status":
+                print(json.dumps(read()))
+                return
+            sys.exit("worker active")
+        state = read()
+        if state["phase"] == "RUNNING":
+            # The worker inherits our lock and writes events directly to disk. Recover its
+            # identity even if the supervisor died before recording thread.started.
+            if events.exists():
+                with events.open("rb") as stream:
+                    consume(stream)
+            state["phase"] = "DONE" if state.get("completed") and not state.get("error") else "INTERRUPTED"
+            save()
+        if args.command == "status":
+            print(json.dumps(state))
+            return
+        if args.command == "pause":
+            return
+        thread = state.get("thread_id")
+        if args.command == "start":
+            if state["phase"] != "IDLE":
+                sys.exit("task already started")
+            spec = project / ".orch" / "tasks" / (task + ".md")
+            if not spec.is_file():
+                sys.exit("task file unavailable")
+            prompt = f"Work on the explicitly selected task {task}. Read {spec.relative_to(project)}."
+        else:
+            if not thread:
+                sys.exit("no recorded worker id; inspect worker.jsonl before retrying")
+            if args.fresh:
+                with sqlite3.connect(f"{(data / 'codex-handoff.sqlite3').as_uri()}?mode=ro", uri=True) as db:
+                    row = db.execute("SELECT markdown FROM checkpoint WHERE id=? AND project=? AND source=?",
+                                     (args.fresh, str(project), thread)).fetchone()
+                if not row:
+                    sys.exit("checkpoint does not belong to this task's current thread")
+                prompt = f"Continue task {task} from this checkpoint:\n\n" + row[0]
+                state["checkpoint"] = args.fresh
+                state["source"] = thread
+                thread = None
+                state.pop("thread_id")
+            else:
+                if state["phase"] == "DONE":
+                    sys.exit("task turn already completed")
+                prompt = f"Continue task {task} from your recorded progress. Check existing work first."
+        cmd = ["codex", "exec"]
+        if thread:
+            cmd += ["resume", thread]
+        cmd += ["--json", "-"]
+        with events.open("wb") as output, (directory / "worker.stderr").open("wb") as errors, tempfile.TemporaryFile() as instructions:
+            instructions.write(prompt.encode())
+            instructions.seek(0)
+            pause.unlink(missing_ok=True)
+            state.update(phase="RUNNING", expected=thread, completed=False)
+            state.pop("error", None)
+            save()
+            if not args.foreground:
+                if os.fork():
+                    return
+                os.setsid()
+                os.dup2(errors.fileno(), 1)
+                os.dup2(errors.fileno(), 2)
+            try:
+                with subprocess.Popen(cmd, stdin=instructions, stdout=output, stderr=errors,
+                                      pass_fds=(lock.fileno(),)) as worker, events.open("rb") as stream:
+                    try:
+                        while worker.poll() is None:
+                            consume(stream)
+                            if pause.exists():
+                                worker.terminate()
+                                try:
+                                    worker.wait(timeout=5)
+                                except subprocess.TimeoutExpired:
+                                    worker.kill()
+                                break
+                            time.sleep(0.1)
+                        code = worker.wait()
+                        consume(stream)
+                    finally:
+                        if worker.poll() is None:
+                            worker.kill()
+                if pause.exists():
+                    state["phase"] = "PAUSED"
+                elif code or state.get("error") or not (state.get("completed") and state.get("thread_id")):
+                    state["phase"] = "WAITING_HUMAN"
+                    state.setdefault("error", f"worker exited {code}; inspect {errors.name}")
+                else:
+                    state["phase"] = "DONE"
+            except (OSError, ValueError, KeyError, KeyboardInterrupt) as exc:
+                state.update(phase="WAITING_HUMAN", error=str(exc))
+            save()
+            return int(state["phase"] == "WAITING_HUMAN")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        sys.exit(str(exc))
