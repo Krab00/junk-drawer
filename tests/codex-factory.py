@@ -2,7 +2,6 @@
 """Exercise the factory control seam with an offline Codex JSONL peer."""
 import json
 import os
-import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -25,8 +24,12 @@ prompt = sys.stdin.read()
 phase = Path("mode").read_text()
 if phase == "crash":
     assert sys.argv[1:] == ["exec", "resume", "OLD", "--json", "-"]
-    os.kill(os.getppid(), 9)
+    print("malformed complete record", flush=True)
     print(json.dumps({"type":"thread.started", "thread_id":"OLD"}), flush=True)
+    Path("peer-running").touch()
+    time.sleep(30)
+if phase == "partial":
+    sys.stdout.write('{"type":"thread.st')
     sys.exit(1)
 if phase == "error":
     assert sys.argv[1:] == ["exec", "resume", "OLD", "--json", "-"]
@@ -68,13 +71,26 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), 
         time.sleep(.05)
     assert state()["phase"] == "PAUSED"
     mode.write_text("crash")
-    interrupted = ctl("resume", "--foreground", check=False)
-    assert interrupted.returncode == -signal.SIGKILL
-    for _ in range(60):
-        if state()["phase"] == "INTERRUPTED":
-            break
-        time.sleep(.05)
-    assert state()["phase"] == "INTERRUPTED" and state()["thread_id"] == old
+    runner = subprocess.Popen([bin_dir / "ahandoff-ctl", "codex", "resume", "--task", "T1", "--foreground"],
+                              cwd=tmp, env=env)
+    try:
+        for _ in range(60):
+            if (project / "peer-running").exists():
+                break
+            time.sleep(.05)
+        assert (project / "peer-running").exists()
+        runner.kill()
+        runner.wait(timeout=5)
+        ctl("pause")
+        for _ in range(60):
+            if state()["phase"] == "PAUSED":
+                break
+            time.sleep(.05)
+        assert state()["phase"] == "PAUSED" and state()["thread_id"] == old
+        assert "invalid worker event" in state()["error"]
+    finally:
+        if runner.poll() is None:
+            runner.kill()
     mode.write_text("error")
     assert ctl("resume", "--foreground", check=False).returncode
     assert state()["error"] == "approval required" and state()["thread_id"] == old
@@ -86,6 +102,9 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), 
     wrong = handoff("save", new, content="wrong").stdout.strip()
     assert ctl("resume", "--fresh", wrong, check=False).returncode
     checkpoint = handoff("save", old, content="checkpoint text").stdout.strip()
+    mode.write_text("partial")
+    assert ctl("resume", "--fresh", checkpoint, "--foreground", check=False).returncode
+    assert state()["thread_id"] == old
     mode.write_text("fresh")
     ctl("resume", "--fresh", checkpoint, "--foreground")
     assert state()["phase"] == "DONE" and state()["thread_id"] == new

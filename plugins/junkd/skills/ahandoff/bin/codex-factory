@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -44,6 +45,28 @@ def main():
         tmp.write_text(json.dumps(state) + "\n")
         tmp.replace(state_file)
 
+    def record(event):
+        if event["type"] == "thread.started":
+            thread = str(uuid.UUID(event["thread_id"]))
+            if state.get("expected") and thread != state["expected"]:
+                raise ValueError("unexpected resumed thread id")
+            if state.get("source") == thread:
+                raise ValueError("fresh worker reused source thread")
+            if state.get("checkpoint"):
+                with sqlite3.connect(data / "codex-handoff.sqlite3") as db:
+                    db.execute("INSERT OR IGNORE INTO receipt VALUES (?,?)", (state["checkpoint"], thread))
+                state.pop("checkpoint")
+            state["thread_id"] = state["expected"] = thread
+            state.pop("source", None)
+            state["started"] = True
+        elif event["type"] == "turn.completed":
+            state["completed"] = True
+        elif event["type"] in ("error", "turn.failed"):
+            state["error"] = event.get("message") or event.get("error") or "Codex worker failed"
+        else:
+            return
+        save()
+
     def consume(stream):
         while True:
             pos = stream.tell()
@@ -51,26 +74,26 @@ def main():
             if not line.endswith(b"\n"):
                 stream.seek(pos)
                 return
-            event = json.loads(line)
-            if event.get("type") == "thread.started":
-                thread = str(uuid.UUID(event["thread_id"]))
-                if state.get("expected") and thread != state["expected"]:
-                    raise ValueError("unexpected resumed thread id")
-                if state.get("source") == thread:
-                    raise ValueError("fresh worker reused source thread")
-                if state.get("checkpoint"):
-                    with sqlite3.connect(data / "codex-handoff.sqlite3") as db:
-                        db.execute("INSERT OR IGNORE INTO receipt VALUES (?,?)", (state["checkpoint"], thread))
-                    state.pop("checkpoint")
-                state["thread_id"] = state["expected"] = thread
-                state.pop("source", None)
+            try:
+                record(json.loads(line))
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                state["error"] = f"invalid worker event at byte {pos}: {str(exc)[:160]}"
                 save()
-            elif event.get("type") == "turn.completed":
-                state["completed"] = True
-                save()
-            elif event.get("type") in ("error", "turn.failed"):
-                state["error"] = event.get("message") or event.get("error") or "Codex worker failed"
-                save()
+
+    result = directory / "worker.exit"
+
+    def finish():
+        code = result.read_text() if result.exists() else ""
+        if pause.exists():
+            state["phase"] = "PAUSED"
+        elif not code:
+            state["phase"] = "INTERRUPTED"
+        elif code == "0" and state.get("started") and state.get("completed") and not state.get("error"):
+            state["phase"] = "DONE"
+        else:
+            state["phase"] = "WAITING_HUMAN"
+            state.setdefault("error", f"worker exited {code}; inspect {directory / 'worker.stderr'}")
+        save()
 
     with (directory / "lock").open("a") as lock:
         try:
@@ -85,13 +108,11 @@ def main():
             sys.exit("worker active")
         state = read()
         if state["phase"] == "RUNNING":
-            # The worker inherits our lock and writes events directly to disk. Recover its
-            # identity even if the supervisor died before recording thread.started.
+            # Only the supervisor and its local monitor own the lock. Both have exited.
             if events.exists():
                 with events.open("rb") as stream:
                     consume(stream)
-            state["phase"] = "DONE" if state.get("completed") and not state.get("error") else "INTERRUPTED"
-            save()
+            finish()
         if args.command == "status":
             print(json.dumps(state))
             return
@@ -118,8 +139,10 @@ def main():
                 state["checkpoint"] = args.fresh
                 state["source"] = thread
                 thread = None
-                state.pop("thread_id")
+                # Keep the committed association until the replacement announces its ID.
             else:
+                state.pop("checkpoint", None)
+                state.pop("source", None)
                 if state["phase"] == "DONE":
                     sys.exit("task turn already completed")
                 prompt = f"Continue task {task} from your recorded progress. Check existing work first."
@@ -131,7 +154,8 @@ def main():
             instructions.write(prompt.encode())
             instructions.seek(0)
             pause.unlink(missing_ok=True)
-            state.update(phase="RUNNING", expected=thread, completed=False)
+            result.unlink(missing_ok=True)
+            state.update(phase="RUNNING", expected=thread, started=False, completed=False)
             state.pop("error", None)
             save()
             if not args.foreground:
@@ -140,35 +164,41 @@ def main():
                 os.setsid()
                 os.dup2(errors.fileno(), 1)
                 os.dup2(errors.fileno(), 2)
-            try:
-                with subprocess.Popen(cmd, stdin=instructions, stdout=output, stderr=errors,
-                                      pass_fds=(lock.fileno(),)) as worker, events.open("rb") as stream:
-                    try:
+            monitor = os.fork()
+            if monitor == 0:
+                # The monitor owns the child and watches pause even after supervisor loss.
+                # Codex and its descendants never inherit the control lock.
+                os.setsid()
+                os.dup2(errors.fileno(), 1)
+                os.dup2(errors.fileno(), 2)
+                try:
+                    with subprocess.Popen(cmd, stdin=instructions, stdout=output, stderr=errors,
+                                          start_new_session=True) as worker:
                         while worker.poll() is None:
-                            consume(stream)
                             if pause.exists():
-                                worker.terminate()
+                                os.killpg(worker.pid, signal.SIGTERM)
                                 try:
                                     worker.wait(timeout=5)
                                 except subprocess.TimeoutExpired:
-                                    worker.kill()
+                                    os.killpg(worker.pid, signal.SIGKILL)
                                 break
                             time.sleep(0.1)
                         code = worker.wait()
+                    result.write_text(str(code))
+                except OSError as exc:
+                    result.write_text(str(exc))
+                finally:
+                    os._exit(0)
+            with events.open("rb") as stream:
+                try:
+                    while not os.waitpid(monitor, os.WNOHANG)[0]:
                         consume(stream)
-                    finally:
-                        if worker.poll() is None:
-                            worker.kill()
-                if pause.exists():
-                    state["phase"] = "PAUSED"
-                elif code or state.get("error") or not (state.get("completed") and state.get("thread_id")):
-                    state["phase"] = "WAITING_HUMAN"
-                    state.setdefault("error", f"worker exited {code}; inspect {errors.name}")
-                else:
-                    state["phase"] = "DONE"
-            except (OSError, ValueError, KeyError, KeyboardInterrupt) as exc:
-                state.update(phase="WAITING_HUMAN", error=str(exc))
-            save()
+                        time.sleep(0.1)
+                except KeyboardInterrupt:
+                    pause.touch()
+                    os.waitpid(monitor, 0)
+                consume(stream)
+            finish()
             return int(state["phase"] == "WAITING_HUMAN")
 
 
