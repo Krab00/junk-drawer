@@ -8,7 +8,9 @@ argument-hint: "[id]"
 
 Argument: "$ARGUMENTS"
 
-Load the handoff with that id (a fragment is enough), or the newest one when the argument is empty (on a host that leaves the placeholder above unfilled, the argument is the id the user gave, if any):
+On Codex, for an explicit `ah-` checkpoint id run this skill’s `bin/handoff-load <id>` by absolute path from the project working directory. Load it once in the current thread. These checkpoints require an exact id and are excluded from newest-handoff lookup.
+
+For manual handoffs, load the handoff with that id (a fragment is enough), or the newest one when the argument is empty (on a host that leaves the placeholder above unfilled, the argument is the id the user gave, if any):
 
 - Codex, Kimi Code, OpenCode or any other host that is not Claude Code: run `./bin/handoff-load <id>` from this skill directory and use its output. The helper detects the host; if it exits 2 saying it cannot tell, run it again with `JUNK_DRAWER_RUNTIME` set to `codex`, `kimi`, `opencode` or `agy`. The plugin root has no `bin/` on Codex and Kimi Code: use this skill's own `./bin`.
 - Antigravity CLI (`/junkd:handon [id]`): run `./bin/handoff-load <id>` from this skill directory and use its output (handoffs live in `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/handoffs/`, detected automatically or with `JUNK_DRAWER_RUNTIME=agy`).

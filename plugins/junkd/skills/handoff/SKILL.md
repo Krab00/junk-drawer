@@ -10,6 +10,10 @@ Choose `save` or `resume` from the request. Default to `save` when the user asks
 
 Run the helpers from this skill directory as `./bin/handoff-path` and `./bin/handoff-load`. They detect the host themselves (Claude Code, Codex, Kimi Code, OpenCode, Antigravity CLI). If one exits 2 saying it cannot tell the host, run it again with `JUNK_DRAWER_RUNTIME` set to yours: `claude`, `codex`, `kimi`, `opencode` or `agy`. On Codex, Kimi Code and Antigravity CLI (`agy`) the skill carries its own real `./bin/` helpers, so always use `./bin` inside this skill; on Claude Code, `${CLAUDE_PLUGIN_ROOT}/bin/` holds the same scripts.
 
+## Codex checkpoint
+
+For the explicit `checkpoint` argument, compose the concrete Markdown described in Save, step 3. From the project working directory, pass it on standard input to the installed sibling skill’s `../ahandoff/bin/codex-handoff save` using an absolute executable path. Report the returned id and `$handon <id>` for a fresh thread in the same project. Stop on failure.
+
 ## Save
 
 1. From this skill directory, run `./bin/handoff-path`. It creates the handoffs folder, prints the target file path (line 1) and a short id of 8 hex characters (line 2), and copies the id to the clipboard where the host has one. If `./bin/handoff-path` fails (ENOSPC, a full disk, or any other error), STOP and report the error in one line; never invent a handoff path or an id yourself.
