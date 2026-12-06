@@ -980,18 +980,18 @@ git init -q "$tmp/w/.worktreesX/p"
 
 # orch-state settings: the user settings /orch runs with, from settings.json pluginConfigs (no config needed)
 settings_json="$CLAUDE_CONFIG_DIR/settings.json"
-defaults=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true'
+defaults=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false'
 settings() { (cd "$tmp" && "$bin/orch-state" settings); }   # $tmp: no repo, no .orch/config.md
 mkdir -p "$CLAUDE_CONFIG_DIR"
 rm -f "$settings_json"
 [ "$(settings)" = "$defaults" ] || fail "settings, no settings.json: expected the defaults, got: $(settings)"
 # opts <json of junkd@junk-drawer's options> -> what settings prints
 opts() { printf '{"theme":"dark","pluginConfigs":{"tldr@junk-drawer":{"options":{"orch_rounds":9}},"junkd@junk-drawer":{"options":%s}}}\n' "$1" > "$settings_json"; settings; }
-[ "$(opts '{"orch_enabled":false,"orch_rounds":5,"orch_ui_review":false,"orch_monitor_pr":true,"orch_implementer_ctx_k":600,"orch_inject_rules":false}')" = $'enabled=false\nrounds=5\nui_review=false\nmonitor_pr=true\nimplementer_ctx_k=600\ninject_rules=false' ] ||
+[ "$(opts '{"orch_enabled":false,"orch_rounds":5,"orch_ui_review":false,"orch_monitor_pr":true,"orch_implementer_ctx_k":600,"orch_inject_rules":false,"orch_auto_merge":true,"orch_merge_method":"squash","orch_auto_merge_allow_pm_review":true}')" = $'enabled=false\nrounds=5\nui_review=false\nmonitor_pr=true\nimplementer_ctx_k=600\ninject_rules=false\nauto_merge=true\nmerge_method=squash\nauto_merge_allow_pm_review=true' ] ||
     fail "settings: values not read: $(settings)"
 [ "$(opts '{"orch_enabled":true,"orch_ui_review":true,"orch_inject_rules":true}')" = "$defaults" ] || fail "settings: explicit true switches: $(settings)"
 # the keys without their orch_ prefix (the old plugin's) are no setting of junkd's
-[ "$(opts '{"enabled":false,"rounds":5,"ui_review":false,"monitor_pr":true,"implementer_ctx_k":600,"inject_rules":false}')" = "$defaults" ] ||
+[ "$(opts '{"enabled":false,"rounds":5,"ui_review":false,"monitor_pr":true,"implementer_ctx_k":600,"inject_rules":false,"auto_merge":true,"merge_method":"squash","auto_merge_allow_pm_review":true}')" = "$defaults" ] ||
     fail "settings: unprefixed keys read: $(settings)"
 # the exact bounds, one assertion each: in range kept, one past clamped
 for pair in rounds:0:1 rounds:1:1 rounds:10:10 rounds:11:10 rounds:-4:1 implementer_ctx_k:49:50 implementer_ctx_k:50:50 \
@@ -1013,6 +1013,82 @@ for in in false null 0 1 '"true"' '"on"'; do
     got=$(opts "{\"orch_enabled\":$in,\"orch_ui_review\":$in,\"orch_monitor_pr\":$in,\"orch_inject_rules\":$in}" | rg '^(enabled|ui_review|monitor_pr|inject_rules)=' | tr '\n' ' ')
     [ "$got" = "enabled=false ui_review=false monitor_pr=false inject_rules=false " ] || fail "settings: switch $in: got $got"
 done
+# the auto-merge switches (ADHOC-1, default off): missing, null, false, 0, 1, "true", "on", "yes", [true], {} are all
+# false, each switch on its own; only a JSON true is true
+for key in auto_merge auto_merge_allow_pm_review; do
+    [ "$(opts '{}' | rg "^$key=")" = "$key=false" ] || fail "settings: $key missing is not false"
+    for in in null false 0 1 '"true"' '"on"' '"yes"' '"TRUE"' '[true]' '{}'; do
+        got=$(opts "{\"orch_$key\":$in}" | rg "^$key=")
+        [ "$got" = "$key=false" ] || fail "settings: $key $in: expected false, got $got"
+    done
+    [ "$(opts "{\"orch_$key\":true}" | rg "^$key=")" = "$key=true" ] || fail "settings: $key true is not true"
+    # one switch on leaves the other off
+    other=auto_merge; [ "$key" = auto_merge ] && other=auto_merge_allow_pm_review
+    [ "$(opts "{\"orch_$key\":true}" | rg "^$other=")" = "$other=false" ] || fail "settings: $key true turned $other on"
+done
+# merge_method: squash, merge or rebase in any case and with blanks around; anything else (a flag smuggled in, a
+# shell word, another type, an empty or missing value) is merge, so only one of the three can reach gh pr merge --<m>
+for pair in '"squash":squash' '"merge":merge' '"rebase":rebase' '" Squash ":squash' '"REBASE":rebase' '"\tmerge\n":merge' \
+    '"squash --admin":merge' '"merge; x":merge' '"rebase --auto":merge' '"fast-forward":merge' '"":merge' '" ":merge' \
+    'null:merge' 'true:merge' '1:merge' '["squash"]:merge' '{"m":"squash"}:merge'; do
+    in=${pair%:*} want=${pair##*:}
+    got=$(opts "{\"orch_merge_method\":$in}" | rg '^merge_method=')
+    [ "$got" = "merge_method=$want" ] || fail "settings: merge_method $in: expected $want, got $got"
+done
+[ "$(opts '{}' | rg '^merge_method=')" = merge_method=merge ] || fail "settings: merge_method missing is not merge"
+# the unprefixed key and another plugin's key are no setting: still off
+[ "$(opts '{"auto_merge":true}' | rg '^auto_merge=')" = auto_merge=false ] || fail "settings: unprefixed auto_merge read"
+printf '{"pluginConfigs":{"tldr@junk-drawer":{"options":{"orch_auto_merge":true}},"junkd@junk-drawer":{"options":{}}}}' > "$settings_json"
+[ "$(settings | rg '^auto_merge=')" = auto_merge=false ] || fail "settings: another plugin's orch_auto_merge read"
+# agy (ADHOC-1 AC15): the junkd-cfg store $JD_DATA/settings.json, top-level keys over its pluginConfigs entry, the
+# same default-off rules; every other host never reads it
+agyst="$tmp/agy-store"
+mkdir -p "$agyst"
+agy() { (cd "$tmp" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy JD_DATA="$agyst" "$bin/orch-state" settings); }
+rm -f "$agyst/settings.json"
+[ "$(agy)" = "$defaults" ] || fail "settings on agy, no store: expected the defaults, got: $(agy)"
+printf '{"orch_auto_merge":true,"orch_merge_method":"rebase","orch_auto_merge_allow_pm_review":true,"orch_rounds":5}' > "$agyst/settings.json"
+[ "$(agy | rg '^(rounds|auto_merge|merge_method|auto_merge_allow_pm_review)=' | tr '\n' ' ')" = 'rounds=5 auto_merge=true merge_method=rebase auto_merge_allow_pm_review=true ' ] ||
+    fail "settings on agy: the store not read: $(agy)"
+printf '{"orch_auto_merge":false,"orch_merge_method":"squash","orch_auto_merge_allow_pm_review":false}' > "$agyst/settings.json"
+[ "$(agy | rg '^(auto_merge|merge_method|auto_merge_allow_pm_review)=' | tr '\n' ' ')" = 'auto_merge=false merge_method=squash auto_merge_allow_pm_review=false ' ] ||
+    fail "settings on agy: false not read: $(agy)"
+for in in null 0 1 '"true"' '"on"' '[true]'; do
+    printf '{"orch_auto_merge":%s,"orch_auto_merge_allow_pm_review":%s,"orch_merge_method":"squash --admin"}' "$in" "$in" > "$agyst/settings.json"
+    [ "$(agy | rg '^(auto_merge|merge_method|auto_merge_allow_pm_review)=' | tr '\n' ' ')" = 'auto_merge=false merge_method=merge auto_merge_allow_pm_review=false ' ] ||
+        fail "settings on agy: invalid $in: $(agy)"
+done
+# the store's pluginConfigs entry counts, a top-level key wins over it
+printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_auto_merge":true,"orch_merge_method":"squash"}}}}' > "$agyst/settings.json"
+[ "$(agy | rg '^(auto_merge|merge_method)=' | tr '\n' ' ')" = 'auto_merge=true merge_method=squash ' ] || fail "settings on agy: the store's pluginConfigs not read"
+printf '{"orch_auto_merge":false,"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_auto_merge":true}}}}' > "$agyst/settings.json"
+[ "$(agy | rg '^auto_merge=')" = auto_merge=false ] || fail "settings on agy: the store's pluginConfigs beat its top-level key"
+# a store that is not one JSON object: the defaults
+for content in '' 'not json' '[]' '"x"' '{"orch_auto_merge":true} {}' '{"orch_auto_merge":true,"pluginConfigs":{"junkd@a":{"options":[1]}}}'; do
+    printf '%s' "$content" > "$agyst/settings.json"
+    [ "$(agy)" = "$defaults" ] || fail "settings on agy, store $content: expected the defaults, got: $(agy)"
+done
+# JD_DATA unset: the store under ANTIGRAVITY_APP_DATA_DIR/junk-drawer
+mkdir -p "$tmp/agyapp/junk-drawer"
+printf '{"orch_auto_merge":true}' > "$tmp/agyapp/junk-drawer/settings.json"
+[ "$(cd "$tmp" && env -u CLAUDECODE -u JD_DATA JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$tmp/agyapp" "$bin/orch-state" settings | rg '^auto_merge=')" = auto_merge=true ] ||
+    fail "settings on agy: the store under ANTIGRAVITY_APP_DATA_DIR not read"
+# agy found by host-lib (no runtime variable, an Antigravity session variable) reads the store too
+printf '{"orch_auto_merge":true}' > "$agyst/settings.json"
+[ "$(cd "$tmp" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT -u CLAUDE_CONFIG_DIR -u JD_HOST -u JUNK_DRAWER_RUNTIME ANTIGRAVITY_AGENT=1 JD_DATA="$agyst" "$bin/orch-state" settings | rg '^auto_merge=')" = auto_merge=true ] ||
+    fail "settings: agy found by host-lib does not read the store"
+# not agy: the store is never read (Claude Code by runtime, by CLAUDECODE, by JD_HOST, and Codex), settings.json is
+printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{}}}}' > "$settings_json"
+for envs in 'JUNK_DRAWER_RUNTIME=claude' 'CLAUDECODE=1' 'JD_HOST=claude' 'JUNK_DRAWER_RUNTIME=codex'; do
+    [ "$(cd "$tmp" && env -u JUNK_DRAWER_RUNTIME -u JD_HOST $envs JD_DATA="$agyst" "$bin/orch-state" settings | rg '^auto_merge=')" = auto_merge=false ] ||
+        fail "settings with $envs read the agy store"
+done
+# agy with no store: Claude Code's settings.json (auto_merge on there) is not read in its place
+printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_auto_merge":true}}}}' > "$settings_json"
+rm -f "$agyst/settings.json"
+[ "$(cd "$tmp" && env -u CLAUDECODE JUNK_DRAWER_RUNTIME=agy JD_DATA="$agyst" "$bin/orch-state" settings | rg '^auto_merge=')" = auto_merge=false ] ||
+    fail "settings on agy: Claude Code's settings.json read instead of the store"
+rm -rf "$agyst" "$tmp/agyapp"
 # no junkd@ entry (another plugin, the old orch plugin, a name that only starts or ends with junkd), no options,
 # options not an object, the file not one JSON object: the defaults
 for content in '{"pluginConfigs":{"tldr@junk-drawer":{"options":{"orch_rounds":9}}}}' '{"pluginConfigs":{"junkdx@x":{"options":{"orch_rounds":9}}}}' \

@@ -4,7 +4,7 @@
 // `enabled` off switches the guard off whole (tool.call, agent.spawn and their .catch pass, guardState is inactive)
 // and, through the flag file junkd/orch-off, the rule sheet scripts/orch-context.sh prints; the pane still works.
 import type { CommandRunResult, EngineInterface, On, RenderInput, ToolCallInput } from 'claude-code'
-import type { JunkdOrchField as OrchField, JunkdOrchGuard as OrchGuard } from '../types'
+import type { JunkdOrchField as OrchField, JunkdOrchGuard as OrchGuard, JunkdMergeMethod as MergeMethod } from '../types'
 import type { HideInput, OpenInput, SetResult, ShowInput } from './feature'
 import { isSets, shutSet } from './set'
 import { O, PREFIX, applyOrchSettings, coerce, guardActive, isField, orchGuard, orchSpawn, recipient, transcriptTokens, type AgentRecord, type OrchState } from './orch-lib'
@@ -190,7 +190,7 @@ async function runClaudeMd($: $): Promise<void> {
 // A value the row took lands in O (and, for enabled and inject_rules, in the flag file; claude_md runs its script).
 // Idempotent: a write of ours passes the other plugins' config.set hooks and skips our own, so setOption applies it;
 // the menu's write reaches the hook.
-async function apply($: $, key: OrchField, value: OrchGuard | number | boolean): Promise<void> {
+async function apply($: $, key: OrchField, value: OrchGuard | MergeMethod | number | boolean): Promise<void> {
   ;(O as Record<string, unknown>)[key] = value
   if (key === 'enabled' || key === 'inject_rules') await writeFlag($, key)
   if (key === 'claude_md') await runClaudeMd($)

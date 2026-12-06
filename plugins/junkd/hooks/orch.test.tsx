@@ -15,7 +15,7 @@ const CFG = '/fake/claude'
 const FABLE = 'claude-fable-5-1'
 const OPUS = 'claude-opus-5-5'
 const BIN = '/p/bin/'
-const on_: OrchValues = { enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24 }
+const on_: OrchValues = { enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false }
 const main = (tool: string, args: Record<string, unknown> = {}) => ({ tool, ...args })
 const REPO = '/repo'
 const st = (s: Partial<OrchState> = {}): OrchState => ({ model: FABLE, binDir: BIN, configDir: CFG, repo: REPO, ...s })
@@ -453,11 +453,11 @@ test('T35: a recipient is trimmed and its id read in lower case, so a known suba
 
 test('settings: defaults for missing or wrong types, the number rows clamped to their bounds at load', () => {
   applyOrchSettings({})
-  expect({ ...O }).toEqual({ enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24 })
-  applyOrchSettings({ enabled: false, guard: 'always', implementer_ctx_k: 5000, allow_fable_agents: true, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 99, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 121, stall_minutes: 500 })
-  expect({ ...O }).toEqual({ enabled: false, guard: 'always', allow_fable_agents: true, implementer_ctx_k: 1000, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 10, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 120, stall_minutes: 120, dashboard_refresh: 30, dashboard_window_h: 24 })
-  applyOrchSettings({ enabled: 'yes', guard: 'sometimes', implementer_ctx_k: 10.4, allow_fable_agents: 'yes', ui_review: 'no', monitor_pr: 'on', inject_rules: 1, rounds: 0, claude_md: 'true', watchdog: 'on', idle_stop: 1, idle_stop_minutes: 0, stall_minutes: 'x' })
-  expect({ ...O }).toEqual({ enabled: false, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 50, ui_review: false, monitor_pr: false, inject_rules: false, rounds: 1, claude_md: false, watchdog: false, idle_stop: false, idle_stop_minutes: 1, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24 })
+  expect({ ...O }).toEqual({ enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false })
+  applyOrchSettings({ enabled: false, guard: 'always', implementer_ctx_k: 5000, allow_fable_agents: true, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 99, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 121, stall_minutes: 500, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true })
+  expect({ ...O }).toEqual({ enabled: false, guard: 'always', allow_fable_agents: true, implementer_ctx_k: 1000, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 10, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 120, stall_minutes: 120, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true })
+  applyOrchSettings({ enabled: 'yes', guard: 'sometimes', implementer_ctx_k: 10.4, allow_fable_agents: 'yes', ui_review: 'no', monitor_pr: 'on', inject_rules: 1, rounds: 0, claude_md: 'true', watchdog: 'on', idle_stop: 1, idle_stop_minutes: 0, stall_minutes: 'x', auto_merge: 'on', merge_method: 'fast-forward', auto_merge_allow_pm_review: 1 })
+  expect({ ...O }).toEqual({ enabled: false, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 50, ui_review: false, monitor_pr: false, inject_rules: false, rounds: 1, claude_md: false, watchdog: false, idle_stop: false, idle_stop_minutes: 1, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false })
   // claude_md at load, one assertion per value: only a JSON true is on (the default is off)
   for (const [v, want] of [[true, true], [undefined, false], [false, false], ['true', false], ['on', false], [1, false], [null, false]] as const) {
     applyOrchSettings(v === undefined ? {} : { claude_md: v })
@@ -470,6 +470,23 @@ test('settings: defaults for missing or wrong types, the number rows clamped to 
   }
   applyOrchSettings({ guard: 'off', implementer_ctx_k: '600', rounds: '2' })
   expect({ ...O }).toMatchObject({ guard: 'off', implementer_ctx_k: 600, rounds: 2 })
+  applyOrchSettings({})
+})
+
+test('settings: the auto-merge rows at load are off unless a JSON true says so; merge_method is one of three, else merge', () => {
+  // each switch on its own, one assertion per value: missing, null, 0, 1, "true", "on" and the rest are off
+  for (const key of ['auto_merge', 'auto_merge_allow_pm_review'] as const) {
+    for (const [v, want] of [[true, true], [undefined, false], [null, false], [false, false], [0, false], [1, false], ['true', false], ['on', false], ['TRUE', false], [[true], false], [{}, false]] as const) {
+      applyOrchSettings(v === undefined ? {} : { [key]: v })
+      expect(O[key], `${key} ${JSON.stringify(v)}`).toBe(want)
+      expect(O[key === 'auto_merge' ? 'auto_merge_allow_pm_review' : 'auto_merge'], `${key} ${JSON.stringify(v)} leaves the other off`).toBe(false)
+    }
+  }
+  for (const [v, want] of [['squash', 'squash'], ['merge', 'merge'], ['rebase', 'rebase'], [' Rebase ', 'rebase'], ['SQUASH', 'squash'], [undefined, 'merge'], [null, 'merge'], ['', 'merge'],
+    ['squash --admin', 'merge'], ['merge; x', 'merge'], ['fast-forward', 'merge'], [true, 'merge'], [1, 'merge'], [['squash'], 'merge']] as const) {
+    applyOrchSettings(v === undefined ? {} : { merge_method: v })
+    expect(O.merge_method, JSON.stringify(v)).toBe(want)
+  }
   applyOrchSettings({})
 })
 
@@ -490,12 +507,19 @@ test('coerce: one check for every write path; the exact bounds of the number row
   for (const v of [false, 'false', 'off', 'yes', 1, '']) expect(coerce('enabled', v).value, String(v)).toBe(false)
   for (const v of [true, 'true', 'on']) expect(coerce('claude_md', v).value, String(v)).toBe(true)
   for (const v of [false, 'false', 'off', 'yes', 1, '']) expect(coerce('claude_md', v).value, String(v)).toBe(false)
+  for (const key of ['auto_merge', 'auto_merge_allow_pm_review'] as const) {
+    for (const v of [true, 'true', 'on']) expect(coerce(key, v).value, `${key} ${String(v)}`).toBe(true)
+    for (const v of [false, 'false', 'off', 'yes', 1, '', null]) expect(coerce(key, v).value, `${key} ${String(v)}`).toBe(false)
+  }
+  for (const v of ['squash', 'merge', 'rebase', ' Squash ', 'REBASE']) expect(coerce('merge_method', v).value, v).toBe(v.trim().toLowerCase())
+  for (const v of ['fast-forward', 'squash --admin', '', ' ', 1, true, null, ['merge']]) expect(coerce('merge_method', v).error, String(v)).toMatch(/not a valid merge_method \(squash, merge or rebase\)/)
 })
 
-test("SCHEMA is settings.ts's orch rows, by field and in manifest order: enabled first, the guard the one choice row", () => {
-  expect(SCHEMA.map(f => f.key)).toEqual(['enabled', 'guard', 'allow_fable_agents', 'implementer_ctx_k', 'ui_review', 'monitor_pr', 'inject_rules', 'rounds', 'claude_md', 'dashboard_refresh', 'dashboard_window_h', 'watchdog', 'idle_stop', 'idle_stop_minutes', 'stall_minutes'])
+test("SCHEMA is settings.ts's orch rows, by field and in manifest order: enabled first, the guard and the merge method the choice rows", () => {
+  expect(SCHEMA.map(f => f.key)).toEqual(['enabled', 'guard', 'allow_fable_agents', 'implementer_ctx_k', 'ui_review', 'monitor_pr', 'inject_rules', 'rounds', 'claude_md', 'dashboard_refresh', 'dashboard_window_h', 'watchdog', 'idle_stop', 'idle_stop_minutes', 'stall_minutes', 'auto_merge', 'merge_method', 'auto_merge_allow_pm_review'])
   expect(SCHEMA.map(f => ({ ...f, key: `orch_${f.key}` }))).toEqual(rowsOf('orch').map(({ group: _g, field: _f, ...f }) => f))
-  expect(SCHEMA.filter(f => f.options).map(f => [f.key, f.options])).toEqual([['guard', ['fable', 'always', 'off']]])
+  expect(SCHEMA.filter(f => f.options).map(f => [f.key, f.options])).toEqual([['guard', ['fable', 'always', 'off']], ['merge_method', ['squash', 'merge', 'rebase']]])
+  expect(SCHEMA.filter(f => f.key.startsWith('auto_merge') || f.key === 'merge_method').map(f => [f.key, f.default, f.main])).toEqual([['auto_merge', false, false], ['merge_method', 'merge', false], ['auto_merge_allow_pm_review', false, false]])
 })
 
 test('enabled off: the guard holds nothing, whatever guard says; no spawn is refused; the .catch lets every call through', () => {
@@ -1362,7 +1386,7 @@ test("the script's answer: an updated line is a toast, up to date or skipped is 
 
 // ------------------------------------------------------------------ $.junkd's orch rows and the pane
 
-const MANIFEST_KEYS = ['orch_enabled', 'orch_guard', 'orch_allow_fable_agents', 'orch_implementer_ctx_k', 'orch_ui_review', 'orch_monitor_pr', 'orch_inject_rules', 'orch_rounds', 'orch_claude_md', 'orch_dashboard_refresh', 'orch_dashboard_window_h', 'orch_watchdog', 'orch_idle_stop', 'orch_idle_stop_minutes', 'orch_stall_minutes']
+const MANIFEST_KEYS = ['orch_enabled', 'orch_guard', 'orch_allow_fable_agents', 'orch_implementer_ctx_k', 'orch_ui_review', 'orch_monitor_pr', 'orch_inject_rules', 'orch_rounds', 'orch_claude_md', 'orch_dashboard_refresh', 'orch_dashboard_window_h', 'orch_watchdog', 'orch_idle_stop', 'orch_idle_stop_minutes', 'orch_stall_minutes', 'orch_auto_merge', 'orch_merge_method', 'orch_auto_merge_allow_pm_review']
 
 test("$.junkd: the orch calls answer; schema's orch rows mirror the manifest; get answers the defaults; guard is the choice row", WITH_FRAME, async ($, on) => {
   world(on)
@@ -1377,6 +1401,9 @@ test("$.junkd: the orch calls answer; schema's orch rows mirror the manifest; ge
     expect(await frame($, 'get', { key: f.key }), `get(${f.key}) is the manifest default`).toBe(f.default)
   }
   expect(schema.find(f => f.key === 'orch_guard')?.options).toEqual(['fable', 'always', 'off'])
+  expect(schema.find(f => f.key === 'orch_merge_method')?.options).toEqual(['squash', 'merge', 'rebase'])
+  for (const [key, want] of [['orch_auto_merge', false], ['orch_merge_method', 'merge'], ['orch_auto_merge_allow_pm_review', false]] as const)
+    expect(await frame($, 'get', { key }), key).toBe(want)
   expect(schema.filter(f => f.main).map(f => f.key)).toEqual(['orch_enabled', 'orch_guard', 'orch_allow_fable_agents', 'orch_implementer_ctx_k', 'orch_claude_md'])
   await expect(frame($, 'get', { key: 'nope' })).rejects.toThrow(/no setting nope/)
   await expect(frame($, 'get', { key: 'orch_nope' })).rejects.toThrow(/no setting orch_nope/)
@@ -1412,6 +1439,25 @@ test('$.junkd.set writes junkd.orch_<field> through $.config and get reads it ba
   // a config.set hook's deny comes back as the refusal and the value stays
   await expect(frame($, 'set', { key: 'orch_rounds', value: 9 })).rejects.toThrow(/locked/)
   expect(await frame($, 'get', { key: 'orch_rounds' })).toBe(10)
+  // the auto-merge rows: each spelling of a switch, the three methods (any case), anything else refused
+  for (const key of ['orch_auto_merge', 'orch_auto_merge_allow_pm_review']) {
+    for (const v of [true, 'true', 'on']) {
+      expect(await frame($, 'set', { key, value: v }), `${key}=${String(v)}`).toBe(true)
+      expect(rec.config.at(-1)).toEqual({ key: `junkd.${key}`, value: true })
+      expect(await frame($, 'set', { key, value: false })).toBe(false)
+    }
+    for (const v of ['off', 'yes', 1]) expect(await frame($, 'set', { key, value: v }), `${key}=${String(v)}`).toBe(false)
+    expect(await frame($, 'get', { key })).toBe(false)
+  }
+  for (const v of ['squash', ' Rebase ', 'MERGE']) {
+    expect(await frame($, 'set', { key: 'orch_merge_method', value: v }), v).toBe(v.trim().toLowerCase())
+    expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_merge_method', value: v.trim().toLowerCase() })
+  }
+  const mw = rec.config.length
+  for (const v of ['fast-forward', 'squash --admin', '', 1, true])
+    await expect(frame($, 'set', { key: 'orch_merge_method', value: v }), String(v)).rejects.toThrow(/not a valid merge_method/)
+  expect(rec.config.length).toBe(mw)
+  expect(await frame($, 'get', { key: 'orch_merge_method' })).toBe('merge')
 })
 
 test('a write to an orch row by the /config menu, not $.junkd.set, is validated the same way and lands in get', WITH_FRAME, async ($, on) => {
@@ -1429,6 +1475,19 @@ test('a write to an orch row by the /config menu, not $.junkd.set, is validated 
   }
   expect(rec.config.length).toBe(rows)
   expect(await frame($, 'get', { key: 'orch_rounds' })).toBe(7)
+  // the auto-merge rows by the menu: a method outside the three is refused, a switch spelling lands as a boolean
+  for (const value of ['fast-forward', 'squash --admin', '']) {
+    const r = (await frame($, 'config', { key: 'junkd.orch_merge_method', value })) as { deny?: string }
+    expect(r.deny, value).toMatch(/not a valid merge_method/)
+  }
+  expect(rec.config.length).toBe(rows)
+  expect(await frame($, 'get', { key: 'orch_merge_method' })).toBe('merge')
+  await frame($, 'config', { key: 'junkd.orch_merge_method', value: 'Squash' })
+  expect(await frame($, 'get', { key: 'orch_merge_method' })).toBe('squash')
+  for (const [value, want] of [['on', true], ['true', true], [true, true], ['yes', false], [1, false], [false, false]] as const) {
+    await frame($, 'config', { key: 'junkd.orch_auto_merge', value })
+    expect(await frame($, 'get', { key: 'orch_auto_merge' }), String(value)).toBe(want)
+  }
   await frame($, 'config', { key: 'other.rounds', value: 0 }) // another plugin's row passes untouched
   expect(rec.config.at(-1)).toEqual({ key: 'other.rounds', value: 0 })
   await frame($, 'config', { key: 'orch.rounds', value: 0 }) // the old plugin's row is no row of junkd's
@@ -1690,6 +1749,42 @@ test('the pane: nine rows; a letter flips a switch, enter in a field saves it, t
 })
 
 // ------------------------------------------------------------------ the stage picker (orch-stages.ts, orch.md §0a)
+
+test('the pane: the three auto-merge rows with their hints; o and p flip the switches, the method row picks a method; the earlier letters keep their rows', WITH_FRAME, async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await orchCmd($, 'panel')
+  const ui = await $.ui.mount({ plugin: 'junkd', surface: SURFACES[0]!, ...PANE })
+  const t = await texts(ui)
+  for (const s of ['Auto-merge', 'Auto-merge: method', 'Auto-merge: allow PM-REVIEW rows', 'ready + merge a task PR after the pre-merge gate; off: draft only',
+    'gh pr merge --<method>; the task branch is kept', 'PM-REVIEW rows may pass an auto-merge; off: draft'])
+    expect(t, s).toContain(s)
+  const buttons = await ui.findAll({ type: 'Button' })
+  // the rows come after the watchdog's, so k-n stay the watchdog's and the new switches take o and p
+  expect(['k', 'l', 'm', 'n', 'o', 'p'].map(k => buttons.find(b => b.props.hotkey === k)?.key)).toEqual(
+    ['orch:watchdog', 'orch:idle_stop', 'orch:idle_stop_minutes-focus', 'orch:stall_minutes-focus', 'orch:auto_merge', 'orch:auto_merge_allow_pm_review'])
+  await hotkey(ui, 'o')
+  expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_auto_merge', value: true })
+  expect(await frame($, 'get', { key: 'orch_auto_merge' })).toBe(true)
+  await hotkey(ui, 'o')
+  expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_auto_merge', value: false })
+  await hotkey(ui, 'p')
+  expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_auto_merge_allow_pm_review', value: true })
+  expect(await frame($, 'get', { key: 'orch_auto_merge_allow_pm_review' })).toBe(true)
+  await hotkey(ui, 'p')
+  expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_auto_merge_allow_pm_review', value: false })
+  // the method row: merge (the default) is text, the other two are Buttons
+  expect((await ui.find({ key: 'orch:merge_method=merge' }))?.type).toBe('Box')
+  expect(await ui.find({ type: 'Button', key: 'orch:merge_method=merge' })).toBeUndefined()
+  await ui.press({ key: 'orch:merge_method=squash' })
+  expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_merge_method', value: 'squash' })
+  expect(await frame($, 'get', { key: 'orch_merge_method' })).toBe('squash')
+  await ui.press({ key: 'orch:merge_method=rebase' })
+  expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_merge_method', value: 'rebase' })
+  await ui.press({ key: 'orch:merge_method=merge' })
+  expect(await frame($, 'get', { key: 'orch_merge_method' })).toBe('merge')
+  await ui.unmount()
+})
 
 test('stages: rows and defaults by run; the args a pick runs with; the config\'s security; what counts as a run', () => {
   const ids = (args: string, o = { ui_review: true, monitor_pr: false }, sec = false) => stageRows(args, o, sec).map(r => `${r.id}${r.locked ? '!' : ''}=${r.on ? 1 : 0}`)

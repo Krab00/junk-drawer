@@ -1,6 +1,6 @@
 // orch's `$`-free half: the settings and the main-loop guard. orch.tsx does the awaits (the main loop's
 // model, the config dir, whether a Write target exists, the SendMessage target's record) and passes the values in.
-import type { JunkdOrchField as OrchField, JunkdOrchGuard as OrchGuard } from '../types'
+import type { JunkdOrchField as OrchField, JunkdOrchGuard as OrchGuard, JunkdMergeMethod as MergeMethod } from '../types'
 import { rowsOf } from './settings'
 
 // One row of the orch group as this file and orch-views.tsx read it: the field (not the `orch_` row key).
@@ -57,19 +57,25 @@ const clampTo = (key: OrchNumberField, n: number) => Math.min(ORCH_RANGE[key][1]
 export type OrchValues = {
   enabled: boolean; guard: OrchGuard; allow_fable_agents: boolean; implementer_ctx_k: number; ui_review: boolean; monitor_pr: boolean; inject_rules: boolean; rounds: number; claude_md: boolean
   watchdog: boolean; idle_stop: boolean; idle_stop_minutes: number; stall_minutes: number
+  auto_merge: boolean; merge_method: MergeMethod; auto_merge_allow_pm_review: boolean
 } & DashValues
 export const O: OrchValues = {
   enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false,
   watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, ...DASH_DEFAULTS,
+  auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false,
 }
 
 // A raw value (typed in the pane, handed to $.junkd.set, or written in the /config menu) to the field's kind;
 // `error` when it does not fit. The one check for every write path.
-export type Coerced = { value: OrchGuard | number | boolean; error?: undefined } | { error: string; value?: undefined }
+export type Coerced = { value: OrchGuard | MergeMethod | number | boolean; error?: undefined } | { error: string; value?: undefined }
 export function coerce(key: OrchField, raw: unknown): Coerced {
   if (key === 'guard') {
     const v = String(raw).trim().toLowerCase()
     return v === 'fable' || v === 'always' || v === 'off' ? { value: v } : { error: `${String(raw)} is not a valid guard (fable, always or off)` }
+  }
+  if (key === 'merge_method') {
+    const v = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+    return v === 'squash' || v === 'merge' || v === 'rebase' ? { value: v } : { error: `${String(raw)} is not a valid merge_method (squash, merge or rebase)` }
   }
   if (isDashField(key)) {
     const n = asNumber(raw)
@@ -102,6 +108,11 @@ export function applyOrchSettings(v: Record<string, unknown>): void {
   O.claude_md = v.claude_md === true
   O.watchdog = v.watchdog === undefined ? true : v.watchdog === true
   O.idle_stop = v.idle_stop === undefined ? true : v.idle_stop === true
+  // The auto-merge rows are off unless a JSON true says otherwise; a merge method that is not one of the three is merge.
+  O.auto_merge = v.auto_merge === true
+  O.auto_merge_allow_pm_review = v.auto_merge_allow_pm_review === true
+  const m = coerce('merge_method', v.merge_method)
+  O.merge_method = m.error === undefined ? (m.value as MergeMethod) : 'merge'
   for (const key of ['implementer_ctx_k', 'rounds', 'idle_stop_minutes', 'stall_minutes'] as const) {
     const x = v[key]
     const n = Math.round(typeof x === 'number' ? x : typeof x === 'string' && x.trim() ? Number(x) : NaN)
