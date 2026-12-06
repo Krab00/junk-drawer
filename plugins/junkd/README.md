@@ -735,8 +735,9 @@ PRs are opened, and **humans merge**. The one exception is opt-in: with `orch_au
 task PR is marked ready and merged (`gh pr merge <pr> --<orch_merge_method> --match-head-commit <sha>`, the task branch
 kept) only after a fail-closed pre-merge gate: every criterion PASS (a `PM-REVIEW` row blocks unless
 `orch_auto_merge_allow_pm_review`), the security gate and the direction check before the merge when the run has them,
-`pr-wait` exit 0, and a read of the PR's head sha and merge state. Any gap leaves the PR draft, with the reason in the
-task file and the summary; a merge that fails after ready puts the PR back to draft. In `chain` and `all` the next
+`pr-wait` exit 0, and a read of the PR's head sha and merge state after it is marked ready (a gap there undoes the
+ready). A PR that reports no checks, on a base that requires none, skips `pr-wait` and gets the line `checks: none`;
+a check read that fails is a gap. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to draft. In `chain` and `all` the next
 task then branches from the refreshed base. The `orch/run` task-files PR is never merged, and a `free` run never
 auto-merges. Off (the default), nothing changes.
 
@@ -935,7 +936,7 @@ The same rows are in `/config` under plugin `junkd` (`junkd.orch_<field>`), and 
 | `orch_idle_stop` | boolean | `true` | The watchdog stops idle leftovers; off: it reports them only |
 | `orch_idle_stop_minutes` | number | `10` | Idle minutes before a finished agent with no task in progress is stopped (1–120) |
 | `orch_stall_minutes` | number | `15` | Minutes without a tool call before a running agent counts as stalled; a reviewer gets 5 more (1–120) |
-| `orch_auto_merge` | boolean | `false` | Off: PRs stay draft and orch never merges. On: a task PR is marked ready and merged only after the fail-closed pre-merge gate of `/junkd:orch` passes; any gap leaves it draft. `--auto-merge` / `--no-auto-merge` override it for one run. Only a JSON `true` turns it on when read |
+| `orch_auto_merge` | boolean | `false` | Off: PRs stay draft and orch never merges. On: a task PR is marked ready only after the pre-ready phase of the fail-closed pre-merge gate of `/junkd:orch` passes and merged only after its post-ready read passes; any gap leaves it draft (a gap after ready undoes the ready). `--auto-merge` / `--no-auto-merge` override it for one run. Only a JSON `true` turns it on when read |
 | `orch_merge_method` | string (`squash`, `merge`, `rebase`) | `merge` | The `gh pr merge` method of an auto-merge; any other value reads as `merge`. The task branch is never deleted |
 | `orch_auto_merge_allow_pm_review` | boolean | `false` | Off: a task with a `PM-REVIEW` row is never auto-merged; its PR stays draft for a human. On: `PM-REVIEW` rows do not block the gate |
 

@@ -1770,7 +1770,7 @@ test('the pane: the three auto-merge rows with their hints; o and p flip the swi
   await orchCmd($, 'panel')
   const ui = await $.ui.mount({ plugin: 'junkd', surface: SURFACES[0]!, ...PANE })
   const t = await texts(ui)
-  for (const s of ['Auto-merge', 'Auto-merge: method', 'Auto-merge: allow PM-REVIEW rows', 'ready + merge a task PR after the pre-merge gate; off: draft only',
+  for (const s of ['Auto-merge', 'Auto-merge: method', 'Auto-merge: allow PM-REVIEW rows', 'ready: pre-ready gate; merge: post-ready read; off: draft',
     'gh pr merge --<method>; the task branch is kept', 'PM-REVIEW rows may pass an auto-merge; off: draft'])
     expect(t, s).toContain(s)
   const buttons = await ui.findAll({ type: 'Button' })

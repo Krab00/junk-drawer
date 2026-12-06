@@ -39,7 +39,7 @@ const HINTS: Record<OrchField, string> = {
   idle_stop: 'stop a finished agent nobody needs; off: report it',
   idle_stop_minutes: 'idle minutes of a finished agent before a stop',
   stall_minutes: 'minutes without a tool call (reviewers +5)',
-  auto_merge: 'ready + merge a task PR after the pre-merge gate; off: draft only',
+  auto_merge: 'ready: pre-ready gate; merge: post-ready read; off: draft',
   merge_method: 'gh pr merge --<method>; the task branch is kept',
   auto_merge_allow_pm_review: 'PM-REVIEW rows may pass an auto-merge; off: draft',
 }
