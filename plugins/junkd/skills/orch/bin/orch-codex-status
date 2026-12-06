@@ -36,10 +36,15 @@ def local_snapshot(db):
     # SQLite reconstructs the WAL index there. Reject a copy overlapping a
     # commit, checkpoint or WAL rotation and retry against the newer files.
     wal = db.with_name(db.name + "-wal")
+    journal = db.with_name(db.name + "-journal")
     sources = (db, wal)
     with tempfile.TemporaryDirectory(prefix="orch-codex-") as directory:
         for _ in range(SNAPSHOT_ATTEMPTS):
             before = [fingerprint(path) for path in sources]
+            # In rollback-journal mode, a writer may spill uncommitted pages
+            # into the main file and then pause, leaving stable fingerprints.
+            if fingerprint(journal) is not None:
+                raise OSError("Codex rollback journal is present")
             if before[0] is None:
                 raise FileNotFoundError(db)
             try:
@@ -52,7 +57,7 @@ def local_snapshot(db):
                         shutil.copyfile(path, target)
             except FileNotFoundError:
                 continue
-            if before == [fingerprint(path) for path in sources]:
+            if before == [fingerprint(path) for path in sources] and fingerprint(journal) is None:
                 yield Path(directory) / db.name
                 return
         raise OSError("Codex state changed during snapshot")
