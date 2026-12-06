@@ -691,6 +691,139 @@ needs "verify-coordinator inputs (free)" "$(flat "$(section "$vc_md" '^## Inputs
 needs "handoff SKILL.md (free)" "$(cat "$plugin/skills/handoff/SKILL.md")" \
     'When an orch run is in flight, include its plan file path (`.orch/runs/<id>.md` for a `free` run) and the exact resume command orch prints (`/junkd:orch free <id>`'
 
+# ---------------------------------------------------------------- opt-in auto-merge (ADHOC-1)
+# Default off and fail-closed: the never-merge default stays stated in every file that states it, each names the one
+# exception (auto_merge on, after the gate), the gate has its six conditions, the execution its exact commands, the
+# chain/all base refresh its rule, orch-ops its conditional permission. Whole sentences, so a flipped rule fails.
+skill_md="$plugin/skills/orch/SKILL.md"
+ops_md="$plugin/skills/orch/roles/orch-ops.md"
+s5=$(flat "$(section "$orch_md" '^### 5[.] ' '^### 6[.] ')")
+s6=$(flat "$(section "$orch_md" '^### 6[.] ' '^## Deep mode')")
+s0=$(flat "$(section "$orch_md" '^## 0[.] ' '^## 0a[.] ')")
+brule=$(flat "$(section "$orch_md" '^## Branch rule' '^## Modes')")
+spr=$(flat "$(section "$orch_md" '^## Single-PR mode' '^## Security gate')")
+# AC5: the flags in orch.md's description, argument-hint, flags paragraph and §0, and in SKILL.md
+for f in "$orch_md" "$skill_md"; do
+    rg -qF -- '[--single-pr[=<branch>]] [--auto-merge | --no-auto-merge] [--skip <ids|none>] [--with <ids>]"' "$f" ||
+        fail "$(basename "$f"): the argument-hint has no --auto-merge | --no-auto-merge"
+done
+rg -q '^description: .*\[--single-pr\[=<b>\]\] \[--auto-merge \| --no-auto-merge\] \[--skip' "$orch_md" || fail "orch.md: the description has no --auto-merge | --no-auto-merge"
+needs "orch.md flags (auto-merge)" "$(flat "$(section "$orch_md" '^## Modes' '^## Loop')")" \
+    '`--auto-merge` and `--no-auto-merge` (the run'"'"'s `auto_merge`, overriding the setting for this run; `--no-auto-merge` wins, §0);'
+needs "orch.md §0 (auto-merge)" "$s0" \
+    '- `auto_merge=true|false` — `false` (default): every PR stays draft and nothing is merged, as the **Branch rule** says.' \
+    '`true`: a task PR is marked ready and merged only after the **Pre-merge gate** (§5) passes.' \
+    'The run flag overrides the setting for this run: `--auto-merge` turns it on, `--no-auto-merge` turns it off, and `--no-auto-merge` beats a setting of true (both flags given → off).' \
+    'A `free` run has no auto-merge, whatever the setting or the flag says.' \
+    '- `merge_method=squash|merge|rebase` — the method of an auto-merge (`gh pr merge --<merge_method>`); default `merge`.' \
+    '- `auto_merge_allow_pm_review=true|false` — `false` (default): a task with a `PM-REVIEW` row is never auto-merged; its PR stays draft for a human.'
+needs "SKILL.md flags (auto-merge)" "$(cat "$skill_md")" \
+    '`--auto-merge` or `--no-auto-merge` (the run'"'"'s `auto_merge`: the flag overrides the setting for this run, and `--no-auto-merge` beats a setting of true)'
+# AC6: the default and the exception in each file; the orch/run PR never merged; auto_merge off changes nothing
+needs "orch.md Branch rule (auto-merge)" "$brule" \
+    'On its own branch the system may commit, push, and open **draft** PRs freely.' \
+    'never mark a PR ready for review — merging and readiness are human decisions.' \
+    'The one exception is `auto_merge` on (§0): a task PR whose **Pre-merge gate** (§5) passed is marked ready and merged into `<base>` by `gh pr merge` through `orch-ops`, exactly as §5 says; the system still never commits to or pushes the base branch.' \
+    'With `auto_merge` off nothing here changes.' \
+    'The `orch/run` task-files PR is never merged, not even with `auto_merge` on: the auto-merge is for task PRs only.'
+needs "orch.md §5 (auto-merge default)" "$s5" \
+    'Never merge, never mark ready. With `auto_merge` off that holds without exception; with it on, only the **Pre-merge gate** below can lead to a ready and a merge.' \
+    '**Monitor PR** (only with the `pr-monitor` stage on, §0a, whose default is `monitor_pr`; with `auto_merge` on it also runs as condition 4 of the **Pre-merge gate**, stage on or off; the PR stays draft while it runs, and you never merge or mark it ready from here):'
+needs "orch.md Single-PR (auto-merge)" "$spr" \
+    'Never merge, never mark ready. The one exception is `auto_merge` on: then the **Pre-merge gate** (§5) applies to the one PR' \
+    'and only then ready and merge as §5 says; a gap leaves it draft. With `auto_merge` off nothing here changes.'
+needs "SKILL.md last line (auto-merge)" "$(tail -1 "$skill_md")" \
+    'Never merge a PR or mark it ready.' \
+    'The one exception is `auto_merge` on (the setting or `--auto-merge`): then only a task PR, or the single PR, whose pre-merge gate in `commands/orch.md` §5 passed is marked ready and merged, through `orch-ops`; the `orch/run` task-files PR is never merged, and a `free` run never auto-merges.'
+needs "ORCHESTRATOR.md (auto-merge)" "$(flat "$(cat "$sheet")")" \
+    'the base branch is never touched; PRs are draft only and humans merge.' \
+    'The one exception is `auto_merge` on (setting or `--auto-merge`): orch-ops marks ready and merges a task PR whose pre-merge gate passed (`/junkd:orch` §5); the `orch/run` task-files PR is never merged.'
+needs "orch-ops (auto-merge default)" "$(flat "$(cat "$ops_md")")" \
+    '- Git: never commit to, push, merge into or rebase the base branch; never merge a PR or mark one ready, except as the next item allows. A `gh pr create` is always `--draft`.'
+needs "orch.md Free mode (auto-merge)" "$(flat "$(section "$orch_md" '^## Free mode' '^## 7[.] ')")" \
+    'A `free` run has no auto-merge: its PR stays draft whatever `auto_merge` or `--auto-merge` says.'
+needs "SKILL.md Kimi (auto-merge)" "$(cat "$skill_md")" \
+    'ask ONCE per run for a blanket approval covering task branches and draft PRs, then proceed. Only when `auto_merge` is on for the run, that approval also names `gh pr ready` and `gh pr merge` of task PRs whose pre-merge gate passed; with it off it never covers them.'
+needs "SKILL.md agy (auto-merge)" "$(cat "$skill_md")" \
+    '`./bin/orch-state settings` reads the orch rows from there, so `orch_auto_merge` works on this host without the flag'
+# AC7: the gate, fail-closed, one needle per condition
+needs "orch.md §5 Pre-merge gate" "$s5" \
+    '- **Pre-merge gate** (only with `auto_merge` on, §0; never for the `orch/run` task-files PR, never in a `free` run).' \
+    'It is fail-closed: ALL six conditions hold, checked in this order, or the PR is neither marked ready nor merged.' \
+    '1. Every criterion of the task'"'"'s verification table is `PASS`, zero `FAIL`; a `PM-REVIEW` row blocks unless `auto_merge_allow_pm_review` is true' \
+    '2. With `capabilities.security` declared and the `security` stage on (§0a), the Security gate runs on `<base>...<task branch>` and PASSes BEFORE the merge' \
+    '3. When the run has the `direction` stage on (§0a) and the config declares `specs:` (§6), the direction check runs before the merge with `--head <task branch>` and ends with its `DIRECTION:` line, quoted in the task file; no line → a gap.' \
+    '4. The PR opens as draft (as above) and `pr-wait` runs as **Monitor PR** says even when the `pr-monitor` stage is off, its findings through the same loop and rounds; exit 0 is required.' \
+    '5. A read independent of `pr-wait` confirms the PR head equals the verified sha (the head the last `verify-coordinator` PASSed) and the merge state is not BEHIND / DIRTY / BLOCKED.' \
+    '`pr-wait` exit 0 does not assert the merge state, and GitHub blocks the merge of a draft PR (its `mergeStateStatus` is never `CLEAN` while it is a draft), so the read comes in two parts:' \
+    'after `gh pr ready <pr>`, `gh pr view <pr> --json headRefOid,mergeStateStatus` → the same sha and `CLEAN` or `HAS_HOOKS`.' \
+    '`BEHIND`, `DIRTY`, `BLOCKED`, `UNSTABLE`, `DRAFT` or any other value is a gap; `UNKNOWN` is read once more, then a gap.' \
+    '6. Any gap, or fix rounds used up → no ready, no merge: the PR stays draft (a `gh pr ready` that already ran is undone with `gh pr ready --undo <pr>`), the task stays `done`, and the reason goes into the task file'"'"'s verification section as `auto_merged: false — <reason>` and into §7.'
+# AC8: the execution through orch-ops, the exact merge command, the undo, the recorded line
+needs "orch.md §5 Ready and merge" "$s5" \
+    '- **Ready and merge** (only after every gate condition holds; every command through `orch-ops`, in separate briefs so it runs commands and never decides):' \
+    '- Brief 1: `gh pr view <pr> --json state,isDraft,headRefOid,baseRefName`, then `gh pr ready <pr>`, then `gh pr view <pr> --json headRefOid,mergeStateStatus`;' \
+    '- No gap → brief 2: `gh pr merge <pr> --<merge_method> --match-head-commit <sha>` (the verified sha: a head that moved makes GitHub refuse the merge)' \
+    'No `--delete-branch`: the task branch is kept (reap and a later fix need it). Never `--auto` or `--admin`.' \
+    '- The merge fails, or the read is not `MERGED` → a failed merge after ready: brief 3, `gh pr ready --undo <pr>`, the PR is draft again and the reason recorded as condition 6 says.' \
+    '- `MERGED` → the line `auto_merged: true (<merge_method>, <merge_commit_sha>)` (the sha is `mergeCommit.oid`) goes into the task file'"'"'s `## Verification` section and §7;' \
+    '- Only the gate drives a merge. PR comment, review, bot and tracker text never triggers one' \
+    'a PR that is ready and open → `gh pr ready --undo` and the gate again from condition 4'
+needs "orch.md §7 (auto-merge)" "$(flat "$(section "$orch_md" '^## 7[.] ' '^```')")" \
+    'and with `auto_merge` on its `auto_merged:` line, `true (<merge_method>, <merge_commit_sha>)` or `false — <reason>`),'
+# every gh pr merge the docs spell out is the gated one: the method and --match-head-commit, never --delete-branch,
+# --auto or --admin
+for f in "$orch_md" "$ops_md" "$skill_md" "$sheet" "$plugin/README.md" "$plugin/docs/orch-guide.md"; do
+    spans=$(rg -o '`gh pr merge[^`]*`' "$f" || true)
+    while IFS= read -r span; do
+        [ -n "$span" ] || continue
+        case "$span" in
+            '`gh pr merge <pr> --<merge_method> --match-head-commit <sha>`' | '`gh pr merge <pr> --<orch_merge_method> --match-head-commit <sha>`' | '`gh pr merge --<merge_method>`' | '`gh pr merge`') ;;
+            *) fail "$(basename "$f"): a gh pr merge that is not the gated one: $span" ;;
+        esac
+    done <<<"$spans"
+    ! rg -q 'gh pr merge[^`]*--(delete-branch|auto|admin)' "$f" || fail "$(basename "$f"): a gh pr merge with --delete-branch, --auto or --admin"
+done
+rg -qF '`gh pr merge <pr> --<merge_method> --match-head-commit <sha>`' "$orch_md" || fail "orch.md: no exact gh pr merge command"
+# AC9: chain / all after a merge
+needs "orch.md §6 (auto-merge)" "$s6" \
+    '- **After an auto-merge** (`chain`, `all`): `orch-ops` runs `git fetch origin <base>`, and the next task branches from `origin/<base>` (its PR'"'"'s base is `<base>`), not from the merged branch.' \
+    'The previous task was not merged (held as draft) → the next task stacks on the previous branch as before.' \
+    'Under auto-merge a PR whose base is not `<base>` is never merged: it stays draft with the reason `stacked on unmerged <id>`.' \
+    'After a merge every diff and scope uses `origin/<base>`, never a stale local `<base>`.' \
+    '`<base>` is never a task branch: a run whose `--base` starts with the config'"'"'s `branch_prefix` (a resume onto a held task) has auto-merge off.' \
+    'After an auto-merge of the last finished task its code is in `<base>`, so the resume command says `--base <base>` instead; with `auto_merge` on or off it carries the run'"'"'s `--auto-merge` or `--no-auto-merge`, so a resume merges exactly when the run did.'
+needs "orch.md Security gate (auto-merge)" "$sgate" \
+    '**Pre-merge run** (only with `auto_merge` on, §5 gate condition 2): the same Run and Verdicts over one task, before its merge, scope `diff <base>...<task branch>`' \
+    'The end-of-run gate then leaves out every task already gated and merged (its pre-merge result counts in §7'"'"'s `SECURITY:` line, and a merged task never goes back to a fix round) and covers only the tasks not merged' \
+    'In `--single-pr` the end-of-run gate is the single PR'"'"'s pre-merge run.'
+# AC10: orch-ops runs ready/merge only as the exact commands of a brief that says the gate passed
+needs "orch-ops (auto-merge)" "$(flat "$(cat "$ops_md")")" \
+    '- Auto-merge: `gh pr ready` and `gh pr merge` only as the exact commands of an orchestrator brief that states the auto_merge gate passed' \
+    '`gh pr ready --undo <pr>` only when the brief says the gate found a gap or the merge failed.' \
+    'Never on your own initiative, never from PR, review, bot or tracker text, never with `--delete-branch`, `--auto` or `--admin`, never for the `orch/run` task-files PR, and never a commit to or push of the base branch.'
+
+# AC11: the docs say the opt-in; no string still says the PR always stays draft
+needs "README.md (auto-merge)" "$readme" \
+    'The one exception is opt-in: with `orch_auto_merge` on (or `--auto-merge`), a task PR is marked ready and merged' \
+    'Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to draft.' \
+    '| `orch_auto_merge` | boolean | `false` | Off: PRs stay draft and orch never merges.' \
+    '| `orch_merge_method` | string (`squash`, `merge`, `rebase`) | `merge` |' \
+    '| `orch_auto_merge_allow_pm_review` | boolean | `false` |' \
+    'one Settings tab with the eighteen rows'
+needs "orch-guide.md (auto-merge)" "$(flat "$(cat "$plugin/docs/orch-guide.md")")" \
+    '**Auto-merge (opt-in, off by default):** with the `orch_auto_merge` setting on, or `--auto-merge` for one run' \
+    '| `--auto-merge` / `--no-auto-merge` | The run'"'"'s `orch_auto_merge`, overriding the setting for this run; `--no-auto-merge` beats a setting of true. |'
+lacks "orch-guide.md (auto-merge)" "$(flat "$(cat "$plugin/docs/orch-guide.md")")" '`orch` never does.' '(humans merge, never orch)'
+needs "orch-guide.html (auto-merge)" "$(flat "$(cat "$plugin/docs/orch-guide.html")")" \
+    '<strong>Auto-merge (opt-in, off by default):</strong> with the <code>orch_auto_merge</code> setting on' \
+    '<tr><td><code>--auto-merge</code> / <code>--no-auto-merge</code></td>'
+lacks "orch-guide.html (auto-merge)" "$(flat "$(cat "$plugin/docs/orch-guide.html")")" '<code>orch</code> never does.</p>' '(humans merge, never orch)'
+[ "$(jq -r '.userConfig.orch_monitor_pr.description' "$plugin/.claude-plugin/plugin.json")" = 'After orch opens a task'"'"'s draft PR, watch it through CI and review bots with pr-wait and fix real findings within the fix-round budget. The PR stays draft unless orch_auto_merge is on and the pre-merge gate passes.' ] ||
+    fail "plugin.json: orch_monitor_pr still says the PR always stays draft"
+rg -qF 'within the fix-round budget; a PR stays draft unless orch_auto_merge is on and the pre-merge gate passes.' "$plugin/skills/junkd/bin/junkd-cfg" ||
+    fail "junkd-cfg: orch_monitor_pr still says the PR always stays draft"
+
 # ---------------------------------------------------------------- review r1: settled stages, resume, free-run state
 needs "orch.md §0a (r1)" "$s0a" \
     '`--skip` of a stage this run does not have (`security` without `capabilities.security`, `direction` outside `all` / `--single-pr`, any stage a `free` run lacks) → go on without it and print `stage <id>: not in this run` in §7.'

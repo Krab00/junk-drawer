@@ -1,7 +1,7 @@
 ---
 name: orch
 description: Orchestrate implementation and independent verification of one task or a backlog using specialized subagents, isolated Git worktrees, evidence gates, fix rounds, and draft pull requests. Use when the user asks to run orch, process task ids, drain a backlog, delegate implementation and verification, or execute batch, chain, all, free, deep, or single-PR modes.
-argument-hint: "[<free text> | free [<text|URL|key|run id>] | <ID...> | batch [N] | chain [N] | all | panel | dashboard [close]] [--rounds R] [--base <branch>] [--deep] [--single-pr[=<branch>]] [--skip <ids|none>] [--with <ids>]"
+argument-hint: "[<free text> | free [<text|URL|key|run id>] | <ID...> | batch [N] | chain [N] | all | panel | dashboard [close]] [--rounds R] [--base <branch>] [--deep] [--single-pr[=<branch>]] [--auto-merge | --no-auto-merge] [--skip <ids|none>] [--with <ids>]"
 allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-state:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-worktree:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-deps:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-sync:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-watch:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/pr-wait:*), Bash(git:*), Bash(gh:*), Task, Read, Write, Edit, Bash(${CLAUDE_PLUGIN_ROOT}/bin/task-draft-state:*), Skill, AskUserQuestion, SendMessage
 ---
 
@@ -9,7 +9,7 @@ allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-state:*), Bash(${CLAUDE_PLUGI
 
 Arguments: "$ARGUMENTS"
 
-These are the run's mode and flags: `<free text>`, `free [<text | tracker URL | tracker key | run id>]`, `<ID...>`, `batch [N]`, `chain [N]` or `all`, with `--rounds R`, `--base <branch>`, `--deep`, `--single-pr[=<branch>]`, `--skip <ids|none>`, `--with <ids>` (the run's stages, §0a); `/junkd:orch batch 3` is mode `batch`, N=3. On a host that leaves the placeholder above unfilled, they are the rest of the user's request. Nothing given means the next eligible task.
+These are the run's mode and flags: `<free text>`, `free [<text | tracker URL | tracker key | run id>]`, `<ID...>`, `batch [N]`, `chain [N]` or `all`, with `--rounds R`, `--base <branch>`, `--deep`, `--single-pr[=<branch>]`, `--auto-merge` or `--no-auto-merge` (the run's `auto_merge`: the flag overrides the setting for this run, and `--no-auto-merge` beats a setting of true), `--skip <ids|none>`, `--with <ids>` (the run's stages, §0a); `/junkd:orch batch 3` is mode `batch`, N=3. On a host that leaves the placeholder above unfilled, they are the rest of the user's request. Nothing given means the next eligible task.
 
 You are the root orchestrator. You must delegate implementation and verification to subagents; do not implement or self-verify task code. Keep selection, acceptance criteria, state transitions, agent steering, and PR bookkeeping in the root task.
 
@@ -53,7 +53,7 @@ Read `./commands/orch.md` from this skill directory completely before acting. Tr
 - Subagents have a fixed 30-minute timeout; resume the same agent id on timeout instead of starting over.
 - `/loop /junkd:orch all` has no native equivalent: use `CronCreate` in the same session to re-trigger the loop, or resume manually with the spec's `BACKLOG:` resume line; on `BACKLOG: WAITING`, answer the named questions.md first.
 - Browser-based UI verification (`ui-reviewer`) needs a browser tool (e.g. Playwright MCP); if none is available, state the gap and gate on the remaining checks — never fabricate screenshots.
-- Git mutations (commit, push, `gh pr create`) require explicit user confirmation on this host: ask ONCE per run for a blanket approval covering task branches and draft PRs, then proceed. Never touch the base branch regardless.
+- Git mutations (commit, push, `gh pr create`) require explicit user confirmation on this host: ask ONCE per run for a blanket approval covering task branches and draft PRs, then proceed. Only when `auto_merge` is on for the run, that approval also names `gh pr ready` and `gh pr merge` of task PRs whose pre-merge gate passed; with it off it never covers them. Never touch the base branch regardless.
 
 ## OpenCode delegation rules
 
@@ -71,6 +71,6 @@ Read `./commands/orch.md` from this skill directory completely before acting. Tr
 - Resume the same implementer on fix rounds by passing its `conversationId` to `send_message(Recipient="<conversationId>", Message="...")` instead of launching a new subagent. Subagents notify you reactively when idle — never poll in a sleep loop.
 - Browser-based UI verification (`ui-reviewer`) uses `/browser` or the Orca browser (`orca-cli`); if neither is available, state the gap and gate on the remaining checks — never fabricate screenshots.
 - Recurring `/loop` runs use Antigravity CLI's native `schedule` tool (`CronExpression` for recurring schedules or `DurationSeconds` for one-shot wakeups); on `BACKLOG: WAITING`, cancel the schedule via `manage_task` until the user answers `questions.md`.
-- Settings live in `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/junk-drawer/settings.json` (managed via `junkd-cfg`); `./bin/orch-status --open` writes the dashboard snapshot under `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/junk-drawer/orch/dashboard/<hash>/`.
+- Settings live in `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/junk-drawer/settings.json` (managed via `junkd-cfg`), and `./bin/orch-state settings` reads the orch rows from there, so `orch_auto_merge` works on this host without the flag; `./bin/orch-status --open` writes the dashboard snapshot under `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/junk-drawer/orch/dashboard/<hash>/`.
 
-Preserve the specification's immutable-criteria ladder, capability-gated checks, maximum fix rounds, draft-only PR rule, cleanup, and final `BACKLOG:` state line. Never merge a PR or mark it ready.
+Preserve the specification's immutable-criteria ladder, capability-gated checks, maximum fix rounds, draft-only PR rule, cleanup, and final `BACKLOG:` state line. Never merge a PR or mark it ready. The one exception is `auto_merge` on (the setting or `--auto-merge`): then only a task PR, or the single PR, whose pre-merge gate in `commands/orch.md` §5 passed is marked ready and merged, through `orch-ops`; the `orch/run` task-files PR is never merged, and a `free` run never auto-merges.

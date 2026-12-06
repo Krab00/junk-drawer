@@ -214,7 +214,7 @@
     <h1>orch — the full guide</h1>
     <p class="lede">A project-agnostic orchestration loop for Claude Code: it picks tasks from a
     canonical store, delegates each to subagents, verifies every acceptance criterion against real
-    tool evidence, round-caps the fix loop, and opens draft PRs — while keeping the base branch
+    tool evidence, round-caps the fix loop, and opens draft PRs (merged only by the opt-in auto-merge, after its fail-closed gate) — while keeping the base branch
     untouchable and the heavy build/test/screenshot output out of the orchestrator's own context.</p>
   </header>
 
@@ -282,7 +282,7 @@
                   └───────────┬───────────┘        final round FRESH impl. + diff + why
                               │                     still failing after R → blocked + escalate
                     ┌─────────▼──────────┐
-                    │  6. DRAFT PR       │  gh pr create --draft  (humans merge, never orch)
+                    │  6. DRAFT PR       │  gh pr create --draft  (humans merge; orch only with orch_auto_merge, after its gate)
                     └─────────┬──────────┘
                               │
                   next task (chain/batch/all)  … then  BACKLOG: DRAINED | REMAINING | BLOCKED</code></pre>
@@ -293,7 +293,7 @@
     <li><strong>Freeze the criteria.</strong> Before <em>any</em> code, the acceptance criteria are settled once and made immutable for the rest of the loop — see <a href="#s3">§3</a>.</li>
     <li><strong>Plan + delegate.</strong> The orchestrator writes a short implementation plan (files to touch, contracts, any spec to follow) and hands it to an implementer. It chooses <code>lead-implementer</code> when the work cuts into ≥2 file-disjoint slices (or <code>--deep</code> is passed), else the plain <code>implementer</code>. The agent is spawned worktree-isolated and fed the <strong>config facts it needs</strong> — dev-server commands, ports, test commands — because the agent itself assumes no stack.</li>
     <li><strong>Verify — via <code>verify-coordinator</code>.</strong> The orchestrator never verifies; it delegates the whole thing. The coordinator builds the verify env, runs the checks, collects evidence, and returns <strong>one merged verdict table plus a <code>FAILING:</code> list</strong>.</li>
-    <li><strong>Resolve — round strategy.</strong> All criteria PASS (or PM-REVIEW) → the task is <code>done</code> and a <strong>draft PR</strong> is opened. Any FAIL → the fix loop runs, handing back <strong>only</strong> the failing criteria, capped at <code>--rounds R</code> (default 3):
+    <li><strong>Resolve — round strategy.</strong> All criteria PASS (or PM-REVIEW) → the task is <code>done</code> and a <strong>draft PR</strong> is opened (merged only with <code>orch_auto_merge</code> on, after the pre-merge gate; see Auto-merge below). Any FAIL → the fix loop runs, handing back <strong>only</strong> the failing criteria, capped at <code>--rounds R</code> (default 3):
       <ul>
         <li><strong>Round 1</strong> — the implementer's first build.</li>
         <li><strong>Middle rounds</strong> — the <strong>same</strong> implementer, given only the failing criteria.</li>
@@ -377,8 +377,10 @@
       <tr><td><code>--base &lt;branch&gt;</code></td><td>Start point instead of the git default branch.</td></tr>
       <tr><td><code>--deep</code></td><td>Force the <code>lead-implementer</code> contract-freeze + file-disjoint fan-out for a big task.</td></tr>
       <tr><td><code>--single-pr[=&lt;branch&gt;]</code></td><td>Ship the whole run as <strong>one</strong> integration branch + <strong>one</strong> draft PR (each task is still independently verified; only the PR tail changes).</td></tr>
+      <tr><td><code>--auto-merge</code> / <code>--no-auto-merge</code></td><td>The run's <code>orch_auto_merge</code>, overriding the setting for this run; <code>--no-auto-merge</code> beats a setting of true.</td></tr>
     </tbody>
   </table></div>
+  <p><strong>Auto-merge (opt-in, off by default):</strong> with the <code>orch_auto_merge</code> setting on, or <code>--auto-merge</code> for one run (<code>--no-auto-merge</code> beats a setting of true), a task PR is marked ready and merged (<code>gh pr merge &lt;pr&gt; --&lt;orch_merge_method&gt; --match-head-commit &lt;sha&gt;</code>, <code>merge</code> by default, the task branch kept) only after a fail-closed pre-merge gate: every criterion PASS (a <code>PM-REVIEW</code> row blocks unless <code>orch_auto_merge_allow_pm_review</code> is on), the security gate and the direction check before the merge when the run has them, <code>pr-wait</code> exit 0, and a read of the PR's head sha and merge state after it is marked ready. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to draft. In <code>chain</code> and <code>all</code> the next task then branches from the refreshed base. The <code>orch/run</code> task-files PR is never merged, and a <code>free</code> run never auto-merges.</p>
   <p><strong>Autonomous drain:</strong> <code>/loop /junkd:orch all</code> runs a fresh cycle each
   iteration, keying off the final <code>BACKLOG:</code> line and stopping on <code>DRAINED</code> or
   <code>BLOCKED</code>.</p>
@@ -477,7 +479,7 @@ criteria_source: derived # verbatim | derived
     <li><strong>Verified.</strong> <code>verify-coordinator</code> boots the app, derives the matrix from the diff (including the <em>failed</em>-login and <em>already-logged-in</em> branches), has <code>ui-reviewer</code> drive the real browser through the redirect on a fresh random account, runs the standing checks, and returns a merged verdict.</li>
     <li><strong>Resolved.</strong> All PASS → the task is <code>done</code>, a <strong>draft PR</strong> is opened (<code>gh pr create --draft …</code>). The run prints <code>BACKLOG: DRAINED</code>.</li>
   </ol>
-  <p>You review and merge the PR — <code>orch</code> never does.</p>
+  <p>You review and merge the PR — <code>orch</code> never does, unless you turned <code>orch_auto_merge</code> on (see Auto-merge above).</p>
 
   <h2 id="s7">7. Backends <a class="anchor" href="#s7">#</a></h2>
   <p>The backend decides where tasks come from and what <code>orch-sync</code> does. Set it in the
