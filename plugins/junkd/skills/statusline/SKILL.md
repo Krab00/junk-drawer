@@ -44,7 +44,7 @@ Codex CLI 0.174.0 supports the native `tui.status_line` item list.
    The optional native items `five-hour-limit` and `weekly-limit` display remaining percent.
    Each disappears when Codex supplies no matching rate-limit snapshot. Offer them only as opt-ins.
 3. Show the exact proposed list and obtain the user's approval before writing it. For a new default
-   selection, run this skill's helper (Python 3.11+):
+   selection, run this skill's helper when `python3 -c "import tomllib"` succeeds:
 
    ```bash
    ./bin/codex-footer
@@ -53,8 +53,8 @@ Codex CLI 0.174.0 supports the native `tui.status_line` item list.
    Append `--five-hour-limit` and/or `--weekly-limit` to install the corresponding opt-in items.
    The helper backs up an existing config and preserves unrelated TOML and existing selections.
    For an explicitly approved change to an existing selection or a custom list, edit only
-   `tui.status_line` in the TOML and back up the config first. If the helper cannot safely insert
-   the list, use the same manual edit and verify the parsed TOML.
+   `tui.status_line` in the TOML and back up the config first. If Python 3.11+ is unavailable or
+   the helper cannot safely insert the list, use the same manual edit and verify the TOML.
 4. The footer applies to Codex CLI only. Codex Desktop does not render this CLI footer.
    Ask the user to restart the CLI session if the footer does not refresh.
 
