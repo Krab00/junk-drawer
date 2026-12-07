@@ -65,7 +65,7 @@ body), gh's stderr, and the line "gh-exit: <code>".
 
 Exit codes
   0  checks: none
-  1  gap (also any crash: an uncaught error exits 1 with no verdict line)
+  1  gap (also any crash: an unexpected error prints "gap: internal error")
   2  bad input (usage, a <pr>, <base> or <sha> of the wrong form); no read runs
   3  checks: required
   4  checks: none (no rulesets on this plan)
