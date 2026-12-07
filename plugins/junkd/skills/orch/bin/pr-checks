@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""pr-checks: decide gate condition 4 of /junkd:orch §5 (Pre-merge gate) for one PR.
+
+  pr-checks <pr> --base <base> --head <sha>
+
+<pr> is a PR number (repo from the current checkout) or a PR URL
+(https://<host>/<owner>/<repo>/pull/<n>). <base> is the PR's base branch.
+<sha> is the verified head (40 lowercase hex). <base> must match
+^[A-Za-z0-9._/-]+$, must not start with - or /, end with / or hold ".." (a #,
+%, ?, @ or blank would change the API path); any other base is bad input.
+
+Three reads, each run once, in this order:
+  1. gh pr view <pr> --json url,baseRefName,headRefOid,statusCheckRollup
+     (owner, repo and host come from its url)
+  2. gh api --hostname <host> -i repos/<owner>/<repo>/branches/<base>
+  3. gh api --hostname <host> -i repos/<owner>/<repo>/rules/branches/<base>
+
+gh api -i output (as gh prints it): the status line "HTTP/<ver> <code> <text>"
+ended by LF, then header lines "Name: value" ended by CRLF, then an empty line,
+then the body (no trailing newline). The parser takes the first line as the
+status line and the body as everything after the first empty line (CRLF or LF).
+A read with no such status line is a gap. The rulesets read is paginated: a
+Link header (case-insensitive name) whose value holds rel="next" on read 3 is a
+cut read, a gap.
+
+Types are checked exactly, never by truthiness: "an explicit []" is a JSON
+array of length 0 (Python: isinstance(x, list) and len(x) == 0); "protected ==
+false" is the JSON boolean false (x is False). 0, "false", {}, "" and null are
+none of these, so each is a gap.
+
+Stdout is ONE verdict line; nothing else goes to stdout:
+  checks: none
+      rollup an explicit [], branch read HTTP 200 (gh exit 0) whose
+      protection.required_status_checks has contexts == [] and checks == [],
+      rulesets read HTTP 200 (gh exit 0) with a JSON array holding no
+      rule of type required_status_checks. `protected` is not read on this path.
+  checks: none (no rulesets on this plan)
+      rollup an explicit [], branch read HTTP 200 (gh exit 0) with
+      protected == false (a JSON boolean) and contexts == [] and checks == [],
+      rulesets read HTTP 403 with gh exit non-zero and a JSON object body
+      whose .message equals exactly
+      "Upgrade to GitHub Pro or make this repository public to enable this feature."
+      (a private repo on GitHub Free: rulesets are not on its plan).
+  checks: required
+      every read is good (as above, either rulesets path) and checks are
+      reported or required: a non-empty rollup, a non-empty contexts or checks
+      on the HTTP 200 rulesets path, or a required_status_checks rule. With the
+      plan 403 the branch read must still be protected == false with empty
+      contexts and checks (else gap); then a non-empty rollup is required.
+      pr-wait exit 0 stays required.
+  gap: <reason>
+      everything else (fail-closed; the default): headRefOid != --head,
+      baseRefName != --base, a url that names no repo, a read that fails or does
+      not parse, a missing HTTP status line, a cut body, a null or missing
+      statusCheckRollup / protection / required_status_checks / contexts / checks
+      (or protected on the 403 path), 401, 404, 5xx, any 3xx/4xx not matched
+      above, a 403 with any other message (compared for equality on the parsed
+      .message, never a substring of raw output), the plan 403 with
+      protected == true, and an HTTP status that disagrees with gh's exit code.
+      <reason> is a fixed text plus status codes, never text from GitHub.
+
+Stderr carries each read verbatim for the record: the line "read <n>: gh
+<args>", then gh's stdout (for reads 2 and 3 the HTTP status line, headers and
+body), gh's stderr, and the line "gh-exit: <code>".
+
+Exit codes
+  0  checks: none
+  1  gap (also any crash: an uncaught error exits 1 with no verdict line)
+  2  bad input (usage, a <pr>, <base> or <sha> of the wrong form); no read runs
+  3  checks: required
+  4  checks: none (no rulesets on this plan)
+A caller treats a verdict line and exit code that disagree, or any other
+output, as a gap.
+"""
+
+from __future__ import annotations
+
+import sys
+
+
+def main() -> int:
+    # Contract stub (ADHOC-3): the real reads land with the script slice.
+    print("gap: not implemented")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
