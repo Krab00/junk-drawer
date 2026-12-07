@@ -250,6 +250,72 @@ mk gap-pr-killed
 pr1 ',"statusCheckRollup":[]' | setr gap-pr-killed 1 TERM ''
 gap gap-pr-killed
 
+# Link anywhere among the headers, in the order live GitHub sends them (Link between Etag and Referrer-Policy), as
+# the first header, or with an empty value: each is a gap. Each case pins the exact verdict line.
+LIVE_PRE='Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: ETag, Link, Location, Retry-After, X-GitHub-OTP\r\nCache-Control: private, max-age=60, s-maxage=60\r\nContent-Security-Policy: default-src '"'"'none'"'"'\r\nContent-Type: application/json; charset=utf-8\r\nDate: Mon, 07 Dec 2026 00:54:41 GMT\r\nEtag: W/"61d4c7784640a619d253dbb4e2d74aefceecd57e90f1270c29b9ef64753980b0"\r\n'
+LIVE_POST='Referrer-Policy: origin-when-cross-origin, strict-origin-when-cross-origin\r\nServer: github.com\r\nStrict-Transport-Security: max-age=31536000; includeSubdomains; preload\r\nVary: Accept, Authorization, Cookie, X-GitHub-OTP,Accept-Encoding\r\nX-Accepted-Oauth-Scopes: \r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: deny\r\nX-Github-Api-Version-Selected: 2022-11-28\r\nX-Github-Media-Type: github.v3; format=json\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4987\r\nX-Ratelimit-Used: 13\r\nX-Xss-Protection: 0\r\n'
+CUT='gap: rulesets read is paginated (cut)'
+# rules_headers <case> <status> <gh exit> <gh stderr> <body> <header block, printf escapes, each line ended by \r\n>
+rules_headers() { printf "HTTP/2.0 %s\n$6\r\n%s" "$2" "$5" | setr "$1" 3 "$3" "$4"; }
+mk gap-link-live-middle
+rules_headers gap-link-live-middle '200 OK' 0 '' '[]' "${LIVE_PRE}Link: $L; rel=\"next\", $L; rel=\"last\"\r\n${LIVE_POST}"
+is gap-link-live-middle "$CUT" 1
+mkplan gap-plan-link-live-middle
+rules_headers gap-plan-link-live-middle '403 Forbidden' 1 "$PLAN_ERR" "$PLAN_BODY" "${LIVE_PRE}Link: $L; rel=next\r\n${LIVE_POST}"
+is gap-plan-link-live-middle "$CUT" 1
+mk gap-link-first
+rules_headers gap-link-first '200 OK' 0 '' '[]' "Link: $L; rel=\"next\"\r\n${LIVE_PRE}${LIVE_POST}"
+is gap-link-first "$CUT" 1
+mk gap-link-empty-value
+rules_headers gap-link-empty-value '200 OK' 0 '' '[]' "${LIVE_PRE}Link:\r\n${LIVE_POST}"
+is gap-link-empty-value "$CUT" 1
+mk gap-link-empty-value-last
+rules_headers gap-link-empty-value-last '200 OK' 0 '' '[]' "${LIVE_PRE}Link: \r\n"
+is gap-link-empty-value-last "$CUT" 1
+# The same live headers with no Link: no gap (the header walk itself is not what decides).
+mk none-live-headers-no-link
+rules_headers none-live-headers-no-link '200 OK' 0 '' '[]' "${LIVE_PRE}${LIVE_POST}"
+is none-live-headers-no-link 'checks: none' 0
+mkplan plan-live-headers-no-link
+rules_headers plan-live-headers-no-link '403 Forbidden' 1 "$PLAN_ERR" "$PLAN_BODY" "${LIVE_PRE}${LIVE_POST}"
+is plan-live-headers-no-link 'checks: none (no rulesets on this plan)' 4
+
+# The signal bound: a gh exit above 128 or below 0 is an interrupted read; 128 itself and 1..127 are ordinary exits.
+# A HUP code file kills the fake gh with SIGHUP (Python sees return code -1).
+for rc in 1 127 128; do
+    mkplan "plan-rc$rc"
+    plan403 | setr "plan-rc$rc" 3 "$rc" "$PLAN_ERR"
+    is "plan-rc$rc" 'checks: none (no rulesets on this plan)' 4
+done
+for rc in 129 130 142 143 255 HUP:-1 TERM:-15 KILL:-9; do
+    sig=${rc%%:*} want=${rc#*:}
+    mkplan "gap-plan-rc-$sig"
+    plan403 | setr "gap-plan-rc-$sig" 3 "$sig" "$PLAN_ERR"
+    is "gap-plan-rc-$sig" "gap: read 3 interrupted (gh exit $want)" 1
+done
+# The bound on reads 1 and 2: the exact line names the interrupted read, not the ordinary failure of that read.
+for rc in 129 HUP:-1 TERM:-15; do
+    sig=${rc%%:*} want=${rc#*:}
+    mk "gap-pr-rc-$sig"
+    pr1 ',"statusCheckRollup":[]' | setr "gap-pr-rc-$sig" 1 "$sig" ''
+    is "gap-pr-rc-$sig" "gap: read 1 interrupted (gh exit $want)" 1
+    mk "gap-branch-rc-$sig"
+    http '200 OK' "$B_OK" | setr "gap-branch-rc-$sig" 2 "$sig" ''
+    is "gap-branch-rc-$sig" "gap: read 2 interrupted (gh exit $want)" 1
+    mk "gap-rules-rc-$sig"
+    http '200 OK' '[]' | setr "gap-rules-rc-$sig" 3 "$sig" ''
+    is "gap-rules-rc-$sig" "gap: read 3 interrupted (gh exit $want)" 1
+done
+mk gap-pr-rc128
+pr1 ',"statusCheckRollup":[]' | setr gap-pr-rc128 1 128 ''
+is gap-pr-rc128 'gap: pr read failed (gh exit 128)' 1
+mk gap-branch-rc128
+http '200 OK' "$B_OK" | setr gap-branch-rc128 2 128 ''
+is gap-branch-rc128 'gap: branch read HTTP 200 (gh exit 128)' 1
+mk gap-rules-rc128
+http '200 OK' '[]' | setr gap-rules-rc128 3 128 ''
+is gap-rules-rc128 'gap: rulesets read HTTP 200 (gh exit 128)' 1
+
 # ---------------------------------------------------------------- gap: the plan 403 with a branch read that is not clean
 mkplan gap-plan-protected-true
 http '200 OK' "$(br '"protected":true,' "$(rsc '[]' '[]')")" | setr gap-plan-protected-true 2 0 ''
