@@ -489,7 +489,7 @@ done
     { echo "junkd: skills/orch/bin/security-checkpoint is not a real, executable copy of skills/security-audit/bin/security-checkpoint"; exit 1; }
 # The helpers of ctx-limit, ctx-tokens and statusline: real executables in their skill, reached from the plugin root
 # through bin -> skills/junkd/bin -> ../../<skill>/bin (the hooks and /junkd's module call them there).
-for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi task-draft:harness-agy orch:orch-agy-hook tools:junkd-tools ahandoff:ahandoff-run ahandoff:ahandoff-ctl security-audit:security-checkpoint; do
+for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi task-draft:harness-agy orch:orch-agy-hook orch:pr-checks tools:junkd-tools ahandoff:ahandoff-run ahandoff:ahandoff-ctl security-audit:security-checkpoint; do
     skill=${pair%%:*} name=${pair#*:}
     real="$junkd/skills/$skill/bin/$name"
     [ -f "$real" ] && [ ! -L "$real" ] && [ -x "$real" ] || { echo "junkd: skills/$skill/bin/$name is not a real executable"; exit 1; }
@@ -556,6 +556,8 @@ bash "$root/tests/orch.sh" >/dev/null 2>&1 || { echo "tests/orch.sh failed; run 
 bash "$root/tests/orch-watch.sh" >/dev/null 2>&1 || { echo "tests/orch-watch.sh failed; run it alone for the reason"; exit 1; }
 TMPDIR="$tmp/slash/" bash "$root/tests/orch-watch.sh" >/dev/null 2>&1 ||
     { echo "tests/orch-watch.sh failed with TMPDIR ending in /; run it alone with TMPDIR=\$TMPDIR/ for the reason"; exit 1; }
+# bin/pr-checks, the reads and verdict of gate condition 4 of the orch Pre-merge gate, against a fake gh.
+bash "$root/tests/pr-checks.sh" >/dev/null 2>&1 || { echo "tests/pr-checks.sh failed; run it alone for the reason"; exit 1; }
 
 catalog=$(JUNK_DRAWER_RUNTIME=codex "$root/plugins/junk-drawer/bin/junk-drawer")
 rg -q '\$orch' <<<"$catalog"
