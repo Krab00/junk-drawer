@@ -1,7 +1,7 @@
 ---
 description: "Project-agnostic orchestration loop: pick tasks from the canonical store, delegate implementation + verification to subagents, gate every acceptance criterion on tool evidence, round-cap the fix loop, open draft PRs (merged only by the opt-in auto-merge after its fail-closed gate). Config-driven via .orch/config.md. Usage: /junkd:orch <free text> | free [<text|tracker URL|tracker key|run id>] | <ID...> | batch [N] | chain [N] | all [--base <b>] [--rounds R] [--deep] [--single-pr[=<b>]] [--auto-merge | --no-auto-merge] [--skip <ids|none>] [--with <ids>]"
 argument-hint: "[<free text> | free [<text|URL|key|run id>] | <ID...> | batch [N] | chain [N] | all | panel | watchdog [on|off]] [--rounds R] [--base <branch>] [--deep] [--single-pr[=<branch>]] [--auto-merge | --no-auto-merge] [--skip <ids|none>] [--with <ids>]"
-allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-state:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-worktree:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-deps:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-sync:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-watch:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/pr-wait:*), Bash(git:*), Bash(gh:*), Task, Read, Write, Edit, Bash(${CLAUDE_PLUGIN_ROOT}/bin/task-draft-state:*), Skill, AskUserQuestion, SendMessage
+allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-state:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-worktree:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-deps:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-sync:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-watch:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/pr-wait:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/pr-checks:*), Bash(git:*), Bash(gh:*), Task, Read, Write, Edit, Bash(${CLAUDE_PLUGIN_ROOT}/bin/task-draft-state:*), Skill, AskUserQuestion, SendMessage
 ---
 
 # /junkd:orch — project-agnostic orchestration loop
@@ -87,6 +87,9 @@ or reinvent their logic):
 - `${CLAUDE_PLUGIN_ROOT}/bin/orch-sync pull|push [id...]` — the task-store ⇄ backend bridge.
 - `${CLAUDE_PLUGIN_ROOT}/bin/pr-wait <pr> [--until ready|green|any-change]` — monitor-pr's PR watcher (§5): one
   line per new event, exit 0 done, 1 needs you, 2 bad input. Ported from t3dotgg/tstack (MIT).
+- `${CLAUDE_PLUGIN_ROOT}/bin/pr-checks <pr> --base <base> --head <sha>` — the **Pre-merge gate**'s condition 4 check (§5), run
+  through `orch-ops`: one verdict line, exit 0 `checks: none`, 4 `checks: none (no rulesets on this plan)`, 3
+  `checks: required`, 1 `gap: <reason>`, 2 bad input.
 
 ## 0a. Stages (settled once, before anything else in the run)
 
@@ -394,11 +397,18 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
      open for the human and are listed in §7. A user-skipped `direction` stage is no gate condition.
   4. The PR opens as draft (as above) and `pr-wait` runs as **Monitor PR** says even when the `pr-monitor` stage is
      off, its findings through the same loop and rounds; exit 0 is required. The one exception is a PR with no
-     checks: an `orch-ops` read of the PR's check list (`gh pr view <pr> --json headRefOid,statusCheckRollup`) and of
-     the base's required checks (`gh api repos/<o>/<r>/branches/<base> --jq .protection.required_status_checks` and
-     `gh api repos/<o>/<r>/rules/branches/<base>`), on the verified head, decides. An empty `statusCheckRollup`, no
-     required `contexts` or `checks` and no `required_status_checks` rule → `pr-wait` is not run, the line
-     `checks: none` goes into the task file's verification section and §7, and the gate goes on to condition 5. A read
+     checks: an `orch-ops` run of `${CLAUDE_PLUGIN_ROOT}/bin/pr-checks <pr> --base <base> --head <verified sha>` decides, by its
+     verdict line and exit code (a brief that says the exit code is the verdict, not a failure). The script reads the
+     PR's check list, the base's classic required checks and its rulesets, on the verified head; on a private GitHub
+     Free repo the rulesets read answers 403 with GitHub's plan-upgrade message, which reads as no rulesets only when
+     the branch is unprotected with no required checks (the PR's own checks then decide
+     between `checks: none (no rulesets on this plan)` and `checks: required`), and any other failed read is a gap. An
+     empty `statusCheckRollup`, no required `contexts` or `checks` and no `required_status_checks` rule → `pr-wait`
+     is not run, the line `checks: none` goes into the task file's verification section and §7, and the gate goes on
+     to condition 5. The verdict line decides: `checks: none` (exit 0) or `checks: none (no rulesets on this plan)`
+     (exit 4) → `pr-wait` is not run, that line goes into the task file's verification section and §7, and the gate
+     goes on to condition 5; `checks: required` (exit 3) → `pr-wait` exit 0 stays required; `gap: <reason>` (exit
+     1), any other output, or a line and an exit code that disagree with this table (0 / 4 / 3 / 1) → a gap. A read
      that fails, is cut short or answers for another head is a gap (fail-closed). Only an explicit empty list reads as
      none: a `statusCheckRollup`, `required_status_checks`, `contexts` or `checks` field that is null or missing in the
      read is a gap (fail-closed), never "none". Checks reported or required →
@@ -695,7 +705,8 @@ resume still meets the hooks module's picker (its defaults, not the recorded set
 
 Print: tasks completed (id → branch → PR URL → status, plus the monitor_pr line when the `pr-monitor` stage was on,
 and with `auto_merge` on its `auto_merged:` line, `true (<merge_method>, <merge_commit_sha>)` or `false — <reason>`),
-the `checks: none` line of each task whose gate found no checks (§5 gate condition 4), escalations (id + reason), monitor_pr follow-ups, every
+the `checks: none` line of each task whose gate found no checks (§5 gate condition 4), or its
+`checks: none (no rulesets on this plan)` line, escalations (id + reason), monitor_pr follow-ups, every
 PM-REVIEW criterion awaiting a human, and `deps` prerequisites that need a human call.
 When §6 ran the direction check, quote its `DIRECTION:` line verbatim in the summary, above the `BACKLOG:` line.
 It predates any security fix round, which runs after it.

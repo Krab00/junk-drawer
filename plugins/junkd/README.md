@@ -737,7 +737,10 @@ kept) only after a fail-closed pre-merge gate: every criterion PASS (a `PM-REVIE
 `orch_auto_merge_allow_pm_review`), the security gate and the direction check before the merge when the run has them,
 `pr-wait` exit 0, and a read of the PR's head sha and merge state after it is marked ready (a gap there undoes the
 ready). A PR that reports no checks, on a base that requires none, skips `pr-wait` and gets the line `checks: none`;
-a check read that fails is a gap. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to draft. In `chain` and `all` the next
+a check read that fails is a gap. `bin/pr-checks` makes that check. On a private GitHub Free repo, whose rulesets read
+answers 403 with GitHub's plan-upgrade message, the base requires none only when its branch read shows it unprotected
+with no required checks; the line is then `checks: none (no rulesets on this plan)`. Any other 403 or failed read is a
+gap. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to draft. In `chain` and `all` the next
 task then branches from the refreshed base. The `orch/run` task-files PR is never merged, and a `free` run never
 auto-merges. Off (the default), nothing changes.
 
@@ -1000,6 +1003,9 @@ of truth — no separate manifest to drift):
   [t3dotgg/tstack](https://github.com/t3dotgg/tstack) (MIT, Copyright (c) 2026 Theo Browne): one line per new CI,
   review or thread event, exit 0 done, 1 needs action, 2 bad input; state in `~/.local/state/pr-wait/`. Needs
   `python3` and `gh`.
+- `bin/pr-checks` — gate condition 4 of auto-merge: reads the PR's check list, the base's required checks and its
+  rulesets on the verified head and prints one line, `checks: none` (exit 0), `checks: none (no rulesets on this plan)`
+  (exit 4), `checks: required` (exit 3) or `gap: <reason>` (exit 1); 2 bad input.
 - `bin/security-gate <out dir> [--threshold <severity>]` — the verdict of a `security-auditor` run: checks the shape
   of `findings.json` and `run.json`, exit 1 FAIL (a confirmed finding at or above the threshold), 2 INCOMPLETE (a file
   missing or invalid, or the run incomplete), 0 PASS; `needs_validation` never fails it. Needs `jq`. The role is
