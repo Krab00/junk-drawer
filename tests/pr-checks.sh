@@ -94,7 +94,7 @@ gap() {
     run "$name" "$@"
     if [ "$code" != 1 ] || [ "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" != 1 ] || [[ "$out" != 'gap: '?* ]]; then
         bad "$name" "got '$out' exit $code, want one 'gap: <reason>' line, exit 1"
-    elif printf '%s' "$out" | rg -qi 'upgrade|rate limit|bad credentials|not found|server error|bad gateway|could not resolve|connecting'; then
+    elif printf '%s' "$out" | rg -qi 'ZQX|Upgrade to GitHub Pro|API rate limit exceeded|Resource not accessible|Could not resolve to a PullRequest'; then
         bad "$name" "the gap reason holds text from GitHub: '$out'"
     else echo "ok   $name"; fi
 }
@@ -114,8 +114,10 @@ reads() {
     want=$(printf 'pr view %s --json url,baseRefName,headRefOid,statusCheckRollup\napi --hostname %s -i repos/o/r/branches/%s\napi --hostname %s -i repos/o/r/rules/branches/%s' "$3" "$2" "$4" "$2" "$4")
     if [ "$(cat "$tmp/case/$1/gh.log")" = "$want" ]; then echo "ok   $1 (reads)"; else bad "$1 (reads)" "gh calls: $(tr '\n' ';' <"$tmp/case/$1/gh.log")"; fi
 }
-# says <case> <line>: stderr holds that whole line (the reads are copied there verbatim).
+# says <case> <line>: stderr holds that whole line (the script's own "read <n>: ..." and "gh-exit: <code>" lines);
+# holds <case> <text>: stderr holds that text (gh's stdout and stderr, copied verbatim; a body has no newline).
 says() { if rg -qxF -e "$2" "$tmp/case/$1/stderr"; then echo "ok   $1 (stderr: $2)"; else bad "$1 (stderr)" "no line '$2'"; fi; }
+holds() { if rg -qF -e "$2" "$tmp/case/$1/stderr"; then echo "ok   $1 (stderr: $2)"; else bad "$1 (stderr)" "no '$2'"; fi; }
 
 # ---------------------------------------------------------------- checks: none (exit 0), the HTTP 200 rulesets path
 mk none
@@ -143,8 +145,9 @@ mkplan plan
 is plan 'checks: none (no rulesets on this plan)' 4
 reads plan github.com 7 main
 says plan 'read 3: gh api --hostname github.com -i repos/o/r/rules/branches/main'
-says plan 'HTTP/2.0 403 Forbidden'
-says plan "$PLAN_ERR"
+holds plan 'HTTP/2.0 403 Forbidden'
+holds plan "$PLAN_BODY"
+holds plan "$PLAN_ERR"
 says plan 'gh-exit: 1'
 
 # ---------------------------------------------------------------- checks: required (exit 3)
@@ -166,14 +169,15 @@ pr1 "$ROLLUP" | setr req-plan-rollup 1 0 ''
 is req-plan-rollup 'checks: required' 3
 
 # ---------------------------------------------------------------- gap (exit 1): the rulesets read
-for st in '401 Unauthorized:Bad credentials' '404 Not Found:Not Found' '500 Internal Server Error:Server Error' '502 Bad Gateway:Server Error' '422 Unprocessable Entity:Validation Failed' '301 Moved Permanently:Moved Permanently'; do
+# Each message GitHub could send carries ZQX: a gap reason must hold none of it.
+for st in '401 Unauthorized:Bad credentials ZQX1' '404 Not Found:Not Found ZQX2' '500 Internal Server Error:Server Error ZQX3' '502 Bad Gateway:Server Error ZQX4' '422 Unprocessable Entity:Validation Failed ZQX5' '301 Moved Permanently:Moved Permanently ZQX6'; do
     c="gap-rules-${st%% *}"
     mk "$c"
     http "${st%%:*}" "{\"message\":\"${st#*:}\",\"status\":\"${st%% *}\"}" | setr "$c" 3 1 "gh: ${st#*:} (HTTP ${st%% *})"
     gap "$c"
 done
 mk gap-network
-printf '' | setr gap-network 3 1 'error connecting to api.github.com'
+printf '' | setr gap-network 3 1 'error connecting to zqx7.invalid'
 gap gap-network
 mk gap-403-rate-limit
 http '403 Forbidden' '{"message":"API rate limit exceeded for user ID 1.","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api","status":"403"}' |
@@ -230,6 +234,17 @@ mkplan gap-plan-checks
 http '200 OK' "$(br '"protected":false,' "$(rsc '[{"context":"ci","app_id":null}]' '[]')")" | setr gap-plan-checks 2 0 ''
 gap gap-plan-checks
 
+# the plan 403 with a null or missing field of the branch read
+mkplan gap-plan-rsc-null
+http '200 OK' "$(br '"protected":false,' null)" | setr gap-plan-rsc-null 2 0 ''
+gap gap-plan-rsc-null
+mkplan gap-plan-contexts-null
+http '200 OK' "$(br '"protected":false,' "$(rsc '[]' null)")" | setr gap-plan-contexts-null 2 0 ''
+gap gap-plan-contexts-null
+mkplan gap-plan-checks-missing
+http '200 OK' "$(br '"protected":false,' '{"contexts":[],"enforcement_level":"off"}')" | setr gap-plan-checks-missing 2 0 ''
+gap gap-plan-checks-missing
+
 # ---------------------------------------------------------------- gap: statusCheckRollup null, missing or not a list (both paths)
 for w in mk mkplan; do
     for r in null:',"statusCheckRollup":null' missing:'' object:',"statusCheckRollup":{}'; do
@@ -273,7 +288,7 @@ mk gap-checks-null
 http '200 OK' "$(br '"protected":false,' "$(rsc null '[]')")" | setr gap-checks-null 2 0 ''
 gap gap-checks-null
 mk gap-branch-404
-http '404 Not Found' '{"message":"Branch not found","status":"404"}' | setr gap-branch-404 2 1 'gh: Branch not found (HTTP 404)'
+http '404 Not Found' '{"message":"Branch not found ZQX8","status":"404"}' | setr gap-branch-404 2 1 'gh: Branch not found ZQX8 (HTTP 404)'
 gap gap-branch-404
 mk gap-branch-cut
 http '200 OK' '{"name":"main","protected":false,"protection":{"enabled":fal' | setr gap-branch-cut 2 0 ''
