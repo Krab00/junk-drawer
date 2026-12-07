@@ -19,9 +19,14 @@ gh api -i output (as gh prints it): the status line "HTTP/<ver> <code> <text>"
 ended by LF, then header lines "Name: value" ended by CRLF, then an empty line,
 then the body (no trailing newline). The parser takes the first line as the
 status line and the body as everything after the first empty line (CRLF or LF).
-A read with no such status line is a gap. The rulesets read is paginated: a
-Link header (case-insensitive name) whose value holds rel="next" on read 3 is a
-cut read, a gap.
+A read with no such status line is a gap. The rulesets read is paginated and
+GitHub sends a Link header only on a paginated read, so ANY Link header
+(name matched case-insensitively, whatever its value, however many) on read 3
+is a cut read, a gap; the value is never parsed for rel="next".
+
+A gh that ended by a signal (a negative return code, or a code above 128 as a
+shell reports a killed child) is an interrupted read: a gap on every read,
+whatever it printed before it died.
 
 Types are checked exactly, never by truthiness: "an explicit []" is a JSON
 array of length 0 (Python: isinstance(x, list) and len(x) == 0); "protected ==
@@ -138,6 +143,8 @@ def run_gh(n: int, args: list[str]) -> tuple[int, str]:
             err.write(b"\n")
     err.write(f"gh-exit: {proc.returncode}\n".encode())
     err.flush()
+    if proc.returncode < 0 or proc.returncode > 128:
+        raise Gap(f"read {n} interrupted (gh exit {proc.returncode})")
     return proc.returncode, proc.stdout.decode("utf-8", errors="replace")
 
 
@@ -204,7 +211,7 @@ def decide(pr: str, base: str, head: str) -> tuple[str, int]:
 
     rc, out = run_gh(3, ["api", "--hostname", host, "-i", f"repos/{owner}/{name}/rules/branches/{base}"])
     code, headers, rules = parse_http(3, out)
-    if any(h == "link" and 'rel="next"' in v for h, v in headers):
+    if any(h == "link" for h, _ in headers):
         raise Gap("rulesets read is paginated (cut)")
     if code == 200 and rc == 0:
         if not isinstance(rules, list) or not all(

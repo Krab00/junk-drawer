@@ -33,6 +33,8 @@ f="$FAKE_GH_CASE/r$n"
 [ -f "$f.code" ] || { echo "fake gh: no fixture for read $n" >&2; exit 97; }
 cat "$f.out"
 cat "$f.err" >&2
+# A code file holding a signal name kills this fake gh with it, after its output.
+case "$(cat "$f.code")" in [A-Z]*) kill -s "$(cat "$f.code")" $$ ;; esac
 exit "$(cat "$f.code")"
 EOF
 chmod +x "$tmp/bin/gh"
@@ -216,6 +218,37 @@ mk gap-rules-link-next-lower
 printf 'HTTP/2.0 200 OK\nlink: <https://api.github.com/repositories/1/rules/branches/main?page=2>; rel="next"\r\n\r\n[]' |
     setr gap-rules-link-next-lower 3 0 ''
 gap gap-rules-link-next-lower
+# Any Link header on the rulesets read is a gap, whatever its form (RFC 8288: rel is case-insensitive, may be
+# unquoted, may hold several relations; links may be comma-separated or in several headers).
+L='<https://api.github.com/repositories/1/rules/branches/main?page=2>'
+link_case() { mk "$1"; printf 'HTTP/2.0 200 OK\nContent-Type: application/json; charset=utf-8\r\n%s\r\n\r\n[]' "$2" | setr "$1" 3 0 ''; gap "$1"; }
+link_case gap-link-mixed-case "LiNk: $L; REL=\"NEXT\""
+link_case gap-link-unquoted "link: $L; rel=next"
+link_case gap-link-multi-rel "Link: $L; rel=\"prev next\""
+link_case gap-link-comma-list "Link: $L; rel=\"prev\", $L; rel=\"next\""
+link_case gap-link-two-headers "Link: $L; rel=\"prev\"\r\nLink: $L; rel=next"
+link_case gap-link-last-only "Link: $L; rel=\"last\""
+link_case gap-link-padded-name "link :$L;rel=next"
+mkplan gap-plan-link
+printf 'HTTP/2.0 403 Forbidden\nContent-Type: application/json; charset=utf-8\r\nLink: %s; rel=next\r\n\r\n%s' "$L" "$PLAN_BODY" |
+    setr gap-plan-link 3 1 "$PLAN_ERR"
+gap gap-plan-link
+# A gh ended by a signal is an interrupted read, a gap, even after a complete body.
+mkplan gap-plan-killed
+plan403 | setr gap-plan-killed 3 TERM "$PLAN_ERR"
+gap gap-plan-killed
+mkplan gap-plan-rc143
+plan403 | setr gap-plan-rc143 3 143 "$PLAN_ERR"
+gap gap-plan-rc143
+mk gap-rules-killed
+http '200 OK' '[]' | setr gap-rules-killed 3 KILL ''
+gap gap-rules-killed
+mk gap-branch-killed
+http '200 OK' "$B_OK" | setr gap-branch-killed 2 TERM ''
+gap gap-branch-killed
+mk gap-pr-killed
+pr1 ',"statusCheckRollup":[]' | setr gap-pr-killed 1 TERM ''
+gap gap-pr-killed
 
 # ---------------------------------------------------------------- gap: the plan 403 with a branch read that is not clean
 mkplan gap-plan-protected-true
