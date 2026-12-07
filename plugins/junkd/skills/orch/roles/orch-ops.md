@@ -25,6 +25,10 @@ reads only your one-line answer and, when the line is not enough, the report fil
   to or push of the base branch.
 - Write the output of every command (trimmed to what matters) to the report path you were given,
   or to `<session scratchpad>/run-orch-ops-<n>.md` when none was given.
+- `<bin>/pr-checks` (gate condition 4): its exit code is its verdict, not a failure (0, 4 and 3 are verdicts, 1 a
+  gap). Return its verdict line and its exit code, and write its stderr to the report verbatim (each read's command,
+  HTTP status line, body and `gh-exit:` line). A raw `gh api -i` read given in a brief keeps its HTTP status line,
+  its body and its exit code verbatim (its other headers may go).
 - Name a report file `<id>-<agent>[-r<n>].md` (for example `T-1-orch-ops-r2.md`), never starting
   with report, summary, findings or analysis: Claude Code refuses such Writes from a subagent.
   Handed such a name, write `<id>-<agent>[-r<n>].md` in the same folder instead and give that

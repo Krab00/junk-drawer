@@ -91,7 +91,7 @@ COORDINATION_TOOLS = frozenset(
 ALLOWED_BIN_SCRIPT_RE = re.compile(
     r"^(orch-[A-Za-z0-9_-]+|task-[A-Za-z0-9_-]+|handoff-[A-Za-z0-9_-]+|"
     r"ahandoff-[A-Za-z0-9_-]+|junkd-[A-Za-z0-9_-]+|junk-drawer|"
-    r"statusline(-setup|\.sh)?|tldr-[A-Za-z0-9_-]+|ctx-[A-Za-z0-9_-]+|pr-wait)$"
+    r"statusline(-setup|\.sh)?|tldr-[A-Za-z0-9_-]+|ctx-[A-Za-z0-9_-]+|pr-wait|pr-checks)$"
 )
 
 SHELL_META_RE = re.compile(r"[;|&><`$\r\n\x00]")

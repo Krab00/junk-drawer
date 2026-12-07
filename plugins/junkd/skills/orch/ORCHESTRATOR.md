@@ -29,7 +29,7 @@ binds Opus the same way. On any other model this sheet does not apply: work inli
 - Model per subagent: implementation and deep review on **Opus**; search and read-only work on
   **Sonnet**; trivial lookups and mechanical steps on **Haiku**. A subagent never inherits the
   main-loop model; going above these defaults needs the user's explicit confirmation.
-- Git, gh, jq reads and the orch bin scripts (`orch-state`, `orch-worktree`, `orch-sync`) run
+- Git, gh, jq reads and the orch bin scripts (`orch-state`, `orch-worktree`, `orch-sync`, `pr-checks`) run
   through the `orch-ops` agent (`junkd:orch-ops`, Haiku), given absolute script paths and exact commands; it
   returns one line and writes the output to a report file. `bin/pr-wait` (monitor_pr) the main loop runs itself under Monitor.
 - Spawn agents without a `name`: named agents emit idle notices and duplicate reports that
