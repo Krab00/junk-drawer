@@ -856,7 +856,7 @@ needs "orch-ops brief phrases (ADHOC-2)" "$(flat "$(cat "$ops_md")")" \
 lacks "orch-ops brief phrases (ADHOC-2)" "$(flat "$(cat "$ops_md")")" 'states the auto_merge gate passed' 'the brief says the gate found a gap'
 # AC3: no checks and none required → no pr-wait, checks: none; an unreadable answer is a gap
 needs "orch.md §5 no checks (ADHOC-2)" "$s5" \
-    'exit 0 is required. The one exception is a PR with no checks: an `orch-ops` read of the PR'"'"'s check list (`gh pr view <pr> --json headRefOid,statusCheckRollup`) and of the base'"'"'s required checks (`gh api repos/<o>/<r>/branches/<base> --jq .protection.required_status_checks` and `gh api repos/<o>/<r>/rules/branches/<base>`), on the verified head, decides.' \
+    'exit 0 is required. The one exception is a PR with no checks: an `orch-ops` run of `${CLAUDE_PLUGIN_ROOT}/bin/pr-checks <pr> --base <base> --head <verified sha>` decides, by its verdict line and exit code (a brief that says the exit code is the verdict, not a failure).' \
     'An empty `statusCheckRollup`, no required `contexts` or `checks` and no `required_status_checks` rule → `pr-wait` is not run, the line `checks: none` goes into the task file'"'"'s verification section and §7, and the gate goes on to condition 5.' \
     'A read that fails, is cut short or answers for another head is a gap (fail-closed).' \
     'Only an explicit empty list reads as none: a `statusCheckRollup`, `required_status_checks`, `contexts` or `checks` field that is null or missing in the read is a gap (fail-closed), never "none".' \
@@ -1623,5 +1623,50 @@ lcfg $'worktree_links: [".venv", mobile/node_modules]  # note\n'
 [ ! -e "$lk/.worktrees/L-4/packages/a/node_modules" ] || fail "worktree_links: an unlisted dir was linked"
 (cd "$lk" && "$bin/orch-worktree" remove L-2 >/dev/null) && [ -d "$lk/mobile/node_modules/m" ] && [ -d "$lk/.venv/v" ] ||
     fail "worktree_links: remove followed a link into the main checkout"
+
+# ---------------------------------------------------------------- ADHOC-3: gate condition 4 runs bin/pr-checks
+# AC1-AC4: the prose calls the script, maps its four verdict lines by exit code, and any other output is a gap
+needs "orch.md §5 pr-checks (ADHOC-3)" "$s5" \
+    'The script reads the PR'"'"'s check list, the base'"'"'s classic required checks and its rulesets, on the verified head; on a private GitHub Free repo the rulesets read answers 403 with GitHub'"'"'s plan-upgrade message, which reads as no rulesets only when the branch is unprotected with no required checks and the PR reports none, and any other failed read is a gap.' \
+    'The verdict line decides: `checks: none` (exit 0) or `checks: none (no rulesets on this plan)` (exit 4) → `pr-wait` is not run, that line goes into the task file'"'"'s verification section and §7, and the gate goes on to condition 5;' \
+    '`checks: required` (exit 3) → `pr-wait` exit 0 stays required;' \
+    '`gap: <reason>` (exit 1), any other output, or a line and an exit code that disagree with this table (0 / 4 / 3 / 1) → a gap.'
+lacks "orch.md §5 raw condition 4 reads (ADHOC-3)" "$s5" \
+    '--jq .protection.required_status_checks' 'gh pr view <pr> --json headRefOid,statusCheckRollup'
+needs "orch.md §0 pr-checks helper (ADHOC-3)" "$(flat "$(section "$orch_md" '^## 0[.] ' '^## 0a[.] ')")" \
+    '- `${CLAUDE_PLUGIN_ROOT}/bin/pr-checks <pr> --base <base> --head <sha>` — the **Pre-merge gate**'"'"'s condition 4 check (§5), run through `orch-ops`: one verdict line, exit 0 `checks: none`, 4 `checks: none (no rulesets on this plan)`, 3 `checks: required`, 1 `gap: <reason>`, 2 bad input.'
+needs "orch.md §7 both none lines (ADHOC-3)" "$(flat "$(section "$orch_md" '^## 7[.] ' '^```')")" \
+    'the `checks: none` line of each task whose gate found no checks (§5 gate condition 4), or its `checks: none (no rulesets on this plan)` line,'
+for f in "$orch_md" "$skill_md"; do
+    grep '^allowed-tools:' "$f" | rg -qF 'Bash(${CLAUDE_PLUGIN_ROOT}/bin/pr-wait:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/pr-checks:*), Bash(git:*)' ||
+        fail "$(basename "$f"): allowed-tools has no pr-checks entry after pr-wait (ADHOC-3)"
+done
+needs "SKILL.md pr-checks helper (ADHOC-3)" "$(cat "$skill_md")" \
+    '`./bin/pr-wait`, `./bin/pr-checks`, `./bin/security-checkpoint`' \
+    '`${CLAUDE_PLUGIN_ROOT}/bin/pr-checks` (the pre-merge gate'"'"'s condition 4, run through `junkd:orch-ops`)'
+needs "ORCHESTRATOR.md pr-checks (ADHOC-3)" "$(flat "$(cat "$sheet")")" \
+    'the orch bin scripts (`orch-state`, `orch-worktree`, `orch-sync`, `pr-checks`) run through the `orch-ops` agent'
+# AC5: orch-ops returns the verdict and the exit code, and keeps every read verbatim
+needs "orch-ops pr-checks verbatim (ADHOC-3)" "$(flat "$(cat "$ops_md")")" \
+    '- `<bin>/pr-checks` (gate condition 4): its exit code is its verdict, not a failure (0, 4 and 3 are verdicts, 1 a gap).' \
+    'Return its verdict line and its exit code, and write its stderr to the report verbatim (each read'"'"'s command, HTTP status line, body and `gh-exit:` line).' \
+    'A raw `gh api -i` read given in a brief keeps its HTTP status line, its body and its exit code verbatim (its other headers may go).'
+# the agy guard lets pr-checks run as a bin script, and only that name
+agy_hook="$plugin/skills/orch/bin/orch-agy-hook"
+rg -qF '|pr-wait|pr-checks)$"' "$agy_hook" || fail "orch-agy-hook: ALLOWED_BIN_SCRIPT_RE has no pr-checks (ADHOC-3)"
+python3 - "$agy_hook" <<'PY' || fail "orch-agy-hook: ALLOWED_BIN_SCRIPT_RE does not match exactly pr-checks (ADHOC-3)"
+import ast, re, sys
+tree = ast.parse(open(sys.argv[1]).read())
+node = next(n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == "ALLOWED_BIN_SCRIPT_RE")
+rx = re.compile(ast.literal_eval(node.value.args[0]))
+ok = all(rx.match(s) for s in ("pr-checks", "pr-wait")) and not any(rx.match(s) for s in ("pr-check", "pr-checks2", "xpr-checks", "pr-checks.sh"))
+sys.exit(0 if ok else 1)
+PY
+# AC6 (last: `fail` exits, so nothing after it would run): README, orch-guide.md and orch-guide.html say the same
+pr_checks_doc='`bin/pr-checks` makes that check. On a private GitHub Free repo, whose rulesets read answers 403 with GitHub'"'"'s plan-upgrade message, the base requires none only when its branch read shows it unprotected with no required checks; the line is then `checks: none (no rulesets on this plan)`. Any other 403 or failed read is a gap.'
+needs "README.md pr-checks (ADHOC-3)" "$readme" "$pr_checks_doc"
+needs "orch-guide.md pr-checks (ADHOC-3)" "$(flat "$(cat "$plugin/docs/orch-guide.md")")" "$pr_checks_doc"
+needs "orch-guide.html pr-checks (ADHOC-3)" "$(flat "$(cat "$plugin/docs/orch-guide.html")")" \
+    '<code>bin/pr-checks</code> makes that check. On a private GitHub Free repo, whose rulesets read answers 403 with GitHub'"'"'s plan-upgrade message, the base requires none only when its branch read shows it unprotected with no required checks; the line is then <code>checks: none (no rulesets on this plan)</code>. Any other 403 or failed read is a gap.'
 
 echo "orch tests passed"
