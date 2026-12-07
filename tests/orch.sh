@@ -1627,7 +1627,7 @@ lcfg $'worktree_links: [".venv", mobile/node_modules]  # note\n'
 # ---------------------------------------------------------------- ADHOC-3: gate condition 4 runs bin/pr-checks
 # AC1-AC4: the prose calls the script, maps its four verdict lines by exit code, and any other output is a gap
 needs "orch.md §5 pr-checks (ADHOC-3)" "$s5" \
-    'The script reads the PR'"'"'s check list, the base'"'"'s classic required checks and its rulesets, on the verified head; on a private GitHub Free repo the rulesets read answers 403 with GitHub'"'"'s plan-upgrade message, which reads as no rulesets only when the branch is unprotected with no required checks and the PR reports none, and any other failed read is a gap.' \
+    'The script reads the PR'"'"'s check list, the base'"'"'s classic required checks and its rulesets, on the verified head; on a private GitHub Free repo the rulesets read answers 403 with GitHub'"'"'s plan-upgrade message, which reads as no rulesets only when the branch is unprotected with no required checks (the PR'"'"'s own checks then decide between `checks: none (no rulesets on this plan)` and `checks: required`), and any other failed read is a gap.' \
     'The verdict line decides: `checks: none` (exit 0) or `checks: none (no rulesets on this plan)` (exit 4) → `pr-wait` is not run, that line goes into the task file'"'"'s verification section and §7, and the gate goes on to condition 5;' \
     '`checks: required` (exit 3) → `pr-wait` exit 0 stays required;' \
     '`gap: <reason>` (exit 1), any other output, or a line and an exit code that disagree with this table (0 / 4 / 3 / 1) → a gap.'

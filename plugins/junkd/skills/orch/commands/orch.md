@@ -401,7 +401,8 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
      verdict line and exit code (a brief that says the exit code is the verdict, not a failure). The script reads the
      PR's check list, the base's classic required checks and its rulesets, on the verified head; on a private GitHub
      Free repo the rulesets read answers 403 with GitHub's plan-upgrade message, which reads as no rulesets only when
-     the branch is unprotected with no required checks and the PR reports none, and any other failed read is a gap. An
+     the branch is unprotected with no required checks (the PR's own checks then decide
+     between `checks: none (no rulesets on this plan)` and `checks: required`), and any other failed read is a gap. An
      empty `statusCheckRollup`, no required `contexts` or `checks` and no `required_status_checks` rule → `pr-wait`
      is not run, the line `checks: none` goes into the task file's verification section and §7, and the gate goes on
      to condition 5. The verdict line decides: `checks: none` (exit 0) or `checks: none (no rulesets on this plan)`
