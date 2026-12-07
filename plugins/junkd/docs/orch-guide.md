@@ -278,7 +278,9 @@ after a fail-closed pre-merge gate: every criterion PASS (a `PM-REVIEW` row bloc
 `orch_auto_merge_allow_pm_review` is on), the security gate and the direction check before the merge when the run
 has them, `pr-wait` exit 0, and a read of the PR's head sha and merge state after it is marked ready. A PR that
 reports no checks, on a base that requires none, skips `pr-wait` and gets the line `checks: none`; a check read that
-fails is a gap. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to
+fails is a gap. `bin/pr-checks` makes that check. On a private GitHub Free repo, whose rulesets read answers 403 with
+GitHub's plan-upgrade message, the base requires none only when its branch read shows it unprotected with no required
+checks; the line is then `checks: none (no rulesets on this plan)`. Any other 403 or failed read is a gap. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to
 draft. In `chain` and `all` the next task then branches from the refreshed base. The `orch/run` task-files PR is
 never merged, and a `free` run never auto-merges.
 
