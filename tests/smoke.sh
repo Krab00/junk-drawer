@@ -648,7 +648,7 @@ for skill in handoff tldr orch orch-init ctx-limit ctx-tokens statusline tools e
         rg -qF "$host" "$root/plugins/junkd/skills/$skill/SKILL.md" || { echo "junkd: skills/$skill/SKILL.md does not name $host"; exit 1; }
     done
 done
-for resume in '`/junkd:handon <id>`' '`$handon <id>`' '`/skill:handon <id>`' '`/handon <id>`'; do
+for resume in '`/junkd:handon <id>`' '`$junkd:handon <id>`' '`/skill:handon <id>`' '`/handon <id>`'; do
     rg -qF -- "$resume" "$root/plugins/junkd/skills/handoff/SKILL.md" || { echo "junkd: handoff/SKILL.md does not list $resume"; exit 1; }
 done
 rg -qF 'OpenCode has no hook' "$root/plugins/junkd/skills/tldr/SKILL.md" || { echo "junkd: tldr/SKILL.md does not say OpenCode has no hook"; exit 1; }

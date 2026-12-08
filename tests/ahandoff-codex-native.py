@@ -56,7 +56,7 @@ def check(project, env):
             if trusted:
                 run, = completed
                 assert run["eventName"] == "preCompact" and run["status"] == "completed"
-                assert "$handoff checkpoint" in run["entries"][0]["text"]
+                assert "$junkd:handoff checkpoint" in run["entries"][0]["text"]
             else:
                 assert not completed
             assert config.read_bytes() == before
