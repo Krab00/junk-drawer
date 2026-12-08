@@ -92,8 +92,8 @@ new skills and hooks. `codex plugin marketplace upgrade junk-drawer` refreshes o
 source it fails with "not configured as a Git marketplace".
 
 Invoke Codex workflows by their qualified skill names, for example `$junkd:orch-init`, `$junkd:orch`, `$junkd:tldr`,
-or `$junkd:handoff` (bare names also work when resolved uniquely). Save a handoff, open a fresh thread, and invoke
-`$junkd:handon <id>` to load it; then choose whether to continue. The tested host is Codex CLI 0.174.0. See the
+or `$junkd:handoff` (bare names also work when resolved uniquely). Save an interactive checkpoint with `$junkd:handoff checkpoint`, open a fresh thread, and invoke
+`$junkd:handon <id>` to load it. Resume a selected orch task with `$junkd:orch <id>` when ready. The tested host is Codex CLI 0.174.0. See the
 [junkd host parity matrix](plugins/junkd/README.md#codex-cli-01740-parity) for tests and limits. Desktop integration
 is unverified, and Desktop does not render the native CLI footer.
 
@@ -172,7 +172,7 @@ With trusted Codex hooks, `$junkd set orch_guard=always` opts in to the root del
 allowing children and orchestration bookkeeping. A new ordinary user turn deactivates it; `$junkd set orch_guard=off`
 disables it. Shell recognition is limited to common direct commands. Interactive checkpoint requests require explicit
 arming with `$junkd:ahandoff arm`; the explicitly selected task factory can resume the recorded CLI thread. Automatic
-quota recovery is unavailable on Codex. The dashboard and watchdog report scoped spawn edges and Git worktree state,
+quota recovery is unavailable on Codex. The dashboard and watchdog report scoped spawn edges and Git metadata from recorded launch directories,
 with explicit refresh.
 
 ## junkd

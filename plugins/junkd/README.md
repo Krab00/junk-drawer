@@ -99,21 +99,21 @@ The following matrix records the CLI behavior exercised by the repository suites
 |---|---|---|
 | Manual handoff | `$junkd:handoff` saves durable Markdown; `$junkd:handon <id>` loads it in a user-opened fresh thread | `tests/hosts.sh`, `tests/smoke.sh` |
 | Context and terse hooks | Trusted `UserPromptSubmit`; context lookup uses the active thread, and lets the prompt through if usage is unavailable | `tests/ctx.sh`, `tests/smoke.sh` |
-| Interactive checkpoint | Explicitly armed, enabled root thread requests checkpoint at prompt threshold or reminds at `PreCompact`; user opens the fresh thread | `tests/ahandoff-codex.sh` |
+| Interactive checkpoint | Explicitly armed, enabled root thread requests checkpoint at prompt threshold (300k default) or reminds at `PreCompact`; user opens the fresh thread | `tests/ahandoff-codex.sh` |
 | Explicit-task factory | `codex exec --json` records the thread ID; `codex exec resume <SESSION_ID>` continues the same thread; fresh rotation requires a saved checkpoint | `tests/codex-factory.py` |
 | Settings and EGM | Separate Codex settings and model ladder; automatic drafting defaults off | `tests/hosts.sh`, `tests/task-draft.sh` |
 | Doctor | Read-only working-directory inventory of listed hooks and trust; unavailable inventory reported as unknown | `tests/doctor.sh`, `tests/ahandoff-codex-native.py` |
 | Delegation guard | Trusted `UserPromptSubmit` activates an opted-in root orch turn; `PreToolUse` matches `apply_patch` and `Bash`; common direct commands only | `tests/orch.sh`, `tests/orch-codex-native.py` |
-| Dashboard and watchdog | Read-only scoped spawn edges (open/closed) and Git worktree state; refresh explicitly; no agent control | `tests/dashboard.sh`, `tests/orch-status.sh` |
+| Dashboard and watchdog | Read-only scoped spawn edges (open/closed) and Git metadata for recorded launch cwd; refresh explicitly; no agent control | `tests/dashboard.sh`, `tests/orch-status.sh` |
 | Native footer | CLI `tui.status_line` items, optional remaining quota percentages; absent quota snapshot hides the item | `tests/hosts.sh` |
-| Cross-host fixture isolation | Smoke launched with `CODEX_THREAD_ID` present; fake Antigravity explicitly clears the ambient Codex identity | `tests/smoke.sh`, `tests/orch.sh` |
+| Cross-host fixture isolation | Smoke runs the orch suite with `CODEX_THREAD_ID` present; fake Antigravity explicitly clears the ambient Codex identity | `tests/smoke.sh`, `tests/orch.sh` |
 | CLI-only limits | No Claude hooks module, TSX panes, tools pane, Duet control panel, automatic 5h quota recovery, or Desktop parity claim | `tests/hosts.sh` (documentation contract) |
 
 The plugin hook file declares `UserPromptSubmit`, `PreCompact` and `PreToolUse` only. Codex CLI must trust these plugin hooks before dispatch; interactive sessions can review trust, while `codex exec` does not prompt for trust. `$junkd:junkd doctor` reads the working-directory hook inventory through app-server `hooks/list`, reporting only listed registration, enabled counts and trust statuses, or unknown when the inventory is unavailable. It does not modify trust or prove that a hook has executed.
 
 Shared orch task files, worktrees, role prompts and helpers work across hosts. Codex-specific settings use `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json` via `junkd-cfg --codex`; terse and context-limit flags retain their separate helper files, and the native footer uses `CODEX_HOME/config.toml`. The other hosts' settings stores do not control Codex; UI-only schema options have no corresponding Codex pane. `$junkd:junkd set egm_enabled=true` enables automatic EGM drafting before criteria freeze (default false). Explicit `$junkd:task-draft <id>` works in either state. Codex requires `EGM_ROOT` pointing to the folder containing `skills/egm-draft/SKILL.md`; it does not discover EGM through the Claude plugin inventory. Its model ladder lives at `CODEX_HOME/junk-drawer/egm/models.json`, with `JUNKD_EGM_MODELS=1` and `JUNKD_EGM_ANSWERS=auto` environment overrides.
 
-With `handoff_enabled=true` (the default), for interactive checkpoint requests use `$junkd:ahandoff arm`, `disarm` or `status` in the project. Save a requested checkpoint with `$junkd:handoff checkpoint` and use its `ah-` id with `$junkd:handon <id>` once in a fresh thread in that project. The factory is scoped to an explicitly selected task: invoke the installed ahandoff helper `bin/ahandoff-ctl --repo <project> codex {start,status,pause,resume} --task <id>`. A fresh replacement requires `resume --task <id> --fresh <checkpoint-id>`. Approval failures require interactive handling before retry; the adapter honors Codex approval and sandbox configuration. No automatic quota sleep or reset is implemented for Codex.
+With `handoff_enabled=true` (the default), for interactive checkpoint requests use `$junkd:ahandoff arm`, `disarm` or `status` in the project. Save a requested checkpoint with `$junkd:handoff checkpoint` and use its `ah-` id with `$junkd:handon <id>` once in a fresh thread in that project. Continue a selected task with `$junkd:orch <id>`. The default checkpoint threshold is 300k tokens, designed for a 1M context window. It remains the configured token count on smaller windows, without automatic clamping; normal Codex compaction can occur earlier and trigger the checkpoint reminder. The factory is scoped to an explicitly selected task: invoke the installed ahandoff helper `bin/ahandoff-ctl --repo <project> codex {start,status,pause,resume} --task <id>`. A fresh replacement requires `resume --task <id> --fresh <checkpoint-id>`. Approval failures require interactive handling before retry; the adapter honors Codex approval and sandbox configuration. No automatic quota sleep or reset is implemented for Codex.
 
 The delegation guard defaults off. `$junkd:junkd set orch_guard=always` enables the guard on explicit `$orch` or `$junkd:orch` turns, until an ordinary user prompt or `orch_guard=off`.
 
@@ -633,8 +633,8 @@ shortcut over those rows, nothing more.
 ## orch
 
 Part of the **junkd** plugin. Claude Code: `/junkd:orch-init` once per repository, then `/junkd:orch` with a
-task id, free text, `batch`, `chain`, or `all`. Codex: install the plugin, open a new task, run `$orch-init`,
-then `$orch` the same way. Kimi Code: `/skill:orch-init`, then `/skill:orch`. OpenCode: `/orch-init`, then `/orch`
+task id, free text, `batch`, `chain`, or `all`. Codex: install the plugin, open a new task, run `$junkd:orch-init`,
+then `$junkd:orch <id>` for a selected task (or the other modes above). Kimi Code: `/skill:orch-init`, then `/skill:orch`. OpenCode: `/orch-init`, then `/orch`
 (the generated wrappers), or "use the orch skill". Every host shares `.orch/config.md`, task files, worktrees, and
 helper scripts.
 
