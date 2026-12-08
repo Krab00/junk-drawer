@@ -513,4 +513,109 @@ rg -qF 'Antigravity CLI' <<<"$jd_inst" && rg -q '^junkd  v' <<<"$jd_inst" &&
 ! rg -q '/(junkd|junk-drawer):(junkd|junk-drawer):' <<<"$jd_inst" ||
     fail "bin/junk-drawer installed agy double-prefixed a command: $jd_inst"
 
+# ---------------------------------------------------------------- native Codex CLI footer
+if python3 -c 'import tomllib' 2>/dev/null; then
+    footer="$skills/statusline/bin/codex-footer"
+    footer_cfg="$tmp/footer-codex/config.toml"
+    mkdir -p "$(dirname "$footer_cfg")" "$H/.claude" "$H/.kimi-code"
+    printf '{"statusLine":{"type":"command","command":"custom"}}\n' > "$tmp/footer-other-host"
+    cp "$tmp/footer-other-host" "$H/.claude/settings.json"
+    printf 'theme = "custom"\n' > "$tmp/footer-kimi"
+    cp "$tmp/footer-kimi" "$H/.kimi-code/tui.toml"
+    cat > "$footer_cfg" <<'TOML'
+# Keep the original config and formatting.
+model = "gpt-5"
+[tui]
+animations = false
+[features]
+shell_tool = true
+TOML
+    cp "$footer_cfg" "$tmp/footer-original"
+    "${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" >/dev/null
+    cmp "$tmp/footer-original" "$footer_cfg.bak" || fail "Codex footer backup changed"
+    python3 - "$footer_cfg" "$tmp/footer-original" <<'PYTEST'
+import sys
+import tomllib
+from pathlib import Path
+
+actual, original = (tomllib.loads(Path(p).read_text()) for p in sys.argv[1:])
+original["tui"]["status_line"] = [
+    "model-with-reasoning", "context-remaining", "git-branch", "current-dir"
+]
+assert actual == original, actual
+PYTEST
+
+    # An existing (including intentionally disabled) selection survives installation.
+    for selected in '["model-name"]' '[]'; do
+        printf '[tui]\nstatus_line = %s\nanimations = false\n' "$selected" > "$footer_cfg"
+        cp "$footer_cfg" "$tmp/footer-selected"
+        "${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" >/dev/null
+        cmp "$tmp/footer-selected" "$footer_cfg" || fail "Codex footer replaced an existing selection"
+    done
+
+    rm -f "$footer_cfg.bak"
+    printf 'tui = true\n' > "$footer_cfg"
+    cp "$footer_cfg" "$tmp/footer-invalid"
+    if out=$("${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" 2>&1); then
+        fail "Codex footer accepted non-table tui"
+    fi
+    rg -qF 'tui must be a table' <<<"$out" || fail "Codex footer non-table error: $out"
+    cmp "$tmp/footer-invalid" "$footer_cfg" || fail "Codex footer changed invalid config"
+    [ ! -e "$footer_cfg.bak" ] || fail "Codex footer backed up invalid config"
+
+    printf '# Header comment\nmodel = "gpt-5"\n' > "$footer_cfg"
+    cp "$footer_cfg" "$tmp/footer-header"
+    "${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" >/dev/null
+    head -n2 "$footer_cfg" | cmp "$tmp/footer-header" - || fail "Codex footer moved header comments"
+
+    # Opt-in quota items use the native IDs and follow the defaults.
+    rm "$footer_cfg"
+    "${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" --five-hour-limit --weekly-limit >/dev/null
+    python3 - "$footer_cfg" <<'PYTEST'
+import sys
+import tomllib
+from pathlib import Path
+assert tomllib.loads(Path(sys.argv[1]).read_text())["tui"]["status_line"] == [
+    "model-with-reasoning", "context-remaining", "git-branch", "current-dir",
+    "five-hour-limit", "weekly-limit",
+]
+PYTEST
+
+    cmp "$tmp/footer-other-host" "$H/.claude/settings.json" || fail "Codex footer changed Claude config"
+    cmp "$tmp/footer-kimi" "$H/.kimi-code/tui.toml" || fail "Codex footer changed Kimi config"
+else
+    footer_cfg="$tmp/footer-codex/config.toml"
+    mkdir -p "$(dirname "$footer_cfg")"
+    printf '[tui]\nanimations = false\n' > "$footer_cfg"
+    cp "$footer_cfg" "$tmp/footer-original"
+    if out=$("${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$skills/statusline/bin/codex-footer" 2>&1); then
+        fail "Codex footer unexpectedly succeeded without Python tomllib"
+    fi
+    rg -qF 'Python 3.11+ is required by codex-footer; edit tui.status_line manually.' <<<"$out" ||
+        fail "Codex footer did not report manual fallback"
+    cmp "$tmp/footer-original" "$footer_cfg" || fail "Codex footer changed config without Python tomllib"
+    [ ! -e "$footer_cfg.bak" ] || fail "Codex footer created backup without Python tomllib"
+    echo "hosts tests: Python tomllib unavailable; Codex footer uses the documented manual edit."
+fi
+
+# Host-doc fixture for Codex CLI 0.174.0 native item behavior. The agent's skill
+# is the public entrypoint; the helper configures native items only.
+# Upstream implementation: https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/tui/src/chatwidget/status_surfaces.rs
+# Upstream item reference: https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/skills/src/assets/samples/create-statusline/references/statusline.d.ts
+codex_section=$(sed -n '/^## Codex$/,/^## Antigravity CLI$/p' "$skills/statusline/SKILL.md")
+rg -qF 'The optional native items `five-hour-limit` and `weekly-limit` display remaining percent.' <<<"$codex_section" ||
+    fail "Codex footer quota semantics changed"
+rg -qF 'Each disappears when Codex supplies no matching rate-limit snapshot. Offer them only as opt-ins.' <<<"$codex_section" ||
+    fail "Codex footer missing-snapshot behavior changed"
+rg -qF 'The footer applies to Codex CLI only. Codex Desktop does not render this CLI footer.' <<<"$codex_section" ||
+    fail "Codex footer host scope changed"
+rg -qF 'Do not install or invoke `bin/statusline.sh` or an experimental MCP statusline provider for Codex.' <<<"$codex_section" ||
+    fail "Codex footer native-rendering boundary changed"
+rg -qF '/absolute/path/to/statusline/bin/codex-footer' <<<"$codex_section" || fail "Codex footer helper absent from entrypoint"
+rg -qF 'If Python 3.11+ is unavailable or' <<<"$codex_section" &&
+    rg -qF 'the helper cannot safely insert the list, use the same manual edit and verify the TOML.' <<<"$codex_section" ||
+    fail "Codex footer manual fallback absent from entrypoint"
+rg -qF "Show the exact proposed list and obtain the user's approval before writing it." <<<"$codex_section" ||
+    fail "Codex footer approval absent from entrypoint"
+
 echo "hosts tests passed"
