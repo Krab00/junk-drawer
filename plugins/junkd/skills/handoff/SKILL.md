@@ -8,7 +8,11 @@ argument-hint: "[panel | auto [prompt] | off]"
 
 Choose `save` or `resume` from the request. Default to `save` when the user asks to hand work off, and to `resume` when they provide an id or ask to pick work up.
 
-Run the helpers from this skill directory as `./bin/handoff-path` and `./bin/handoff-load`. They detect the host themselves (Claude Code, Codex, Kimi Code, OpenCode, Antigravity CLI). If one exits 2 saying it cannot tell the host, run it again with `JUNK_DRAWER_RUNTIME` set to yours: `claude`, `codex`, `kimi`, `opencode` or `agy`. On Codex, Kimi Code and Antigravity CLI (`agy`) the skill carries its own real `./bin/` helpers, so always use `./bin` inside this skill; on Claude Code, `${CLAUDE_PLUGIN_ROOT}/bin/` holds the same scripts.
+Run the helpers from this skill directory as `./bin/handoff-path` and `./bin/handoff-load`. They detect the host themselves (Claude Code, Codex, Kimi Code, OpenCode, Antigravity CLI). If one exits 2 saying it cannot tell the host, run it again with `JUNK_DRAWER_RUNTIME` set to yours: `claude`, `codex`, `kimi`, `opencode` or `agy`. On Codex, Kimi Code and Antigravity CLI (`agy`) the skill carries its own real `./bin/` helpers; on Claude Code, `${CLAUDE_PLUGIN_ROOT}/bin/` holds the same scripts.
+
+## Codex checkpoint
+
+For the explicit `checkpoint` argument, compose the concrete Markdown described in Save, step 3. From the project working directory, pass it on standard input to the installed ahandoff skill’s `bin/codex-handoff save` using its absolute executable path. Report the returned id and `$junkd:handon <id>` for a fresh thread in the same project. Stop on failure.
 
 ## Save
 
@@ -17,14 +21,14 @@ Run the helpers from this skill directory as `./bin/handoff-path` and `./bin/han
 3. Write a concrete Markdown handoff with your file-writing tool: objective and rationale, current state, completed work, next actions, key paths and commands, decisions, and gotchas learned this session. Start it with a `# ` title line (the handoff list shows it). No filler; assume the next session has no conversation context. When an orch run is in flight, include its plan file path (`.orch/runs/<id>.md` for a `free` run) and the exact resume command orch prints (`/junkd:orch free <id>`, on your host's spelling).
 4. Report in one line: `saved - id <id>`, and the command that resumes it in a fresh session of the host you run on (only that one):
    - Claude Code: `/junkd:handon <id>`
-   - Codex: `$handon <id>`
+   - Codex: `$junkd:handon <id>`
    - Kimi Code: `/skill:handon <id>`
    - OpenCode: `/handon <id>` (the command wrapper `bin/opencode-commands.sh` generates; without it, "use the handon skill with <id>")
    - Antigravity CLI: `/junkd:handon <id>`
 
 ## Resume
 
-1. Run `./bin/handoff-load [id]` from this skill directory; omit the id to load the newest handoff. An id fragment is enough when it matches one handoff. When it matches several, the helper lists their ids and titles and exits 1 instead of loading: show the list and ask which one, unless the user already named it.
+1. On Codex, if the id starts with `ah-`, invoke the installed skill’s `bin/handoff-load <id>` by absolute path from the project working directory. Otherwise run `./bin/handoff-load [id]` from this skill directory; omit the id to load the newest handoff. An id fragment is enough when it matches one handoff. When it matches several, the helper lists their ids and titles and exits 1 instead of loading: show the list and ask which one, unless the user already named it.
 2. Treat the output as working context.
 3. Confirm what was picked up in one sentence. Continue immediately only if the user asked to continue; otherwise wait.
 

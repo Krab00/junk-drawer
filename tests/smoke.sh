@@ -648,7 +648,7 @@ for skill in handoff tldr orch orch-init ctx-limit ctx-tokens statusline tools e
         rg -qF "$host" "$root/plugins/junkd/skills/$skill/SKILL.md" || { echo "junkd: skills/$skill/SKILL.md does not name $host"; exit 1; }
     done
 done
-for resume in '`/junkd:handon <id>`' '`$handon <id>`' '`/skill:handon <id>`' '`/handon <id>`'; do
+for resume in '`/junkd:handon <id>`' '`$junkd:handon <id>`' '`/skill:handon <id>`' '`/handon <id>`'; do
     rg -qF -- "$resume" "$root/plugins/junkd/skills/handoff/SKILL.md" || { echo "junkd: handoff/SKILL.md does not list $resume"; exit 1; }
 done
 rg -qF 'OpenCode has no hook' "$root/plugins/junkd/skills/tldr/SKILL.md" || { echo "junkd: tldr/SKILL.md does not say OpenCode has no hook"; exit 1; }
@@ -657,7 +657,7 @@ rg -qF 'OpenCode has no hook' "$root/plugins/junkd/skills/tldr/SKILL.md" || { ec
 # explain (in its slider-page route), dashboard, direction, deep-research and security-audit put the non-Claude line before the Claude Code one.
 for skill in handon junkd ahandoff ctx-limit ctx-tokens tools explain dashboard direction deep-research security-audit; do
     md="$root/plugins/junkd/skills/$skill/SKILL.md"
-    other=$(rg -n -m1 '^- Codex, Kimi Code, OpenCode or any other host' "$md" | cut -d: -f1)
+    other=$(rg -n -m1 '^- Codex(:|, Kimi Code, OpenCode or any other host)' "$md" | cut -d: -f1)
     claude_line=$(rg -n -m1 '^- Claude Code' "$md" | cut -d: -f1)
     [ -n "$other" ] && [ -n "$claude_line" ] && [ "$other" -lt "$claude_line" ] ||
         { echo "junkd: skills/$skill/SKILL.md does not put the non-Claude line before the Claude Code one"; exit 1; }
@@ -702,6 +702,7 @@ bash "$root/tests/cache-check.sh" >/dev/null 2>&1 || { echo "tests/cache-check.s
 bash "$root/tests/agy-plugin.sh" >/dev/null 2>&1 || { echo "tests/agy-plugin.sh failed; run it alone for the reason"; exit 1; }
 bash "$root/tests/orch-agy-hook.sh" >/dev/null 2>&1 || { echo "tests/orch-agy-hook.sh failed; run it alone for the reason"; exit 1; }
 bash "$root/tests/junkd-web.sh" >/dev/null 2>&1 || { echo "tests/junkd-web.sh failed; run it alone for the reason"; exit 1; }
+bash "$root/tests/ahandoff-codex.sh" || exit 1
 bash "$root/tests/ahandoff-agy.sh" >/dev/null 2>&1 || { echo "tests/ahandoff-agy.sh failed; run it alone for the reason"; exit 1; }
 
 # Ported behaviour is written in junk-drawer's own words: the name of the code it was ported from appears in no file
