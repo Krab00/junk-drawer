@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Central settings store for junkd on Antigravity CLI (agy) and shell helpers.
+"""Central settings store for junkd on Antigravity CLI (agy) and Codex.
 
-Reads, validates, and atomically writes $JD_DATA/settings.json.
+Reads, validates, and atomically writes the host-specific settings.json.
 """
 
 import json
@@ -631,8 +631,12 @@ def die(msg: str, code: int = 1) -> "NoReturn":  # type: ignore[name-defined]
     sys.exit(code)
 
 
-def resolve_data_dir(cli_dir: Optional[str]) -> str:
-    if cli_dir is not None:
+def resolve_data_dir(cli_dir: Optional[str], codex: bool) -> str:
+    if codex:
+        if cli_dir is not None:
+            die("--codex cannot be combined with --data-dir", 2)
+        raw = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "junk-drawer")
+    elif cli_dir is not None:
         if not cli_dir.strip():
             die("--data-dir requires a non-empty directory path", 2)
         raw = cli_dir
@@ -848,7 +852,7 @@ def schema_output() -> List[Dict[str, Any]]:
 
 def usage(out=sys.stderr, code: int = 2) -> "NoReturn":  # type: ignore[name-defined]
     out.write(
-        "usage: junkd-cfg [--data-dir <dir>] <command> [args...]\n"
+        "usage: junkd-cfg [--codex | --data-dir <dir>] <command> [args...]\n"
         "commands:\n"
         "  get <key> [--default <val>]          print effective scalar value\n"
         "  set <key>=<val>... | <key> <val>...  validate and atomically save settings\n"
@@ -863,6 +867,7 @@ def usage(out=sys.stderr, code: int = 2) -> "NoReturn":  # type: ignore[name-def
 
 def main(argv: List[str]) -> int:
     cli_data_dir: Optional[str] = None
+    codex = False
     json_flag = False
     schema_flag = False
     all_flag = False
@@ -878,6 +883,10 @@ def main(argv: List[str]) -> int:
         tok = argv[idx]
         if tok in ("-h", "--help"):
             usage(sys.stdout, 0)
+        if tok == "--codex":
+            codex = True
+            idx += 1
+            continue
         if tok == "--data-dir":
             if idx + 1 >= n:
                 die("--data-dir requires a directory argument", 2)
@@ -943,7 +952,7 @@ def main(argv: List[str]) -> int:
         pos.append(tok)
         i += 1
 
-    data_dir = resolve_data_dir(cli_data_dir)
+    data_dir = resolve_data_dir(cli_data_dir, codex)
     settings_path = os.path.join(data_dir, "settings.json")
 
     if subcmd == "path":
