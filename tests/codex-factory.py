@@ -34,7 +34,7 @@ if phase == "partial":
 if phase == "error":
     assert sys.argv[1:] == ["exec", "resume", "OLD", "--json", "-"]
     print(json.dumps({"type":"thread.started", "thread_id":"OLD"}), flush=True)
-    print(json.dumps({"type":"error","message":"approval required"}), flush=True)
+    print(json.dumps({"type":"turn.failed","error":{"message":"approval required"}}), flush=True)
     sys.exit(1)
 assert sys.argv[1:] == ["exec", "--json", "-"]
 assert ("checkpoint text" if phase == "fresh" else ".orch/tasks/T1.md") in prompt
@@ -45,6 +45,8 @@ time.sleep(.2)
 print(event[8:], flush=True)
 if phase == "start":
     time.sleep(20)
+if phase == "fresh":
+    print(json.dumps({"type":"error","message":"reconnecting"}), flush=True)
 print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), flush=True)
 """.replace("OLD", old).replace("NEW", new))
     fake.chmod(0o755)

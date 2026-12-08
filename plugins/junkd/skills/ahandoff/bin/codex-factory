@@ -61,8 +61,12 @@ def main():
             state["started"] = True
         elif event["type"] == "turn.completed":
             state["completed"] = True
+            state.pop("transient_error", None)
         elif event["type"] in ("error", "turn.failed"):
-            state["error"] = event.get("message") or event.get("error") or "Codex worker failed"
+            error = event.get("message") or event.get("error") or "Codex worker failed"
+            if isinstance(error, dict):
+                error = error.get("message") or "Codex worker failed"
+            state["error" if event["type"] == "turn.failed" else "transient_error"] = str(error)
         else:
             return
         save()
@@ -92,7 +96,8 @@ def main():
             state["phase"] = "DONE"
         else:
             state["phase"] = "WAITING_HUMAN"
-            state.setdefault("error", f"worker exited {code}; inspect {directory / 'worker.stderr'}")
+            state.setdefault("error", state.get("transient_error") or f"worker exited {code}; inspect {directory / 'worker.stderr'}")
+        state.pop("transient_error", None)
         save()
 
     with (directory / "lock").open("a") as lock:
@@ -157,11 +162,14 @@ def main():
             result.unlink(missing_ok=True)
             state.update(phase="RUNNING", expected=thread, started=False, completed=False)
             state.pop("error", None)
+            state.pop("transient_error", None)
             save()
             if not args.foreground:
                 if os.fork():
                     return
                 os.setsid()
+                with open(os.devnull, "rb") as detached_input:
+                    os.dup2(detached_input.fileno(), 0)
                 os.dup2(errors.fileno(), 1)
                 os.dup2(errors.fileno(), 2)
             monitor = os.fork()
@@ -169,6 +177,8 @@ def main():
                 # The monitor owns the child and watches pause even after supervisor loss.
                 # Codex and its descendants never inherit the control lock.
                 os.setsid()
+                with open(os.devnull, "rb") as detached_input:
+                    os.dup2(detached_input.fileno(), 0)
                 os.dup2(errors.fileno(), 1)
                 os.dup2(errors.fileno(), 2)
                 try:
