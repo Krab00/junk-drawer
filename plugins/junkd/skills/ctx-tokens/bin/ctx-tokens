@@ -35,25 +35,34 @@ while [ "$#" -gt 0 ]; do
 done
 
 find_codex_transcript() {
-    local root pattern candidate first source
+    local root pattern candidate first source current_cwd current_git target_git same_project=0
     local thread="${CODEX_THREAD_ID:-}"
     local -a hits=()
+    current_cwd=$(pwd -P)
+    target_cwd=$(cd -- "$target_cwd" 2>/dev/null && pwd -P) || return 1
+    current_git=$(git -C "$current_cwd" rev-parse --show-toplevel 2>/dev/null)
+    target_git=$(git -C "$target_cwd" rev-parse --show-toplevel 2>/dev/null)
+    if [ -n "$current_git" ] || [ -n "$target_git" ]; then
+        [ "$current_git" = "$target_git" ] && same_project=1
+    elif [[ "$target_cwd" == "$current_cwd" || "$target_cwd" == "${current_cwd%/}/"* || "$current_cwd" == "${target_cwd%/}/"* ]]; then
+        same_project=1
+    fi
     root="${CODEX_HOME:-$HOME/.codex}/sessions"
     [ -d "$root" ] || return 1
     if [ -n "$thread" ]; then
         while IFS= read -r -d '' candidate; do
             first=$(head -n1 "$candidate" 2>/dev/null)
             if printf '%s' "$first" | jq -e --arg id "$thread" --arg cwd "$target_cwd" \
-                --arg explicit "$cwd_given" --arg pwd "$PWD" '
+                --arg explicit "$cwd_given" --arg same "$same_project" '
                 .type == "session_meta" and .payload.id == $id and
-                ($explicit == "0" or $cwd == $pwd or .payload.cwd == $cwd)
+                ($explicit == "0" or $same == "1" or .payload.cwd == $cwd)
             ' >/dev/null 2>&1; then
                 printf '%s\n' "$candidate"
                 return 0
             fi
         done < <(rg -l -0 --fixed-strings --glob '*.jsonl' -- "$thread" "$root" 2>/dev/null)
         # An explicit target in another project uses the normal cwd lookup.
-        [ "$cwd_given" = 1 ] && [ "$target_cwd" != "$PWD" ] || return 1
+        [ "$cwd_given" = 1 ] && [ "$same_project" = 0 ] || return 1
     fi
     pattern="\"cwd\":\"$target_cwd\""
     while IFS= read -r -d '' candidate; do

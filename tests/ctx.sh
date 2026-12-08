@@ -346,6 +346,15 @@ for p in '/ctx-limiter off' '/junkd:ctx-limiter' '$handoffs' '$ctx-limiter off' 
     blocked codex "codex lookalike '$p'"
 done
 
+hook_codex 'Use [$junkd:handoff](/skills/handoff/SKILL.md) checkpoint'
+passed "Codex skill picker escape"
+hook_codex '$junkd:handon ah-example'
+passed "Codex qualified skill escape"
+hook_codex '$junkd:ahandoffx'
+blocked codex "Codex qualified skill lookalike"
+jq -e '.stopReason | contains("$junkd:ctx-limit off")' <<<"$out" >/dev/null ||
+    fail "Codex block does not name qualified escape"
+
 # ---------------------------------------------------------------- ctx-tokens
 tok() { # <env/args...>: sets out, err, rc
     set +e
@@ -440,6 +449,24 @@ touch -t 202610190002 "$xhome/sessions/2026/10/19/rollout-2.jsonl"
 [ "$(cat "$tmp/pwd.out")" = "$CTX" ] || fail "ctx-tokens Codex default lookup chose a newer sibling"
 (
     cd "$proj"
+    mkdir -p "$proj/sub" "$proj/sibling"
+    git init -q "$proj"
+    ln -s "$proj" "$tmp/proj-link"
+    tok "${on_codex[@]}" "$tokens" --cwd .
+    [ "$out" = "$CTX" ] || fail "Codex relative cwd did not keep active thread: $out $err"
+    tok "${on_codex[@]}" "$tokens" --cwd "$tmp/proj-link/"
+    [ "$out" = "$CTX" ] || fail "Codex symlink cwd did not keep active thread: $out $err"
+    tok "${on_codex[@]}" "$tokens" --cwd ./sub
+    [ "$out" = "$CTX" ] || fail "Codex subdirectory lookup did not keep active thread: $out $err"
+    tok "${on_codex[@]}" CODEX_THREAD_ID=missing "$tokens" --cwd ./sub
+    [ "$rc" = 1 ] && [ "$err" = "no transcript" ] || fail "Codex missing thread from subdirectory: $out $err"
+    (
+        cd "$proj/sub"
+        tok "${on_codex[@]}" "$tokens" --cwd ../sibling
+        [ "$out" = "$CTX" ] || fail "Codex sibling cwd did not keep active thread: $out $err"
+        tok "${on_codex[@]}" CODEX_THREAD_ID=missing "$tokens" --cwd "$proj"
+        [ "$rc" = 1 ] && [ "$err" = "no transcript" ] || fail "Codex missing thread from subdirectory to root: $out $err"
+    )
     tok "${on_codex[@]}" CODEX_THREAD_ID=missing "$tokens" --cwd "$proj"
     [ "$rc" = 1 ] && [ "$err" = "no transcript" ] || fail "ctx-tokens Codex missing thread: rc $rc $out $err"
     tok "${on_codex[@]}" "$tokens" --transcript "$xhome/sessions/2026/10/19/rollout-2.jsonl"
@@ -454,6 +481,12 @@ sed -e "s|$proj|$other|" -e 's/thread-1/thread-3/' -e 's/150000/300000/' "$tmp/c
     cd "$proj"
     tok "${on_codex[@]}" "$tokens" --cwd "$other"
     [ "$out" = 300000 ] || fail "ctx-tokens Codex explicit other project: $out $err"
+    nested="$proj/nested"
+    git init -q "$nested"
+    sed -e "s|$proj|$nested|" -e 's/thread-1/thread-4/' -e 's/150000/400000/' "$tmp/codex.jsonl" > "$xhome/sessions/2026/10/19/rollout-4.jsonl"
+    tok "${on_codex[@]}" "$tokens" --cwd "$nested"
+    [ "$out" = 400000 ] || fail "Codex explicit nested project: $out $err"
+    rm "$xhome/sessions/2026/10/19/rollout-4.jsonl"
 )
 rm "$xhome/sessions/2026/10/19/rollout-2.jsonl" "$xhome/sessions/2026/10/19/rollout-3.jsonl"
 mkdir -p "$khome/sessions/p/session_1/agents/main"
