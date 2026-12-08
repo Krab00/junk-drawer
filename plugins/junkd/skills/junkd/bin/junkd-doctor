@@ -318,12 +318,14 @@ try:
             entries = receive(2)["data"]
         finally:
             process.kill()
-    if not entries or any(e["errors"] or e["warnings"] for e in entries):
+    if not entries:
         raise ValueError("incomplete inventory")
     hooks = [
         h for e in entries for h in e["hooks"]
         if h["source"] == "plugin" and (h["pluginId"] or "").startswith("junkd@")
     ]
+    if not hooks and any(e["errors"] or e["warnings"] for e in entries):
+        raise ValueError("incomplete inventory")
     statuses = {"managed", "trusted", "untrusted", "modified"}
     if any(h["trustStatus"] not in statuses or not isinstance(h["enabled"], bool) for h in hooks):
         raise ValueError("unsupported hook metadata")
