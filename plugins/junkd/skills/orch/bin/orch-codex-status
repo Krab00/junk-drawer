@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Read the Codex 0.174.0 thread graph and current Git worktree metadata."""
+from contextlib import closing, contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+
+def git(cwd, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(cwd), *args], stderr=subprocess.DEVNULL
+    ).decode()
+
+
+SNAPSHOT_ATTEMPTS = 3
+
+
+def fingerprint(path):
+    try:
+        st = path.stat()
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def local_snapshot(db):
+    # Even a read-only SQLite connection can create or update source WAL/SHM
+    # sidecars. Copy the database and WAL into a private scratch directory;
+    # SQLite reconstructs the WAL index there. Reject a copy overlapping a
+    # commit, checkpoint or WAL rotation and retry against the newer files.
+    wal = db.with_name(db.name + "-wal")
+    journal = db.with_name(db.name + "-journal")
+    sources = (db, wal)
+    with tempfile.TemporaryDirectory(prefix="orch-codex-") as directory:
+        for _ in range(SNAPSHOT_ATTEMPTS):
+            before = [fingerprint(path) for path in sources]
+            # In rollback-journal mode, a writer may spill uncommitted pages
+            # into the main file and then pause, leaving stable fingerprints.
+            if fingerprint(journal) is not None:
+                raise OSError("Codex rollback journal is present")
+            if before[0] is None:
+                raise FileNotFoundError(db)
+            try:
+                for path, state in zip(sources, before):
+                    target = Path(directory) / path.name
+                    if state is None:
+                        if target.exists():
+                            target.unlink()
+                    else:
+                        shutil.copyfile(path, target)
+            except FileNotFoundError:
+                continue
+            if before == [fingerprint(path) for path in sources] and fingerprint(journal) is None:
+                yield Path(directory) / db.name
+                return
+        raise OSError("Codex state changed during snapshot")
+
+
+def agents(session):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session):
+        return []
+
+    # Git's registered worktrees identify the project even from a linked checkout
+    # outside the root. A nested unrelated repository is not one of these.
+    worktrees = {}
+    for entry in git(".", "worktree", "list", "--porcelain", "-z").split("\0\0"):
+        fields = entry.split("\0")
+        if fields[0].startswith("worktree "):
+            path = Path(fields[0][9:]).resolve()
+            branch = next((v[18:] for v in fields if v.startswith("branch refs/heads/")), None)
+            worktrees[path] = branch or "(detached)"
+
+    def worktree(cwd, closed=False):
+        path = Path(cwd)
+        if not path.is_absolute():
+            return None
+        path = path.resolve()
+        if path in worktrees and not path.is_dir():
+            return path
+        # A removed orch checkout is deregistered by Git. Its direct
+        # .worktrees/<id> location is reserved for orch-owned checkouts.
+        # Only retain closed edges; do not infer ownership of arbitrary
+        # missing descendants or paths under a foreign checkout.
+        if closed and not path.exists() and path.parent.name == ".worktrees":
+            owner = path.parent.parent
+            if owner in worktrees and path.parent.is_dir():
+                try:
+                    top = Path(git(path.parent, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
+                except (OSError, subprocess.CalledProcessError):
+                    return None
+                if top == owner:
+                    return path
+        try:
+            top = Path(git(path, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+        return top if top in worktrees else None
+
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    db = (home / "state_5.sqlite").resolve()
+    with local_snapshot(db) as copy, closing(
+        sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)
+    ) as conn:
+        conn.execute("BEGIN")
+        parent = conn.execute("SELECT cwd FROM threads WHERE id = ?", (session,)).fetchone()
+        if not parent or not worktree(parent[0]):
+            return []
+        pending = [session]
+        seen = {session}
+        result = []
+        while pending:
+            rows = conn.execute("""
+                SELECT t.id, t.cwd, t.agent_nickname, t.agent_role, t.model, e.status
+                FROM thread_spawn_edges e JOIN threads t ON t.id = e.child_thread_id
+                WHERE e.parent_thread_id = ?
+                ORDER BY t.id
+            """, (pending.pop(),))
+            for thread, cwd, nickname, role, model, status in rows:
+                if thread in seen:
+                    continue
+                seen.add(thread)
+                path = worktree(cwd, closed=status == "closed")
+                if path is None:
+                    continue
+                pending.append(thread)
+                result.append({
+                    "name": f"{nickname} ({thread})" if nickname else thread,
+                    "role": role or "subagent",
+                    "model": model or "—",
+                    "status": status if status in ("open", "closed") else "unknown",
+                    "worktree": str(path),
+                    "branch": worktrees.get(path, "—"),
+                    "worktreeState": "present" if path.is_dir() else "missing",
+                })
+        return result
+
+
+try:
+    print(json.dumps(agents(sys.argv[1])))
+except (OSError, sqlite3.Error, subprocess.CalledProcessError, ValueError, TypeError):
+    print("[]")

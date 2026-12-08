@@ -265,7 +265,7 @@ function norm(O){
   return O}
 /* an event's or an activity's time: "HH:MM" as written, or epoch ms */
 function hmT(v){return typeof v==="number"?fmtTD(v/60000):v==null?"—":String(v)}
-var GL={running:"● running",waiting:"◐ waiting",done:"○ done",dead:"✖ dead",queued:"◌ queued"};
+var GL={running:"● running",waiting:"◐ waiting",done:"○ done",dead:"✖ dead",queued:"◌ queued",open:"edge open",closed:"edge closed",unknown:"edge unknown"};
 var KC={implement:"accent",verify:"blue",fix:"yellow",done:"green"};
 
 /* static header skeleton */
@@ -400,6 +400,7 @@ function renderDetail(){
   kv(info,"role",a.role);kv(info,"model",a.model);kv(info,"context",a.ctx);
   kv(info,"task · round",(a.task||"—")+(a.round?" · r"+a.round:""));
   kv(info,"worktree",a.worktree||"—");kv(info,"branch",a.branch||"—");
+  if(a.worktreeState)kv(info,"worktree state",a.worktreeState);
   kv(info,"last tool call",agoN(a.lastCallSec));kv(info,"last step",a.lastStep||"—");
   var evs=(a.events||[]).slice().sort(function(x,y){return tm(y.t)-tm(x.t)}),ul=document.getElementById("aev");
   clear(ul);document.getElementById("evn").textContent=evs.length?"· "+evs.length:"";
@@ -413,7 +414,7 @@ function agentCard(a){
   var r=el("div","row");r.appendChild(el("span",null,"last tool call"));r.appendChild(el("span",null,agoN(a.lastCallSec)));c.appendChild(r);
   r=el("div","row");r.appendChild(el("span",null,"last step"));var ls=el("span",null,a.lastStep||"—");ls.title=ls.textContent;r.appendChild(ls);c.appendChild(r);
   r=el("div","row");r.appendChild(el("span",null,"context"));r.appendChild(el("span",null,a.ctx));c.appendChild(r);
-  var w=el("div","wt",a.worktree);w.title=a.worktree;c.appendChild(w);
+  var w=el("div","wt",(a.worktree||"")+(a.worktreeState?" · "+a.worktreeState:""));w.title=w.textContent;c.appendChild(w);
   if(a.deadNote)c.appendChild(el("div","deadnote",a.deadNote));
   if(a.status==="dead")c.appendChild(el("div","deadnote","SendMessage resumes it from its transcript"));
   activator(c,function(){openAgent(a.name,c)});
@@ -428,7 +429,7 @@ function tickAge(){var O=window.ORCH;mAge.textContent="updated "+Math.max(0,Math
 setInterval(tickAge,1000);
 
 function render(){
-  var O=norm(window.ORCH),nRun=0,nDead=0;
+  var O=norm(window.ORCH),nRun=0,nDead=0,isCodex=O.agentStatusSource==="codex";
   O.agents.forEach(function(a){if(a.status==="running")nRun++;if(a.status==="dead")nDead++});
 
   /* header */
@@ -438,8 +439,10 @@ function render(){
     if(typeof u[1]!=="number")return;
     var p=el("span","pill u",u[0]+" "+u[1]+"%");p.style.setProperty("--c",ucol(u[1]));pills.appendChild(p)});
   wdp.textContent="watchdog: "+(O.watchdog.on==null?"—":(O.watchdog.on?"on":"off")+(O.watchdog.minutes!=null?" · "+O.watchdog.minutes+" min":""));
-  clear(ab);ab.appendChild(document.createTextNode("agents · "+nRun+" running · "));
-  ab.appendChild(el("span",nDead>0?"red":null,nDead+" dead"));
+  clear(ab);
+  if(isCodex)ab.textContent="agents · "+O.agents.length+" spawn edges";
+  else{ab.appendChild(document.createTextNode("agents · "+nRun+" running · "));
+    ab.appendChild(el("span",nDead>0?"red":null,nDead+" dead"))}
 
   /* gantt */
   NOW=tm(O.window.end);var START=tm(O.window.start);
@@ -612,9 +615,11 @@ function render(){
   updateVp();
 
   /* agents overlay */
-  document.getElementById("otitle").textContent="Agents · "+nRun+" running · "+nDead+" dead";
+  document.getElementById("otitle").textContent=isCodex?"Agents · Codex spawn edges":"Agents · "+nRun+" running · "+nDead+" dead";
   clear(ag);
-  [["running",["running","waiting"]],["dead",["dead"]],["done",["done"]],["idle / queued",["queued"]]].forEach(function(cd){
+  var groups=[["running",["running","waiting"]],["dead",["dead"]],["done",["done"]],["idle / queued",["queued"]]];
+  if(isCodex)groups=[["edge open",["open"]],["edge closed",["closed"]],["edge unknown",["unknown"]]];
+  groups.forEach(function(cd){
     var as=O.agents.filter(function(a){return cd[1].indexOf(a.status)>=0});
     var col=el("div","col");
     var hh=el("h3");hh.appendChild(el("span",null,cd[0]));hh.appendChild(el("em",null,String(as.length)));col.appendChild(hh);
