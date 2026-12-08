@@ -17,7 +17,7 @@ In Claude Code the junkd hooks module opens or closes the pane on this command b
 
 ## Codex CLI
 
-Use `./bin/junkd-cfg --codex list`, `get <key>`, `set <key>=<value>` or `reset [<key>... | --all]` to manage settings under `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`. With no arguments, show the EGM settings; `$junkd set egm_enabled=true` opts in to automatic EGM drafting before the orch criteria freeze (default false). Explicit `$task-draft` works in either state. For `$junkd doctor`, run `./bin/junkd-doctor --codex` and relay the inventory results, including unknown when the host inventory is unavailable. The Codex CLI has no junkd pane or web panel.
+Use `./bin/junkd-cfg --codex list`, `get <key>`, `set <key>=<value>` or `reset [<key>... | --all]` to manage settings under `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`. With no arguments, show the EGM settings; `$junkd set egm_enabled=true` opts in to automatic EGM drafting before the orch criteria freeze (default false). Explicit `$task-draft` works in either state. For `$junkd doctor`, run `./bin/junkd-doctor --codex` and relay the inventory results, including unknown when the host inventory is unavailable. The inventory comes from read-only app-server `hooks/list`; it shows listed registration, enabled counts and trust status, which cannot establish successful execution. The Codex CLI has no junkd pane or web panel, and Desktop parity is unverified.
 
 ## Antigravity CLI (Duet UI)
 
