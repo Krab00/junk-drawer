@@ -26,7 +26,12 @@ if args.weekly_limit:
 
 path = (Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml").resolve()
 original = path.read_bytes() if path.exists() else b""
-config = tomllib.loads(original.decode())
+try:
+    config = tomllib.loads(original.decode())
+except (UnicodeDecodeError, tomllib.TOMLDecodeError) as err:
+    parser.exit(1, f"Invalid config.toml: {err}\n")
+if not isinstance(config.get("tui", {}), dict):
+    parser.exit(1, "config.toml tui must be a table.\n")
 if "status_line" in config.get("tui", {}):
     print("Existing tui.status_line preserved.")
     raise SystemExit()
@@ -38,13 +43,14 @@ setting = ("status_line = " + json.dumps(items) + "\n").encode()
 # Try additions without rewriting the original text. Parsing each candidate
 # proves that the only semantic change is the requested setting.
 def candidates():
-    yield b"tui." + setting + original
     yield original + b"\n[tui]\n" + setting
     offset = 0
     for line in original.splitlines(keepends=True):
         offset += len(line)
         if line.lstrip().startswith(b"["):
             yield original[:offset] + b"\n" + setting + original[offset:]
+
+    yield b"tui." + setting + original
 
 for updated in candidates():
     try:
