@@ -40,6 +40,8 @@ Read `./commands/orch.md` from this skill directory completely before acting. Tr
 
 ## Codex delegation rules
 
+- Optional delegation guard: `$junkd set orch_guard=always` opts in to native Codex hooks. Once trusted in Codex, an explicit `$orch` or `$junkd:orch` prompt activates the guard for that turn. It blocks root source patches and recognized direct implementation/test commands, permits `.orch` bookkeeping and child work, and becomes inactive on the next ordinary user prompt. After answering a criteria-freeze or task-draft question, prefix the reply with `$junkd:orch` to activate the guard for that reply. `$junkd set orch_guard=off` disables it immediately. This is a workflow restriction with limited shell command recognition.
+
 - Resolve the EGM setting via the installed task-draft skill's `bin/task-draft-state settings --host codex` (resolve that skill directory from the available skills) before processing free text. With `enabled=true`, follow §1b by reading and following the sibling task-draft skill with the chosen ID and input file before criteria freeze. With `enabled=false`, use the interactive freeze ladder. Explicit `$task-draft` is available in both states.
 
 - Spawn independent task implementers in parallel only when their expected files do not overlap.
