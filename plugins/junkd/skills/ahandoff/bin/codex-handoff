@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Codex interactive hooks and explicit, project-scoped Markdown checkpoints."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import uuid
+
+
+skills = Path(__file__).resolve().parents[2]
+data = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "junk-drawer"
+store = data / "codex-handoff.sqlite3"
+
+
+def hook_request(event, project, thread):
+    config = subprocess.check_output(
+        [skills / "junkd/bin/junkd-cfg", "--data-dir", data, "list", "--json"], text=True
+    )
+    settings = json.loads(config)
+    if not settings["handoff_enabled"]:
+        return
+    message = "Save a durable checkpoint with the `$junkd:handoff checkpoint` skill in this project."
+    if event == "PreCompact":
+        print(json.dumps({"systemMessage": message}))
+        return
+    threshold = settings["handoff_threshold"]
+    threshold *= 10000 if threshold <= 100 else 1000
+    used = subprocess.run(
+        [skills / "ctx-tokens/bin/ctx-tokens", "--codex", "--raw"], cwd=project,
+        env={**os.environ, "CODEX_THREAD_ID": thread}, capture_output=True, text=True,
+    )
+    if used.returncode == 0 and int(used.stdout) >= threshold:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": event, "additionalContext": message,
+        }}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["hook", "arm", "disarm", "status", "save", "load"])
+    parser.add_argument("id", nargs="?")
+    args = parser.parse_args()
+    action = args.command
+    if bool(args.id) != (action == "load"):
+        parser.error("load requires an explicit checkpoint id")
+    thread = os.environ.get("CODEX_THREAD_ID")
+    project = str(Path.cwd())
+    if action == "hook":
+        payload = json.load(sys.stdin)
+        event = payload.get("hook_event_name")
+        if event not in ("UserPromptSubmit", "PreCompact") or any(
+            payload.get(field) for field in ("agent_id", "agent_type")
+        ):
+            return
+        thread = payload.get("session_id")
+        cwd = payload.get("cwd")
+        if not isinstance(thread, str) or not thread or not cwd or not Path(cwd).is_absolute():
+            return
+        project = str(Path(cwd).resolve())
+        if not store.is_file():
+            return
+    if not thread:
+        parser.error("current Codex thread identity is unavailable")
+    if action in ("disarm", "status") and not store.exists():
+        print("disarmed")
+        return
+    os.umask(0o077)
+    data.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(store) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS armed (project, thread, PRIMARY KEY(project, thread))")
+        key = (project, thread)
+        if action in ("hook", "status"):
+            armed = db.execute("SELECT 1 FROM armed WHERE project=? AND thread=?", key).fetchone()
+            if action == "status":
+                print("armed" if armed else "disarmed")
+            elif armed:
+                hook_request(event, project, thread)
+        elif action == "arm":
+            db.execute("INSERT OR IGNORE INTO armed VALUES (?,?)", key)
+            print("armed")
+        elif action == "disarm":
+            db.execute("DELETE FROM armed WHERE project=? AND thread=?", key)
+            print("disarmed")
+        else:
+            db.execute("CREATE TABLE IF NOT EXISTS checkpoint (id TEXT PRIMARY KEY, project, source, markdown)")
+            db.execute("CREATE TABLE IF NOT EXISTS receipt (id, recipient, PRIMARY KEY(id, recipient))")
+            if action == "save":
+                markdown = sys.stdin.read()
+                if not markdown.strip():
+                    parser.error("checkpoint Markdown is empty")
+                checkpoint = "ah-" + uuid.uuid4().hex
+                db.execute("INSERT INTO checkpoint VALUES (?,?,?,?)", (checkpoint, project, thread, markdown))
+                db.commit()
+                print(checkpoint)
+            else:
+                row = db.execute("SELECT markdown FROM checkpoint WHERE id=? AND project=? AND source!=?",
+                                 (args.id, project, thread)).fetchone()
+                if row is None:
+                    sys.exit("no selected checkpoint for this project and receiving thread")
+                claim = db.execute("INSERT OR IGNORE INTO receipt VALUES (?,?)", (args.id, thread))
+                if not claim.rowcount:
+                    sys.exit("checkpoint already loaded in this thread")
+                # Commit the receipt only after the buffered Markdown reaches stdout.
+                print(row[0], end="", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as err:
+        sys.exit(str(err))

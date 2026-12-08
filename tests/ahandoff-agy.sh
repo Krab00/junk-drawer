@@ -68,7 +68,7 @@ rg -q '^## Antigravity CLI$' "$skill_md" || fail "SKILL.md missing '## Antigravi
 for h in 'Claude Code' 'Codex' 'Kimi Code' 'OpenCode' 'Antigravity CLI'; do
     rg -qF "$h" "$skill_md" || fail "SKILL.md does not name $h"
 done
-other_ln=$(rg -n -m1 '^- Codex, Kimi Code, OpenCode or any other host' "$skill_md" | cut -d: -f1)
+other_ln=$(rg -n -m1 '^- Kimi Code, OpenCode or any other host' "$skill_md" | cut -d: -f1)
 claude_ln=$(rg -n -m1 '^- Claude Code' "$skill_md" | cut -d: -f1)
 [ -n "$other_ln" ] && [ -n "$claude_ln" ] && [ "$other_ln" -lt "$claude_ln" ] ||
     fail "SKILL.md does not place the non-Claude bullet before the Claude Code bullet"
