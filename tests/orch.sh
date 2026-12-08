@@ -1278,7 +1278,7 @@ printf '{"orch_auto_merge":true}' > "$tmp/agyapp/junk-drawer/settings.json"
     fail "settings on agy: the store under ANTIGRAVITY_APP_DATA_DIR not read"
 # agy found by host-lib (no runtime variable, an Antigravity session variable) reads the store too
 printf '{"orch_auto_merge":true}' > "$agyst/settings.json"
-[ "$(cd "$tmp" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT -u CLAUDE_CONFIG_DIR -u JD_HOST -u JUNK_DRAWER_RUNTIME ANTIGRAVITY_AGENT=1 JD_DATA="$agyst" "$bin/orch-state" settings | rg '^auto_merge=')" = auto_merge=true ] ||
+[ "$(cd "$tmp" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT -u CLAUDE_CONFIG_DIR -u CODEX_THREAD_ID -u KIMI_PLUGIN_ROOT -u JD_HOST -u JUNK_DRAWER_RUNTIME ANTIGRAVITY_AGENT=1 JD_DATA="$agyst" "$bin/orch-state" settings | rg '^auto_merge=')" = auto_merge=true ] ||
     fail "settings: agy found by host-lib does not read the store"
 # not agy: the store is never read (Claude Code by runtime, by CLAUDECODE, by JD_HOST, and Codex), settings.json is
 printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{}}}}' > "$settings_json"
