@@ -66,10 +66,20 @@ cat > "$tmp/claude.jsonl" <<'JSONL'
 {"type":"assistant","message":{"usage":{"input_tokens":50000,"cache_creation_input_tokens":50000,"cache_read_input_tokens":50000,"output_tokens":20}}}
 JSONL
 cat > "$tmp/codex.jsonl" <<JSONL
-{"type":"session_meta","payload":{"cwd":"$tmp/proj","thread_source":"user"}}
+{"type":"session_meta","payload":{"id":"thread-1","cwd":"$tmp/proj","thread_source":"user"}}
 {"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1200,"output_tokens":3},"model_context_window":258000}}}
 {"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":150000,"output_tokens":30},"model_context_window":258000}}}
+{"type":"event_msg","payload":{"type":"token_count","info":null}}
 JSONL
+{
+    head -n1 "$tmp/codex.jsonl"
+    printf '%s\n' '{"type":"assistant","message":{"usage":{"input_tokens":150000}}}'
+    tail -n1 "$tmp/codex.jsonl"
+} > "$tmp/codex-nousage.jsonl"
+{
+    cat "$tmp/codex.jsonl"
+    printf '%s\n' '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":0}}}}'
+} > "$tmp/codex-zero.jsonl"
 cat > "$tmp/kimi.jsonl" <<'JSONL'
 {"type":"metadata","protocol_version":"1"}
 {"type":"context.append_loop_event","event":{"type":"step.end","usage":{"inputOther":1,"inputCacheRead":2,"inputCacheCreation":3,"output":4}}}
@@ -336,6 +346,15 @@ for p in '/ctx-limiter off' '/junkd:ctx-limiter' '$handoffs' '$ctx-limiter off' 
     blocked codex "codex lookalike '$p'"
 done
 
+hook_codex 'Use [$junkd:handoff](/skills/handoff/SKILL.md) checkpoint'
+passed "Codex skill picker escape"
+hook_codex '$junkd:handon ah-example'
+passed "Codex qualified skill escape"
+hook_codex '$junkd:ahandoffx'
+blocked codex "Codex qualified skill lookalike"
+jq -e '.stopReason | contains("$junkd:ctx-limit off")' <<<"$out" >/dev/null ||
+    fail "Codex block does not name qualified escape"
+
 # ---------------------------------------------------------------- ctx-tokens
 tok() { # <env/args...>: sets out, err, rc
     set +e
@@ -359,6 +378,21 @@ tok "$tokens" "$tmp/codex.jsonl"
 [ "$out" = $CTX ] || fail "ctx-tokens <codex file>: $out"
 tok "$tokens" --codex -h "$tmp/codex.jsonl"
 [ "$out" = "ctx 150k ($CTX) | remaining 108k (108000) | window 258000 | out 30" ] || fail "ctx-tokens -h codex: $out"
+tok "$tokens" --codex "$tmp/codex-nousage.jsonl"
+[ "$rc" = 1 ] && [ "$err" = "no supported usage record in transcript" ] || fail "ctx-tokens Codex no usage: rc $rc $out $err"
+tok "$tokens" --codex "$tmp/codex-zero.jsonl"
+[ "$rc" = 0 ] && [ "$out" = 0 ] || fail "ctx-tokens Codex measured zero: rc $rc $out $err"
+reset
+cli codex 100k
+# The hook accepts numeric thresholds, including a fixture-only threshold of 0,
+# making a missing count distinguishable from a measured zero.
+printf '0\n' > "$xdir/ctx-limit-threshold"
+hook_codex continue "$tmp/codex-nousage.jsonl"
+passed "Codex with no usable token_count"
+hook_codex continue "$tmp/codex-zero.jsonl"
+blocked codex "Codex measured zero at threshold"
+jq -e '.stopReason | contains("0 >= 0 tokens")' <<<"$out" >/dev/null ||
+    fail "Codex zero measured incorrectly: $out"
 tok "$tokens" --kimi "$tmp/kimi.jsonl"
 [ "$out" = $CTX ] || fail "ctx-tokens --kimi: $out"
 tok "$tokens" "$tmp/kimi.jsonl"
@@ -405,6 +439,56 @@ tok "${on_codex[@]}" "$tokens" --cwd "$proj"
 [ "$out" = $CTX ] || fail "ctx-tokens on Codex: rc $rc $out $err"
 tok "${on_codex[@]}" "$tokens" --cwd "$tmp/elsewhere"
 [ "$rc" = 1 ] || fail "ctx-tokens on Codex found a transcript of another cwd: $out"
+# A newer user thread shares the active session's cwd.
+sed -e 's/thread-1/thread-2/' -e 's/150000/200000/' "$tmp/codex.jsonl" > "$xhome/sessions/2026/10/19/rollout-2.jsonl"
+touch -t 202610190001 "$xhome/sessions/2026/10/19/rollout-1.jsonl"
+touch -t 202610190002 "$xhome/sessions/2026/10/19/rollout-2.jsonl"
+(cd "$proj" && "${noh[@]}" "${on_codex[@]}" "$tokens" --cwd "$proj" > "$tmp/pwd.out")
+[ "$(cat "$tmp/pwd.out")" = "$CTX" ] || fail "ctx-tokens Codex chose a newer sibling"
+(cd "$proj" && "${noh[@]}" "${on_codex[@]}" "$tokens" > "$tmp/pwd.out")
+[ "$(cat "$tmp/pwd.out")" = "$CTX" ] || fail "ctx-tokens Codex default lookup chose a newer sibling"
+(
+    cd "$proj"
+    mkdir -p "$proj/sub" "$proj/sibling"
+    git init -q "$proj"
+    ln -s "$proj" "$tmp/proj-link"
+    tok "${on_codex[@]}" "$tokens" --cwd .
+    [ "$out" = "$CTX" ] || fail "Codex relative cwd did not keep active thread: $out $err"
+    tok "${on_codex[@]}" "$tokens" --cwd "$tmp/proj-link/"
+    [ "$out" = "$CTX" ] || fail "Codex symlink cwd did not keep active thread: $out $err"
+    tok "${on_codex[@]}" "$tokens" --cwd ./sub
+    [ "$out" = "$CTX" ] || fail "Codex subdirectory lookup did not keep active thread: $out $err"
+    tok "${on_codex[@]}" CODEX_THREAD_ID=missing "$tokens" --cwd ./sub
+    [ "$rc" = 1 ] && [ "$err" = "no transcript" ] || fail "Codex missing thread from subdirectory: $out $err"
+    (
+        cd "$proj/sub"
+        tok "${on_codex[@]}" "$tokens" --cwd ../sibling
+        [ "$out" = "$CTX" ] || fail "Codex sibling cwd did not keep active thread: $out $err"
+        tok "${on_codex[@]}" CODEX_THREAD_ID=missing "$tokens" --cwd "$proj"
+        [ "$rc" = 1 ] && [ "$err" = "no transcript" ] || fail "Codex missing thread from subdirectory to root: $out $err"
+    )
+    tok "${on_codex[@]}" CODEX_THREAD_ID=missing "$tokens" --cwd "$proj"
+    [ "$rc" = 1 ] && [ "$err" = "no transcript" ] || fail "ctx-tokens Codex missing thread: rc $rc $out $err"
+    tok "${on_codex[@]}" "$tokens" --transcript "$xhome/sessions/2026/10/19/rollout-2.jsonl"
+    [ "$out" = 200000 ] || fail "ctx-tokens Codex explicit transcript did not win: $out"
+)
+tok CODEX_HOME="$xhome" "$tokens" --codex --cwd "$proj"
+[ "$out" = 200000 ] || fail "ctx-tokens Codex cwd fallback did not choose newer parent: $out"
+other="$tmp/other"
+mkdir -p "$other"
+sed -e "s|$proj|$other|" -e 's/thread-1/thread-3/' -e 's/150000/300000/' "$tmp/codex.jsonl" > "$xhome/sessions/2026/10/19/rollout-3.jsonl"
+(
+    cd "$proj"
+    tok "${on_codex[@]}" "$tokens" --cwd "$other"
+    [ "$out" = 300000 ] || fail "ctx-tokens Codex explicit other project: $out $err"
+    nested="$proj/nested"
+    git init -q "$nested"
+    sed -e "s|$proj|$nested|" -e 's/thread-1/thread-4/' -e 's/150000/400000/' "$tmp/codex.jsonl" > "$xhome/sessions/2026/10/19/rollout-4.jsonl"
+    tok "${on_codex[@]}" "$tokens" --cwd "$nested"
+    [ "$out" = 400000 ] || fail "Codex explicit nested project: $out $err"
+    rm "$xhome/sessions/2026/10/19/rollout-4.jsonl"
+)
+rm "$xhome/sessions/2026/10/19/rollout-2.jsonl" "$xhome/sessions/2026/10/19/rollout-3.jsonl"
 mkdir -p "$khome/sessions/p/session_1/agents/main"
 jq -cn --arg d "$proj" '{workDir: $d}' > "$khome/sessions/p/session_1/state.json"
 cp "$tmp/kimi.jsonl" "$khome/sessions/p/session_1/agents/main/wire.jsonl"

@@ -35,10 +35,35 @@ while [ "$#" -gt 0 ]; do
 done
 
 find_codex_transcript() {
-    local root pattern candidate first
+    local root pattern candidate first source current_cwd current_git target_git same_project=0
+    local thread="${CODEX_THREAD_ID:-}"
     local -a hits=()
+    current_cwd=$(pwd -P)
+    target_cwd=$(cd -- "$target_cwd" 2>/dev/null && pwd -P) || return 1
+    current_git=$(git -C "$current_cwd" rev-parse --show-toplevel 2>/dev/null)
+    target_git=$(git -C "$target_cwd" rev-parse --show-toplevel 2>/dev/null)
+    if [ -n "$current_git" ] || [ -n "$target_git" ]; then
+        [ "$current_git" = "$target_git" ] && same_project=1
+    elif [[ "$target_cwd" == "$current_cwd" || "$target_cwd" == "${current_cwd%/}/"* || "$current_cwd" == "${target_cwd%/}/"* ]]; then
+        same_project=1
+    fi
     root="${CODEX_HOME:-$HOME/.codex}/sessions"
     [ -d "$root" ] || return 1
+    if [ -n "$thread" ]; then
+        while IFS= read -r -d '' candidate; do
+            first=$(head -n1 "$candidate" 2>/dev/null)
+            if printf '%s' "$first" | jq -e --arg id "$thread" --arg cwd "$target_cwd" \
+                --arg explicit "$cwd_given" --arg same "$same_project" '
+                .type == "session_meta" and .payload.id == $id and
+                ($explicit == "0" or $same == "1" or .payload.cwd == $cwd)
+            ' >/dev/null 2>&1; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done < <(rg -l -0 --fixed-strings --glob '*.jsonl' -- "$thread" "$root" 2>/dev/null)
+        # An explicit target in another project uses the normal cwd lookup.
+        [ "$cwd_given" = 1 ] && [ "$same_project" = 0 ] || return 1
+    fi
     pattern="\"cwd\":\"$target_cwd\""
     while IFS= read -r -d '' candidate; do
         hits+=("$candidate")
@@ -179,11 +204,13 @@ fi
 ctx= out=0 window=0
 if [ "$runtime" = codex ]; then
     IFS=$'\t' read -r ctx out window < <(jq -rs '
-        [ .[] | select(.type == "event_msg" and .payload.type == "token_count") ][-1]
-        | [(.payload.info.last_token_usage.input_tokens // 0),
-           (.payload.info.last_token_usage.output_tokens // 0),
-           (.payload.info.model_context_window // 0)]
-        | @tsv
+        [ .[] | select(.type == "event_msg" and .payload.type == "token_count" and
+            (.payload.info.last_token_usage.input_tokens | tostring | test("^[0-9]+$"))) ][-1]
+        | if . == null then empty
+          else [(.payload.info.last_token_usage.input_tokens),
+                (.payload.info.last_token_usage.output_tokens // 0),
+                (.payload.info.model_context_window // 0)] | @tsv
+          end
     ' "$file" 2>/dev/null)
 elif [ "$runtime" = kimi ]; then
     # wire.jsonl: step.end loop events carry usage{inputOther,inputCacheRead,inputCacheCreation,output}.
