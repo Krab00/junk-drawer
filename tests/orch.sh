@@ -1624,7 +1624,6 @@ lcfg $'worktree_links: [".venv", mobile/node_modules]  # note\n'
 (cd "$lk" && "$bin/orch-worktree" remove L-2 >/dev/null) && [ -d "$lk/mobile/node_modules/m" ] && [ -d "$lk/.venv/v" ] ||
     fail "worktree_links: remove followed a link into the main checkout"
 
-echo "orch tests passed"
 
 # Codex guard: replay the public hook contract through the manifest command, with isolated settings.
 (
@@ -1649,6 +1648,10 @@ echo "orch tests passed"
     assert_allow PreToolUse "$patch" "Codex guard enabled by default"
     "$cfg" --codex set orch_guard=always >/dev/null
     assert_allow PreToolUse "$patch" "Codex ordinary root blocked"
+    assert_allow UserPromptSubmit '{"prompt":"Use $orch to process the next eligible task with subagents."}' "Codex menu prompt blocked"
+    hook_event PreToolUse "$(jq -c '. + {agent_id:null,agent_type:""}' <<< "$patch")" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null
+    assert_allow UserPromptSubmit '{"prompt":"Use [$junkd:orch](plugin://junkd) to process the next eligible task."}' "Codex linked menu prompt blocked"
+    hook_event PreToolUse "$patch" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null
     assert_allow UserPromptSubmit "$prompt" "Codex explicit orch prompt blocked"
     hook_event PreToolUse "$patch" | jq -e '.hookSpecificOutput | .hookEventName == "PreToolUse" and .permissionDecision == "deny" and (.permissionDecisionReason | contains("delegate implementation"))' >/dev/null
     assert_allow PreToolUse '{"tool_name":"Bash","tool_input":{"command":"cat hello.txt"}}' "Codex root read blocked"
@@ -1668,3 +1671,5 @@ echo "orch tests passed"
 if command -v codex >/dev/null && [ "$(codex --version)" = "codex-cli 0.174.0" ]; then
     python3 "$root/tests/orch-codex-native.py"
 fi
+
+echo "orch tests passed"

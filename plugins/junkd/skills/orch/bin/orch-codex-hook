@@ -21,7 +21,7 @@ def enabled():
 
 
 def orch_prompt(prompt):
-    return re.match(r"\s*(?:\$(?:junkd:)?orch(?=\s|$)|\[\$(?:junkd:)?orch\]\()", prompt)
+    return re.match(r"\s*(?:Use\s+)?(?:\$(?:junkd:)?orch(?=\s|$)|\[\$(?:junkd:)?orch\]\()", prompt)
 
 
 def implementation(event):
@@ -50,7 +50,7 @@ def implementation(event):
 
 def main():
     event = json.load(sys.stdin)
-    if "agent_id" in event or "agent_type" in event or not enabled():
+    if event.get("agent_id") or event.get("agent_type") or not enabled():
         return
     session, turn = event.get("session_id", ""), event.get("turn_id", "")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", session) or not turn:

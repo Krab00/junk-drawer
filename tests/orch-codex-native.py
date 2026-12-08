@@ -12,9 +12,12 @@ class Model(BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         n = len(self.server.requests)
-        if n % 2:
+        if n % 3 == 1:
             item = {"type": "function_call", "call_id": "hello-edit", "name": "exec_command",
                     "arguments": json.dumps({"cmd": "sed -i.bak s/hello/goodbye/ hello.txt"})}
+        elif n % 3 == 2:
+            item = {"type": "custom_tool_call", "call_id": "hello-patch", "name": "apply_patch",
+                    "input": "*** Begin Patch\n*** Add File: greeting.txt\n+hello world\n*** End Patch"}
         else:
             item = {"type": "message", "role": "assistant", "id": "done",
                     "content": [{"type": "output_text", "text": "Done"}]}
@@ -78,7 +81,7 @@ def check(base, model):
     # The fixed offline fixture performs a single hello-world edit. CI may have no functional OS sandbox.
     config.write_text(
         'approval_policy="never"\nsandbox_mode="danger-full-access"\n'
-        'model_provider="fixture"\nmodel="gpt-5.3-codex"\n'
+        'model_provider="fixture"\nmodel="gpt-5.5"\n'
         '[model_providers.fixture]\nname="offline"\n'
         f'base_url="http://127.0.0.1:{model.server_port}/v1"\n'
         'wire_api="responses"\nrequest_max_retries=0\nstream_max_retries=0\n'
@@ -94,16 +97,23 @@ def check(base, model):
         review(project, env, trusted)
         path = project / "hello.txt"
         path.write_text("hello world\n")
+        greeting = project / "greeting.txt"
+        greeting.unlink(missing_ok=True)
         before = config.read_bytes()
         subprocess.run(["codex", "exec", "--skip-git-repo-check", "--json", "$junkd:orch say hello"],
                        cwd=project, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True, timeout=30)
+        [patch_output] = [item for item in model.requests[-1]["input"]
+                          if item.get("type") == "custom_tool_call_output" and item.get("call_id") == "hello-patch"]
         [output] = [item for item in model.requests[-1]["input"]
                     if item.get("type") == "function_call_output" and item.get("call_id") == "hello-edit"]
         if trusted:
             assert "Command blocked by PreToolUse hook: orch: delegate implementation" in output["output"]
             assert path.read_text() == "hello world\n"
+            assert "Command blocked by PreToolUse hook: orch: delegate implementation" in patch_output["output"]
+            assert not greeting.exists()
         else:
             assert path.read_text() == "goodbye world\n"
+            assert greeting.read_text() == "hello world\n"
         assert config.read_bytes() == before
 
 
