@@ -431,6 +431,8 @@ codex_home="$tmp/codex"
 other="$tmp/other"
 mkdir -p "$codex_home" "$other"
 git -C "$other" init -q
+mkdir -p "$proj/.worktrees/foreign"
+git -C "$proj/.worktrees/foreign" init -q
 python3 - "$codex_home/state_5.sqlite" "$proj" "$other" <<'FIXTURE'
 import sqlite3, sys
 db, project, other = sys.argv[1:]
@@ -444,12 +446,16 @@ with sqlite3.connect(db) as c:
         ("root-a", project), ("child-a", project + "/.worktrees/T10"),
         ("grandchild-a", project), ("root-b", project), ("child-b", project),
         ("root-other", other), ("child-other", other), ("cross-project", other),
+        ("nested-foreign", project + "/.worktrees/foreign"),
+        ("missing-nested", project + "/unrelated/missing"),
     ]:
         c.execute("INSERT INTO threads VALUES (?, ?, ?, 'implementer', 'codex-model', 'private-title', 'private-preview')", (id, cwd, id))
     c.executemany("INSERT INTO thread_spawn_edges VALUES (?, ?, 'open')", [
         ("root-a", "child-a"), ("child-a", "grandchild-a"),
         ("root-b", "child-b"), ("root-other", "child-other"), ("root-a", "cross-project"),
+        ("root-a", "nested-foreign"), ("root-a", "missing-nested"),
     ])
+    c.execute("UPDATE thread_spawn_edges SET status = 'closed' WHERE child_thread_id IN ('nested-foreign', 'missing-nested')")
 FIXTURE
 watch="$junkd/bin/orch-watch"
 closed_db="$codex_home/state_5.sqlite"
@@ -459,7 +465,7 @@ codex_watch() { (cd "$1" && shift && CODEX_HOME="$codex_home" CODEX_THREAD_ID=ro
 snapshot=$(codex_status "$proj")
 expect "$snapshot" 'S.agentStatusSource === "codex" && S.agents.length === 2 && S.agents.some(a => a.name.includes("child-a") && a.status === "open" && a.branch === "task/T10" && a.worktree.endsWith("/.worktrees/T10") && a.worktreeState === "present") && S.agents.some(a => a.name.includes("grandchild-a")) && !JSON.stringify(S.agents).includes("private-")' "Codex dashboard scopes the spawn graph and shows worktree metadata"
 out=$(codex_watch "$proj" --all)
-[[ "$out" == *"child-a"* && "$out" == *"grandchild-a"* && "$out" == *"edge open"* && "$out" == *"task/T10"* && "$out" != *"child-b"* && "$out" != *"other"* && "$out" != *"cross-project"* ]]; ok $? "Codex watchdog --all remains scoped"
+[[ "$out" == *"child-a"* && "$out" == *"grandchild-a"* && "$out" == *"edge open"* && "$out" == *"task/T10"* && "$out" != *"child-b"* && "$out" != *"other"* && "$out" != *"cross-project"* && "$out" != *"nested-foreign"* && "$out" != *"missing-nested"* ]]; ok $? "Codex watchdog --all remains scoped"
 wrong=$(codex_status "$other")
 expect "$wrong" 'S.agents.length === 0' "Codex dashboard rejects a session belonging to another project"
 out=$(codex_watch "$other")
@@ -507,6 +513,14 @@ refreshed=$(cat "$tmp/codex-refresh-path")
 expect "$refreshed" 'S.agents.some(a => a.name.includes("child-a") && a.status === "closed" && a.branch === "task/T10-refreshed")' "Codex dashboard refresh reads committed edge and branch state"
 out=$(cat "$tmp/codex-refresh-watch")
 [[ "$out" == *"edge closed"* && "$out" == *"task/T10-refreshed"* && "$out" != *"child-b"* ]]; ok $? "Codex watchdog refresh from a linked worktree"
+
+# Git removal deregisters the closed child checkout; its still-present
+# grandchild must remain reachable at both public seams.
+git -C "$proj" worktree remove "$proj/.worktrees/T10"
+removed=$(codex_status "$proj")
+expect "$removed" 'S.agents.length === 2 && S.agents.some(a => a.name.includes("child-a") && a.status === "closed" && a.branch === "—" && a.worktreeState === "missing") && S.agents.some(a => a.name.includes("grandchild-a") && a.worktreeState === "present")' "Codex dashboard retains a removed orch checkout and its grandchild"
+out=$(codex_watch "$proj")
+[[ "$out" == *"child-a"* && "$out" =~ edge[[:space:]]+closed[[:space:]]+[^[:space:]]+/.worktrees/T10[[:space:]]+—[[:space:]]+missing && "$out" == *"grandchild-a"* && "$out" != *"nested-foreign"* && "$out" != *"missing-nested"* && "$out" != *"child-b"* ]]; ok $? "Codex watchdog retains a removed orch checkout and its grandchild"
 
 # ---------------------------------------------------------------- the layout
 [ -f "$junkd/skills/orch/bin/orch-status" ] && [ ! -L "$junkd/skills/orch/bin/orch-status" ] && [ -x "$junkd/skills/orch/bin/orch-status" ]; ok $? "a real executable in skills/orch/bin"

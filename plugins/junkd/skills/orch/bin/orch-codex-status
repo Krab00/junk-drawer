@@ -77,13 +77,26 @@ def agents(session):
             branch = next((v[18:] for v in fields if v.startswith("branch refs/heads/")), None)
             worktrees[path] = branch or "(detached)"
 
-    def worktree(cwd):
+    def worktree(cwd, closed=False):
         path = Path(cwd)
         if not path.is_absolute():
             return None
         path = path.resolve()
         if path in worktrees and not path.is_dir():
             return path
+        # A removed orch checkout is deregistered by Git. Its direct
+        # .worktrees/<id> location is reserved for orch-owned checkouts.
+        # Only retain closed edges; do not infer ownership of arbitrary
+        # missing descendants or paths under a foreign checkout.
+        if closed and not path.exists() and path.parent.name == ".worktrees":
+            owner = path.parent.parent
+            if owner in worktrees and path.parent.is_dir():
+                try:
+                    top = Path(git(path.parent, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
+                except (OSError, subprocess.CalledProcessError):
+                    return None
+                if top == owner:
+                    return path
         try:
             top = Path(git(path, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
         except (OSError, subprocess.CalledProcessError):
@@ -113,7 +126,7 @@ def agents(session):
                 if thread in seen:
                     continue
                 seen.add(thread)
-                path = worktree(cwd)
+                path = worktree(cwd, closed=status == "closed")
                 if path is None:
                     continue
                 pending.append(thread)
@@ -123,7 +136,7 @@ def agents(session):
                     "model": model or "—",
                     "status": status if status in ("open", "closed") else "unknown",
                     "worktree": str(path),
-                    "branch": worktrees[path],
+                    "branch": worktrees.get(path, "—"),
                     "worktreeState": "present" if path.is_dir() else "missing",
                 })
         return result
