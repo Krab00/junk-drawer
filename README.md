@@ -162,6 +162,10 @@ On Codex, `$junkd doctor` queries the configured hooks and their trust status fo
 Unavailable inventory is reported as unknown. `$junkd set egm_enabled=true` enables automatic EGM drafting before
 criteria freeze. The settings file is `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`, managed by
 `junkd-cfg --codex`. Explicit `$task-draft` works in either state.
+With trusted Codex hooks, `$junkd set orch_guard=always` opts in to the root delegation guard for turns initiated with
+`$orch` or `$junkd:orch`. It blocks root source patches and recognized direct implementation/test commands while
+allowing children and orchestration bookkeeping. A new ordinary user turn deactivates it; `$junkd set orch_guard=off`
+disables it. Shell recognition is limited to common direct commands.
 
 ## junkd
 

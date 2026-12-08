@@ -1669,4 +1669,51 @@ needs "orch-guide.md pr-checks (ADHOC-3)" "$(flat "$(cat "$plugin/docs/orch-guid
 needs "orch-guide.html pr-checks (ADHOC-3)" "$(flat "$(cat "$plugin/docs/orch-guide.html")")" \
     '<code>bin/pr-checks</code> makes that check. On a private GitHub Free repo, whose rulesets read answers 403 with GitHub'"'"'s plan-upgrade message, the base requires none only when its branch read shows it unprotected with no required checks; the line is then <code>checks: none (no rulesets on this plan)</code>. Any other 403 or failed read is a gap.'
 
+# Codex guard: replay the public hook contract through the manifest command, with isolated settings.
+(
+    export CODEX_HOME="$tmp/codex-guard" PLUGIN_ROOT="$plugin"
+    cfg="$plugin/skills/junkd/bin/junkd-cfg"
+    cd "$tmp"
+    hook_event() {
+        local event=$1 extra=$2 command
+        command=$(jq -er --arg event "$event" '.hooks[$event][].hooks[] | select(.command | contains("orch-codex-hook")) | .command' "$plugin/.codex-plugin/hooks.json")
+        jq -cn --arg event "$event" --arg cwd "$PWD" --argjson extra "$extra" \
+            '{hook_event_name:$event,session_id:"root",turn_id:"turn1",cwd:$cwd}+$extra' | bash -c "$command"
+    }
+    assert_allow() {
+        local output
+        output=$(hook_event "$1" "$2") || fail "$3 (nonzero hook exit)"
+        [ -z "$output" ] || fail "$3 (unexpected hook output)"
+    }
+    prompt='{"prompt":"$junkd:orch say hello"}'
+    patch='{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Add File: hello.txt\n+hello world\n*** End Patch"}}'
+    child=$(jq -c '. + {agent_id:"child"}' <<< "$patch")
+    assert_allow UserPromptSubmit "$prompt" "Codex default prompt blocked"
+    assert_allow PreToolUse "$patch" "Codex guard enabled by default"
+    "$cfg" --codex set orch_guard=always >/dev/null
+    assert_allow PreToolUse "$patch" "Codex ordinary root blocked"
+    assert_allow UserPromptSubmit '{"prompt":"Use $orch to process the next eligible task with subagents."}' "Codex menu prompt blocked"
+    hook_event PreToolUse "$(jq -c '. + {agent_id:null,agent_type:""}' <<< "$patch")" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null
+    assert_allow UserPromptSubmit '{"prompt":"Use [$junkd:orch](plugin://junkd) to process the next eligible task."}' "Codex linked menu prompt blocked"
+    hook_event PreToolUse "$patch" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null
+    assert_allow UserPromptSubmit "$prompt" "Codex explicit orch prompt blocked"
+    hook_event PreToolUse "$patch" | jq -e '.hookSpecificOutput | .hookEventName == "PreToolUse" and .permissionDecision == "deny" and (.permissionDecisionReason | contains("delegate implementation"))' >/dev/null
+    assert_allow PreToolUse '{"tool_name":"Bash","tool_input":{"command":"cat hello.txt"}}' "Codex root read blocked"
+    assert_allow PreToolUse '{"tool_name":"spawn_agent","tool_input":{}}' "Codex delegation blocked"
+    book=$(jq -c '.tool_input.command |= sub("hello.txt";".orch/tasks/hello.md")' <<< "$patch")
+    assert_allow PreToolUse "$book" "Codex root task bookkeeping blocked"
+    assert_allow PreToolUse "$child" "Codex child edit blocked"
+    "$cfg" --codex set orch_guard=off >/dev/null
+    assert_allow PreToolUse "$patch" "Codex opt-out root blocked"
+    assert_allow PreToolUse "$child" "Codex opt-out child blocked"
+    "$cfg" --codex set orch_guard=always >/dev/null
+    assert_allow UserPromptSubmit '{"prompt":"please say hello"}' "Codex ordinary prompt blocked"
+    assert_allow PreToolUse "$patch" "Codex ordinary prompt kept guard active"
+    [ ! -e "$CODEX_HOME/config.toml" ] || fail "Codex workflow guard changed hook trust"
+)
+
+if command -v codex >/dev/null && [ "$(codex --version)" = "codex-cli 0.174.0" ]; then
+    python3 "$root/tests/orch-codex-native.py"
+fi
+
 echo "orch tests passed"
