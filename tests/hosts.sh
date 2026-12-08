@@ -553,6 +553,21 @@ PYTEST
         cmp "$tmp/footer-selected" "$footer_cfg" || fail "Codex footer replaced an existing selection"
     done
 
+    rm -f "$footer_cfg.bak"
+    printf 'tui = true\n' > "$footer_cfg"
+    cp "$footer_cfg" "$tmp/footer-invalid"
+    if out=$("${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" 2>&1); then
+        fail "Codex footer accepted non-table tui"
+    fi
+    rg -qF 'tui must be a table' <<<"$out" || fail "Codex footer non-table error: $out"
+    cmp "$tmp/footer-invalid" "$footer_cfg" || fail "Codex footer changed invalid config"
+    [ ! -e "$footer_cfg.bak" ] || fail "Codex footer backed up invalid config"
+
+    printf '# Header comment\nmodel = "gpt-5"\n' > "$footer_cfg"
+    cp "$footer_cfg" "$tmp/footer-header"
+    "${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" >/dev/null
+    head -n2 "$footer_cfg" | cmp "$tmp/footer-header" - || fail "Codex footer moved header comments"
+
     # Opt-in quota items use the native IDs and follow the defaults.
     rm "$footer_cfg"
     "${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" --five-hour-limit --weekly-limit >/dev/null
@@ -596,7 +611,7 @@ rg -qF 'The footer applies to Codex CLI only. Codex Desktop does not render this
     fail "Codex footer host scope changed"
 rg -qF 'Do not install or invoke `bin/statusline.sh` or an experimental MCP statusline provider for Codex.' <<<"$codex_section" ||
     fail "Codex footer native-rendering boundary changed"
-rg -qF './bin/codex-footer' <<<"$codex_section" || fail "Codex footer helper absent from entrypoint"
+rg -qF '/absolute/path/to/statusline/bin/codex-footer' <<<"$codex_section" || fail "Codex footer helper absent from entrypoint"
 rg -qF 'If Python 3.11+ is unavailable or' <<<"$codex_section" &&
     rg -qF 'the helper cannot safely insert the list, use the same manual edit and verify the TOML.' <<<"$codex_section" ||
     fail "Codex footer manual fallback absent from entrypoint"
