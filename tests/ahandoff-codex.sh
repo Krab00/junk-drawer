@@ -29,8 +29,8 @@ usage 299999
 [ -z "$(hook UserPromptSubmit)" ]
 usage 300000
 # Hooks may only supply additional context or a visible message. They cannot change an approval decision.
-hook UserPromptSubmit | jq -e 'keys == ["hookSpecificOutput"] and (.hookSpecificOutput | keys == ["additionalContext","hookEventName"] and .hookEventName == "UserPromptSubmit" and (.additionalContext | contains("$handoff checkpoint")))' >/dev/null
-hook PreCompact '{"trigger":"manual"}' | jq -e 'keys == ["systemMessage"] and (.systemMessage | contains("$handoff checkpoint"))' >/dev/null
+hook UserPromptSubmit | jq -e 'keys == ["hookSpecificOutput"] and (.hookSpecificOutput | keys == ["additionalContext","hookEventName"] and .hookEventName == "UserPromptSubmit" and (.additionalContext | contains("$junkd:handoff checkpoint")))' >/dev/null
+hook PreCompact '{"trigger":"manual"}' | jq -e 'keys == ["systemMessage"] and (.systemMessage | contains("$junkd:handoff checkpoint"))' >/dev/null
 [ -z "$(hook UserPromptSubmit '{"agent_id":"child"}')" ]
 [ -z "$(hook PreCompact '{"agent_type":"worker","trigger":"auto"}')" ]
 (cd "$tmp/other" && [ -z "$(hook PreCompact '{"trigger":"auto"}')" ])
@@ -39,6 +39,9 @@ hook PreCompact '{"trigger":"manual"}' | jq -e 'keys == ["systemMessage"] and (.
 
 id=$(printf '# Restore this task\n' | "$ctl" save)
 if "$load" "$id" > /dev/null 2>&1; then exit 1; fi
+# The handoff skill's resume path must also work from the project cwd.
+export CODEX_THREAD_ID=handoff-recipient
+[ "$("$PLUGIN_ROOT/skills/handoff/bin/handoff-load" "$id")" = '# Restore this task' ]
 export CODEX_THREAD_ID=recipient
 if (cd "$tmp/other" && "$load" "$id") >/dev/null 2>&1; then exit 1; fi
 if "$load" >/dev/null 2>&1; then exit 1; fi

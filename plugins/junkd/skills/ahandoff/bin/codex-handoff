@@ -22,7 +22,7 @@ def hook_request(event, project, thread):
     settings = json.loads(config)
     if not settings["handoff_enabled"]:
         return
-    message = "Save a durable checkpoint with the $handoff checkpoint skill in this project."
+    message = "Save a durable checkpoint with the `$junkd:handoff checkpoint` skill in this project."
     if event == "PreCompact":
         print(json.dumps({"systemMessage": message}))
         return
