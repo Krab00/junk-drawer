@@ -17,7 +17,7 @@ command -v jq >/dev/null || { echo "orch-status tests: jq is needed"; exit 1; }
 tmp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/cfg" ORCH_STATUS_NO_USAGE=1 ORCH_NOW_MS=1800000000000
-unset ORCH_SESSION ORCH_DASHBOARD_WINDOW_H JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+unset CODEX_THREAD_ID CODEX_HOME ORCH_SESSION ORCH_DASHBOARD_WINDOW_H JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
   ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
   ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA SSH_CONNECTION SSH_TTY
 mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR"
@@ -425,6 +425,102 @@ ok "$rc" "agy without settings.json: exit 0"
 expect "$fresh_printed" 'S.window.end - S.window.start === 24 * 3600000' "agy without settings.json: defaults to 24h window"
 expect "$fresh_printed" 'S.tasks.length >= 3 && S.tasks[1].id === "T2" && S.tasks[2].id === "T10" && S.tasks[2].round === 2' "agy without settings.json: renders non-empty tasks with verification rounds"
 expect "$fresh_printed" 'S.agents.length === 1 && S.agents[0].name === "Implementer T10" && S.agents[0].role === "implementer" && S.agents[0].model === "gemini-2.5-pro" && S.agents[0].status === "running" && S.agents[0].ctx === "27k"' "agy without settings.json: renders running agent with role label and live transcript tokens"
+
+# ---------------------------------------------------------------- Codex thread graph: both public seams refresh only the selected project/session.
+codex_home="$tmp/codex"
+other="$tmp/other"
+mkdir -p "$codex_home" "$other"
+git -C "$other" init -q
+mkdir -p "$proj/.worktrees/foreign"
+git -C "$proj/.worktrees/foreign" init -q
+python3 - "$codex_home/state_5.sqlite" "$proj" "$other" <<'FIXTURE'
+import sqlite3, sys
+db, project, other = sys.argv[1:]
+with sqlite3.connect(db) as c:
+    c.execute("PRAGMA journal_mode=WAL")
+    c.executescript("""
+        CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, agent_nickname TEXT, agent_role TEXT, model TEXT, title TEXT, preview TEXT);
+        CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY, status TEXT);
+    """)
+    for id, cwd in [
+        ("root-a", project), ("child-a", project + "/.worktrees/T10"),
+        ("grandchild-a", project), ("root-b", project), ("child-b", project),
+        ("root-other", other), ("child-other", other), ("cross-project", other),
+        ("nested-foreign", project + "/.worktrees/foreign"),
+        ("missing-nested", project + "/unrelated/missing"),
+    ]:
+        c.execute("INSERT INTO threads VALUES (?, ?, ?, 'implementer', 'codex-model', 'private-title', 'private-preview')", (id, cwd, id))
+    c.executemany("INSERT INTO thread_spawn_edges VALUES (?, ?, 'open')", [
+        ("root-a", "child-a"), ("child-a", "grandchild-a"),
+        ("root-b", "child-b"), ("root-other", "child-other"), ("root-a", "cross-project"),
+        ("root-a", "nested-foreign"), ("root-a", "missing-nested"),
+    ])
+    c.execute("UPDATE thread_spawn_edges SET status = 'closed' WHERE child_thread_id IN ('nested-foreign', 'missing-nested')")
+FIXTURE
+watch="$junkd/bin/orch-watch"
+closed_db="$codex_home/state_5.sqlite"
+closed_before=$(cksum "$closed_db")
+codex_status() { (cd "$1" && shift && CODEX_HOME="$codex_home" CODEX_THREAD_ID=root-a "$bin" "$@"); }
+codex_watch() { (cd "$1" && shift && CODEX_HOME="$codex_home" CODEX_THREAD_ID=root-a "$watch" --once "$@"); }
+snapshot=$(codex_status "$proj")
+expect "$snapshot" 'S.agentStatusSource === "codex" && S.agents.length === 2 && S.agents.some(a => a.name.includes("child-a") && a.status === "open" && a.branch === "task/T10" && a.worktree.endsWith("/.worktrees/T10") && a.worktreeState === "present") && S.agents.some(a => a.name.includes("grandchild-a")) && !JSON.stringify(S.agents).includes("private-")' "Codex dashboard scopes the spawn graph and shows worktree metadata"
+out=$(codex_watch "$proj" --all)
+[[ "$out" == *"child-a"* && "$out" == *"grandchild-a"* && "$out" == *"edge open"* && "$out" == *"task/T10"* && "$out" != *"child-b"* && "$out" != *"other"* && "$out" != *"cross-project"* && "$out" != *"nested-foreign"* && "$out" != *"missing-nested"* ]]; ok $? "Codex watchdog --all remains scoped"
+wrong=$(codex_status "$other")
+expect "$wrong" 'S.agents.length === 0' "Codex dashboard rejects a session belonging to another project"
+out=$(codex_watch "$other")
+[[ "$out" != *"child-a"* && "$out" != *"child-other"* && "$out" != *"cross-project"* ]]; ok $? "Codex watchdog rejects a foreign session"
+second=$(ORCH_SESSION=root-b codex_status "$proj")
+[ "$snapshot" != "$second" ]; ok $? "Codex sessions use separate default snapshots"
+expect "$second" 'S.agents.length === 1 && S.agents[0].name.includes("child-b")' "ORCH_SESSION overrides the current thread"
+out=$(codex_watch "$proj" --session root-b)
+[[ "$out" == *"child-b"* && "$out" != *"child-a"* ]]; ok $? "Codex watchdog accepts an explicit session"
+other_snapshot=$(ORCH_SESSION=root-other codex_status "$other")
+expect "$other_snapshot" 'S.agents.length === 1 && S.agents[0].name.includes("child-other")' "another project reads its own session"
+
+# AC3: exercise a cleanly closed WAL database and a live WAL with an uncommitted
+# writer. Public refreshes preserve all source files and see the committed state.
+closed_unchanged=0
+if [ "$closed_before" = "$(cksum "$closed_db")" ] && [ ! -e "$closed_db-wal" ] && [ ! -e "$closed_db-shm" ]; then
+  closed_unchanged=1
+fi
+git -C "$proj/.worktrees/T10" branch -m task/T10-refreshed
+python3 - "$closed_db" "$proj" "$bin" "$watch" "$tmp" <<'FIXTURE'
+import os, pathlib, sqlite3, subprocess, sys
+db, project, status, watch, tmp = sys.argv[1:]
+source = [pathlib.Path(db + suffix) for suffix in ("", "-wal", "-shm")]
+env = dict(os.environ, CODEX_HOME=str(source[0].parent), CODEX_THREAD_ID="root-a", JUNK_DRAWER_RUNTIME="codex")
+with sqlite3.connect(db) as c:
+    c.execute("PRAGMA wal_autocheckpoint=0")
+    c.execute("UPDATE thread_spawn_edges SET status = 'closed' WHERE child_thread_id = 'child-a'")
+    c.commit()
+    assert source[1].stat().st_size > 0
+    c.execute("BEGIN IMMEDIATE")
+    c.execute("UPDATE thread_spawn_edges SET status = 'open' WHERE child_thread_id = 'child-a'")
+    before = [p.read_bytes() for p in source]
+    snapshot = subprocess.check_output([status], cwd=project, env=env, text=True)
+    report = subprocess.check_output([watch, "--once"], cwd=project + "/.worktrees/T10", env=env, text=True)
+    pathlib.Path(tmp, "codex-refresh-path").write_text(snapshot)
+    pathlib.Path(tmp, "codex-refresh-watch").write_text(report)
+    after = [p.read_bytes() for p in source]
+    c.rollback()
+    assert before == after, "source database or WAL/SHM changed"
+FIXTURE
+rc=$?
+[ "$rc" = 0 ] && [ "$closed_unchanged" = 1 ]; ok $? "Codex reads closed and live WAL databases without changing source files"
+refreshed=$(cat "$tmp/codex-refresh-path")
+[ "$refreshed" = "$snapshot" ]; ok $? "Codex refresh updates the same snapshot"
+expect "$refreshed" 'S.agents.some(a => a.name.includes("child-a") && a.status === "closed" && a.branch === "task/T10-refreshed")' "Codex dashboard refresh reads committed edge and branch state"
+out=$(cat "$tmp/codex-refresh-watch")
+[[ "$out" == *"edge closed"* && "$out" == *"task/T10-refreshed"* && "$out" != *"child-b"* ]]; ok $? "Codex watchdog refresh from a linked worktree"
+
+# Git removal deregisters the closed child checkout; its still-present
+# grandchild must remain reachable at both public seams.
+git -C "$proj" worktree remove "$proj/.worktrees/T10"
+removed=$(codex_status "$proj")
+expect "$removed" 'S.agents.length === 2 && S.agents.some(a => a.name.includes("child-a") && a.status === "closed" && a.branch === "—" && a.worktreeState === "missing") && S.agents.some(a => a.name.includes("grandchild-a") && a.worktreeState === "present")' "Codex dashboard retains a removed orch checkout and its grandchild"
+out=$(codex_watch "$proj")
+[[ "$out" == *"child-a"* && "$out" =~ edge[[:space:]]+closed[[:space:]]+[^[:space:]]+/.worktrees/T10[[:space:]]+—[[:space:]]+missing && "$out" == *"grandchild-a"* && "$out" != *"nested-foreign"* && "$out" != *"missing-nested"* && "$out" != *"child-b"* ]]; ok $? "Codex watchdog retains a removed orch checkout and its grandchild"
 
 # ---------------------------------------------------------------- the layout
 [ -f "$junkd/skills/orch/bin/orch-status" ] && [ ! -L "$junkd/skills/orch/bin/orch-status" ] && [ -x "$junkd/skills/orch/bin/orch-status" ]; ok $? "a real executable in skills/orch/bin"
