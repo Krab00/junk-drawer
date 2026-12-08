@@ -290,7 +290,7 @@ for line in sys.stdin:
             {"source": "plugin", "pluginId": "other@market", "enabled": True, "trustStatus": "trusted"},
         ]
         print(json.dumps({"id": request["id"], "result": {"data": [
-            {"cwd": cwd, "hooks": hooks, "warnings": [], "errors": []}
+            {"cwd": cwd, "hooks": hooks, "warnings": ["unrelated warning"], "errors": ["unrelated error"]}
         ]}}), flush=True)
 PYCODEX
 chmod +x "$codex_bin/codex"
