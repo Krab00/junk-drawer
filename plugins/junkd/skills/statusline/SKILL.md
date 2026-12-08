@@ -30,9 +30,10 @@ Codex-style `status_line` items here.
 
 ## Codex
 
-Codex uses a declarative native footer rather than Claude Code's arbitrary status-line command.
+Codex CLI 0.174.0 supports the native `tui.status_line` item list.
 
-1. Inspect `${CODEX_HOME:-$HOME/.codex}/config.toml` and preserve unrelated settings.
+1. Inspect `${CODEX_HOME:-$HOME/.codex}/config.toml`. If the user already has a `tui.status_line`
+   selection (including an empty list), preserve it unless the user explicitly asks to change it.
 2. Propose this default ordered list unless the user requested different items:
 
    ```toml
@@ -40,10 +41,24 @@ Codex uses a declarative native footer rather than Claude Code's arbitrary statu
    status_line = ["model-with-reasoning", "context-remaining", "git-branch", "current-dir"]
    ```
 
-3. Before modifying a user-level config, state the exact change and obtain any required filesystem approval. Create a backup if editing through a script.
-4. Explain that the change applies to Codex CLI; the desktop app does not render this CLI footer. Ask the user to restart the CLI session if the footer does not refresh.
+   The optional native items `five-hour-limit` and `weekly-limit` display remaining percent.
+   Each disappears when Codex supplies no matching rate-limit snapshot. Offer them only as opt-ins.
+3. Show the exact proposed list and obtain the user's approval before writing it. For a new default
+   selection, resolve this installed skill directory from the skill location and invoke its helper by absolute path when `python3 -c "import tomllib"` succeeds:
 
-Do not install or invoke `bin/statusline.sh` for Codex. Keep that script for Claude Code and Antigravity CLI.
+   ```bash
+   "/absolute/path/to/statusline/bin/codex-footer"
+   ```
+
+   Append `--five-hour-limit` and/or `--weekly-limit` to install the corresponding opt-in items.
+   The helper backs up an existing config and preserves unrelated TOML and existing selections.
+   For an explicitly approved change to an existing selection or a custom list, edit only
+   `tui.status_line` in the TOML and back up the config first. If Python 3.11+ is unavailable or
+   the helper cannot safely insert the list, use the same manual edit and verify the TOML.
+4. The footer applies to Codex CLI only. Codex Desktop does not render this CLI footer.
+   Ask the user to restart the CLI session if the footer does not refresh.
+
+Use the native configuration. Do not install or invoke `bin/statusline.sh` or an experimental MCP statusline provider for Codex.
 
 ## Antigravity CLI
 
