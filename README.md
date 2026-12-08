@@ -152,12 +152,16 @@ The install is live when:
 - `~/.claude/junkd/orch/_agents/<session>/` fills after a subagent of the session stops (the SubagentStop record
   the main-loop guard reads).
 
-`plugins/junkd/bin/junkd-doctor` checks the same from a shell (Claude Code only; on Codex, Kimi Code and OpenCode it
-prints "Claude Code only" and exits 0). One PASS/FAIL line each: junkd enabled in `settings.json`, its
+`plugins/junkd/bin/junkd-doctor` checks the same from a Claude Code shell. One PASS/FAIL line each: junkd enabled in `settings.json`, its
 `installed_plugins.json` entry, the `junk-drawer` marketplace a directory source at an existing checkout, the
 checkout's plugin-root `bin`, `agents` and `scripts` links resolving, and this session's `_agents` folder (INFO, not a
 FAIL, when no subagent stopped yet). It reads `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`, writes nothing and exits 1 on
 any FAIL. Run it through the Bash tool of a session, so it sees `CLAUDE_CODE_SESSION_ID`.
+
+On Codex, `$junkd doctor` queries the configured hooks and their trust status for the current working directory.
+Unavailable inventory is reported as unknown. `$junkd set egm_enabled=true` enables automatic EGM drafting before
+criteria freeze. The settings file is `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`, managed by
+`junkd-cfg --codex`. Explicit `$task-draft` works in either state.
 
 ## junkd
 

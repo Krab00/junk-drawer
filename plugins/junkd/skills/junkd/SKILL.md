@@ -10,9 +10,14 @@ Arguments: "$ARGUMENTS"
 
 In Claude Code the junkd hooks module opens or closes the pane on this command before this text is reached. If you read this, follow the section for the user's host:
 
-- Codex, Kimi Code, OpenCode or any other host that is not Claude Code or Antigravity CLI: tell the user in one line that the junkd pane is a Claude Code and Antigravity CLI feature and this host has none, and do nothing else.
+- Codex: follow **Codex CLI** below.
+- Kimi Code, OpenCode or any other host that is not Claude Code or Antigravity CLI: tell the user in one line that the junkd pane is a Claude Code and Antigravity CLI feature and this host has none, and do nothing else.
 - Antigravity CLI (`agy`): follow **Antigravity CLI (Duet UI)** below.
 - Claude Code: the hooks module is not loaded (a mod needs function hooks). Tell the user in one line to run `/reload-plugins` after enabling `junkd@junk-drawer`, and do nothing else.
+
+## Codex CLI
+
+Use `./bin/junkd-cfg --codex list`, `get <key>`, `set <key>=<value>` or `reset [<key>... | --all]` to manage settings under `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`. With no arguments, show the EGM settings; `$junkd set egm_enabled=true` opts in to automatic EGM drafting before the orch criteria freeze (default false). Explicit `$task-draft` works in either state. For `$junkd doctor`, run `./bin/junkd-doctor --codex` and relay the inventory results, including unknown when the host inventory is unavailable. The Codex CLI has no junkd pane or web panel.
 
 ## Antigravity CLI (Duet UI)
 
