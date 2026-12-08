@@ -401,7 +401,7 @@ rg -qF '\/junkd\/orch\/_agents(\/|$)' "$junkd/hooks/orch-lib.ts" ||
 rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/core.ts" && rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/orch.tsx" && rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/tldr.tsx" ||
     { echo "junkd: a module file that writes a flag does not follow CLAUDE_CONFIG_DIR"; exit 1; }
 tldr_cfg="$tmp/tldr-cfg"
-tldr_clean=(env -u CODEX_THREAD_ID -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID
+tldr_clean=(env -u CODEX_THREAD_ID -u CODEX_HOME -u PLUGIN_ROOT -u CLAUDE_PLUGIN_ROOT -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID
     -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR
     -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA
     -u JUNK_DRAWER_RUNTIME CLAUDE_CONFIG_DIR="$tldr_cfg")
@@ -550,7 +550,7 @@ CONFIG
 )
 
 # The orch plugin's own tests: the SessionStart rule-sheet hook, the agent roster, the bin scripts.
-bash "$root/tests/orch.sh" >/dev/null 2>&1 || { echo "tests/orch.sh failed; run it alone for the reason"; exit 1; }
+CODEX_THREAD_ID="${CODEX_THREAD_ID:-smoke-codex-thread}" bash "$root/tests/orch.sh" >/dev/null 2>&1 || { echo "tests/orch.sh failed; run it alone for the reason"; exit 1; }
 # bin/orch-watch, the watchdog of the hosts with no hooks module, over a fixture and a stub ps/lsof; again with a
 # TMPDIR that ends in `/`.
 bash "$root/tests/orch-watch.sh" >/dev/null 2>&1 || { echo "tests/orch-watch.sh failed; run it alone for the reason"; exit 1; }
@@ -616,7 +616,7 @@ done
 [ -x "$installed/handoff/bin/handoff-path" ]
 home="$tmp/home"
 mkdir -p "$home/.claude"
-(cd "$installed/tldr" && [ "$(env -u CLAUDECODE -u CODEX_THREAD_ID -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID \
+(cd "$installed/tldr" && [ "$(env -u CLAUDECODE -u CODEX_THREAD_ID -u CODEX_HOME -u PLUGIN_ROOT -u CLAUDE_PLUGIN_ROOT -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID \
     -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR \
     -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA \
     -u JUNK_DRAWER_RUNTIME HOME="$home" CLAUDE_CONFIG_DIR="$home/.claude" ./bin/tldr-flag status)" = "TL;DR mode: OFF" ])

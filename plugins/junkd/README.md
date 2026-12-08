@@ -28,7 +28,7 @@ On Antigravity CLI (`agy`) the same seventeen skills answer as `/junkd:<name>` (
 `/junkd:dashboard`, `/junkd:task-draft`, `/junkd:deep-research`, `/junkd:security-audit`; and `/junk-drawer:junk-drawer` for the catalog), installed as a dereferenced native package via `bin/agy-plugin.sh` with 11 converted
 `agents/*.md` roles, root `hooks.json` (`orch-agy-hook`, `tldr-hook`, `ctx-limit-hook`), `statusline-setup --agy`, the
 detached 24/7 `ahandoff` factory, `core_output_style: "off"` by default, and the Duet UI (`/junkd:junkd` TUI arrow menu +
-`/junkd:junkd web` 6-tab `127.0.0.1` panel with automatic SSH tunnel fallback). On Codex the same skills answer as `$handoff`, `$orch`, `$tldr`, `$ctx-limit`… (the model sees them as `junkd:<name>`), on Kimi
+`/junkd:junkd web` 6-tab `127.0.0.1` panel with automatic SSH tunnel fallback). On Codex the skills answer as `$junkd:handoff`, `$junkd:orch`, `$junkd:tldr`, `$junkd:ctx-limit`… (bare names also work when resolved uniquely), on Kimi
 Code as `/skill:<name>`, on OpenCode through the `skill` tool or the `/<name>` wrappers `bin/opencode-commands.sh`
 generates. The hooks module (Claude Code only) adds the in-session auto handoff loop, the TSX panes and `$.junkd` for other mods; the skills, the `bin/` helpers and the shell/Python hooks
 work across hosts.
@@ -91,10 +91,31 @@ checkout's plugin-root `bin`, `agents` and `scripts` links resolving, and this s
 FAIL, when no subagent stopped yet). It reads `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`, writes nothing and exits 1 on
 any FAIL. Run it through the Bash tool of a session, so it sees `CLAUDE_CODE_SESSION_ID`.
 
-On Codex, `$junkd doctor` queries the configured hooks and their trust status for the current working directory.
-Unavailable inventory is reported as unknown. `$junkd set egm_enabled=true` enables automatic EGM drafting before
-criteria freeze. The settings file is `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`, managed by
-`junkd-cfg --codex`. Explicit `$task-draft` works in either state.
+### Codex CLI 0.174.0 parity
+
+The following matrix records the CLI behavior exercised by the repository suites. Native hook dispatch tests run when the installed CLI reports `codex-cli 0.174.0`; other checks use fixtures. Desktop hook dispatch, settings and factory integration have not been verified. Codex Desktop does not render the native CLI footer.
+
+| Capability | Codex CLI 0.174.0 | Verification |
+|---|---|---|
+| Manual handoff | `$junkd:handoff` saves durable Markdown; `$junkd:handon <id>` loads it in a user-opened fresh thread | `tests/hosts.sh`, `tests/smoke.sh` |
+| Context and terse hooks | Trusted `UserPromptSubmit`; context lookup uses the active thread, and lets the prompt through if usage is unavailable | `tests/ctx.sh`, `tests/smoke.sh` |
+| Interactive checkpoint | Explicitly armed, enabled root thread requests checkpoint at prompt threshold (300k default) or reminds at `PreCompact`; user opens the fresh thread | `tests/ahandoff-codex.sh` |
+| Explicit-task factory | `codex exec --json` records the thread ID; `codex exec resume <SESSION_ID>` continues the same thread; fresh rotation requires a saved checkpoint | `tests/codex-factory.py` |
+| Settings and EGM | Separate Codex settings and model ladder; automatic drafting defaults off | `tests/hosts.sh`, `tests/task-draft.sh` |
+| Doctor | Read-only working-directory inventory of listed hooks and trust; unavailable inventory reported as unknown | `tests/doctor.sh`, `tests/ahandoff-codex-native.py` |
+| Delegation guard | Trusted `UserPromptSubmit` activates an opted-in root orch turn; `PreToolUse` matches `apply_patch` and `Bash`; common direct commands only | `tests/orch.sh`, `tests/orch-codex-native.py` |
+| Dashboard and watchdog | Read-only scoped spawn edges (open/closed) and Git metadata for recorded launch cwd; refresh explicitly; no agent control | `tests/dashboard.sh`, `tests/orch-status.sh` |
+| Native footer | CLI `tui.status_line` items, optional remaining quota percentages; absent quota snapshot hides the item | `tests/hosts.sh` |
+| Cross-host fixture isolation | Smoke runs the orch suite with `CODEX_THREAD_ID` present; fake Antigravity explicitly clears the ambient Codex identity | `tests/smoke.sh`, `tests/orch.sh` |
+| CLI-only limits | No Claude hooks module, TSX panes, tools pane, Duet control panel, automatic 5h quota recovery, or Desktop parity claim | `tests/hosts.sh` (documentation contract) |
+
+The plugin hook file declares `UserPromptSubmit`, `PreCompact` and `PreToolUse` only. Codex CLI must trust these plugin hooks before dispatch; interactive sessions can review trust, while `codex exec` does not prompt for trust. `$junkd:junkd doctor` reads the working-directory hook inventory through app-server `hooks/list`, reporting only listed registration, enabled counts and trust statuses, or unknown when the inventory is unavailable. It does not modify trust or prove that a hook has executed.
+
+Shared orch task files, worktrees, role prompts and helpers work across hosts. Codex-specific settings use `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json` via `junkd-cfg --codex`; terse and context-limit flags retain their separate helper files, and the native footer uses `CODEX_HOME/config.toml`. The other hosts' settings stores do not control Codex; UI-only schema options have no corresponding Codex pane. `$junkd:junkd set egm_enabled=true` enables automatic EGM drafting before criteria freeze (default false). Explicit `$junkd:task-draft <id>` works in either state. Codex requires `EGM_ROOT` pointing to the folder containing `skills/egm-draft/SKILL.md`; it does not discover EGM through the Claude plugin inventory. Its model ladder lives at `CODEX_HOME/junk-drawer/egm/models.json`, with `JUNKD_EGM_MODELS=1` and `JUNKD_EGM_ANSWERS=auto` environment overrides.
+
+With `handoff_enabled=true` (the default), for interactive checkpoint requests use `$junkd:ahandoff arm`, `disarm` or `status` in the project. Save a requested checkpoint with `$junkd:handoff checkpoint` and use its `ah-` id with `$junkd:handon <id>` once in a fresh thread in that project. Continue a selected task with `$junkd:orch <id>`. The default checkpoint threshold is 300k tokens, designed for a 1M context window. It remains the configured token count on smaller windows, without automatic clamping; normal Codex compaction can occur earlier and trigger the checkpoint reminder. The factory is scoped to an explicitly selected task: invoke the installed ahandoff helper `bin/ahandoff-ctl --repo <project> codex {start,status,pause,resume} --task <id>`. A fresh replacement requires `resume --task <id> --fresh <checkpoint-id>`. Approval failures require interactive handling before retry; the adapter honors Codex approval and sandbox configuration. No automatic quota sleep or reset is implemented for Codex.
+
+The delegation guard defaults off. `$junkd:junkd set orch_guard=always` enables the guard on explicit `$orch` or `$junkd:orch` turns, until an ordinary user prompt or `orch_guard=off`.
 
 ### Hosts and data roots
 
@@ -123,7 +144,7 @@ naming `JUNK_DRAWER_RUNTIME` and writes nothing: it never falls back to `~/.clau
 instead, so the guard never blocks a prompt on a guess).
 
 Install quirks: Codex drops every symlink (the plugin-root `bin/`, `agents/`, `scripts/` and orch-init's sibling
-links), so the skills run their own `./bin`; its hooks (terse mode, ctx-limit) are `.codex-plugin/hooks.json` (Codex refuses the
+links), so the skills run their own `./bin`; its hooks are `.codex-plugin/hooks.json` (Codex refuses the
 `modules` key of `hooks/hooks.json`) and runs only after you trust it when a session asks you to review the
 plugin's hooks. Kimi Code keeps the symlinks of a local-path install rewritten to absolute paths into your checkout
 (the plugin-root `bin/` and `scripts/`, orch-init's `bin/` and `commands/`): moving the checkout breaks them, and
@@ -361,7 +382,7 @@ bounds, the nothing cases, the one count per message id, the 50 MB tail read and
 
 ## handoff
 
-Codex: `$handoff` saves, `$handon <id>` (or `$handoff resume <id>`) restores. Kimi Code: `/skill:handoff` and
+Codex: `$junkd:handoff` saves, `$junkd:handon <id>` (or `$handoff resume <id>`) restores in a fresh thread. The user opens the thread and chooses whether to continue after loading. Kimi Code: `/skill:handoff` and
 `/skill:handon <id>`. Under `codex exec -s workspace-write`, add `--add-dir "${CODEX_HOME:-$HOME/.codex}/junk-drawer"`
 or saving a handoff is refused (the folder is outside the workspace). OpenCode: `/handoff` and `/handon <id>` through the generated wrappers, or "use the handon
 skill". Each host keeps its handoffs apart (see [Hosts and data roots](#hosts-and-data-roots)); Claude Code retains
@@ -422,9 +443,7 @@ controlled via `bin/ahandoff-ctl` or the `/junkd:ahandoff` interactive arrow-key
   live `Factory 24/7 Live Telemetry`, one-click Pause/Resume/Stop, pending question replies, and SSH tunnel fallback.
 
 Pair unattended 24/7 Factory runs with interactive upfront `/junkd:task-draft` — see
-[Workflow: draft upfront, then run the 24/7 Factory](#workflow-draft-upfront-then-run-the-247-factory). On Codex, Kimi
-Code and OpenCode, `skills/ahandoff` reports in one line that the auto handoff loop requires Antigravity CLI (`agy`) or
-Claude Code and points to manual `handoff`/`handon`.
+[Workflow: draft upfront, then run the 24/7 Factory](#workflow-draft-upfront-then-run-the-247-factory). On Codex CLI, use the interactive checkpoint and explicit-task factory paths in [Codex CLI parity](#codex-cli-01740-parity). Kimi Code and OpenCode support manual `handoff`/`handon`.
 
 Loop: every `checkEvery` tool calls the hook reads context usage. Past `threshold` it denies every tool
 except the handoff itself and tells the model to call the `junkd:handoff` skill and write one. When that
@@ -607,15 +626,15 @@ shortcut over those rows, nothing more.
 |---|---|---|---|
 | Claude Code | yes | yes | yes (hooks module auto-handoff loop) |
 | Antigravity CLI (`agy`) | yes | yes | yes (`/junkd:ahandoff`: detached `ahandoff-run`/`ahandoff-ctl` 24/7 factory + `junkd-web` Tab 2) |
-| Codex | `$handoff` | `$handon <id>` | no (manual) |
+| Codex CLI | `$junkd:handoff` | `$junkd:handon <id>` | trusted checkpoint requests; explicit-task factory resume |
 | Kimi Code | `/skill:handoff` | `/skill:handon <id>` | no (manual) |
 | OpenCode | `/handoff` (wrapper) or the skill | `/handon <id>` (wrapper) or the skill | no (manual) |
 
 ## orch
 
 Part of the **junkd** plugin. Claude Code: `/junkd:orch-init` once per repository, then `/junkd:orch` with a
-task id, free text, `batch`, `chain`, or `all`. Codex: install the plugin, open a new task, run `$orch-init`,
-then `$orch` the same way. Kimi Code: `/skill:orch-init`, then `/skill:orch`. OpenCode: `/orch-init`, then `/orch`
+task id, free text, `batch`, `chain`, or `all`. Codex: install the plugin, open a new task, run `$junkd:orch-init`,
+then `$junkd:orch <id>` for a selected task (or the other modes above). Kimi Code: `/skill:orch-init`, then `/skill:orch`. OpenCode: `/orch-init`, then `/orch`
 (the generated wrappers), or "use the orch skill". Every host shares `.orch/config.md`, task files, worktrees, and
 helper scripts.
 
@@ -849,7 +868,9 @@ toast), and again at every session start from `scripts/setup.sh`, which reads `o
 while `junkd/orch-off` is there), nor while `settings.json` is missing or does not parse. `tests/claude-md.sh`
 (run by `tests/smoke.sh`) covers both modes and the session-start run.
 
-### The main-loop guard (Claude Code only)
+### The Claude Code hooks-module main-loop guard
+
+For the separate opt-in Codex delegation guard, see [Codex CLI parity](#codex-cli-01740-parity).
 
 `hooks/orch.tsx` is orch's part of junkd's hooks module (`hooks/index.tsx`). On a Fable main loop the rule
 sheet says "plan and delegate"; the guard enforces it. It checks the main loop's own tool calls only: a
@@ -976,8 +997,7 @@ as `Junkd`) beside the API reference, typed. The orch part:
 The former `$.orch.show` and `hide` are gone from the noun: the /junkd set opens and closes the orch pane
 inside the module, marked as its own, and leaves it up when the person reopened it since.
 
-The module is Claude-only: Codex and Kimi run the skills, the bin scripts and the SessionStart hook
-as before.
+The module is Claude-only. Codex runs shared skills and bin scripts with the native events listed in the [CLI matrix](#codex-cli-01740-parity); it has no junkd SessionStart hook. Kimi runs shared skills and bin scripts.
 
 ### Under the hood
 
@@ -1292,8 +1312,8 @@ the one before is a double click to the terminal (it selects text), not a press.
 
 ### Hosts
 
-The line is Claude Code only. Codex: the skill (`$statusline`) proposes the native `[tui].status_line` list in
-`config.toml`. Kimi Code: a fixed footer, themes only. OpenCode: no status line to configure (no `/statusline`
+The custom line is a Claude Code and Antigravity CLI feature. Codex CLI: the skill (`$junkd:statusline`) proposes the native `[tui].status_line` list in
+`config.toml`; Desktop does not render it. Kimi Code: a fixed footer, themes only. OpenCode: no status line to configure (no `/statusline`
 wrapper either: `bin/opencode-commands.sh` skips the skill).
 
 ## tools
@@ -1503,8 +1523,8 @@ deadNote, events[{t, text, kind}]}]`; `events[{t, text, kind: info|pass|fail}]`;
 `usage {fiveHour, week}` (percent); `watchdog {on, minutes}`. The comment at the top of
 `skills/orch/dashboard/status.sample.js` holds the same, with the time formats the page also takes.
 
-**Hosts:** Claude Code has the live writer. Codex, Kimi Code and OpenCode have the `dashboard` skill (`$dashboard`,
-`/skill:dashboard`, `/dashboard`), which runs `orch-status --open`: a snapshot, run it again to refresh.
+**Hosts:** Claude Code has the live writer. Codex CLI, Kimi Code and OpenCode have the `dashboard` skill (`$dashboard`,
+`/skill:dashboard`, `/dashboard`), which runs `orch-status --open`: a snapshot, run it again to refresh. Codex shows the selected thread’s spawn edges (open or closed) and registered Git worktree state; edge status does not establish process liveness. An unavailable database or foreign session produces an empty agent list.
 
 **Settings:** `orch_dashboard_refresh` (seconds between writes while open, default 30, 5–600) and
 `orch_dashboard_window_h` (hours the timeline shows, default 24, 1–168), both clamped in the module (the manifest
@@ -1518,7 +1538,7 @@ A watchdog over the agents of this session, part of orch. It costs no tokens: on
 a 30 s timer in the hooks module; on the other hosts it is the bash script `bin/orch-watch`. No model is in the
 loop, and it never respawns anything.
 
-### The rules
+### The Claude Code watchdog rules
 
 The watchdog looks at each agent the main loop spawned. An agent spawned by another agent is its parent's
 business and is skipped, and the main loop itself is never watched or stopped.
@@ -1569,7 +1589,18 @@ Every stop, death, stall and reported leftover is also one JSON line `{t, agent,
 ${CLAUDE_CONFIG_DIR:-~/.claude}/junkd/orch/watchdog/<session id>.log
 ```
 
-### The other hosts: `bin/orch-watch`
+### Codex CLI: `bin/orch-watch`
+
+`$junkd:orch watchdog` reports the selected project and session’s spawn edges and registered Git worktrees.
+It prints agent, role, edge status (`open` or `closed`), worktree, branch and worktree state. Edge status describes
+the recorded relationship and cannot establish liveness, idle time or a stop verdict. Select a session with `--session ID`,
+`ORCH_SESSION` or `CODEX_THREAD_ID`, in that order. `--once` refreshes the report and exits; otherwise the helper polls
+at `--interval` seconds. `--all` retains the same project and session scope. An unavailable database, missing session
+or foreign session yields an empty agent list. The Codex path is read-only and has no agent-control commands.
+
+### Process-based hosts: `bin/orch-watch`
+
+On Kimi Code, OpenCode, Antigravity CLI and headless Claude Code, the script uses process and stop-record metadata.
 
 ```
 orch-watch [--once] [--all] [--interval S] [--idle-minutes N] [--no-stop] [--session ID]
@@ -1585,8 +1616,8 @@ verdict, by the rules above.
 The records hold no project, so a session belongs to the project whose folder in `projects/` holds its transcript
 (`<session>.jsonl`): this project's folder or one of its worktrees'; a session with no transcript found counts as this
 project's. By default the table has the live agents of this project only (status `idle`, `running`, `alive`), the
-ones marked `stop, report only` included: on these hosts the table is the only place that shows which live agents
-need a manual stop. A last line counts the finished ones (`done`, `gone` rows) and the live agents of other
+ones marked `stop, report only` included. Those verdicts are available only in the process-based report; the
+separate Codex graph report has no stop verdicts. A last line counts the finished ones (`done`, `gone` rows) and the live agents of other
 projects (`5 finished · 2 other projects`). A process in a task worktree belongs to the task's implementer record
 when it has one, not to a newer reviewer record of the same task (a fix round). `--all` lists everything: the
 finished agents, the live agents of other projects
@@ -1598,7 +1629,8 @@ row of `settings.json`, else 10. Without `jq` it says so and exits 0.
 | Host | Watches with | Stops idle leftovers |
 |---|---|---|
 | Claude Code | the hooks module (and `bin/orch-watch` in a headless run) | Yes, through `TaskStop`, while `orch_idle_stop` is on |
-| Codex, Kimi Code, OpenCode | `bin/orch-watch` (the `orch` skill's `./bin/orch-watch`) | No: the host has no agent stop command, so the table only reports (`stop, report only`) |
+| Codex CLI | `bin/orch-watch` (scoped spawn edges and registered worktrees) | Report only; no agent control in junkd |
+| Kimi Code, OpenCode, Antigravity CLI | `bin/orch-watch` (the `orch` skill's `./bin/orch-watch`) | Report only |
 
 `--no-stop` says the same on any host. On Claude Code the plugin root's `bin/orch-watch` is the same script.
 
@@ -1695,8 +1727,8 @@ keeps the stored `egm_models`, but every reader takes `egm_models` as off while 
 from `settings.json` on Claude Code (`pluginConfigs`, the entry of [the shell rule](#settings), `.options.egm_enabled` /
 `.options.egm_models` / `.options.egm_answers`) and from
 `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/settings.json` on Antigravity CLI (it prints
-`answers=auto` only for `auto` in any case, else `answers=manual`). Codex, Kimi Code and OpenCode have no userConfig:
-see [Hosts](#hosts-2).
+`answers=auto` only for `auto` in any case, else `answers=manual`). Codex reads its separate store using `junkd-cfg --codex`; Kimi Code and OpenCode use environment overrides.
+See [Hosts](#hosts-2).
 
 ### The egm tab
 
@@ -1804,11 +1836,11 @@ and their settings edit only junkd's own files (`models.json`, the settings rows
 
 `bin/task-draft-state egm` finds the EGM root with one rule:
 
-1. On **Claude Code**, **Codex**, **Kimi Code** and **OpenCode**: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/installed_plugins.json`,
+1. On **Claude Code**, **Kimi Code** and **OpenCode**: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/installed_plugins.json`,
    `.plugins["egm@egm"]` (the record with `"scope":"user"`, else the first), when `<installPath>/skills/egm-draft/SKILL.md`
    exists; on **Antigravity CLI (`agy`)**: `$EGM_ROOT`, `${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}/egm`, or
    `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/plugins/egm`.
-2. Else `$EGM_ROOT`, when `$EGM_ROOT/skills/egm-draft/SKILL.md` exists.
+2. On **Codex**, only `$EGM_ROOT` is consulted. On the other hosts it is also the fallback. The file `$EGM_ROOT/skills/egm-draft/SKILL.md` must exist.
 3. Else one hint line, exit 1.
 
 Found, it prints `egm: installed` and `root=<abs>` (exit 0). The hint line per host:
@@ -1825,7 +1857,7 @@ Found, it prints `egm: installed` and `root=<abs>` (exit 0). The hint line per h
 
 | Capability | Claude Code | Antigravity CLI (`agy`) | Codex, Kimi Code, OpenCode |
 |---|---|---|---|
-| `egm_enabled`, `egm_models`, `egm_answers` | userConfig rows, `/junkd` pane and `/config` | `settings.json` under `ANTIGRAVITY_APP_DATA_DIR/junk-drawer`, managed via `junkd-cfg`, `/junkd:junkd` or `junkd-web` Tab 6 (`JUNKD_EGM_MODELS=1` / `JUNKD_EGM_ANSWERS=auto` also override) | Codex: settings under `CODEX_HOME/junk-drawer` via `junkd-cfg --codex`. Kimi and OpenCode: env overrides only. An explicit run skips the gate; `egm_models` = `JUNKD_EGM_MODELS=1` (default off); `egm_answers` = `JUNKD_EGM_ANSWERS=auto` (default manual) |
+| `egm_enabled`, `egm_models`, `egm_answers` | userConfig rows, `/junkd` pane and `/config` | `settings.json` under `ANTIGRAVITY_APP_DATA_DIR/junk-drawer`, managed via `junkd-cfg`, `/junkd:junkd` or `junkd-web` Tab 6 (`JUNKD_EGM_MODELS=1` / `JUNKD_EGM_ANSWERS=auto` also override) | Codex: settings under `CODEX_HOME/junk-drawer` via `junkd-cfg --codex`. Kimi and OpenCode: env overrides only. An explicit run skips the gate; `JUNKD_EGM_MODELS=1` and `JUNKD_EGM_ANSWERS=auto` can override defaults on all three hosts. Codex reads persisted `egm_models` only while `egm_enabled=true` |
 | `egm` tab / UI | yes (`egm` tab in `/junkd`) | `junkd-web` Tab 6 (`EGM models.json`, including Gemini ladder seeding) | no |
 | `models.json` | edited in the tab (`~/.claude/junkd/models.json`) | edited in `junkd-web` Tab 6 or by hand (`egm/models.json`, supports `harness: "agy"`) | Codex: `CODEX_HOME/junk-drawer/egm/models.json`; other hosts: user edits the file by hand |
 | EGM detection | `installed_plugins.json`, else `EGM_ROOT` | `$EGM_ROOT`, `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}/egm`, or `ANTIGRAVITY_APP_DATA_DIR/plugins/egm` | Codex: `EGM_ROOT`; others: `installed_plugins.json` (when Claude Code is also installed), else `EGM_ROOT` |
