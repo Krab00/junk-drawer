@@ -1,4 +1,64 @@
 import type { Register } from 'claude-code'
+import { INPUT_SCHEMA } from '../../core/contract'
+import type { AgentInput, Config, Deps } from '../../core/contract'
+import { runAgent } from '../../core/loop'
 
-// PLACEHOLDER (slice C): session.start registers the Agent tool; tool.run builds Deps and calls runAgent.
-export const register: Register = (on, options) => {}
+// Claude Code adapter: registers the Agent tool and serves its calls with the core loop over $.
+const DESCRIPTION =
+  'Runs a task on a non-Anthropic model with its own agent loop (it can read and write files and run shell commands). ' +
+  'Returns JSON { status, mutualist_id, result | question }: status done, needs_input (answer the question with the same mutualist_id) ' +
+  'or incomplete (call again with the same mutualist_id to continue).'
+
+export const register: Register = (on, options) => {
+  const config: Config = {
+    baseUrl: String(options.base_url),
+    apiKey: options.api_key ? String(options.api_key) : '',
+    model: String(options.model),
+  }
+
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    await $.tool.register({
+      name: 'Agent', // TOOL_NAME, spelled as a literal for validate
+      description: DESCRIPTION,
+      isDeferred: false,
+      isDestructive: true,
+      runsCode: true,
+      inputSchema: INPUT_SCHEMA,
+    })
+    return started
+  })
+
+  on('tool.run', { tool: 'mcp__mutualist__Agent' }, async ($, e, next) => {
+    try {
+      const dataDir = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA
+      if (!dataDir) return { deny: 'mutualist: CLAUDE_PLUGIN_DATA is not set' }
+      const signal = next.signal
+      const deps: Deps = {
+        fetch: async (url, init) => {
+          const r = await $.http.fetch(url, init)
+          return { status: r.status, ok: r.ok, headers: r.headers, text: r.text }
+        },
+        // An abort ends the wait; the core then sees signal.aborted and sends nothing more.
+        sleep: ms => $.clock.sleep(ms, { signal }).catch(err => { if (!signal.aborted) throw err }),
+        readFile: path => $.fs.read(path),
+        writeFile: (path, text) => $.fs.write(path, text), // creates missing folders
+        exec: async (command, opts) => {
+          // No sandbox: the agent's commands need the network (gh). Rejects on timeout.
+          const r = await $.process.run(['bash', '-c', command], { cwd: opts.cwd, timeoutMs: opts.timeoutMs })
+          return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr }
+        },
+        newId: () => crypto.randomUUID(),
+        dataDir,
+        sessionCwd: await $.session.cwd(),
+        signal,
+      }
+      const { prompt, mutualist_id, model, cwd } = e as unknown as AgentInput
+      return await runAgent({ prompt, mutualist_id, model, cwd }, config, deps)
+    } catch (err) {
+      // A hook that throws is skipped by the engine: answer with the error instead, never with the key.
+      const text = 'mutualist: ' + String(err)
+      return { deny: config.apiKey ? text.split(config.apiKey).join('[redacted]') : text }
+    }
+  }).catch(() => ({ deny: 'mutualist: the tool call failed or ran past its time budget' })) // e.g. a long backoff sleep
+}
