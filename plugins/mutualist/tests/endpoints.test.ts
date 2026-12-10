@@ -93,3 +93,29 @@ test('AC19: redact replaces the longest key first, whatever the key order; empty
   expect(redact(text, [''])).toBe(text)
   expect(redact(text, [])).toBe(text)
 })
+
+test('AC19: redact merges overlapping and touching matches of different keys, in either order', () => {
+  const a = 'AAAAqqqqWWWW1111', b = 'WWWW1111ZZZZpppp', c = 'ZZZZppppMMMM2222'
+  for (const keys of [[a, b], [b, a]]) expect(redact('<AAAAqqqqWWWW1111ZZZZpppp>', keys)).toBe('<[redacted]>')
+  for (const keys of [[a, b, c], [c, b, a], [b, c, a]]) expect(redact('x AAAAqqqqWWWW1111ZZZZppppMMMM2222 y', keys)).toBe('x [redacted] y')
+  expect(redact(a + b, [a, b])).toBe('[redacted]') // touching
+  expect(redact(a + ' ' + b, [a, b])).toBe('[redacted] [redacted]') // apart
+  expect(redact('kkk', ['kk'])).toBe('[redacted]') // overlapping matches of one key
+})
+
+test('AC19: redact removes a key with JSON-escapable characters from its raw, escaped and twice-escaped forms', () => {
+  const k = 'q"u\\o\te\u0001-secret-7788'
+  const once = JSON.stringify(k).slice(1, -1)
+  const twice = JSON.stringify(once).slice(1, -1)
+  for (const t of ['a ' + k + ' b', 'a ' + once + ' b', 'a ' + twice + ' b']) expect(redact(t, [k])).toBe('a [redacted] b')
+  // a JSON text that spells the key with unicode escapes is read as JSON
+  const spelled = '{"v":"' + [...k].map(ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0')).join('') + '"}'
+  expect(JSON.parse(redact(spelled, [k])).v).toBe('[redacted]')
+  // nested JSON in a JSON string: the inner text holds the key twice escaped
+  const nested = JSON.stringify({ arguments: JSON.stringify({ content: JSON.stringify({ inner: k }) }) })
+  const out = redact(nested, [k])
+  expect(out).toContain('[redacted]')
+  for (const f of [k, once, twice]) expect(out).not.toContain(f)
+  expect(redact('no key here {"a":1}', [k])).toBe('no key here {"a":1}')
+  expect(redact('{"a": 1}', [k])).toBe('{"a": 1}') // JSON without a key keeps its bytes
+})

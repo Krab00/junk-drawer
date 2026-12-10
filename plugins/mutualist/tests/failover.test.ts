@@ -222,3 +222,76 @@ test('AC19: a key that contains another key is removed whole from a deny, a resu
   expect('deny' in d).toBe(true)
   noFragment(JSON.stringify(d), long.slice(2))
 })
+
+// Every form a key can take in stored or returned text: raw, JSON-escaped once, twice, three times.
+const forms = (k: string) => { const f = [k]; for (let i = 0; i < 3; i++) f.push(JSON.stringify(f[i]).slice(1, -1)); return f }
+// No form of key in text, and no string of the parsed JSON (JSON texts inside strings too) holding the key.
+function noForm(text: string, key: string) {
+  for (const f of forms(key)) expect(text).not.toContain(f)
+  const walk = (v: unknown): void => {
+    if (typeof v === 'string') {
+      expect(v).not.toContain(key)
+      if (/^\s*[[{]/.test(v)) { try { walk(JSON.parse(v)) } catch { /* not JSON */ } }
+    } else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) { expect(k).not.toContain(key); walk(x) }
+  }
+  try { walk(JSON.parse(text)) } catch { walk(text) }
+}
+
+const OA = 'AAAAqqqqWWWW1111', OB = 'WWWW1111ZZZZpppp'
+function overlapWorld() {
+  const f = mk(() => ({ exitCode: 0, stdout: 'env AAAAqqqqWWWW1111ZZZZpppp', stderr: '' }))
+  f.files.set(FILE, JSON.stringify({ endpoints: [{ name: 'or', base_url: 'https://openrouter.ai/api/v1', model: 'm', api_key: OB }] }))
+  return f
+}
+const OS: Settings = { ...S, apiKey: OA }
+const overlapClean = (t: string) => { for (const frag of ['AAAAqqqq', 'qqqqWWWW', 'WWWW1111', '1111ZZZZ', 'ZZZZpppp']) expect(t).not.toContain(frag) }
+
+test('AC19: overlapping keys leave nothing in a done result, the history, a pinned deny and the all-failed deny', async () => {
+  const f = overlapWorld()
+  f.replies.push(toolReply([['shell', { command: 'env' }]]), reply({ content: 'AAAAqqqqWWWW1111ZZZZpppp' }))
+  const r = await runAgent({ prompt: 'p' }, OS, f.deps)
+  const id = parse(r).mutualist_id
+  overlapClean(JSON.stringify(r))
+  overlapClean(f.files.get('/data/conversations/' + id + '.json')!)
+  f.replies.push(status(401, {}, 'bad AAAAqqqqWWWW1111ZZZZpppp'))
+  overlapClean(JSON.stringify(await runAgent({ prompt: 'again', mutualist_id: id }, OS, f.deps)))
+  const g = overlapWorld()
+  g.replies.push(status(401, {}, 'a AAAAqqqqWWWW1111ZZZZpppp'), status(403, {}, 'b WWWW1111ZZZZpppp AAAAqqqqWWWW1111ZZZZpppp'))
+  const d = await runAgent({ prompt: 'p' }, OS, g.deps)
+  expect((d as { deny: string }).deny).toContain('every endpoint failed')
+  overlapClean(JSON.stringify(d))
+})
+
+const EK = 'q"u\\o\te\u0001-secret-7788' // a quote, a backslash, a tab and a control character
+const ES: Settings = { ...S, apiKey: EK }
+const writeKey = () => toolReply([['write_file', { path: 'a.txt', content: 'k=' + EK + ' ' + JSON.stringify({ inner: EK }) }]])
+
+test('AC19: a key with JSON-escapable characters is in no done result, needs_input question or history', async () => {
+  const f = mk()
+  f.replies.push(writeKey(), reply({ content: 'it is ' + EK }))
+  const r = await runAgent({ prompt: 'p' }, ES, f.deps)
+  expect(parse(r).status).toBe('done')
+  noForm((r as { result: string }).result, EK)
+  const id = parse(r).mutualist_id
+  noForm(f.files.get('/data/conversations/' + id + '.json')!, EK)
+  f.replies.push(toolReply([['ask_caller', { question: 'is it ' + EK + '?' }]]))
+  const q = await runAgent({ prompt: 'more', mutualist_id: id }, ES, f.deps)
+  expect(parse(q).status).toBe('needs_input')
+  noForm((q as { result: string }).result, EK)
+  noForm(f.files.get('/data/conversations/' + id + '.json')!, EK)
+})
+
+test('AC19: a key with JSON-escapable characters is in no incomplete result, history or deny', async () => {
+  const f = mk()
+  for (let i = 0; i < 50; i++) f.replies.push(writeKey())
+  const r = await runAgent({ prompt: 'p' }, ES, f.deps)
+  expect(parse(r).status).toBe('incomplete')
+  noForm((r as { result: string }).result, EK)
+  const id = parse(r).mutualist_id
+  noForm(f.files.get('/data/conversations/' + id + '.json')!, EK)
+  // the endpoint echoes the key inside a JSON error body (escaped form)
+  f.replies.push(status(401, {}, JSON.stringify({ error: { message: 'bad key ' + EK } })))
+  const d = await runAgent({ prompt: 'again', mutualist_id: id }, ES, f.deps)
+  expect('deny' in d).toBe(true)
+  noForm((d as { deny: string }).deny, EK)
+})

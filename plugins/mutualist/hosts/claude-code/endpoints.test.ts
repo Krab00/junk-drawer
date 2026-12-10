@@ -76,3 +76,11 @@ test('AC7: an invalid mutualist_id with endpoints_file set reads no file', OPTS,
   expect(w.fsCalls).toEqual([])
   expect(w.sent.length).toBe(0)
 })
+
+test('AC19: the adapter error catch removes overlapping keys whole', { options: { ...OPTS.options, api_key: 'AAAAqqqqWWWW1111' } }, async ($, on) => {
+  const w = world(on, { hookEnvDeny: 'boom AAAAqqqqWWWW1111ZZZZpppp' })
+  w.files.set(FILE, JSON.stringify({ endpoints: [{ ...LIST.endpoints[0], api_key: 'WWWW1111ZZZZpppp' }] }))
+  await start($)
+  const r = await run($, { prompt: 'p' })
+  expect(r.deny!.endsWith(': boom [redacted]')).toBe(true)
+})

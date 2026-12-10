@@ -39,10 +39,10 @@ export async function loadHistory(deps: Deps, id: string): Promise<{ history: Hi
   return { history: value }
 }
 
-// Writes the history; every occurrence of each non-empty secret (in its JSON-escaped form) is redacted before the write.
+// Writes the history; every non-empty secret is redacted (redact reads the history text as JSON) before the write.
 export async function saveHistory(deps: Deps, id: string, history: History, secrets: string[]): Promise<void> {
   if (!ID_PATTERN.test(id)) throw new Error('invalid mutualist_id')
-  const text = redact(JSON.stringify(history), secrets.filter(Boolean).map(s => JSON.stringify(s).slice(1, -1)))
+  const text = redact(JSON.stringify(history), secrets)
   await deps.writeFile(historyPath(deps.dataDir, id), text)
 }
 

@@ -46,8 +46,50 @@ export async function loadEndpoints(settings: Settings, deps: Deps): Promise<{ e
   return { endpoints: list }
 }
 
-// The one redaction: removes every non-empty key from a text, the longest first (a key inside another key cannot
-// break it). Call it before any cut, so no part of a key survives.
+const REDACTED = '[redacted]'
+
+// A key as it appears raw, JSON-escaped, and escaped again (JSON text inside a JSON string, and so on).
+function forms(key: string): string[] {
+  const out = [key]
+  for (let i = 0; i < 3; i++) out.push(JSON.stringify(out[i]).slice(1, -1))
+  return out
+}
+
+// Every string of a parsed JSON value (property names too) through redact.
+function redactValue(v: unknown, keys: string[]): unknown {
+  if (typeof v === 'string') return redact(v, keys)
+  if (Array.isArray(v)) return v.map(x => redactValue(x, keys))
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [redact(k, keys), redactValue(x, keys)]))
+  return v
+}
+
+// The one redaction: removes every non-empty key from a text. A text that is a JSON object or array is redacted
+// value by value (its strings, nested JSON texts and unicode escapes included) and written again only when a key was
+// found. Then every match of every form of every key in the text is found, overlapping or touching matches are
+// merged, and each merged span is replaced once. Call it before any cut, so no part of a key survives.
 export function redact(text: string, keys: string[]): string {
-  return keys.filter(Boolean).sort((a, b) => b.length - a.length).reduce((s, k) => s.split(k).join('[redacted]'), text)
+  keys = keys.filter(Boolean)
+  if (!keys.length) return text
+  if (/^\s*[[{]/.test(text)) {
+    try {
+      const v = JSON.parse(text)
+      const r = JSON.stringify(redactValue(v, keys))
+      if (r !== JSON.stringify(v)) text = r
+    } catch { /* not JSON: the text search below still runs */ }
+  }
+  const spans: [number, number][] = []
+  for (const f of keys.flatMap(forms)) for (let i = text.indexOf(f); i !== -1; i = text.indexOf(f, i + 1)) spans.push([i, i + f.length])
+  if (!spans.length) return text
+  spans.sort((a, b) => a[0] - b[0])
+  let out = ''
+  let at = 0
+  let [start, end] = spans[0]!
+  for (const [s, e] of spans) {
+    if (s <= end) { end = Math.max(end, e); continue }
+    out += text.slice(at, start) + REDACTED
+    at = end
+    start = s
+    end = e
+  }
+  return out + text.slice(at, start) + REDACTED + text.slice(end)
 }
