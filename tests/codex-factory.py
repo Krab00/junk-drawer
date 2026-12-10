@@ -24,6 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
 import json, os, sys, time
 from pathlib import Path
 prompt = sys.stdin.read()
+assert "$junkd:orch T1" in prompt
 phase = Path("mode").read_text()
 if phase == "crash":
     assert sys.argv[1:] == ["exec", "resume", "OLD", "--json", "-"]
@@ -305,12 +306,12 @@ with tempfile.TemporaryDirectory() as tmp:
     task.write_text("---\nstatus: todo\n---\n")
     fake = project / "codex"
     fake.write_text("""#!/usr/bin/env python3
-import json
+import json, uuid
 from pathlib import Path
-print(json.dumps({"type":"thread.started","thread_id":"OLD"}), flush=True)
-task = Path(".orch/tasks/T1.md")
-if task.is_file():
-    task.write_text("---\\nstatus: done\\n---\\n")
+print(json.dumps({"type":"thread.started","thread_id":str(uuid.uuid4())}), flush=True)
+for task in Path(".orch/tasks").glob("*.md"):
+    if "status: todo" in task.read_text():
+        task.write_text("---\\nstatus: done\\n---\\n")
 print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"BACKLOG: DRAINED"}}), flush=True)
 print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5}}), flush=True)
 """.replace("OLD", old))
@@ -320,7 +321,16 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5}}), flush=Tr
         return subprocess.run([bin_dir / "ahandoff-ctl", "codex", cmd, *extra], cwd=project, env=env,
                               capture_output=True, text=True, timeout=15)
     assert ctl("start", "--foreground").returncode == 0
-    assert json.loads(ctl("status").stdout)["phase"] == "DRAINED"
+    first = json.loads(ctl("status").stdout)
+    assert first["phase"] == "DRAINED"
+    second_task = task.with_name("T2.md")
+    second_task.write_text("---\nstatus: todo\n---\n")
+    assert ctl("start", "--foreground", "--base", "next-release").returncode == 0
+    second = json.loads(ctl("status").stdout)
+    assert second["phase"] == "DRAINED" and second["thread_id"] != first["thread_id"]
+    assert second["base"] == "next-release" and not second.get("resume_args") and not second.get("checkpoint")
+    assert second_task.read_text().splitlines()[1] == "status: done"
+    second_task.unlink()
     git("add", ".orch")
     env["CODEX_HOME"] = tmp + "/tracked-home"
     assert ctl("start", "--foreground").returncode

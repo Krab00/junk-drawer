@@ -466,6 +466,9 @@ def main():
             return
         if args.command == "pause":
             return
+        if backlog and args.command == "start" and state["phase"] == "DRAINED":
+            # A new explicit run owns a fresh thread and selects today's queue.
+            state = {"task": task, "phase": "IDLE", "source": state.get("thread_id")}
         thread = state.get("thread_id")
         if args.base:
             if (args.command == "resume" or state.get("base")) and args.base != state.get("base"):
@@ -490,9 +493,7 @@ def main():
             else:
                 tasks_dir = Path(subprocess.check_output([orch_state, "tasks-dir"], cwd=state["canonical_checkout"], text=True).strip())
                 spec = tasks_dir / (task + ".md")
-                prompt = f"Work on the explicitly selected task {task}. Read {spec.relative_to(project)}."
-                if args.base:
-                    prompt += " " + orchestrate()
+                prompt = f"Work on the explicitly selected task {task}. Read {spec.relative_to(project)}. " + orchestrate()
         else:
             if not thread:
                 sys.exit("no recorded worker id; inspect worker.jsonl before retrying")
@@ -506,7 +507,7 @@ def main():
                                      (selected_checkpoint, str(project), thread)).fetchone()
                 if not row:
                     sys.exit("checkpoint does not belong to this task's current thread")
-                prompt = (orchestrate() if backlog else f"Continue task {task} from this checkpoint:") + "\n\n" + row[0]
+                prompt = orchestrate() + "\n\n" + row[0]
                 state["checkpoint"] = selected_checkpoint
                 state["source"] = thread
                 thread = None
@@ -516,7 +517,7 @@ def main():
                 state.pop("source", None)
                 if state["phase"] in ("DONE", "DRAINED"):
                     sys.exit("task turn already completed")
-                prompt = orchestrate() if backlog or state.get("base") else f"Continue task {task} from your recorded progress. Check existing work first."
+                prompt = orchestrate()
                 if backlog:
                     state["source"] = thread
                     thread = None
