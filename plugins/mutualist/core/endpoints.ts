@@ -45,3 +45,8 @@ export async function loadEndpoints(settings: Settings, deps: Deps): Promise<{ e
   if (dup !== undefined) return { deny: 'two endpoints are named ' + dup }
   return { endpoints: list }
 }
+
+// Removes every non-empty key from a text; call it before any cut, so no part of a key survives.
+export function redact(text: string, keys: string[]): string {
+  return keys.filter(Boolean).reduce((s, k) => s.split(k).join('[redacted]'), text)
+}

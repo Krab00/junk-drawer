@@ -1,5 +1,6 @@
 import { MAX_ATTEMPTS, REQUEST_TIMEOUT_MS, RETRY_STATUSES } from './contract'
 import type { AssistantMessage, ChatRequest, Config, Deps } from './contract'
+import { redact } from './endpoints'
 
 const MAX_RETRY_AFTER_S = 600
 const SNIPPET_CHARS = 200
@@ -11,14 +12,16 @@ export function backoffMs(attempt: number, retryAfter: string | undefined): numb
   return 1000 * 2 ** attempt
 }
 
-// POST <baseUrl>/chat/completions with retry and backoff. Never throws; an error text never holds config.apiKey.
+// POST <baseUrl>/chat/completions with retry and backoff. Never throws; an error text holds neither config.apiKey
+// nor any of secrets (the keys of the other endpoints): they are removed before the text is cut.
 // Returns { error } when the signal is aborted before an attempt.
 export async function requestCompletion(
   config: Config,
   body: ChatRequest,
   deps: Deps,
+  secrets: string[] = [],
 ): Promise<{ message: AssistantMessage } | { error: string }> {
-  const scrub = (t: string) => (config.apiKey ? t.split(config.apiKey).join('[redacted]') : t)
+  const scrub = (t: string) => redact(t, [config.apiKey, ...secrets])
   const snippet = (t: string) => scrub(t).slice(0, SNIPPET_CHARS)
   const url = config.baseUrl.replace(/\/+$/, '') + '/chat/completions'
   const headers: Record<string, string> = { 'content-type': 'application/json' }

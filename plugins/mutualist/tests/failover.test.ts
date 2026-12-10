@@ -149,3 +149,26 @@ test('AC16: a broken endpoints file -> deny with no request', async () => {
   expect((r as { deny: string }).deny).toContain('not valid JSON')
   expect(f.requests.length).toBe(0)
 })
+
+test('AC19: another endpoint key at the cut of an error text leaves no part of it in the deny', async () => {
+  const f = mk()
+  f.replies.push(status(400, {}, 'x'.repeat(195) + 'test-key-b'), status(400, {}, 'y'.repeat(194) + 'test-key-a'), new Error('down'))
+  const r = await runAgent({ prompt: 'p' }, S, f.deps)
+  const d = (r as { deny: string }).deny
+  for (const k of KEYS) for (let n = 4; n <= k.length; n++) expect(d).not.toContain(k.slice(0, n))
+})
+
+test('AC7: an invalid mutualist_id with endpoints_file set is denied with zero fs calls', async () => {
+  for (const settings of [S, { ...S, endpointsFile: '' }]) {
+    const f = mk()
+    let fsCalls = 0
+    f.deps.readFile = async () => { fsCalls++; return '' }
+    f.deps.writeFile = async () => { fsCalls++ }
+    for (const id of ['../x', '', 'a/b', 'x'.repeat(65)]) {
+      const r = await runAgent({ prompt: 'p', mutualist_id: id }, settings, f.deps)
+      expect('deny' in r && r.deny).toContain('invalid mutualist_id')
+    }
+    expect(fsCalls).toBe(0)
+    expect(f.requests.length).toBe(0)
+  }
+})

@@ -160,3 +160,13 @@ test('http: a long body is cut to a short snippet in the error', async () => {
   const r = await requestCompletion(CFG, BODY, f.deps)
   expect('error' in r && r.error.length).toBeLessThan(300)
 })
+
+test('AC19: every configured key is removed before the error text is cut', async () => {
+  const f = fakeDeps()
+  const other = 'test-key-other-endpoint'
+  f.replies.push(status(400, {}, 'x'.repeat(180) + other + ' and ' + CFG.apiKey))
+  const r = await requestCompletion(CFG, BODY, f.deps, [other])
+  const e = (r as { error: string }).error
+  for (let n = 4; n <= other.length; n++) expect(e).not.toContain(other.slice(0, n))
+  expect(e).toContain('[redacted]')
+})

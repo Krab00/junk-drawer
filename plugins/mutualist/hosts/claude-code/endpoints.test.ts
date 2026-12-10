@@ -56,3 +56,23 @@ test('AC16: a missing endpoints file -> deny naming it, no request', OPTS, async
   expect(r.deny).toContain(FILE)
   expect(w.sent.length).toBe(0)
 })
+
+test('AC19: the adapter error catch removes the keys of the endpoints file too', OPTS, async ($, on) => {
+  const w = world(on, { hookEnvDeny: 'boom test-key-b and ' + KEY })
+  w.files.set(FILE, JSON.stringify(LIST))
+  await start($)
+  const r = await run($, { prompt: 'p' })
+  expect(r.deny).toContain('[redacted]')
+  expect(r.deny).not.toContain('test-key-b')
+  expect(r.deny).not.toContain(KEY)
+})
+
+test('AC7: an invalid mutualist_id with endpoints_file set reads no file', OPTS, async ($, on) => {
+  const w = world(on)
+  w.files.set(FILE, JSON.stringify(LIST))
+  await start($)
+  const r = await run($, { prompt: 'p', mutualist_id: '../x' })
+  expect(r.deny).toContain('invalid mutualist_id')
+  expect(w.fsCalls).toEqual([])
+  expect(w.sent.length).toBe(0)
+})

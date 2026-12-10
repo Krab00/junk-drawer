@@ -1,6 +1,7 @@
 import type { Register } from 'claude-code'
 import { INPUT_SCHEMA } from '../../core/contract'
 import type { AgentInput, Deps, Settings } from '../../core/contract'
+import { loadEndpoints, redact } from '../../core/endpoints'
 import { runAgent } from '../../core/loop'
 
 // Claude Code adapter: registers the Agent tool and serves its calls with the core loop over $.
@@ -58,9 +59,11 @@ export const register: Register = (on, options) => {
       const { prompt, mutualist_id, model, cwd } = e as unknown as AgentInput
       return await runAgent({ prompt, mutualist_id, model, cwd }, config, deps)
     } catch (err) {
-      // A hook that throws is skipped by the engine: answer with the error instead, never with the key.
-      const text = 'mutualist: ' + String(err)
-      return { deny: config.apiKey ? text.split(config.apiKey).join('[redacted]') : text }
+      // A hook that throws is skipped by the engine: answer with the error instead, never with a key of any endpoint.
+      const keys = [config.apiKey]
+      const listed = await loadEndpoints(config, { readFile: (p: string) => $.fs.read(p) } as Deps).catch(() => undefined)
+      if (listed && 'endpoints' in listed) keys.push(...listed.endpoints.map(x => x.apiKey))
+      return { deny: redact('mutualist: ' + String(err), keys) }
     }
   }).catch(() => ({ deny: 'mutualist: the tool call failed or ran past its time budget' })) // e.g. a long backoff sleep
 }

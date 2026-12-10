@@ -1,6 +1,6 @@
-import { MAX_REQUESTS } from './contract'
+import { ID_PATTERN, MAX_REQUESTS } from './contract'
 import type { AgentInput, Deps, Endpoint, History, Settings, ToolOutcome, TurnResult } from './contract'
-import { loadEndpoints } from './endpoints'
+import { loadEndpoints, redact } from './endpoints'
 import { loadHistory, saveHistory, trimToFit, truncateToolOutput } from './history'
 import { requestCompletion } from './http'
 import { runTool, TOOL_SCHEMAS } from './tools'
@@ -25,19 +25,20 @@ export async function runAgent(input: AgentInput, settings: Settings, deps: Deps
   for (const k of ['mutualist_id', 'model', 'cwd']) {
     if (i[k] !== undefined && typeof i[k] !== 'string') return { deny: k + ' must be a string' }
   }
+  // Before anything reads a file (the endpoints file, the history).
+  if (input.mutualist_id !== undefined && !ID_PATTERN.test(input.mutualist_id)) return { deny: 'invalid mutualist_id' }
   const id = input.mutualist_id ?? deps.newId()
   if (busy.has(id)) return { deny: 'mutualist_id ' + id + ' is busy with another call' }
   busy.add(id)
   // Every api_key of every endpoint, removed from whatever the call returns.
   const keys = [settings.apiKey]
-  const redact = (t: string) => keys.filter(Boolean).reduce((s, k) => s.split(k).join('[redacted]'), t)
   try {
     const listed = await loadEndpoints(settings, deps)
     if ('endpoints' in listed) keys.push(...listed.endpoints.map(e => e.apiKey))
     const out = 'deny' in listed ? listed : await turn(input, id, listed.endpoints, keys, deps)
-    return 'deny' in out ? { deny: redact(out.deny) } : { result: redact(out.result) }
+    return 'deny' in out ? { deny: redact(out.deny, keys) } : { result: redact(out.result, keys) }
   } catch (err) {
-    return { deny: 'mutualist failed: ' + redact(String(err)) }
+    return { deny: 'mutualist failed: ' + redact(String(err), keys) }
   } finally {
     busy.delete(id)
   }
@@ -88,7 +89,7 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
     history.messages = body.messages
     let r: Awaited<ReturnType<typeof requestCompletion>>
     if (endpoint) {
-      r = await requestCompletion(endpoint, { ...body, model: history.model }, deps)
+      r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys)
       if ('error' in r) {
         if (deps.signal?.aborted) return fail(r.error)
         return fail('endpoint ' + endpoint.name + ' failed: ' + r.error + '. This conversation stays on ' + endpoint.name +
@@ -100,7 +101,7 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
       r = { error: '' }
       for (const e of endpoints) {
         const model = input.model ?? e.model
-        r = await requestCompletion(e, { ...body, model }, deps)
+        r = await requestCompletion(e, { ...body, model }, deps, keys)
         if (!('error' in r)) {
           endpoint = e
           history.endpoint = e.name
