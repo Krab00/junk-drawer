@@ -202,8 +202,8 @@ printf '%s\n' '// an fs call and a path check go through deps, never a Node modu
     'const reply = await deps.fetch(url, init)' 'export const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/' >"$fix/core-ok.ts"
 [ -z "$(mutualist_core_hits "$fix/core-ok.ts")" ] || { echo "mutualist: the core check hits clean code:"; mutualist_core_hits "$fix/core-ok.ts"; exit 1; }
 n=0
-for line in "base 10.1.2.3" "base 172.20.0.5" "base $(printf '%s.%s' 192 168).0.10" "port ${local_ports%%|*}" \
-    "port $(printf '%s' "$local_ports" | cut -d'|' -f2)" "base http://localhost:${local_ports##*|}/v1" \
+for line in "base 10.1.2.3" "base 172.20.0.5" "base $(printf '%s.%s' 192 168).0.10" "port $((8000 + 80))" \
+    "port $((5000 + 180))" "base http://localhost:$((18000 + 80))/v1" \
     "key sk-$tok" "key $(printf '%s' ghp)_$tok" "Authorization: Bearer $tok" "key hf_$tok" \
     'see claude.ai/code/session_x' 'base https://gateway.internal.lan/v1' 'base http://user@10.0.0.1/v1'; do
     n=$((n + 1))
