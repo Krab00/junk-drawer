@@ -99,6 +99,14 @@ test('AC6: edit_file names the cause: not found vs more than once', async () => 
   expect(await runTool(call('edit_file', { path: 'f', old_string: 'a', new_string: 'N' }), '/work', f.deps)).toContain('more than once')
 })
 
+test('AC6: edit_file with an empty old_string says so', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/f', '')
+  const t = await runTool(call('edit_file', { path: 'f', old_string: '', new_string: 'N' }), '/work', f.deps)
+  expect(t).toContain('must not be empty')
+  expect(f.files.get('/work/f')).toBe('')
+})
+
 test('AC6: edit_file of a missing file is an error text', async () => {
   const f = fakeDeps()
   const t = await runTool(call('edit_file', { path: 'nope', old_string: 'a', new_string: 'b' }), '/work', f.deps)
@@ -154,6 +162,7 @@ test('AC6: malformed or non-object arguments are an error text', async () => {
     const f = fakeDeps()
     const t = await runTool(call('read_file', a), '/w', f.deps)
     expect(isError(t)).toBe(true)
+    expect(t).toContain(a.startsWith('{') || a === '' ? 'not valid JSON' : 'must be a JSON object')
   }
 })
 
