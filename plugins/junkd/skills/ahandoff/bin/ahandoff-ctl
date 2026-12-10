@@ -891,7 +891,8 @@ def print_help() -> None:
         """Usage: ahandoff-ctl [--repo <dir>] <subcommand> [options]
 
 Subcommands:
-  codex {start,status,pause,resume} --task <id>       Control an explicitly selected Codex task
+  codex {start,status,pause,resume} [--task <id>]     Control Codex backlog factory or selected task
+  codex start [--base <branch>] [--foreground]        Launch Astra backlog orchestration
   start [prompt] [--threshold <val>] [--foreground]   Start detached 24/7 factory supervisor
   status [--json] [--session <id>]                    Show factory state and interactive arming
   arm [--session <id>]                               Arm an interactive Antigravity session

@@ -4,18 +4,21 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sqlite3
 import tempfile
 import time
 
 bin_dir = Path(__file__).resolve().parents[1] / "plugins/junkd/skills/ahandoff/bin"
 old = "11111111-1111-4111-8111-111111111111"
 new = "22222222-2222-4222-8222-222222222222"
+last = "33333333-3333-4333-8333-333333333333"
 with tempfile.TemporaryDirectory() as tmp:
     project = Path(tmp)
     env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], CODEX_HOME=tmp + "/home")
     tasks = project / ".orch/tasks"
     tasks.mkdir(parents=True)
-    (tasks / "T1.md").write_text("selected task")
+    (project / ".orch/config.md").write_text("---\nbackend: adhoc\ntasks_dir: .orch/tasks\n---\n")
+    (tasks / "T1.md").write_text("---\nstatus: todo\n---\nselected task")
     fake = project / "codex"
     fake.write_text("""#!/usr/bin/env python3
 import json, os, sys, time
@@ -31,6 +34,11 @@ if phase == "crash":
 if phase == "partial":
     sys.stdout.write('{"type":"thread.st')
     sys.exit(1)
+if phase == "noop":
+    assert sys.argv[1:] == ["exec", "resume", "OLD", "--json", "-"]
+    print(json.dumps({"type":"thread.started", "thread_id":"OLD"}), flush=True)
+    print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5}}), flush=True)
+    sys.exit(0)
 if phase == "error":
     assert sys.argv[1:] == ["exec", "resume", "OLD", "--json", "-"]
     print(json.dumps({"type":"thread.started", "thread_id":"OLD"}), flush=True)
@@ -46,6 +54,7 @@ print(event[8:], flush=True)
 if phase == "start":
     time.sleep(20)
 if phase == "fresh":
+    Path(".orch/tasks/T1.md").write_text("---\\nstatus: done\\n---\\n")
     print(json.dumps({"type":"error","message":"reconnecting"}), flush=True)
 print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), flush=True)
 """.replace("OLD", old).replace("NEW", new))
@@ -100,6 +109,9 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), 
     finally:
         if runner.poll() is None:
             runner.kill()
+    mode.write_text("noop")
+    assert ctl("resume", "--foreground", check=False).returncode
+    assert state()["phase"] == "WAITING_HUMAN" and state()["thread_id"] == old
     mode.write_text("error")
     assert ctl("resume", "--foreground", check=False).returncode
     assert state()["error"] == "approval required" and state()["thread_id"] == old
@@ -119,3 +131,130 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), 
     assert state()["phase"] == "DONE" and state()["thread_id"] == new
     assert handoff("load", new, checkpoint).returncode
     assert ctl("resume", "--fresh", checkpoint, check=False).returncode
+
+
+# The supported backlog entry point must verify the designated checkout even when
+# the main task store is stale. A cumulative token count alone must not rotate.
+with tempfile.TemporaryDirectory() as tmp:
+    project = Path(tmp).resolve()
+    env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], CODEX_HOME=tmp + "/home")
+    checkout = project / ".worktrees/orch"
+    for root in (project, checkout):
+        tasks = root / ".orch/tasks"
+        tasks.mkdir(parents=True)
+        (root / ".orch/config.md").write_text("---\nbackend: adhoc\ntasks_dir: .orch/tasks\n---\n")
+        (tasks / "T1.md").write_text("---\nstatus: done\n---\n")
+        (tasks / "T2.md").write_text("---\nstatus: todo\n---\n")
+        (tasks / "T3.md").write_text("---\nstatus: todo\n---\n")
+    fake = project / "codex"
+    fake.write_text("""#!/usr/bin/env python3
+import fcntl, json, os, subprocess, sys, time
+from pathlib import Path
+prompt = sys.stdin.read()
+if sys.argv[1:] == ["exec", "--model", "gpt-6.2-astra", "resume", "OLD", "--json", "-"]:
+    assert "Markdown handoff only" in prompt
+    child_lock = open("detached-child", "a")
+    fcntl.flock(child_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print(json.dumps({"type":"thread.started","thread_id":"OLD"}), flush=True)
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"T2: pending review of task/T2, resume fix round 2"}}), flush=True)
+    print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), flush=True)
+    sys.exit(0)
+assert sys.argv[1:] == ["exec", "--model", "gpt-6.2-astra", "--json", "-"]
+assert "$junkd:orch all --base release" in prompt
+task = Path(".worktrees/orch/.orch/tasks/T2.md")
+third = task.with_name("T3.md")
+if Path("scenario").exists():
+    outcome = Path("scenario").read_text()
+    print(json.dumps({"type":"thread.started","thread_id":"OLD"}), flush=True)
+    if outcome == "FAILED":
+        print(json.dumps({"type":"turn.failed","error":{"message":"connection failed"}}), flush=True)
+        sys.exit(1)
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"BACKLOG: "+outcome}}), flush=True)
+    print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5}}), flush=True)
+    sys.exit(0)
+lock = open("live-worker", "a")
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+if "Factory context rotation" in prompt:
+    assert "OLD" in prompt and "in_progress" in prompt and "resume fix round 2" in prompt
+    assert task.read_text().splitlines()[1] == "status: in_progress"
+    print(json.dumps({"type":"thread.started","thread_id":"NEW"}), flush=True)
+    task.write_text("---\\nstatus: done\\n---\\n")
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"BACKLOG: REMAINING — 1 (T3)"}}), flush=True)
+    print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), flush=True)
+    sys.exit(0)
+if "status: done" in task.read_text():
+    assert "status: todo" in third.read_text()
+    print(json.dumps({"type":"thread.started","thread_id":"LAST"}), flush=True)
+    third.write_text("---\\nstatus: done\\n---\\n")
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"BACKLOG: DRAINED"}}), flush=True)
+    print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10}}), flush=True)
+    sys.exit(0)
+print(json.dumps({"type":"thread.started","thread_id":"OLD"}), flush=True)
+sessions = Path(os.environ["CODEX_HOME"]) / "sessions"
+sessions.mkdir(parents=True)
+transcript = sessions / "rollout-OLD.jsonl"
+def sample(last):
+    event = {"type":"event_msg","payload":{"type":"token_count","info":{
+        "total_token_usage":{"input_tokens":999999999},
+        "last_token_usage":{"input_tokens":last}}}}
+    with transcript.open("a") as out:
+        print(json.dumps(event), file=out)
+transcript.write_text(json.dumps({"type":"session_meta","payload":{"id":"OLD","cwd":str(Path.cwd())}})+"\\n")
+sample(20)
+subprocess.Popen([sys.executable, "-c",
+    "import fcntl,time; from pathlib import Path; lock=open('detached-child','a'); "
+    "fcntl.flock(lock,fcntl.LOCK_EX); Path('child-ready').touch(); time.sleep(30)"],
+    start_new_session=True)
+while not Path("child-ready").exists():
+    time.sleep(.05)
+Path("started").touch()
+time.sleep(2)
+task.write_text("---\\nstatus: in_progress\\n---\\n")
+sample(300000)
+time.sleep(30)
+""".replace("OLD", old).replace("NEW", new).replace("LAST", last))
+    fake.chmod(0o755)
+
+    def ctl(cmd, *extra, check=True, cwd=project):
+        return subprocess.run([bin_dir / "ahandoff-ctl", "codex", cmd, *extra], cwd=cwd, env=env,
+                              capture_output=True, text=True, timeout=15, check=check)
+
+    def state():
+        return json.loads(ctl("status").stdout)
+
+    ctl("start", "--base", "release")
+    for _ in range(80):
+        if (project / "started").exists() and state().get("used_tokens") == 20:
+            break
+        time.sleep(.05)
+    assert state()["used_tokens"] == 20 and state()["thread_id"] == old
+    assert ctl("start", check=False, cwd=checkout).returncode
+    for _ in range(200):
+        if state()["phase"] in ("DRAINED", "FAILED", "WAITING_HUMAN", "BLOCKED"):
+            break
+        time.sleep(.05)
+    final = state()
+    assert final["phase"] == "DRAINED" and final["thread_id"] == last, final
+    assert final["handoff_count"] == 1 and final["canonical_checkout"] == str(checkout)
+    assert (project / ".orch/tasks/T2.md").read_text().splitlines()[1] == "status: todo"
+    assert not final.get("checkpoint")
+    with sqlite3.connect(Path(env["CODEX_HOME"]) / "junk-drawer/codex-handoff.sqlite3") as db:
+        source, markdown, recipient = db.execute(
+            "SELECT source, markdown, recipient FROM checkpoint JOIN receipt USING(id)").fetchone()
+    assert source == old and recipient == new and "resume fix round 2" in markdown
+
+    # A report is not sufficient to drain the queue. WAITING stays distinct even
+    # with blocked tasks, and renderer/worker failures have their own outcome.
+    task = checkout / ".orch/tasks/T2.md"
+    (checkout / ".orch/tasks/T3.md").write_text("---\nstatus: done\n---\n")
+    for outcome, task_status, expected in (
+        ("DRAINED", "todo", "WAITING_HUMAN"),
+        ("WAITING", "blocked", "WAITING_HUMAN"),
+        ("BLOCKED", "blocked", "BLOCKED"),
+        ("FAILED", "todo", "FAILED"),
+    ):
+        (project / "scenario").write_text(outcome)
+        task.write_text(f"---\nstatus: {task_status}\n---\n")
+        env["CODEX_HOME"] = tmp + "/case-" + outcome
+        ctl("start", "--base", "release", "--foreground", check=False)
+        assert state()["phase"] == expected, state()
