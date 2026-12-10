@@ -3,7 +3,7 @@ import { historyPath, loadHistory, saveHistory, trimToFit, truncateToolOutput } 
 import type { ChatRequest, Deps, History, Message } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
-const H: History = { model: 'test-model', cwd: '/work', messages: [{ role: 'system', content: 's' }, { role: 'user', content: 'hi' }] }
+const H: History = { endpoint: 'default', model: 'test-model', cwd: '/work', messages: [{ role: 'system', content: 's' }, { role: 'user', content: 'hi' }] }
 
 // fake deps whose reads and writes are recorded
 function spy() {
@@ -24,8 +24,8 @@ test('historyPath is <dataDir>/conversations/<id>.json', () => {
 
 test('AC7: save then load round-trips one file per id', async () => {
   const { fake, deps } = spy()
-  await saveHistory(deps, 'a1', H, '')
-  await saveHistory(deps, 'b2', { ...H, model: 'other-model' }, '')
+  await saveHistory(deps, 'a1', H, [])
+  await saveHistory(deps, 'b2', { ...H, model: 'other-model' }, [])
   expect([...fake.files.keys()].sort()).toEqual(['/data/conversations/a1.json', '/data/conversations/b2.json'])
   expect(await loadHistory(deps, 'a1')).toEqual({ history: H })
   expect(await loadHistory(deps, 'b2')).toEqual({ history: { ...H, model: 'other-model' } })
@@ -34,7 +34,7 @@ test('AC7: save then load round-trips one file per id', async () => {
 test('AC7: pending_tool_call_id survives a round-trip', async () => {
   const { deps } = spy()
   const h: History = { ...H, pending_tool_call_id: 'call1' }
-  await saveHistory(deps, 'p', h, '')
+  await saveHistory(deps, 'p', h, [])
   expect(await loadHistory(deps, 'p')).toEqual({ history: h })
 })
 
@@ -80,6 +80,8 @@ test('AC7: a wrong-shaped history file is denied (one case per check)', async ()
     {},
     'text',
     { ...H, model: 1 },
+    { ...H, endpoint: undefined },
+    { ...H, endpoint: '' },
     { ...H, cwd: null },
     { ...H, messages: 'x' },
     { ...H, messages: [null] },
@@ -100,7 +102,7 @@ test('saveHistory throws on a bad id and writes nothing', async () => {
   for (const id of ['', '../x', 'a/b', 'x'.repeat(65)]) {
     const { deps, writes } = spy()
     let threw = false
-    try { await saveHistory(deps, id, H, '') } catch { threw = true }
+    try { await saveHistory(deps, id, H, []) } catch { threw = true }
     expect(threw).toBe(true)
     expect(writes.length).toBe(0)
   }
@@ -110,6 +112,7 @@ test('AC9: saveHistory removes every occurrence of the api_key and the file stil
   const { fake, deps } = spy()
   const key = 'test-key-123'
   const h: History = {
+    endpoint: 'default',
     model: 'm-' + key,
     cwd: '/w/' + key,
     messages: [
@@ -118,7 +121,7 @@ test('AC9: saveHistory removes every occurrence of the api_key and the file stil
       { role: 'tool', tool_call_id: 'c1', content: 'x' + key + key },
     ],
   }
-  await saveHistory(deps, 'r', h, key)
+  await saveHistory(deps, 'r', h, [key])
   const text = fake.files.get('/data/conversations/r.json')!
   expect(text).not.toContain(key)
   const parsed = JSON.parse(text) as History
@@ -131,7 +134,7 @@ test('AC9: saveHistory removes every occurrence of the api_key and the file stil
 test('AC9: a secret holding a quote and a backslash is removed from its JSON-escaped form', async () => {
   const { fake, deps } = spy()
   const key = 'test"key\\123'
-  await saveHistory(deps, 'q', { ...H, messages: [{ role: 'user', content: 'k=' + key }] }, key)
+  await saveHistory(deps, 'q', { ...H, messages: [{ role: 'user', content: 'k=' + key }] }, [key])
   const text = fake.files.get('/data/conversations/q.json')!
   expect(text).not.toContain(JSON.stringify(key).slice(1, -1))
   expect(JSON.parse(text).messages[0].content).not.toContain(key)
@@ -139,7 +142,7 @@ test('AC9: a secret holding a quote and a backslash is removed from its JSON-esc
 
 test('saveHistory with an empty secret writes JSON.stringify(history) byte for byte', async () => {
   const { fake, deps } = spy()
-  await saveHistory(deps, 'e', H, '')
+  await saveHistory(deps, 'e', H, [])
   expect(fake.files.get('/data/conversations/e.json')).toBe(JSON.stringify(H))
 })
 
@@ -261,4 +264,12 @@ test('AC11: trimToFit uses MAX_BODY_BYTES (1000000) by default', () => {
   expect(toolContents(out)[0]).not.toContain('k')
   expect(toolContents(out)[1]).toBe('l'.repeat(600_000))
   expect(bytes(out)).toBeLessThanOrEqual(1_000_000)
+})
+
+test('AC19: saveHistory removes the keys of every endpoint', async () => {
+  const f = fakeDeps()
+  await saveHistory(f.deps, 'k2', { ...H, messages: [{ role: 'user', content: 'a=test-key-a b=test-key-b' }] }, ['test-key-a', '', 'test-key-b'])
+  const text = f.files.get('/data/conversations/k2.json')!
+  expect(text).not.toContain('test-key-a')
+  expect(text).not.toContain('test-key-b')
 })

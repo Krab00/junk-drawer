@@ -29,7 +29,7 @@ test('loop: one call posts system + user, the configured model and the tools; do
   const f = mk()
   f.replies.push(reply({ content: 'all done' }))
   const r = await runAgent({ prompt: 'do it' }, CFG, f.deps)
-  expect(r).toEqual({ result: JSON.stringify({ status: 'done', mutualist_id: f.tag + 1, result: 'all done' }) })
+  expect(r).toEqual({ result: JSON.stringify({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: 'all done' }) })
   expect(f.requests[0]!.url).toBe('https://api.example.invalid/v1/chat/completions')
   expect(f.requests[0]!.init.headers.authorization).toBe('Bearer ' + KEY)
   const b = body(f, 0)
@@ -48,7 +48,7 @@ test('loop: model and cwd inputs override the defaults; no authorization header 
   const f = mk()
   f.replies.push(reply({ content: null }))
   const r = await runAgent({ prompt: 'p', model: 'other-model', cwd: '/elsewhere' }, { ...CFG, apiKey: '' }, f.deps)
-  expect(parse(r)).toEqual({ status: 'done', mutualist_id: f.tag + 1, result: '' })
+  expect(parse(r)).toEqual({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: '' })
   expect(body(f, 0).model).toBe('other-model')
   expect(f.requests[0]!.init.headers.authorization).toBeUndefined()
   expect(saved(f, f.tag + 1).cwd).toBe('/elsewhere')
@@ -79,7 +79,7 @@ test('loop: tool_calls get one tool message each, in order, then a second reques
   const f = mk()
   f.replies.push(toolReply([['read_file', { path: 'a' }], ['shell', { command: 'true' }], ['no_such_tool', {}]]), reply({ content: 'fin' }))
   const r = await runAgent({ prompt: 'p' }, CFG, f.deps)
-  expect(parse(r)).toEqual({ status: 'done', mutualist_id: f.tag + 1, result: 'fin' })
+  expect(parse(r)).toEqual({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: 'fin' })
   expect(f.requests).toHaveLength(2)
   const m = body(f, 1).messages as Message[]
   expect(m).toHaveLength(6)
@@ -103,14 +103,14 @@ test('loop: ask_caller -> needs_input; the next call answers the pending id and 
   f.replies.push(toolReply([['read_file', { path: 'a' }], ['ask_caller', { question: 'Which branch?' }]]))
   const r1 = await runAgent({ prompt: 'p' }, CFG, f.deps)
   const id = f.tag + 1
-  expect(r1).toEqual({ result: JSON.stringify({ status: 'needs_input', mutualist_id: id, question: 'Which branch?' }) })
+  expect(r1).toEqual({ result: JSON.stringify({ status: 'needs_input', mutualist_id: id, endpoint: 'default', question: 'Which branch?' }) })
   expect(f.requests).toHaveLength(1)
   const h1 = saved(f, id)
   expect(h1.pending_tool_call_id).toBe('call2')
   expect(h1.messages.filter(m => m.role === 'tool').map(m => (m as { tool_call_id: string }).tool_call_id)).toEqual(['call1'])
   f.replies.push(reply({ content: 'used main' }))
   const r2 = await runAgent({ prompt: 'main', mutualist_id: id }, CFG, f.deps)
-  expect(parse(r2)).toEqual({ status: 'done', mutualist_id: id, result: 'used main' })
+  expect(parse(r2)).toEqual({ status: 'done', mutualist_id: id, endpoint: 'default', result: 'used main' })
   const m = body(f, 1).messages as Message[]
   expect(m.slice(0, h1.messages.length)).toEqual(h1.messages)
   expect(m[m.length - 1]).toEqual({ role: 'tool', tool_call_id: 'call2', content: 'main' })
@@ -121,7 +121,7 @@ test('loop: a malformed or second ask_caller gets an error tool message', async 
   const f = mk()
   f.replies.push(toolReply([['ask_caller', '{bad'], ['ask_caller', { question: 'Q1' }], ['ask_caller', { question: 'Q2' }], ['ask_caller', {}]]))
   const r = await runAgent({ prompt: 'p' }, CFG, f.deps)
-  expect(parse(r)).toEqual({ status: 'needs_input', mutualist_id: f.tag + 1, question: 'Q1' })
+  expect(parse(r)).toEqual({ status: 'needs_input', mutualist_id: f.tag + 1, endpoint: 'default', question: 'Q1' })
   const h = saved(f, f.tag + 1)
   expect(h.pending_tool_call_id).toBe('call2')
   const tools = h.messages.filter(m => m.role === 'tool') as { tool_call_id: string; content: string }[]
@@ -159,7 +159,7 @@ test('loop: 50-request cap -> incomplete, history kept, a later call continues',
   expect(h.messages).toHaveLength(2 + 50 * 2)
   expect(answered(h)).toBe(true)
   f.replies.push(reply({ content: 'finished' }))
-  expect(parse(await runAgent({ prompt: 'go on', mutualist_id: id }, CFG, f.deps))).toEqual({ status: 'done', mutualist_id: id, result: 'finished' })
+  expect(parse(await runAgent({ prompt: 'go on', mutualist_id: id }, CFG, f.deps))).toEqual({ status: 'done', mutualist_id: id, endpoint: 'default', result: 'finished' })
   expect(body(f, 50).messages).toHaveLength(2 + 50 * 2 + 1)
 })
 
@@ -170,9 +170,9 @@ test('loop: abort before a request sends nothing', async () => {
   const r = await runAgent({ prompt: 'p' }, CFG, f.deps)
   expect(f.requests).toHaveLength(0)
   expect('deny' in r && r.deny).toContain('interrupted')
-  // the loop saves before it denies, so the conversation can be continued
-  expect('deny' in r && r.deny).toContain(f.tag + 1)
-  expect(saved(f, f.tag + 1).messages).toHaveLength(2)
+  // a new conversation that no endpoint has answered leaves no history file
+  expect('deny' in r && r.deny).not.toContain(f.tag + 1)
+  expect(f.files.size).toBe(0)
 })
 
 test('loop: abort mid-reply runs no further tool, sends no further request, every tool_call_id is answered', async () => {
@@ -266,7 +266,7 @@ test('loop: a request body over 1000000 bytes has its oldest tool contents trimm
   const f = mk()
   const big = 'z'.repeat(400000)
   const h: History = {
-    model: 'test-model', cwd: '/work',
+    endpoint: 'default', model: 'test-model', cwd: '/work',
     messages: [
       { role: 'system', content: 's' }, { role: 'user', content: 'u' },
       { role: 'assistant', content: null, tool_calls: [1, 2, 3].map(i => ({ id: 'c' + i, type: 'function' as const, function: { name: 'read_file', arguments: '{}' } })) },

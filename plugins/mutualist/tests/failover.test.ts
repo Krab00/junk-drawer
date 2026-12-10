@@ -1,0 +1,151 @@
+// AC17-AC19: several endpoints, failover for a new conversation, pinning for a later turn, no key anywhere.
+import { expect, test } from 'claude-code/testing'
+import { runAgent } from '../core/loop'
+import type { History, Settings } from '../core/contract'
+import { fakeDeps, reply, status } from './fake-deps'
+
+const FILE = '/home/u/endpoints.json'
+const S: Settings = { baseUrl: 'https://a.example.invalid/v1', apiKey: 'test-key-a', model: 'model-a', endpointsFile: FILE }
+const ENDPOINTS = { endpoints: [
+  { name: 'second', base_url: 'https://b.example.invalid/v1', model: 'model-b', api_key: 'test-key-b' },
+  { name: 'third', base_url: 'https://c.example.invalid/v1', model: 'model-c' },
+] }
+const KEYS = ['test-key-a', 'test-key-b']
+
+let seq = 0
+function mk() {
+  const f = fakeDeps()
+  const tag = 'fo' + ++seq + 'x'
+  let n = 0
+  f.deps.newId = () => tag + ++n
+  f.files.set(FILE, JSON.stringify(ENDPOINTS))
+  return { ...f, tag }
+}
+const parse = (o: unknown) => JSON.parse((o as { result: string }).result)
+const host = (url: string) => url.split('/')[2]
+const hist = (f: ReturnType<typeof mk>, id: string): History => JSON.parse(f.files.get('/data/conversations/' + id + '.json')!)
+const noKey = (f: ReturnType<typeof mk>, out: unknown) => {
+  for (const k of KEYS) {
+    expect(JSON.stringify(out)).not.toContain(k)
+    for (const [p, t] of f.files) if (p.startsWith('/data/')) expect(t).not.toContain(k)
+  }
+}
+
+test('AC17: the first endpoint that answers serves the conversation and is recorded by name', async () => {
+  const f = mk()
+  f.replies.push(status(500, {}, 'boom'), reply({ content: 'from b' }))
+  const r = await runAgent({ prompt: 'p' }, S, f.deps)
+  expect(parse(r)).toEqual({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'second', result: 'from b' })
+  expect(f.requests.map(q => host(q.url))).toEqual(['a.example.invalid', 'b.example.invalid'])
+  expect(f.requests.map(q => q.init.headers.authorization)).toEqual(['Bearer test-key-a', 'Bearer test-key-b'])
+  expect(f.requests.map(q => JSON.parse(q.init.body).model)).toEqual(['model-a', 'model-b'])
+  // the same messages go to each endpoint
+  expect(JSON.parse(f.requests[1]!.init.body).messages).toEqual(JSON.parse(f.requests[0]!.init.body).messages)
+  const h = hist(f, f.tag + 1)
+  expect(h.endpoint).toBe('second')
+  expect(h.model).toBe('model-b')
+  expect(JSON.stringify(h)).not.toContain('example.invalid')
+})
+
+test('AC17: every failure kind moves on: exhausted retries, other status, network error, a 2xx that is not a completion', async () => {
+  const f = mk()
+  f.files.set(FILE, JSON.stringify({ endpoints: [
+    ...ENDPOINTS.endpoints,
+    { name: 'fourth', base_url: 'https://d.example.invalid/v1', model: 'model-d' },
+    { name: 'fifth', base_url: 'https://e.example.invalid/v1', model: 'model-e' },
+  ] }))
+  f.replies.push(
+    ...[1, 2, 3, 4, 5].map(() => status(429, { 'retry-after': '1' })), // default: 5 attempts
+    status(401, {}, 'no'), // second
+    new Error('connect refused'), // third
+    status(200, {}, 'not json'), // fourth
+    reply({ content: 'e answers' }), // fifth
+  )
+  const r = await runAgent({ prompt: 'p' }, S, f.deps)
+  expect(parse(r).endpoint).toBe('fifth')
+  expect(f.requests.length).toBe(9)
+})
+
+test('AC17: the model input replaces the model on every endpoint tried', async () => {
+  const f = mk()
+  f.replies.push(status(400), reply({ content: 'ok' }))
+  await runAgent({ prompt: 'p', model: 'my-model' }, S, f.deps)
+  expect(f.requests.map(q => JSON.parse(q.init.body).model)).toEqual(['my-model', 'my-model'])
+  expect(hist(f, f.tag + 1).model).toBe('my-model')
+})
+
+test('AC17: all endpoints failed -> deny listing each with its failure, no history file, no key', async () => {
+  const f = mk()
+  f.replies.push(status(401, {}, 'bad key test-key-a'), status(404, {}, 'echo test-key-b'), new Error('timeout'))
+  const r = await runAgent({ prompt: 'p' }, S, f.deps)
+  expect('deny' in r).toBe(true)
+  const d = (r as { deny: string }).deny
+  for (const w of ['default', '401', 'second', '404', 'third', 'timeout']) expect(d).toContain(w)
+  expect(d).not.toContain(f.tag + 1)
+  expect([...f.files.keys()].filter(p => p.startsWith('/data/'))).toEqual([])
+  noKey(f, r)
+})
+
+test('AC17: an abort during failover stops it: no further endpoint, no file', async () => {
+  const f = mk()
+  f.deps.fetch = async (url, init) => { f.requests.push({ url, init }); f.abort(); throw new Error('aborted') }
+  const r = await runAgent({ prompt: 'p' }, S, f.deps)
+  expect(f.requests.length).toBe(1)
+  expect('deny' in r).toBe(true)
+  expect([...f.files.keys()].filter(p => p.startsWith('/data/'))).toEqual([])
+})
+
+test('AC18: a later turn uses only its recorded endpoint, resolved again by name', async () => {
+  const f = mk()
+  f.replies.push(status(500), reply({ content: 'one' }))
+  const id = parse(await runAgent({ prompt: 'p' }, S, f.deps)).mutualist_id
+  // the endpoint's url and key change in the file; the conversation follows the name
+  f.files.set(FILE, JSON.stringify({ endpoints: [{ ...ENDPOINTS.endpoints[0], base_url: 'https://b2.example.invalid/v1' }, ENDPOINTS.endpoints[1]] }))
+  f.replies.push(reply({ content: 'two' }))
+  const r = await runAgent({ prompt: 'again', mutualist_id: id }, S, f.deps)
+  expect(parse(r)).toEqual({ status: 'done', mutualist_id: id, endpoint: 'second', result: 'two' })
+  expect(host(f.requests[2]!.url)).toBe('b2.example.invalid')
+  expect(f.requests[2]!.init.headers.authorization).toBe('Bearer test-key-b')
+})
+
+test('AC18: the recorded endpoint failing -> deny naming it and the next-conversation rule; no move; steps kept', async () => {
+  const f = mk()
+  f.replies.push(status(500), reply({ content: 'one' }))
+  const id = parse(await runAgent({ prompt: 'p' }, S, f.deps)).mutualist_id
+  const before = hist(f, id).messages.length
+  f.replies.push(status(401, {}, 'denied'), reply({ content: 'must not be used' }))
+  const r = await runAgent({ prompt: 'again', mutualist_id: id }, S, f.deps)
+  const d = (r as { deny: string }).deny
+  expect(d).toContain('endpoint second failed')
+  expect(d).toContain('new conversation')
+  expect(f.requests.length).toBe(3) // no request to another endpoint
+  expect(hist(f, id).endpoint).toBe('second')
+  expect(hist(f, id).messages.length).toBe(before)
+  noKey(f, r)
+})
+
+test('AC18: a recorded endpoint the config no longer has -> deny naming it, no request', async () => {
+  const f = mk()
+  f.replies.push(status(500), reply({ content: 'one' }))
+  const id = parse(await runAgent({ prompt: 'p' }, S, f.deps)).mutualist_id
+  f.files.set(FILE, JSON.stringify({ endpoints: [ENDPOINTS.endpoints[1]] }))
+  const r = await runAgent({ prompt: 'again', mutualist_id: id }, S, f.deps)
+  expect((r as { deny: string }).deny).toContain('second')
+  expect(f.requests.length).toBe(2)
+})
+
+test('AC19: no key of any endpoint in a result or a history, even when the model repeats one', async () => {
+  const f = mk()
+  f.replies.push(status(500), reply({ content: 'keys: test-key-a and test-key-b' }))
+  const r = await runAgent({ prompt: 'p' }, S, f.deps)
+  expect(parse(r).endpoint).toBe('second')
+  noKey(f, r)
+})
+
+test('AC16: a broken endpoints file -> deny with no request', async () => {
+  const f = mk()
+  f.files.set(FILE, '{oops')
+  const r = await runAgent({ prompt: 'p' }, S, f.deps)
+  expect((r as { deny: string }).deny).toContain('not valid JSON')
+  expect(f.requests.length).toBe(0)
+})

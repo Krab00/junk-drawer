@@ -32,10 +32,23 @@ export interface AgentInput {
   cwd?: string
 }
 
+// One endpoint's connection settings.
 export interface Config {
   baseUrl: string // may end with '/'; the request URL is <baseUrl without trailing slashes>/chat/completions
   apiKey: string // '' = no Authorization header
-  model: string // default model
+  model: string // the endpoint's model
+}
+
+export const DEFAULT_ENDPOINT = 'default' // the name of the /config endpoint
+
+export interface Endpoint extends Config {
+  name: string
+}
+
+// What the host hands over: the /config endpoint (fields '' when unset) and the endpoints file path ('' or absent = none).
+// The file holds { "endpoints": [ { "name", "base_url", "model", "api_key"? } ] } and is read through Deps.readFile.
+export interface Settings extends Config {
+  endpointsFile?: string
 }
 
 export interface HttpResponse {
@@ -95,6 +108,7 @@ export interface ChatRequest {
 
 // History file <dataDir>/conversations/<id>.json
 export interface History {
+  endpoint: string // the NAME of the endpoint that serves the conversation; never a URL or key
   model: string
   cwd: string
   messages: Message[]
@@ -103,9 +117,9 @@ export interface History {
 
 // The JSON text of a successful tool result.
 export type TurnResult =
-  | { status: 'done'; mutualist_id: string; result: string }
-  | { status: 'needs_input'; mutualist_id: string; question: string }
-  | { status: 'incomplete'; mutualist_id: string; result: string }
+  | { status: 'done'; mutualist_id: string; endpoint: string; result: string }
+  | { status: 'needs_input'; mutualist_id: string; endpoint: string; question: string }
+  | { status: 'incomplete'; mutualist_id: string; endpoint: string; result: string }
 
 // What the tool returns to the host: result = JSON.stringify(TurnResult), or deny = an error text.
 export type ToolOutcome = { result: string } | { deny: string }

@@ -56,7 +56,7 @@ test('AC5: tool_calls run, one role:tool message per call id, then a final reply
   expect(o.status).toBe('done')
   expect(o.result).toBe('final answer')
   expect(ID_PATTERN.test(o.mutualist_id)).toBe(true)
-  expect(Object.keys(o).sort()).toEqual(['mutualist_id', 'result', 'status'])
+  expect(Object.keys(o).sort()).toEqual(['endpoint', 'mutualist_id', 'result', 'status'])
 })
 
 test('AC6: write, read and edit go through $.fs under the cwd input; shell runs bash -c in the session cwd, no sandbox', OPTS, async ($, on) => {
@@ -157,7 +157,7 @@ test('AC8: ask_caller ends the turn with needs_input; the next call answers that
   w.replies.push(toolReply([['ask_caller', { question: 'Which branch?' }]]))
   await start($)
   const q = done(await run($, { prompt: 'deploy' }))
-  expect(q).toEqual({ status: 'needs_input', mutualist_id: q.mutualist_id, question: 'Which branch?' })
+  expect(q).toEqual({ status: 'needs_input', mutualist_id: q.mutualist_id, endpoint: 'default', question: 'Which branch?' })
   w.replies.push(reply({ content: 'deployed main' }))
   const r = done(await run($, { prompt: 'main', mutualist_id: q.mutualist_id }))
   expect(r.status).toBe('done')

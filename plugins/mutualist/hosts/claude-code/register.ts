@@ -1,6 +1,6 @@
 import type { Register } from 'claude-code'
 import { INPUT_SCHEMA } from '../../core/contract'
-import type { AgentInput, Config, Deps } from '../../core/contract'
+import type { AgentInput, Deps, Settings } from '../../core/contract'
 import { runAgent } from '../../core/loop'
 
 // Claude Code adapter: registers the Agent tool and serves its calls with the core loop over $.
@@ -10,10 +10,12 @@ const DESCRIPTION =
   'or incomplete (call again with the same mutualist_id to continue).'
 
 export const register: Register = (on, options) => {
-  const config: Config = {
-    baseUrl: String(options.base_url),
-    apiKey: options.api_key ? String(options.api_key) : '',
-    model: String(options.model),
+  const str = (v: unknown) => (v ? String(v) : '')
+  const config: Settings = {
+    baseUrl: str(options.base_url),
+    apiKey: str(options.api_key),
+    model: str(options.model),
+    endpointsFile: str(options.endpoints_file),
   }
 
   on('session.start', async ($, e, next) => {

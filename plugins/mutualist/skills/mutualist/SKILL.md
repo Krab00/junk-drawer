@@ -19,7 +19,9 @@ goes to the configured endpoint.
 
 ## The result
 
-A successful call returns JSON text: `{"status": ..., "mutualist_id": ..., "result" | "question": ...}`.
+A successful call returns JSON text: `{"status": ..., "mutualist_id": ..., "endpoint": ..., "result" | "question": ...}`.
+`endpoint` names the configured endpoint that serves the conversation: a new conversation takes the first endpoint
+that answers, and later calls with its `mutualist_id` stay on it.
 
 - `done`: `result` is the agent's final answer.
 - `needs_input`: the agent asks you `question`. Answer by calling the tool again with the same `mutualist_id`;
@@ -30,5 +32,6 @@ A successful call returns JSON text: `{"status": ..., "mutualist_id": ..., "resu
 `mutualist_id` continues a conversation: a call with it sends the earlier messages plus the new prompt, also in a
 later session. A call without it starts a new conversation.
 
-Errors (a bad config, an unknown `mutualist_id`, an HTTP failure after the retries) come back as a tool error,
-not as a status. Report them; do not retry in a loop.
+Errors (a bad config, an unknown `mutualist_id`, an HTTP failure after the retries, every endpoint failing) come back as a tool error,
+not as a status. Report them; do not retry in a loop. When the endpoint of a conversation fails, a new conversation
+(no `mutualist_id`) goes to the next endpoint.

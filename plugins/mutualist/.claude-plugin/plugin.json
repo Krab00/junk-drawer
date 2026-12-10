@@ -9,20 +9,23 @@
     "base_url": {
       "type": "string",
       "title": "Base URL",
-      "description": "OpenAI-format API base; the tool POSTs to <base_url>/chat/completions (e.g. https://openrouter.ai/api/v1)",
-      "required": true
+      "description": "OpenAI-format API base of the endpoint named default; the tool POSTs to <base_url>/chat/completions (e.g. https://openrouter.ai/api/v1). Used when base_url and model are both set"
     },
     "api_key": {
       "type": "string",
       "title": "API key",
-      "description": "Sent as Authorization: Bearer <api_key>; leave empty for an endpoint without auth",
+      "description": "API key of the endpoint named default, sent as Authorization: Bearer <api_key>; leave empty for an endpoint without auth",
       "sensitive": true
     },
     "model": {
       "type": "string",
       "title": "Default model",
-      "description": "Model id sent when a call gives no model",
-      "required": true
+      "description": "Model id of the endpoint named default (a call may give its own model)"
+    },
+    "endpoints_file": {
+      "type": "file",
+      "title": "Endpoints file",
+      "description": "Absolute path of a JSON file { \"endpoints\": [ { \"name\", \"base_url\", \"model\", \"api_key\"? } ] }, tried after the default endpoint in file order. It holds keys in plain text: keep it outside any repository"
     }
   }
 }

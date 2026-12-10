@@ -28,14 +28,20 @@ test('AC1: the module loads with api_key left out', { options: { base_url: BASE,
   expect(w.registered.length).toBe(1)
 })
 
-test('AC1: base_url is required', { options: { api_key: KEY, model: MODEL } }, async ($, on) => {
-  world(on)
-  await expect(start($)).rejects.toThrow(/did not load[\s\S]*Base URL is required/)
+test('AC16: base_url and model are not required; with no endpoint a call is denied with no request', { options: { api_key: KEY } }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  expect(w.registered.length).toBe(1)
+  const r = await run($, { prompt: 'p' })
+  expect(r.deny).toContain('no endpoint configured')
+  expect(w.sent.length).toBe(0)
 })
 
-test('AC1: model is required', { options: { base_url: BASE, api_key: KEY } }, async ($, on) => {
-  world(on)
-  await expect(start($)).rejects.toThrow(/did not load[\s\S]*Default model is required/)
+test('AC16: base_url without model is no endpoint', { options: { base_url: BASE, api_key: KEY } }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  expect((await run($, { prompt: 'p' })).deny).toContain('no endpoint configured')
+  expect(w.sent.length).toBe(0)
 })
 
 test('a failing host call becomes { deny } with the api key redacted', OPTS, async ($, on) => {

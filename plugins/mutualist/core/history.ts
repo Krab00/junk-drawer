@@ -11,7 +11,8 @@ export function historyPath(dataDir: string, id: string): string {
 function isHistory(v: unknown): v is History {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return false
   const h = v as Record<string, unknown>
-  return typeof h.model === 'string'
+  return typeof h.endpoint === 'string' && h.endpoint !== ''
+    && typeof h.model === 'string'
     && typeof h.cwd === 'string'
     && Array.isArray(h.messages)
     && h.messages.every(m => typeof m === 'object' && m !== null && ROLES.includes((m as { role: unknown }).role as string))
@@ -37,11 +38,11 @@ export async function loadHistory(deps: Deps, id: string): Promise<{ history: Hi
   return { history: value }
 }
 
-// Writes the history; every occurrence of secret (when non-empty) is replaced before the write.
-export async function saveHistory(deps: Deps, id: string, history: History, secret: string): Promise<void> {
+// Writes the history; every occurrence of each non-empty secret is replaced before the write.
+export async function saveHistory(deps: Deps, id: string, history: History, secrets: string[]): Promise<void> {
   if (!ID_PATTERN.test(id)) throw new Error('invalid mutualist_id')
   let text = JSON.stringify(history)
-  if (secret) text = text.split(JSON.stringify(secret).slice(1, -1)).join('[redacted]')
+  for (const s of secrets) if (s) text = text.split(JSON.stringify(s).slice(1, -1)).join('[redacted]')
   await deps.writeFile(historyPath(deps.dataDir, id), text)
 }
 

@@ -1,5 +1,6 @@
 import { MAX_REQUESTS } from './contract'
-import type { AgentInput, Config, Deps, History, ToolOutcome, TurnResult } from './contract'
+import type { AgentInput, Deps, Endpoint, History, Settings, ToolOutcome, TurnResult } from './contract'
+import { loadEndpoints } from './endpoints'
 import { loadHistory, saveHistory, trimToFit, truncateToolOutput } from './history'
 import { requestCompletion } from './http'
 import { runTool, TOOL_SCHEMAS } from './tools'
@@ -17,7 +18,8 @@ const busy = new Set<string>()
 const done = (r: TurnResult): ToolOutcome => ({ result: JSON.stringify(r) })
 
 // One tool call: checks the input, loads or creates the history, runs the request / tool loop, saves the history.
-export async function runAgent(input: AgentInput, config: Config, deps: Deps): Promise<ToolOutcome> {
+// A new conversation tries the endpoints in order on its first request; a later turn stays on its recorded endpoint.
+export async function runAgent(input: AgentInput, settings: Settings, deps: Deps): Promise<ToolOutcome> {
   const i = (input ?? {}) as unknown as Record<string, unknown>
   if (typeof i.prompt !== 'string' || i.prompt === '') return { deny: 'prompt must be a non-empty string' }
   for (const k of ['mutualist_id', 'model', 'cwd']) {
@@ -26,24 +28,33 @@ export async function runAgent(input: AgentInput, config: Config, deps: Deps): P
   const id = input.mutualist_id ?? deps.newId()
   if (busy.has(id)) return { deny: 'mutualist_id ' + id + ' is busy with another call' }
   busy.add(id)
+  // Every api_key of every endpoint, removed from whatever the call returns.
+  const keys = [settings.apiKey]
+  const redact = (t: string) => keys.filter(Boolean).reduce((s, k) => s.split(k).join('[redacted]'), t)
   try {
-    return await turn(input, id, config, deps)
+    const listed = await loadEndpoints(settings, deps)
+    if ('endpoints' in listed) keys.push(...listed.endpoints.map(e => e.apiKey))
+    const out = 'deny' in listed ? listed : await turn(input, id, listed.endpoints, keys, deps)
+    return 'deny' in out ? { deny: redact(out.deny) } : { result: redact(out.result) }
   } catch (err) {
-    const t = String(err)
-    return { deny: 'mutualist failed: ' + (config.apiKey ? t.split(config.apiKey).join('[redacted]') : t) }
+    return { deny: 'mutualist failed: ' + redact(String(err)) }
   } finally {
     busy.delete(id)
   }
 }
 
-async function turn(input: AgentInput, id: string, config: Config, deps: Deps): Promise<ToolOutcome> {
+async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: string[], deps: Deps): Promise<ToolOutcome> {
   let history: History
   let saved = false
+  // The endpoint of the conversation; undefined until a new conversation's first request is answered.
+  let endpoint: Endpoint | undefined
   if (input.mutualist_id !== undefined) {
     const r = await loadHistory(deps, id)
     if ('deny' in r) return r
     history = r.history
     saved = true
+    endpoint = endpoints.find(e => e.name === history.endpoint)
+    if (!endpoint) return { deny: 'endpoint ' + history.endpoint + ' of mutualist_id ' + id + ' is no longer configured' }
     if (input.model !== undefined) history.model = input.model
     if (input.cwd !== undefined) history.cwd = input.cwd
     history.cwd ??= deps.sessionCwd
@@ -55,32 +66,57 @@ async function turn(input: AgentInput, id: string, config: Config, deps: Deps): 
     }
   } else {
     history = {
-      model: input.model ?? config.model,
+      endpoint: '',
+      model: input.model ?? '',
       cwd: input.cwd ?? deps.sessionCwd,
       messages: [{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content: input.prompt }],
     }
   }
   const save = async () => {
-    await saveHistory(deps, id, history, config.apiKey)
+    await saveHistory(deps, id, history, keys)
     saved = true
   }
   const fail = (text: string): ToolOutcome => ({ deny: saved ? text + ' (mutualist_id ' + id + ')' : text })
 
   for (let n = 0; n < MAX_REQUESTS; n++) {
     if (deps.signal?.aborted) {
-      await save()
+      if (endpoint) await save() // a new conversation with no answered request leaves no file
       return fail('interrupted: the call was aborted, no further model request was sent')
     }
     const body = trimToFit({ model: history.model, messages: history.messages, tools: TOOL_SCHEMAS })
     if (!body) return fail('the conversation is too large to send to the model')
     history.messages = body.messages
-    const r = await requestCompletion(config, body, deps)
-    if ('error' in r) return fail(r.error)
+    let r: Awaited<ReturnType<typeof requestCompletion>>
+    if (endpoint) {
+      r = await requestCompletion(endpoint, { ...body, model: history.model }, deps)
+      if ('error' in r) {
+        if (deps.signal?.aborted) return fail(r.error)
+        return fail('endpoint ' + endpoint.name + ' failed: ' + r.error + '. This conversation stays on ' + endpoint.name +
+          '; a new conversation (no mutualist_id) tries the next endpoint')
+      }
+    } else {
+      // A new conversation: the first endpoint that answers serves it; the model input replaces each one's model.
+      const failures: string[] = []
+      r = { error: '' }
+      for (const e of endpoints) {
+        const model = input.model ?? e.model
+        r = await requestCompletion(e, { ...body, model }, deps)
+        if (!('error' in r)) {
+          endpoint = e
+          history.endpoint = e.name
+          history.model = model
+          break
+        }
+        if (deps.signal?.aborted) return fail(r.error)
+        failures.push(e.name + ': ' + r.error)
+      }
+      if ('error' in r) return fail('every endpoint failed: ' + failures.join('; '))
+    }
     const msg = r.message
     history.messages.push(msg)
     if (!msg.tool_calls?.length) {
       await save()
-      return done({ status: 'done', mutualist_id: id, result: msg.content ?? '' })
+      return done({ status: 'done', mutualist_id: id, endpoint: history.endpoint, result: msg.content ?? '' })
     }
     let question: string | undefined
     for (const call of msg.tool_calls) {
@@ -107,11 +143,12 @@ async function turn(input: AgentInput, id: string, config: Config, deps: Deps): 
       history.messages.push({ role: 'tool', tool_call_id: call.id, content: truncateToolOutput(content) })
     }
     await save()
-    if (question !== undefined) return done({ status: 'needs_input', mutualist_id: id, question })
+    if (question !== undefined) return done({ status: 'needs_input', mutualist_id: id, endpoint: history.endpoint, question })
   }
   return done({
     status: 'incomplete',
     mutualist_id: id,
+    endpoint: history.endpoint,
     result: 'stopped after ' + MAX_REQUESTS + ' model requests without a final reply; call again with this mutualist_id to continue',
   })
 }
