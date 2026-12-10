@@ -123,7 +123,8 @@ test('AC7: a later call with the id sends the earlier messages plus the new prom
   expect(stored.model).toBe(MODEL)
   expect(stored.cwd).toBe(SESSION_CWD)
   // The file is the source of truth: an edit of it shows in the next request.
-  stored.messages[1]!.content = 'first (edited on disk)'
+  const firstUser = stored.messages.find(x => x.role === 'user' && x.content === 'first')!
+  firstUser.content = 'first (edited on disk)'
   w.files.set(path, JSON.stringify(stored))
   w.replies.push(reply({ content: 'second answer' }))
   const r2 = done(await run($, { prompt: 'second', mutualist_id: id }))
@@ -242,7 +243,12 @@ test('AC10: after 50 requests with no final reply the tool returns incomplete an
   const r2 = done(await run($, { prompt: 'go on', mutualist_id: r.mutualist_id }))
   expect(r2.status).toBe('done')
   expect(r2.result).toBe('finished')
-  expect(w.body(50).messages.filter(m => m.role === 'tool').length).toBe(50)
+  // The stored history was consistent: every tool call of an assistant message has its role:tool answer.
+  const msgs = w.body(50).messages as { role: string; tool_call_id?: string; tool_calls?: { id: string }[] }[]
+  const answered = new Set(msgs.filter(m => m.role === 'tool').map(m => m.tool_call_id))
+  const calls = msgs.flatMap(m => m.tool_calls ?? []).map(c => c.id)
+  expect(calls.length).toBeGreaterThan(0)
+  for (const id of calls) expect(answered.has(id)).toBe(true)
 })
 
 test('a backoff that runs past the hook budget ends in a { deny }, not a missing tool', { ...OPTS, timeoutMs: 60_000 }, async ($, on) => {
