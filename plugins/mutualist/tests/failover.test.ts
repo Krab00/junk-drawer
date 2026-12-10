@@ -2,7 +2,7 @@
 import { expect, test } from 'claude-code/testing'
 import { runAgent } from '../core/loop'
 import type { History, Settings } from '../core/contract'
-import { fakeDeps, reply, status } from './fake-deps'
+import { fakeDeps, reply, status, toolReply } from './fake-deps'
 
 const FILE = '/home/u/endpoints.json'
 const S: Settings = { baseUrl: 'https://a.example.invalid/v1', apiKey: 'test-key-a', model: 'model-a', endpointsFile: FILE }
@@ -13,8 +13,8 @@ const ENDPOINTS = { endpoints: [
 const KEYS = ['test-key-a', 'test-key-b']
 
 let seq = 0
-function mk() {
-  const f = fakeDeps()
+function mk(...args: Parameters<typeof fakeDeps>) {
+  const f = fakeDeps(...args)
   const tag = 'fo' + ++seq + 'x'
   let n = 0
   f.deps.newId = () => tag + ++n
@@ -171,4 +171,54 @@ test('AC7: an invalid mutualist_id with endpoints_file set is denied with zero f
     expect(fsCalls).toBe(0)
     expect(f.requests.length).toBe(0)
   }
+})
+
+// No fragment of key (min characters and up) in text: every slice of the key, not only its prefixes.
+const noFragment = (text: string, key: string, min = 5) => {
+  for (let n = min; n <= key.length; n++) for (let i = 0; i + n <= key.length; i++) expect(text).not.toContain(key.slice(i, i + n))
+}
+
+test('AC19: a later turn on its recorded endpoint removes another endpoint key before the error text is cut', async () => {
+  const f = mk()
+  f.replies.push(status(500), reply({ content: 'one' }))
+  const id = parse(await runAgent({ prompt: 'p' }, S, f.deps)).mutualist_id
+  // the pinned endpoint (second, key test-key-b) echoes the /config key across the 200-character cut
+  f.replies.push(status(400, {}, 'x'.repeat(195) + 'test-key-a'))
+  const r = await runAgent({ prompt: 'again', mutualist_id: id }, S, f.deps)
+  const d = (r as { deny: string }).deny
+  expect(d).toContain('endpoint second failed')
+  for (const k of KEYS) noFragment(d, k)
+  for (const k of KEYS) noFragment(f.files.get('/data/conversations/' + id + '.json')!, k)
+})
+
+test('AC19 + AC11: a key across the 30000-character cut of a tool output leaves no part of it in the history', async () => {
+  // the stored tool text is 'exit code: 0\nstdout:\n' (21 characters) + stdout + '\nstderr:\n'
+  for (const key of KEYS) {
+    const f = mk(() => ({ exitCode: 0, stdout: 'x'.repeat(30000 - 21 - 5) + key + 'y'.repeat(100), stderr: '' }))
+    f.replies.push(status(500), toolReply([['shell', { command: 'cat' }]]), reply({ content: 'ok' }))
+    const r = await runAgent({ prompt: 'p' }, S, f.deps)
+    const id = parse(r).mutualist_id
+    const text = f.files.get('/data/conversations/' + id + '.json')!
+    const tool = (JSON.parse(text) as History).messages.find(m => m.role === 'tool')!
+    expect(tool.content).toContain('truncated') // still cut, with its marker
+    expect(tool.content.slice(0, 30000)).toContain('x'.repeat(29900))
+    for (const k of KEYS) { noFragment(text, k); noFragment(JSON.stringify(r), k) }
+  }
+})
+
+test('AC19: a key that contains another key is removed whole from a deny, a result and the history', async () => {
+  const long = 'sk-or-v1-0123456789abcdef0123456789abcdef'
+  const f = mk(() => ({ exitCode: 0, stdout: 'token=' + long, stderr: '' }))
+  f.files.set(FILE, JSON.stringify({ endpoints: [{ name: 'or', base_url: 'https://openrouter.ai/api/v1', model: 'm', api_key: long }] }))
+  const s: Settings = { ...S, apiKey: 'sk' } // a dummy key for a localhost gateway, inside the longer one
+  f.replies.push(status(500), toolReply([['shell', { command: 'env' }]]), reply({ content: 'it is ' + long }))
+  const r = await runAgent({ prompt: 'p' }, s, f.deps)
+  const id = parse(r).mutualist_id
+  const text = f.files.get('/data/conversations/' + id + '.json')!
+  for (const t of [JSON.stringify(r), text]) noFragment(t, long.slice(2))
+  // a deny: the recorded endpoint echoes its key
+  f.replies.push(status(401, {}, 'invalid key ' + long))
+  const d = await runAgent({ prompt: 'again', mutualist_id: id }, s, f.deps)
+  expect('deny' in d).toBe(true)
+  noFragment(JSON.stringify(d), long.slice(2))
 })

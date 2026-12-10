@@ -46,7 +46,8 @@ export async function loadEndpoints(settings: Settings, deps: Deps): Promise<{ e
   return { endpoints: list }
 }
 
-// Removes every non-empty key from a text; call it before any cut, so no part of a key survives.
+// The one redaction: removes every non-empty key from a text, the longest first (a key inside another key cannot
+// break it). Call it before any cut, so no part of a key survives.
 export function redact(text: string, keys: string[]): string {
-  return keys.filter(Boolean).reduce((s, k) => s.split(k).join('[redacted]'), text)
+  return keys.filter(Boolean).sort((a, b) => b.length - a.length).reduce((s, k) => s.split(k).join('[redacted]'), text)
 }

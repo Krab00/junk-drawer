@@ -141,7 +141,8 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
           content = 'error: ' + String(err)
         }
       }
-      history.messages.push({ role: 'tool', tool_call_id: call.id, content: truncateToolOutput(content) })
+      // Keys are removed before the cut: a key across it would leave a fragment that no later redaction finds.
+      history.messages.push({ role: 'tool', tool_call_id: call.id, content: truncateToolOutput(redact(content, keys)) })
     }
     await save()
     if (question !== undefined) return done({ status: 'needs_input', mutualist_id: id, endpoint: history.endpoint, question })

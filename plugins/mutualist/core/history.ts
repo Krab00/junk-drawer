@@ -1,5 +1,6 @@
 import { ID_PATTERN, MAX_BODY_BYTES, MAX_TOOL_OUTPUT_CHARS } from './contract'
 import type { ChatRequest, Deps, History } from './contract'
+import { redact } from './endpoints'
 
 const ROLES = ['system', 'user', 'assistant', 'tool']
 const TRIMMED = '[tool output removed to fit the request size limit]'
@@ -38,11 +39,10 @@ export async function loadHistory(deps: Deps, id: string): Promise<{ history: Hi
   return { history: value }
 }
 
-// Writes the history; every occurrence of each non-empty secret is replaced before the write.
+// Writes the history; every occurrence of each non-empty secret (in its JSON-escaped form) is redacted before the write.
 export async function saveHistory(deps: Deps, id: string, history: History, secrets: string[]): Promise<void> {
   if (!ID_PATTERN.test(id)) throw new Error('invalid mutualist_id')
-  let text = JSON.stringify(history)
-  for (const s of secrets) if (s) text = text.split(JSON.stringify(s).slice(1, -1)).join('[redacted]')
+  const text = redact(JSON.stringify(history), secrets.filter(Boolean).map(s => JSON.stringify(s).slice(1, -1)))
   await deps.writeFile(historyPath(deps.dataDir, id), text)
 }
 

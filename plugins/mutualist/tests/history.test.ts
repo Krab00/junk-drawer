@@ -273,3 +273,11 @@ test('AC19: saveHistory removes the keys of every endpoint', async () => {
   expect(text).not.toContain('test-key-a')
   expect(text).not.toContain('test-key-b')
 })
+
+test('AC19: saveHistory replaces the longest secret first, whatever the secret order', async () => {
+  for (const secrets of [['sk', 'sk-or-v1-abc'], ['sk-or-v1-abc', 'sk']]) {
+    const { fake, deps } = spy()
+    await saveHistory(deps, 'o', { ...H, messages: [{ role: 'user', content: 'token=sk-or-v1-abc and sk' }] }, secrets)
+    expect(JSON.parse(fake.files.get('/data/conversations/o.json')!).messages[0].content).toBe('token=[redacted] and [redacted]')
+  }
+})

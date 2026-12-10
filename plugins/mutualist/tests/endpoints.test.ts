@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { loadEndpoints } from '../core/endpoints'
+import { loadEndpoints, redact } from '../core/endpoints'
 import type { Settings } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
@@ -83,4 +83,13 @@ test('AC16: the file is read at each call, so an edit needs no reload', async ()
   f.files.set(FILE, JSON.stringify({ endpoints: [two.endpoints[1]] }))
   const r = await loadEndpoints({ ...NONE, endpointsFile: FILE }, f.deps)
   expect('endpoints' in r && r.endpoints.map(e => e.name)).toEqual(['second'])
+})
+
+test('AC19: redact replaces the longest key first, whatever the key order; empty keys are ignored', () => {
+  const text = 'a sk-long b sk c'
+  expect(redact(text, ['sk', 'sk-long'])).toBe('a [redacted] b [redacted] c')
+  expect(redact(text, ['sk-long', 'sk'])).toBe('a [redacted] b [redacted] c')
+  expect(redact(text, ['', 'sk-long'])).toBe('a [redacted] b sk c')
+  expect(redact(text, [''])).toBe(text)
+  expect(redact(text, [])).toBe(text)
 })
