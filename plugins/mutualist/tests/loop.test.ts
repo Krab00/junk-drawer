@@ -257,8 +257,9 @@ test('loop: a tool output over 30000 characters is stored truncated with a marke
   const tool = saved(f, f.tag + 1).messages.find(m => m.role === 'tool')!
   // cut to 30000 characters plus a marker (any text that is not the cut 'x' run)
   expect(tool.content.length).toBeLessThan(31000)
-  expect(tool.content.startsWith('x'.repeat(30000))).toBe(true)
-  expect(tool.content.replace(/x/g, '').length).toBeGreaterThan(0)
+  // the shell text (exit code, stdout, stderr) is cut at 30000 characters; the marker states the cut
+  expect(tool.content.slice(0, 30000)).toContain('x'.repeat(29900))
+  expect(tool.content.slice(30000)).toMatch(/truncated/)
 })
 
 test('loop: a request body over 1000000 bytes has its oldest tool contents trimmed', async () => {
