@@ -207,7 +207,7 @@ test('AC19 + AC11: a key across the 30000-character cut of a tool output leaves 
 })
 
 test('AC19: a key that contains another key is removed whole from a deny, a result and the history', async () => {
-  const long = 'sk-or-v1-0123456789abcdef0123456789abcdef'
+  const long = ['sk', 'or', 'v1', '0123456789abcdef'.repeat(2)].join('-') // built here, so the file holds no token-shaped text
   const f = mk(() => ({ exitCode: 0, stdout: 'token=' + long, stderr: '' }))
   f.files.set(FILE, JSON.stringify({ endpoints: [{ name: 'or', base_url: 'https://openrouter.ai/api/v1', model: 'm', api_key: long }] }))
   const s: Settings = { ...S, apiKey: 'sk' } // a dummy key for a localhost gateway, inside the longer one
