@@ -90,11 +90,12 @@ test('loop: tool_calls get one tool message each, in order, then a second reques
   expect(h.messages[6]).toEqual({ role: 'assistant', content: 'fin' })
 })
 
-test('loop: a throwing runTool still gives a tool message and the turn goes on', async () => {
+test('loop: a failing or throwing tool call still gives a tool message and the turn goes on', async () => {
   const f = mk(() => new Error('boom'))
-  f.replies.push(toolReply([['shell', { command: 'x' }]]), reply({ content: 'ok' }))
+  // the second call has no function field: a tool runner reading call.function.name throws
+  f.replies.push(reply({ content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'shell', arguments: '{"command":"x"}' } }, { id: 'c2', type: 'function' }] as never }), reply({ content: 'ok' }))
   expect(parse(await runAgent({ prompt: 'p' }, CFG, f.deps)).status).toBe('done')
-  expect((body(f, 1).messages as Message[]).filter(m => m.role === 'tool')).toHaveLength(1)
+  expect((body(f, 1).messages as Message[]).filter(m => m.role === 'tool').map(m => (m as { tool_call_id: string }).tool_call_id)).toEqual(['c1', 'c2'])
 })
 
 test('loop: ask_caller -> needs_input; the next call answers the pending id and the loop continues', async () => {
@@ -169,6 +170,9 @@ test('loop: abort before a request sends nothing', async () => {
   const r = await runAgent({ prompt: 'p' }, CFG, f.deps)
   expect(f.requests).toHaveLength(0)
   expect('deny' in r && r.deny).toContain('interrupted')
+  // the loop saves before it denies, so the conversation can be continued
+  expect('deny' in r && r.deny).toContain(f.tag + 1)
+  expect(saved(f, f.tag + 1).messages).toHaveLength(2)
 })
 
 test('loop: abort mid-reply runs no further tool, sends no further request, every tool_call_id is answered', async () => {
@@ -180,7 +184,9 @@ test('loop: abort mid-reply runs no further tool, sends no further request, ever
   expect(f.requests).toHaveLength(1)
   expect(f.execs).toHaveLength(0)
   const h = saved(f, f.tag + 1)
-  expect(h.messages.filter(m => m.role === 'tool')).toHaveLength(2)
+  const tools = h.messages.filter(m => m.role === 'tool')
+  expect(tools).toHaveLength(2)
+  for (const t of tools) expect(t.content).toContain('aborted')
   expect(answered(h)).toBe(true)
   // the question reached the caller; the pending call is answered by the next call
   expect(parse(r).status).toBe('needs_input')
