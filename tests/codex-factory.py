@@ -148,7 +148,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (tasks / "T3.md").write_text("---\nstatus: todo\n---\n")
     fake = project / "codex"
     fake.write_text("""#!/usr/bin/env python3
-import fcntl, json, os, subprocess, sys, time
+import fcntl, json, os, shutil, subprocess, sys, time
 from pathlib import Path
 prompt = sys.stdin.read()
 if sys.argv[1:] == ["exec", "--model", "gpt-6.2-astra", "resume", "OLD", "--json", "-"]:
@@ -160,35 +160,46 @@ if sys.argv[1:] == ["exec", "--model", "gpt-6.2-astra", "resume", "OLD", "--json
     print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), flush=True)
     sys.exit(0)
 assert sys.argv[1:] == ["exec", "--model", "gpt-6.2-astra", "--json", "-"]
-assert "$junkd:orch all --base release" in prompt
+assert os.environ["JUNKD_FACTORY_WORKER"] == "1"
 task = Path(".worktrees/orch/.orch/tasks/T2.md")
 third = task.with_name("T3.md")
 if Path("scenario").exists():
+    assert "$junkd:orch all --base release" in prompt
     outcome = Path("scenario").read_text()
     print(json.dumps({"type":"thread.started","thread_id":"OLD"}), flush=True)
     if outcome == "FAILED":
         print(json.dumps({"type":"turn.failed","error":{"message":"connection failed"}}), flush=True)
         sys.exit(1)
+    if outcome == "MISSING":
+        shutil.rmtree(task.parent.parent)
+        outcome = "DRAINED"
+    if outcome == "EMPTY":
+        for entry in task.parent.glob("*.md"):
+            entry.unlink()
+        outcome = "DRAINED"
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"BACKLOG: "+outcome}}), flush=True)
     print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5}}), flush=True)
     sys.exit(0)
 lock = open("live-worker", "a")
 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 if "Factory context rotation" in prompt:
+    assert "$junkd:orch all --base release" in prompt
     assert "OLD" in prompt and "in_progress" in prompt and "resume fix round 2" in prompt
     assert task.read_text().splitlines()[1] == "status: in_progress"
     print(json.dumps({"type":"thread.started","thread_id":"NEW"}), flush=True)
     task.write_text("---\\nstatus: done\\n---\\n")
-    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"BACKLOG: REMAINING — 1 (T3)"}}), flush=True)
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"BACKLOG: REMAINING — 1 (T3); resume: /junkd:orch all --base task/T2 --no-auto-merge --skip ui --with test-plan"}}), flush=True)
     print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), flush=True)
     sys.exit(0)
 if "status: done" in task.read_text():
+    assert "$junkd:orch all --base task/T2 --no-auto-merge --skip ui --with test-plan" in prompt
     assert "status: todo" in third.read_text()
     print(json.dumps({"type":"thread.started","thread_id":"LAST"}), flush=True)
     third.write_text("---\\nstatus: done\\n---\\n")
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"BACKLOG: DRAINED"}}), flush=True)
     print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10}}), flush=True)
     sys.exit(0)
+assert "$junkd:orch all --base release" in prompt
 print(json.dumps({"type":"thread.started","thread_id":"OLD"}), flush=True)
 sessions = Path(os.environ["CODEX_HOME"]) / "sessions"
 sessions.mkdir(parents=True)
@@ -236,6 +247,8 @@ time.sleep(30)
     final = state()
     assert final["phase"] == "DRAINED" and final["thread_id"] == last, final
     assert final["handoff_count"] == 1 and final["canonical_checkout"] == str(checkout)
+    assert final["base"] == "release" and final["resume_args"] == [
+        "--base", "task/T2", "--no-auto-merge", "--skip", "ui", "--with", "test-plan"]
     assert (project / ".orch/tasks/T2.md").read_text().splitlines()[1] == "status: todo"
     assert not final.get("checkpoint")
     with sqlite3.connect(Path(env["CODEX_HOME"]) / "junk-drawer/codex-handoff.sqlite3") as db:
@@ -258,3 +271,77 @@ time.sleep(30)
         env["CODEX_HOME"] = tmp + "/case-" + outcome
         ctl("start", "--base", "release", "--foreground", check=False)
         assert state()["phase"] == expected, state()
+
+    # Previously unfinished IDs and the designated checkout must remain available.
+    for entry in (project / ".orch/tasks").glob("*.md"):
+        entry.write_text("---\nstatus: done\n---\n")
+    for outcome in ("EMPTY", "MISSING"):
+        (project / "scenario").write_text(outcome)
+        task.write_text("---\nstatus: todo\n---\n")
+        env["CODEX_HOME"] = tmp + "/case-" + outcome
+        ctl("start", "--base", "release", "--foreground", check=False)
+        assert state()["phase"] == "FAILED", state()
+
+
+# A real Git orchestration worktree without a tracked .orch uses the local store.
+# Once .orch is tracked, the same fallback would read stale task files.
+with tempfile.TemporaryDirectory() as tmp:
+    project = Path(tmp).resolve()
+    env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], CODEX_HOME=tmp + "/home")
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=project, env=env, capture_output=True, check=True)
+
+    git("init", "-q")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-qm", "base")
+    git("worktree", "add", ".worktrees/orch", "-b", "orch/run")
+    tasks = project / ".orch/tasks"
+    tasks.mkdir(parents=True)
+    (project / ".orch/config.md").write_text("---\nbackend: adhoc\ntasks_dir: .orch/tasks\n---\n")
+    task = tasks / "T1.md"
+    task.write_text("---\nstatus: todo\n---\n")
+    fake = project / "codex"
+    fake.write_text("""#!/usr/bin/env python3
+import json
+from pathlib import Path
+print(json.dumps({"type":"thread.started","thread_id":"OLD"}), flush=True)
+task = Path(".orch/tasks/T1.md")
+if task.is_file():
+    task.write_text("---\\nstatus: done\\n---\\n")
+print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"BACKLOG: DRAINED"}}), flush=True)
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5}}), flush=True)
+""".replace("OLD", old))
+    fake.chmod(0o755)
+
+    def ctl(cmd, *extra):
+        return subprocess.run([bin_dir / "ahandoff-ctl", "codex", cmd, *extra], cwd=project, env=env,
+                              capture_output=True, text=True, timeout=15)
+    assert ctl("start", "--foreground").returncode == 0
+    assert json.loads(ctl("status").stdout)["phase"] == "DRAINED"
+    git("add", ".orch")
+    env["CODEX_HOME"] = tmp + "/tracked-home"
+    assert ctl("start", "--foreground").returncode
+    assert json.loads(ctl("status").stdout)["phase"] == "FAILED"
+
+    # A genuine orch/run sibling with a different queue is stale for a main
+    # checkout launch, even though all of the sibling's tasks are done.
+    task.write_text("---\nstatus: todo\n---\n")
+    git("add", ".orch")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "launch queue")
+    sibling = project / ".worktrees/orch"
+    (sibling / ".orch/tasks").mkdir(parents=True)
+    (sibling / ".orch/config.md").write_text("---\nbackend: adhoc\ntasks_dir: .orch/tasks\n---\n")
+    (sibling / ".orch/tasks/OLD-QUEUE.md").write_text("---\nstatus: done\n---\n")
+    env["CODEX_HOME"] = tmp + "/stale-home"
+    assert ctl("start", "--foreground").returncode == 0
+    stale = json.loads(ctl("status").stdout)
+    assert stale["phase"] == "DRAINED", stale
+    isolated = Path(stale["factory_checkout"])
+    assert isolated != sibling and isolated.parent == sibling.parent
+    assert stale["worker_cwd"] == stale["canonical_checkout"] == str(isolated)
+    assert (isolated / ".orch/tasks/T1.md").read_text().splitlines()[1] == "status: done"
+    assert task.read_text().splitlines()[1] == "status: todo"
+    assert (sibling / ".orch/tasks/OLD-QUEUE.md").read_text().splitlines()[1] == "status: done"
+    assert not (sibling / ".orch/tasks/T1.md").exists()
+    env["CODEX_HOME"] = tmp + "/explicit-sibling"
+    assert ctl("start", "--foreground", "--repo", str(sibling)).returncode == 0
+    assert json.loads(ctl("status").stdout)["phase"] == "DRAINED"

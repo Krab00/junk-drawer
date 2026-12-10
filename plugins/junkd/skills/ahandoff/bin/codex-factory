@@ -17,6 +17,40 @@ import time
 import uuid
 
 
+def resume_arguments(report):
+    """Accept only the documented orch all continuation command and settled flags."""
+    _, marker, command = report.partition("; resume: ")
+    if not marker:
+        raise ValueError("REMAINING report lacks an orch resume command")
+    tokens = shlex.split(command)
+    if tokens[:2] not in (["$junkd:orch", "all"], ["/junkd:orch", "all"]):
+        raise ValueError("invalid orch all resume command")
+    args = tokens[2:]
+    stages = {"test-audit", "ui", "e2e", "test-plan", "security", "direction", "pr-monitor"}
+    values = {}
+    merge_flags = {"--auto-merge", "--no-auto-merge"}
+    iterator = iter(args)
+    for flag in iterator:
+        if flag in values or flag not in {"--base", "--skip", "--with", *merge_flags}:
+            raise ValueError("invalid orch resume flag")
+        value = True if flag in merge_flags else next(iterator, None)
+        if flag == "--base":
+            if not value or subprocess.run(
+                ["git", "check-ref-format", "refs/heads/" + value], capture_output=True
+            ).returncode or value.startswith("-"):
+                raise ValueError("invalid orch resume base")
+        elif flag in ("--skip", "--with"):
+            allowed = stages | ({"none"} if flag == "--skip" else set())
+            if not value or not set(value.split(",")) <= allowed or ("none" in value.split(",") and value != "none"):
+                raise ValueError("invalid orch resume stages")
+        values[flag] = value
+    if "--base" not in values or len(merge_flags & values.keys()) > 1:
+        raise ValueError("invalid orch continuation flags")
+    if (set(values.get("--skip", "").split(",")) & set(values.get("--with", "").split(","))) - {""}:
+        raise ValueError("conflicting orch resume stages")
+    return args
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["start", "resume", "pause", "status"])
@@ -35,7 +69,8 @@ def main():
     skills = Path(__file__).resolve().parents[2]
     orch_state = skills / "orch/bin/orch-state"
     project = Path(subprocess.check_output([orch_state, "root"], text=True).strip()).resolve()
-    if project.name == "orch" and project.parent.name == ".worktrees":
+    explicit_orch_checkout = project if (project.name == "orch" or project.name.startswith("orch-")) and project.parent.name == ".worktrees" else None
+    if explicit_orch_checkout:
         project = project.parent.parent
     os.chdir(project)
     data = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "junk-drawer"
@@ -46,36 +81,110 @@ def main():
     pause = directory / "pause"
     rotate = directory / "rotate"
 
+    def isolate_checkout():
+        # Do not reuse or modify an unrelated prior run's bookkeeping. A fresh
+        # worktree of HEAD is faithful only if the launch task store is committed.
+        config = project / ".orch/config.md"
+        if not config.is_file():
+            config = project / ".claude/orch.config.md"
+        tasks_dir = Path(subprocess.check_output([orch_state, "tasks-dir"], cwd=project, text=True).strip())
+        tracked = subprocess.run(["git", "ls-files", "--error-unmatch", "--", str(config),
+                                  *(str(p) for p in tasks_dir.glob("*.md") if not p.name.startswith("_"))],
+                                 cwd=project, capture_output=True)
+        changes = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all",
+                                           "--", str(config), str(tasks_dir)], cwd=project, text=True)
+        if tracked.returncode or changes.strip():
+            raise ValueError("stale orch/run checkout; commit the launch task store before starting a new factory")
+        suffix = uuid.uuid4().hex[:12]
+        checkout = project / ".worktrees" / ("orch-" + suffix)
+        branch = "orch/run-" + suffix
+        subprocess.run(["git", "worktree", "add", "-b", branch, str(checkout), "HEAD"],
+                       cwd=project, check=True, stdout=subprocess.DEVNULL)
+        state.update(factory_checkout=str(checkout), factory_branch=branch)
+        save()
+        return canonical()
+
     def canonical():
-        checkout = project / ".worktrees/orch"
-        if not checkout.is_dir():
-            if state.get("canonical_checkout") == str(checkout):
-                raise ValueError("canonical orchestration checkout disappeared")
+        checkout = Path(state.get("factory_checkout") or explicit_orch_checkout or project / ".worktrees/orch")
+        expected_checkout = checkout
+        expected_branch = state.get("factory_branch") or ("orch/run" + checkout.name[len("orch"):])
+        if checkout.is_dir():
+            project_git = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=project,
+                                         text=True, capture_output=True)
+            if project_git.returncode == 0:
+                checkout_git = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=checkout,
+                                              text=True, capture_output=True)
+                branch = subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=checkout,
+                                        text=True, capture_output=True)
+                if (checkout_git.returncode or
+                        (checkout / checkout_git.stdout.strip()).resolve() != (project / project_git.stdout.strip()).resolve()
+                        or branch.stdout.strip() != expected_branch):
+                    raise ValueError("invalid orchestration worktree or branch")
+        else:
             checkout = project
-        root = subprocess.check_output([orch_state, "root"], cwd=checkout, text=True).strip()
-        state["canonical_checkout"] = root
+        root = Path(subprocess.check_output([orch_state, "root"], cwd=checkout, text=True).strip()).resolve()
+        pinned = state.get("canonical_checkout")
+        if (pinned == str(expected_checkout) or state.get("factory_checkout")) and root != expected_checkout:
+            raise ValueError("canonical orchestration checkout disappeared")
         tasks_dir = Path(subprocess.check_output([orch_state, "tasks-dir"], cwd=checkout, text=True).strip())
         if not tasks_dir.is_dir():
             raise ValueError("canonical tasks directory unavailable")
+        if checkout != project and root == project:
+            # orch-state deliberately falls back to the main checkout for repos
+            # whose local task store is gitignored. A tracked store must exist
+            # in the actual orchestration worktree.
+            config = project / ".orch/config.md"
+            if not config.is_file():
+                config = project / ".claude/orch.config.md"
+            tracked = subprocess.run(["git", "ls-files", "--", str(config), str(tasks_dir)],
+                                     cwd=project, capture_output=True, text=True)
+            if tracked.returncode or tracked.stdout.strip():
+                if backlog and args.command == "start" and not pinned and not explicit_orch_checkout and not state.get("factory_checkout"):
+                    return isolate_checkout()
+                raise ValueError("orchestration worktree has no canonical task store")
         listing = subprocess.check_output([orch_state, "list"], cwd=checkout, text=True)
         rows = dict(line.split()[:2] for line in listing.splitlines()[1:])
+        if root == expected_checkout and pinned != str(root) and not explicit_orch_checkout:
+            # A standard orch/run worktree may belong to an older run. Its store
+            # must cover the launch checkout's unfinished task IDs.
+            launch_listing = subprocess.check_output([orch_state, "list"], cwd=project, text=True)
+            launch_rows = dict(line.split()[:2] for line in launch_listing.splitlines()[1:])
+            missing = {task_id for task_id, status in launch_rows.items() if status != "done"} - rows.keys()
+            if missing:
+                if backlog and args.command == "start" and not pinned and not state.get("factory_checkout"):
+                    return isolate_checkout()
+                raise ValueError("orchestration worktree is missing launch checkout tasks: " + ", ".join(sorted(missing)))
+        if root == expected_checkout and explicit_orch_checkout:
+            state.update(factory_checkout=str(root), factory_branch=expected_branch)
+        state["canonical_checkout"] = str(root)
         if not backlog:
             if task not in rows:
                 raise ValueError("task file unavailable")
             rows = {task: rows[task]}
         if any(status not in ("todo", "in_progress", "done", "blocked") for status in rows.values()):
             raise ValueError("invalid canonical task status")
+        missing = set(state.get("unresolved_tasks", [])) - rows.keys()
+        if missing:
+            raise ValueError("unfinished canonical tasks disappeared: " + ", ".join(sorted(missing)))
+        state["unresolved_tasks"] = sorted(task_id for task_id, status in rows.items() if status != "done")
         return rows
 
     def orchestrate():
-        base = state.get("base")
-        command = "$junkd:orch " + task
-        if base:
-            command += " --base " + shlex.quote(base)
+        args = state.get("resume_args")
+        if args is None:
+            base = state.get("base")
+            args = ["--base", base] if base else []
+        command = "$junkd:orch " + shlex.join([task, *args])
         checkout = state.get("canonical_checkout", str(project))
-        return (f"Run {command} from {checkout}. Reuse the existing orchestration checkout if one exists. "
-                "Read current canonical task state and existing worktrees before dispatching work. "
-                "Continue unfinished work; never rerun completed tasks.")
+        instructions = (f"Run {command} from {checkout}. Reuse the existing orchestration checkout if one exists. "
+                        "Read current canonical task state and existing worktrees before dispatching work. "
+                        "Continue unfinished work; never rerun completed tasks. Preserve the authoritative "
+                        "task store until the factory verifies the final report.")
+        if state.get("factory_checkout"):
+            instructions += (f" Use the designated orchestration checkout {state['factory_checkout']} "
+                             f"on branch {state['factory_branch']} throughout bookkeeping instead of "
+                             "the default .worktrees/orch and orch/run. Leave that checkout in place.")
+        return instructions
 
     def terminate(worker):
         # Codex shell tools may own process groups separate from the exec leader.
@@ -123,7 +232,8 @@ def main():
         os.dup2(errors.fileno(), 2)
         try:
             with subprocess.Popen(cmd, stdin=instructions, stdout=output, stderr=errors,
-                                  start_new_session=True) as worker:
+                                  start_new_session=True, cwd=state.get("worker_cwd", str(project)),
+                                  env={**os.environ, "JUNKD_FACTORY_WORKER": "1"}) as worker:
                 checkpoint_deadline = time.monotonic() + 120
                 while worker.poll() is None:
                     if (pause.exists() or (not checkpointing and rotate.exists())
@@ -143,6 +253,7 @@ def main():
         # bounded, read-only summary without dispatching any more implementation.
         summary_events = directory / (thread + ".checkpoint.jsonl")
         summary_exit = directory / (thread + ".checkpoint.exit")
+        summary_exit.unlink(missing_ok=True)
         with summary_events.open("wb") as output, summary_events.with_suffix(".stderr").open("wb") as errors, tempfile.TemporaryFile() as instructions:
             instructions.write(
                 b"Context rotation: stop orchestration. Report a concrete Markdown handoff only, "
@@ -289,6 +400,8 @@ def main():
                       or state.get("worker_outcome") == "BLOCKED"):
                     state["phase"] = "BLOCKED"
                 elif backlog and current != state.get("before") and state.get("worker_outcome") != "DRAINED":
+                    if state.get("worker_outcome") == "REMAINING":
+                        state["resume_args"] = resume_arguments(state["worker_report"])
                     state["phase"] = "CONTINUING"
                 else:
                     state["phase"] = "WAITING_HUMAN"
@@ -327,7 +440,7 @@ def main():
             return
         thread = state.get("thread_id")
         if args.base:
-            if state.get("base") and args.base != state["base"]:
+            if (args.command == "resume" or state.get("base")) and args.base != state.get("base"):
                 sys.exit("factory base differs from recorded base")
             state["base"] = args.base
         if backlog:
@@ -338,7 +451,12 @@ def main():
         if args.command == "start":
             if thread or state["phase"] not in ("IDLE", "WAITING_HUMAN", "PAUSED", "INTERRUPTED", "FAILED"):
                 sys.exit("task already started")
-            canonical()
+            try:
+                canonical()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                state.update(phase="FAILED", error=str(exc))
+                save()
+                raise
             if backlog:
                 prompt = orchestrate()
             else:
@@ -360,7 +478,7 @@ def main():
                                      (selected_checkpoint, str(project), thread)).fetchone()
                 if not row:
                     sys.exit("checkpoint does not belong to this task's current thread")
-                prompt = f"Continue task {task} from this checkpoint:\n\n" + row[0]
+                prompt = (orchestrate() if backlog else f"Continue task {task} from this checkpoint:") + "\n\n" + row[0]
                 state["checkpoint"] = selected_checkpoint
                 state["source"] = thread
                 thread = None
@@ -386,13 +504,19 @@ def main():
             if thread:
                 cmd += ["resume", thread]
             cmd += ["--json", "-"]
+            try:
+                before = canonical()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                state.update(phase="FAILED", error=str(exc))
+                save()
+                raise
             with events.open("wb") as output, (directory / "worker.stderr").open("wb") as errors, tempfile.TemporaryFile() as instructions:
                 instructions.write(prompt.encode())
                 instructions.seek(0)
                 rotate.unlink(missing_ok=True)
                 result.unlink(missing_ok=True)
                 state.update(phase="RUNNING", expected=thread, started=False, completed=False,
-                             before=canonical(), used_tokens=0)
+                             before=before, used_tokens=0, worker_cwd=state.get("factory_checkout", str(project)))
                 state.pop("error", None)
                 state.pop("worker_outcome", None)
                 state.pop("worker_report", None)
