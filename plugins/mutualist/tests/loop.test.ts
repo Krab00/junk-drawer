@@ -255,8 +255,10 @@ test('loop: a tool output over 30000 characters is stored truncated with a marke
   await runAgent({ prompt: 'p' }, CFG, f.deps)
   expect(f.execs).toHaveLength(1)
   const tool = saved(f, f.tag + 1).messages.find(m => m.role === 'tool')!
+  // cut to 30000 characters plus a marker (any text that is not the cut 'x' run)
   expect(tool.content.length).toBeLessThan(31000)
-  expect(tool.content.length).toBeGreaterThan(30000 - 1000)
+  expect(tool.content.startsWith('x'.repeat(30000))).toBe(true)
+  expect(tool.content.replace(/x/g, '').length).toBeGreaterThan(0)
 })
 
 test('loop: a request body over 1000000 bytes has its oldest tool contents trimmed', async () => {
@@ -278,13 +280,15 @@ test('loop: a request body over 1000000 bytes has its oldest tool contents trimm
   const m = JSON.parse(sent).messages as Message[]
   expect(m[3]!.content).not.toBe(big)
   expect(m[5]!.content).toBe(big)
+  // the trimmed messages are what the history keeps
+  expect(saved(f, 'old1').messages[3]!.content).toBe(m[3]!.content)
 })
 
 test('loop: a body that cannot fit is denied with no request', async () => {
   const f = mk()
   f.replies.push(reply({ content: 'x' }))
   const r = await runAgent({ prompt: 'q'.repeat(1100000) }, CFG, f.deps)
-  expect('deny' in r).toBe(true)
+  expect('deny' in r && r.deny).toContain('too large')
   expect(f.requests).toHaveLength(0)
 })
 
