@@ -383,6 +383,17 @@ SCHEMA: List[Dict[str, Any]] = [
         "title": "Auto-merge: allow PM-REVIEW rows",
         "description": "Off (default): a task with a PM-REVIEW row is never auto-merged; its PR stays draft for a human. On: PM-REVIEW rows do not block an auto-merge.",
     },
+    {
+        "key": "orch_delegate_tools",
+        "group": "orch",
+        "tab": "orch",
+        "field": "delegate_tools",
+        "type": "string",
+        "default": "mcp__mutualist__Agent",
+        "main": False,
+        "title": "Main-loop delegate tools",
+        "description": "Comma-separated exact tool names (for example mcp__mutualist__Agent) that the guarded main loop may call directly as delegation; empty disables external delegate tools.",
+    },
     # ── tldr (tab: junkd) ────────────────────────────────────────────────────
     {
         "key": "tldr_enabled",
@@ -624,6 +635,42 @@ SCHEMA: List[Dict[str, Any]] = [
 BY_KEY: Dict[str, Dict[str, Any]] = {entry["key"]: entry for entry in SCHEMA}
 TOKEN_SUFFIX_RE = re.compile(r"^(\d+)([kKmM]?)$")
 INT_RE = re.compile(r"^[+-]?\d+$")
+DELEGATE_TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def parse_delegate_tools(raw: Any) -> Optional[List[str]]:
+    allow_empty = True
+    if isinstance(raw, list):
+        items: List[Any] = raw
+    elif isinstance(raw, str):
+        trimmed = raw.strip()
+        if trimmed == "":
+            return []
+        if trimmed.startswith("["):
+            try:
+                parsed = json.loads(trimmed)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(parsed, list):
+                return None
+            items = parsed
+        else:
+            items = [p.strip() for p in trimmed.split(",") if p.strip()]
+            allow_empty = False
+    else:
+        return None
+    out: List[str] = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, str):
+            return None
+        name = item.strip()
+        if not DELEGATE_TOOL_RE.fullmatch(name):
+            return None
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out if (allow_empty or out) else None
 
 
 def die(msg: str, code: int = 1) -> "NoReturn":  # type: ignore[name-defined]
@@ -719,6 +766,11 @@ def coerce_value(entry: Dict[str, Any], raw: Any) -> Tuple[Optional[Any], Option
         return n, None
 
     if kind == "string":
+        if key == "orch_delegate_tools":
+            parsed_tools = parse_delegate_tools(raw)
+            if parsed_tools is None:
+                return None, f"invalid value for {key}: {raw!r} (expected comma-separated exact tool names or empty)"
+            return ",".join(parsed_tools), None
         if isinstance(raw, (dict, list, bool)) or raw is None:
             return None, f"invalid string for {key}: {raw!r}"
         s = str(raw).strip()

@@ -179,6 +179,12 @@
       "description": "Off (default): a task with a PM-REVIEW row is never auto-merged; its PR stays draft for a human. On: PM-REVIEW rows do not block an auto-merge.",
       "default": false
     },
+    "orch_delegate_tools": {
+      "type": "string",
+      "title": "Main-loop delegate tools",
+      "description": "Comma-separated exact tool names (for example mcp__mutualist__Agent) that the guarded main loop may call directly as delegation; empty disables external delegate tools.",
+      "default": "mcp__mutualist__Agent"
+    },
     "tldr_enabled": {
       "type": "boolean",
       "title": "TL;DR: enabled",
