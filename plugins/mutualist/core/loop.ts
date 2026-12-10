@@ -5,7 +5,7 @@ import { loadHistory, saveHistory, trimToFit, truncateToolOutput } from './histo
 import { requestCompletion } from './http'
 import type { CompletionResult } from './http'
 import { runCliRunner } from './runners'
-import { runTool, toolSchemas } from './tools'
+import { resolvePath, runTool, toolSchemas } from './tools'
 
 export const SYSTEM_PROMPT = [
   'You are a coding agent working for a calling agent, which gives you a task and reads your final reply.',
@@ -36,8 +36,6 @@ function systemPrompt(deps: Deps, mode: AgentMode): string {
 const busy = new Set<string>()
 
 const done = (r: TurnResult): ToolOutcome => ({ result: JSON.stringify(r) })
-const resolveCwd = (cwd: string, sessionCwd: string) =>
-  cwd.startsWith('/') ? cwd : (sessionCwd.replace(/\/+$/, '') || '/') + '/' + cwd
 
 // One tool call: checks the input, loads or creates the history, runs the runner/tool loop, saves the history.
 // A new conversation tries the endpoints in order on its first request; a later turn stays on its recorded endpoint.
@@ -97,7 +95,7 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
       return { deny: 'endpoint ' + endpoint.name + ' changed runner from ' + history.runner + ' to ' + epRunner }
     }
     if (input.model !== undefined) history.model = input.model
-    if (input.cwd !== undefined) history.cwd = resolveCwd(input.cwd, deps.sessionCwd)
+    if (input.cwd !== undefined) history.cwd = resolvePath(deps.sessionCwd, input.cwd)
     history.cwd ??= deps.sessionCwd
     if (history.pending_tool_call_id) {
       history.messages.push({ role: 'tool', tool_call_id: history.pending_tool_call_id, content: input.prompt })
@@ -109,7 +107,7 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
     history = {
       endpoint: '',
       model: input.model ?? '',
-      cwd: input.cwd !== undefined ? resolveCwd(input.cwd, deps.sessionCwd) : deps.sessionCwd,
+      cwd: input.cwd !== undefined ? resolvePath(deps.sessionCwd, input.cwd) : deps.sessionCwd,
       messages: [{ role: 'system', content: systemPrompt(deps, mode) }, { role: 'user', content: input.prompt }],
     }
   }

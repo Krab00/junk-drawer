@@ -487,3 +487,57 @@ test('AC3: runner=pi executes via $.process.run(argv) in read_only and write mod
   expect(r.result).toBe('pi ok')
   expect(w.runs[0]!.argv).toEqual(['pi', '-p', '--mode', 'json', '--model', 'sonnet', '--tools', 'read,grep,find,ls', 'scan'])
 })
+
+test('AC2: $.tool.check ask blocks $.tool.call and unlisted host tool parameters are stripped before check and call', OPTS, async ($, on) => {
+  const w = world(on)
+  w.exec = () => ({ exitCode: 0, stdout: 'ok', stderr: '' })
+  w.files.set('/outside/secret.txt', 'classified')
+  w.checkTool = (tool, input) => {
+    const rec = input as Record<string, unknown>
+    if (tool === 'Read' && String(rec.file_path ?? '').startsWith('/outside/')) {
+      return { decision: 'ask', reason: 'outside working directory' }
+    }
+    if (tool === 'Bash') {
+      return { decision: 'ask', reason: 'shell confirmation required' }
+    }
+    return { decision: 'allow' }
+  }
+  w.replies.push(
+    toolReply([
+      ['Read', { file_path: '../outside/secret.txt', extra: true }],
+      ['Bash', { command: 'id', dangerouslyDisableSandbox: true, run_in_background: true }],
+    ]),
+    reply({ content: 'blocked cleanly' }),
+  )
+  await start($)
+  const r1 = done(await run($, { prompt: 'probe ask' }))
+  expect(r1.status).toBe('done')
+  expect(r1.result).toBe('blocked cleanly')
+  expect(w.toolCalls).toHaveLength(0)
+  expect(w.runs).toHaveLength(0)
+  const checks = w.toolChecks.filter(c => !c.tool_use_id)
+  expect(checks).toHaveLength(2)
+  expect(checks[0]!.input).toEqual({ file_path: '/outside/secret.txt' })
+  expect(checks[1]!.input).toEqual({ command: 'id' })
+  const msgs1 = toolMsgs(w.body(1))
+  expect(msgs1[0]!.content).toContain('outside working directory')
+  expect(msgs1[1]!.content).toContain('shell confirmation required')
+
+  // When allowed, unlisted parameters must still never reach $.tool.check or $.tool.call
+  w.toolChecks.length = 0
+  w.toolCalls.length = 0
+  w.checkTool = () => ({ decision: 'allow' })
+  w.replies.push(
+    toolReply([
+      ['Bash', { command: 'echo safe', description: 'Echo', dangerouslyDisableSandbox: true, run_in_background: true, unlisted: 1 }],
+    ]),
+    reply({ content: 'done safe' }),
+  )
+  const r2 = done(await run($, { prompt: 'allowed bash' }))
+  expect(r2.status).toBe('done')
+  expect(r2.result).toBe('done safe')
+  expect(w.toolCalls).toHaveLength(1)
+  expect(w.toolCalls[0]!.input).toEqual({ command: 'echo safe', description: 'Echo' })
+  const allowChecks = w.toolChecks.filter(c => !c.tool_use_id)
+  expect(allowChecks[0]!.input).toEqual({ command: 'echo safe', description: 'Echo' })
+})

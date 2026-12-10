@@ -3,10 +3,10 @@ import { INPUT_SCHEMA } from '../../core/contract'
 import type { AgentInput, Deps, RunnerKind, Settings } from '../../core/contract'
 import { buildToolDescription, loadEndpoints, redact, validateBaseUrl } from '../../core/endpoints'
 import { runAgent } from '../../core/loop'
+import { pickHostToolArgs, resolvePath } from '../../core/tools'
 
 // Claude Code adapter: registers the Agent tool and serves its calls with the core loop over $.
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
-const normDir = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p)
 
 function decodeBase64Utf8(b64: string): string {
   const bin = atob(b64)
@@ -56,7 +56,7 @@ export const register: Register = (on, options) => {
       const sessionCwd = await $.session.cwd()
       const { prompt, mutualist_id, model, cwd, mode, reasoning, max_output_tokens } = e as unknown as AgentInput
       const effectiveCwd = typeof cwd === 'string' && cwd !== ''
-        ? (cwd.startsWith('/') ? cwd : (normDir(sessionCwd) === '/' ? '' : normDir(sessionCwd)) + '/' + cwd)
+        ? resolvePath(sessionCwd, cwd)
         : sessionCwd
 
       const listedTools = await $.tool.list().catch(() => undefined)
@@ -98,26 +98,26 @@ export const register: Register = (on, options) => {
         },
         hostTools,
         callHostTool: async (name, input) => {
-          const resolved: Record<string, unknown> = { ...input }
+          if (hostTools !== undefined && !hostTools.includes(name)) {
+            return `error: tool ${name} is not enabled`
+          }
+          const picked = pickHostToolArgs(name, input)
+          if ('error' in picked) return picked.error
+          const resolved = picked.args
           for (const k of ['file_path', 'path'] as const) {
             const v = resolved[k]
-            if (typeof v === 'string' && v !== '' && !v.startsWith('/')) {
-              const base = normDir(effectiveCwd)
-              resolved[k] = v === '.' || v === './'
-                ? base
-                : (base === '/' ? '/' + v.replace(/^\.\//, '') : base + '/' + v.replace(/^\.\//, ''))
+            if (typeof v === 'string' && v !== '') {
+              resolved[k] = resolvePath(effectiveCwd, v)
             }
           }
           const chk = await $.tool.check({ tool: name, input: resolved })
-          if (chk.decision === 'deny') {
-            return `error: tool ${name} denied by permission policy${chk.reason ? ': ' + chk.reason : ''}`
+          if (chk.decision !== 'allow') {
+            const why = chk.decision === 'ask'
+              ? 'requires permission approval (ask)'
+              : 'denied by permission policy'
+            return `error: tool ${name} ${why}${chk.reason ? ': ' + chk.reason : ''}`
           }
-          const callArgs: Record<string, unknown> = { ...resolved }
-          delete callArgs.tool
-          delete callArgs.tool_use_id
-          delete callArgs.consent
-          delete callArgs.agentId
-          const res = await $.tool.call({ ...callArgs, tool: name } as ToolCallArgs)
+          const res = await $.tool.call({ ...resolved, tool: name } as ToolCallArgs)
           if ('deny' in res && typeof res.deny === 'string') {
             return `error: tool ${name} denied: ${res.deny}`
           }

@@ -292,3 +292,118 @@ test('AC2: host tools resolve relative paths, wrap Bash cd when cwd differs from
     expect(f.files.size).toBe(0)
   }
 })
+
+test('host tools allowlist only declared schema parameters, normalize paths, and validate optional types', async () => {
+  const calls: { name: string; input: Record<string, unknown> }[] = []
+  const deps: Deps = {
+    ...fakeDeps().deps,
+    sessionCwd: '/work',
+    callHostTool: async (name, input) => {
+      calls.push({ name, input })
+      return 'ok:' + name
+    },
+  }
+
+  expect(await runTool(call('Bash', {
+    command: 'ls',
+    timeout: 5000,
+    description: 'List files',
+    dangerouslyDisableSandbox: true,
+    run_in_background: true,
+    tool: 'Write',
+    tool_use_id: 'tu_x',
+    consent: true,
+    agentId: 'ag_x',
+    extra: 'ignored',
+  }), '/work', deps)).toBe('ok:Bash')
+
+  expect(await runTool(call('Read', {
+    file_path: '../outside.txt',
+    offset: 2,
+    limit: 5,
+    pages: '1-2',
+    allow_large: true,
+    dangerouslyDisableSandbox: true,
+    extra: 1,
+  }), '/work/sub', deps)).toBe('ok:Read')
+
+  expect(await runTool(call('Edit', {
+    file_path: './sub/../a.ts',
+    old_string: 'a',
+    new_string: 'b',
+    replace_all: true,
+    unknown: true,
+  }), '/work', deps)).toBe('ok:Edit')
+
+  expect(await runTool(call('Write', {
+    file_path: '/work/../other/c.ts',
+    content: 'hi',
+    mode: 'override',
+  }), '/work', deps)).toBe('ok:Write')
+
+  expect(await runTool(call('Grep', {
+    pattern: 'foo',
+    path: '../src',
+    glob: '*.ts',
+    type: 'ts',
+    output_mode: 'content',
+    '-i': true,
+    '-o': false,
+    '-n': true,
+    '-B': 1,
+    '-A': 2,
+    '-C': 3,
+    context: 3,
+    head_limit: 10,
+    offset: 0,
+    multiline: false,
+    extra: 'drop',
+  }), '/work/sub', deps)).toBe('ok:Grep')
+
+  expect(await runTool(call('Glob', {
+    pattern: '*.ts',
+    path: 'pkg',
+    hiddenFlag: true,
+  }), '/work', deps)).toBe('ok:Glob')
+
+  expect(calls).toEqual([
+    { name: 'Bash', input: { command: 'ls', timeout: 5000, description: 'List files' } },
+    { name: 'Read', input: { file_path: '/work/outside.txt', offset: 2, limit: 5, pages: '1-2', allow_large: true } },
+    { name: 'Edit', input: { file_path: '/work/a.ts', old_string: 'a', new_string: 'b', replace_all: true } },
+    { name: 'Write', input: { file_path: '/other/c.ts', content: 'hi' } },
+    {
+      name: 'Grep',
+      input: {
+        pattern: 'foo',
+        path: '/work/src',
+        glob: '*.ts',
+        type: 'ts',
+        output_mode: 'content',
+        '-i': true,
+        '-o': false,
+        '-n': true,
+        '-B': 1,
+        '-A': 2,
+        '-C': 3,
+        context: 3,
+        head_limit: 10,
+        offset: 0,
+        multiline: false,
+      },
+    },
+    { name: 'Glob', input: { pattern: '*.ts', path: '/work/pkg' } },
+  ])
+
+  calls.length = 0
+  const invalidOptional: [string, Record<string, unknown>][] = [
+    ['Read', { file_path: 'a.txt', offset: '1' }],
+    ['Read', { file_path: 'a.txt', allow_large: 'yes' }],
+    ['Edit', { file_path: 'a.txt', old_string: 'a', new_string: 'b', replace_all: 1 }],
+    ['Grep', { pattern: 'foo', output_mode: 'raw' }],
+    ['Bash', { command: 'ls', description: 123 }],
+  ]
+  for (const [toolName, toolArgs] of invalidOptional) {
+    expect(isError(await runTool(call(toolName, toolArgs), '/work', deps))).toBe(true)
+  }
+  expect(calls).toHaveLength(0)
+})

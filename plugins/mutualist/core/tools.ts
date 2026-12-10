@@ -82,7 +82,18 @@ export const HOST_TOOL_SCHEMAS: ToolSchema[] = [
   ASK_CALLER_SCHEMA,
 ]
 
-const HOST_TOOL_NAMES = new Set(['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash'])
+type FieldSpec = { type?: string; enum?: readonly string[] }
+
+const HOST_TOOL_PROPS = new Map<string, Record<string, FieldSpec>>(
+  HOST_TOOL_SCHEMAS
+    .filter(s => s.function.name !== 'ask_caller')
+    .map(s => [
+      s.function.name,
+      ((s.function.parameters as { properties?: Record<string, FieldSpec> }).properties ?? {}),
+    ]),
+)
+
+const HOST_TOOL_NAMES = new Set(HOST_TOOL_PROPS.keys())
 const READ_ONLY_HOST_TOOLS = new Set(['Read', 'Grep', 'Glob', 'ask_caller'])
 const READ_ONLY_PORTABLE_TOOLS = new Set(['read_file', 'ask_caller'])
 
@@ -103,12 +114,57 @@ export function toolSchemas(deps: Deps, mode: AgentMode = 'write'): ToolSchema[]
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const normDir = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p)
 const shellQuote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'"
-const resolve = (cwd: string, path: string) => {
-  if (path.startsWith('/')) return path
+
+const normalizePosix = (p: string): string => {
+  if (!p.startsWith('/')) return p
+  const parts: string[] = []
+  for (const seg of p.split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') parts.pop()
+    else parts.push(seg)
+  }
+  return '/' + parts.join('/')
+}
+
+// Resolve a relative path against cwd and normalize POSIX dot segments.
+export const resolvePath = (cwd: string, path: string): string => {
+  if (path.startsWith('/')) return normalizePosix(path)
   const base = normDir(cwd)
-  if (path === '.' || path === './') return base
+  if (path === '.' || path === './') return normalizePosix(base)
   const clean = path.startsWith('./') ? path.slice(2) : path
-  return base === '/' ? '/' + clean : base + '/' + clean
+  return normalizePosix(base === '/' ? '/' + clean : base + '/' + clean)
+}
+
+// Pick only declared HOST_TOOL_SCHEMAS fields for a host tool and check primitive types.
+export function pickHostToolArgs(
+  name: string,
+  args: Record<string, unknown>,
+): { args: Record<string, unknown> } | { error: string } {
+  const props = HOST_TOOL_PROPS.get(name)
+  if (!props) return { error: 'Error: unknown tool ' + name }
+  const out: Record<string, unknown> = {}
+  for (const [key, spec] of Object.entries(props)) {
+    const val = args[key]
+    if (val === undefined) continue
+    if (spec.type === 'number') {
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        return { error: `Error: ${name} ${key} must be a finite number` }
+      }
+    } else if (spec.type === 'boolean') {
+      if (typeof val !== 'boolean') {
+        return { error: `Error: ${name} ${key} must be a boolean` }
+      }
+    } else if (spec.type === 'string') {
+      if (typeof val !== 'string') {
+        return { error: `Error: ${name} ${key} must be a string` }
+      }
+      if (spec.enum && !spec.enum.includes(val)) {
+        return { error: `Error: ${name} ${key} must be one of: ${spec.enum.join(', ')}` }
+      }
+    }
+    out[key] = val
+  }
+  return { args: out }
 }
 
 async function runHost(name: string, args: Record<string, unknown>, cwd: string, deps: Deps, mode: AgentMode): Promise<string> {
@@ -119,56 +175,52 @@ async function runHost(name: string, args: Record<string, unknown>, cwd: string,
     return 'Error: tool ' + name + ' is not allowed in read_only mode'
   }
   const need = (...fields: string[]) => fields.find(f => typeof args[f] !== 'string' || args[f] === '')
-  const resolved: Record<string, unknown> = { ...args }
-  delete resolved.tool
-  delete resolved.tool_use_id
-  delete resolved.consent
-  delete resolved.agentId
-
   switch (name) {
-    case 'Read': {
+    case 'Read':
       if (need('file_path')) return 'Error: Read needs a non-empty string file_path'
-      resolved.file_path = resolve(cwd, args.file_path as string)
       break
-    }
     case 'Edit': {
       const missing = need('file_path', 'old_string')
       if (missing) return 'Error: Edit needs a non-empty string ' + missing
       if (typeof args.new_string !== 'string') return 'Error: Edit needs a string new_string'
-      resolved.file_path = resolve(cwd, args.file_path as string)
       break
     }
-    case 'Write': {
+    case 'Write':
       if (need('file_path')) return 'Error: Write needs a non-empty string file_path'
       if (typeof args.content !== 'string') return 'Error: Write needs a string content'
-      resolved.file_path = resolve(cwd, args.file_path as string)
       break
-    }
     case 'Grep':
-    case 'Glob': {
+    case 'Glob':
       if (need('pattern')) return 'Error: ' + name + ' needs a non-empty string pattern'
-      if (args.path !== undefined) {
-        if (typeof args.path !== 'string') return 'Error: ' + name + ' path must be a string'
-        if (args.path === '') delete resolved.path
-        else resolved.path = resolve(cwd, args.path)
-      }
-      if (resolved.path === undefined && normDir(cwd) !== normDir(deps.sessionCwd)) {
-        resolved.path = normDir(cwd)
-      }
       break
-    }
-    case 'Bash': {
+    case 'Bash':
       if (need('command')) return 'Error: Bash needs a non-empty string command'
-      if (args.timeout !== undefined) {
-        if (typeof args.timeout !== 'number' || !Number.isFinite(args.timeout) || args.timeout <= 0) {
-          return 'Error: timeout must be a positive number of milliseconds'
-        }
-        resolved.timeout = Math.min(args.timeout, SHELL_MAX_TIMEOUT_S * 1000)
-      }
-      if (normDir(cwd) !== normDir(deps.sessionCwd)) {
-        resolved.command = 'cd ' + shellQuote(normDir(cwd)) + ' && ' + (args.command as string)
+      if (args.timeout !== undefined && (typeof args.timeout !== 'number' || !Number.isFinite(args.timeout) || args.timeout <= 0)) {
+        return 'Error: timeout must be a positive number of milliseconds'
       }
       break
+  }
+
+  const picked = pickHostToolArgs(name, args)
+  if ('error' in picked) return picked.error
+  const resolved = picked.args
+
+  if (typeof resolved.file_path === 'string') {
+    resolved.file_path = resolvePath(cwd, resolved.file_path)
+  }
+  if (name === 'Grep' || name === 'Glob') {
+    if (resolved.path === '') delete resolved.path
+    else if (typeof resolved.path === 'string') resolved.path = resolvePath(cwd, resolved.path)
+    if (resolved.path === undefined && normDir(cwd) !== normDir(deps.sessionCwd)) {
+      resolved.path = normDir(cwd)
+    }
+  }
+  if (name === 'Bash') {
+    if (typeof resolved.timeout === 'number') {
+      resolved.timeout = Math.min(resolved.timeout, SHELL_MAX_TIMEOUT_S * 1000)
+    }
+    if (normDir(cwd) !== normDir(deps.sessionCwd)) {
+      resolved.command = 'cd ' + shellQuote(normDir(cwd)) + ' && ' + (resolved.command as string)
     }
   }
   return await deps.callHostTool!(name, resolved)
@@ -194,13 +246,13 @@ async function run(call: ToolCall, cwd: string, deps: Deps, mode: AgentMode): Pr
   switch (name) {
     case 'read_file': {
       if (need('path')) return 'Error: read_file needs a string path'
-      const path = resolve(cwd, s('path'))
+      const path = resolvePath(cwd, s('path'))
       try { return await deps.readFile(path) } catch (e) { return 'Error: cannot read ' + path + ': ' + message(e) }
     }
     case 'write_file': {
       const missing = need('path', 'content')
       if (missing) return 'Error: write_file needs a string ' + missing
-      const path = resolve(cwd, s('path'))
+      const path = resolvePath(cwd, s('path'))
       try { await deps.writeFile(path, s('content')) } catch (e) { return 'Error: cannot write ' + path + ': ' + message(e) }
       return 'Wrote ' + s('content').length + ' characters to ' + path
     }
@@ -209,7 +261,7 @@ async function run(call: ToolCall, cwd: string, deps: Deps, mode: AgentMode): Pr
       if (missing) return 'Error: edit_file needs a string ' + missing
       const old = s('old_string')
       if (!old) return 'Error: old_string must not be empty'
-      const path = resolve(cwd, s('path'))
+      const path = resolvePath(cwd, s('path'))
       let text: string
       try { text = await deps.readFile(path) } catch (e) { return 'Error: cannot read ' + path + ': ' + message(e) }
       const at = text.indexOf(old)
