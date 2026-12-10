@@ -31,7 +31,7 @@ export async function runAgent(input: AgentInput, settings: Settings, deps: Deps
   if (busy.has(id)) return { deny: 'mutualist_id ' + id + ' is busy with another call' }
   busy.add(id)
   // Every api_key of every endpoint, removed from whatever the call returns.
-  const keys = [settings.apiKey]
+  const keys = [settings.apiKey.trim()] // a key is trimmed where it is loaded (loadEndpoints)
   try {
     const listed = await loadEndpoints(settings, deps)
     if ('endpoints' in listed) keys.push(...listed.endpoints.map(e => e.apiKey))

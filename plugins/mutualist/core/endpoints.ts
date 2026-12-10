@@ -6,7 +6,7 @@ import type { Deps, Endpoint, Settings } from './contract'
 export async function loadEndpoints(settings: Settings, deps: Deps): Promise<{ endpoints: Endpoint[] } | { deny: string }> {
   const list: Endpoint[] = []
   if (settings.baseUrl && settings.model) {
-    list.push({ name: DEFAULT_ENDPOINT, baseUrl: settings.baseUrl, apiKey: settings.apiKey, model: settings.model })
+    list.push({ name: DEFAULT_ENDPOINT, baseUrl: settings.baseUrl, apiKey: settings.apiKey.trim(), model: settings.model })
   }
   const path = settings.endpointsFile
   if (path) {
@@ -36,7 +36,7 @@ export async function loadEndpoints(settings: Settings, deps: Deps): Promise<{ e
         if (typeof e[k] !== 'string' || e[k] === '') return { deny: at + ' needs a non-empty string ' + k }
       }
       if (e.api_key !== undefined && typeof e.api_key !== 'string') return { deny: at + ': api_key must be a string' }
-      list.push({ name: e.name as string, baseUrl: e.base_url as string, model: e.model as string, apiKey: (e.api_key as string | undefined) ?? '' })
+      list.push({ name: e.name as string, baseUrl: e.base_url as string, model: e.model as string, apiKey: ((e.api_key as string | undefined) ?? '').trim() })
     }
   }
   if (!list.length) return { deny: 'no endpoint configured: set base_url and model in /config, or endpoints_file' }

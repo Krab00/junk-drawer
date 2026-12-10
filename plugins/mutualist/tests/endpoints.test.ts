@@ -121,3 +121,23 @@ test('AC19: redact removes a key with JSON-escapable characters from its raw, es
   expect(redact('no key here {"a":1}', [k])).toBe('no key here {"a":1}')
   expect(redact('{"a": 1}', [k])).toBe('{"a": 1}') // JSON without a key keeps its bytes
 })
+
+test('AC19: loadEndpoints trims each api_key; a key of only whitespace is no key', async () => {
+  const f = fakeDeps()
+  f.files.set(FILE, JSON.stringify({ endpoints: [
+    { name: 'one', base_url: 'https://b.example.invalid/v1', model: 'm', api_key: ' test-key-b\n' },
+    { name: 'two', base_url: 'https://c.example.invalid/v1', model: 'm', api_key: ' \t\n' },
+  ] }))
+  const r = await loadEndpoints({ ...CFG, apiKey: '\ttest-key-a ', endpointsFile: FILE }, f.deps)
+  expect('endpoints' in r && r.endpoints.map(e => e.apiKey)).toEqual(['test-key-a', 'test-key-b', ''])
+})
+
+test('AC19: redact on a text that starts like JSON but is not still removes the key', () => {
+  expect(redact('{not json test-key-a', ['test-key-a'])).toBe('{not json [redacted]')
+  expect(redact(' [1, test-key-a', ['test-key-a'])).toBe(' [1, [redacted]')
+})
+
+test('AC19: redact keeps numbers, booleans and null of a JSON text it rewrites', () => {
+  const out = JSON.parse(redact('{"n": 1.5, "t": true, "f": false, "z": null, "a": [2, "test-key-a"]}', ['test-key-a']))
+  expect(out).toEqual({ n: 1.5, t: true, f: false, z: null, a: [2, '[redacted]'] })
+})

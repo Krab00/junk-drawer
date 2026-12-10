@@ -295,3 +295,78 @@ test('AC19: a key with JSON-escapable characters is in no incomplete result, his
   expect('deny' in d).toBe(true)
   noForm((d as { deny: string }).deny, EK)
 })
+
+// A key spelled with unicode escapes only, as a model may write it inside JSON.
+const spell = (k: string) => [...k].map(c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')).join('')
+const histOf = (f: ReturnType<typeof mk>, r: unknown): History => JSON.parse(f.files.get('/data/conversations/' + parse(r).mutualist_id + '.json')!)
+const argsOf = (h: History) => JSON.parse(h.messages.flatMap(m => (m.role === 'assistant' ? m.tool_calls ?? [] : []))[0]!.function.arguments)
+
+test('AC19: a whitespace-padded key is trimmed: the header and the redaction use the bare key', async () => {
+  const bare = 'ws-key-0123456789'
+  for (const [where, key] of [['config', bare + ' '], ['config', bare + '\n'], ['config', ' ' + bare], ['file', bare + ' '], ['file', '\n' + bare]]) {
+    const f = mk(() => ({ exitCode: 0, stdout: 'KEY=' + bare, stderr: '' }))
+    f.files.set(FILE, JSON.stringify({ endpoints: [{ name: 'f', base_url: 'https://f.example.invalid/v1', model: 'mf', api_key: where === 'file' ? key : 'other-key-zzzzzzzz' }] }))
+    const s: Settings = { ...S, apiKey: where === 'config' ? key : 'cfg-key-yyyyyyyy' }
+    if (where === 'file') f.replies.push(status(500))
+    f.replies.push(toolReply([['shell', { command: 'cat .env' }]]), reply({ content: 'the key is ' + bare }))
+    const r = await runAgent({ prompt: 'p' }, s, f.deps)
+    expect(f.requests.at(-1)!.init.headers.authorization).toBe('Bearer ' + bare)
+    expect(JSON.stringify(r)).not.toContain(bare)
+    expect(JSON.stringify(histOf(f, r))).not.toContain(bare)
+    f.replies.push(status(401, {}, 'bad ' + bare))
+    const d = await runAgent({ prompt: 'again', mutualist_id: parse(r).mutualist_id }, s, f.deps)
+    expect((d as { deny: string }).deny).toContain('[redacted]')
+    expect((d as { deny: string }).deny).not.toContain(bare)
+  }
+})
+
+test('AC4: an api_key of only whitespace sends no Authorization header', async () => {
+  const f = mk()
+  f.replies.push(reply({ content: 'ok' }))
+  await runAgent({ prompt: 'p' }, { ...S, apiKey: ' \n', endpointsFile: undefined }, f.deps)
+  expect(f.requests[0]!.init.headers.authorization).toBeUndefined()
+})
+
+test('AC19: a key escaped three times in plain (non-JSON) tool output is not stored', async () => {
+  const thrice = forms(EK)[3]!
+  const f = mk(() => ({ exitCode: 0, stdout: 'log: ' + thrice + ' end', stderr: '' }))
+  f.replies.push(toolReply([['shell', { command: 'x' }]]), reply({ content: 'ok' }))
+  const r = await runAgent({ prompt: 'p' }, ES, f.deps)
+  const tool = histOf(f, r).messages.find(m => m.role === 'tool')!
+  expect(tool.content).toContain('log: [redacted] end')
+})
+
+test('AC19: a unicode-spelled key inside a JSON array is removed from tool_call arguments and from a done result', async () => {
+  const f = mk()
+  f.replies.push(
+    toolReply([['write_file', '{"path":"a.txt","content":"c","extra":["' + spell('test-key-a') + '"]}']]),
+    reply({ content: '["' + spell('test-key-a') + '"]' }),
+  )
+  const r = await runAgent({ prompt: 'p' }, S, f.deps)
+  expect(argsOf(histOf(f, r)).extra).toEqual(['[redacted]'])
+  expect(JSON.parse(parse(r).result)).toEqual(['[redacted]'])
+})
+
+test('AC19: a unicode-spelled key in a JSON error body after leading whitespace is removed from the deny', async () => {
+  const f = mk()
+  f.replies.push(status(401, {}, '\n {"error":"' + spell('test-key-a') + '"}'), status(401, {}, 'no'), new Error('down'))
+  const d = (await runAgent({ prompt: 'p' }, S, f.deps) as { deny: string }).deny
+  expect(d).toContain('{"error":"[redacted]"}')
+  expect(d).not.toContain(spell('test-key-a'))
+})
+
+test('AC19: a unicode-spelled key in a JSON string nested in tool_call arguments is removed from the history', async () => {
+  const f = mk()
+  const content = JSON.stringify('{"inner":"' + spell('test-key-a') + '"}') // a JSON text as a JSON string value
+  f.replies.push(toolReply([['write_file', '{"path":"a.txt","content":' + content + '}']]), reply({ content: 'ok' }))
+  const r = await runAgent({ prompt: 'p' }, S, f.deps)
+  expect(JSON.parse(argsOf(histOf(f, r)).content)).toEqual({ inner: '[redacted]' })
+})
+
+test('AC19: a padded /config key is trimmed even when /config is not an endpoint (no base_url)', async () => {
+  const f = mk()
+  f.replies.push(reply({ content: 'cfg is ws-cfg-key-0123456' }))
+  const r = await runAgent({ prompt: 'p' }, { ...S, baseUrl: '', apiKey: 'ws-cfg-key-0123456 ' }, f.deps)
+  expect(parse(r).endpoint).toBe('second')
+  expect(JSON.stringify(r)).not.toContain('ws-cfg-key-0123456')
+})

@@ -84,3 +84,11 @@ test('AC19: the adapter error catch removes overlapping keys whole', { options: 
   const r = await run($, { prompt: 'p' })
   expect(r.deny!.endsWith(': boom [redacted]')).toBe(true)
 })
+
+test('AC19: a padded api_key option is trimmed before the adapter catch redacts it', { options: { ...OPTS.options, api_key: ' ' + KEY + '\n' } }, async ($, on) => {
+  const w = world(on, { hookEnvDeny: 'boom ' + KEY })
+  w.files.set(FILE, JSON.stringify(LIST))
+  await start($)
+  const r = await run($, { prompt: 'p' })
+  expect(r.deny!.endsWith(': boom [redacted]')).toBe(true)
+})

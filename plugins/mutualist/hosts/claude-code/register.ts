@@ -14,7 +14,7 @@ export const register: Register = (on, options) => {
   const str = (v: unknown) => (v ? String(v) : '')
   const config: Settings = {
     baseUrl: str(options.base_url),
-    apiKey: str(options.api_key),
+    apiKey: str(options.api_key).trim(),
     model: str(options.model),
     endpointsFile: str(options.endpoints_file),
   }
