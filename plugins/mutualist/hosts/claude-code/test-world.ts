@@ -1,7 +1,7 @@
 // Test helpers for the adapter tests: a world beneath the plugin answered from memory (no network, no process, no disk).
 import type { HttpResponse, On } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
-import { TOOL_SCHEMAS } from '../../core/tools'
+import { HOST_TOOL_SCHEMAS } from '../../core/tools'
 
 export const KEY = 'test-key-123'
 export const BASE = 'https://api.example.invalid/v1'
@@ -23,11 +23,15 @@ export interface World {
   replies: HttpResponse[]
   runs: Run[]
   registered: Record<string, unknown>[]
+  toolChecks: { tool: string; input: unknown; tool_use_id?: string | null }[]
+  toolCalls: { tool: string; input: Record<string, unknown> }[]
+  checkTool: (tool: string, input: unknown) => { decision: 'allow' | 'ask' | 'deny'; reason?: string }
+  callTool?: (tool: string, input: Record<string, unknown>) => { deny?: string; isError?: boolean; result?: unknown; text?: string }
   exec: (argv: string[]) => ExecAnswer | Error // an Error makes $.process.run reject (as on a timeout)
-  body(i: number): { model: string; messages: { role: string; content: string | null; tool_call_id?: string }[]; tools: unknown[] }
+  body(i: number): { model: string; messages: { role: string; content: string | null; tool_call_id?: string; reasoning_content?: string }[]; tools: unknown[]; stream?: boolean; max_tokens?: number; reasoning_effort?: string }
 }
 
-export function world(on: On, o: { dataDir?: string; hookEnvDeny?: string } = {}): World {
+export function world(on: On, o: { dataDir?: string; hookEnvDeny?: string; hostTools?: string[] } = {}): World {
   const w: World = {
     files: new Map(),
     fsCalls: [],
@@ -35,12 +39,19 @@ export function world(on: On, o: { dataDir?: string; hookEnvDeny?: string } = {}
     replies: [],
     runs: [],
     registered: [],
+    toolChecks: [],
+    toolCalls: [],
+    checkTool: () => ({ decision: 'allow' }),
     exec: () => ({ exitCode: 0, stdout: '', stderr: '' }),
     body: i => JSON.parse(w.sent[i]!.init.body),
   }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('tool.register', (_$, e) => { w.registered.push(e as never); return { value: { tool: 'mcp__mutualist__' + e.name } } })
+  if (o.hostTools !== undefined) {
+    on('tool.list', () => ({ value: o.hostTools!.map(name => ({ name, description: name })) as never }))
+  }
   on('session.cwd', () => ({ value: SESSION_CWD }))
+  on('config.set', (_$, e) => ({ value: e.value }))
   on('process.hookEnv', () => (o.hookEnvDeny ? { deny: o.hookEnvDeny } : { value: { CLAUDE_PLUGIN_DATA: o.dataDir ?? DATA } }))
   on('fs.read', (_$, e) => {
     w.fsCalls.push('read ' + e.path)
@@ -52,6 +63,72 @@ export function world(on: On, o: { dataDir?: string; hookEnvDeny?: string } = {}
     w.runs.push(e as never)
     const r = w.exec([...e.argv])
     return r instanceof Error ? { deny: r.message } : { value: { ...r, isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('tool.check', (_$, e) => {
+    w.toolChecks.push({ tool: e.tool, input: e.input, tool_use_id: e.tool_use_id })
+    return w.checkTool(e.tool, e.input)
+  })
+  on('tool.call', (_$, e) => {
+    const raw = e as unknown as Record<string, unknown>
+    const input: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(raw)) {
+      if (k !== 'tool' && k !== 'tool_use_id' && k !== 'agentId') input[k] = v
+    }
+    w.toolCalls.push({ tool: e.tool, input })
+    if (w.callTool) return w.callTool(e.tool, input) as never
+    switch (e.tool) {
+      case 'Read': {
+        const p = String(input.file_path ?? '')
+        const t = w.files.get(p)
+        return (t === undefined ? { isError: true, result: 'ENOENT: ' + p, text: 'ENOENT: ' + p } : { result: { text: t }, text: t }) as never
+      }
+      case 'Write': {
+        const p = String(input.file_path ?? '')
+        const c = String(input.content ?? '')
+        w.files.set(p, c)
+        return { result: {}, text: 'Wrote ' + c.length + ' chars to ' + p } as never
+      }
+      case 'Edit': {
+        const p = String(input.file_path ?? '')
+        const oldStr = String(input.old_string ?? '')
+        const newStr = String(input.new_string ?? '')
+        const t = w.files.get(p)
+        if (t === undefined) return { isError: true, result: 'ENOENT: ' + p, text: 'ENOENT: ' + p } as never
+        const at = t.indexOf(oldStr)
+        if (at === -1) return { isError: true, result: 'old_string not found', text: 'old_string not found' } as never
+        w.files.set(p, t.slice(0, at) + newStr + t.slice(at + oldStr.length))
+        return { result: {}, text: 'Edited ' + p } as never
+      }
+      case 'Grep': {
+        const pat = String(input.pattern ?? '')
+        const prefix = typeof input.path === 'string' ? input.path : ''
+        const hits: string[] = []
+        for (const [p, content] of w.files) {
+          if (prefix && !p.startsWith(prefix)) continue
+          if (new RegExp(pat).test(content)) hits.push(p)
+        }
+        const out = hits.join('\n')
+        return { result: { matches: hits }, text: out } as never
+      }
+      case 'Glob': {
+        const pat = String(input.pattern ?? '')
+        const prefix = typeof input.path === 'string' ? input.path : ''
+        const re = new RegExp('^.*' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$')
+        const hits = [...w.files.keys()].filter(p => (!prefix || p.startsWith(prefix)) && re.test(p))
+        return { result: { files: hits }, text: hits.join('\n') } as never
+      }
+      case 'Bash': {
+        const cmd = String(input.command ?? '')
+        const argv = ['bash', '-c', cmd]
+        w.runs.push({ argv, init: { cwd: SESSION_CWD, timeoutMs: input.timeout ?? 120_000 } })
+        const r = w.exec(argv)
+        if (r instanceof Error) return { isError: true, result: r.message, text: r.message } as never
+        const out = `exit code: ${r.exitCode}\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`
+        return (r.exitCode !== 0 ? { isError: true, result: out, text: out } : { result: r, text: out }) as never
+      }
+      default:
+        return { deny: 'unknown tool ' + e.tool } as never
+    }
   })
   on('http.fetch', (_$, e) => {
     w.sent.push(e as never)
@@ -74,16 +151,17 @@ export async function drain<T>(clock: MockClock, p: Promise<T>): Promise<T> {
   return p
 }
 
-// Arguments for an agent tool, named as its schema names them (the argument names are the core's choice).
-export function args(tool: string, v: { path?: string; content?: string; old?: string; new?: string; command?: string }): Record<string, unknown> {
-  const schema = TOOL_SCHEMAS.find(s => s.function.name === tool)
+// Arguments for a host agent tool, named as its schema names them.
+export function args(tool: string, v: { path?: string; content?: string; old?: string; new?: string; command?: string; pattern?: string }): Record<string, unknown> {
+  const schema = HOST_TOOL_SCHEMAS.find(s => s.function.name === tool)
   const keys = Object.keys((schema?.function.parameters as { properties?: object } | undefined)?.properties ?? {})
   const pick = (re: RegExp, fallback: string) => keys.find(k => re.test(k)) ?? fallback
   const out: Record<string, unknown> = {}
-  if (v.path !== undefined) out[pick(/path|file/i, 'path')] = v.path
+  if (v.path !== undefined) out[pick(/file_path|path/i, 'file_path')] = v.path
   if (v.content !== undefined) out[pick(/content|text|data/i, 'content')] = v.content
   if (v.old !== undefined) out[pick(/old/i, 'old_string')] = v.old
   if (v.new !== undefined) out[pick(/new/i, 'new_string')] = v.new
   if (v.command !== undefined) out.command = v.command
+  if (v.pattern !== undefined) out.pattern = v.pattern
   return out
 }

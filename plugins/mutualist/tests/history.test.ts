@@ -88,6 +88,8 @@ test('AC7: a wrong-shaped history file is denied (one case per check)', async ()
     { ...H, messages: [{ content: 'no role' }] },
     { ...H, messages: [{ role: 'robot', content: 'x' }] },
     { ...H, pending_tool_call_id: 5 },
+    { ...H, runner: 'invalid' },
+    { ...H, runner_session_id: 123 },
   ]
   for (const s of shapes) {
     const { fake, deps } = spy()
@@ -152,23 +154,27 @@ test('AC11: truncateToolOutput keeps text up to the default 30000 characters unt
   expect(truncateToolOutput(t)).toBe(t)
 })
 
-test('AC11: truncateToolOutput cuts 30001 characters to 30000 plus a marker naming both lengths', () => {
-  const t = 'b'.repeat(29999) + 'cQ'
+test('AC11: truncateToolOutput cuts 30001 characters to first 15000 + marker + last 15000', () => {
+  const t = 'H'.repeat(15000) + 'MIDDLE' + 'T'.repeat(15000)
   const out = truncateToolOutput(t)
-  expect(out.startsWith('b'.repeat(29999) + 'c')).toBe(true)
-  expect(out.slice(30000)).not.toContain('Q')
-  expect(out.slice(30000)).toContain('30001')
-  expect(out.slice(30000)).toContain('30000')
-  expect(out.slice(30000)).toContain('truncated')
+  expect(out.startsWith('H'.repeat(15000))).toBe(true)
+  expect(out.endsWith('T'.repeat(15000))).toBe(true)
+  expect(out).not.toContain('MIDDLE')
+  const marker = out.slice(15000, out.length - 15000)
+  expect(marker).toContain(String(t.length))
+  expect(marker).toContain('15000')
+  expect(marker).toContain('truncated')
 })
 
-test('AC11: truncateToolOutput honours a custom max at its bound', () => {
+test('AC11: truncateToolOutput honours a custom max at its bound (head + tail)', () => {
   expect(truncateToolOutput('abcde', 5)).toBe('abcde')
-  const out = truncateToolOutput('abcdeQ', 5)
-  expect(out.startsWith('abcde')).toBe(true)
-  expect(out.slice(5)).toContain('6')
-  expect(out.slice(5)).toContain('5')
-  expect(out.slice(5)).not.toContain('Q')
+  const out = truncateToolOutput('abXYZcde', 5)
+  expect(out.startsWith('ab')).toBe(true)
+  expect(out.endsWith('cde')).toBe(true)
+  expect(out).not.toContain('XYZ')
+  expect(out).toContain('8')
+  expect(out).toContain('2')
+  expect(out).toContain('3')
 })
 
 // body helpers for trimToFit
@@ -280,4 +286,23 @@ test('AC19: saveHistory replaces the longest secret first, whatever the secret o
     await saveHistory(deps, 'o', { ...H, messages: [{ role: 'user', content: 'token=sk-or-v1-abc and sk' }] }, secrets)
     expect(JSON.parse(fake.files.get('/data/conversations/o.json')!).messages[0].content).toBe('token=[redacted] and [redacted]')
   }
+})
+
+test('AC3: runner and runner_session_id survive round-trip in history', async () => {
+  const { deps } = spy()
+  const h: History = { ...H, runner: 'opencode', runner_session_id: 'ses_123' }
+  await saveHistory(deps, 'oc1', h, [])
+  expect(await loadHistory(deps, 'oc1')).toEqual({ history: h })
+})
+
+test('AC6: trimToFit handles thousands of messages in O(n) linear time and matches exact UTF-8 byte limit', () => {
+  const msgs = Array.from({ length: 1500 }, (_, i) => 'entry-' + i + '-€-' + 'x'.repeat(800))
+  const r = req(...msgs)
+  const limit = 450_000
+  const start = Date.now()
+  const out = trimToFit(r, limit)!
+  const elapsed = Date.now() - start
+  expect(out).not.toBeNull()
+  expect(bytes(out)).toBeLessThanOrEqual(limit)
+  expect(elapsed).toBeLessThan(1000)
 })

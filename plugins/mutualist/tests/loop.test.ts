@@ -29,7 +29,20 @@ test('loop: one call posts system + user, the configured model and the tools; do
   const f = mk()
   f.replies.push(reply({ content: 'all done' }))
   const r = await runAgent({ prompt: 'do it' }, CFG, f.deps)
-  expect(r).toEqual({ result: JSON.stringify({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: 'all done' }) })
+  expect('result' in r).toBe(true)
+  const parsed = parse(r)
+  expect(parsed).toMatchObject({
+    status: 'done',
+    mutualist_id: f.tag + 1,
+    endpoint: 'default',
+    result: 'all done',
+    runner: 'builtin',
+    model: 'test-model',
+    steps: 0,
+    requests: 1,
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  })
+  expect(typeof parsed.timing.wall_ms).toBe('number')
   expect(f.requests[0]!.url).toBe('https://api.example.invalid/v1/chat/completions')
   expect(f.requests[0]!.init.headers.authorization).toBe('Bearer ' + KEY)
   const b = body(f, 0)
@@ -48,7 +61,7 @@ test('loop: model and cwd inputs override the defaults; no authorization header 
   const f = mk()
   f.replies.push(reply({ content: null }))
   const r = await runAgent({ prompt: 'p', model: 'other-model', cwd: '/elsewhere' }, { ...CFG, apiKey: '' }, f.deps)
-  expect(parse(r)).toEqual({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: '' })
+  expect(parse(r)).toMatchObject({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: '', runner: 'builtin', model: 'other-model' })
   expect(body(f, 0).model).toBe('other-model')
   expect(f.requests[0]!.init.headers.authorization).toBeUndefined()
   expect(saved(f, f.tag + 1).cwd).toBe('/elsewhere')
@@ -79,7 +92,7 @@ test('loop: tool_calls get one tool message each, in order, then a second reques
   const f = mk()
   f.replies.push(toolReply([['read_file', { path: 'a' }], ['shell', { command: 'true' }], ['no_such_tool', {}]]), reply({ content: 'fin' }))
   const r = await runAgent({ prompt: 'p' }, CFG, f.deps)
-  expect(parse(r)).toEqual({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: 'fin' })
+  expect(parse(r)).toMatchObject({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: 'fin', steps: 3, requests: 2 })
   expect(f.requests).toHaveLength(2)
   const m = body(f, 1).messages as Message[]
   expect(m).toHaveLength(6)
@@ -103,14 +116,14 @@ test('loop: ask_caller -> needs_input; the next call answers the pending id and 
   f.replies.push(toolReply([['read_file', { path: 'a' }], ['ask_caller', { question: 'Which branch?' }]]))
   const r1 = await runAgent({ prompt: 'p' }, CFG, f.deps)
   const id = f.tag + 1
-  expect(r1).toEqual({ result: JSON.stringify({ status: 'needs_input', mutualist_id: id, endpoint: 'default', question: 'Which branch?' }) })
+  expect(parse(r1)).toMatchObject({ status: 'needs_input', mutualist_id: id, endpoint: 'default', question: 'Which branch?' })
   expect(f.requests).toHaveLength(1)
   const h1 = saved(f, id)
   expect(h1.pending_tool_call_id).toBe('call2')
   expect(h1.messages.filter(m => m.role === 'tool').map(m => (m as { tool_call_id: string }).tool_call_id)).toEqual(['call1'])
   f.replies.push(reply({ content: 'used main' }))
   const r2 = await runAgent({ prompt: 'main', mutualist_id: id }, CFG, f.deps)
-  expect(parse(r2)).toEqual({ status: 'done', mutualist_id: id, endpoint: 'default', result: 'used main' })
+  expect(parse(r2)).toMatchObject({ status: 'done', mutualist_id: id, endpoint: 'default', result: 'used main' })
   const m = body(f, 1).messages as Message[]
   expect(m.slice(0, h1.messages.length)).toEqual(h1.messages)
   expect(m[m.length - 1]).toEqual({ role: 'tool', tool_call_id: 'call2', content: 'main' })
@@ -121,7 +134,7 @@ test('loop: a malformed or second ask_caller gets an error tool message', async 
   const f = mk()
   f.replies.push(toolReply([['ask_caller', '{bad'], ['ask_caller', { question: 'Q1' }], ['ask_caller', { question: 'Q2' }], ['ask_caller', {}]]))
   const r = await runAgent({ prompt: 'p' }, CFG, f.deps)
-  expect(parse(r)).toEqual({ status: 'needs_input', mutualist_id: f.tag + 1, endpoint: 'default', question: 'Q1' })
+  expect(parse(r)).toMatchObject({ status: 'needs_input', mutualist_id: f.tag + 1, endpoint: 'default', question: 'Q1' })
   const h = saved(f, f.tag + 1)
   expect(h.pending_tool_call_id).toBe('call2')
   const tools = h.messages.filter(m => m.role === 'tool') as { tool_call_id: string; content: string }[]
@@ -159,7 +172,7 @@ test('loop: 50-request cap -> incomplete, history kept, a later call continues',
   expect(h.messages).toHaveLength(2 + 50 * 2)
   expect(answered(h)).toBe(true)
   f.replies.push(reply({ content: 'finished' }))
-  expect(parse(await runAgent({ prompt: 'go on', mutualist_id: id }, CFG, f.deps))).toEqual({ status: 'done', mutualist_id: id, endpoint: 'default', result: 'finished' })
+  expect(parse(await runAgent({ prompt: 'go on', mutualist_id: id }, CFG, f.deps))).toMatchObject({ status: 'done', mutualist_id: id, endpoint: 'default', result: 'finished' })
   expect(body(f, 50).messages).toHaveLength(2 + 50 * 2 + 1)
 })
 
@@ -249,17 +262,18 @@ test('loop: the api key is in no saved history file', async () => {
   for (const t of f.files.values()) expect(t).not.toContain(KEY)
 })
 
-test('loop: a tool output over 30000 characters is stored truncated with a marker', async () => {
-  const f = mk(() => ({ exitCode: 0, stdout: 'x'.repeat(40000), stderr: '' }))
+test('loop: a tool output over 30000 characters is stored truncated (head + tail) with a marker', async () => {
+  const f = mk(() => ({ exitCode: 0, stdout: 'H'.repeat(15000) + 'M'.repeat(10000) + 'T'.repeat(15000), stderr: '' }))
   f.replies.push(toolReply([['shell', { command: 'big' }]]), reply({ content: 'ok' }))
   await runAgent({ prompt: 'p' }, CFG, f.deps)
   expect(f.execs).toHaveLength(1)
   const tool = saved(f, f.tag + 1).messages.find(m => m.role === 'tool')!
-  // cut to 30000 characters plus a marker (any text that is not the cut 'x' run)
+  // cut to first 15000 + marker + last 15000
   expect(tool.content.length).toBeLessThan(31000)
-  // the shell text (exit code, stdout, stderr) is cut at 30000 characters; the marker states the cut
-  expect(tool.content.slice(0, 30000)).toContain('x'.repeat(29900))
-  expect(tool.content.slice(30000)).toMatch(/truncated/)
+  expect(tool.content.slice(0, 15000)).toContain('H'.repeat(14900))
+  expect(tool.content.slice(-15000)).toContain('T'.repeat(14900))
+  expect(tool.content).not.toContain('M'.repeat(100))
+  expect(tool.content).toMatch(/truncated/)
 })
 
 test('loop: a request body over 1000000 bytes has its oldest tool contents trimmed', async () => {
@@ -319,4 +333,144 @@ test('loop: a second concurrent call on a busy id is denied; the id is free agai
   expect('deny' in fourth && fourth.deny).toContain('busy')
   release2()
   expect(parse(await third).result).toBe('c')
+})
+
+test('AC5: finish_reason === length on text never returns done; truncated tool_calls retry once then return incomplete', async () => {
+  const f = mk()
+  f.replies.push({
+    status: 200,
+    ok: true,
+    headers: {},
+    text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'length', message: { role: 'assistant', content: 'partial answer' } }] }),
+  })
+  const r1 = parse(await runAgent({ prompt: 'write long' }, CFG, f.deps))
+  expect(r1.status).toBe('incomplete')
+  expect(r1.result).toContain('partial answer')
+  expect(r1.result).toContain('length')
+  expect(saved(f, r1.mutualist_id).messages.at(-1)).toEqual({ role: 'assistant', content: 'partial answer' })
+
+  // Truncated tool_calls: 1st retries once, 2nd succeeds
+  const g = mk()
+  g.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{
+          index: 0,
+          finish_reason: 'length',
+          message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'write_file', arguments: '{"path":"a' } }] },
+        }],
+      }),
+    },
+    reply({ content: 'recovered after retry' }),
+  )
+  const r2 = parse(await runAgent({ prompt: 'edit' }, CFG, g.deps))
+  expect(r2.status).toBe('done')
+  expect(r2.result).toBe('recovered after retry')
+  expect(g.requests).toHaveLength(2)
+  expect(g.files.has('/work/a')).toBe(false)
+
+  // Truncated tool_calls twice -> returns incomplete
+  const h = mk()
+  for (let i = 0; i < 2; i++) {
+    h.replies.push({
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{
+          index: 0,
+          finish_reason: 'length',
+          message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc' + i, type: 'function', function: { name: 'write_file', arguments: '{"path":"a' } }] },
+        }],
+      }),
+    })
+  }
+  const r3 = parse(await runAgent({ prompt: 'edit' }, CFG, h.deps))
+  expect(r3.status).toBe('incomplete')
+  expect(h.requests).toHaveLength(2)
+  expect(answered(saved(h, r3.mutualist_id))).toBe(true)
+})
+
+test('AC5: mode, reasoning, max_output_tokens validation and wiring; reasoning_content preserved in loop', async () => {
+  const f = mk()
+  for (const bad of [
+    { prompt: 'p', mode: 'invalid' },
+    { prompt: 'p', reasoning: 'ultra' },
+    { prompt: 'p', max_output_tokens: 0 },
+    { prompt: 'p', max_output_tokens: -5 },
+    { prompt: 'p', max_output_tokens: 1.5 },
+    { prompt: 'p', max_output_tokens: '100' },
+  ]) {
+    expect('deny' in (await runAgent(bad as never, CFG, f.deps))).toBe(true)
+  }
+  expect(f.requests).toHaveLength(0)
+
+  // reasoning: 'high' + max_output_tokens: 2048 + reasoning_content preserved on assistant turn
+  f.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: { 'x-served-by': 'worker-9' },
+      text: JSON.stringify({
+        choices: [{
+          index: 0,
+          finish_reason: 'tool_calls',
+          message: {
+            role: 'assistant',
+            content: null,
+            reasoning_content: 'step 1 thought',
+            tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.txt"}' } }],
+          },
+        }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }),
+    },
+    {
+      status: 200,
+      ok: true,
+      headers: { 'x-served-by': 'worker-9' },
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'done reading' } }],
+        usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+      }),
+    },
+  )
+  f.files.set('/work/a.txt', 'hello')
+  const r = parse(await runAgent({ prompt: 'read', mode: 'read_only', reasoning: 'high', max_output_tokens: 2048 }, CFG, f.deps))
+  expect(r.status).toBe('done')
+  expect(r.usage).toEqual({ prompt_tokens: 30, completion_tokens: 15, total_tokens: 45 })
+  expect(r.served_by).toBe('worker-9')
+  expect(r.steps).toBe(1)
+  expect(r.requests).toBe(2)
+  const b0 = body(f, 0)
+  expect(b0.max_tokens).toBe(2048)
+  expect(b0.reasoning_effort).toBe('high')
+  expect(b0.tools.map((t: { function: { name: string } }) => t.function.name).sort()).toEqual(['ask_caller', 'read_file'])
+  const b1 = body(f, 1)
+  expect(b1.messages[2].reasoning_content).toBe('step 1 thought')
+
+  // reasoning: 'off' omits reasoning_effort
+  const g = mk()
+  g.replies.push(reply({ content: 'ok' }))
+  await runAgent({ prompt: 'p', reasoning: 'off' }, CFG, g.deps)
+  expect('reasoning_effort' in body(g, 0)).toBe(false)
+})
+
+test('AC6: Retry-After > 15s returns incomplete with retry_after_s without sleeping and saves history', async () => {
+  const f = mk()
+  f.replies.push(status(429, { 'retry-after': '42' }, 'slow down'))
+  const r = parse(await runAgent({ prompt: 'wait later' }, CFG, f.deps))
+  expect(f.sleeps).toEqual([])
+  expect(r.status).toBe('incomplete')
+  expect(r.endpoint).toBe('default')
+  expect(r.retry_after_s).toBe(42)
+  expect(saved(f, r.mutualist_id).endpoint).toBe('default')
+
+  f.replies.push(reply({ content: 'resumed ok' }))
+  const r2 = parse(await runAgent({ prompt: 'continue', mutualist_id: r.mutualist_id }, CFG, f.deps))
+  expect(r2.status).toBe('done')
+  expect(r2.result).toBe('resumed ok')
 })

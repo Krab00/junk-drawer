@@ -9,7 +9,7 @@
     "base_url": {
       "type": "string",
       "title": "Base URL",
-      "description": "OpenAI-format API base of the endpoint named default; the tool POSTs to <base_url>/chat/completions (e.g. https://openrouter.ai/api/v1). Used when base_url and model are both set"
+      "description": "OpenAI-format API base of the endpoint named default; the tool POSTs to <base_url>/chat/completions (e.g. https://openrouter.ai/api/v1). Required when runner is builtin"
     },
     "api_key": {
       "type": "string",
@@ -22,10 +22,17 @@
       "title": "Default model",
       "description": "Model id of the endpoint named default (a call may give its own model)"
     },
+    "runner": {
+      "type": "string",
+      "title": "Default runner",
+      "description": "How the default endpoint runs: builtin (OpenAI chat/completions loop via host tools), opencode (opencode run CLI), or pi (pi -p CLI)",
+      "default": "builtin",
+      "options": ["builtin", "opencode", "pi"]
+    },
     "endpoints_file": {
       "type": "file",
       "title": "Endpoints file",
-      "description": "Absolute path of a JSON file { \"endpoints\": [ { \"name\", \"base_url\", \"model\", \"api_key\"? } ] }, tried after the default endpoint in file order. It holds keys in plain text: keep it outside any repository"
+      "description": "Absolute path of a JSON file { \"endpoints\": [ { \"name\", \"model\", \"base_url\"?, \"api_key\"?, \"runner\"?, \"command\"?, \"args\"? } ] }, tried after the default endpoint in file order. It holds keys in plain text: keep it outside any repository"
     }
   }
 }

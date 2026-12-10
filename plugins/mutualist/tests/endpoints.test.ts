@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { loadEndpoints, redact } from '../core/endpoints'
+import { buildToolDescription, loadEndpoints, redact, validateBaseUrl } from '../core/endpoints'
 import type { Settings } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
@@ -140,4 +140,98 @@ test('AC19: redact on a text that starts like JSON but is not still removes the 
 test('AC19: redact keeps numbers, booleans and null of a JSON text it rewrites', () => {
   const out = JSON.parse(redact('{"n": 1.5, "t": true, "f": false, "z": null, "a": [2, "test-key-a"]}', ['test-key-a']))
   expect(out).toEqual({ n: 1.5, t: true, f: false, z: null, a: [2, '[redacted]'] })
+})
+
+test('AC1: validateBaseUrl requires http:// or https:// with host and no whitespace', () => {
+  for (const ok of ['http://localhost:4000/v1', 'https://openrouter.ai/api/v1', 'https://a.example.invalid']) {
+    expect(validateBaseUrl(ok)).toBe(true)
+  }
+  for (const bad of ['', 'localhost:4000/v1', 'ftp://a.example.invalid', 'http://', 'https://', 'http://bad.example.invalid host/v1', ' https://a.example.invalid']) {
+    expect(validateBaseUrl(bad)).toBe(false)
+  }
+})
+
+test('AC1: builtin requires http/https base_url and model; opencode and pi allow missing base_url when model is set', async () => {
+  const f = fakeDeps()
+  expect('deny' in (await loadEndpoints({ baseUrl: 'ftp://bad.example.invalid', apiKey: '', model: 'm' }, f.deps))).toBe(true)
+  expect('deny' in (await loadEndpoints({ baseUrl: 'not-a-url', apiKey: '', model: 'm', runner: 'builtin' }, f.deps))).toBe(true)
+
+  const oc = await loadEndpoints({ baseUrl: '', apiKey: '', model: 'openai/gpt-4o', runner: 'opencode' }, f.deps)
+  expect(oc).toEqual({ endpoints: [{ name: 'default', baseUrl: '', apiKey: '', model: 'openai/gpt-4o', runner: 'opencode' }] })
+
+  const pi = await loadEndpoints({ baseUrl: '', apiKey: '', model: 'sonnet', runner: 'pi' }, f.deps)
+  expect(pi).toEqual({ endpoints: [{ name: 'default', baseUrl: '', apiKey: '', model: 'sonnet', runner: 'pi' }] })
+
+  // invalid runner on settings is denied
+  expect('deny' in (await loadEndpoints({ ...CFG, runner: 'codex' as never }, f.deps))).toBe(true)
+  // opencode with invalid non-empty base_url is still denied
+  expect('deny' in (await loadEndpoints({ baseUrl: 'ftp://bad.example.invalid', apiKey: '', model: 'm', runner: 'opencode' }, f.deps))).toBe(true)
+})
+
+test('AC1: endpoints_file accepts runner, command, args; rejects invalid runner, non-string command, non-string-array args, bad base_url', async () => {
+  const f = fakeDeps()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'oc', runner: 'opencode', model: 'anthropic/claude', command: '/usr/local/bin/oc', args: ['--variant', 'high'] },
+      { name: 'pi', runner: 'pi', model: 'gpt-4o', args: ['--no-color'] },
+      { name: 'oa', runner: 'builtin', base_url: 'https://b.example.invalid/v1', model: 'm', api_key: 'k' },
+    ],
+  }))
+  const ok = await loadEndpoints({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect(ok).toEqual({
+    endpoints: [
+      { name: 'oc', baseUrl: '', apiKey: '', model: 'anthropic/claude', runner: 'opencode', command: '/usr/local/bin/oc', args: ['--variant', 'high'] },
+      { name: 'pi', baseUrl: '', apiKey: '', model: 'gpt-4o', runner: 'pi', args: ['--no-color'] },
+      { name: 'oa', baseUrl: 'https://b.example.invalid/v1', apiKey: 'k', model: 'm', runner: 'builtin' },
+    ],
+  })
+
+  const badCases: [unknown, string][] = [
+    [{ name: 'x', runner: 'other', base_url: 'https://b.example.invalid', model: 'm' }, 'runner'],
+    [{ name: 'x', base_url: 'ftp://b.example.invalid', model: 'm' }, 'base_url'],
+    [{ name: 'x', runner: 'opencode', base_url: 'bad', model: 'm' }, 'base_url'],
+    [{ name: 'x', runner: 'opencode', model: 'm', command: 42 }, 'command'],
+    [{ name: 'x', runner: 'opencode', model: 'm', command: '' }, 'command'],
+    [{ name: 'x', runner: 'opencode', model: 'm', args: 'not-array' }, 'args'],
+    [{ name: 'x', runner: 'opencode', model: 'm', args: ['ok', 123] }, 'args'],
+  ]
+  for (const [entry, word] of badCases) {
+    f.files.set(FILE, JSON.stringify({ endpoints: [entry] }))
+    const r = await loadEndpoints({ ...NONE, endpointsFile: FILE }, f.deps)
+    expect('deny' in r).toBe(true)
+    expect((r as { deny: string }).deny).toContain(word)
+  }
+})
+
+test('AC8: buildToolDescription lists endpoints in order with runner/model, lists exact tools, stays <= 4096 chars and leaks zero keys', async () => {
+  const f = fakeDeps()
+  const secretA = 'secret-alpha-9999'
+  const secretB = 'secret-beta-8888'
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'backup', runner: 'opencode', model: 'm-oc', api_key: secretB },
+      { name: 'third', runner: 'pi', model: 'm-pi' },
+    ],
+  }))
+  const s: Settings = { ...CFG, apiKey: secretA, endpointsFile: FILE }
+  const listed = await loadEndpoints(s, f.deps)
+  const desc = buildToolDescription(s, listed, true)
+  expect(desc.length).toBeLessThanOrEqual(4096)
+  expect(desc).toContain('default (builtin, model-a)')
+  expect(desc).toContain('backup (opencode, m-oc)')
+  expect(desc).toContain('third (pi, m-pi)')
+  for (const tool of ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash', 'ask_caller']) expect(desc).toContain(tool)
+  expect(desc).not.toContain(secretA)
+  expect(desc).not.toContain(secretB)
+
+  // Large endpoint list still stays <= 4096 chars and keeps tools intact
+  const many = Array.from({ length: 200 }, (_, i) => ({ name: 'ep-' + i + '-very-long-name', runner: 'opencode', model: 'vendor/very-long-model-' + i }))
+  const descMany = buildToolDescription(NONE, { endpoints: many as never }, true)
+  expect(descMany.length).toBeLessThanOrEqual(4096)
+  expect(descMany).toContain('Read, Edit, Write, Grep, Glob, Bash, ask_caller')
+
+  // Error listing leaks no key
+  const descErr = buildToolDescription({ ...NONE, apiKey: secretA }, { deny: 'bad ' + secretA }, false)
+  expect(descErr).not.toContain(secretA)
+  expect(descErr).toContain('read_file')
 })

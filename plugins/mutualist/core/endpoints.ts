@@ -1,12 +1,43 @@
-import { DEFAULT_ENDPOINT } from './contract'
-import type { Deps, Endpoint, Settings } from './contract'
+import { DEFAULT_ENDPOINT, MAX_DESCRIPTION_CHARS, RUNNER_KINDS } from './contract'
+import type { Deps, Endpoint, RunnerKind, Settings } from './contract'
 
-// The ordered endpoint list: the /config endpoint (when base_url and model are set), then the endpoints file in
+export function isRunnerKind(v: unknown): v is RunnerKind {
+  return typeof v === 'string' && (RUNNER_KINDS as readonly string[]).includes(v)
+}
+
+export function effectiveRunner(ep: Pick<Endpoint, 'runner'>): RunnerKind {
+  return ep.runner ?? 'builtin'
+}
+
+export function validateBaseUrl(url: string): boolean {
+  return /^https?:\/\/[^/\s]+/.test(url) && !/\s/.test(url)
+}
+
+// The ordered endpoint list: the /config endpoint (when configured), then the endpoints file in
 // file order. The file is read at every call. A deny never quotes the file's content (it holds keys).
 export async function loadEndpoints(settings: Settings, deps: Deps): Promise<{ endpoints: Endpoint[] } | { deny: string }> {
+  if (settings.runner !== undefined && !isRunnerKind(settings.runner)) {
+    return { deny: 'runner must be builtin, opencode, or pi' }
+  }
+  if (settings.baseUrl !== '' && !validateBaseUrl(settings.baseUrl)) {
+    return { deny: 'default: base_url must start with http:// or https://' }
+  }
+  const defaultRunner = settings.runner ?? 'builtin'
   const list: Endpoint[] = []
-  if (settings.baseUrl && settings.model) {
-    list.push({ name: DEFAULT_ENDPOINT, baseUrl: settings.baseUrl, apiKey: settings.apiKey.trim(), model: settings.model })
+  const hasDefault = defaultRunner === 'builtin'
+    ? Boolean(settings.baseUrl && settings.model)
+    : Boolean(settings.model)
+  if (hasDefault) {
+    const def: Endpoint = {
+      name: DEFAULT_ENDPOINT,
+      baseUrl: settings.baseUrl ?? '',
+      apiKey: settings.apiKey.trim(),
+      model: settings.model,
+    }
+    if (settings.runner !== undefined) def.runner = settings.runner
+    if (settings.command !== undefined) def.command = settings.command
+    if (settings.args !== undefined) def.args = settings.args
+    list.push(def)
   }
   const path = settings.endpointsFile
   if (path) {
@@ -32,11 +63,36 @@ export async function loadEndpoints(settings: Settings, deps: Deps): Promise<{ e
       const at = where + ': entry ' + (i + 1)
       if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { deny: at + ' is not an object' }
       const e = raw as Record<string, unknown>
-      for (const k of ['name', 'base_url', 'model']) {
-        if (typeof e[k] !== 'string' || e[k] === '') return { deny: at + ' needs a non-empty string ' + k }
+      if (typeof e.name !== 'string' || e.name === '') return { deny: at + ' needs a non-empty string name' }
+      if (e.runner !== undefined && !isRunnerKind(e.runner)) {
+        return { deny: at + ': runner must be builtin, opencode, or pi' }
+      }
+      const runner: RunnerKind = (e.runner as RunnerKind | undefined) ?? 'builtin'
+      if (typeof e.model !== 'string' || e.model === '') return { deny: at + ' needs a non-empty string model' }
+      if (runner === 'builtin') {
+        if (typeof e.base_url !== 'string' || e.base_url === '') return { deny: at + ' needs a non-empty string base_url' }
+        if (!validateBaseUrl(e.base_url)) return { deny: at + ': base_url must start with http:// or https://' }
+      } else if (e.base_url !== undefined) {
+        if (typeof e.base_url !== 'string') return { deny: at + ': base_url must be a string' }
+        if (e.base_url !== '' && !validateBaseUrl(e.base_url)) return { deny: at + ': base_url must start with http:// or https://' }
       }
       if (e.api_key !== undefined && typeof e.api_key !== 'string') return { deny: at + ': api_key must be a string' }
-      list.push({ name: e.name as string, baseUrl: e.base_url as string, model: e.model as string, apiKey: ((e.api_key as string | undefined) ?? '').trim() })
+      if (e.command !== undefined && (typeof e.command !== 'string' || e.command.trim() === '')) {
+        return { deny: at + ': command must be a non-empty string' }
+      }
+      if (e.args !== undefined && (!Array.isArray(e.args) || !e.args.every(a => typeof a === 'string'))) {
+        return { deny: at + ': args must be an array of strings' }
+      }
+      const ep: Endpoint = {
+        name: e.name,
+        baseUrl: typeof e.base_url === 'string' ? e.base_url : '',
+        model: e.model,
+        apiKey: ((e.api_key as string | undefined) ?? '').trim(),
+      }
+      if (e.runner !== undefined) ep.runner = runner
+      if (typeof e.command === 'string') ep.command = e.command
+      if (e.args !== undefined) ep.args = e.args as string[]
+      list.push(ep)
     }
   }
   if (!list.length) return { deny: 'no endpoint configured: set base_url and model in /config, or endpoints_file' }
@@ -44,6 +100,36 @@ export async function loadEndpoints(settings: Settings, deps: Deps): Promise<{ e
   const dup = names.find((n, i) => names.indexOf(n) !== i)
   if (dup !== undefined) return { deny: 'two endpoints are named ' + dup }
   return { endpoints: list }
+}
+
+// Concise tool description built at session.start; never contains any api_key and stays <= 4096 chars.
+export function buildToolDescription(
+  settings: Settings,
+  listed: { endpoints: Endpoint[] } | { deny: string },
+  usesHostTools: boolean,
+): string {
+  const keys = [settings.apiKey.trim()]
+  let epLine: string
+  if ('endpoints' in listed) {
+    keys.push(...listed.endpoints.map(e => e.apiKey))
+    epLine = 'Configured endpoints (in order): ' +
+      listed.endpoints.map(e => `${e.name} (${effectiveRunner(e)}, ${e.model})`).join(', ') + '.'
+  } else {
+    epLine = 'Configured endpoints: none ready (' + listed.deny + ').'
+  }
+  const toolsLine = usesHostTools
+    ? 'Builtin runner tools: Read, Edit, Write, Grep, Glob, Bash, ask_caller (mode="read_only" allows only Read, Grep, Glob, ask_caller). External runners (opencode, pi) execute autonomously in cwd (mode="read_only" restricts to read-only tools).'
+    : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller (mode="read_only" allows only read_file, ask_caller).'
+  const tail = [
+    'Inputs: prompt (required), mutualist_id (continue conversation), model (override), cwd (working directory), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), max_output_tokens.',
+    'Returns JSON { status, mutualist_id, endpoint, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
+  ].join(' ')
+  const fixed = toolsLine + ' ' + tail
+  const maxEp = Math.max(40, MAX_DESCRIPTION_CHARS - fixed.length - 1)
+  let safeEp = redact(epLine, keys)
+  if (safeEp.length > maxEp) safeEp = safeEp.slice(0, Math.max(0, maxEp - 3)) + '...'
+  const out = redact(safeEp + ' ' + fixed, keys)
+  return out.length <= MAX_DESCRIPTION_CHARS ? out : out.slice(0, MAX_DESCRIPTION_CHARS)
 }
 
 const REDACTED = '[redacted]'

@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { runTool, TOOL_SCHEMAS } from '../core/tools'
+import { runTool, TOOL_SCHEMAS, toolSchemas } from '../core/tools'
 import type { Deps, ToolCall } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
@@ -214,4 +214,81 @@ test('runTool does not truncate long output (the loop does)', async () => {
   const f = fakeDeps()
   f.files.set('/w/big', 'z'.repeat(40_000))
   expect(await runTool(call('read_file', { path: 'big' }), '/w', f.deps)).toBe('z'.repeat(40_000))
+})
+
+test('AC2: toolSchemas returns Claude Code built-ins when callHostTool is set, filtered by hostTools and mode', () => {
+  const hostCalls: unknown[] = []
+  const base = fakeDeps().deps
+  const hostDeps: Deps = { ...base, callHostTool: async (n, i) => { hostCalls.push([n, i]); return 'ok' } }
+
+  const writeNames = toolSchemas(hostDeps, 'write').map(s => s.function.name).sort()
+  expect(writeNames).toEqual(['Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Write', 'ask_caller'])
+
+  const readOnlyNames = toolSchemas(hostDeps, 'read_only').map(s => s.function.name).sort()
+  expect(readOnlyNames).toEqual(['Glob', 'Grep', 'Read', 'ask_caller'])
+
+  const filtered = toolSchemas({ ...hostDeps, hostTools: ['Read', 'Bash'] }, 'write').map(s => s.function.name).sort()
+  expect(filtered).toEqual(['Bash', 'Read', 'ask_caller'])
+
+  // Portable fallback when callHostTool is absent
+  expect(toolSchemas(base, 'write').map(s => s.function.name).sort()).toEqual(['ask_caller', 'edit_file', 'read_file', 'shell', 'write_file'])
+  expect(toolSchemas(base, 'read_only').map(s => s.function.name).sort()).toEqual(['ask_caller', 'read_file'])
+})
+
+test('AC2: host tools resolve relative paths, wrap Bash cd when cwd differs from sessionCwd, and enforce read_only mode', async () => {
+  const calls: { name: string; input: Record<string, unknown> }[] = []
+  const deps: Deps = {
+    ...fakeDeps().deps,
+    sessionCwd: '/session',
+    callHostTool: async (name, input) => {
+      calls.push({ name, input })
+      return 'done:' + name
+    },
+  }
+
+  expect(await runTool(call('Read', { file_path: 'sub/a.ts', offset: 1, limit: 10 }), '/proj', deps)).toBe('done:Read')
+  expect(await runTool(call('Edit', { file_path: 'b.ts', old_string: 'x', new_string: 'y' }), '/proj', deps)).toBe('done:Edit')
+  expect(await runTool(call('Write', { file_path: '/abs/c.ts', content: 'hi' }), '/proj', deps)).toBe('done:Write')
+  expect(await runTool(call('Grep', { pattern: 'foo', path: 'src' }), '/proj', deps)).toBe('done:Grep')
+  expect(await runTool(call('Grep', { pattern: 'bar' }), '/proj', deps)).toBe('done:Grep')
+  expect(await runTool(call('Glob', { pattern: '*.ts' }), '/session', deps)).toBe('done:Glob')
+  expect(await runTool(call('Bash', { command: 'ls -la', timeout: 5000 }), "/proj/with'quote", deps)).toBe('done:Bash')
+  expect(await runTool(call('Bash', { command: 'pwd' }), '/session', deps)).toBe('done:Bash')
+
+  expect(calls).toEqual([
+    { name: 'Read', input: { file_path: '/proj/sub/a.ts', offset: 1, limit: 10 } },
+    { name: 'Edit', input: { file_path: '/proj/b.ts', old_string: 'x', new_string: 'y' } },
+    { name: 'Write', input: { file_path: '/abs/c.ts', content: 'hi' } },
+    { name: 'Grep', input: { pattern: 'foo', path: '/proj/src' } },
+    { name: 'Grep', input: { pattern: 'bar', path: '/proj' } },
+    { name: 'Glob', input: { pattern: '*.ts' } },
+    { name: 'Bash', input: { command: "cd '/proj/with'\\''quote' && ls -la", timeout: 5000 } },
+    { name: 'Bash', input: { command: 'pwd' } },
+  ])
+
+  // read_only blocks Edit, Write, Bash without calling callHostTool
+  calls.length = 0
+  for (const [toolName, toolArgs] of [
+    ['Edit', { file_path: 'a', old_string: 'x', new_string: 'y' }],
+    ['Write', { file_path: 'a', content: 'x' }],
+    ['Bash', { command: 'rm -rf /' }],
+  ] as const) {
+    const res = await runTool(call(toolName, toolArgs), '/proj', deps, 'read_only')
+    expect(isError(res)).toBe(true)
+    expect(res).toContain('read_only')
+  }
+  expect(calls).toHaveLength(0)
+
+  // read_only also blocks portable write/exec tools
+  const f = fakeDeps()
+  for (const [toolName, toolArgs] of [
+    ['write_file', { path: 'a', content: 'x' }],
+    ['edit_file', { path: 'a', old_string: 'x', new_string: 'y' }],
+    ['shell', { command: 'ls' }],
+  ] as const) {
+    const res = await runTool(call(toolName, toolArgs), '/w', f.deps, 'read_only')
+    expect(isError(res)).toBe(true)
+    expect(f.execs).toHaveLength(0)
+    expect(f.files.size).toBe(0)
+  }
 })

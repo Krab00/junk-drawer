@@ -55,7 +55,7 @@ test('http: 429 with Retry-After 2 waits 2000 ms, then succeeds', async () => {
   expect('message' in r).toBe(true)
 })
 
-for (const code of [429, 503, 504, 529]) {
+for (const code of [429, 503, 529]) {
   test('http: ' + code + ' is retried with exponential backoff; 5 failures name the status', async () => {
     const f = fakeDeps()
     for (let n = 0; n < 5; n++) f.replies.push(status(code))
@@ -65,6 +65,15 @@ for (const code of [429, 503, 504, 529]) {
     expect('error' in r && r.error).toContain('HTTP ' + code)
   })
 }
+
+test('AC6: HTTP 504 is NOT retried and fails immediately', async () => {
+  const f = fakeDeps()
+  f.replies.push(status(504, {}, 'gateway timeout'), OK)
+  const r = await requestCompletion(CFG, BODY, f.deps)
+  expect(f.requests).toHaveLength(1)
+  expect(f.sleeps).toEqual([])
+  expect('error' in r && r.error).toContain('HTTP 504')
+})
 
 test('http: success on the 5th attempt', async () => {
   const f = fakeDeps()
@@ -100,12 +109,19 @@ test('http: backoffMs takes Retry-After seconds, clamps them, falls back on anyt
   expect(backoffMs(4, undefined)).toBe(16000)
 })
 
-test('http: a rejected fetch is an error with no retry', async () => {
+test('AC6: a rejected fetch retries once and succeeds; two consecutive rejections fail', async () => {
   const f = fakeDeps()
-  f.replies.push(new Error('timeout'), OK)
-  const r = await requestCompletion(CFG, BODY, f.deps)
-  expect(f.requests).toHaveLength(1)
-  expect('error' in r && r.error).toContain('timeout')
+  f.replies.push(new Error('transient timeout'), OK)
+  const ok = await requestCompletion(CFG, BODY, f.deps)
+  expect(f.requests).toHaveLength(2)
+  expect(f.sleeps).toEqual([1000])
+  expect('message' in ok).toBe(true)
+
+  const g = fakeDeps()
+  g.replies.push(new Error('timeout 1'), new Error('timeout 2'), OK)
+  const err = await requestCompletion(CFG, BODY, g.deps)
+  expect(g.requests).toHaveLength(2)
+  expect('error' in err && err.error).toContain('timeout 2')
 })
 
 test('http: a 200 that is not JSON, or has no choices[0].message, is an error', async () => {
@@ -140,7 +156,7 @@ test('http: no error text holds the api key', async () => {
   const cases = [
     [status(401, {}, echo)],
     [status(503, {}, echo), status(503, {}, echo), status(503, {}, echo), status(503, {}, echo), status(503, {}, echo)],
-    [new Error('refused for ' + KEY)],
+    [new Error('refused for ' + KEY), new Error('refused for ' + KEY)],
     [{ status: 200, ok: true, headers: {}, text: echo }],
     [{ status: 200, ok: true, headers: {}, text: '{"error":"' + KEY + '"}' }],
   ]
@@ -169,4 +185,95 @@ test('AC19: every configured key is removed before the error text is cut', async
   const e = (r as { error: string }).error
   for (let n = 4; n <= other.length; n++) expect(e).not.toContain(other.slice(0, n))
   expect(e).toContain('[redacted]')
+})
+
+test('AC4: fetchStream sends stream: true and assembles split SSE chunks, tool_calls deltas, reasoning_content, usage, finish_reason, and served_by', async () => {
+  const f = fakeDeps()
+  const streamChunks: string[][] = [[
+    'data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"think "}}]}\n\n',
+    'data: {"choices":[{"index":0,"delta":{"reasoning":"more","content":"Hel"}}]}\n',
+    'data: {"choices":[{"index":0,"delta":{"content":"lo"}}]}\n',
+    'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"Re"}}]}}]}\n',
+    'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"ad","arguments":"{\\"file_"}}]}}]}\n',
+    'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"path\\":\\"a.ts\\"}"}}]},"finish_reason":"tool_calls"}]}\n',
+    'data: {"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}\n',
+    'data: [DONE]\n',
+  ]]
+  // Split into arbitrary mid-line, mid-JSON character slices (7-char chunks)
+  const whole = streamChunks[0]!.join('')
+  const splitChunks: string[] = []
+  for (let i = 0; i < whole.length; i += 7) splitChunks.push(whole.slice(i, i + 7))
+
+  f.deps.fetchStream = (url, init) => {
+    f.requests.push({ url, init })
+    return {
+      async *[Symbol.asyncIterator]() {
+        for (const c of splitChunks) yield c
+      },
+      result: Promise.resolve({ status: 200, ok: true, headers: { 'x-served-by': 'node-7' }, text: '' }),
+    }
+  }
+  const r = await requestCompletion(CFG, BODY, f.deps)
+  expect(JSON.parse(f.requests[0]!.init.body).stream).toBe(true)
+  expect('message' in r).toBe(true)
+  if ('message' in r) {
+    expect(r.message).toEqual({
+      role: 'assistant',
+      content: 'Hello',
+      reasoning_content: 'think more',
+      tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{"file_path":"a.ts"}' } }],
+    })
+    expect(r.finishReason).toBe('tool_calls')
+    expect(r.usage).toEqual({ prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 })
+    expect(r.servedBy).toBe('node-7')
+    expect(typeof r.firstTokenMs).toBe('number')
+  }
+})
+
+test('AC4: fetchStream handles single-chunk collapsed SSE, non-SSE JSON fallback, and non-2xx error bodies when result.text is empty', async () => {
+  const f = fakeDeps()
+  const single = [
+    'data: {"choices":[{"index":0,"delta":{"content":"one piece"},"finish_reason":"stop"}]}',
+    'data: [DONE]',
+  ].join('\n')
+  const replies: { chunks: string[]; res: { status: number; ok: boolean; headers: Record<string, string>; text: string } }[] = [
+    { chunks: [single], res: { status: 200, ok: true, headers: { 'x-cluster-node': 'gpu-2' }, text: '' } },
+    { chunks: [JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'plain json' }, finish_reason: 'stop' }] })], res: { status: 200, ok: true, headers: {}, text: '' } },
+    { chunks: ['{"error":"unauthorized ', KEY, '"}'], res: { status: 401, ok: false, headers: {}, text: '' } },
+  ]
+  f.deps.fetchStream = (url, init) => {
+    f.requests.push({ url, init })
+    const next = replies.shift()!
+    return {
+      async *[Symbol.asyncIterator]() { for (const c of next.chunks) yield c },
+      result: Promise.resolve(next.res),
+    }
+  }
+
+  const r1 = await requestCompletion(CFG, BODY, f.deps)
+  expect('message' in r1 && r1.message.content).toBe('one piece')
+  expect('message' in r1 && r1.servedBy).toBe('gpu-2')
+
+  const r2 = await requestCompletion(CFG, BODY, f.deps)
+  expect('message' in r2 && r2.message.content).toBe('plain json')
+
+  const r3 = await requestCompletion(CFG, BODY, f.deps)
+  expect('error' in r3 && r3.error).toContain('HTTP 401')
+  expect('error' in r3 && r3.error).toContain('[redacted]')
+  expect('error' in r3 && r3.error).not.toContain(KEY)
+})
+
+test('AC6: Retry-After > 15s stops sleeping and returns retryAfterS', async () => {
+  const f = fakeDeps()
+  f.deps.fetchStream = (url, init) => {
+    f.requests.push({ url, init })
+    return {
+      async *[Symbol.asyncIterator]() { yield '{"error":"slow down"}' },
+      result: Promise.resolve({ status: 429, ok: false, headers: { 'retry-after': '25' }, text: '' }),
+    }
+  }
+  const r = await requestCompletion(CFG, BODY, f.deps)
+  expect(f.sleeps).toEqual([])
+  expect(f.requests).toHaveLength(1)
+  expect('error' in r && r.retryAfterS).toBe(25)
 })

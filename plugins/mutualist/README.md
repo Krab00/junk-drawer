@@ -1,17 +1,18 @@
 # mutualist
 
-A Claude Code mod that adds one model-callable tool, `mcp__mutualist__Agent`. The tool runs its own agent loop on a
-non-Anthropic model through an OpenAI-format `chat/completions` endpoint: a local gateway or OpenRouter. Claude Code
-agent files accept only Anthropic models; this plugin lets the main model hand a coding, e2e or review subtask to
-another model and keep talking to it over several turns. The skill `mutualist` tells the main model when to call it.
+A Claude Code mod that adds one model-callable tool, `mcp__mutualist__Agent`. The tool delegates self-contained
+coding, e2e, or review subtasks to a non-Anthropic model or external coding CLI (`builtin`, `opencode`, or `pi`),
+with multi-turn conversation continuity, ordered failover, and endpoint pinning. On Claude Code, `builtin`
+delegates file and shell actions to Claude Code's native built-in tools (`Read`, `Edit`, `Write`, `Grep`, `Glob`,
+`Bash`) guarded by `$.tool.check` + `$.tool.call`.
 
 ## Warning: install it on purpose
 
-- **Prompts and file content go to the configured endpoint.** Everything the mutualist agent reads (files, shell
-  output) is sent to the endpoint that serves the conversation.
-- **The agent can write files and run shell commands** in its working directory (the `cwd` input, else the session
-  directory), with **no sandbox** and with network access (it may run `gh`, for example). Claude Code's permission
-  rules apply to the `Agent` tool call, not to each command the agent runs inside it.
+- **Prompts and file content go to the configured endpoint.** Everything the mutualist agent reads (files, search
+  matches, command output) is sent to the endpoint or CLI runner that serves the conversation.
+- **Permission policy & mode:** in `builtin`, every tool call checks `$.tool.check` first (permission policy denies
+  are returned to the model without calling `$.tool.call`). Pass `mode: "read_only"` to restrict the agent to
+  read/search/ask actions.
 
 ## Install
 
@@ -22,16 +23,17 @@ another model and keep talking to it over several turns. The skill `mutualist` t
 
 ## Config
 
-Set when you enable the plugin (`/plugin`):
+Set when you enable the plugin (`/plugin` or `/config`):
 
-| Field | Type | Required | Meaning |
-|-------|------|----------|---------|
-| `base_url` | string | no | OpenAI-format API base of the endpoint named `default`; the tool POSTs to `<base_url>/chat/completions` |
-| `api_key` | string, sensitive | no | Sent as `Authorization: Bearer <api_key>`; empty = no header. Kept in secure storage |
-| `model` | string | no | Model id of the `default` endpoint; a call can override it with `model` |
-| `endpoints_file` | file | no | Absolute path of a JSON file with more endpoints, in preference order |
+| Field | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `base_url` | string | `""` | OpenAI-format API base of the `default` endpoint (`http://` or `https://`); POSTs to `<base_url>/chat/completions`. Required when `runner` is `builtin`; optional for `opencode` / `pi` |
+| `api_key` | string, sensitive | `""` | Sent as `Authorization: Bearer <api_key>`; empty = no header. Kept in secure storage and redacted everywhere |
+| `model` | string | `""` | Model id of the `default` endpoint (a call can override it with `model`) |
+| `runner` | string (`builtin \| opencode \| pi`) | `"builtin"` | Runner for the `default` endpoint |
+| `endpoints_file` | file | `""` | Absolute path of a JSON file with endpoints in preference order |
 
-The `default` endpoint exists when `base_url` and `model` are both set. At least one endpoint must be configured.
+Setting `mutualist.base_url` via `/config` rejects non-empty URLs lacking `http://` or `https://` immediately.
 
 Local gateway (an OpenAI-compatible proxy on your machine, no key):
 
@@ -39,6 +41,7 @@ Local gateway (an OpenAI-compatible proxy on your machine, no key):
 base_url = http://localhost:4000/v1
 api_key  =
 model    = test-model
+runner   = builtin
 ```
 
 OpenRouter:
@@ -47,36 +50,40 @@ OpenRouter:
 base_url = https://openrouter.ai/api/v1
 api_key  = <your OpenRouter key>
 model    = vendor/model-name
+runner   = builtin
 ```
 
-## Several endpoints
+## Several endpoints & pluggable runners
 
-`endpoints_file` names a JSON file. The endpoint list is the `default` endpoint first (when set), then the file's
-endpoints in file order. Each entry needs `name`, `base_url` and `model`; `api_key` is optional. Names are unique
-(`default` is taken by the config endpoint). The file is read at each call, so an edit needs no reload.
+`endpoints_file` names a JSON file. The endpoint list is the `default` endpoint first (when configured), then the
+file's endpoints in file order. Each entry requires `name` and `model`, plus `base_url` (`http://` or `https://`)
+when `runner` is `builtin` (default). Optional entry fields: `runner` (`"builtin" | "opencode" | "pi"`),
+`api_key`, `command` (custom binary path), and `args` (array of extra CLI flags). Names are unique (`default` is
+taken by the `/config` endpoint). The file is read on `session.start` (for the dynamic tool description) and at
+every tool call.
 
 ```json
 {
   "endpoints": [
-    { "name": "preferred", "base_url": "https://preferred.example.invalid/v1", "model": "vendor/model-a", "api_key": "<key>" },
-    { "name": "fallback", "base_url": "https://fallback.example.invalid/v1", "model": "vendor/model-b" }
+    { "name": "preferred", "runner": "builtin", "base_url": "https://preferred.example.invalid/v1", "model": "vendor/model-a", "api_key": "<key>" },
+    { "name": "oc", "runner": "opencode", "model": "openai/gpt-4o", "args": ["--variant", "high"] },
+    { "name": "pi", "runner": "pi", "model": "sonnet" }
   ]
 }
 ```
 
 **The file holds tokens in plain text.** Keep it outside any repository and readable only by you (`chmod 600`).
 
-- **Failover (new conversation):** a call without `mutualist_id` tries the endpoints in order, each with its own
-  `base_url`, `api_key` and `model` (a `model` input replaces the model on every endpoint tried). An endpoint
-  fails on an error after the retries (429/503/504/529), on any other non-2xx status, on a network error or timeout,
-  or on a 2xx body that is not a chat completion; the next endpoint gets the same messages. The first endpoint that
-  answers is recorded (by name) and serves the rest of the conversation. When every endpoint fails, the tool error
-  lists each one with its failure, and no history is kept.
-- **Pinning (later turns):** a call with `mutualist_id` uses only the recorded endpoint, its `base_url` and
-  `api_key` looked up again by name. When it fails, the tool error names it; the conversation does not move, and a
-  new conversation reaches the next endpoint. An endpoint name the config no longer has is a tool error.
+- **Failover (new conversation):** a call without `mutualist_id` tries endpoints in order. `builtin` endpoints
+  stream SSE (`stream: true`) and handle retries; `opencode` and `pi` run via `$.process.run(argv)` (never `bash -c`).
+  The first endpoint that answers is recorded (by name) and serves the rest of the conversation.
+- **Pinning (later turns):** a call with `mutualist_id` stays on its recorded endpoint (and `runner_session_id` for
+  `opencode` / `pi`). Failures return a tool error naming the endpoint without moving the conversation.
 
 ## Tool
+
+At `session.start`, `Agent` is registered with a dynamic description (<= 4096 chars, zero keys) listing configured
+endpoints in preference order and active inner tools.
 
 Input:
 
@@ -84,53 +91,64 @@ Input:
 |-------|----------|---------|
 | `prompt` | yes | The task, or the answer to a `needs_input` question |
 | `mutualist_id` | no | Continue this conversation |
-| `model` | no | Model id for this call (default: the configured `model`; a continued conversation keeps its own) |
-| `cwd` | no | Working directory for relative paths and the shell |
+| `model` | no | Model id for this call (default: endpoint's `model`) |
+| `cwd` | no | Working directory for relative paths and commands (default: session directory) |
+| `mode` | no | `"write"` (default) or `"read_only"` (`Read, Grep, Glob, ask_caller` for `builtin`; `--agent plan` for `opencode`; `--tools read,grep,find,ls` for `pi`) |
+| `reasoning` | no | `"off" | "low" | "medium" | "high"` (`reasoning_effort` for `low \| medium \| high`) |
+| `max_output_tokens` | no | Positive integer `max_tokens` per model response |
 
 Result (JSON text):
 
 ```json
-{ "status": "done", "mutualist_id": "<id>", "endpoint": "<name>", "result": "<final answer>" }
-{ "status": "needs_input", "mutualist_id": "<id>", "endpoint": "<name>", "question": "<question for the caller>" }
-{ "status": "incomplete", "mutualist_id": "<id>", "endpoint": "<name>", "result": "<why it stopped>" }
+{
+  "status": "done",
+  "mutualist_id": "<id>",
+  "endpoint": "<name>",
+  "result": "<final answer>",
+  "runner": "builtin",
+  "model": "<model>",
+  "steps": 2,
+  "requests": 3,
+  "usage": { "prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165 },
+  "timing": { "wall_ms": 840, "first_token_ms": 110, "tokens_per_s": 53.6 },
+  "served_by": "node-1"
+}
 ```
 
-- `needs_input`: the agent called `ask_caller`. Call again with the id; the new `prompt` is the answer.
-- `incomplete`: the request limit of one call was reached. Call again with the id to continue.
-- `endpoint`: the name of the endpoint that serves the conversation.
-- An error (bad input, unknown or malformed id, HTTP failure, a bad endpoints file) is a tool error (`deny`), never
-  with an api key in it.
-
-Agent tools: `read_file`, `write_file`, `edit_file` (exact single-match replace), `shell` (`bash -c`, default
-timeout 120 s, at most 600 s) and `ask_caller`. Grep and glob go through `shell`. A failing agent tool goes back to
-the model as its tool result and does not end the turn.
+- `status`: `"done"`, `"needs_input"` (returns `question` from `ask_caller`), or `"incomplete"` (50-request cap,
+  `finish_reason: "length"`, or `retry_after_s` > 15 s).
+- `endpoint`: string name of the serving endpoint.
+- Inner tools (`builtin` on Claude Code): `Read`, `Edit`, `Write`, `Grep`, `Glob`, `Bash`, and `ask_caller`
+  (falling back to `read_file`, `write_file`, `edit_file`, `shell`, `ask_caller` on non-Claude hosts).
 
 ## History
 
-One JSON file per conversation: `<plugin data folder>/conversations/<mutualist_id>.json` (the folder Claude Code
-gives as `CLAUDE_PLUGIN_DATA`), holding the endpoint name (never a URL or key), the model, the cwd, the messages
-and a pending `ask_caller` call. A
-conversation survives a restart. Delete the files to forget conversations.
+One JSON file per conversation: `<plugin data folder>/conversations/<mutualist_id>.json` (`CLAUDE_PLUGIN_DATA`),
+holding `endpoint`, `model`, `cwd`, `runner`, `runner_session_id`, `messages`, and `pending_tool_call_id`. All
+configured API keys are redacted before truncation, cutting, saving, or returning errors.
 
-## Limits
+## Limits & retries
 
 - 50 model requests per tool call, then `incomplete`.
-- HTTP 429, 503, 504 and 529 are retried up to 5 attempts, waiting `Retry-After` seconds when given, else an
-  exponential backoff. Any other non-2xx status fails at once.
+- SSE streaming (`stream: true`) with single-chunk and non-SSE JSON fallbacks; `finish_reason === "length"` never
+  returns `done` (returns `incomplete` on text; retries once on truncated tool calls then `incomplete`).
+- HTTP `429`, `503`, and `529` retry up to 5 attempts; `504` fails immediately without retry; transient network
+  errors retry once (unless aborted). Total inline retry sleep per call is capped at 15 s — longer `Retry-After`
+  waits return `incomplete` with `retry_after_s` immediately instead of blocking.
 - 600 s timeout per request.
-- A tool output over 30000 characters is cut, with a marker that says so.
-- Before each request, when the JSON body exceeds 1 MB, the oldest tool results are replaced by a short marker.
+- Tool outputs over 30,000 characters are truncated head + tail (`first 15000 + marker + last 15000`) after
+  redacting secrets.
+- O(n) `trimToFit` keeps request bodies <= 1 MB by replacing the oldest `tool` outputs.
 
-## Scope of v1
-
-- No streaming, no background run: the call blocks until the turn ends.
-- Claude Code only (Kimi and Codex have no mods); listed in the Claude marketplace only.
-
-## Tests
+## Tests & live baseline
 
 ```bash
 claude plugin validate plugins/mutualist
 claude plugin test plugins/mutualist
 ```
 
-The tests mock every HTTP request and process; none reaches a real endpoint.
+All automated tests mock HTTP, host tools, and child processes. For opt-in testing against a real endpoint:
+
+```bash
+MUTUALIST_LIVE=1 MUTUALIST_BASE_URL=http://localhost:4000/v1 MUTUALIST_MODEL=<model> node plugins/mutualist/scripts/live-baseline.mjs
+```

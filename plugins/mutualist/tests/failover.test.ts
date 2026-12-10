@@ -35,7 +35,7 @@ test('AC17: the first endpoint that answers serves the conversation and is recor
   const f = mk()
   f.replies.push(status(500, {}, 'boom'), reply({ content: 'from b' }))
   const r = await runAgent({ prompt: 'p' }, S, f.deps)
-  expect(parse(r)).toEqual({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'second', result: 'from b' })
+  expect(parse(r)).toMatchObject({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'second', result: 'from b', runner: 'builtin', model: 'model-b' })
   expect(f.requests.map(q => host(q.url))).toEqual(['a.example.invalid', 'b.example.invalid'])
   expect(f.requests.map(q => q.init.headers.authorization)).toEqual(['Bearer test-key-a', 'Bearer test-key-b'])
   expect(f.requests.map(q => JSON.parse(q.init.body).model)).toEqual(['model-a', 'model-b'])
@@ -57,13 +57,13 @@ test('AC17: every failure kind moves on: exhausted retries, other status, networ
   f.replies.push(
     ...[1, 2, 3, 4, 5].map(() => status(429, { 'retry-after': '1' })), // default: 5 attempts
     status(401, {}, 'no'), // second
-    new Error('connect refused'), // third
+    new Error('connect refused'), new Error('connect refused'), // third: 1x retry on network throw
     status(200, {}, 'not json'), // fourth
     reply({ content: 'e answers' }), // fifth
   )
   const r = await runAgent({ prompt: 'p' }, S, f.deps)
   expect(parse(r).endpoint).toBe('fifth')
-  expect(f.requests.length).toBe(9)
+  expect(f.requests.length).toBe(10)
 })
 
 test('AC17: the model input replaces the model on every endpoint tried', async () => {
@@ -76,7 +76,7 @@ test('AC17: the model input replaces the model on every endpoint tried', async (
 
 test('AC17: all endpoints failed -> deny listing each with its failure, no history file, no key', async () => {
   const f = mk()
-  f.replies.push(status(401, {}, 'bad key test-key-a'), status(404, {}, 'echo test-key-b'), new Error('timeout'))
+  f.replies.push(status(401, {}, 'bad key test-key-a'), status(404, {}, 'echo test-key-b'), new Error('timeout'), new Error('timeout'))
   const r = await runAgent({ prompt: 'p' }, S, f.deps)
   expect('deny' in r).toBe(true)
   const d = (r as { deny: string }).deny
@@ -103,7 +103,7 @@ test('AC18: a later turn uses only its recorded endpoint, resolved again by name
   f.files.set(FILE, JSON.stringify({ endpoints: [{ ...ENDPOINTS.endpoints[0], base_url: 'https://b2.example.invalid/v1' }, ENDPOINTS.endpoints[1]] }))
   f.replies.push(reply({ content: 'two' }))
   const r = await runAgent({ prompt: 'again', mutualist_id: id }, S, f.deps)
-  expect(parse(r)).toEqual({ status: 'done', mutualist_id: id, endpoint: 'second', result: 'two' })
+  expect(parse(r)).toMatchObject({ status: 'done', mutualist_id: id, endpoint: 'second', result: 'two', runner: 'builtin', model: 'model-b' })
   expect(host(f.requests[2]!.url)).toBe('b2.example.invalid')
   expect(f.requests[2]!.init.headers.authorization).toBe('Bearer test-key-b')
 })
@@ -152,7 +152,7 @@ test('AC16: a broken endpoints file -> deny with no request', async () => {
 
 test('AC19: another endpoint key at the cut of an error text leaves no part of it in the deny', async () => {
   const f = mk()
-  f.replies.push(status(400, {}, 'x'.repeat(195) + 'test-key-b'), status(400, {}, 'y'.repeat(194) + 'test-key-a'), new Error('down'))
+  f.replies.push(status(400, {}, 'x'.repeat(195) + 'test-key-b'), status(400, {}, 'y'.repeat(194) + 'test-key-a'), new Error('down'), new Error('down'))
   const r = await runAgent({ prompt: 'p' }, S, f.deps)
   const d = (r as { deny: string }).deny
   for (const k of KEYS) for (let n = 4; n <= k.length; n++) expect(d).not.toContain(k.slice(0, n))
@@ -191,17 +191,22 @@ test('AC19: a later turn on its recorded endpoint removes another endpoint key b
   for (const k of KEYS) noFragment(f.files.get('/data/conversations/' + id + '.json')!, k)
 })
 
-test('AC19 + AC11: a key across the 30000-character cut of a tool output leaves no part of it in the history', async () => {
-  // the stored tool text is 'exit code: 0\nstdout:\n' (21 characters) + stdout + '\nstderr:\n'
+test('AC19 + AC11: a key across the 15000-character head or tail cut of a tool output leaves no part of it in the history', async () => {
+  // the stored tool text is 'exit code: 0\nstdout:\n' (20 characters) + stdout + '\nstderr:\n'
   for (const key of KEYS) {
-    const f = mk(() => ({ exitCode: 0, stdout: 'x'.repeat(30000 - 21 - 5) + key + 'y'.repeat(100), stderr: '' }))
+    const f = mk(() => ({
+      exitCode: 0,
+      stdout: 'x'.repeat(15000 - 20 - 5) + key + 'm'.repeat(1000) + key + 'y'.repeat(15000 - 11 - 5),
+      stderr: '',
+    }))
     f.replies.push(status(500), toolReply([['shell', { command: 'cat' }]]), reply({ content: 'ok' }))
     const r = await runAgent({ prompt: 'p' }, S, f.deps)
     const id = parse(r).mutualist_id
     const text = f.files.get('/data/conversations/' + id + '.json')!
     const tool = (JSON.parse(text) as History).messages.find(m => m.role === 'tool')!
     expect(tool.content).toContain('truncated') // still cut, with its marker
-    expect(tool.content.slice(0, 30000)).toContain('x'.repeat(29900))
+    expect(tool.content.slice(0, 15000)).toContain('x'.repeat(14900))
+    expect(tool.content.slice(-15000)).toContain('y'.repeat(14900))
     for (const k of KEYS) { noFragment(text, k); noFragment(JSON.stringify(r), k) }
   }
 })
@@ -303,7 +308,7 @@ const argsOf = (h: History) => JSON.parse(h.messages.flatMap(m => (m.role === 'a
 
 test('AC19: a whitespace-padded key is trimmed: the header and the redaction use the bare key', async () => {
   const bare = 'ws-key-0123456789'
-  for (const [where, key] of [['config', bare + ' '], ['config', bare + '\n'], ['config', ' ' + bare], ['file', bare + ' '], ['file', '\n' + bare]]) {
+  for (const [where, key] of [['config', bare + ' '], ['config', bare + '\n'], ['config', ' ' + bare], ['file', bare + ' '], ['file', '\n' + bare]] as const) {
     const f = mk(() => ({ exitCode: 0, stdout: 'KEY=' + bare, stderr: '' }))
     f.files.set(FILE, JSON.stringify({ endpoints: [{ name: 'f', base_url: 'https://f.example.invalid/v1', model: 'mf', api_key: where === 'file' ? key : 'other-key-zzzzzzzz' }] }))
     const s: Settings = { ...S, apiKey: where === 'config' ? key : 'cfg-key-yyyyyyyy' }
@@ -349,7 +354,7 @@ test('AC19: a unicode-spelled key inside a JSON array is removed from tool_call 
 
 test('AC19: a unicode-spelled key in a JSON error body after leading whitespace is removed from the deny', async () => {
   const f = mk()
-  f.replies.push(status(401, {}, '\n {"error":"' + spell('test-key-a') + '"}'), status(401, {}, 'no'), new Error('down'))
+  f.replies.push(status(401, {}, '\n {"error":"' + spell('test-key-a') + '"}'), status(401, {}, 'no'), new Error('down'), new Error('down'))
   const d = (await runAgent({ prompt: 'p' }, S, f.deps) as { deny: string }).deny
   expect(d).toContain('{"error":"[redacted]"}')
   expect(d).not.toContain(spell('test-key-a'))
@@ -369,4 +374,62 @@ test('AC19: a padded /config key is trimmed even when /config is not an endpoint
   const r = await runAgent({ prompt: 'p' }, { ...S, baseUrl: '', apiKey: 'ws-cfg-key-0123456 ' }, f.deps)
   expect(parse(r).endpoint).toBe('second')
   expect(JSON.stringify(r)).not.toContain('ws-cfg-key-0123456')
+})
+
+test('AC3: opencode and pi participate in ordered failover, pinning, and runner_session_id continuation', async () => {
+  const f = mk()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'oc', runner: 'opencode', model: 'oc-model' },
+      { name: 'pi', runner: 'pi', model: 'pi-model' },
+      { name: 'oa', runner: 'builtin', base_url: 'https://oa.example.invalid/v1', model: 'oa-model', api_key: 'test-key-b' },
+    ],
+  }))
+  const argvs: string[][] = []
+  let ocCalls = 0
+  f.deps.execArgv = async argv => {
+    argvs.push(argv)
+    if (argv[0] === 'opencode') {
+      ocCalls++
+      if (ocCalls === 1) return { exitCode: 1, stdout: '', stderr: 'opencode down' }
+      return { exitCode: 0, stdout: JSON.stringify({ type: 'text', sessionID: 'oc_s2', part: { text: 'oc ok' } }), stderr: '' }
+    }
+    if (argv[0] === 'pi') {
+      const hasSession = argv.includes('--session')
+      const sid = hasSession ? 'pi_s1' : 'pi_s1'
+      return {
+        exitCode: 0,
+        stdout: [
+          JSON.stringify({ type: 'session', id: sid }),
+          JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: hasSession ? 'pi resumed' : 'pi turn 1' }] } }),
+        ].join('\n'),
+        stderr: '',
+      }
+    }
+    return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+  }
+
+  // Turn 1: opencode fails -> fails over to pi -> pinned to pi with runner_session_id
+  const r1 = parse(await runAgent({ prompt: 'hello', mode: 'read_only' }, { baseUrl: '', apiKey: '', model: '', endpointsFile: FILE }, f.deps))
+  expect(r1.status).toBe('done')
+  expect(r1.endpoint).toBe('pi')
+  expect(r1.runner).toBe('pi')
+  expect(r1.result).toBe('pi turn 1')
+  const h1 = hist(f, r1.mutualist_id)
+  expect(h1.runner).toBe('pi')
+  expect(h1.runner_session_id).toBe('pi_s1')
+  expect(argvs[1]).toContain('--tools')
+
+  // Turn 2: pinned to pi, passes --session pi_s1
+  const r2 = parse(await runAgent({ prompt: 'next', mutualist_id: r1.mutualist_id }, { baseUrl: '', apiKey: '', model: '', endpointsFile: FILE }, f.deps))
+  expect(r2.result).toBe('pi resumed')
+  expect(argvs[2]).toContain('--session')
+  expect(argvs[2]).toContain('pi_s1')
+
+  // Turn 3: if pinned pi fails, denies naming pi and does NOT move to oa
+  f.deps.execArgv = async () => ({ exitCode: 2, stdout: '', stderr: 'pi crashed' })
+  f.replies.push(reply({ content: 'must not reach oa' }))
+  const r3 = await runAgent({ prompt: 'fail', mutualist_id: r1.mutualist_id }, { baseUrl: '', apiKey: '', model: '', endpointsFile: FILE }, f.deps)
+  expect('deny' in r3 && r3.deny).toContain('endpoint pi failed')
+  expect(f.requests).toHaveLength(0)
 })

@@ -1,9 +1,11 @@
-import { ID_PATTERN, MAX_REQUESTS } from './contract'
-import type { AgentInput, Deps, Endpoint, History, Settings, ToolOutcome, TurnResult } from './contract'
-import { loadEndpoints, redact } from './endpoints'
+import { AGENT_MODES, ID_PATTERN, MAX_INLINE_RETRY_AFTER_S, MAX_REQUESTS, REASONING_LEVELS } from './contract'
+import type { AgentInput, AgentMode, ChatRequest, Deps, Endpoint, History, RunnerKind, Settings, Timing, ToolOutcome, TurnMeta, TurnResult, Usage } from './contract'
+import { effectiveRunner, loadEndpoints, redact } from './endpoints'
 import { loadHistory, saveHistory, trimToFit, truncateToolOutput } from './history'
 import { requestCompletion } from './http'
-import { runTool, TOOL_SCHEMAS } from './tools'
+import type { CompletionResult } from './http'
+import { runCliRunner } from './runners'
+import { runTool, toolSchemas } from './tools'
 
 export const SYSTEM_PROMPT = [
   'You are a coding agent working for a calling agent, which gives you a task and reads your final reply.',
@@ -12,18 +14,50 @@ export const SYSTEM_PROMPT = [
   'Use ask_caller only when you cannot proceed without an answer.',
 ].join(' ')
 
+function systemPrompt(deps: Deps, mode: AgentMode): string {
+  if (!deps.callHostTool) {
+    return mode === 'read_only'
+      ? SYSTEM_PROMPT + ' Mode: read_only — you may only use read_file and ask_caller.'
+      : SYSTEM_PROMPT
+  }
+  const names = toolSchemas(deps, mode).map(t => t.function.name).join(', ')
+  const modeNote = mode === 'read_only'
+    ? ' Mode: read_only — only read and search tools are allowed; do not modify files or execute commands.'
+    : ''
+  return [
+    'You are a coding agent working for a calling agent, which gives you a task and reads your final reply.',
+    `Tools: ${names} work in your working directory; ask_caller sends one question to the calling agent.${modeNote}`,
+    'Do the task with the tools, then reply with a short final answer and no tool call.',
+    'Use ask_caller only when you cannot proceed without an answer.',
+  ].join(' ')
+}
+
 // Ids with a tool call in progress: a second call on one of them is refused.
 const busy = new Set<string>()
 
 const done = (r: TurnResult): ToolOutcome => ({ result: JSON.stringify(r) })
+const resolveCwd = (cwd: string, sessionCwd: string) =>
+  cwd.startsWith('/') ? cwd : (sessionCwd.replace(/\/+$/, '') || '/') + '/' + cwd
 
-// One tool call: checks the input, loads or creates the history, runs the request / tool loop, saves the history.
+// One tool call: checks the input, loads or creates the history, runs the runner/tool loop, saves the history.
 // A new conversation tries the endpoints in order on its first request; a later turn stays on its recorded endpoint.
 export async function runAgent(input: AgentInput, settings: Settings, deps: Deps): Promise<ToolOutcome> {
   const i = (input ?? {}) as unknown as Record<string, unknown>
   if (typeof i.prompt !== 'string' || i.prompt === '') return { deny: 'prompt must be a non-empty string' }
   for (const k of ['mutualist_id', 'model', 'cwd']) {
     if (i[k] !== undefined && typeof i[k] !== 'string') return { deny: k + ' must be a string' }
+  }
+  if (i.mode !== undefined && (typeof i.mode !== 'string' || !(AGENT_MODES as readonly string[]).includes(i.mode))) {
+    return { deny: 'mode must be read_only or write' }
+  }
+  if (i.reasoning !== undefined && (typeof i.reasoning !== 'string' || !(REASONING_LEVELS as readonly string[]).includes(i.reasoning))) {
+    return { deny: 'reasoning must be off, low, medium, or high' }
+  }
+  if (
+    i.max_output_tokens !== undefined &&
+    (typeof i.max_output_tokens !== 'number' || !Number.isInteger(i.max_output_tokens) || i.max_output_tokens < 1)
+  ) {
+    return { deny: 'max_output_tokens must be a positive integer' }
   }
   // Before anything reads a file (the endpoints file, the history).
   if (input.mutualist_id !== undefined && !ID_PATTERN.test(input.mutualist_id)) return { deny: 'invalid mutualist_id' }
@@ -45,6 +79,8 @@ export async function runAgent(input: AgentInput, settings: Settings, deps: Deps
 }
 
 async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: string[], deps: Deps): Promise<ToolOutcome> {
+  const callStartMs = Date.now()
+  const mode: AgentMode = input.mode ?? 'write'
   let history: History
   let saved = false
   // The endpoint of the conversation; undefined until a new conversation's first request is answered.
@@ -56,8 +92,12 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
     saved = true
     endpoint = endpoints.find(e => e.name === history.endpoint)
     if (!endpoint) return { deny: 'endpoint ' + history.endpoint + ' of mutualist_id ' + id + ' is no longer configured' }
+    const epRunner = effectiveRunner(endpoint)
+    if (history.runner && history.runner !== epRunner) {
+      return { deny: 'endpoint ' + endpoint.name + ' changed runner from ' + history.runner + ' to ' + epRunner }
+    }
     if (input.model !== undefined) history.model = input.model
-    if (input.cwd !== undefined) history.cwd = input.cwd
+    if (input.cwd !== undefined) history.cwd = resolveCwd(input.cwd, deps.sessionCwd)
     history.cwd ??= deps.sessionCwd
     if (history.pending_tool_call_id) {
       history.messages.push({ role: 'tool', tool_call_id: history.pending_tool_call_id, content: input.prompt })
@@ -69,56 +109,235 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
     history = {
       endpoint: '',
       model: input.model ?? '',
-      cwd: input.cwd ?? deps.sessionCwd,
-      messages: [{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content: input.prompt }],
+      cwd: input.cwd !== undefined ? resolveCwd(input.cwd, deps.sessionCwd) : deps.sessionCwd,
+      messages: [{ role: 'system', content: systemPrompt(deps, mode) }, { role: 'user', content: input.prompt }],
     }
   }
+
+  let steps = 0
+  const stats = { requests: 0 }
+  const budget = { remainingMs: MAX_INLINE_RETRY_AFTER_S * 1000 }
+  const usage: Usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+  let firstTokenMs: number | undefined
+  let servedBy: string | undefined
+
+  const addUsage = (u: Usage | undefined) => {
+    if (!u) return
+    usage.prompt_tokens += u.prompt_tokens
+    usage.completion_tokens += u.completion_tokens
+    usage.total_tokens += u.total_tokens
+  }
+
+  const meta = (runner: RunnerKind, model: string, retryAfterS?: number): TurnMeta => {
+    const wallMs = Math.max(0, Date.now() - callStartMs)
+    const timing: Timing = { wall_ms: wallMs }
+    if (firstTokenMs !== undefined) timing.first_token_ms = firstTokenMs
+    if (usage.completion_tokens > 0 && wallMs > 0) {
+      timing.tokens_per_s = Math.round((usage.completion_tokens / (wallMs / 1000)) * 10) / 10
+    }
+    const out: TurnMeta = { runner, model, steps, requests: stats.requests, usage, timing }
+    if (servedBy !== undefined) out.served_by = servedBy
+    if (retryAfterS !== undefined) out.retry_after_s = retryAfterS
+    return out
+  }
+
   const save = async () => {
     await saveHistory(deps, id, history, keys)
     saved = true
   }
   const fail = (text: string): ToolOutcome => ({ deny: saved ? text + ' (mutualist_id ' + id + ')' : text })
+  const schemas = toolSchemas(deps, mode)
+  const buildReq = (model: string): ChatRequest | null => {
+    const base: ChatRequest = { model, messages: history.messages, tools: schemas }
+    if (input.max_output_tokens !== undefined) base.max_tokens = input.max_output_tokens
+    if (input.reasoning !== undefined && input.reasoning !== 'off') base.reasoning_effort = input.reasoning
+    if (deps.fetchStream) base.stream = true
+    return trimToFit(base)
+  }
+
+  const pinnedFailText = (epName: string, errText: string) =>
+    'endpoint ' + epName + ' failed: ' + errText + '. This conversation stays on ' + epName +
+    '; a new conversation (no mutualist_id) tries the next endpoint'
+
+  // Pinned CLI runner continuation
+  if (endpoint && effectiveRunner(endpoint) !== 'builtin') {
+    const runner = effectiveRunner(endpoint) as 'opencode' | 'pi'
+    stats.requests++
+    const cli = await runCliRunner(
+      runner,
+      endpoint,
+      { prompt: input.prompt, cwd: history.cwd, model: history.model, mode, sessionId: history.runner_session_id },
+      deps,
+      keys,
+    )
+    if ('error' in cli) {
+      if (deps.signal?.aborted) return fail(cli.error)
+      return fail(pinnedFailText(endpoint.name, cli.error))
+    }
+    history.runner = runner
+    if (cli.sessionId) history.runner_session_id = cli.sessionId
+    history.messages.push({ role: 'assistant', content: cli.text })
+    steps += cli.steps
+    addUsage(cli.usage)
+    await save()
+    return done({
+      status: 'done',
+      mutualist_id: id,
+      endpoint: history.endpoint,
+      result: cli.text,
+      ...meta(runner, history.model),
+    })
+  }
+
+  let lengthToolRetried = false
 
   for (let n = 0; n < MAX_REQUESTS; n++) {
     if (deps.signal?.aborted) {
       if (endpoint) await save() // a new conversation with no answered request leaves no file
       return fail('interrupted: the call was aborted, no further model request was sent')
     }
-    const body = trimToFit({ model: history.model, messages: history.messages, tools: TOOL_SCHEMAS })
+    const body = buildReq(history.model)
     if (!body) return fail('the conversation is too large to send to the model')
     history.messages = body.messages
-    let r: Awaited<ReturnType<typeof requestCompletion>>
+
+    let r: CompletionResult
     if (endpoint) {
-      r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys)
+      r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys, { budget, stats })
       if ('error' in r) {
         if (deps.signal?.aborted) return fail(r.error)
-        return fail('endpoint ' + endpoint.name + ' failed: ' + r.error + '. This conversation stays on ' + endpoint.name +
-          '; a new conversation (no mutualist_id) tries the next endpoint')
+        if (r.retryAfterS !== undefined) {
+          await save()
+          return done({
+            status: 'incomplete',
+            mutualist_id: id,
+            endpoint: history.endpoint,
+            result: `rate limited / busy on ${endpoint.name}; retry after ${r.retryAfterS}s with this mutualist_id`,
+            ...meta('builtin', history.model, r.retryAfterS),
+          })
+        }
+        return fail(pinnedFailText(endpoint.name, r.error))
       }
     } else {
       // A new conversation: the first endpoint that answers serves it; the model input replaces each one's model.
       const failures: string[] = []
+      let retryFallback: { endpoint: Endpoint; model: string; retryAfterS: number } | undefined
       r = { error: '' }
       for (const e of endpoints) {
+        const epRunner = effectiveRunner(e)
         const model = input.model ?? e.model
-        r = await requestCompletion(e, { ...body, model }, deps, keys)
+        if (epRunner !== 'builtin') {
+          stats.requests++
+          const cli = await runCliRunner(
+            epRunner,
+            e,
+            { prompt: input.prompt, cwd: history.cwd, model, mode },
+            deps,
+            keys,
+          )
+          if (!('error' in cli)) {
+            history.endpoint = e.name
+            history.model = model
+            history.runner = epRunner
+            if (cli.sessionId) history.runner_session_id = cli.sessionId
+            history.messages.push({ role: 'assistant', content: cli.text })
+            steps += cli.steps
+            addUsage(cli.usage)
+            await save()
+            return done({
+              status: 'done',
+              mutualist_id: id,
+              endpoint: history.endpoint,
+              result: cli.text,
+              ...meta(epRunner, history.model),
+            })
+          }
+          if (deps.signal?.aborted) return fail(cli.error)
+          failures.push(e.name + ': ' + cli.error)
+          continue
+        }
+        r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
         if (!('error' in r)) {
           endpoint = e
           history.endpoint = e.name
           history.model = model
+          history.runner = 'builtin'
           break
         }
         if (deps.signal?.aborted) return fail(r.error)
+        if (r.retryAfterS !== undefined && !retryFallback) {
+          retryFallback = { endpoint: e, model, retryAfterS: r.retryAfterS }
+        }
         failures.push(e.name + ': ' + r.error)
       }
-      if ('error' in r) return fail('every endpoint failed: ' + failures.join('; '))
+      if ('error' in r) {
+        if (retryFallback) {
+          history.endpoint = retryFallback.endpoint.name
+          history.model = retryFallback.model
+          history.runner = effectiveRunner(retryFallback.endpoint)
+          await save()
+          return done({
+            status: 'incomplete',
+            mutualist_id: id,
+            endpoint: history.endpoint,
+            result: `rate limited / busy on ${history.endpoint}; retry after ${retryFallback.retryAfterS}s with this mutualist_id`,
+            ...meta(history.runner, history.model, retryFallback.retryAfterS),
+          })
+        }
+        return fail('every endpoint failed: ' + failures.join('; '))
+      }
     }
+
+    addUsage(r.usage)
+    if (firstTokenMs === undefined && r.firstTokenMs !== undefined) firstTokenMs = r.firstTokenMs
+    if (r.servedBy !== undefined) servedBy = r.servedBy
+
     const msg = r.message
+    if (r.finishReason === 'length') {
+      history.messages.push(msg)
+      if (!msg.tool_calls?.length) {
+        await save()
+        const prefix = msg.content ? msg.content + '\n\n' : ''
+        return done({
+          status: 'incomplete',
+          mutualist_id: id,
+          endpoint: history.endpoint,
+          result: prefix + '[incomplete: output token limit reached (finish_reason: length); call again with this mutualist_id to continue]',
+          ...meta('builtin', history.model),
+        })
+      }
+      for (const call of msg.tool_calls) {
+        history.messages.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: 'error: tool call was truncated at output token limit (finish_reason: length); retry with shorter arguments or break into smaller steps',
+        })
+      }
+      await save()
+      if (lengthToolRetried) {
+        return done({
+          status: 'incomplete',
+          mutualist_id: id,
+          endpoint: history.endpoint,
+          result: 'stopped: tool call truncated at output token limit (finish_reason: length) after retry; call again with this mutualist_id or increase max_output_tokens',
+          ...meta('builtin', history.model),
+        })
+      }
+      lengthToolRetried = true
+      continue
+    }
+
     history.messages.push(msg)
     if (!msg.tool_calls?.length) {
       await save()
-      return done({ status: 'done', mutualist_id: id, endpoint: history.endpoint, result: msg.content ?? '' })
+      return done({
+        status: 'done',
+        mutualist_id: id,
+        endpoint: history.endpoint,
+        result: msg.content ?? '',
+        ...meta('builtin', history.model),
+      })
     }
+
     let question: string | undefined
     for (const call of msg.tool_calls) {
       let content: string
@@ -135,8 +354,9 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
       } else if (deps.signal?.aborted) {
         content = 'error: not run, the call was aborted'
       } else {
+        steps++
         try {
-          content = await runTool(call, history.cwd, deps)
+          content = await runTool(call, history.cwd, deps, mode)
         } catch (err) {
           content = 'error: ' + String(err)
         }
@@ -145,13 +365,22 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
       history.messages.push({ role: 'tool', tool_call_id: call.id, content: truncateToolOutput(redact(content, keys)) })
     }
     await save()
-    if (question !== undefined) return done({ status: 'needs_input', mutualist_id: id, endpoint: history.endpoint, question })
+    if (question !== undefined) {
+      return done({
+        status: 'needs_input',
+        mutualist_id: id,
+        endpoint: history.endpoint,
+        question,
+        ...meta('builtin', history.model),
+      })
+    }
   }
   return done({
     status: 'incomplete',
     mutualist_id: id,
     endpoint: history.endpoint,
     result: 'stopped after ' + MAX_REQUESTS + ' model requests without a final reply; call again with this mutualist_id to continue',
+    ...meta('builtin', history.model),
   })
 }
 
