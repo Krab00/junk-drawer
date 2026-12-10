@@ -57,17 +57,61 @@ const clampTo = (key: OrchNumberField, n: number) => Math.min(ORCH_RANGE[key][1]
 export type OrchValues = {
   enabled: boolean; guard: OrchGuard; allow_fable_agents: boolean; implementer_ctx_k: number; ui_review: boolean; monitor_pr: boolean; inject_rules: boolean; rounds: number; claude_md: boolean
   watchdog: boolean; idle_stop: boolean; idle_stop_minutes: number; stall_minutes: number
-  auto_merge: boolean; merge_method: MergeMethod; auto_merge_allow_pm_review: boolean
+  auto_merge: boolean; merge_method: MergeMethod; auto_merge_allow_pm_review: boolean; delegate_tools: string
 } & DashValues
+export const DEFAULT_DELEGATE_TOOLS = 'mcp__mutualist__Agent'
+const DELEGATE_TOOL = /^[A-Za-z0-9_.-]+$/
 export const O: OrchValues = {
   enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false,
   watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, ...DASH_DEFAULTS,
-  auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false,
+  auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS,
 }
+
+// Parses comma-separated exact tool names, a JSON array string of them, or a string[] (empty = none).
+// Returns undefined on non-string/non-array, malformed JSON, or any invalid/wildcard/whitespace tool name.
+export function parseDelegateTools(raw: unknown): string[] | undefined {
+  let items: unknown[]
+  let allowEmpty = true
+  if (Array.isArray(raw)) {
+    items = raw
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === '') return []
+    if (trimmed.startsWith('[')) {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch {
+        return undefined
+      }
+      if (!Array.isArray(parsed)) return undefined
+      items = parsed
+    } else {
+      items = trimmed.split(',').map(s => s.trim()).filter(Boolean)
+      allowEmpty = false
+    }
+  } else {
+    return undefined
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of items) {
+    if (typeof item !== 'string') return undefined
+    const name = item.trim()
+    if (!DELEGATE_TOOL.test(name)) return undefined
+    if (!seen.has(name)) {
+      seen.add(name)
+      out.push(name)
+    }
+  }
+  return allowEmpty || out.length > 0 ? out : undefined
+}
+
+const delegateToolsSet = (raw: unknown): Set<string> => new Set(parseDelegateTools(raw) ?? [])
 
 // A raw value (typed in the pane, handed to $.junkd.set, or written in the /config menu) to the field's kind;
 // `error` when it does not fit. The one check for every write path.
-export type Coerced = { value: OrchGuard | MergeMethod | number | boolean; error?: undefined } | { error: string; value?: undefined }
+export type Coerced = { value: string | number | boolean; error?: undefined } | { error: string; value?: undefined }
 export function coerce(key: OrchField, raw: unknown): Coerced {
   if (key === 'guard') {
     const v = String(raw).trim().toLowerCase()
@@ -76,6 +120,12 @@ export function coerce(key: OrchField, raw: unknown): Coerced {
   if (key === 'merge_method') {
     const v = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
     return v === 'squash' || v === 'merge' || v === 'rebase' ? { value: v } : { error: `${String(raw)} is not a valid merge_method (squash, merge or rebase)` }
+  }
+  if (key === 'delegate_tools') {
+    const parsed = parseDelegateTools(raw)
+    return parsed !== undefined
+      ? { value: parsed.join(',') }
+      : { error: `${String(raw)} is not a valid delegate_tools (comma-separated exact tool names, or empty)` }
   }
   if (isDashField(key)) {
     const n = asNumber(raw)
@@ -113,6 +163,8 @@ export function applyOrchSettings(v: Record<string, unknown>): void {
   O.auto_merge_allow_pm_review = v.auto_merge_allow_pm_review === true
   const m = coerce('merge_method', v.merge_method)
   O.merge_method = m.error === undefined ? (m.value as MergeMethod) : 'merge'
+  const d = parseDelegateTools(v.delegate_tools)
+  O.delegate_tools = d !== undefined ? d.join(',') : DEFAULT_DELEGATE_TOOLS
   for (const key of ['implementer_ctx_k', 'rounds', 'idle_stop_minutes', 'stall_minutes'] as const) {
     const x = v[key]
     const n = Math.round(typeof x === 'number' ? x : typeof x === 'string' && x.trim() ? Number(x) : NaN)
@@ -284,7 +336,7 @@ export function orchGuard(e: { tool: string; agentId?: string; [k: string]: unkn
       return undefined
     }
   }
-  return ALLOW.has(e.tool) ? undefined : deny(e.tool)
+  return ALLOW.has(e.tool) || delegateToolsSet(o.delegate_tools).has(e.tool) ? undefined : deny(e.tool)
 }
 
 // agent.spawn, as the engine resolved the Agent call: the backstop of the Agent rule above, on the main loop only.

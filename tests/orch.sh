@@ -815,7 +815,14 @@ needs "README.md (auto-merge)" "$readme" \
     '| `orch_auto_merge` | boolean | `false` | Off: PRs stay draft and orch never merges.' \
     '| `orch_merge_method` | string (`squash`, `merge`, `rebase`) | `merge` |' \
     '| `orch_auto_merge_allow_pm_review` | boolean | `false` |' \
-    'one Settings tab with the eighteen rows'
+    '| `orch_delegate_tools` | string | `mcp__mutualist__Agent` |' \
+    'one Settings tab with the nineteen rows'
+needs "ORCHESTRATOR.md (orch_delegate_tools)" "$(flat "$(cat "$sheet")")" \
+    'mcp__mutualist__Agent' \
+    'orch_delegate_tools' \
+    'self-contained' \
+    'deep review' \
+    'junkd:*'
 needs "orch-guide.md (auto-merge)" "$(flat "$(cat "$plugin/docs/orch-guide.md")")" \
     '**Auto-merge (opt-in, off by default):** with the `orch_auto_merge` setting on, or `--auto-merge` for one run' \
     '| `--auto-merge` / `--no-auto-merge` | The run'"'"'s `orch_auto_merge`, overriding the setting for this run; `--no-auto-merge` beats a setting of true. |'

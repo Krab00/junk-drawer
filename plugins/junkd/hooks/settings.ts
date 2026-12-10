@@ -36,6 +36,7 @@ export const SCHEMA: readonly JunkdSchemaEntry[] = [
   { key: 'orch_auto_merge', group: 'orch', field: 'auto_merge', type: 'boolean', title: 'Auto-merge', default: false, main: false },
   { key: 'orch_merge_method', group: 'orch', field: 'merge_method', type: 'string', title: 'Auto-merge: method', default: 'merge', main: false, options: ['squash', 'merge', 'rebase'] },
   { key: 'orch_auto_merge_allow_pm_review', group: 'orch', field: 'auto_merge_allow_pm_review', type: 'boolean', title: 'Auto-merge: allow PM-REVIEW rows', default: false, main: false },
+  { key: 'orch_delegate_tools', group: 'orch', field: 'delegate_tools', type: 'string', title: 'Main-loop delegate tools', default: 'mcp__mutualist__Agent', main: false },
   { key: 'tldr_enabled', group: 'tldr', field: 'enabled', type: 'boolean', title: 'TL;DR: enabled', default: true, main: true },
   { key: 'tldr_terse', group: 'tldr', field: 'terse', type: 'boolean', title: 'Terse mode', default: false, main: true },
   { key: 'tldr_sentences', group: 'tldr', field: 'sentences', type: 'number', title: 'Sentences in a summary', default: 3, main: true },
