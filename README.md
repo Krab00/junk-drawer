@@ -121,6 +121,10 @@ Codex notes:
 /plugin install junkd@junk-drawer
 ```
 
+mutualist is optional and installed on purpose: its agent writes files and runs shell commands, and prompts and file
+content go to the endpoint you configure. Read [`plugins/mutualist/README.md`](plugins/mutualist/README.md), then
+`/plugin install mutualist@junk-drawer`.
+
 handoff, orch, tldr, ctx-limit, ctx-tokens and statusline are part of junkd; every command is `/junkd:<name>`
 (`/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`, `/junkd:orch`, `/junkd:orch-init`, `/junkd:tldr`,
 `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:direction`, `/junkd:tools`, `/junkd:dashboard`,
@@ -277,7 +281,7 @@ lifecycle hooks, so `tldr` and `ctx-limit` lose their automatic hook behavior an
 them explicitly instead.
 
 ```bash
-npx skills add Krab00/junk-drawer                     # all eighteen skills
+npx skills add Krab00/junk-drawer                     # all nineteen skills
 npx skills add Krab00/junk-drawer --skill orch        # just one
 npx skills add Krab00/junk-drawer --list              # preview, install nothing
 ```

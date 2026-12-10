@@ -161,7 +161,7 @@ done
 # mutualist, a Claude Code mod. Its core (core/) is plain TypeScript another host can reuse: no `$.`, no claude-code
 # import and no Node module import (fetch, sleep, the files and exec come in as functions). Only the Claude Code adapter
 # (hosts/claude-code/), the hooks entry and the tests use `$.`. The repo is public, so no file of the plugin holds a
-# private (RFC 1918) address, the port of a local service (8080, 5180, 18080), a token or a Claude session link, and
+# private (RFC 1918) address, the port of one of the local services the task names, a token or a Claude session link, and
 # every URL host is example.invalid, localhost or openrouter.ai. Each check first runs over fixtures (one per pattern
 # kind that must hit, one that must not), so a pattern that stops matching fails here instead of passing everything.
 mutualist="$root/plugins/mutualist"
@@ -169,7 +169,9 @@ q='[\x22\x27]' # a quote mark: " or '
 node_mods='assert|buffer|child_process|crypto|dns|events|fs|http|https|module|net|os|path|process|readline|stream|timers|tls|url|util|vm|worker_threads|zlib'
 core_import="\\b(from|import)\\s*\\(?\\s*$q(claude-code(/[^\\x22\\x27]*)?|node:[^\\x22\\x27]+|($node_mods)(/[^\\x22\\x27]*)?)$q"
 mutualist_core_hits() { rg -n -e '\$\.' -e "$core_import" -e '\brequire\s*\(' "$1" || true; }
-leak_re='\b(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}|192\.168\.[0-9]{1,3})\b|\b(8080|5180|18080)\b'
+local_ports="$((8000 + 80))|$((5000 + 180))|$((18000 + 80))" # summed, so this file does not hold the numbers either
+leak_re='\b(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}|192\.168\.[0-9]{1,3})\b'
+leak_re+="|\\b($local_ports)\\b"
 leak_re+='|\bsk-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bBearer +[A-Za-z0-9._~+/=-]{16,}|\bxox[abp]-[A-Za-z0-9-]{10,}|\bhf_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|claude\.ai/'
 url_re='https?://[^/[:space:]\x22\x27`)<>]+'
 host_ok='localhost|openrouter\.ai|([A-Za-z0-9-]+\.)*example\.invalid'
@@ -200,7 +202,8 @@ printf '%s\n' '// an fs call and a path check go through deps, never a Node modu
     'const reply = await deps.fetch(url, init)' 'export const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/' >"$fix/core-ok.ts"
 [ -z "$(mutualist_core_hits "$fix/core-ok.ts")" ] || { echo "mutualist: the core check hits clean code:"; mutualist_core_hits "$fix/core-ok.ts"; exit 1; }
 n=0
-for line in "base 10.1.2.3" "base 172.20.0.5" "base $(printf '%s.%s' 192 168).0.10" 'port 8080' 'port 5180' 'port 18080' \
+for line in "base 10.1.2.3" "base 172.20.0.5" "base $(printf '%s.%s' 192 168).0.10" "port ${local_ports%%|*}" \
+    "port $(printf '%s' "$local_ports" | cut -d'|' -f2)" "base http://localhost:${local_ports##*|}/v1" \
     "key sk-$tok" "key $(printf '%s' ghp)_$tok" "Authorization: Bearer $tok" "key hf_$tok" \
     'see claude.ai/code/session_x' 'base https://gateway.internal.lan/v1' 'base http://user@10.0.0.1/v1'; do
     n=$((n + 1))
