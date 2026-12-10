@@ -375,7 +375,7 @@ done
 in_section "$junkd/README.md" '## direction' 'line of the reply is `DIRECTION: <met>/<total> MET — <n> decisions in <path>`.' ||
     { echo "junkd: README's direction section lacks the DIRECTION: line"; exit 1; }
 rg -qF '### The direction check: the sum of the tasks against the specs' "$junkd/docs/orch-guide.md" || { echo "junkd: docs/orch-guide.md lacks the direction check"; exit 1; }
-rg -qF 'all eighteen skills' "$root/README.md" || { echo "junkd: README.md does not count eighteen skills"; exit 1; }
+rg -qF 'all nineteen skills' "$root/README.md" || { echo "README.md does not count nineteen skills"; exit 1; }
 
 # $.junkd.schema() is a mirror of the manifest's userConfig (a hooks module cannot import JSON): every row's key,
 # type, title and default appear together on one SCHEMA line of settings.ts, a choice row's options too, the group
