@@ -13,6 +13,13 @@ another model and keep talking to it over several turns. The skill `mutualist` t
   directory), with **no sandbox** and with network access (it may run `gh`, for example). Claude Code's permission
   rules apply to the `Agent` tool call, not to each command the agent runs inside it.
 
+## Install
+
+```text
+/plugin marketplace add Krab00/junk-drawer
+/plugin install mutualist@junk-drawer
+```
+
 ## Config
 
 Set when you enable the plugin (`/plugin`):

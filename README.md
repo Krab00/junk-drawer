@@ -5,7 +5,7 @@ Code CLI** — plus a skills-only install path for **OpenCode** and other agents
 plugin with durable handoffs (an automatic context-limit continuation and 5h-rate-limit resume on Claude Code and
 Antigravity CLI), a project-agnostic task orchestrator (*orch*) that delegates implementation and verification to subagents and gates
 acceptance criteria on real tool evidence, TL;DR summaries and terse mode, a context-size guard (*ctx-limit*) and
-reader (*ctx-tokens*), a colored status line for Claude Code and Antigravity CLI, and the `/junkd` frame and Duet UI over the marketplace; ;
+reader (*ctx-tokens*), a colored status line for Claude Code and Antigravity CLI, and the `/junkd` frame and Duet UI over the marketplace;
 **junk-drawer**, the marketplace's cheatsheet; and **mutualist** (Claude Code only), an `Agent` tool that hands a
 self-contained subtask to a non-Anthropic model over an OpenAI-format endpoint (see `plugins/mutualist/README.md`).
 
