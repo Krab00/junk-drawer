@@ -1,0 +1,264 @@
+import { expect, test } from 'claude-code/testing'
+import { historyPath, loadHistory, saveHistory, trimToFit, truncateToolOutput } from '../core/history'
+import type { ChatRequest, Deps, History, Message } from '../core/contract'
+import { fakeDeps } from './fake-deps'
+
+const H: History = { model: 'test-model', cwd: '/work', messages: [{ role: 'system', content: 's' }, { role: 'user', content: 'hi' }] }
+
+// fake deps whose reads and writes are recorded
+function spy() {
+  const fake = fakeDeps()
+  const reads: string[] = []
+  const writes: string[] = []
+  const deps: Deps = {
+    ...fake.deps,
+    readFile: async p => { reads.push(p); return fake.deps.readFile(p) },
+    writeFile: async (p, t) => { writes.push(p); return fake.deps.writeFile(p, t) },
+  }
+  return { fake, deps, reads, writes }
+}
+
+test('historyPath is <dataDir>/conversations/<id>.json', () => {
+  expect(historyPath('/data', 'abc')).toBe('/data/conversations/abc.json')
+})
+
+test('AC7: save then load round-trips one file per id', async () => {
+  const { fake, deps } = spy()
+  await saveHistory(deps, 'a1', H, '')
+  await saveHistory(deps, 'b2', { ...H, model: 'other-model' }, '')
+  expect([...fake.files.keys()].sort()).toEqual(['/data/conversations/a1.json', '/data/conversations/b2.json'])
+  expect(await loadHistory(deps, 'a1')).toEqual({ history: H })
+  expect(await loadHistory(deps, 'b2')).toEqual({ history: { ...H, model: 'other-model' } })
+})
+
+test('AC7: pending_tool_call_id survives a round-trip', async () => {
+  const { deps } = spy()
+  const h: History = { ...H, pending_tool_call_id: 'call1' }
+  await saveHistory(deps, 'p', h, '')
+  expect(await loadHistory(deps, 'p')).toEqual({ history: h })
+})
+
+test('AC7: ids at the pattern bounds load (1 and 64 characters, all allowed characters)', async () => {
+  const { fake, deps, reads } = spy()
+  for (const id of ['a', 'x'.repeat(64), 'Az09_-']) {
+    fake.files.set(historyPath('/data', id), JSON.stringify(H))
+    expect(await loadHistory(deps, id)).toEqual({ history: H })
+  }
+  expect(reads.length).toBe(3)
+})
+
+test('AC7: an id failing the pattern is denied with no fs call', async () => {
+  const bad = ['', 'x'.repeat(65), '../x', 'a/b', 'a.b', 'a b', 'abc\n', '..', 'a\\b', 'é']
+  for (const id of bad) {
+    const { deps, reads, writes } = spy()
+    const r = await loadHistory(deps, id)
+    expect(r).toEqual({ deny: 'invalid mutualist_id' })
+    expect(reads.length).toBe(0)
+    expect(writes.length).toBe(0)
+  }
+})
+
+test('AC7: an unknown id is denied naming it', async () => {
+  const { deps, reads } = spy()
+  expect(await loadHistory(deps, 'nope')).toEqual({ deny: 'unknown mutualist_id nope' })
+  expect(reads).toEqual(['/data/conversations/nope.json'])
+})
+
+test('AC7: an unparsable history file is denied, not reported as unknown', async () => {
+  const { fake, deps } = spy()
+  fake.files.set(historyPath('/data', 'bad'), '{not json')
+  const r = await loadHistory(deps, 'bad') as { deny: string }
+  expect(typeof r.deny).toBe('string')
+  expect(r.deny).not.toContain('unknown')
+  expect(r.deny).toContain('bad')
+})
+
+test('AC7: a wrong-shaped history file is denied (one case per check)', async () => {
+  const shapes: unknown[] = [
+    null,
+    [],
+    {},
+    'text',
+    { ...H, model: 1 },
+    { ...H, cwd: null },
+    { ...H, messages: 'x' },
+    { ...H, messages: [null] },
+    { ...H, messages: [{ content: 'no role' }] },
+    { ...H, messages: [{ role: 'robot', content: 'x' }] },
+    { ...H, pending_tool_call_id: 5 },
+  ]
+  for (const s of shapes) {
+    const { fake, deps } = spy()
+    fake.files.set(historyPath('/data', 'w'), JSON.stringify(s))
+    const r = await loadHistory(deps, 'w') as { deny?: string; history?: History }
+    expect(r.history).toBeUndefined()
+    expect(typeof r.deny).toBe('string')
+  }
+})
+
+test('saveHistory throws on a bad id and writes nothing', async () => {
+  for (const id of ['', '../x', 'a/b', 'x'.repeat(65)]) {
+    const { deps, writes } = spy()
+    let threw = false
+    try { await saveHistory(deps, id, H, '') } catch { threw = true }
+    expect(threw).toBe(true)
+    expect(writes.length).toBe(0)
+  }
+})
+
+test('AC9: saveHistory removes every occurrence of the api_key and the file still parses', async () => {
+  const { fake, deps } = spy()
+  const key = 'test-key-123'
+  const h: History = {
+    model: 'm-' + key,
+    cwd: '/w/' + key,
+    messages: [
+      { role: 'system', content: key },
+      { role: 'user', content: 'a ' + key + ' b ' + key },
+      { role: 'tool', tool_call_id: 'c1', content: 'x' + key + key },
+    ],
+  }
+  await saveHistory(deps, 'r', h, key)
+  const text = fake.files.get('/data/conversations/r.json')!
+  expect(text).not.toContain(key)
+  const parsed = JSON.parse(text) as History
+  expect(parsed.messages.length).toBe(3)
+  expect(parsed.messages[1]!.content).toMatch(/^a .+ b .+$/)
+  // the history object handed in is not changed
+  expect(h.messages[0]!.content).toBe(key)
+})
+
+test('AC9: a secret holding a quote and a backslash is removed from its JSON-escaped form', async () => {
+  const { fake, deps } = spy()
+  const key = 'test"key\\123'
+  await saveHistory(deps, 'q', { ...H, messages: [{ role: 'user', content: 'k=' + key }] }, key)
+  const text = fake.files.get('/data/conversations/q.json')!
+  expect(text).not.toContain(JSON.stringify(key).slice(1, -1))
+  expect(JSON.parse(text).messages[0].content).not.toContain(key)
+})
+
+test('saveHistory with an empty secret writes JSON.stringify(history) byte for byte', async () => {
+  const { fake, deps } = spy()
+  await saveHistory(deps, 'e', H, '')
+  expect(fake.files.get('/data/conversations/e.json')).toBe(JSON.stringify(H))
+})
+
+test('AC11: truncateToolOutput keeps text up to the default 30000 characters untouched', () => {
+  expect(truncateToolOutput('')).toBe('')
+  const t = 'a'.repeat(30000)
+  expect(truncateToolOutput(t)).toBe(t)
+})
+
+test('AC11: truncateToolOutput cuts 30001 characters to 30000 plus a marker naming both lengths', () => {
+  const t = 'b'.repeat(29999) + 'cQ'
+  const out = truncateToolOutput(t)
+  expect(out.startsWith('b'.repeat(29999) + 'c')).toBe(true)
+  expect(out.slice(30000)).not.toContain('Q')
+  expect(out.slice(30000)).toContain('30001')
+  expect(out.slice(30000)).toContain('30000')
+  expect(out.slice(30000)).toContain('truncated')
+})
+
+test('AC11: truncateToolOutput honours a custom max at its bound', () => {
+  expect(truncateToolOutput('abcde', 5)).toBe('abcde')
+  const out = truncateToolOutput('abcdeQ', 5)
+  expect(out.startsWith('abcde')).toBe(true)
+  expect(out.slice(5)).toContain('6')
+  expect(out.slice(5)).toContain('5')
+  expect(out.slice(5)).not.toContain('Q')
+})
+
+// body helpers for trimToFit
+const bytes = (r: ChatRequest) => new TextEncoder().encode(JSON.stringify(r)).length
+function req(...tools: string[]): ChatRequest {
+  const messages: Message[] = [{ role: 'system', content: 'sys' }, { role: 'user', content: 'go' }]
+  tools.forEach((c, i) => {
+    messages.push({ role: 'assistant', content: null, tool_calls: [{ id: 'c' + i, type: 'function', function: { name: 'read_file', arguments: '{}' } }] })
+    messages.push({ role: 'tool', tool_call_id: 'c' + i, content: c })
+  })
+  return { model: 'test-model', messages, tools: [{ type: 'function', function: { name: 'shell', description: 'd', parameters: {} } }] }
+}
+const toolContents = (r: ChatRequest) => r.messages.filter(m => m.role === 'tool').map(m => m.content)
+
+test('AC11: trimToFit leaves a body at exactly the limit untouched and returns a copy', () => {
+  const r = req('x'.repeat(500))
+  const before = JSON.stringify(r)
+  const out = trimToFit(r, bytes(r))!
+  expect(out).toEqual(r)
+  expect(out === r).toBe(false)
+  expect(JSON.stringify(r)).toBe(before)
+})
+
+test('AC11: trimToFit trims at one byte below the limit', () => {
+  const r = req('x'.repeat(500))
+  const out = trimToFit(r, bytes(r) - 1)!
+  expect(out).not.toBeNull()
+  expect(toolContents(out)[0]).not.toBe('x'.repeat(500))
+  expect(bytes(out)).toBeLessThanOrEqual(bytes(r) - 1)
+})
+
+test('AC11: trimToFit counts UTF-8 bytes, not characters', () => {
+  const r = req('€'.repeat(300)) // 900 bytes, 300 characters
+  const chars = JSON.stringify(r).length
+  const out = trimToFit(r, chars + 10)!
+  expect(toolContents(out)[0]).not.toBe('€'.repeat(300))
+  expect(bytes(out)).toBeLessThanOrEqual(chars + 10)
+})
+
+test('AC11: trimToFit replaces the oldest tool contents first, only as many as needed', () => {
+  const big = 'y'.repeat(1000)
+  const r = req('A' + big, 'B' + big, 'C' + big)
+  const full = bytes(r)
+  const one = trimToFit(r, full - 500)!
+  expect(toolContents(one)[0]).not.toContain('A')
+  expect(toolContents(one).slice(1)).toEqual(['B' + big, 'C' + big])
+  const two = trimToFit(r, full - 1500)!
+  expect(toolContents(two)[0]).not.toContain('A')
+  expect(toolContents(two)[1]).not.toContain('B')
+  expect(toolContents(two)[2]).toBe('C' + big)
+  // the replacement is one short marker, the same for each trimmed message
+  expect(toolContents(two)[0]).toBe(toolContents(two)[1])
+  expect(toolContents(two)[0]!.length).toBeLessThan(200)
+  expect(toolContents(two)[0]!.length).toBeGreaterThan(0)
+})
+
+test('AC11: trimToFit never touches system, user or assistant messages, the model or the tools', () => {
+  const r = req('z'.repeat(2000), 'w'.repeat(2000))
+  const out = trimToFit(r, bytes(r) - 3000)!
+  expect(out.model).toBe(r.model)
+  expect(out.tools).toEqual(r.tools)
+  expect(out.messages.length).toBe(r.messages.length)
+  out.messages.forEach((m, i) => {
+    if (m.role !== 'tool') expect(m).toEqual(r.messages[i])
+    else expect((m as { tool_call_id: string }).tool_call_id).toBe((r.messages[i] as { tool_call_id: string }).tool_call_id)
+  })
+})
+
+test('AC11: trimToFit does not mutate its input', () => {
+  const r = req('q'.repeat(3000), 'r'.repeat(3000))
+  const before = JSON.stringify(r)
+  trimToFit(r, 500)
+  trimToFit(r, bytes(r) - 100)
+  expect(JSON.stringify(r)).toBe(before)
+})
+
+test('AC11: trimToFit returns null when there is no tool message and the body is too big', () => {
+  const r = req()
+  expect(trimToFit(r, bytes(r) - 1)).toBeNull()
+})
+
+test('AC11: trimToFit returns null when every tool message is trimmed and it still does not fit', () => {
+  const r = req('a'.repeat(100), 'b'.repeat(100))
+  r.messages[1] = { role: 'user', content: 'u'.repeat(5000) }
+  expect(trimToFit(r, 1000)).toBeNull()
+})
+
+test('AC11: trimToFit uses MAX_BODY_BYTES (1000000) by default', () => {
+  const small = req('s'.repeat(10))
+  expect(trimToFit(small)).toEqual(small)
+  const r = req('k'.repeat(600_000), 'l'.repeat(600_000))
+  const out = trimToFit(r)!
+  expect(toolContents(out)[0]).not.toContain('k')
+  expect(toolContents(out)[1]).toBe('l'.repeat(600_000))
+  expect(bytes(out)).toBeLessThanOrEqual(1_000_000)
+})

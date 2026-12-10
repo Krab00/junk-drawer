@@ -1,0 +1,208 @@
+import { expect, test } from 'claude-code/testing'
+import { runTool, TOOL_SCHEMAS } from '../core/tools'
+import type { Deps, ToolCall } from '../core/contract'
+import { fakeDeps } from './fake-deps'
+
+const call = (name: string, args: unknown): ToolCall =>
+  ({ id: 'c1', type: 'function', function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args) } })
+const isError = (t: string) => t.startsWith('Error')
+
+test('TOOL_SCHEMAS lists the five tools with their parameters', () => {
+  const byName = Object.fromEntries(TOOL_SCHEMAS.map(s => [s.function.name, s]))
+  expect(Object.keys(byName).sort()).toEqual(['ask_caller', 'edit_file', 'read_file', 'shell', 'write_file'])
+  const req = (n: string) => (byName[n]!.function.parameters as { required: string[] }).required.sort()
+  expect(req('read_file')).toEqual(['path'])
+  expect(req('write_file')).toEqual(['content', 'path'])
+  expect(req('edit_file')).toEqual(['new_string', 'old_string', 'path'])
+  expect(req('shell')).toEqual(['command'])
+  expect(req('ask_caller')).toEqual(['question'])
+  const shellProps = (byName.shell!.function.parameters as { properties: Record<string, { type: string }> }).properties
+  expect(shellProps.timeout_s!.type).toBe('number')
+  for (const s of TOOL_SCHEMAS) {
+    expect(s.type).toBe('function')
+    expect(s.function.description.length).toBeGreaterThan(10)
+    expect((s.function.parameters as { type: string }).type).toBe('object')
+  }
+})
+
+test('AC6: read_file reads a relative path against cwd and an absolute path as it is', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/a.txt', 'rel')
+  f.files.set('/etc/b.txt', 'abs')
+  expect(await runTool(call('read_file', { path: 'a.txt' }), '/work', f.deps)).toBe('rel')
+  expect(await runTool(call('read_file', { path: '/etc/b.txt' }), '/work', f.deps)).toBe('abs')
+})
+
+test('AC6: a cwd with a trailing slash gives no double slash; cwd / works', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/a.txt', 'one')
+  f.files.set('/r.txt', 'root')
+  expect(await runTool(call('read_file', { path: 'a.txt' }), '/work/', f.deps)).toBe('one')
+  expect(await runTool(call('read_file', { path: 'r.txt' }), '/', f.deps)).toBe('root')
+})
+
+test('AC6: read_file of a missing file is an error text naming the path', async () => {
+  const f = fakeDeps()
+  const t = await runTool(call('read_file', { path: 'gone.txt' }), '/work', f.deps)
+  expect(isError(t)).toBe(true)
+  expect(t).toContain('/work/gone.txt')
+})
+
+test('AC6: write_file writes a relative and an absolute path and confirms', async () => {
+  const f = fakeDeps()
+  const t = await runTool(call('write_file', { path: 'sub/n.txt', content: 'hello' }), '/proj', f.deps)
+  expect(isError(t)).toBe(false)
+  expect(t).toContain('/proj/sub/n.txt')
+  expect(f.files.get('/proj/sub/n.txt')).toBe('hello')
+  await runTool(call('write_file', { path: '/abs/x', content: '' }), '/proj', f.deps)
+  expect(f.files.get('/abs/x')).toBe('')
+})
+
+test('AC6: a failing write is an error text', async () => {
+  const f = fakeDeps()
+  const deps: Deps = { ...f.deps, writeFile: async () => { throw new Error('EACCES: denied') } }
+  const t = await runTool(call('write_file', { path: 'x', content: 'y' }), '/work', deps)
+  expect(isError(t)).toBe(true)
+  expect(t).toContain('EACCES')
+})
+
+test('AC6: edit_file replaces the single match, relative to cwd', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/e.ts', 'const a = 1\nconst b = 2\n')
+  const t = await runTool(call('edit_file', { path: 'e.ts', old_string: 'b = 2', new_string: 'b = 3' }), '/work', f.deps)
+  expect(isError(t)).toBe(false)
+  expect(f.files.get('/work/e.ts')).toBe('const a = 1\nconst b = 3\n')
+})
+
+test('AC6: edit_file inserts new_string literally (no $& expansion)', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/e', 'x-y')
+  await runTool(call('edit_file', { path: '/work/e', old_string: '-', new_string: "$&$'$1" }), '/w', f.deps)
+  expect(f.files.get('/work/e')).toBe("x$&$'$1y")
+})
+
+test('AC6: edit_file with no match, two matches, an overlapping match or an empty old_string is an error and leaves the file', async () => {
+  const cases: [string, string][] = [['hello', 'zzz'], ['a b a', 'a'], ['aaa', 'aa'], ['abc', '']]
+  for (const [text, old] of cases) {
+    const f = fakeDeps()
+    f.files.set('/work/f', text)
+    const t = await runTool(call('edit_file', { path: 'f', old_string: old, new_string: 'N' }), '/work', f.deps)
+    expect(isError(t)).toBe(true)
+    expect(f.files.get('/work/f')).toBe(text)
+  }
+})
+
+test('AC6: edit_file names the cause: not found vs more than once', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/f', 'a a')
+  expect(await runTool(call('edit_file', { path: 'f', old_string: 'q', new_string: 'N' }), '/work', f.deps)).toContain('not found')
+  expect(await runTool(call('edit_file', { path: 'f', old_string: 'a', new_string: 'N' }), '/work', f.deps)).toContain('more than once')
+})
+
+test('AC6: edit_file of a missing file is an error text', async () => {
+  const f = fakeDeps()
+  const t = await runTool(call('edit_file', { path: 'nope', old_string: 'a', new_string: 'b' }), '/work', f.deps)
+  expect(isError(t)).toBe(true)
+  expect(f.files.has('/work/nope')).toBe(false)
+})
+
+test('AC6: shell runs through deps.exec in cwd with the default timeout and reports code, stdout, stderr', async () => {
+  const f = fakeDeps(() => ({ exitCode: 0, stdout: 'out-text', stderr: 'err-text' }))
+  const t = await runTool(call('shell', { command: 'gh pr list' }), '/work', f.deps)
+  expect(f.execs).toEqual([{ command: 'gh pr list', cwd: '/work', timeoutMs: 120_000 }])
+  expect(t).toContain('exit code: 0')
+  expect(t).toContain('out-text')
+  expect(t).toContain('err-text')
+})
+
+test('AC6: shell timeout_s: 5 -> 5000 ms, 600 -> 600000, 601 is clamped to 600000', async () => {
+  const f = fakeDeps()
+  for (const s of [5, 600, 601, 100000]) await runTool(call('shell', { command: 'x', timeout_s: s }), '/w', f.deps)
+  expect(f.execs.map(e => e.timeoutMs)).toEqual([5000, 600_000, 600_000, 600_000])
+})
+
+test('AC6: shell with a bad timeout_s spelling is an error text and runs nothing', async () => {
+  for (const s of ['10', 0, -1, null, true]) {
+    const f = fakeDeps()
+    const t = await runTool(call('shell', { command: 'x', timeout_s: s }), '/w', f.deps)
+    expect(isError(t)).toBe(true)
+    expect(f.execs.length).toBe(0)
+  }
+  // 1e999 parses to Infinity
+  const f = fakeDeps()
+  expect(isError(await runTool(call('shell', '{"command":"x","timeout_s":1e999}'), '/w', f.deps))).toBe(true)
+  expect(f.execs.length).toBe(0)
+})
+
+test('AC6: a non-zero exit is reported as text, not thrown', async () => {
+  const f = fakeDeps(() => ({ exitCode: 2, stdout: 'partial', stderr: 'boom' }))
+  const t = await runTool(call('shell', { command: 'false' }), '/w', f.deps)
+  expect(t).toContain('exit code: 2')
+  expect(t).toContain('partial')
+  expect(t).toContain('boom')
+})
+
+test('AC6: a rejected exec (timeout) is an error text', async () => {
+  const f = fakeDeps(() => new Error('timed out after 5000 ms'))
+  const t = await runTool(call('shell', { command: 'sleep 99', timeout_s: 5 }), '/w', f.deps)
+  expect(isError(t)).toBe(true)
+  expect(t).toContain('timed out')
+})
+
+test('AC6: malformed or non-object arguments are an error text', async () => {
+  for (const a of ['{bad', '', 'null', '[]', '"x"', '3']) {
+    const f = fakeDeps()
+    const t = await runTool(call('read_file', a), '/w', f.deps)
+    expect(isError(t)).toBe(true)
+  }
+})
+
+test('AC6: a missing or non-string field is an error text and does nothing', async () => {
+  const cases: [string, unknown][] = [
+    ['read_file', {}],
+    ['read_file', { path: 1 }],
+    ['write_file', { path: 'a' }],
+    ['write_file', { path: 'a', content: 5 }],
+    ['edit_file', { path: 'a', old_string: 'x' }],
+    ['edit_file', { path: 'a', old_string: 1, new_string: 'y' }],
+    ['shell', {}],
+    ['shell', { command: ['ls'] }],
+  ]
+  for (const [name, args] of cases) {
+    const f = fakeDeps()
+    f.files.set('/w/a', 'x')
+    const t = await runTool(call(name, args), '/w', f.deps)
+    expect(isError(t)).toBe(true)
+    expect(f.execs.length).toBe(0)
+    expect(f.files.get('/w/a')).toBe('x')
+    expect(f.files.size).toBe(1)
+  }
+})
+
+test('AC6: an unknown tool name is an error text naming it', async () => {
+  const t = await runTool(call('rm_rf', {}), '/w', fakeDeps().deps)
+  expect(isError(t)).toBe(true)
+  expect(t).toContain('rm_rf')
+})
+
+test('ask_caller given to runTool is an error text (the loop handles it)', async () => {
+  const f = fakeDeps()
+  const t = await runTool(call('ask_caller', { question: 'q?' }), '/w', f.deps)
+  expect(isError(t)).toBe(true)
+  expect(t).toContain('ask_caller')
+})
+
+test('runTool never throws, even for a call with no function', async () => {
+  const t = await runTool({ id: 'x' } as unknown as ToolCall, '/w', fakeDeps().deps)
+  expect(typeof t).toBe('string')
+  expect(isError(t)).toBe(true)
+  const deps: Deps = { ...fakeDeps().deps, exec: async () => { throw 'plain string' }, readFile: async () => { throw undefined } }
+  expect(isError(await runTool(call('shell', { command: 'x' }), '/w', deps))).toBe(true)
+  expect(isError(await runTool(call('read_file', { path: 'x' }), '/w', deps))).toBe(true)
+})
+
+test('runTool does not truncate long output (the loop does)', async () => {
+  const f = fakeDeps()
+  f.files.set('/w/big', 'z'.repeat(40_000))
+  expect(await runTool(call('read_file', { path: 'big' }), '/w', f.deps)).toBe('z'.repeat(40_000))
+})
