@@ -81,13 +81,36 @@ def main():
     pause = directory / "pause"
     rotate = directory / "rotate"
 
-    def isolate_checkout():
-        # Do not reuse or modify an unrelated prior run's bookkeeping. A fresh
-        # worktree of HEAD is faithful only if the launch task store is committed.
+    def launch_store():
         config = project / ".orch/config.md"
         if not config.is_file():
             config = project / ".claude/orch.config.md"
         tasks_dir = Path(subprocess.check_output([orch_state, "tasks-dir"], cwd=project, text=True).strip())
+        return config, tasks_dir
+
+    def launch_store_changed(branch):
+        config, tasks_dir = launch_store()
+        tracked = subprocess.check_output(["git", "ls-files", "--", str(config), str(tasks_dir)],
+                                          cwd=project, text=True)
+        if not tracked.strip():
+            return False
+        ancestor = subprocess.run(["git", "merge-base", "HEAD", branch], cwd=project,
+                                  capture_output=True, text=True)
+        if ancestor.returncode:
+            return True
+        # A child made from the current launch revision can hold newer task
+        # progress. Changes committed to the launch branch since the fork are
+        # different work and must not be hidden by an older child status.
+        changed = subprocess.run(["git", "diff", "--quiet", ancestor.stdout.strip(), "--",
+                                  str(config), str(tasks_dir)], cwd=project)
+        untracked = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "--",
+                                            str(config), str(tasks_dir)], cwd=project, text=True)
+        return bool(changed.returncode or untracked.strip())
+
+    def isolate_checkout():
+        # Do not reuse or modify an unrelated prior run's bookkeeping. A fresh
+        # worktree of HEAD is faithful only if the launch task store is committed.
+        config, tasks_dir = launch_store()
         tracked = subprocess.run(["git", "ls-files", "--error-unmatch", "--", str(config),
                                   *(str(p) for p in tasks_dir.glob("*.md") if not p.name.startswith("_"))],
                                  cwd=project, capture_output=True)
@@ -150,10 +173,13 @@ def main():
             launch_listing = subprocess.check_output([orch_state, "list"], cwd=project, text=True)
             launch_rows = dict(line.split()[:2] for line in launch_listing.splitlines()[1:])
             missing = {task_id for task_id, status in launch_rows.items() if status != "done"} - rows.keys()
-            if missing:
+            changed = (not pinned and not state.get("factory_checkout")
+                       and project_git.returncode == 0 and launch_store_changed(expected_branch))
+            if missing or changed:
                 if backlog and args.command == "start" and not pinned and not state.get("factory_checkout"):
                     return isolate_checkout()
-                raise ValueError("orchestration worktree is missing launch checkout tasks: " + ", ".join(sorted(missing)))
+                raise ValueError("stale orchestration checkout; launch task records differ"
+                                 + (": " + ", ".join(sorted(missing)) if missing else ""))
         if root == expected_checkout and explicit_orch_checkout:
             state.update(factory_checkout=str(root), factory_branch=expected_branch)
         state["canonical_checkout"] = str(root)
@@ -280,38 +306,40 @@ def main():
                     message = event["item"]["text"]
                 elif event["type"] == "turn.completed":
                     completed = True
+                elif event["type"] == "turn.failed":
+                    raise ValueError("checkpoint-only turn reported failure")
         if identity and completed and message.strip():
             return message
         raise ValueError("checkpoint-only turn failed; inspect " + str(summary_events))
 
     def checkpoint():
-        thread = state["thread_id"]
-        worktrees = subprocess.run(["git", "worktree", "list", "--porcelain"], text=True,
-                                   capture_output=True).stdout
-        markdown = (f"# Factory context rotation\n\n{orchestrate()}\n\n"
-                    f"Source Codex thread: {thread} (inspect its session transcript for prior decisions and evidence).\n"
-                    f"Canonical task states after stopping the worker: {json.dumps(canonical())}\n"
-                    f"Canonical checkout: {state['canonical_checkout']}\n"
-                    f"Prior worker events: {directory / (thread + '.jsonl')}\n"
-                    f"Existing worktrees and branches:\n{worktrees}\n"
-                    "Inspect in-progress branches, PRs and review evidence before restarting a task. "
-                    "Continue with the command above.")
-        if events.exists():
-            # Preserve the worker's evidence and messages before replacing worker.jsonl.
-            (directory / (thread + ".jsonl")).write_bytes(events.read_bytes())
         try:
+            thread = state["thread_id"]
+            worktrees = subprocess.run(["git", "worktree", "list", "--porcelain"], text=True,
+                                       capture_output=True).stdout
+            markdown = (f"# Factory context rotation\n\n{orchestrate()}\n\n"
+                        f"Source Codex thread: {thread} (inspect its session transcript for prior decisions and evidence).\n"
+                        f"Canonical task states after stopping the worker: {json.dumps(canonical())}\n"
+                        f"Canonical checkout: {state['canonical_checkout']}\n"
+                        f"Prior worker events: {directory / (thread + '.jsonl')}\n"
+                        f"Existing worktrees and branches:\n{worktrees}\n"
+                        "Inspect in-progress branches, PRs and review evidence before restarting a task. "
+                        "Continue with the command above.")
+            if events.exists():
+                # Preserve the worker's evidence and messages before replacing worker.jsonl.
+                (directory / (thread + ".jsonl")).write_bytes(events.read_bytes())
             markdown += "\n\n## Prior thread handoff\n\n" + checkpoint_summary(thread)
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            state["checkpoint"] = subprocess.check_output(
+                [Path(__file__).resolve().with_name("codex-handoff"), "save"],
+                input=markdown, text=True, env={**os.environ, "CODEX_THREAD_ID": thread}).strip()
+            state["source"] = thread
+            state["handoff_count"] = state.get("handoff_count", 0) + 1
+            save()
+            return markdown
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             state.update(phase="PAUSED" if pause.exists() else "FAILED", error=str(exc))
             save()
             raise
-        state["checkpoint"] = subprocess.check_output(
-            [Path(__file__).resolve().with_name("codex-handoff"), "save"],
-            input=markdown, text=True, env={**os.environ, "CODEX_THREAD_ID": thread}).strip()
-        state["source"] = thread
-        state["handoff_count"] = state.get("handoff_count", 0) + 1
-        save()
-        return markdown
 
     def sample():
         used = subprocess.run([skills / "ctx-tokens/bin/ctx-tokens", "--codex", "--raw"],

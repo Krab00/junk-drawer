@@ -170,6 +170,9 @@ if Path("scenario").exists():
     if outcome == "FAILED":
         print(json.dumps({"type":"turn.failed","error":{"message":"connection failed"}}), flush=True)
         sys.exit(1)
+    if outcome == "INVALID":
+        task.write_text("---\\nstatus: done\\n---\\n")
+        outcome = "REMAINING; resume: /junkd:orch all --base release --skip implement"
     if outcome == "MISSING":
         shutil.rmtree(task.parent.parent)
         outcome = "DRAINED"
@@ -265,6 +268,7 @@ time.sleep(30)
         ("WAITING", "blocked", "WAITING_HUMAN"),
         ("BLOCKED", "blocked", "BLOCKED"),
         ("FAILED", "todo", "FAILED"),
+        ("INVALID", "todo", "FAILED"),
     ):
         (project / "scenario").write_text(outcome)
         task.write_text(f"---\nstatus: {task_status}\n---\n")
@@ -342,6 +346,18 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5}}), flush=Tr
     assert task.read_text().splitlines()[1] == "status: todo"
     assert (sibling / ".orch/tasks/OLD-QUEUE.md").read_text().splitlines()[1] == "status: done"
     assert not (sibling / ".orch/tasks/T1.md").exists()
+    # A prior run with the same task ID marked done is still stale when that
+    # task was changed/reopened on the launch branch after the prior fork.
+    sibling_task = sibling / ".orch/tasks/T1.md"
+    sibling_task.write_text("---\nstatus: done\n---\nold task text\n")
+    git("-C", str(sibling), "add", ".orch")
+    git("-C", str(sibling), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "old queue")
+    env["CODEX_HOME"] = tmp + "/reopened-home"
+    assert ctl("start", "--foreground").returncode == 0
+    reopened = json.loads(ctl("status").stdout)
+    assert reopened["phase"] == "DRAINED" and Path(reopened["factory_checkout"]) != sibling
+    assert task.read_text().splitlines()[1] == "status: todo"
+    assert sibling_task.read_text().endswith("old task text\n")
     env["CODEX_HOME"] = tmp + "/explicit-sibling"
     assert ctl("start", "--foreground", "--repo", str(sibling)).returncode == 0
     assert json.loads(ctl("status").stdout)["phase"] == "DRAINED"
