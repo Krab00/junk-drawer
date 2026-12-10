@@ -111,6 +111,8 @@ test('AC19: redact removes a key with JSON-escapable characters from its raw, es
   // a JSON text that spells the key with unicode escapes is read as JSON
   const spelled = '{"v":"' + [...k].map(ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0')).join('') + '"}'
   expect(JSON.parse(redact(spelled, [k])).v).toBe('[redacted]')
+  // the same spelling as a property name
+  expect(Object.keys(JSON.parse(redact('{' + spelled.slice(5, -1) + ': 1}', [k])))).toEqual(['[redacted]'])
   // nested JSON in a JSON string: the inner text holds the key twice escaped
   const nested = JSON.stringify({ arguments: JSON.stringify({ content: JSON.stringify({ inner: k }) }) })
   const out = redact(nested, [k])
