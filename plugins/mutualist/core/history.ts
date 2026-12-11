@@ -256,7 +256,7 @@ export async function applyStep1ContextReduction(
     modified = true
   }
 
-  // Keep the most recent user message index so we prefer spilling older turns first, then earlier tool results in current turn
+  // Keep the most recent user message index so we spill/replace only turns strictly before the current turn
   let lastUserIdx = -1
   for (let i = history.messages.length - 1; i >= 0; i--) {
     if (history.messages[i]?.role === 'user') {

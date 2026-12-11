@@ -198,6 +198,22 @@ to try file tools rather than self-refusing), OS/date (`$.session.info()`), shor
 `Commands & exit codes`, `Not verified`); in `read_only` mode, the fixed footer is omitted, and in both modes caller-requested
 format and language explicitly take precedence.
 
+#### `reasoning: "off"` caveats
+
+- **`chat_template_kwargs` is backend-dependent:** By default, `reasoning: "off"` sends
+  `chat_template_kwargs: { enable_thinking: false }` (and omits/sets `reasoning_effort` depending on `reasoning_off_mode`).
+  OpenAI-compatible backends that ignore `chat_template_kwargs` will still run thinking mode; strict endpoints that reject
+  unknown body fields may return HTTP `400` unless configured with `send_chat_template_kwargs: false`.
+- **Thinking-model instability with `"off"`:** Some local/thinking models behave unreliably when forced into `reasoning: "off"`
+  or when an endpoint ignores `enable_thinking: false` — symptoms include empty/thinking-only `stop` responses, thinking
+  leakage (such as stray `</think>` or unclosed `<think>` blocks), erratic or mixed-language output, or spurious `needs_input`
+  (`ask_caller`) pauses.
+- **Recommended settings:** Prefer `reasoning: "low"` on thinking models, or configure per-endpoint `reasoning_off_mode`
+  (`"map_to_low"` to map `"off"` cleanly to `reasoning_effort: "low"`, `"reasoning_effort_none"`, or `"omit"`) alongside
+  `send_chat_template_kwargs: false` for strict OpenAI servers. Mutualist strips `<think>...</think>`, leading `...</think>`,
+  and unclosed `<think>...` into `reasoning_content` and converts empty visible `stop` replies into `incomplete` rather than
+  returning silent `done`.
+
 Result (JSON text):
 
 ```json

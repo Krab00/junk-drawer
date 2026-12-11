@@ -141,6 +141,9 @@ const BLOCKED_HOST_ARG_KEYS = new Set([
   'agentId',
 ])
 
+const utf8Encoder = new TextEncoder()
+const utf8ByteLength = (s: string) => utf8Encoder.encode(s).length
+
 const HOST_TOOL_NAMES = new Set(HOST_TOOL_PROPS.keys())
 const READ_ONLY_HOST_TOOLS = new Set(['Read', 'Grep', 'Glob', 'ask_caller'])
 const READ_ONLY_PORTABLE_TOOLS = new Set(['read_file', 'ask_caller'])
@@ -399,15 +402,16 @@ export function recordSnapshotDiff(
         applyFileChange(ctx.filesChanged, path, 'created', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
       } else if (postEntry.mtimeMs !== preEntry.mtimeMs || postEntry.size !== preEntry.size) {
         applyFileChange(ctx.filesChanged, path, 'modified', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+        const sizeChanged = postEntry.size !== preEntry.size
         if (ctx.filesRead instanceof Map) {
           const prevRead = ctx.filesRead.get(path)
-          if (prevRead && prevRead.mtimeMs !== undefined && prevRead.mtimeMs !== postEntry.mtimeMs) {
+          if (prevRead && (sizeChanged || (prevRead.mtimeMs !== undefined && prevRead.mtimeMs !== postEntry.mtimeMs))) {
             ctx.filesRead.delete(path)
           }
         }
         if (ctx.createdMtimes) {
           const prevCreatedMtime = ctx.createdMtimes.get(path)
-          if (prevCreatedMtime !== undefined && prevCreatedMtime !== postEntry.mtimeMs) {
+          if (prevCreatedMtime !== undefined && (sizeChanged || prevCreatedMtime !== postEntry.mtimeMs)) {
             ctx.createdMtimes.delete(path)
           }
         }
@@ -717,9 +721,10 @@ async function runHost(
         sourceSize = st.size
       } catch { /* ignore */ }
     }
+    const rBytes = utf8ByteLength(r.text)
     const hostTruncated = HOST_TRUNCATED_RE.test(r.text)
-      || (!requestedPartial && sourceSize !== undefined && sourceSize > 1000 && r.text.length < sourceSize * 0.9)
-      || (!requestedPartial && sourceSize !== undefined && sourceSize - r.text.length > 512)
+      || (!requestedPartial && sourceSize !== undefined && sourceSize > 1000 && rBytes < sourceSize * 0.9)
+      || (!requestedPartial && sourceSize !== undefined && sourceSize - rBytes > 512)
     const pluginTruncated = r.text.length > MAX_TOOL_OUTPUT_CHARS
     const isFull = !requestedPartial && !hostTruncated && !pluginTruncated
 

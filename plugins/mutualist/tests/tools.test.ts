@@ -14,7 +14,7 @@ import {
   toolSchemas,
   wrapBashCommand,
 } from '../core/tools'
-import type { ToolRunContext } from '../core/tools'
+import type { ToolRunContext, WriteRootSnapshot } from '../core/tools'
 import type { Deps, FileChange, FsDirEntry, FsStat, ToolCall } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
@@ -735,4 +735,41 @@ test('AC7 + AC8 (P2-3 / N3, P2-5 / N15, N7): spill reads work in-plugin, partial
   const staleWrite = await runToolDetailed(call('Write', { file_path: 'doc.txt', content: 'overwrite' }), '/work', deps, 'write', ctx)
   expect(staleWrite.ok).toBe(false)
   expect(staleWrite.text).toContain('stale')
+
+  // 5. Same-millisecond size change in Bash snapshot invalidates filesRead (and createdMtimes)
+  await runToolDetailed(call('Read', { file_path: 'doc.txt' }), '/work', deps, 'write', ctx)
+  expect((ctx.filesRead as Map<string, { full: boolean; mtimeMs?: number }>).has('/work/doc.txt')).toBe(true)
+  const snapPre: WriteRootSnapshot = {
+    complete: true,
+    files: new Map([['/work/doc.txt', { size: 17, mtimeMs: 999 }]]),
+  }
+  const snapPostSameMs: WriteRootSnapshot = {
+    complete: true,
+    files: new Map([['/work/doc.txt', { size: 42, mtimeMs: 999 }]]),
+  }
+  recordSnapshotDiff(snapPre, snapPostSameMs, ctx)
+  expect((ctx.filesRead as Map<string, { full: boolean; mtimeMs?: number }>).has('/work/doc.txt')).toBe(false)
+  const afterBashSameMs = await runToolDetailed(call('Write', { file_path: 'doc.txt', content: 'overwrite' }), '/work', deps, 'write', ctx)
+  expect(afterBashSameMs.ok).toBe(false)
+  expect(afterBashSameMs.text).toContain('unread')
+
+  // 6. Multi-byte UTF-8 files (e.g. Polish text / multi-byte characters) compare UTF-8 bytes vs sourceSize without false truncation
+  const multiByte = 'zażółć gęślą jaźń — '.repeat(120)
+  const multiByteSize = new TextEncoder().encode(multiByte).length
+  expect(multiByteSize - multiByte.length).toBeGreaterThan(512)
+  f.files.set('/work/pl.txt', multiByte)
+  mtimes.set('/work/pl.txt', 200)
+  const utf8StatDeps: Deps = {
+    ...deps,
+    statFile: async (p): Promise<FsStat> => {
+      if (p === '/work/pl.txt') return { kind: 'file', size: multiByteSize, mtimeMs: mtimes.get(p) ?? 0, isLink: false, realPath: p }
+      return deps.statFile!(p)
+    },
+  }
+  const plRead = await runToolDetailed(call('Read', { file_path: 'pl.txt' }), '/work', utf8StatDeps, 'write', ctx)
+  expect(plRead.ok).toBe(true)
+  expect(plRead.readMeta?.hostTruncated).toBeUndefined()
+  expect((ctx.filesRead as Map<string, { full: boolean }>).get('/work/pl.txt')?.full).toBe(true)
+  const plWrite = await runToolDetailed(call('Write', { file_path: 'pl.txt', content: 'updated pl' }), '/work', utf8StatDeps, 'write', ctx)
+  expect(plWrite.ok).toBe(true)
 })
