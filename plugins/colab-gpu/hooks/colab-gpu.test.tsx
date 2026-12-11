@@ -133,6 +133,12 @@ function stubCli(on: On) {
     if (sub === 'install') {
       return ok(JSON.stringify({ ok: true, stdout: 'Installed colab-gpu', stderr: '' }))
     }
+    if (sub === 'auth-url') {
+      return ok(JSON.stringify({ ok: true, url: 'https://accounts.google.com/o/oauth2/auth?mock=1' }))
+    }
+    if (sub === 'auth-finish') {
+      return ok(JSON.stringify({ ok: true, token_path: '/tmp/token.json', usage: 'Balance: 2000.00 CU' }))
+    }
     if (sub === 'usage') {
       return ok(JSON.stringify({ ok: true, stdout: 'Balance: 2000.00 CU', stderr: '' }))
     }
@@ -195,4 +201,15 @@ test('pane lifecycle: /colab-gpu opens pane, deploys Qwen4 on G4, reveals key, s
   await new Promise(r => setTimeout(r, 20))
   txt = await allText(ui)
   expect(txt).toContain('Balance: 2000.00 CU')
+
+  // In-pane 2-step OAuth2 login: press login -> shows URL -> enter code + submit
+  await ui.press({ key: 'auth-login' })
+  await new Promise(r => setTimeout(r, 20))
+  txt = await allText(ui)
+  expect(txt).toContain('https://accounts.google.com/o/oauth2/auth?mock=1')
+  await ui.input({ key: 'cg-oauth-code', text: '4/mock-auth-code', kind: 'change' })
+  await ui.press({ key: 'cg-oauth-submit' })
+  await new Promise(r => setTimeout(r, 20))
+  txt = await allText(ui)
+  expect(txt).toContain('logged into Google Colab')
 })

@@ -203,6 +203,41 @@ def resolve_colab_bin(cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
     return None
 
 
+def colab_token_path() -> pathlib.Path:
+    override = os.environ.get("COLAB_GPU_TOKEN_PATH", "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    return pathlib.Path.home() / ".config" / "colab-cli" / "token.json"
+
+
+def oauth_pending_path() -> pathlib.Path:
+    return state_dir() / "oauth-pending.json"
+
+
+def resolve_colab_venv_python(colab_bin: Optional[str]) -> Optional[str]:
+    if colab_bin:
+        p = pathlib.Path(colab_bin).resolve()
+        cand = p.parent / "python"
+        if cand.exists() and os.access(cand, os.X_OK):
+            return str(cand)
+        cand3 = p.parent / "python3"
+        if cand3.exists() and os.access(cand3, os.X_OK):
+            return str(cand3)
+    default_py = pathlib.Path.home() / ".local" / "share" / "colab-gpu" / "venv" / "bin" / "python"
+    if default_py.exists() and os.access(default_py, os.X_OK):
+        return str(default_py)
+    return None
+
+
+def colab_env(force_file_token: bool = False) -> Dict[str, str]:
+    env = dict(os.environ)
+    if force_file_token or colab_token_path().exists():
+        # Bypass locked OS keyrings (avoids 30s GNOME SecretService stalls on Linux/SSH)
+        # while keeping ~/.config/colab-cli/token.json intact across invocations.
+        env.setdefault("PYTHON_KEYRING_BACKEND", "keyring.backends.fail.Keyring")
+    return env
+
+
 def resolve_ssh_bin() -> Optional[str]:
     env_bin = os.environ.get("COLAB_GPU_SSH_BIN", "").strip()
     if env_bin:
@@ -584,7 +619,8 @@ def build_remote_script(
 def start_ssh_tunnel(colab_bin: str, ssh_bin: str, session_name: str, local_port: int, remote_port: int) -> int:
     ensure_private_dir(logs_dir())
     tunnel_log = logs_dir() / f"{session_name}-tunnel.log"
-    proxy_cmd = f"{shlex.quote(colab_bin)} ssh --proxy-mode -s {shlex.quote(session_name)}"
+    proxy_prefix = "PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring " if colab_token_path().exists() else ""
+    proxy_cmd = f"{proxy_prefix}{shlex.quote(colab_bin)} ssh --proxy-mode -s {shlex.quote(session_name)}"
     argv = [
         ssh_bin,
         "-N",
@@ -603,6 +639,7 @@ def start_ssh_tunnel(colab_bin: str, ssh_bin: str, session_name: str, local_port
         stdin=subprocess.DEVNULL,
         stdout=log_fh,
         stderr=subprocess.STDOUT,
+        env=colab_env(),
         start_new_session=True,
     )
     log_fh.close()
@@ -624,14 +661,36 @@ def probe_http_health(local_port: int, health_path: str, api_key: str, timeout_s
         return False, str(e)
 
 
-def run_cmd(argv: List[str], input_text: Optional[str] = None, check: bool = True, capture: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        argv,
-        input=input_text,
-        text=True,
-        capture_output=capture,
-        check=check,
-    )
+def run_cmd(
+    argv: List[str],
+    input_text: Optional[str] = None,
+    check: bool = True,
+    capture: bool = True,
+    timeout: Optional[float] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
+    kwargs: Dict[str, Any] = {
+        "text": True,
+        "capture_output": capture,
+        "check": check,
+        "timeout": timeout,
+        "env": env,
+    }
+    if input_text is not None:
+        kwargs["input"] = input_text
+    else:
+        kwargs["stdin"] = subprocess.DEVNULL
+    try:
+        return subprocess.run(argv, **kwargs)
+    except subprocess.TimeoutExpired as e:
+        if check:
+            raise
+        return subprocess.CompletedProcess(
+            argv,
+            returncode=124,
+            stdout=(e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")),
+            stderr=(e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")) or f"timed out after {timeout}s",
+        )
 
 
 # --------------------------------------------------------------------------- core actions
@@ -740,18 +799,18 @@ def deploy_up(
         new_argv += ["--gpu", resolved_gpu]
     if resolved_high_mem:
         new_argv.append("--high-mem")
-    r_new = run_cmd(new_argv, check=False)
+    r_new = run_cmd(new_argv, check=False, env=colab_env())
     if r_new.returncode != 0:
         raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {(r_new.stderr or r_new.stdout).strip()}")
 
     # 2. Optional Google Drive mount
     if resolved_drive:
-        r_drv = run_cmd([colab_bin, "drivemount", "-s", resolved_session], check=False)
+        r_drv = run_cmd([colab_bin, "drivemount", "-s", resolved_session], check=False, env=colab_env())
         if r_drv.returncode != 0:
             sys.stderr.write(f"warning: colab drivemount failed: {(r_drv.stderr or r_drv.stdout).strip()}\n")
 
     # 3. Bootstrap & start model server remotely
-    r_boot = run_cmd([colab_bin, "ssh", "-s", resolved_session, "--", "bash", "-s"], input_text=remote_script, check=False)
+    r_boot = run_cmd([colab_bin, "ssh", "-s", resolved_session, "--", "bash", "-s"], input_text=remote_script, check=False, env=colab_env())
     if r_boot.returncode != 0:
         raise RuntimeError(f"Remote launch failed ({r_boot.returncode}): {(r_boot.stderr or r_boot.stdout).strip()}")
 
@@ -836,7 +895,7 @@ def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> D
     if not targets and session_name:
         # Even if local state is missing, still attempt `colab stop -s <name>`
         if colab_bin:
-            r = run_cmd([colab_bin, "stop", "-s", session_name], check=False)
+            r = run_cmd([colab_bin, "stop", "-s", session_name], check=False, timeout=20, env=colab_env())
             if r.returncode == 0:
                 stopped.append(session_name)
             else:
@@ -856,7 +915,7 @@ def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> D
             except OSError as e:
                 warnings.append(f"kill tunnel {pid}: {e}")
         if colab_bin:
-            r = run_cmd([colab_bin, "stop", "-s", sname], check=False)
+            r = run_cmd([colab_bin, "stop", "-s", sname], check=False, timeout=20, env=colab_env())
             if r.returncode != 0:
                 warnings.append(f"colab stop {sname}: {(r.stderr or r.stdout).strip()}")
         delete_session_state(sname)
@@ -926,15 +985,20 @@ def check_doctor() -> Dict[str, Any]:
         "detail": ssh_bin or "OpenSSH client not found on PATH",
     })
     if colab_bin:
-        rv = run_cmd([colab_bin, "version"], check=False)
+        rv = run_cmd([colab_bin, "version"], check=False, timeout=5, env=colab_env(force_file_token=True))
         ver = (rv.stdout or rv.stderr).strip().splitlines()[0] if (rv.stdout or rv.stderr).strip() else "unknown"
         checks.append({"name": "google-colab-cli", "status": "PASS" if rv.returncode == 0 else "WARN", "detail": f"{colab_bin} ({ver})"})
-        ru = run_cmd([colab_bin, "usage"], check=False)
-        if ru.returncode == 0:
-            first = (ru.stdout.strip().splitlines() or ["authenticated"])[0]
-            checks.append({"name": "colab-auth", "status": "PASS", "detail": first})
+        has_token_file = colab_token_path().exists()
+        is_stub = bool(os.environ.get("COLAB_GPU_COLAB_BIN", "").strip())
+        if has_token_file or is_stub:
+            ru = run_cmd([colab_bin, "usage"], check=False, timeout=6, env=colab_env(force_file_token=True))
+            if ru.returncode == 0:
+                first = (ru.stdout.strip().splitlines() or ["authenticated"])[0]
+                checks.append({"name": "colab-auth", "status": "PASS", "detail": first})
+            else:
+                checks.append({"name": "colab-auth", "status": "WARN", "detail": "Token expired or invalid — pick Login (OAuth2)"})
         else:
-            checks.append({"name": "colab-auth", "status": "WARN", "detail": "Not logged in yet — run `colab-gpu login`"})
+            checks.append({"name": "colab-auth", "status": "WARN", "detail": "Not logged in yet — pick Login (OAuth2) to sign in"})
     else:
         checks.append({
             "name": "google-colab-cli",
@@ -1000,17 +1064,135 @@ def cmd_usage(args: argparse.Namespace) -> int:
     cfg = load_config()
     colab_bin = resolve_colab_bin(cfg)
     if not colab_bin:
-        print(f"error: `colab` CLI not installed. Run: bash {INSTALL_SCRIPT}", file=sys.stderr)
+        msg = f"`colab` CLI not installed. Run: bash {INSTALL_SCRIPT}"
+        if args.json:
+            print(json.dumps({"ok": False, "stdout": "", "stderr": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
         return 1
-    r = run_cmd([colab_bin, "usage"], check=False)
+    r = run_cmd([colab_bin, "usage"], check=False, timeout=12, env=colab_env(force_file_token=True))
+    out_text = r.stdout.strip()
+    err_text = r.stderr.strip()
+    if r.returncode != 0 and ("authorization code" in (out_text + err_text).lower() or "visit this url" in (out_text + err_text).lower()):
+        err_text = "Not logged in yet — pick Login (OAuth2) first."
+        out_text = ""
     if args.json:
-        print(json.dumps({"ok": r.returncode == 0, "stdout": r.stdout.strip(), "stderr": r.stderr.strip()}, indent=2))
+        print(json.dumps({"ok": r.returncode == 0, "stdout": out_text, "stderr": err_text}, indent=2))
     else:
-        if r.stdout:
-            print(r.stdout.strip())
-        if r.stderr:
-            print(r.stderr.strip(), file=sys.stderr)
+        if out_text:
+            print(out_text)
+        if err_text:
+            print(err_text, file=sys.stderr)
     return r.returncode
+
+
+def cmd_auth_url(args: argparse.Namespace) -> int:
+    """Generate a Google OAuth2 PKCE login URL without blocking on stdin (for panels/web/agents)."""
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    venv_py = resolve_colab_venv_python(colab_bin)
+    if not venv_py:
+        msg = "google-colab-cli venv not found — install it first."
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    helper = (
+        "import json; from importlib import resources; "
+        "from google_auth_oauthlib.flow import InstalledAppFlow; "
+        "from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI; "
+        "cfg = json.loads(resources.files('colab_cli').joinpath('oauth_config.json').read_text()); "
+        "flow = InstalledAppFlow.from_client_config(cfg, PUBLIC_SCOPES); "
+        "flow.redirect_uri = REMOTE_REDIRECT_URI; "
+        "url, state = flow.authorization_url(prompt='consent', token_usage='remote'); "
+        "print(json.dumps({'url': url, 'state': state, 'code_verifier': flow.code_verifier}))"
+    )
+    r = run_cmd([venv_py, "-c", helper], check=False, timeout=15)
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or "failed to build OAuth URL").strip()
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}))
+        else:
+            print(f"error: {err}", file=sys.stderr)
+        return 1
+    data = json.loads(r.stdout)
+    atomic_write_json(oauth_pending_path(), {"state": data["state"], "code_verifier": data["code_verifier"], "ts": now_iso()}, mode=0o600)
+    if args.json:
+        print(json.dumps({"ok": True, "url": data["url"]}))
+    else:
+        print(data["url"])
+    return 0
+
+
+def cmd_auth_finish(args: argparse.Namespace) -> int:
+    """Exchange a pasted Google authorization code and persist token.json (chmod 600)."""
+    code = (args.code or "").strip()
+    if not code:
+        msg = "Authorization code is empty."
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    pending = load_json_file(oauth_pending_path(), None)
+    if not isinstance(pending, dict) or not pending.get("code_verifier"):
+        msg = "No pending OAuth flow — start Login (OAuth2) first."
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    venv_py = resolve_colab_venv_python(colab_bin)
+    if not venv_py:
+        msg = "google-colab-cli venv not found — install it first."
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    helper = (
+        "import json, sys; from importlib import resources; "
+        "from google_auth_oauthlib.flow import InstalledAppFlow; "
+        "from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI; "
+        "payload = json.loads(sys.stdin.read()); "
+        "cfg = json.loads(resources.files('colab_cli').joinpath('oauth_config.json').read_text()); "
+        "flow = InstalledAppFlow.from_client_config(cfg, PUBLIC_SCOPES); "
+        "flow.redirect_uri = REMOTE_REDIRECT_URI; "
+        "flow.code_verifier = payload['code_verifier']; "
+        "flow.oauth2session.scope = None; "
+        "tok = flow.fetch_token(code=payload['code']); "
+        "flow.oauth2session.scope = tok.get('scope'); "
+        "print(flow.credentials.to_json())"
+    )
+    r = run_cmd([venv_py, "-c", helper], input_text=json.dumps({"code": code, "code_verifier": pending["code_verifier"]}), check=False, timeout=20)
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or "token exchange failed").strip()
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}))
+        else:
+            print(f"error: {err}", file=sys.stderr)
+        return 1
+    tok_path = colab_token_path()
+    atomic_write_text(tok_path, r.stdout.strip() + "\n", mode=0o600)
+    try:
+        oauth_pending_path().unlink()
+    except OSError:
+        pass
+    usage_line = ""
+    if colab_bin:
+        ru = run_cmd([colab_bin, "usage"], check=False, timeout=10, env=colab_env(force_file_token=True))
+        if ru.returncode == 0:
+            usage_line = (ru.stdout.strip().splitlines() or [""])[0]
+    if args.json:
+        print(json.dumps({"ok": True, "token_path": str(tok_path), "usage": usage_line}))
+    else:
+        print(f"Authenticated! Token saved to {tok_path} (chmod 600).")
+        if usage_line:
+            print(usage_line)
+    return 0
 
 
 def cmd_login(args: argparse.Namespace) -> int:
@@ -1038,10 +1220,18 @@ def cmd_login(args: argparse.Namespace) -> int:
         if not colab_bin:
             print(f"error: `colab` CLI not installed. Run: bash {INSTALL_SCRIPT}", file=sys.stderr)
             return 1
-        print("Running `colab sessions` to verify/start Google OAuth2 login...")
-        r = subprocess.run([colab_bin, "sessions"])
-        if r.returncode != 0:
-            return r.returncode
+        # Use our fast keyring-safe 2-step PKCE flow when interactive so locked GNOME keyrings never hang.
+        if sys.stdin.isatty() and resolve_colab_venv_python(colab_bin):
+            if cmd_auth_url(argparse.Namespace(json=False)) != 0:
+                return 1
+            print("\nOpen the URL above in any browser, approve, and paste the authorization code below.")
+            code = input("Authorization code: ").strip()
+            if cmd_auth_finish(argparse.Namespace(code=code, json=False)) != 0:
+                return 1
+        else:
+            r = subprocess.run([colab_bin, "sessions"], env=colab_env(force_file_token=True))
+            if r.returncode != 0:
+                return r.returncode
 
     print(f"Saved config to {config_path()} (chmod 600).")
     print(f"  default_gpu     : {cfg['default_gpu']}")
@@ -1052,13 +1242,17 @@ def cmd_login(args: argparse.Namespace) -> int:
 
 
 def cmd_logout(_args: argparse.Namespace) -> int:
+    tok = colab_token_path()
+    removed_file = False
+    if tok.exists():
+        tok.unlink()
+        removed_file = True
     cfg = load_config()
     colab_bin = resolve_colab_bin(cfg)
-    if not colab_bin:
-        print("colab CLI not found.", file=sys.stderr)
-        return 1
-    r = subprocess.run([colab_bin, "logout"])
-    return r.returncode
+    if colab_bin:
+        run_cmd([colab_bin, "logout"], check=False, timeout=8, env=colab_env(force_file_token=True))
+    print("Logged out of Google Colab." if removed_file else "Cleared Google Colab credentials.")
+    return 0
 
 
 def cmd_up(args: argparse.Namespace) -> int:
@@ -1791,6 +1985,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("usage", help="Show Google Colab Compute Unit balance and burn rate")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_usage)
+
+    sp = sub.add_parser("auth-url", help="Generate non-blocking Google OAuth2 PKCE URL")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_auth_url)
+
+    sp = sub.add_parser("auth-finish", help="Complete Google OAuth2 flow with pasted authorization code")
+    sp.add_argument("--code", required=True)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_auth_finish)
 
     sp = sub.add_parser("login", help="Authenticate Google Colab OAuth2 and save credentials/preferences")
     sp.add_argument("--hf-token", default=None)

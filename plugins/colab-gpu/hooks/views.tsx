@@ -1,5 +1,5 @@
 // Pure list-driven TSX views for the colab-gpu Claude Code pane ($-free).
-// Every tab is a selectable vertical list (j/k + click/Enter — zero shell commands to type).
+// Every row uses flexDirection="row", explicit unique hotkeys, click support, and Tab/focus highlighting.
 import type { ElementTable, RenderInput } from 'claude-code'
 import { GPU_SPECS, TABS, fit, pad, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
 
@@ -30,9 +30,14 @@ export type PaneActs = {
   runPreset(idx: number): void
   removeSelectedPreset(): void
   runAuthAction(action: AuthActionId, idx?: number): void
+  setOauthCode(code: string): void
+  submitOauthCode(code: string): void
+  cancelOauth(): void
 }
 
 const EDGE = 2
+const RECIPE_KEYS = ['a', 'b', 'c', 'e', 'f', 'g', 'i', 'l', 'n', 'p'] as const
+const GPU_KEYS = ['5', '6', '7', '8', '9'] as const
 const P = {
   accent: 'claude',
   secondary: 'inactive',
@@ -65,7 +70,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
         const active = S.tab === t
         const label = `${i + 1}:${t}`
         return active ? (
-          <Box key={`tab-${t}`}>
+          <Box key={`tab-${t}`} flexShrink={0}>
             <Text inverse bold>{` ${label} `}</Text>
           </Box>
         ) : (
@@ -85,86 +90,101 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
         </Text>
       </Box>
       <Box flexShrink={0} flexDirection="row" columnGap={2} marginLeft={2}>
-        <Button key="cg-refresh" plain hotkey="r" label="refresh" onPress={act.refresh} />
-        <Button key="cg-close" plain hotkey="q" label="×" dimColor onPress={act.close} />
+        <Button key="cg-refresh" plain hotkey="r" label="[r] refresh" onPress={act.refresh} />
+        <Button key="cg-close" plain hotkey="q" label="[q] ×" dimColor onPress={act.close} />
       </Box>
     </Box>
   )
 
   let body: JSX.Element
-  let keys: string[] = ['1-4 tabs', 'j/k move', 'r refresh', 'q close']
+  let keys: string[] = ['1-4 tabs', 'tab/click select', 'r refresh', 'q close']
 
   if (S.tab === 'deploy') {
-    keys = ['1-4 tabs', 'j/k move', 't recipes/gpus', 'd deploy', 'e edit', 'h high-mem', 'g drive', 'q close']
-    const modelW = Math.max(18, cols - 34)
+    keys = ['1-4 tabs', 'a-i recipe', '5-9 GPU', 'd deploy', 'h high-mem', 'm drive', 'o edit', 'q close']
+    const modelW = Math.max(16, cols - 38)
     body = (
       <Box key="body-deploy" flexDirection="column">
-        {hidden('cg-dep-down', 'j', () => act.moveSel(1))}
-        {hidden('cg-dep-up', 'k', () => act.moveSel(-1))}
-        {hidden('cg-dep-focus', 't', act.toggleDeployFocus)}
+        {!S.showEditFields && hidden('cg-dep-down', 'j', () => act.moveSel(1))}
+        {!S.showEditFields && hidden('cg-dep-up', 'k', () => act.moveSel(-1))}
+        {!S.showEditFields && hidden('cg-dep-focus', 't', act.toggleDeployFocus)}
 
         <Box flexDirection="row" justifyContent="space-between">
           <Text bold color={S.deployFocus === 'recipes' ? P.accent : P.secondary}>
-            {`${S.deployFocus === 'recipes' ? '▸ ' : '  '}Models / Recipes`}
+            {`${S.deployFocus === 'recipes' ? '▸ ' : '  '}Models / Recipes (click or press key)`}
           </Text>
-          <Button key="cg-focus-btn" plain dimColor label="switch list [t]" onPress={act.toggleDeployFocus} />
         </Box>
         {S.recipes.map((r, i) => {
           const picked = r.name === S.draft.recipe
-          const cursor = S.deployFocus === 'recipes' && i === S.selRecipe
+          const hk = !S.showEditFields ? RECIPE_KEYS[i] : undefined
+          const btnKey = `rec-${r.name}`
+          const cursor = S.focused === btnKey || (S.deployFocus === 'recipes' && i === S.selRecipe)
           const vram = r.min_vram_gb ? `~${r.min_vram_gb}GB` : ''
-          const line = `${pad(r.name, 11)} ${pad(r.backend, 8)} ${pad(r.default_model, modelW)} ${vram}`
+          const prefix = hk ? `[${hk}] ` : '    '
+          const line = `${prefix}${pad(r.name, 11)} ${pad(r.backend, 8)} ${pad(r.default_model, modelW)} ${vram}`
           return (
-            <Box key={`rec-row:${r.name}`} height={1} overflow="hidden" backgroundColor={cursor ? P.bg : undefined}>
-              <Text color={picked ? P.ok : P.accent}>{picked ? '● ' : cursor ? '▸ ' : '  '}</Text>
-              <Button key={`rec-${r.name}`} plain label={line} onPress={() => act.pickRecipe(r.name, i)} />
+            <Box key={`rec-row:${r.name}`} flexDirection="row" height={1} overflow="hidden" backgroundColor={cursor ? P.bg : undefined}>
+              <Box width={2} flexShrink={0}>
+                <Text color={picked ? P.ok : P.accent}>{picked ? '● ' : cursor ? '▸ ' : '  '}</Text>
+              </Box>
+              <Box flexGrow={1} flexShrink={1} overflow="hidden">
+                <Button key={btnKey} plain hotkey={hk} label={line} onPress={() => act.pickRecipe(r.name, i)} />
+              </Box>
             </Box>
           )
         })}
 
-        <Box marginTop={1}>
+        <Box marginTop={1} flexDirection="row">
           <Text bold color={S.deployFocus === 'gpus' ? P.accent : P.secondary}>
-            {`${S.deployFocus === 'gpus' ? '▸ ' : '  '}Colab GPUs`}
+            {`${S.deployFocus === 'gpus' ? '▸ ' : '  '}Colab GPUs (click or press 5-9)`}
           </Text>
         </Box>
         {GPU_SPECS.map((g, i) => {
           const picked = g.id === S.draft.gpu
-          const cursor = S.deployFocus === 'gpus' && i === S.selGpu
-          const line = `${pad(g.id, 5)} ${pad(g.vram, 6)} ${pad(g.cu, 13)} ${fit(g.label, Math.max(12, cols - 30))}`
+          const hk = !S.showEditFields ? GPU_KEYS[i] : undefined
+          const btnKey = `gpu-${g.id}`
+          const cursor = S.focused === btnKey || (S.deployFocus === 'gpus' && i === S.selGpu)
+          const prefix = hk ? `[${hk}] ` : '    '
+          const line = `${prefix}${pad(g.id, 5)} ${pad(g.vram, 6)} ${pad(g.cu, 13)} ${fit(g.label, Math.max(10, cols - 34))}`
           return (
-            <Box key={`gpu-row:${g.id}`} height={1} overflow="hidden" backgroundColor={cursor ? P.bg : undefined}>
-              <Text color={picked ? P.ok : P.accent}>{picked ? '● ' : cursor ? '▸ ' : '  '}</Text>
-              <Button key={`gpu-${g.id}`} plain label={line} onPress={() => act.pickGpu(g.id, i)} />
+            <Box key={`gpu-row:${g.id}`} flexDirection="row" height={1} overflow="hidden" backgroundColor={cursor ? P.bg : undefined}>
+              <Box width={2} flexShrink={0}>
+                <Text color={picked ? P.ok : P.accent}>{picked ? '● ' : cursor ? '▸ ' : '  '}</Text>
+              </Box>
+              <Box flexGrow={1} flexShrink={1} overflow="hidden">
+                <Button key={btnKey} plain hotkey={hk} label={line} onPress={() => act.pickGpu(g.id, i)} />
+              </Box>
             </Box>
           )
         })}
 
         <Box flexDirection="row" columnGap={2} marginTop={1}>
-          <Button key="cg-deploy" hotkey="d" label={`Deploy ${S.draft.recipe} on ${S.draft.gpu}`} onPress={act.deploy} />
-          <Button key="cg-hm" plain hotkey="h" label={`high-mem:${S.draft.highMem ? 'ON' : 'off'}`} onPress={act.toggleHighMem} />
-          <Button key="cg-drv" plain hotkey="g" label={`drive:${S.draft.driveCache ? 'ON' : 'off'}`} onPress={act.toggleDriveCache} />
-          <Button key="cg-edit" plain hotkey="e" label={S.showEditFields ? 'hide override' : 'override model/port'} onPress={act.toggleEditFields} />
+          <Button key="cg-deploy" variant="primary" hotkey={S.showEditFields ? undefined : 'd'} label={`[d] Deploy ${S.draft.recipe} on ${S.draft.gpu}`} onPress={act.deploy} />
+          <Button key="cg-hm" plain hotkey={S.showEditFields ? undefined : 'h'} label={`[h] high-mem:${S.draft.highMem ? 'ON' : 'off'}`} onPress={act.toggleHighMem} />
+          <Button key="cg-drv" plain hotkey={S.showEditFields ? undefined : 'm'} label={`[m] drive:${S.draft.driveCache ? 'ON' : 'off'}`} onPress={act.toggleDriveCache} />
+          <Button key="cg-edit" plain hotkey={S.showEditFields ? undefined : 'o'} label={S.showEditFields ? 'done editing' : '[o] override model/port'} onPress={act.toggleEditFields} />
         </Box>
 
         {S.showEditFields ? (
           <Box flexDirection="column" marginTop={1}>
             <Box flexDirection="row" columnGap={1}>
               <Text bold color={P.secondary}>Model:</Text>
-              <Box flexGrow={1}>
-                <Input key="cg-model-in" value={S.draft.model} onChange={act.setModel} onSubmit={act.setModel} placeholder="Qwen/Qwen4-35B-A3B-FP8" />
+              <Box flexGrow={1} borderStyle="single" borderColor={S.focused === 'cg-model-in' ? P.accent : P.dim} paddingX={1}>
+                <Input key="cg-model-in" value={S.draft.model} onInput={act.setModel} onSubmit={act.setModel} placeholder="Qwen/Qwen4-35B-A3B-FP8" />
               </Box>
             </Box>
             <Box flexDirection="row" columnGap={1}>
               <Text bold color={P.secondary}>Port: </Text>
-              <Box width={8}>
-                <Input key="cg-port-in" value={S.draft.port} onChange={act.setPort} onSubmit={act.setPort} placeholder="8000" />
+              <Box width={12} borderStyle="single" borderColor={S.focused === 'cg-port-in' ? P.accent : P.dim} paddingX={1}>
+                <Input key="cg-port-in" value={S.draft.port} onInput={act.setPort} onSubmit={act.setPort} placeholder="8000" />
               </Box>
             </Box>
           </Box>
         ) : (
-          <Text color={P.secondary} wrap="truncate-end">
-            {`Selected: ${S.draft.model} · http://127.0.0.1:${S.draft.port}/v1 -> mutualist`}
-          </Text>
+          <Box marginTop={1}>
+            <Text color={P.secondary} wrap="truncate-end">
+              {`Ready to deploy: ${S.draft.model} on ${S.draft.gpu} -> http://127.0.0.1:${S.draft.port}/v1`}
+            </Text>
+          </Box>
         )}
       </Box>
     )
@@ -180,17 +200,22 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
         ) : (
           <>
             {S.active.map((a, idx) => {
-              const on = idx === S.selActive
+              const btnKey = `act-btn:${a.session}`
+              const on = S.focused === btnKey || idx === S.selActive
               return (
                 <Box key={`act-${a.session}`} flexDirection="column" backgroundColor={on ? P.bg : undefined}>
                   <Box flexDirection="row" height={1} overflow="hidden">
-                    <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
-                    <Button
-                      key={`act-btn:${a.session}`}
-                      plain
-                      label={`${a.session} [${a.gpu}] · ${a.http_ready ? 'READY' : a.http_status}`}
-                      onPress={() => act.selectActive(idx)}
-                    />
+                    <Box width={2} flexShrink={0}>
+                      <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
+                    </Box>
+                    <Box flexGrow={1} flexShrink={1} overflow="hidden">
+                      <Button
+                        key={btnKey}
+                        plain
+                        label={`${a.session} [${a.gpu}] · ${a.http_ready ? 'READY' : a.http_status}`}
+                        onPress={() => act.selectActive(idx)}
+                      />
+                    </Box>
                   </Box>
                   <Text color={P.secondary} wrap="truncate-end">{`   url   : ${a.url}`}</Text>
                   <Text color={P.secondary} wrap="truncate-end">{`   model : ${a.model}`}</Text>
@@ -201,10 +226,10 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
               )
             })}
             <Box flexDirection="row" columnGap={2}>
-              <Button key="cg-reveal" plain hotkey="v" label={S.revealKey ? 'hide key' : 'reveal key'} onPress={act.toggleReveal} />
-              <Button key="cg-sync" plain hotkey="m" label="sync mutualist" onPress={act.syncMutualist} />
-              {sel ? <Button key="cg-stop1" plain hotkey="x" label={`stop ${sel.session}`} onPress={() => act.stopOne(sel.session)} /> : null}
-              <Button key="cg-stopall" plain hotkey="a" label="stop all" onPress={act.stopAll} />
+              <Button key="cg-reveal" plain hotkey="v" label={S.revealKey ? '[v] hide key' : '[v] reveal key'} onPress={act.toggleReveal} />
+              <Button key="cg-sync" plain hotkey="m" label="[m] sync mutualist" onPress={act.syncMutualist} />
+              {sel ? <Button key="cg-stop1" plain hotkey="x" label={`[x] stop ${sel.session}`} onPress={() => act.stopOne(sel.session)} /> : null}
+              <Button key="cg-stopall" plain hotkey="a" label="[a] stop all" onPress={act.stopAll} />
             </Box>
           </>
         )}
@@ -222,35 +247,40 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
           <Text bold color={S.historyFocus === 'presets' ? P.accent : P.secondary}>
             {`${S.historyFocus === 'presets' ? '▸ ' : '  '}Saved Presets (${S.presets.length})`}
           </Text>
-          <Button key="cg-h-sw" plain dimColor label="switch list [t]" onPress={act.toggleHistoryFocus} />
+          <Button key="cg-h-sw" plain dimColor label="[t] switch list" onPress={act.toggleHistoryFocus} />
           {S.historyFocus === 'presets' ? (
             <>
-              <Button key="cg-runp" plain hotkey="p" label="run selected" onPress={() => act.runPreset(S.selPreset)} />
-              <Button key="cg-rmp" plain hotkey="x" label="delete" onPress={act.removeSelectedPreset} />
+              <Button key="cg-runp" plain hotkey="p" label="[p] run selected" onPress={() => act.runPreset(S.selPreset)} />
+              <Button key="cg-rmp" plain hotkey="x" label="[x] delete" onPress={act.removeSelectedPreset} />
             </>
           ) : (
             <>
-              <Button key="cg-replay" plain hotkey="p" label="replay selected" onPress={() => act.replayHistory(S.selHistory)} />
-              <Button key="cg-savep" plain hotkey="s" label="save as preset" onPress={act.savePresetFromSelected} />
+              <Button key="cg-replay" plain hotkey="p" label="[p] replay selected" onPress={() => act.replayHistory(S.selHistory)} />
+              <Button key="cg-savep" plain hotkey="s" label="[s] save as preset" onPress={act.savePresetFromSelected} />
             </>
           )}
         </Box>
         {S.presets.length === 0 ? (
-          <Text dimColor>  (none yet — highlight a history row below and press s)</Text>
+          <Text dimColor>  (none yet — select a history row below and press s)</Text>
         ) : (
           S.presets.slice(0, 6).map((p, idx) => {
-            const on = S.historyFocus === 'presets' && idx === S.selPreset
+            const btnKey = `pre-btn:${p.name}`
+            const on = S.focused === btnKey || (S.historyFocus === 'presets' && idx === S.selPreset)
             const row = `${pad(p.name, 14)} [${pad(p.gpu, 4)}] ${pad(p.recipe, 10)} ${fit(p.model, Math.max(12, cols - 38))}`
             return (
-              <Box key={`pre-${p.name}`} height={1} overflow="hidden" backgroundColor={on ? P.bg : undefined}>
-                <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
-                <Button key={`pre-btn:${p.name}`} plain label={row} onPress={() => act.runPreset(idx)} />
+              <Box key={`pre-${p.name}`} flexDirection="row" height={1} overflow="hidden" backgroundColor={on ? P.bg : undefined}>
+                <Box width={2} flexShrink={0}>
+                  <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
+                </Box>
+                <Box flexGrow={1} flexShrink={1} overflow="hidden">
+                  <Button key={btnKey} plain label={row} onPress={() => act.runPreset(idx)} />
+                </Box>
               </Box>
             )
           })
         )}
 
-        <Box marginTop={1}>
+        <Box marginTop={1} flexDirection="row">
           <Text bold color={S.historyFocus === 'history' ? P.accent : P.secondary}>
             {`${S.historyFocus === 'history' ? '▸ ' : '  '}Recent History (${S.history.length}) — click or press p to replay`}
           </Text>
@@ -259,12 +289,17 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
           <Text dimColor>  (no past deployments yet)</Text>
         ) : (
           S.history.slice(0, 10).map((h, idx) => {
-            const on = S.historyFocus === 'history' && idx === S.selHistory
+            const btnKey = `his-btn:${h.id}`
+            const on = S.focused === btnKey || (S.historyFocus === 'history' && idx === S.selHistory)
             const row = `#${pad(String(h.id), 3)} [${pad(h.gpu || '-', 4)}] ${pad(h.recipe, 10)} ${fit(h.model, Math.max(12, cols - 36))} (${h.status})`
             return (
-              <Box key={`his-${h.id}`} height={1} overflow="hidden" backgroundColor={on ? P.bg : undefined}>
-                <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
-                <Button key={`his-btn:${h.id}`} plain label={row} onPress={() => act.replayHistory(idx)} />
+              <Box key={`his-${h.id}`} flexDirection="row" height={1} overflow="hidden" backgroundColor={on ? P.bg : undefined}>
+                <Box width={2} flexShrink={0}>
+                  <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
+                </Box>
+                <Box flexGrow={1} flexShrink={1} overflow="hidden">
+                  <Button key={btnKey} plain label={row} onPress={() => act.replayHistory(idx)} />
+                </Box>
               </Box>
             )
           })
@@ -272,50 +307,84 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
       </Box>
     )
   } else {
-    keys = ['1-4 tabs', 'j/k select', 'r refresh', 'q close']
-    const authRows: { id: AuthActionId; label: string; hotkey?: string }[] = [
-      { id: 'install', label: 'Install / update google-colab-cli (isolated venv + ~/.local/bin)', hotkey: 'i' },
-      { id: 'login', label: 'Login to Google Colab (OAuth2)', hotkey: 'l' },
-      { id: 'usage', label: 'Check Colab Compute Units balance (usage)', hotkey: 'u' },
-      { id: 'toggle-key-mode', label: `Toggle API key mode (current: ${S.config.api_key_mode})`, hotkey: 'm' },
-      { id: 'rotate-key', label: 'Rotate fixed API key', hotkey: 'k' },
-      { id: 'toggle-drive', label: `Toggle Google Drive HF cache (current: ${S.config.drive_cache ? 'ON' : 'off'})`, hotkey: 'g' },
-      { id: 'logout', label: 'Logout of Google Colab' },
+    const inOauth = Boolean(S.oauthUrl)
+    keys = inOauth
+      ? ['paste code + Enter', 'z cancel', 'q close']
+      : ['1-4 tabs', 'i install', 'l login', 'u CU balance', 'm key mode', 'n rotate key', 'g drive', 'o logout', 'q close']
+    const authRows: { id: AuthActionId; label: string; hotkey: string }[] = [
+      { id: 'install', label: '[i] Install / update google-colab-cli (isolated venv)', hotkey: 'i' },
+      { id: 'login', label: '[l] Login to Google Colab (OAuth2 — generates link right here)', hotkey: 'l' },
+      { id: 'usage', label: '[u] Check Colab Compute Units balance (usage)', hotkey: 'u' },
+      { id: 'toggle-key-mode', label: `[m] Toggle API key mode (current: ${S.config.api_key_mode})`, hotkey: 'm' },
+      { id: 'rotate-key', label: '[n] Rotate fixed API key', hotkey: 'n' },
+      { id: 'toggle-drive', label: `[g] Toggle Google Drive HF cache (current: ${S.config.drive_cache ? 'ON' : 'off'})`, hotkey: 'g' },
+      { id: 'logout', label: '[o] Logout of Google Colab', hotkey: 'o' },
     ]
     body = (
       <Box key="body-auth" flexDirection="column">
-        {hidden('cg-a-down', 'j', () => act.moveSel(1))}
-        {hidden('cg-a-up', 'k', () => act.moveSel(-1))}
+        {!inOauth && hidden('cg-a-down', 'j', () => act.moveSel(1))}
+        {!inOauth && hidden('cg-a-up', 'k', () => act.moveSel(-1))}
         <Text bold color={P.secondary}>Status</Text>
         {S.checks.length === 0 ? (
           <Text dimColor>  loading checks…</Text>
         ) : (
           S.checks.map(c => (
-            <Text key={`chk-${c.name}`} wrap="truncate-end">
+            <Box key={`chk-row:${c.name}`} flexDirection="row" height={1} overflow="hidden">
               <Text bold color={c.status === 'PASS' ? P.ok : c.status === 'FAIL' ? P.bad : P.warn}>{`  [${c.status}] `}</Text>
               <Text bold>{`${c.name}: `}</Text>
-              <Text color={P.secondary}>{c.detail}</Text>
-            </Text>
+              <Text color={P.secondary} wrap="truncate-end">{c.detail}</Text>
+            </Box>
           ))
         )}
-        <Box marginTop={1}>
-          <Text bold color={P.accent}>▸ Actions (pick from list)</Text>
-        </Box>
-        {authRows.map((row, idx) => {
-          const on = idx === S.selAuth
-          return (
-            <Box key={`auth-row:${row.id}`} height={1} overflow="hidden" backgroundColor={on ? P.bg : undefined}>
-              <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
-              <Button
-                key={`auth-${row.id}`}
-                plain
-                hotkey={row.hotkey}
-                label={row.label}
-                onPress={() => act.runAuthAction(row.id, idx)}
+
+        {inOauth ? (
+          <Box key="cg-oauth-box" flexDirection="column" marginTop={1} borderStyle="single" borderColor={P.accent} paddingX={1}>
+            <Text bold color={P.accent}>Google Colab OAuth2 Login</Text>
+            <Text color={P.secondary}>1. Open this URL in any browser and approve:</Text>
+            <Text>{S.oauthUrl}</Text>
+            <Text color={P.secondary}>2. Paste the authorization code below and press Enter:</Text>
+            <Box borderStyle="single" borderColor={S.focused === 'cg-oauth-code' ? P.accent : P.dim} paddingX={1}>
+              <Input
+                key="cg-oauth-code"
+                value={S.oauthCode}
+                onInput={act.setOauthCode}
+                onSubmit={act.submitOauthCode}
+                placeholder="Paste Google authorization code and hit Enter…"
               />
             </Box>
-          )
-        })}
+            <Box flexDirection="row" columnGap={2} marginTop={1}>
+              <Button key="cg-oauth-submit" variant="primary" label="Submit Code" onPress={() => act.submitOauthCode(S.oauthCode)} />
+              <Button key="cg-oauth-cancel" plain hotkey="z" label="[z] Cancel" onPress={act.cancelOauth} />
+            </Box>
+          </Box>
+        ) : (
+          <>
+            <Box marginTop={1} flexDirection="row">
+              <Text bold color={P.accent}>▸ Actions (click or press [key])</Text>
+            </Box>
+            {authRows.map((row, idx) => {
+              const btnKey = `auth-${row.id}`
+              const on = S.focused === btnKey || idx === S.selAuth
+              return (
+                <Box key={`auth-row:${row.id}`} flexDirection="row" height={1} overflow="hidden" backgroundColor={on ? P.bg : undefined}>
+                  <Box width={2} flexShrink={0}>
+                    <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
+                  </Box>
+                  <Box flexGrow={1} flexShrink={1} overflow="hidden">
+                    <Button
+                      key={btnKey}
+                      plain
+                      hotkey={row.hotkey}
+                      label={row.label}
+                      onPress={() => act.runAuthAction(row.id, idx)}
+                    />
+                  </Box>
+                </Box>
+              )
+            })}
+          </>
+        )}
+
         {S.usageText ? (
           <Box marginTop={1}>
             <Text color={P.ok} wrap="truncate-end">{`CU: ${S.usageText}`}</Text>

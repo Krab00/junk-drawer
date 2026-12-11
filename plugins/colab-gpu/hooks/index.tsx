@@ -1,5 +1,5 @@
 // colab-gpu Claude Code hooks module: native list-driven interactive pane (/colab-gpu) + PromptHint badge.
-// Delegates all provisioning, install, login, SSH tunneling, history/presets, and mutualist sync to `bin/colab-gpu`.
+// Delegates all provisioning, install, 2-step OAuth2 login, SSH tunneling, history/presets, and mutualist sync to `bin/colab-gpu`.
 import type { Register, RenderInput } from 'claude-code'
 import {
   AUTH_ACTIONS,
@@ -196,6 +196,29 @@ async function doRemovePreset($: $): Promise<void> {
   await refreshAll($)
 }
 
+async function doSubmitOauthCode($: $, code: string): Promise<void> {
+  const trimmed = code.trim()
+  if (!trimmed) {
+    S.note = '✗ paste the authorization code from Google first'
+    void redraw($)
+    return
+  }
+  S.busy = true
+  S.note = 'exchanging authorization code…'
+  void redraw($)
+  const r = await runCli($, ['auth-finish', '--code', trimmed, '--json']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
+  const d = safeJsonParse<{ ok?: boolean; usage?: string; error?: string }>(r.stdout)
+  if (r.exitCode === 0 && d?.ok) {
+    S.oauthUrl = ''
+    S.oauthCode = ''
+    if (d.usage) S.usageText = d.usage
+    S.note = '✓ logged into Google Colab'
+  } else {
+    S.note = `✗ ${d?.error || (r.stderr || r.stdout || 'auth failed').trim()}`
+  }
+  await refreshAll($)
+}
+
 async function doAuthAction($: $, action: AuthActionId, idx?: number): Promise<void> {
   if (idx !== undefined) S.selAuth = idx
   S.busy = true
@@ -206,10 +229,20 @@ async function doAuthAction($: $, action: AuthActionId, idx?: number): Promise<v
     const r = await runCli($, ['install', '--json']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
     S.note = r.exitCode === 0 ? '✓ installed google-colab-cli' : `✗ ${(r.stderr || r.stdout).trim()}`
   } else if (action === 'login') {
-    S.note = 'starting Google Colab OAuth2 login…'
+    S.note = 'generating Google OAuth2 link…'
     void redraw($)
-    const r = await runCli($, ['login']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-    S.note = r.exitCode === 0 ? '✓ logged into Google Colab' : `✗ ${(r.stderr || r.stdout).trim()}`
+    const r = await runCli($, ['auth-url', '--json']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
+    const d = safeJsonParse<{ ok?: boolean; url?: string; error?: string }>(r.stdout)
+    if (r.exitCode === 0 && d?.ok && d.url) {
+      S.oauthUrl = d.url
+      S.oauthCode = ''
+      S.note = '✓ open the URL above, copy the code, paste it below & press Enter'
+    } else {
+      S.note = `✗ ${d?.error || (r.stderr || r.stdout || 'could not generate OAuth URL').trim()}`
+    }
+    S.busy = false
+    void redraw($)
+    return
   } else if (action === 'usage') {
     const r = await runCli($, ['usage', '--json']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
     const d = safeJsonParse<{ ok?: boolean; stdout?: string; stderr?: string }>(r.stdout)
@@ -231,6 +264,9 @@ async function doAuthAction($: $, action: AuthActionId, idx?: number): Promise<v
     S.note = r.exitCode === 0 ? `✓ drive_cache = ${nextVal ? 'ON' : 'off'}` : `✗ ${(r.stderr || r.stdout).trim()}`
   } else if (action === 'logout') {
     const r = await runCli($, ['logout']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
+    S.oauthUrl = ''
+    S.oauthCode = ''
+    S.usageText = ''
     S.note = r.exitCode === 0 ? '✓ logged out of Google Colab' : `✗ ${(r.stderr || r.stdout).trim()}`
   }
   await refreshAll($)
@@ -263,8 +299,15 @@ export const register: Register = (on, _options) => {
     return next(ev)
   })
 
+  on('ui.focus', { requestId: PANE_ID }, ($, e, next) => {
+    S.focused = e.element
+    void redraw($)
+    return next(e)
+  })
+
   on('ui.close', { id: PANE_ID }, async (_$, e, next) => {
     isOpen = false
+    S.focused = undefined
     return next(e)
   })
 
@@ -287,7 +330,7 @@ export const register: Register = (on, _options) => {
     if (e.surface === 'mobile') return next(e)
     return colabView($.ui.resolve(e) as Els, e.props, S, {
       close: () => void togglePane($),
-      setTab: t => { S.tab = t; S.note = ''; void redraw($) },
+      setTab: t => { S.tab = t; S.note = ''; S.oauthUrl = ''; void redraw($) },
       refresh: () => void refreshAll($),
       toggleDeployFocus: () => { S.deployFocus = S.deployFocus === 'recipes' ? 'gpus' : 'recipes'; void redraw($) },
       pickRecipe: (name, idx) => {
@@ -295,11 +338,13 @@ export const register: Register = (on, _options) => {
         S.draft = applyRecipeToDraft(S.draft, name, S.recipes)
         const gi = GPUS.indexOf(S.draft.gpu)
         if (gi >= 0) S.selGpu = gi
+        S.note = `✓ selected ${name} (${S.draft.gpu})`
         void redraw($)
       },
       pickGpu: (gpu: GpuId, idx: number) => {
         S.selGpu = idx
         S.draft = { ...S.draft, gpu }
+        S.note = `✓ selected GPU ${gpu}`
         void redraw($)
       },
       setModel: model => { S.draft = { ...S.draft, model }; void redraw($) },
@@ -340,6 +385,9 @@ export const register: Register = (on, _options) => {
       runPreset: idx => void doRunPresetAt($, idx),
       removeSelectedPreset: () => void doRemovePreset($),
       runAuthAction: (action, idx) => void doAuthAction($, action, idx),
+      setOauthCode: code => { S.oauthCode = code; void redraw($) },
+      submitOauthCode: code => void doSubmitOauthCode($, code),
+      cancelOauth: () => { S.oauthUrl = ''; S.oauthCode = ''; S.note = ''; void redraw($) },
     })
   })
 }

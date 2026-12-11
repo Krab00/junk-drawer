@@ -181,7 +181,16 @@ HTML_TEMPLATE = """<!doctype html>
       <div id="doctor-list"></div>
       <div class="row">
         <button class="primary" id="btn-install">Install / Update google-colab-cli</button>
+        <button class="primary" id="btn-oauth">Login to Google Colab (OAuth2)</button>
         <button id="btn-usage">Check CU Balance</button>
+      </div>
+      <div id="oauth-box" class="card hidden" style="margin-top:12px;background:var(--bg);">
+        <div class="muted">1. Open this Google sign-in link in your browser and copy the authorization code:</div>
+        <div style="margin:8px 0;"><a id="oauth-link" href="#" target="_blank" rel="noopener" style="color:var(--accent);word-break:break-all;"></a></div>
+        <div class="row">
+          <input id="oauth-code" type="text" placeholder="Paste Google authorization code…" style="flex:1;min-width:260px;" />
+          <button class="primary" id="btn-oauth-finish">Complete Login</button>
+        </div>
       </div>
       <div id="usage-out" class="mono hidden" style="margin-top:10px;"></div>
     </div>
@@ -405,6 +414,32 @@ document.getElementById("btn-install").onclick = async () => {
     toast("Installed google-colab-cli");
     await refresh();
   } catch (e) { toast("Install failed: " + e.message); }
+};
+document.getElementById("btn-oauth").onclick = async () => {
+  try {
+    const r = await api("/api/auth-url", {});
+    const link = document.getElementById("oauth-link");
+    link.href = r.url;
+    link.textContent = r.url;
+    document.getElementById("oauth-box").classList.remove("hidden");
+    toast("Open the link, copy the code, and paste it below");
+  } catch (e) { toast("OAuth start failed: " + e.message); }
+};
+document.getElementById("btn-oauth-finish").onclick = async () => {
+  const code = document.getElementById("oauth-code").value.trim();
+  if (!code) { toast("Paste the authorization code first"); return; }
+  try {
+    const r = await api("/api/auth-finish", { code });
+    document.getElementById("oauth-code").value = "";
+    document.getElementById("oauth-box").classList.add("hidden");
+    toast("Logged into Google Colab!");
+    if (r.usage) {
+      const box = document.getElementById("usage-out");
+      box.textContent = r.usage;
+      box.classList.remove("hidden");
+    }
+    await refresh();
+  } catch (e) { toast("Login failed: " + e.message); }
 };
 document.getElementById("btn-usage").onclick = async () => {
   try {
@@ -655,6 +690,21 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                     if r.returncode != 0:
                         raise RuntimeError((r.stderr or r.stdout or "install failed").strip())
                     self._send_json(200, {"ok": True, "stdout": r.stdout.strip(), "stderr": r.stderr.strip()})
+                    return
+                if path == "/api/auth-url":
+                    r = CLI.run_cmd([sys.executable, str(CLI_PATH), "auth-url", "--json"], check=False, timeout=15)
+                    d = json.loads(r.stdout or "{}")
+                    if r.returncode != 0 or not d.get("ok"):
+                        raise RuntimeError(d.get("error") or (r.stderr or r.stdout or "auth-url failed").strip())
+                    self._send_json(200, d)
+                    return
+                if path == "/api/auth-finish":
+                    code = str(body.get("code", "")).strip()
+                    r = CLI.run_cmd([sys.executable, str(CLI_PATH), "auth-finish", "--code", code, "--json"], check=False, timeout=20)
+                    d = json.loads(r.stdout or "{}")
+                    if r.returncode != 0 or not d.get("ok"):
+                        raise RuntimeError(d.get("error") or (r.stderr or r.stdout or "auth-finish failed").strip())
+                    self._send_json(200, d)
                     return
                 if path == "/api/rotate-key":
                     cfg = CLI.load_config()

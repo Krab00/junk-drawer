@@ -108,8 +108,11 @@ export type PaneState = {
   tab: Tab
   busy: boolean
   note: string
+  focused?: string
   revealKey: boolean
   showEditFields: boolean
+  oauthUrl: string
+  oauthCode: string
   deployFocus: 'recipes' | 'gpus'
   selRecipe: number
   selGpu: number
@@ -144,8 +147,11 @@ export function initialState(): PaneState {
     tab: 'deploy',
     busy: false,
     note: '',
+    focused: undefined,
     revealKey: false,
     showEditFields: false,
+    oauthUrl: '',
+    oauthCode: '',
     deployFocus: 'recipes',
     selRecipe: 0,
     selGpu: 0,
