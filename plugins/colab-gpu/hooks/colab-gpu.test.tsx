@@ -1,0 +1,198 @@
+// Tests for the colab-gpu Claude Code hooks module: pure state helpers + full pane interactions in memory.
+import { expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
+import type { On } from 'claude-code'
+import {
+  FALLBACK_RECIPES,
+  PANE_ID,
+  applyRecipeToDraft,
+  buildDeployArgv,
+  initialState,
+  maskSecret,
+  parseHistoryJson,
+  parsePresetsJson,
+  parseStatusJson,
+} from './state'
+
+const composer = { origin: { kind: 'composer' as const }, presentation: { isFullscreen: false, columns: 120 } }
+const runCmd = ($: Engine, command: string, args = '') => $.command.run({ command, args, ...composer })
+const startSession = ($: Engine) => $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+const mountPane = ($: Engine) =>
+  $.ui.mount({
+    plugin: 'colab-gpu',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: PANE_ID,
+    props: { title: 'colab-gpu', isFocused: true, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+  })
+type Mounted = Awaited<ReturnType<typeof mountPane>>
+const allText = async (ui: Mounted) => {
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  const btns = (await ui.findAll({ type: 'Button' })).map(b => b.text)
+  return [...texts, ...btns].join('\n')
+}
+
+test('state helpers: recipe selection, argv builder, masking, JSON parsing', () => {
+  const s = initialState()
+  expect(s.draft.recipe).toBe('qwen4-fp8')
+  expect(s.draft.gpu).toBe('G4')
+  expect(s.draft.model).toBe('Qwen/Qwen4-35B-A3B-FP8')
+
+  const gguf = applyRecipeToDraft(s.draft, 'qwen4-gguf', FALLBACK_RECIPES)
+  expect(gguf.gpu).toBe('L4')
+  expect(gguf.highMem).toBe(true)
+
+  const argv = buildDeployArgv('/p/bin/colab-gpu', s.draft)
+  expect(argv).toEqual([
+    '/p/bin/colab-gpu', 'up',
+    '--recipe', 'qwen4-fp8',
+    '--gpu', 'G4',
+    '--model', 'Qwen/Qwen4-35B-A3B-FP8',
+    '--port', '8000',
+    '--high-mem', '--no-drive-cache', '--no-wait', '--json',
+  ])
+
+  expect(maskSecret('')).toBe('(unset)')
+  expect(maskSecret('sk-colab-1234567890abcdef')).toBe('sk-colab-...cdef')
+
+  expect(parseStatusJson('{"active":[{"session":"q","recipe":"qwen4-fp8","model":"Qwen/Qwen4-35B-A3B-FP8","gpu":"G4","url":"http://127.0.0.1:8000/v1","api_key_masked":"sk-colab-...1111","tunnel_alive":true,"http_ready":true,"http_status":"HTTP 200"}]}')).toHaveLength(1)
+  expect(parseHistoryJson('{"history":[{"id":2,"ts":"2026-12-10T00:00:00Z","session":"q","recipe":"qwen4-fp8","model":"Qwen/Qwen4-35B-A3B-FP8","gpu":"G4","local_port":8000,"status":"ready"}]}')[0]?.id).toBe(2)
+  expect(parsePresetsJson('{"presets":{"q4":{"recipe":"qwen4-fp8","gpu":"G4","model":"Qwen/Qwen4-35B-A3B-FP8","local_port":8000}}}')[0]?.name).toBe('q4')
+})
+
+function stubCli(on: On) {
+  mock.store(on)
+  const calls: string[][] = []
+  const opened: string[] = []
+  let deployed = false
+  const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+
+  on('session.start', (_$, ev) => ({ cwd: (ev as { cwd?: string }).cwd ?? '/tmp' }))
+  on('ui.open', (_$, ev) => {
+    const id = String((ev as { id?: string }).id ?? '')
+    if (id && !opened.includes(id)) opened.push(id)
+    return { value: undefined }
+  })
+  on('ui.close', (_$, ev) => {
+    const id = String((ev as { id?: string }).id ?? '')
+    const i = opened.indexOf(id)
+    if (i >= 0) opened.splice(i, 1)
+    return { value: undefined }
+  })
+  on('ui.panes', () => ({ value: opened.map(id => ({ id, title: id })) }))
+
+  on('process.run', (_$, ev) => {
+    const argv = ev.argv as string[]
+    calls.push(argv)
+    const sub = argv[1]
+    if (sub === 'status') {
+      const active = deployed ? [{
+        session: 'qwen4-fp8-g4',
+        recipe: 'qwen4-fp8',
+        model: 'Qwen/Qwen4-35B-A3B-FP8',
+        gpu: 'G4',
+        url: 'http://127.0.0.1:8000/v1',
+        api_key_masked: 'sk-colab-...beef',
+        tunnel_alive: true,
+        http_ready: true,
+        http_status: 'HTTP 200',
+      }] : []
+      return ok(JSON.stringify({ active, count: active.length }))
+    }
+    if (sub === 'up') {
+      deployed = true
+      return ok(JSON.stringify({ session: 'qwen4-fp8-g4', url: 'http://127.0.0.1:8000/v1' }))
+    }
+    if (sub === 'down') {
+      deployed = false
+      return ok(JSON.stringify({ stopped: ['qwen4-fp8-g4'], warnings: [] }))
+    }
+    if (sub === 'info') {
+      return ok(JSON.stringify({ url: 'http://127.0.0.1:8000/v1', model: 'Qwen/Qwen4-35B-A3B-FP8', api_key: 'sk-colab-000011112222beef' }))
+    }
+    if (sub === 'history') {
+      return ok(JSON.stringify({
+        history: [{ id: 1, ts: '2026-12-10T23:00:00Z', session: 'qwen4-fp8-g4', recipe: 'qwen4-fp8', model: 'Qwen/Qwen4-35B-A3B-FP8', gpu: 'G4', local_port: 8000, status: 'ready' }],
+      }))
+    }
+    if (sub === 'preset') {
+      return ok(JSON.stringify({ presets: {} }))
+    }
+    if (sub === 'doctor') {
+      return ok(JSON.stringify({ ok: true, checks: [{ name: 'google-colab-cli', status: 'PASS', detail: '0.8.1' }] }))
+    }
+    if (sub === 'recipes') {
+      return ok(JSON.stringify({ recipes: FALLBACK_RECIPES }))
+    }
+    if (sub === 'config') {
+      return ok(JSON.stringify({ default_gpu: 'G4', default_recipe: 'qwen4-fp8', default_port: 8000, api_key_mode: 'fixed', api_key: 'sk-colab-...beef', hf_token: '(unset)', drive_cache: false, mutualist_endpoints_file: '' }))
+    }
+    if (sub === 'mutualist') {
+      return ok('/tmp/mutualist-endpoints.json\n')
+    }
+    if (sub === 'install') {
+      return ok(JSON.stringify({ ok: true, stdout: 'Installed colab-gpu', stderr: '' }))
+    }
+    if (sub === 'usage') {
+      return ok(JSON.stringify({ ok: true, stdout: 'Balance: 2000.00 CU', stderr: '' }))
+    }
+    return ok('')
+  })
+
+  return { calls, opened }
+}
+
+test('pane lifecycle: /colab-gpu opens pane, deploys Qwen4 on G4, reveals key, stops cleanly', async ($, on) => {
+  const rec = stubCli(on)
+  await startSession($)
+
+  await runCmd($, 'colab-gpu')
+  expect(rec.opened).toContain(PANE_ID)
+
+  const ui = await mountPane($)
+  let txt = await allText(ui)
+  expect(txt).toContain('qwen4-fp8')
+  expect(txt).toContain('96 GB')
+
+  // Pick another recipe & GPU from the vertical lists, then switch back to qwen4-fp8 on G4
+  await ui.press({ key: 'rec-qwen4-gguf' })
+  await new Promise(r => setTimeout(r, 10))
+  txt = await allText(ui)
+  expect(txt).toContain('unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M')
+  await ui.press({ key: 'rec-qwen4-fp8' })
+  await ui.press({ key: 'gpu-G4' })
+  await new Promise(r => setTimeout(r, 10))
+
+  // Press Deploy button -> calls bin/colab-gpu up and switches to Active tab
+  await ui.press({ key: 'cg-deploy' })
+  await new Promise(r => setTimeout(r, 20))
+  txt = await allText(ui)
+  expect(txt).toContain('http://127.0.0.1:8000/v1')
+  expect(txt).toContain('Qwen/Qwen4-35B-A3B-FP8')
+  expect(txt).toContain('sk-colab-...beef')
+
+  // Reveal API key
+  await ui.press({ key: 'cg-reveal' })
+  await new Promise(r => setTimeout(r, 20))
+  txt = await allText(ui)
+  expect(txt).toContain('sk-colab-000011112222beef')
+
+  // Stop all -> calls bin/colab-gpu down --all and clears active view
+  await ui.press({ key: 'cg-stopall' })
+  await new Promise(r => setTimeout(r, 20))
+  txt = await allText(ui)
+  expect(txt).toContain('No active Colab deployments')
+
+  // Switch to Auth tab -> pick Install and Check CU directly from the action list
+  await ui.press({ key: 'tab-auth' })
+  await new Promise(r => setTimeout(r, 20))
+  await ui.press({ key: 'auth-install' })
+  await new Promise(r => setTimeout(r, 20))
+  txt = await allText(ui)
+  expect(txt).toContain('installed google-colab-cli')
+
+  await ui.press({ key: 'auth-usage' })
+  await new Promise(r => setTimeout(r, 20))
+  txt = await allText(ui)
+  expect(txt).toContain('Balance: 2000.00 CU')
+})

@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+"""Self-contained 4-tab offline localhost web control panel for colab-gpu.
+
+Binds strictly to 127.0.0.1, serves 100% offline HTML/CSS/JS (zero external URLs),
+enforces Host/Origin/CSRF checks on all POST routes, and prints SSH port-forwarding
+instructions automatically over SSH or headless Linux. Python 3 standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import secrets
+import socket
+import subprocess
+import sys
+sys.dont_write_bytecode = True
+import threading
+import urllib.parse
+import webbrowser
+from typing import Any, Dict, Optional
+
+
+VALID_TABS = ("deploy", "active", "history", "auth")
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+CLI_PATH = SCRIPT_DIR / "colab-gpu"
+
+
+def load_cli_module():
+    loader = importlib.machinery.SourceFileLoader("colab_gpu_cli", str(CLI_PATH))
+    spec = importlib.util.spec_from_loader("colab_gpu_cli", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+CLI = load_cli_module()
+
+
+def is_headless_or_ssh() -> bool:
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        return True
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return True
+    return False
+
+
+HTML_TEMPLATE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>colab-gpu · control panel</title>
+<style>
+  :root {
+    --bg: #0f1117; --panel: #171b24; --border: #2a3142; --text: #e6ebf5;
+    --muted: #8f9bb3; --accent: #f59e0b; --ok: #22c55e; --bad: #ef4444; --warn: #eab308;
+    --btn: #232a3b; --btn-h: #2f384e;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--panel); gap: 12px; flex-wrap: wrap; }
+  .brand { font-weight: 700; color: var(--accent); letter-spacing: 0.4px; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tab { background: var(--btn); color: var(--text); border: 1px solid var(--border); padding: 6px 12px; border-radius: 6px; cursor: pointer; font: inherit; }
+  .tab.active { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 700; }
+  main { max-width: 1080px; margin: 18px auto; padding: 0 16px 40px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  h2 { margin: 0 0 12px; font-size: 15px; color: var(--accent); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12px; }
+  input, select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font: inherit; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  button { background: var(--btn); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 12px; cursor: pointer; font: inherit; }
+  button:hover { background: var(--btn-h); }
+  button.primary { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 700; }
+  button.danger { background: #3b171c; color: #fca5a5; border-color: #7f1d1d; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .PASS, .ready { background: #143620; color: var(--ok); }
+  .FAIL, .bad { background: #3b171c; color: var(--bad); }
+  .WARN, .starting { background: #3a2d10; color: var(--warn); }
+  .INFO { background: #1c283d; color: #93c5fd; }
+  .mono { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+  .toast { position: fixed; bottom: 16px; right: 16px; background: var(--panel); border: 1px solid var(--accent); padding: 10px 14px; border-radius: 8px; display: none; max-width: 440px; }
+  .muted { color: var(--muted); }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <div><span class="brand">colab-gpu</span> <span class="muted">· localhost control panel</span></div>
+  <nav class="tabs">
+    <button class="tab" data-tab="deploy">Deploy</button>
+    <button class="tab" data-tab="active">Active</button>
+    <button class="tab" data-tab="history">History &amp; Presets</button>
+    <button class="tab" data-tab="auth">Auth &amp; Config</button>
+  </nav>
+</header>
+<main>
+  <section id="tab-deploy" class="hidden">
+    <div class="card">
+      <h2>Deploy Model to Google Colab GPU</h2>
+      <div class="grid">
+        <label>Recipe
+          <select id="d-recipe"></select>
+        </label>
+        <label>GPU
+          <select id="d-gpu"></select>
+        </label>
+        <label>Model ID
+          <input id="d-model" type="text" placeholder="Qwen/Qwen4-35B-A3B-FP8" />
+        </label>
+        <label>Local Port (127.0.0.1)
+          <input id="d-port" type="number" value="8000" />
+        </label>
+        <label>Session Name (optional)
+          <input id="d-session" type="text" placeholder="auto" />
+        </label>
+        <label>Extra Args (space-separated)
+          <input id="d-extra" type="text" placeholder="--max-model-len 65536" />
+        </label>
+      </div>
+      <div class="row">
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input id="d-highmem" type="checkbox" checked /> High-RAM</label>
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input id="d-drive" type="checkbox" /> Google Drive HF cache</label>
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input id="d-nowait" type="checkbox" checked /> Return immediately (background load)</label>
+      </div>
+      <div class="row">
+        <button class="primary" id="btn-deploy">Deploy Now</button>
+        <button id="btn-dryrun">Preview Script (Dry-Run)</button>
+      </div>
+      <div id="deploy-out" class="mono hidden" style="margin-top:12px;"></div>
+    </div>
+    <div class="card">
+      <h2>Available GPUs &amp; Recipes</h2>
+      <div id="gpu-table"></div>
+    </div>
+  </section>
+
+  <section id="tab-active" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-top:0;">
+        <h2 style="margin:0;">Active Deployments (url · model · api_key)</h2>
+        <div>
+          <button id="btn-refresh-active">Refresh</button>
+          <button class="danger" id="btn-stop-all">Stop All (Save CU)</button>
+        </div>
+      </div>
+      <div id="active-list" style="margin-top:12px;"></div>
+    </div>
+    <div class="card">
+      <h2>Mutualist endpoints_file</h2>
+      <div id="mutualist-box" class="mono"></div>
+    </div>
+  </section>
+
+  <section id="tab-history" class="hidden">
+    <div class="card">
+      <h2>Saved Presets</h2>
+      <div id="presets-list"></div>
+    </div>
+    <div class="card">
+      <h2>Deployment History</h2>
+      <div id="history-list"></div>
+    </div>
+  </section>
+
+  <section id="tab-auth" class="hidden">
+    <div class="card">
+      <h2>Environment &amp; Auth Diagnostics</h2>
+      <div id="doctor-list"></div>
+      <div class="row">
+        <button class="primary" id="btn-install">Install / Update google-colab-cli</button>
+        <button id="btn-usage">Check CU Balance</button>
+      </div>
+      <div id="usage-out" class="mono hidden" style="margin-top:10px;"></div>
+    </div>
+    <div class="card">
+      <h2>Configuration (chmod 600)</h2>
+      <div class="grid">
+        <label>Default GPU
+          <select id="c-gpu"></select>
+        </label>
+        <label>API Key Mode
+          <select id="c-keymode">
+            <option value="fixed">fixed (stable across restarts)</option>
+            <option value="ephemeral">ephemeral (fresh per deploy)</option>
+          </select>
+        </label>
+        <label>Default Port
+          <input id="c-port" type="number" value="8000" />
+        </label>
+        <label>Mutualist endpoints_file (optional merge target)
+          <input id="c-mutualist" type="text" placeholder="/path/to/mutualist-endpoints.json" />
+        </label>
+        <label>HF_TOKEN (leave blank to keep current)
+          <input id="c-hf" type="password" placeholder="hf_..." />
+        </label>
+      </div>
+      <div class="row">
+        <button class="primary" id="btn-save-cfg">Save Config</button>
+        <button id="btn-rotate-key">Rotate Fixed API Key</button>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="toast" class="toast"></div>
+<script>
+const CSRF = "__CSRF_TOKEN__";
+const INITIAL_TAB = "__INITIAL_TAB__";
+let STATE = null;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => { el.style.display = "none"; }, 4200);
+}
+async function api(path, body) {
+  const opts = body !== undefined ? {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF },
+    body: JSON.stringify(body),
+  } : { method: "GET" };
+  const r = await fetch(path, opts);
+  const data = await r.json();
+  if (!r.ok || data.error) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+function setTab(t) {
+  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === t));
+  ["deploy","active","history","auth"].forEach(n => document.getElementById("tab-" + n).classList.toggle("hidden", n !== t));
+  location.hash = t;
+}
+document.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => setTab(b.dataset.tab)));
+
+function populateSelects() {
+  const rSel = document.getElementById("d-recipe");
+  rSel.innerHTML = STATE.recipes.map(r => `<option value="${esc(r.name)}">${esc(r.name)} — ${esc(r.title)}</option>`).join("");
+  const gOpts = STATE.gpus.map(g => `<option value="${esc(g.id)}">${esc(g.id)} · ${g.vram_gb}GB (${esc(g.cu_per_hr)} CU/h)</option>`).join("");
+  document.getElementById("d-gpu").innerHTML = gOpts;
+  document.getElementById("c-gpu").innerHTML = gOpts;
+  rSel.onchange = () => {
+    const r = STATE.recipes.find(x => x.name === rSel.value);
+    if (!r) return;
+    document.getElementById("d-model").value = r.default_model || "";
+    if (r.default_gpu) document.getElementById("d-gpu").value = r.default_gpu;
+    document.getElementById("d-highmem").checked = !!r.default_high_mem;
+  };
+  rSel.value = STATE.config.default_recipe || "qwen4-fp8";
+  rSel.onchange();
+  document.getElementById("d-port").value = STATE.config.default_port || 8000;
+  document.getElementById("d-drive").checked = !!STATE.config.drive_cache;
+  document.getElementById("gpu-table").innerHTML = `<table><thead><tr><th>GPU</th><th>VRAM</th><th>CU/h</th><th>Best For</th></tr></thead><tbody>` +
+    STATE.gpus.map(g => `<tr><td><b>${esc(g.id)}</b> · ${esc(g.name)}</td><td>${g.vram_gb} GB</td><td>${esc(g.cu_per_hr)}</td><td>${esc(g.best_for)}</td></tr>`).join("") +
+    `</tbody></table>`;
+}
+
+function renderActive() {
+  const el = document.getElementById("active-list");
+  if (!STATE.active.length) {
+    el.innerHTML = `<div class="muted">No active deployments. Use the Deploy tab or replay from History.</div>`;
+  } else {
+    el.innerHTML = STATE.active.map(s => `
+      <div class="card" style="background:var(--bg);margin-bottom:10px;">
+        <div class="row" style="justify-content:space-between;margin-top:0;">
+          <div><b>${esc(s.session)}</b> · <span class="badge ${s.http_ready ? 'ready' : 'starting'}">${s.http_ready ? 'READY' : esc(s.http_status)}</span> · ${esc(s.gpu)}</div>
+          <button class="danger" onclick="stopOne('${esc(s.session)}')">Stop</button>
+        </div>
+        <div class="mono" style="margin-top:8px;">URL     : ${esc(s.url)}
+Model   : ${esc(s.model)}
+API Key : ${esc(s.api_key_masked)}</div>
+        <div class="row">
+          <button onclick="copyField('${esc(s.session)}','url')">Copy URL</button>
+          <button onclick="copyField('${esc(s.session)}','model')">Copy Model</button>
+          <button onclick="copyField('${esc(s.session)}','api_key')">Copy API Key</button>
+        </div>
+      </div>`).join("");
+  }
+  document.getElementById("mutualist-box").textContent = "Path: " + STATE.mutualist_path + "\n" + JSON.stringify(STATE.mutualist_json, null, 2);
+}
+
+function renderHistory() {
+  const pEl = document.getElementById("presets-list");
+  const pKeys = Object.keys(STATE.presets || {});
+  pEl.innerHTML = !pKeys.length ? `<div class="muted">No saved presets yet.</div>` :
+    `<table><thead><tr><th>Preset</th><th>GPU</th><th>Recipe</th><th>Model</th><th>Actions</th></tr></thead><tbody>` +
+    pKeys.map(k => {
+      const p = STATE.presets[k];
+      return `<tr><td><b>${esc(k)}</b></td><td>${esc(p.gpu)}</td><td>${esc(p.recipe)}</td><td>${esc(p.model)}</td>
+        <td><button class="primary" onclick="runPreset('${esc(k)}')">Run</button> <button class="danger" onclick="rmPreset('${esc(k)}')">Delete</button></td></tr>`;
+    }).join("") + `</tbody></table>`;
+
+  const hEl = document.getElementById("history-list");
+  hEl.innerHTML = !STATE.history.length ? `<div class="muted">No deployment history yet.</div>` :
+    `<table><thead><tr><th>ID</th><th>Time</th><th>GPU</th><th>Recipe</th><th>Model</th><th>Actions</th></tr></thead><tbody>` +
+    STATE.history.map(h => `<tr><td>#${h.id}</td><td>${esc(h.ts)}</td><td>${esc(h.gpu)}</td><td>${esc(h.recipe)}</td><td>${esc(h.model)}</td>
+      <td><button onclick="replayId(${h.id})">Replay</button> <button onclick="savePresetFrom(${h.id})">Save Preset</button></td></tr>`).join("") + `</tbody></table>`;
+}
+
+function renderAuth() {
+  document.getElementById("doctor-list").innerHTML = `<table><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>` +
+    STATE.doctor.checks.map(c => `<tr><td>${esc(c.name)}</td><td><span class="badge ${esc(c.status)}">${esc(c.status)}</span></td><td>${esc(c.detail)}</td></tr>`).join("") + `</tbody></table>`;
+  document.getElementById("c-gpu").value = STATE.config.default_gpu || "G4";
+  document.getElementById("c-keymode").value = STATE.config.api_key_mode || "fixed";
+  document.getElementById("c-port").value = STATE.config.default_port || 8000;
+  document.getElementById("c-mutualist").value = STATE.config.mutualist_endpoints_file || "";
+}
+
+async function refresh(initSelects = false) {
+  STATE = await api("/api/state");
+  if (initSelects) populateSelects();
+  renderActive();
+  renderHistory();
+  renderAuth();
+}
+
+async function copyField(session, field) {
+  try {
+    const d = await api("/api/secret", { session });
+    await navigator.clipboard.writeText(d[field] || "");
+    toast("Copied " + field + " to clipboard");
+  } catch (e) { toast("Copy failed: " + e.message); }
+}
+async function stopOne(session) {
+  try { await api("/api/down", { session }); toast("Stopped " + session); await refresh(); }
+  catch (e) { toast("Error: " + e.message); }
+}
+async function replayId(id) {
+  try { await api("/api/replay", { id, no_wait: true }); toast("Replaying #" + id); setTab("active"); await refresh(); }
+  catch (e) { toast("Replay failed: " + e.message); }
+}
+async function savePresetFrom(id) {
+  const name = prompt("Preset name for history #" + id + ":");
+  if (!name) return;
+  try { await api("/api/preset/save", { name: name.trim(), from_id: id }); toast("Saved preset " + name); await refresh(); }
+  catch (e) { toast("Error: " + e.message); }
+}
+async function runPreset(name) {
+  try { await api("/api/preset/run", { name, no_wait: true }); toast("Launching preset " + name); setTab("active"); await refresh(); }
+  catch (e) { toast("Error: " + e.message); }
+}
+async function rmPreset(name) {
+  try { await api("/api/preset/rm", { name }); toast("Removed " + name); await refresh(); }
+  catch (e) { toast("Error: " + e.message); }
+}
+
+function gatherDeploy(dryRun) {
+  const extraRaw = document.getElementById("d-extra").value.trim();
+  return {
+    recipe: document.getElementById("d-recipe").value,
+    gpu: document.getElementById("d-gpu").value,
+    model: document.getElementById("d-model").value.trim(),
+    local_port: parseInt(document.getElementById("d-port").value, 10) || 8000,
+    session: document.getElementById("d-session").value.trim() || null,
+    high_mem: document.getElementById("d-highmem").checked,
+    drive_cache: document.getElementById("d-drive").checked,
+    no_wait: document.getElementById("d-nowait").checked,
+    extra_args: extraRaw ? extraRaw.split(/\\s+/) : [],
+    dry_run: dryRun,
+  };
+}
+document.getElementById("btn-deploy").onclick = async () => {
+  try {
+    const res = await api("/api/up", gatherDeploy(false));
+    toast("Started " + res.session + " -> " + res.url);
+    setTab("active");
+    await refresh();
+  } catch (e) { toast("Deploy failed: " + e.message); }
+};
+document.getElementById("btn-dryrun").onclick = async () => {
+  try {
+    const res = await api("/api/up", gatherDeploy(true));
+    const box = document.getElementById("deploy-out");
+    box.textContent = res.remote_script;
+    box.classList.remove("hidden");
+  } catch (e) { toast("Dry-run failed: " + e.message); }
+};
+document.getElementById("btn-refresh-active").onclick = () => refresh();
+document.getElementById("btn-stop-all").onclick = async () => {
+  try { await api("/api/down", { all: true }); toast("Stopped all deployments"); await refresh(); }
+  catch (e) { toast("Error: " + e.message); }
+};
+document.getElementById("btn-install").onclick = async () => {
+  try {
+    toast("Installing google-colab-cli…");
+    const r = await api("/api/install", {});
+    const box = document.getElementById("usage-out");
+    box.textContent = r.stdout || r.stderr || "Installed";
+    box.classList.remove("hidden");
+    toast("Installed google-colab-cli");
+    await refresh();
+  } catch (e) { toast("Install failed: " + e.message); }
+};
+document.getElementById("btn-usage").onclick = async () => {
+  try {
+    const r = await api("/api/usage");
+    const box = document.getElementById("usage-out");
+    box.textContent = r.stdout || r.stderr || "(empty)";
+    box.classList.remove("hidden");
+  } catch (e) { toast("Usage failed: " + e.message); }
+};
+document.getElementById("btn-save-cfg").onclick = async () => {
+  try {
+    await api("/api/config", {
+      default_gpu: document.getElementById("c-gpu").value,
+      api_key_mode: document.getElementById("c-keymode").value,
+      default_port: parseInt(document.getElementById("c-port").value, 10) || 8000,
+      mutualist_endpoints_file: document.getElementById("c-mutualist").value.trim(),
+      hf_token: document.getElementById("c-hf").value.trim() || undefined,
+    });
+    document.getElementById("c-hf").value = "";
+    toast("Configuration saved (chmod 600)");
+    await refresh();
+  } catch (e) { toast("Save failed: " + e.message); }
+};
+document.getElementById("btn-rotate-key").onclick = async () => {
+  try { const r = await api("/api/rotate-key", {}); toast("Key rotated: " + r.masked); await refresh(); }
+  catch (e) { toast("Error: " + e.message); }
+};
+
+const startTab = (location.hash || "").replace("#", "") || INITIAL_TAB;
+setTab(["deploy","active","history","auth"].includes(startTab) ? startTab : "deploy");
+refresh(true).catch(e => toast("Load error: " + e.message));
+</script>
+</body>
+</html>
+"""
+
+
+def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, int]):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def _valid_host(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            port = bound_port_ref["port"]
+            return host in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+        def _check_post_security(self) -> Optional[str]:
+            if not self._valid_host():
+                return "invalid Host header"
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            port = bound_port_ref["port"]
+            if origin and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+                return "invalid Origin header"
+            if (self.headers.get("X-CSRF-Token") or "") != csrf_token:
+                return "invalid CSRF token"
+            return None
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> Dict[str, Any]:
+            n = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(min(n, 262144)) if n > 0 else b"{}"
+            return json.loads(raw.decode("utf-8") or "{}")
+
+        def do_GET(self) -> None:
+            if not self._valid_host():
+                self._send_json(403, {"error": "forbidden host"})
+                return
+            path = urllib.parse.urlparse(self.path).path
+            if path in ("/", "/index.html"):
+                html = HTML_TEMPLATE.replace("__CSRF_TOKEN__", csrf_token).replace("__INITIAL_TAB__", initial_tab).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'")
+                self.end_headers()
+                self.wfile.write(html)
+                return
+            if path == "/api/state":
+                cfg = CLI.load_config()
+                masked_cfg = dict(cfg)
+                masked_cfg["api_key"] = CLI.mask_secret(str(cfg.get("api_key", "")))
+                masked_cfg["hf_token"] = CLI.mask_secret(str(cfg.get("hf_token", "")))
+                m_path = pathlib.Path(cfg.get("mutualist_endpoints_file") or CLI.default_mutualist_path()).expanduser()
+                m_json = CLI.load_json_file(m_path, {"endpoints": []})
+                # Redact api_key in initial state view (explicit Copy calls /api/secret)
+                redacted_eps = []
+                for ep in (m_json.get("endpoints") or []):
+                    if isinstance(ep, dict):
+                        c = dict(ep)
+                        if c.get("api_key"):
+                            c["api_key"] = CLI.mask_secret(str(c["api_key"]))
+                        redacted_eps.append(c)
+                self._send_json(200, {
+                    "version": CLI.VERSION,
+                    "config": masked_cfg,
+                    "recipes": CLI.list_recipes(),
+                    "gpus": CLI.GPUS,
+                    "active": CLI.collect_status(local_only=True)["active"],
+                    "history": list(reversed(CLI.read_history()[-30:])),
+                    "presets": CLI.load_presets(),
+                    "doctor": CLI.check_doctor(),
+                    "mutualist_path": str(m_path),
+                    "mutualist_json": {"endpoints": redacted_eps},
+                })
+                return
+            if path == "/api/usage":
+                cfg = CLI.load_config()
+                cb = CLI.resolve_colab_bin(cfg)
+                if not cb:
+                    self._send_json(200, {"ok": False, "stdout": "", "stderr": "colab CLI not installed"})
+                    return
+                r = CLI.run_cmd([cb, "usage"], check=False)
+                self._send_json(200, {"ok": r.returncode == 0, "stdout": r.stdout.strip(), "stderr": r.stderr.strip()})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            err = self._check_post_security()
+            if err:
+                self._send_json(403, {"error": err})
+                return
+            path = urllib.parse.urlparse(self.path).path
+            try:
+                body = self._read_json()
+                if path == "/api/up":
+                    res = CLI.deploy_up(
+                        recipe_name=body.get("recipe", "qwen4-fp8"),
+                        gpu=body.get("gpu"),
+                        model=body.get("model") or None,
+                        session_name=body.get("session") or None,
+                        local_port=body.get("local_port"),
+                        high_mem=body.get("high_mem"),
+                        drive_cache=body.get("drive_cache"),
+                        extra_args=body.get("extra_args") or [],
+                        wait_ready=not bool(body.get("no_wait", True)),
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    safe = dict(res)
+                    if "api_key" in safe:
+                        safe["api_key"] = CLI.mask_secret(str(safe["api_key"]))
+                    self._send_json(200, safe)
+                    return
+                if path == "/api/down":
+                    res = CLI.deploy_down(session_name=body.get("session"), stop_all=bool(body.get("all", False)))
+                    self._send_json(200, res)
+                    return
+                if path == "/api/replay":
+                    item = CLI.resolve_history_entry(str(body.get("id", "last")))
+                    res = CLI.deploy_up(
+                        recipe_name=item["recipe"],
+                        gpu=item.get("gpu"),
+                        tpu=item.get("tpu"),
+                        model=item.get("model"),
+                        served_name=item.get("served_model"),
+                        session_name=item.get("session"),
+                        local_port=item.get("local_port"),
+                        remote_port=item.get("remote_port"),
+                        high_mem=item.get("high_mem"),
+                        drive_cache=item.get("drive_cache"),
+                        extra_args=item.get("extra_args") or [],
+                        custom_cmd=item.get("custom_cmd", ""),
+                        wait_ready=not bool(body.get("no_wait", True)),
+                    )
+                    res["api_key"] = CLI.mask_secret(str(res.get("api_key", "")))
+                    self._send_json(200, res)
+                    return
+                if path == "/api/preset/save":
+                    name = str(body.get("name", "")).strip()
+                    if not name:
+                        raise ValueError("preset name is required")
+                    src = CLI.resolve_history_entry(str(body.get("from_id", "last")))
+                    presets = CLI.load_presets()
+                    presets[name] = {k: src.get(k) for k in ("recipe", "gpu", "tpu", "model", "served_model", "local_port", "remote_port", "high_mem", "drive_cache", "extra_args", "custom_cmd")}
+                    presets[name]["saved_at"] = CLI.now_iso()
+                    CLI.save_presets(presets)
+                    self._send_json(200, {"ok": True, "name": name})
+                    return
+                if path == "/api/preset/run":
+                    name = str(body.get("name", "")).strip()
+                    presets = CLI.load_presets()
+                    if name not in presets:
+                        raise ValueError(f"preset '{name}' not found")
+                    p = presets[name]
+                    res = CLI.deploy_up(
+                        recipe_name=p["recipe"],
+                        gpu=p.get("gpu"),
+                        tpu=p.get("tpu"),
+                        model=p.get("model"),
+                        served_name=p.get("served_model"),
+                        session_name=CLI.sanitize_session_name(name),
+                        local_port=p.get("local_port"),
+                        remote_port=p.get("remote_port"),
+                        high_mem=p.get("high_mem"),
+                        drive_cache=p.get("drive_cache"),
+                        extra_args=p.get("extra_args") or [],
+                        custom_cmd=p.get("custom_cmd", ""),
+                        preset_name=name,
+                        wait_ready=not bool(body.get("no_wait", True)),
+                    )
+                    res["api_key"] = CLI.mask_secret(str(res.get("api_key", "")))
+                    self._send_json(200, res)
+                    return
+                if path == "/api/preset/rm":
+                    name = str(body.get("name", "")).strip()
+                    presets = CLI.load_presets()
+                    presets.pop(name, None)
+                    CLI.save_presets(presets)
+                    self._send_json(200, {"ok": True})
+                    return
+                if path == "/api/secret":
+                    rec = CLI.get_session_state(body.get("session"))
+                    if not rec:
+                        raise ValueError("session not found")
+                    self._send_json(200, {
+                        "url": rec["url"],
+                        "model": rec.get("served_model") or rec.get("model"),
+                        "api_key": rec.get("api_key", ""),
+                    })
+                    return
+                if path == "/api/config":
+                    cfg = CLI.load_config()
+                    if body.get("default_gpu") in CLI.VALID_GPUS:
+                        cfg["default_gpu"] = body["default_gpu"]
+                    if body.get("api_key_mode") in ("fixed", "ephemeral"):
+                        cfg["api_key_mode"] = body["api_key_mode"]
+                    if body.get("default_port"):
+                        cfg["default_port"] = int(body["default_port"])
+                    if "mutualist_endpoints_file" in body:
+                        cfg["mutualist_endpoints_file"] = str(body["mutualist_endpoints_file"] or "").strip()
+                    if body.get("hf_token"):
+                        cfg["hf_token"] = str(body["hf_token"]).strip()
+                    CLI.save_config(cfg)
+                    CLI.sync_mutualist(cfg)
+                    self._send_json(200, {"ok": True})
+                    return
+                if path == "/api/install":
+                    r = CLI.run_cmd(["bash", str(CLI.INSTALL_SCRIPT)], check=False)
+                    if r.returncode != 0:
+                        raise RuntimeError((r.stderr or r.stdout or "install failed").strip())
+                    self._send_json(200, {"ok": True, "stdout": r.stdout.strip(), "stderr": r.stderr.strip()})
+                    return
+                if path == "/api/rotate-key":
+                    cfg = CLI.load_config()
+                    cfg["api_key"] = CLI.generate_api_key()
+                    CLI.save_config(cfg)
+                    self._send_json(200, {"ok": True, "masked": CLI.mask_secret(cfg["api_key"])})
+                    return
+                self._send_json(404, {"error": "not found"})
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+
+    return Handler
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="colab-gpu-web", description="Offline 127.0.0.1 control panel for colab-gpu")
+    ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--tab", default="deploy", choices=VALID_TABS)
+    ap.add_argument("--no-open", action="store_true")
+    args = ap.parse_args(argv)
+
+    csrf = secrets.token_hex(16)
+    bound_ref = {"port": 0}
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(csrf, args.tab, bound_ref))
+    port = srv.server_address[1]
+    bound_ref["port"] = port
+    url = f"http://127.0.0.1:{port}/#{args.tab}"
+
+    if is_headless_or_ssh():
+        user = getpass.getuser()
+        host = socket.gethostname()
+        print(f"ssh -L {port}:127.0.0.1:{port} {user}@{host}", flush=True)
+        print(url, flush=True)
+    else:
+        print(url, flush=True)
+        if not args.no_open:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,19 @@
+{
+  "name": "sglang",
+  "title": "Generic SGLang (OpenAI API)",
+  "description": "Serve any Hugging Face LLM via SGLang (RadixAttention prefix caching) with an OpenAI-compatible /v1 API.",
+  "backend": "sglang",
+  "default_model": "Qwen/Qwen4-35B-A3B-FP8",
+  "recommended_gpus": ["G4", "H100", "A100"],
+  "default_gpu": "G4",
+  "default_high_mem": true,
+  "remote_port": 8000,
+  "api_path": "/v1",
+  "health_path": "/v1/models",
+  "min_vram_gb": 48,
+  "packages": ["sglang[all]", "huggingface-hub"],
+  "extra_args": [
+    "--trust-remote-code"
+  ],
+  "notes": "Strong alternative to vLLM for long multi-turn agent prefix caching."
+}
