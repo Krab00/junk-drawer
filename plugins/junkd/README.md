@@ -100,7 +100,7 @@ The following matrix records the CLI behavior exercised by the repository suites
 | Manual handoff | `$junkd:handoff` saves durable Markdown; `$junkd:handon <id>` loads it in a user-opened fresh thread | `tests/hosts.sh`, `tests/smoke.sh` |
 | Context and terse hooks | Trusted `UserPromptSubmit`; context lookup uses the active thread, and lets the prompt through if usage is unavailable | `tests/ctx.sh`, `tests/smoke.sh` |
 | Interactive checkpoint | Explicitly armed, enabled root thread requests checkpoint at prompt threshold (300k default) or reminds at `PreCompact`; user opens the fresh thread | `tests/ahandoff-codex.sh` |
-| Explicit-task factory | `codex exec --json` records the thread ID; `codex exec resume <SESSION_ID>` continues the same thread; fresh rotation requires a saved checkpoint | `tests/codex-factory.py` |
+| Codex factory | Starts fresh Astra orchestration, checks the active thread context and rotates through a durable checkpoint; verifies the canonical task store before declaring DRAINED | `tests/codex-factory.py` |
 | Settings and EGM | Separate Codex settings and model ladder; automatic drafting defaults off | `tests/hosts.sh`, `tests/task-draft.sh` |
 | Doctor | Read-only working-directory inventory of listed hooks and trust; unavailable inventory reported as unknown | `tests/doctor.sh`, `tests/ahandoff-codex-native.py` |
 | Delegation guard | Trusted `UserPromptSubmit` activates an opted-in root orch turn; `PreToolUse` matches `apply_patch` and `Bash`; common direct commands only | `tests/orch.sh`, `tests/orch-codex-native.py` |
@@ -113,7 +113,7 @@ The plugin hook file declares `UserPromptSubmit`, `PreCompact` and `PreToolUse` 
 
 Shared orch task files, worktrees, role prompts and helpers work across hosts. Codex-specific settings use `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json` via `junkd-cfg --codex`; terse and context-limit flags retain their separate helper files, and the native footer uses `CODEX_HOME/config.toml`. The other hosts' settings stores do not control Codex; UI-only schema options have no corresponding Codex pane. `$junkd:junkd set egm_enabled=true` enables automatic EGM drafting before criteria freeze (default false). Explicit `$junkd:task-draft <id>` works in either state. Codex requires `EGM_ROOT` pointing to the folder containing `skills/egm-draft/SKILL.md`; it does not discover EGM through the Claude plugin inventory. Its model ladder lives at `CODEX_HOME/junk-drawer/egm/models.json`, with `JUNKD_EGM_MODELS=1` and `JUNKD_EGM_ANSWERS=auto` environment overrides.
 
-With `handoff_enabled=true` (the default), for interactive checkpoint requests use `$junkd:ahandoff arm`, `disarm` or `status` in the project. Save a requested checkpoint with `$junkd:handoff checkpoint` and use its `ah-` id with `$junkd:handon <id>` once in a fresh thread in that project. Continue a selected task with `$junkd:orch <id>`. The default checkpoint threshold is 300k tokens, designed for a 1M context window. It remains the configured token count on smaller windows, without automatic clamping; normal Codex compaction can occur earlier and trigger the checkpoint reminder. The factory is scoped to an explicitly selected task: invoke the installed ahandoff helper `bin/ahandoff-ctl --repo <project> codex {start,status,pause,resume} --task <id>`. A fresh replacement requires `resume --task <id> --fresh <checkpoint-id>`. Approval failures require interactive handling before retry; the adapter honors Codex approval and sandbox configuration. No automatic quota sleep or reset is implemented for Codex.
+With `handoff_enabled=true` (the default), for interactive checkpoint requests use `$junkd:ahandoff arm`, `disarm` or `interactive status` in the project. Save a requested checkpoint with `$junkd:handoff checkpoint` and use its `ah-` id with `$junkd:handon <id>` once in a fresh thread in that project. Continue a selected task with `$junkd:orch <id>`. The default checkpoint threshold is 300k tokens, designed for a 1M context window. It remains the configured token count on smaller windows, without automatic clamping; normal Codex compaction can occur earlier and trigger the checkpoint reminder. Start the backlog factory explicitly with `$junkd:ahandoff start [--base <branch>]` or the installed ahandoff helper `bin/ahandoff-ctl --repo <project> start [--base <branch>]` in Codex. Bare `$junkd:ahandoff` or the helper without arguments shows status. Use `status`, `pause`, `resume`, or `answer "<text>"` after a completed worker reports BACKLOG: WAITING. The explicit `codex <action>` helper prefix is available from external shells. It runs fresh Astra orchestrators with `$junkd:orch all` and rotates automatically at the configured threshold after preserving a durable checkpoint. DRAINED requires a successful worker report and verified canonical task state. To operate on one explicit task append `--task <id>`; a fresh replacement uses `resume --task <id> --fresh <checkpoint-id>`. Approval failures require interactive handling before retry; the adapter honors Codex approval and sandbox configuration. No automatic quota sleep or reset is implemented for Codex.
 
 The delegation guard defaults off. `$junkd:junkd set orch_guard=always` enables the guard on explicit `$orch` or `$junkd:orch` turns, until an ordinary user prompt or `orch_guard=off`.
 
@@ -443,7 +443,7 @@ controlled via `bin/ahandoff-ctl` or the `/junkd:ahandoff` interactive arrow-key
   live `Factory 24/7 Live Telemetry`, one-click Pause/Resume/Stop, pending question replies, and SSH tunnel fallback.
 
 Pair unattended 24/7 Factory runs with interactive upfront `/junkd:task-draft` — see
-[Workflow: draft upfront, then run the 24/7 Factory](#workflow-draft-upfront-then-run-the-247-factory). On Codex CLI, use the interactive checkpoint and explicit-task factory paths in [Codex CLI parity](#codex-cli-01740-parity). Kimi Code and OpenCode support manual `handoff`/`handon`.
+[Workflow: draft upfront, then run the 24/7 Factory](#workflow-draft-upfront-then-run-the-247-factory). On Codex CLI, use the interactive checkpoint and factory controls in [Codex CLI parity](#codex-cli-01740-parity). Kimi Code and OpenCode support manual `handoff`/`handon`.
 
 Loop: every `checkEvery` tool calls the hook reads context usage. Past `threshold` it denies every tool
 except the handoff itself and tells the model to call the `junkd:handoff` skill and write one. When that
@@ -626,7 +626,7 @@ shortcut over those rows, nothing more.
 |---|---|---|---|
 | Claude Code | yes | yes | yes (hooks module auto-handoff loop) |
 | Antigravity CLI (`agy`) | yes | yes | yes (`/junkd:ahandoff`: detached `ahandoff-run`/`ahandoff-ctl` 24/7 factory + `junkd-web` Tab 2) |
-| Codex CLI | `$junkd:handoff` | `$junkd:handon <id>` | trusted checkpoint requests; explicit-task factory resume |
+| Codex CLI | `$junkd:handoff` | `$junkd:handon <id>` | trusted checkpoint requests; explicit factory controls |
 | Kimi Code | `/skill:handoff` | `/skill:handon <id>` | no (manual) |
 | OpenCode | `/handoff` (wrapper) or the skill | `/handon <id>` (wrapper) or the skill | no (manual) |
 

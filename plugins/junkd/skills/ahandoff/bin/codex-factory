@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run or control one explicitly selected Codex factory task."""
+"""Run or control Codex backlog orchestration and explicit factory tasks."""
 import argparse
 import fcntl
 import hashlib
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -16,29 +17,365 @@ import time
 import uuid
 
 
+def resume_arguments(report):
+    """Accept only the documented orch all continuation command and settled flags."""
+    _, marker, command = report.partition("; resume: ")
+    if not marker:
+        raise ValueError("REMAINING report lacks an orch resume command")
+    tokens = shlex.split(command)
+    if tokens[:2] not in (["$junkd:orch", "all"], ["/junkd:orch", "all"]):
+        raise ValueError("invalid orch all resume command")
+    args = tokens[2:]
+    stages = {"test-audit", "ui", "e2e", "test-plan", "security", "direction", "pr-monitor"}
+    values = {}
+    merge_flags = {"--auto-merge", "--no-auto-merge"}
+    iterator = iter(args)
+    for flag in iterator:
+        if flag in values or flag not in {"--base", "--skip", "--with", *merge_flags}:
+            raise ValueError("invalid orch resume flag")
+        value = True if flag in merge_flags else next(iterator, None)
+        if flag == "--base":
+            if not value or subprocess.run(
+                ["git", "check-ref-format", "refs/heads/" + value], capture_output=True
+            ).returncode or value.startswith("-"):
+                raise ValueError("invalid orch resume base")
+        elif flag in ("--skip", "--with"):
+            allowed = stages | ({"none"} if flag == "--skip" else set())
+            if not value or not set(value.split(",")) <= allowed or ("none" in value.split(",") and value != "none"):
+                raise ValueError("invalid orch resume stages")
+        values[flag] = value
+    if "--base" not in values or len(merge_flags & values.keys()) > 1:
+        raise ValueError("invalid orch continuation flags")
+    if (set(values.get("--skip", "").split(",")) & set(values.get("--with", "").split(","))) - {""}:
+        raise ValueError("conflicting orch resume stages")
+    return args
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["start", "resume", "pause", "status"])
-    parser.add_argument("--task", required=True)
+    parser.add_argument("command", choices=["start", "resume", "pause", "status", "answer"])
+    parser.add_argument("answer", nargs="?")
+    parser.add_argument("--task", default="all")
+    parser.add_argument("--base")
     parser.add_argument("--fresh", metavar="CHECKPOINT")
     parser.add_argument("--foreground", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
+    if args.command == "answer":
+        if not args.answer or not args.answer.strip():
+            parser.error("answer requires non-empty operator text")
+        if args.base:
+            parser.error("answer uses the recorded factory base")
+    elif args.answer is not None:
+        parser.error("operator text is supported only by answer")
     task = args.task
+    backlog = task == "all"
     if not re.fullmatch(r"[A-Za-z0-9_-]+", task):
         parser.error("invalid task id")
     if args.fresh and args.command != "resume":
         parser.error("--fresh requires resume")
     os.umask(0o077)
-    project = Path.cwd()
+    skills = Path(__file__).resolve().parents[2]
+    orch_state = skills / "orch/bin/orch-state"
+    interactive_project = Path.cwd().resolve()
+    project = Path(subprocess.check_output([orch_state, "root"], text=True).strip()).resolve()
+    explicit_orch_checkout = project if (project.name == "orch" or project.name.startswith("orch-")) and project.parent.name == ".worktrees" else None
+    if explicit_orch_checkout:
+        project = project.parent.parent
+    os.chdir(project)
     data = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "junk-drawer"
     directory = data / "factory" / hashlib.sha256(os.fsencode(project)).hexdigest() / task
     directory.mkdir(parents=True, exist_ok=True)
     state_file = directory / "state.json"
     events = directory / "worker.jsonl"
     pause = directory / "pause"
+    rotate = directory / "rotate"
+
+    def launch_store():
+        config = project / ".orch/config.md"
+        if not config.is_file():
+            config = project / ".claude/orch.config.md"
+        tasks_dir = Path(subprocess.check_output([orch_state, "tasks-dir"], cwd=project, text=True).strip())
+        return config, tasks_dir
+
+    def launch_store_changed(branch):
+        config, tasks_dir = launch_store()
+        tracked = subprocess.check_output(["git", "ls-files", "--", str(config), str(tasks_dir)],
+                                          cwd=project, text=True)
+        if not tracked.strip():
+            return False
+        ancestor = subprocess.run(["git", "merge-base", "HEAD", branch], cwd=project,
+                                  capture_output=True, text=True)
+        if ancestor.returncode:
+            return True
+        # A child made from the current launch revision can hold newer task
+        # progress. Changes committed to the launch branch since the fork are
+        # different work and must not be hidden by an older child status.
+        changed = subprocess.run(["git", "diff", "--quiet", ancestor.stdout.strip(), "--",
+                                  str(config), str(tasks_dir)], cwd=project)
+        untracked = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "--",
+                                            str(config), str(tasks_dir)], cwd=project, text=True)
+        return bool(changed.returncode or untracked.strip())
+
+    def isolate_checkout():
+        # Do not reuse or modify an unrelated prior run's bookkeeping. A fresh
+        # worktree of HEAD is faithful only if the launch task store is committed.
+        config, tasks_dir = launch_store()
+        tracked = subprocess.run(["git", "ls-files", "--error-unmatch", "--", str(config),
+                                  *(str(p) for p in tasks_dir.glob("*.md") if not p.name.startswith("_"))],
+                                 cwd=project, capture_output=True)
+        changes = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all",
+                                           "--", str(config), str(tasks_dir)], cwd=project, text=True)
+        if tracked.returncode or changes.strip():
+            raise ValueError("stale orch/run checkout; commit the launch task store before starting a new factory")
+        suffix = uuid.uuid4().hex[:12]
+        checkout = project / ".worktrees" / ("orch-" + suffix)
+        branch = "orch/run-" + suffix
+        subprocess.run(["git", "worktree", "add", "-b", branch, str(checkout), "HEAD"],
+                       cwd=project, check=True, stdout=subprocess.DEVNULL)
+        state.update(factory_checkout=str(checkout), factory_branch=branch)
+        save()
+        return canonical()
+
+    def canonical():
+        checkout = Path(state.get("factory_checkout") or explicit_orch_checkout or project / ".worktrees/orch")
+        expected_checkout = checkout
+        expected_branch = state.get("factory_branch") or ("orch/run" + checkout.name[len("orch"):])
+        if checkout.is_dir():
+            project_git = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=project,
+                                         text=True, capture_output=True)
+            if project_git.returncode == 0:
+                checkout_git = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=checkout,
+                                              text=True, capture_output=True)
+                branch = subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=checkout,
+                                        text=True, capture_output=True)
+                if (checkout_git.returncode or
+                        (checkout / checkout_git.stdout.strip()).resolve() != (project / project_git.stdout.strip()).resolve()
+                        or branch.stdout.strip() != expected_branch):
+                    raise ValueError("invalid orchestration worktree or branch")
+        else:
+            checkout = project
+        root = Path(subprocess.check_output([orch_state, "root"], cwd=checkout, text=True).strip()).resolve()
+        pinned = state.get("canonical_checkout")
+        if (pinned == str(expected_checkout) or state.get("factory_checkout")) and root != expected_checkout:
+            raise ValueError("canonical orchestration checkout disappeared")
+        tasks_dir = Path(subprocess.check_output([orch_state, "tasks-dir"], cwd=checkout, text=True).strip())
+        if not tasks_dir.is_dir():
+            raise ValueError("canonical tasks directory unavailable")
+        if checkout != project and root == project:
+            # orch-state deliberately falls back to the main checkout for repos
+            # whose local task store is gitignored. A tracked store must exist
+            # in the actual orchestration worktree.
+            config = project / ".orch/config.md"
+            if not config.is_file():
+                config = project / ".claude/orch.config.md"
+            tracked = subprocess.run(["git", "ls-files", "--", str(config), str(tasks_dir)],
+                                     cwd=project, capture_output=True, text=True)
+            if tracked.returncode or tracked.stdout.strip():
+                if backlog and args.command == "start" and not pinned and not explicit_orch_checkout and not state.get("factory_checkout"):
+                    return isolate_checkout()
+                raise ValueError("orchestration worktree has no canonical task store")
+        listing = subprocess.check_output([orch_state, "list"], cwd=checkout, text=True)
+        rows = dict(line.split()[:2] for line in listing.splitlines()[1:])
+        if root == expected_checkout and pinned != str(root) and not explicit_orch_checkout:
+            # A standard orch/run worktree may belong to an older run. Its store
+            # must cover the launch checkout's unfinished task IDs.
+            launch_listing = subprocess.check_output([orch_state, "list"], cwd=project, text=True)
+            launch_rows = dict(line.split()[:2] for line in launch_listing.splitlines()[1:])
+            missing = {task_id for task_id, status in launch_rows.items() if status != "done"} - rows.keys()
+            changed = (not pinned and not state.get("factory_checkout")
+                       and project_git.returncode == 0 and launch_store_changed(expected_branch))
+            if missing or changed:
+                if backlog and args.command == "start" and not pinned and not state.get("factory_checkout"):
+                    return isolate_checkout()
+                raise ValueError("stale orchestration checkout; launch task records differ"
+                                 + (": " + ", ".join(sorted(missing)) if missing else ""))
+        if root == expected_checkout and explicit_orch_checkout:
+            state.update(factory_checkout=str(root), factory_branch=expected_branch)
+        state["canonical_checkout"] = str(root)
+        if not backlog:
+            if task not in rows:
+                raise ValueError("task file unavailable")
+            rows = {task: rows[task]}
+        if any(status not in ("todo", "in_progress", "done", "blocked") for status in rows.values()):
+            raise ValueError("invalid canonical task status")
+        missing = set(state.get("unresolved_tasks", [])) - rows.keys()
+        if missing:
+            raise ValueError("unfinished canonical tasks disappeared: " + ", ".join(sorted(missing)))
+        state["unresolved_tasks"] = sorted(task_id for task_id, status in rows.items() if status != "done")
+        return rows
+
+    def orchestrate():
+        args = state.get("resume_args")
+        if args is None:
+            base = state.get("base")
+            args = ["--base", base] if base else []
+        command = "$junkd:orch " + shlex.join([task, *args])
+        checkout = state.get("canonical_checkout", str(project))
+        instructions = (f"Run {command} from {checkout}. Reuse the existing orchestration checkout if one exists. "
+                        "Read current canonical task state and existing worktrees before dispatching work. "
+                        "Continue unfinished work; never rerun completed tasks. Preserve the authoritative "
+                        "task store until the factory verifies the final report.")
+        if state.get("factory_checkout"):
+            instructions += (f" Use the designated orchestration checkout {state['factory_checkout']} "
+                             f"on branch {state['factory_branch']} throughout bookkeeping instead of "
+                             "the default .worktrees/orch and orch/run. Leave that checkout in place.")
+        return instructions
+
+    def terminate(worker):
+        # Codex shell tools may own process groups separate from the exec leader.
+        # Collect its descendants before the leader exits and they are reparented.
+        listing = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True)
+        parents = {int(pid): int(parent) for pid, parent in
+                   (line.split() for line in listing.splitlines())}
+        descendants = {worker.pid}
+        while True:
+            children = {pid for pid, parent in parents.items() if parent in descendants}
+            if children <= descendants:
+                break
+            descendants.update(children)
+        descendants.discard(worker.pid)
+
+        def send(sig):
+            try:
+                os.killpg(worker.pid, sig)
+            except ProcessLookupError:
+                pass
+            for pid in descendants:
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+
+        send(signal.SIGTERM)
+        try:
+            worker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        send(signal.SIGKILL)
+        worker.wait()
+
+    def launch(cmd, instructions, output, errors, exit_file, *, checkpointing=False):
+        monitor = os.fork()
+        if monitor:
+            return monitor
+        # The monitor inherits the factory lock and owns cancellation even if the
+        # supervisor is killed. The CLI and its descendants never inherit it.
+        os.setsid()
+        with open(os.devnull, "rb") as detached_input:
+            os.dup2(detached_input.fileno(), 0)
+        os.dup2(errors.fileno(), 1)
+        os.dup2(errors.fileno(), 2)
+        try:
+            with subprocess.Popen(cmd, stdin=instructions, stdout=output, stderr=errors,
+                                  start_new_session=True, cwd=state.get("worker_cwd", str(project)),
+                                  env={**os.environ, "JUNK_DRAWER_RUNTIME": "codex",
+                                       "JUNKD_FACTORY_WORKER": "1"}) as worker:
+                checkpoint_deadline = time.monotonic() + 120
+                while worker.poll() is None:
+                    if (pause.exists() or (not checkpointing and rotate.exists())
+                            or (checkpointing and time.monotonic() >= checkpoint_deadline)):
+                        terminate(worker)
+                        break
+                    time.sleep(0.1)
+                code = worker.wait()
+            exit_file.write_text(str(code))
+        except (OSError, subprocess.SubprocessError) as exc:
+            exit_file.write_text(str(exc))
+        finally:
+            os._exit(0)
+
+    def checkpoint_summary(thread):
+        # The interrupted thread still has its prior conversation. Ask for a
+        # bounded, read-only summary without dispatching any more implementation.
+        summary_events = directory / (thread + ".checkpoint.jsonl")
+        summary_exit = directory / (thread + ".checkpoint.exit")
+        summary_exit.unlink(missing_ok=True)
+        with summary_events.open("wb") as output, summary_events.with_suffix(".stderr").open("wb") as errors, tempfile.TemporaryFile() as instructions:
+            instructions.write(
+                b"Context rotation: stop orchestration. Report a concrete Markdown handoff only, "
+                b"including active task IDs, task worktrees and branches, completed work, tests "
+                b"and verification evidence, fix rounds, PR progress, pending approval/questions, "
+                b"prior decisions, and exact next steps. Do not start workers or change files.")
+            instructions.seek(0)
+            monitor = launch(["codex", "exec", "--model", "gpt-6.2-astra", "resume", thread,
+                              "--json", "-"], instructions, output, errors, summary_exit,
+                             checkpointing=True)
+            try:
+                os.waitpid(monitor, 0)
+            except KeyboardInterrupt:
+                pause.touch()
+                os.waitpid(monitor, 0)
+        identity = completed = False
+        message = ""
+        if summary_exit.read_text() == "0":
+            for line in summary_events.read_text().splitlines():
+                event = json.loads(line)
+                if event["type"] == "thread.started":
+                    identity = event["thread_id"] == thread
+                elif event["type"] == "item.completed" and event["item"]["type"] == "agent_message":
+                    message = event["item"]["text"]
+                elif event["type"] == "turn.completed":
+                    completed = True
+                elif event["type"] == "turn.failed":
+                    raise ValueError("checkpoint-only turn reported failure")
+        if identity and completed and message.strip():
+            return message
+        raise ValueError("checkpoint-only turn failed; inspect " + str(summary_events))
+
+    def checkpoint():
+        try:
+            thread = state["thread_id"]
+            worktrees = subprocess.run(["git", "worktree", "list", "--porcelain"], text=True,
+                                       capture_output=True).stdout
+            markdown = (f"# Factory context rotation\n\n{orchestrate()}\n\n"
+                        f"Source Codex thread: {thread} (inspect its session transcript for prior decisions and evidence).\n"
+                        f"Canonical task states after stopping the worker: {json.dumps(canonical())}\n"
+                        f"Canonical checkout: {state['canonical_checkout']}\n"
+                        f"Prior worker events: {directory / (thread + '.jsonl')}\n"
+                        f"Existing worktrees and branches:\n{worktrees}\n"
+                        "Inspect in-progress branches, PRs and review evidence before restarting a task. "
+                        "Continue with the command above.")
+            if events.exists():
+                # Preserve the worker's evidence and messages before replacing worker.jsonl.
+                (directory / (thread + ".jsonl")).write_bytes(events.read_bytes())
+            markdown += "\n\n## Prior thread handoff\n\n" + checkpoint_summary(thread)
+            state["checkpoint"] = subprocess.check_output(
+                [Path(__file__).resolve().with_name("codex-handoff"), "save"],
+                input=markdown, text=True, env={**os.environ, "CODEX_THREAD_ID": thread}).strip()
+            state["source"] = thread
+            state["handoff_count"] = state.get("handoff_count", 0) + 1
+            save()
+            return markdown
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            state.update(phase="PAUSED" if pause.exists() else "FAILED", error=str(exc))
+            save()
+            raise
+
+    def sample():
+        used = subprocess.run([skills / "ctx-tokens/bin/ctx-tokens", "--codex", "--raw"],
+                              env={**os.environ, "CODEX_THREAD_ID": state["thread_id"]},
+                              capture_output=True, text=True)
+        if used.returncode == 0 and used.stdout.strip().isdigit():
+            state["used_tokens"] = int(used.stdout)
+            save()
+            if state["used_tokens"] >= state["threshold"]:
+                rotate.touch()
+
 
     def read():
         return json.loads(state_file.read_text()) if state_file.exists() else {"task": task, "phase": "IDLE"}
+
+    def print_status(state):
+        thread = os.environ.get("CODEX_THREAD_ID")
+        view = dict(state)
+        armed = None
+        if thread:
+            result = subprocess.run([Path(__file__).resolve().with_name("codex-handoff"), "status"],
+                                    cwd=interactive_project, capture_output=True, text=True)
+            if result.returncode == 0:
+                armed = result.stdout.strip() == "armed"
+        view["interactive"] = {"thread_id": thread, "project": str(interactive_project), "armed": armed}
+        print(json.dumps(view))
 
     def save():
         tmp = state_file.with_suffix(".tmp")
@@ -62,6 +399,12 @@ def main():
         elif event["type"] == "turn.completed":
             state["completed"] = True
             state.pop("transient_error", None)
+        elif event["type"] == "item.completed" and event.get("item", {}).get("type") == "agent_message":
+            message = event["item"].get("text", "")
+            last_line = message.rstrip().splitlines()[-1] if message.strip() else ""
+            match = re.match(r"^BACKLOG: (DRAINED|WAITING|BLOCKED|REMAINING)\b", last_line)
+            state["worker_outcome"] = match.group(1) if match else None
+            state["worker_report"] = last_line if match else None
         elif event["type"] in ("error", "turn.failed"):
             error = event.get("message") or event.get("error") or "Codex worker failed"
             if isinstance(error, dict):
@@ -92,11 +435,33 @@ def main():
             state["phase"] = "PAUSED"
         elif not code:
             state["phase"] = "INTERRUPTED"
+        elif rotate.exists() and code != "0" and state.get("started") and not state.get("error"):
+            state["phase"] = "ROTATING"
         elif code == "0" and state.get("started") and state.get("completed") and not state.get("error"):
-            state["phase"] = "DONE"
+            try:
+                current = canonical()
+                if state.get("worker_outcome") == "WAITING":
+                    state["phase"] = "WAITING_HUMAN"
+                elif (all(status == "done" for status in current.values())
+                    and (not backlog or state.get("worker_outcome") == "DRAINED")):
+                    state["phase"] = "DRAINED" if backlog else "DONE"
+                elif ((any(status == "blocked" for status in current.values())
+                       and all(status in ("done", "blocked") for status in current.values()))
+                      or state.get("worker_outcome") == "BLOCKED"):
+                    state["phase"] = "BLOCKED"
+                elif backlog and current != state.get("before") and state.get("worker_outcome") != "DRAINED":
+                    if state.get("worker_outcome") == "REMAINING":
+                        state["resume_args"] = resume_arguments(state["worker_report"])
+                    state["phase"] = "CONTINUING"
+                else:
+                    state["phase"] = "WAITING_HUMAN"
+                    if state.get("worker_outcome") == "DRAINED":
+                        state["error"] = "worker reported DRAINED but canonical tasks remain unfinished"
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                state.update(phase="FAILED", error=str(exc))
         else:
-            state["phase"] = "WAITING_HUMAN"
             state.setdefault("error", state.get("transient_error") or f"worker exited {code}; inspect {directory / 'worker.stderr'}")
+            state["phase"] = "WAITING_HUMAN" if not backlog or "approval" in state["error"].lower() else "FAILED"
         state.pop("transient_error", None)
         save()
 
@@ -108,7 +473,7 @@ def main():
                 pause.touch()
                 return
             if args.command == "status":
-                print(json.dumps(read()))
+                print_status(read())
                 return
             sys.exit("worker active")
         state = read()
@@ -119,101 +484,144 @@ def main():
                     consume(stream)
             finish()
         if args.command == "status":
-            print(json.dumps(state))
+            print_status(state)
             return
         if args.command == "pause":
             return
+        if backlog and args.command == "start" and state["phase"] == "DRAINED":
+            # A new explicit run owns a fresh thread and selects today's queue.
+            state = {"task": task, "phase": "IDLE", "source": state.get("thread_id")}
         thread = state.get("thread_id")
+        if args.base:
+            if (args.command == "resume" or state.get("base")) and args.base != state.get("base"):
+                sys.exit("factory base differs from recorded base")
+            state["base"] = args.base
+        if backlog:
+            config = json.loads(subprocess.check_output(
+                [skills / "junkd/bin/junkd-cfg", "--data-dir", data, "list", "--json"], text=True))
+            threshold = config["handoff_threshold"]
+            state["threshold"] = threshold * (10000 if threshold <= 100 else 1000)
         if args.command == "start":
-            if thread or state["phase"] not in ("IDLE", "WAITING_HUMAN", "PAUSED", "INTERRUPTED"):
+            if thread or state["phase"] not in ("IDLE", "WAITING_HUMAN", "PAUSED", "INTERRUPTED", "FAILED"):
                 sys.exit("task already started")
-            spec = project / ".orch" / "tasks" / (task + ".md")
-            if not spec.is_file():
-                sys.exit("task file unavailable")
-            prompt = f"Work on the explicitly selected task {task}. Read {spec.relative_to(project)}."
+            try:
+                canonical()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                state.update(phase="FAILED", error=str(exc))
+                save()
+                raise
+            if backlog:
+                prompt = orchestrate()
+            else:
+                tasks_dir = Path(subprocess.check_output([orch_state, "tasks-dir"], cwd=state["canonical_checkout"], text=True).strip())
+                spec = tasks_dir / (task + ".md")
+                prompt = f"Work on the explicitly selected task {task}. Read {spec.relative_to(project)}. " + orchestrate()
+        elif args.command == "answer":
+            if (not thread or state["phase"] != "WAITING_HUMAN" or state.get("worker_outcome") != "WAITING"
+                    or not state.get("started") or not state.get("completed") or state.get("error")):
+                sys.exit("answer requires a completed worker turn reporting BACKLOG: WAITING")
+            state.pop("checkpoint", None)
+            state.pop("source", None)
+            prompt = (orchestrate() + "\n\nThe operator supplied the following answer to your recorded "
+                      "question. If waiting on a task-draft question file, record the answer on its A: line "
+                      "before continuing. Follow normal approval and sandbox requirements. "
+                      "Operator answer:\n" + args.answer)
         else:
             if not thread:
                 sys.exit("no recorded worker id; inspect worker.jsonl before retrying")
-            if args.fresh:
+            if backlog and rotate.exists() and state.get("started") and not state.get("checkpoint"):
+                pause.unlink(missing_ok=True)
+                checkpoint()
+            selected_checkpoint = args.fresh or (state.get("checkpoint") if backlog else None)
+            if selected_checkpoint:
                 with sqlite3.connect(f"{(data / 'codex-handoff.sqlite3').as_uri()}?mode=ro", uri=True) as db:
                     row = db.execute("SELECT markdown FROM checkpoint WHERE id=? AND project=? AND source=?",
-                                     (args.fresh, str(project), thread)).fetchone()
+                                     (selected_checkpoint, str(project), thread)).fetchone()
                 if not row:
                     sys.exit("checkpoint does not belong to this task's current thread")
-                prompt = f"Continue task {task} from this checkpoint:\n\n" + row[0]
-                state["checkpoint"] = args.fresh
+                prompt = orchestrate() + "\n\n" + row[0]
+                state["checkpoint"] = selected_checkpoint
                 state["source"] = thread
                 thread = None
                 # Keep the committed association until the replacement announces its ID.
             else:
                 state.pop("checkpoint", None)
                 state.pop("source", None)
-                if state["phase"] == "DONE":
+                if state["phase"] in ("DONE", "DRAINED"):
                     sys.exit("task turn already completed")
-                prompt = f"Continue task {task} from your recorded progress. Check existing work first."
-        cmd = ["codex", "exec"]
-        if thread:
-            cmd += ["resume", thread]
-        cmd += ["--json", "-"]
-        with events.open("wb") as output, (directory / "worker.stderr").open("wb") as errors, tempfile.TemporaryFile() as instructions:
-            instructions.write(prompt.encode())
-            instructions.seek(0)
-            pause.unlink(missing_ok=True)
-            result.unlink(missing_ok=True)
-            state.update(phase="RUNNING", expected=thread, started=False, completed=False)
-            state.pop("error", None)
-            state.pop("transient_error", None)
-            save()
-            if not args.foreground:
-                if os.fork():
-                    return
-                os.setsid()
-                with open(os.devnull, "rb") as detached_input:
-                    os.dup2(detached_input.fileno(), 0)
-                os.dup2(errors.fileno(), 1)
-                os.dup2(errors.fileno(), 2)
-            monitor = os.fork()
-            if monitor == 0:
-                # The monitor owns the child and watches pause even after supervisor loss.
-                # Codex and its descendants never inherit the control lock.
-                os.setsid()
-                with open(os.devnull, "rb") as detached_input:
-                    os.dup2(detached_input.fileno(), 0)
-                os.dup2(errors.fileno(), 1)
-                os.dup2(errors.fileno(), 2)
-                try:
-                    with subprocess.Popen(cmd, stdin=instructions, stdout=output, stderr=errors,
-                                          start_new_session=True) as worker:
-                        while worker.poll() is None:
-                            if pause.exists():
-                                os.killpg(worker.pid, signal.SIGTERM)
-                                try:
-                                    worker.wait(timeout=5)
-                                except subprocess.TimeoutExpired:
-                                    os.killpg(worker.pid, signal.SIGKILL)
-                                break
+                prompt = orchestrate()
+                if backlog:
+                    state["source"] = thread
+                    thread = None
+        pause.unlink(missing_ok=True)
+        while True:
+            if pause.exists():
+                state["phase"] = "PAUSED"
+                save()
+                return
+            cmd = ["codex", "exec"]
+            if backlog:
+                cmd += ["--model", "gpt-6.2-astra"]
+            if thread:
+                cmd += ["resume", thread]
+            cmd += ["--json", "-"]
+            try:
+                before = canonical()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                state.update(phase="FAILED", error=str(exc))
+                save()
+                raise
+            with events.open("wb") as output, (directory / "worker.stderr").open("wb") as errors, tempfile.TemporaryFile() as instructions:
+                instructions.write(prompt.encode())
+                instructions.seek(0)
+                rotate.unlink(missing_ok=True)
+                result.unlink(missing_ok=True)
+                state.update(phase="RUNNING", expected=thread, started=False, completed=False,
+                             before=before, used_tokens=0, worker_cwd=state.get("factory_checkout", str(project)))
+                state.pop("error", None)
+                state.pop("worker_outcome", None)
+                state.pop("worker_report", None)
+                state.pop("transient_error", None)
+                save()
+                if not args.foreground:
+                    if os.fork():
+                        return
+                    os.setsid()
+                    args.foreground = True
+                    with open(os.devnull, "rb") as detached_input:
+                        os.dup2(detached_input.fileno(), 0)
+                    os.dup2(errors.fileno(), 1)
+                    os.dup2(errors.fileno(), 2)
+                monitor = launch(cmd, instructions, output, errors, result)
+                with events.open("rb") as stream:
+                    try:
+                        next_sample = 0
+                        while not os.waitpid(monitor, os.WNOHANG)[0]:
+                            consume(stream)
+                            if (backlog and state.get("started") and not state.get("completed")
+                                    and not rotate.exists() and time.monotonic() >= next_sample):
+                                sample()
+                                next_sample = time.monotonic() + 1
                             time.sleep(0.1)
-                        code = worker.wait()
-                    result.write_text(str(code))
-                except OSError as exc:
-                    result.write_text(str(exc))
-                finally:
-                    os._exit(0)
-            with events.open("rb") as stream:
-                try:
-                    while not os.waitpid(monitor, os.WNOHANG)[0]:
-                        consume(stream)
-                        time.sleep(0.1)
-                except KeyboardInterrupt:
-                    pause.touch()
-                    os.waitpid(monitor, 0)
-                consume(stream)
-            finish()
-            return int(state["phase"] == "WAITING_HUMAN")
+                    except KeyboardInterrupt:
+                        pause.touch()
+                        os.waitpid(monitor, 0)
+                    consume(stream)
+                finish()
+                if state["phase"] == "ROTATING":
+                    prompt = checkpoint()
+                    thread = None
+                    continue
+                if state["phase"] == "CONTINUING":
+                    prompt = orchestrate()
+                    thread = None
+                    state["source"] = state["thread_id"]
+                    continue
+                return int(state["phase"] in ("WAITING_HUMAN", "FAILED"))
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, sqlite3.Error) as exc:
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))

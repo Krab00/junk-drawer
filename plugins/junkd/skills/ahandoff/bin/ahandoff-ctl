@@ -871,6 +871,9 @@ def extract_global_repo(argv: List[str]) -> Tuple[str, List[str]]:
     idx = 0
     while idx < len(argv):
         tok = argv[idx]
+        if tok == "--":
+            rest.extend(argv[idx:])
+            break
         if tok == "--repo":
             if idx + 1 >= len(argv):
                 die("--repo requires a directory path", 2)
@@ -886,13 +889,69 @@ def extract_global_repo(argv: List[str]) -> Tuple[str, List[str]]:
     return repo, rest
 
 
+
+def is_codex_session() -> bool:
+    # Launching a factory requires an explicit Codex runtime or live thread.
+    # The shared host-lib also accepts profile/config paths, which are too
+    # ambiguous for choosing an autonomous factory in an ordinary shell.
+    runtime = os.environ.get("JUNK_DRAWER_RUNTIME")
+    if runtime:
+        return runtime == "codex"
+    if pathlib.Path(__file__).resolve().parents[1].name == "junkd:ahandoff":
+        return False
+    # Another active harness can inherit the outer Codex thread's environment.
+    other = ("CLAUDECODE", "KIMI_PLUGIN_ROOT", "OPENCODE", "OPENCODE_PID",
+             "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_LS_ADDRESS",
+             "PLUGIN_DATA", "AHANDOFF_AGY_BIN")
+    if any(os.environ.get(name) for name in other):
+        return False
+    return bool(os.environ.get("CODEX_THREAD_ID"))
+
+
+def codex_action(repo_arg: str, args: List[str]) -> int:
+    if repo_arg:
+        try:
+            os.chdir(repo_arg)
+        except OSError as exc:
+            print(f"ahandoff-ctl: {exc}", file=sys.stderr)
+            return 1
+    if args[:2] == ["factory", "status"]:
+        args = args[1:]
+    subcmd = args[0] if args else "status"
+    sub_argv = args[1:]
+    if subcmd in ("-h", "--help", "help"):
+        print_help()
+        return 0
+    bin_dir = pathlib.Path(__file__).resolve().parent
+    if subcmd in ("arm", "disarm", "interactive"):
+        interactive = sub_argv if subcmd == "interactive" else args
+        if not interactive:
+            interactive = ["status"]
+        if interactive not in (["arm"], ["disarm"], ["status"]):
+            die("expected interactive arm, disarm, or status", 2)
+        helper = bin_dir / "codex-handoff"
+        os.execv(helper, [str(helper), *interactive])
+    if subcmd in ("stop", "off"):
+        subcmd = "pause"
+    if subcmd not in ("start", "status", "pause", "resume", "answer"):
+        die(f"unknown Codex action {subcmd!r}; use start, status, pause, resume, answer, arm or disarm", 2)
+    if subcmd == "status":
+        sub_argv = [arg for arg in sub_argv if arg != "--json"]
+    helper = bin_dir / "codex-factory"
+    os.execv(helper, [str(helper), subcmd, *sub_argv])
+
+
 def print_help() -> None:
     sys.stdout.write(
         """Usage: ahandoff-ctl [--repo <dir>] <subcommand> [options]
 
 Subcommands:
-  codex {start,status,pause,resume} --task <id>       Control an explicitly selected Codex task
-  start [prompt] [--threshold <val>] [--foreground]   Start detached 24/7 factory supervisor
+  start [--base <branch>] [--task <id>] [--foreground]  Start Codex Astra factory in a Codex session
+  status | pause | resume | answer "<text>"          Control the detected harness factory
+  arm | disarm | interactive status                  Control Codex interactive checkpoint requests
+  codex <action>                                     Explicit Codex action from another shell
+  start [prompt] [--threshold <val>] [--foreground]   Start Antigravity 24/7 factory supervisor
+  (no arguments)                                     Show status; start is required to launch
   status [--json] [--session <id>]                    Show factory state and interactive arming
   arm [--session <id>]                               Arm an interactive Antigravity session
   disarm [--session <id>]                            Disarm an interactive Antigravity session
@@ -923,17 +982,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if subcmd == "codex":
-        if repo_arg:
-            try:
-                os.chdir(repo_arg)
-            except OSError as exc:
-                print(f"ahandoff-ctl: {exc}", file=sys.stderr)
-                return 1
-        adapter = pathlib.Path(__file__).resolve().with_name("codex-factory")
-        os.execv(adapter, [str(adapter), *sub_argv])
+        return codex_action(repo_arg, sub_argv)
 
     if subcmd == "web":
         return cmd_web(sub_argv, repo_arg)
+
+    # An explicit Antigravity session ID keeps existing cockpit controls scoped
+    # to that session, even inside another host's terminal.
+    explicit_agy = subcmd in ("status", "arm", "disarm") and any(
+        arg == "--session" or arg.startswith("--session=") for arg in sub_argv)
+    if is_codex_session() and not explicit_agy:
+        return codex_action(repo_arg, [subcmd, *sub_argv])
 
     try:
         if subcmd in ("arm", "disarm"):

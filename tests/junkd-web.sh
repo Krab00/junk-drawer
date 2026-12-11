@@ -584,6 +584,11 @@ srv_pid=""
 jq -e '.ok == true and (.tools.skills | length == 18) and (.tools.agents_catalog | length == 11)' <<<"$inst_api_tools" >/dev/null ||
     fail "installed junkd-web /api/tools unexpected: $inst_api_tools"
 
+# The installed Antigravity controller remains scoped to that harness when
+# the parent environment exposes a Codex identity.
+"${noh[@]}" CODEX_THREAD_ID="$root_sid" "$inst_ctl" --repo "$repo" status --json | jq -e 'has("supervisor_alive")' >/dev/null ||
+    fail "installed Antigravity ahandoff-ctl misrouted an ambient Codex identity"
+
 # Installed ahandoff-ctl web resolves skills/junkd:junkd/bin/junkd-web
 "${noh[@]}" "$inst_ctl" --repo "$repo" web --dump-html | rg -qF 'var INITIAL_TAB = "handoff";' ||
     fail "installed ahandoff-ctl web failed to locate skills/junkd:junkd/bin/junkd-web"

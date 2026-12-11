@@ -647,7 +647,7 @@ done <<'ROWS'
 | Manual handoff | `$junkd:handoff` saves durable Markdown; `$junkd:handon <id>` loads it in a user-opened fresh thread | `tests/hosts.sh`, `tests/smoke.sh` |
 | Context and terse hooks | Trusted `UserPromptSubmit`; context lookup uses the active thread, and lets the prompt through if usage is unavailable | `tests/ctx.sh`, `tests/smoke.sh` |
 | Interactive checkpoint | Explicitly armed, enabled root thread requests checkpoint at prompt threshold (300k default) or reminds at `PreCompact`; user opens the fresh thread | `tests/ahandoff-codex.sh` |
-| Explicit-task factory | `codex exec --json` records the thread ID; `codex exec resume <SESSION_ID>` continues the same thread; fresh rotation requires a saved checkpoint | `tests/codex-factory.py` |
+| Codex factory | Starts fresh Astra orchestration, checks the active thread context and rotates through a durable checkpoint; verifies the canonical task store before declaring DRAINED | `tests/codex-factory.py` |
 | Settings and EGM | Separate Codex settings and model ladder; automatic drafting defaults off | `tests/hosts.sh`, `tests/task-draft.sh` |
 | Doctor | Read-only working-directory inventory of listed hooks and trust; unavailable inventory reported as unknown | `tests/doctor.sh`, `tests/ahandoff-codex-native.py` |
 | Delegation guard | Trusted `UserPromptSubmit` activates an opted-in root orch turn; `PreToolUse` matches `apply_patch` and `Bash`; common direct commands only | `tests/orch.sh`, `tests/orch-codex-native.py` |
