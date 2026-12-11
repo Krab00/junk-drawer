@@ -892,10 +892,10 @@ def deploy_up(
             new_argv += ["--gpu", resolved_gpu]
         if resolved_high_mem:
             new_argv.append("--high-mem")
-        r_new = run_cmd(new_argv, check=False, timeout=90, env=colab_env(force_file_token=True))
+        r_new = run_cmd(new_argv, check=False, timeout=55, env=colab_env(force_file_token=True))
         if r_new.returncode != 0 and resolved_high_mem and resolved_gpu in ("H100", "G4", "A100"):
             retry_argv = [a for a in new_argv if a != "--high-mem"]
-            r_retry = run_cmd(retry_argv, check=False, timeout=90, env=colab_env(force_file_token=True))
+            r_retry = run_cmd(retry_argv, check=False, timeout=55, env=colab_env(force_file_token=True))
             if r_retry.returncode == 0:
                 r_new = r_retry
                 resolved_high_mem = False
@@ -903,6 +903,8 @@ def deploy_up(
                 r_new = r_retry
         if r_new.returncode != 0:
             raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout)
+            if r_new.returncode == 124 or "503" in raw_err or "service unavailable" in raw_err.lower() or "timed out" in raw_err.lower():
+                raise RuntimeError(f"Google Colab has no free {resolved_gpu or resolved_tpu} capacity right now (503 / timeout). Try another GPU (e.g. H100, A100, or L4) and press [d].")
             if "authorization code" in raw_err.lower() or "visit this url" in raw_err.lower() or "eof when reading a line" in raw_err.lower():
                 raise RuntimeError("Not logged in to Google Colab yet — open [4:auth] and press [l] to login.")
             raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {raw_err}")
