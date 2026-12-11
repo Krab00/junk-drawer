@@ -287,3 +287,83 @@ test('AC6 / AC7: Retry-After > 3s stops sleeping and returns retryAfterS', async
     expect('error' in r && r.retryAfterS).toBe(Number(s))
   }
 })
+
+test('AC1 + AC2: stream_options.include_usage is sent with stream: true and cached/reasoning tokens are parsed', async () => {
+  const f = fakeDeps()
+  const sse = [
+    'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}\n',
+    'data: {"usage":{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,"prompt_tokens_details":{"cached_tokens":64},"completion_tokens_details":{"reasoning_tokens":18}}}\n',
+    'data: [DONE]\n',
+  ].join('')
+  f.deps.fetchStream = (url, init) => {
+    f.requests.push({ url, init })
+    return {
+      async *[Symbol.asyncIterator]() { yield sse },
+      result: Promise.resolve({ status: 200, ok: true, headers: {}, text: '' }),
+    }
+  }
+  const r = await requestCompletion(CFG, BODY, f.deps)
+  expect(JSON.parse(f.requests[0]!.init.body!).stream_options).toEqual({ include_usage: true })
+  expect('message' in r && r.usage).toEqual({
+    prompt_tokens: 100,
+    completion_tokens: 30,
+    total_tokens: 130,
+    cached_tokens: 64,
+    reasoning_tokens: 18,
+  })
+})
+
+test('AC2 (D8): stream closing without finish_reason and without [DONE] returns error (never done)', async () => {
+  const f = fakeDeps()
+  f.deps.fetchStream = (url, init) => {
+    f.requests.push({ url, init })
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield 'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n'
+      },
+      result: Promise.resolve({ status: 200, ok: true, headers: {}, text: '' }),
+    }
+  }
+  const r = await requestCompletion(CFG, BODY, f.deps)
+  expect('error' in r).toBe(true)
+  expect('message' in r).toBe(false)
+  expect(f.requests).toHaveLength(1)
+})
+
+test('AC2 (D9): mid-stream throw after first byte does NOT retry; pre-first-byte throw retries once', async () => {
+  // After first byte -> NO retry
+  const f = fakeDeps()
+  f.deps.fetchStream = (url, init) => {
+    f.requests.push({ url, init })
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield 'data: {"choices":[{"index":0,"delta":{"content":"first"}}]}\n'
+        throw new Error('socket cut mid-stream')
+      },
+      result: Promise.resolve({ status: 200, ok: true, headers: {}, text: '' }),
+    }
+  }
+  const r1 = await requestCompletion(CFG, BODY, f.deps)
+  expect(f.requests).toHaveLength(1)
+  expect(f.sleeps).toEqual([])
+  expect('error' in r1 && r1.error).toContain('socket cut mid-stream')
+
+  // Before first byte -> retries once and succeeds
+  const g = fakeDeps()
+  let attempt = 0
+  g.deps.fetchStream = (url, init) => {
+    g.requests.push({ url, init })
+    attempt++
+    return {
+      async *[Symbol.asyncIterator]() {
+        if (attempt === 1) throw new Error('ECONNRESET before byte')
+        yield 'data: {"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":"stop"}]}\ndata: [DONE]\n'
+      },
+      result: Promise.resolve({ status: 200, ok: true, headers: {}, text: '' }),
+    }
+  }
+  const r2 = await requestCompletion(CFG, BODY, g.deps)
+  expect(g.requests).toHaveLength(2)
+  expect(g.sleeps).toEqual([1000])
+  expect('message' in r2 && r2.message.content).toBe('recovered')
+})

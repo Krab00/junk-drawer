@@ -141,6 +141,14 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const normDir = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p)
 const shellQuote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'"
 
+export function wrapBashCommand(rawCmd: string, cwd: string, sessionCwd: string): { command: string; checkCommand: string } {
+  if (normDir(cwd) === normDir(sessionCwd)) {
+    return { command: rawCmd, checkCommand: rawCmd }
+  }
+  const end = rawCmd.includes('\n') || rawCmd.includes('#') ? '\n)' : ')'
+  return { command: '(cd ' + shellQuote(normDir(cwd)) + ' && ' + rawCmd + end, checkCommand: rawCmd }
+}
+
 const normalizePosix = (p: string): string => {
   if (!p.startsWith('/')) return p
   const parts: string[] = []
@@ -268,7 +276,7 @@ async function invokeHostTool(
   name: string,
   input: Record<string, unknown>,
   deps: Deps,
-  opts?: { outsideWriteRoot?: boolean; conversationId?: string },
+  opts?: { outsideWriteRoot?: boolean; conversationId?: string; checkCommand?: string },
 ): Promise<{ text: string; ok: boolean }> {
   if (deps.execHostTool) return await deps.execHostTool(name, input, opts)
   const text = await deps.callHostTool!(name, input)
@@ -353,13 +361,14 @@ async function runHost(
       resolved.path = normDir(cwd)
     }
   }
+  let checkCommand: string | undefined
   if (name === 'Bash') {
     if (typeof resolved.timeout === 'number') {
       resolved.timeout = Math.min(resolved.timeout, SHELL_MAX_TIMEOUT_S * 1000)
     }
-    if (normDir(cwd) !== normDir(deps.sessionCwd)) {
-      resolved.command = 'cd ' + shellQuote(normDir(cwd)) + ' && ' + (resolved.command as string)
-    }
+    const wrapped = wrapBashCommand(resolved.command as string, cwd, deps.sessionCwd)
+    resolved.command = wrapped.command
+    checkCommand = wrapped.checkCommand
   }
 
   if (name === 'Read') {
@@ -391,7 +400,10 @@ async function runHost(
     return r.text
   }
 
-  const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId })
+  const r = await invokeHostTool(name, resolved, deps, {
+    conversationId: ctx?.conversationId,
+    ...(checkCommand !== undefined ? { checkCommand } : {}),
+  })
   return r.text
 }
 

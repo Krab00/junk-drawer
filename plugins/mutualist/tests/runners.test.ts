@@ -1,29 +1,37 @@
 import { expect, test } from 'claude-code/testing'
-import { buildRunnerArgv, parseRunnerOutput, runCliRunner } from '../core/runners'
+import { buildRunnerArgv, parseRunnerOutput, runCliRunner, validateRunnerArgs } from '../core/runners'
 import type { Endpoint } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
 const OC_EP: Endpoint = { name: 'oc', baseUrl: '', apiKey: 'secret-oc-key', model: 'openai/gpt-4o', runner: 'opencode' }
 const PI_EP: Endpoint = { name: 'pi', baseUrl: '', apiKey: 'secret-pi-key', model: 'sonnet', runner: 'pi' }
 
-test('AC3: buildRunnerArgv builds exact argv for opencode and pi in write and read_only modes', () => {
+test('AC4 (D17): buildRunnerArgv passes -- before prompt for pi and places mode flags AFTER ep.args', () => {
   expect(buildRunnerArgv('opencode', OC_EP, { prompt: '-hello', cwd: '/proj', model: 'm1', mode: 'write' })).toEqual([
     'opencode', 'run', '--format', 'json', '--dir', '/proj', '-m', 'm1', '--auto', '--', '-hello',
   ])
   expect(buildRunnerArgv('opencode', { ...OC_EP, command: '/bin/oc', args: ['--variant', 'high'] }, {
     prompt: 'check', cwd: '/proj', model: 'm1', mode: 'read_only', sessionId: 'ses_1',
   })).toEqual([
-    '/bin/oc', 'run', '--format', 'json', '--dir', '/proj', '-m', 'm1', '-s', 'ses_1', '--agent', 'plan', '--variant', 'high', '--', 'check',
+    '/bin/oc', 'run', '--format', 'json', '--dir', '/proj', '-m', 'm1', '-s', 'ses_1', '--variant', 'high', '--agent', 'plan', '--', 'check',
   ])
 
-  expect(buildRunnerArgv('pi', PI_EP, { prompt: 'do work', cwd: '/proj', model: 'sonnet', mode: 'write' })).toEqual([
-    'pi', '-p', '--mode', 'json', '--model', 'sonnet', 'do work',
+  expect(buildRunnerArgv('pi', PI_EP, { prompt: '--help', cwd: '/proj', model: 'sonnet', mode: 'write' })).toEqual([
+    'pi', '-p', '--mode', 'json', '--model', 'sonnet', '--', '--help',
   ])
   expect(buildRunnerArgv('pi', { ...PI_EP, command: '/bin/pi', args: ['--no-color'] }, {
     prompt: 'inspect', cwd: '/proj', model: 'sonnet', mode: 'read_only', sessionId: 'pi_ses_2',
   })).toEqual([
-    '/bin/pi', '-p', '--mode', 'json', '--model', 'sonnet', '--session', 'pi_ses_2', '--tools', 'read,grep,find,ls', '--no-color', 'inspect',
+    '/bin/pi', '-p', '--mode', 'json', '--model', 'sonnet', '--session', 'pi_ses_2', '--no-color', '--tools', 'read,grep,find,ls', '--', 'inspect',
   ])
+})
+
+test('AC4 (D17): validateRunnerArgs rejects conflicting mode flags in ep.args when mode is read_only', () => {
+  for (const flag of ['--auto', '--agent', '--agent=build', '--tools', '--tools=bash', '--dangerously-skip-permissions']) {
+    expect(validateRunnerArgs('opencode', { ...OC_EP, args: [flag] }, 'read_only')).toBeDefined()
+    expect(validateRunnerArgs('pi', { ...PI_EP, args: [flag] }, 'read_only')).toBeDefined()
+  }
+  expect(validateRunnerArgs('opencode', { ...OC_EP, args: ['--variant', 'high'] }, 'read_only')).toBeUndefined()
 })
 
 test('AC3: parseRunnerOutput handles opencode NDJSON, pi NDJSON, plain JSON, and non-JSON stdout', () => {
@@ -66,8 +74,13 @@ test('AC3: parseRunnerOutput handles opencode NDJSON, pi NDJSON, plain JSON, and
   })
 })
 
-test('AC3: runCliRunner invokes execArgv without bash -c, handles non-zero exit / abort, and redacts keys', async () => {
+test('AC4: runCliRunner gates via checkRunnerPermission, distinguishes pre-spawn vs post-start errors, and rejects truncated/empty stdout', async () => {
   const f = fakeDeps()
+  const permChecks: { runner: string; argv: string[]; mode: string }[] = []
+  f.deps.checkRunnerPermission = async (runner, argv, opts) => {
+    permChecks.push({ runner, argv, mode: opts.mode })
+    return { allowed: true }
+  }
   const calls: { argv: string[]; cwd: string; timeoutMs: number }[] = []
   f.deps.execArgv = async (argv, opts) => {
     calls.push({ argv, ...opts })
@@ -77,26 +90,52 @@ test('AC3: runCliRunner invokes execArgv without bash -c, handles non-zero exit 
       stderr: '',
     }
   }
-  const ok = await runCliRunner('opencode', OC_EP, { prompt: 'hi', cwd: '/proj', model: OC_EP.model, mode: 'read_only' }, f.deps, ['extra-key-123'])
+  const ok = await runCliRunner('opencode', OC_EP, { prompt: 'hi', cwd: '/proj', model: OC_EP.model, mode: 'read_only', conversationId: 'c1' }, f.deps, ['extra-key-123'])
+  expect(permChecks).toHaveLength(1)
   expect('text' in ok).toBe(true)
   if ('text' in ok) {
     expect(ok.sessionId).toBe('s1')
     expect(ok.text).toBe('leaked [redacted] and [redacted]')
   }
-  expect(calls[0]!.argv).toEqual(['opencode', 'run', '--format', 'json', '--dir', '/proj', '-m', 'openai/gpt-4o', '--agent', 'plan', '--', 'hi'])
-  expect(calls[0]!.cwd).toBe('/proj')
 
-  // non-zero exit scrubs secrets from stderr/stdout
+  // Permission denial blocks spawn completely
+  f.deps.checkRunnerPermission = async () => ({ allowed: false, reason: 'denied by policy' })
+  let ranWhenDenied = false
+  f.deps.execArgv = async () => { ranWhenDenied = true; return { exitCode: 0, stdout: 'ok', stderr: '' } }
+  const denied = await runCliRunner('opencode', OC_EP, { prompt: 'hi', cwd: '/proj', model: OC_EP.model, mode: 'write', conversationId: 'c1' }, f.deps, [])
+  expect(ranWhenDenied).toBe(false)
+  expect('error' in denied && denied.spawned).toBe(false)
+  expect('error' in denied && denied.error).toContain('denied by policy')
+
+  // Truncated stdout -> error with spawned: true
+  f.deps.checkRunnerPermission = async () => ({ allowed: true })
+  f.deps.execArgv = async () => ({ exitCode: 0, stdout: 'partial...', stderr: '', stdoutTruncated: true })
+  const trunc = await runCliRunner('opencode', OC_EP, { prompt: 'hi', cwd: '/proj', model: OC_EP.model, mode: 'write' }, f.deps, [])
+  expect('error' in trunc && trunc.spawned).toBe(true)
+  expect('error' in trunc && trunc.error).toContain('truncated')
+
+  // Empty stdout -> error with spawned: true
+  f.deps.execArgv = async () => ({ exitCode: 0, stdout: '   \n', stderr: '' })
+  const empty = await runCliRunner('pi', PI_EP, { prompt: 'hi', cwd: '/proj', model: PI_EP.model, mode: 'write' }, f.deps, [])
+  expect('error' in empty && empty.spawned).toBe(true)
+  expect('error' in empty && empty.error).toContain('empty')
+
+  // Pre-spawn ENOENT error -> spawned: false
+  f.deps.execArgv = async () => ({ exitCode: -1, stdout: '', stderr: 'spawn opencode ENOENT', spawnError: true })
+  const enoent = await runCliRunner('opencode', OC_EP, { prompt: 'hi', cwd: '/proj', model: OC_EP.model, mode: 'write' }, f.deps, [])
+  expect('error' in enoent && enoent.spawned).toBe(false)
+
+  // Non-zero exit scrubs secrets and sets spawned: true
   f.deps.execArgv = async () => ({ exitCode: 2, stdout: '', stderr: 'auth error: ' + OC_EP.apiKey })
   const fail = await runCliRunner('opencode', OC_EP, { prompt: 'hi', cwd: '/proj', model: OC_EP.model, mode: 'write' }, f.deps, [])
-  expect('error' in fail).toBe(true)
+  expect('error' in fail && fail.spawned).toBe(true)
   if ('error' in fail) {
     expect(fail.error).toContain('exited with code 2')
     expect(fail.error).not.toContain(OC_EP.apiKey)
     expect(fail.error).toContain('[redacted]')
   }
 
-  // aborted signal sends no process call
+  // Aborted signal sends no process call
   f.abort()
   let ranAfterAbort = false
   f.deps.execArgv = async () => { ranAfterAbort = true; return { exitCode: 0, stdout: '', stderr: '' } }

@@ -1,5 +1,5 @@
 import { DEFAULT_ENDPOINT, MAX_DESCRIPTION_CHARS, RUNNER_KINDS } from './contract'
-import type { Deps, Endpoint, RunnerKind, Settings } from './contract'
+import type { AssistantMessage, Deps, Endpoint, Message, RunnerKind, Settings } from './contract'
 
 export function isRunnerKind(v: unknown): v is RunnerKind {
   return typeof v === 'string' && (RUNNER_KINDS as readonly string[]).includes(v)
@@ -11,6 +11,15 @@ export function effectiveRunner(ep: Pick<Endpoint, 'runner'>): RunnerKind {
 
 export function validateBaseUrl(url: string): boolean {
   return /^https?:\/\/[^/\s]+/.test(url) && !/\s/.test(url)
+}
+
+export function endpointHost(baseUrl: string): string | undefined {
+  if (!baseUrl) return undefined
+  try {
+    return new URL(baseUrl).host || undefined
+  } catch {
+    return undefined
+  }
 }
 
 export interface PluginContext {
@@ -31,6 +40,12 @@ export async function loadEndpoints(
   if (settings.baseUrl !== '' && !validateBaseUrl(settings.baseUrl)) {
     return { deny: 'default: base_url must start with http:// or https://' }
   }
+  if (settings.contextTokens !== undefined && (typeof settings.contextTokens !== 'number' || !Number.isFinite(settings.contextTokens) || settings.contextTokens < 0)) {
+    return { deny: 'default: context_tokens must be a non-negative number' }
+  }
+  if (settings.compactAtPct !== undefined && (typeof settings.compactAtPct !== 'number' || !Number.isFinite(settings.compactAtPct) || settings.compactAtPct <= 0 || settings.compactAtPct > 100)) {
+    return { deny: 'default: compact_at_pct must be a number between 1 and 100' }
+  }
   const defaultRunner = settings.runner ?? 'builtin'
   const list: Endpoint[] = []
   const hasDefault = defaultRunner === 'builtin'
@@ -46,6 +61,8 @@ export async function loadEndpoints(
     if (settings.runner !== undefined) def.runner = settings.runner
     if (settings.command !== undefined) def.command = settings.command
     if (settings.args !== undefined) def.args = settings.args
+    if (settings.contextTokens !== undefined && settings.contextTokens > 0) def.contextTokens = settings.contextTokens
+    if (settings.compactAtPct !== undefined) def.compactAtPct = settings.compactAtPct
     list.push(def)
   }
   const path = settings.endpointsFile
@@ -92,6 +109,12 @@ export async function loadEndpoints(
       if (e.args !== undefined && (!Array.isArray(e.args) || !e.args.every(a => typeof a === 'string'))) {
         return { deny: at + ': args must be an array of strings' }
       }
+      if (e.context_tokens !== undefined && (typeof e.context_tokens !== 'number' || !Number.isFinite(e.context_tokens) || e.context_tokens < 0)) {
+        return { deny: at + ': context_tokens must be a non-negative number' }
+      }
+      if (e.compact_at_pct !== undefined && (typeof e.compact_at_pct !== 'number' || !Number.isFinite(e.compact_at_pct) || e.compact_at_pct <= 0 || e.compact_at_pct > 100)) {
+        return { deny: at + ': compact_at_pct must be a number between 1 and 100' }
+      }
       const ep: Endpoint = {
         name: e.name,
         baseUrl: typeof e.base_url === 'string' ? e.base_url : '',
@@ -101,6 +124,8 @@ export async function loadEndpoints(
       if (e.runner !== undefined) ep.runner = runner
       if (typeof e.command === 'string') ep.command = e.command
       if (e.args !== undefined) ep.args = e.args as string[]
+      if (typeof e.context_tokens === 'number' && e.context_tokens > 0) ep.contextTokens = e.context_tokens
+      if (typeof e.compact_at_pct === 'number') ep.compactAtPct = e.compact_at_pct
       list.push(ep)
     }
   }
@@ -146,12 +171,12 @@ export function buildToolDescription(
   const missingWrite = allHost.filter(t => !presentHost.includes(t))
   const toolsLine = usesHostTools
     ? missingWrite.length === 0
-      ? 'Builtin runner tools: Read, Edit, Write, Grep, Glob, Bash, ask_caller (mode="read_only" allows only Read, Grep, Glob, ask_caller). External runners (opencode, pi) execute autonomously in cwd (mode="read_only" restricts to read-only tools).'
-      : `Builtin runner tools available: ${[...presentHost, 'ask_caller'].join(', ')} (mode="read_only": ${[...readOnlyHost, 'ask_caller'].join(', ')}; unavailable for write: ${missingWrite.join(', ')}). External runners (opencode, pi) execute autonomously in cwd (mode="read_only" restricts to read-only tools).`
+      ? 'Builtin runner tools: Read, Edit, Write, Grep, Glob, Bash, ask_caller (mode="read_only" allows only Read, Grep, Glob, ask_caller). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).'
+      : `Builtin runner tools available: ${[...presentHost, 'ask_caller'].join(', ')} (mode="read_only": ${[...readOnlyHost, 'ask_caller'].join(', ')}; unavailable for write: ${missingWrite.join(', ')}). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).`
     : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller (mode="read_only" allows only read_file, ask_caller).'
   const tail = [
-    'Inputs: prompt (required), mutualist_id (continue conversation), model (override), cwd (working directory), write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), max_output_tokens.',
-    'Returns JSON { status, mutualist_id, endpoint, mode, files_changed, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
+    'Inputs: prompt (required; "" allowed with continue=true or incomplete mutualist_id), mutualist_id, continue, model, cwd, write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), max_output_tokens, max_steps (1..100), timeout_s (1..600), verify (shell check after done in write mode).',
+    'Returns JSON { status, mutualist_id, endpoint, endpoint_info, mode, files_changed, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s?, compacted?, verify? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
   ].join(' ')
   const fixed = toolsLine + ' ' + tail
   const maxEp = Math.max(40, MAX_DESCRIPTION_CHARS - fixed.length - 1)
@@ -207,4 +232,61 @@ export function redact(text: string, keys: string[]): string {
     end = e
   }
   return out + text.slice(at, start) + REDACTED + text.slice(end)
+}
+
+export function redactMessage<T extends Message>(msg: T, keys: string[]): T {
+  const active = keys.filter(Boolean)
+  if (!active.length) return msg
+  if (msg.role === 'assistant') {
+    const out: AssistantMessage = { ...msg }
+    if (typeof out.content === 'string') out.content = redact(out.content, active)
+    if (typeof out.reasoning_content === 'string') out.reasoning_content = redact(out.reasoning_content, active)
+    if (Array.isArray(out.tool_calls)) {
+      out.tool_calls = out.tool_calls.map(tc => {
+        if (!tc || typeof tc !== 'object') return tc
+        return {
+          ...tc,
+          ...(typeof tc.id === 'string' ? { id: redact(tc.id, active) } : {}),
+          ...(tc.function && typeof tc.function === 'object'
+            ? {
+                function: {
+                  ...(typeof tc.function.name === 'string' ? { name: redact(tc.function.name, active) } : {}),
+                  ...(typeof tc.function.arguments === 'string' ? { arguments: redact(tc.function.arguments, active) } : {}),
+                },
+              }
+            : {}),
+        } as typeof tc
+      })
+    }
+    return out as T
+  }
+  if (msg.role === 'tool') {
+    return {
+      ...msg,
+      tool_call_id: redact(msg.tool_call_id, active),
+      content: typeof msg.content === 'string' ? redact(msg.content, active) : msg.content,
+    }
+  }
+  return {
+    ...msg,
+    content: typeof msg.content === 'string' ? redact(msg.content, active) : msg.content,
+  }
+}
+
+// Non-reversible fingerprint of the active sorted secret set (holds zero key characters).
+export function keysFingerprint(keys: string[]): string {
+  const uniq = [...new Set(keys.filter(Boolean))].sort()
+  if (uniq.length === 0) return 'none'
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b9
+  for (const k of uniq) {
+    for (let i = 0; i < k.length; i++) {
+      const c = k.charCodeAt(i)
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0
+      h2 = Math.imul(h2 ^ (c + 1), 0x85ebca6b) >>> 0
+    }
+    h1 = Math.imul(h1 ^ 0xff, 0x01000193) >>> 0
+    h2 = Math.imul(h2 ^ 0xfe, 0x85ebca6b) >>> 0
+  }
+  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0')
 }

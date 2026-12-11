@@ -1,14 +1,25 @@
 import type { EngineInterface, Register, ToolCallArgs } from 'claude-code'
-import { ID_PATTERN, INPUT_SCHEMA } from '../../core/contract'
-import type { AgentInput, Deps, FileChange, RunnerKind, Settings } from '../../core/contract'
+import { DEFAULT_RETENTION_DAYS, DOCTOR_INPUT_SCHEMA, ID_PATTERN, INPUT_SCHEMA } from '../../core/contract'
+import type {
+  AgentInput,
+  Deps,
+  DoctorPermissionVerdict,
+  EnvContext,
+  FileChange,
+  RunnerKind,
+  Settings,
+} from '../../core/contract'
+import { runDoctor } from '../../core/doctor'
 import { buildToolDescription, loadEndpoints, redact, validateBaseUrl } from '../../core/endpoints'
 import type { PluginContext } from '../../core/endpoints'
+import { pruneExpiredData } from '../../core/history'
 import { runAgent } from '../../core/loop'
 import { pickHostToolArgs, resolvePath } from '../../core/tools'
 
-// Claude Code adapter: registers the Agent tool and serves its calls with the core loop over $.
+// Claude Code adapter: registers Agent and deferred Doctor tools and serves calls with the core over $.
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const ALL_HOST_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash'] as const
+const isSpawnErrMsg = (msg: string) => /\b(ENOENT|EACCES|EPERM|EISDIR|ENOEXEC|ENOTDIR|spawn)\b|cannot start|not found/i.test(msg)
 
 function decodeBase64Utf8(b64: string): string {
   const bin = atob(b64)
@@ -76,15 +87,73 @@ function extractCallText(res: { text?: unknown; content?: unknown; result?: unkn
   return JSON.stringify(res.result)
 }
 
+function formatArgvForCheck(argv: readonly string[]): string {
+  return argv
+    .map(a => (/^[A-Za-z0-9_./:=+-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`))
+    .join(' ')
+}
+
+async function readEnvContext($: EngineInterface, cwd: string): Promise<EnvContext> {
+  const date = new Date().toISOString().slice(0, 10)
+  let os: string | undefined
+  try {
+    const info = await $.session.info()
+    os = info?.platform
+  } catch { /* unavailable in minimal mocks */ }
+  let git: string | undefined
+  try {
+    const repo = await $.vcs.detect({ path: cwd })
+    if (repo) {
+      const label = repo.branch ?? repo.revision ?? 'detached'
+      let dirty = ''
+      try {
+        const st = await $.vcs.status({ path: repo.root, vcs: repo.vcs })
+        if (st && !('unknown' in st && st.unknown !== undefined)) {
+          const n = st.changes?.length ?? 0
+          dirty = n > 0 ? ` (dirty: ${n})` : ' (clean)'
+        }
+      } catch { /* ignore */ }
+      git = label + dirty
+    }
+  } catch { /* unavailable */ }
+  return { ...(os ? { os } : {}), date, ...(git ? { git } : {}) }
+}
+
+async function readPluginVersion($: EngineInterface): Promise<string> {
+  try {
+    const root = $.plugin.root
+    if (!root) return '0.2.0'
+    const raw = await $.fs.read(`${root.replace(/\/+$/, '')}/.claude-plugin/plugin.json`)
+    const parsed = JSON.parse(raw) as { version?: unknown }
+    if (typeof parsed.version === 'string' && parsed.version !== '') return parsed.version
+  } catch { /* fallback to manifest constant */ }
+  return '0.2.0'
+}
+
 export const register: Register = (on, options) => {
   const str = (v: unknown) => (v ? String(v) : '')
+  const numOpt = (v: unknown): number | undefined => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v
+    if (typeof v === 'string' && v.trim() !== '') {
+      const n = Number(v)
+      if (Number.isFinite(n)) return n
+    }
+    return undefined
+  }
   const runnerOpt = str(options.runner)
+  const ctxTok = numOpt(options.context_tokens)
+  const pctOpt = numOpt(options.compact_at_pct)
+  const retOpt = numOpt(options.retention_days)
+  const retentionDays = retOpt !== undefined && retOpt >= 0 ? retOpt : DEFAULT_RETENTION_DAYS
   const config: Settings = {
     baseUrl: str(options.base_url),
     apiKey: str(options.api_key).trim(),
     model: str(options.model),
     endpointsFile: str(options.endpoints_file),
+    retentionDays,
     ...(runnerOpt ? { runner: runnerOpt as RunnerKind } : {}),
+    ...(ctxTok !== undefined && ctxTok > 0 ? { contextTokens: ctxTok } : {}),
+    ...(pctOpt !== undefined && pctOpt > 0 && pctOpt <= 100 ? { compactAtPct: pctOpt } : {}),
   }
 
   // Per-conversation in-memory approvals for 'ask' verdicts; never persisted or shared across conversations.
@@ -138,8 +207,19 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     const env = await $.process.hookEnv().catch(() => undefined)
+    const dataDir = env?.CLAUDE_PLUGIN_DATA
+    if (dataDir && retentionDays > 0) {
+      await pruneExpiredData(
+        {
+          dataDir,
+          listDir: p => $.fs.list(p),
+          removeFile: p => $.fs.remove(p),
+        },
+        retentionDays,
+      ).catch(() => undefined)
+    }
     const pluginCtx: PluginContext = {
-      pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, env?.CLAUDE_PLUGIN_DATA),
+      pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir),
       pluginRoot: $.plugin.root,
     }
     const listed = await loadEndpoints(config, { readFile: (p: string) => $.fs.read(p) } as Deps, pluginCtx)
@@ -154,20 +234,91 @@ export const register: Register = (on, options) => {
       runsCode: true,
       inputSchema: INPUT_SCHEMA,
     })
+    await $.tool.register({
+      name: 'Doctor', // DOCTOR_TOOL_NAME, spelled as a literal for validate
+      description: 'Inspect mutualist plugin configuration, endpoint reachability, model list, optional 1-token model probe, inner host tools, and sample permission verdicts (Read, Edit, Bash). Never exposes API keys.',
+      isDeferred: true,
+      isReadOnly: true,
+      inputSchema: DOCTOR_INPUT_SCHEMA,
+    })
     return started
   })
+
+  on('tool.run', { tool: 'mcp__mutualist__Doctor' }, async ($, e) => {
+    const ev = e as unknown as { probe_model?: unknown }
+    const probeModel = ev.probe_model === true
+    const env = await $.process.hookEnv().catch(() => undefined)
+    const dataDir = env?.CLAUDE_PLUGIN_DATA ?? ''
+    const cwd = (await $.session.cwd().catch(() => undefined)) || '/'
+    const pluginCtx: PluginContext = {
+      pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir),
+      pluginRoot: $.plugin.root,
+    }
+    const version = await readPluginVersion($)
+    const availHost = await probeAvailableHostTools($, ALL_HOST_TOOLS, cwd)
+    const sampleVerdict = async (tool: 'Read' | 'Edit' | 'Bash'): Promise<DoctorPermissionVerdict> => {
+      try {
+        const res = await $.tool.check({ tool, input: minimalProbeInput(tool, cwd) })
+        return { decision: res.decision, ...(res.reason ? { reason: res.reason } : {}) }
+      } catch (err) {
+        return { decision: 'unavailable', reason: message(err) }
+      }
+    }
+    const [readV, editV, bashV] = await Promise.all([
+      sampleVerdict('Read'),
+      sampleVerdict('Edit'),
+      sampleVerdict('Bash'),
+    ])
+    const deps: Deps = {
+      fetch: async (url, init) => {
+        const r = await $.http.fetch(url, {
+          method: init.method,
+          headers: init.headers,
+          ...(init.method !== 'GET' && init.body !== undefined ? { body: init.body } : {}),
+          timeoutMs: init.timeoutMs,
+        })
+        return { status: r.status, ok: r.ok, headers: r.headers, text: r.text }
+      },
+      sleep: ms => $.clock.sleep(ms),
+      readFile: p => $.fs.read(p),
+      writeFile: (p, t) => $.fs.write(p, t),
+      exec: async () => ({ exitCode: 1, stdout: '', stderr: 'disabled' }),
+      execArgv: async (argv, opts) => {
+        try {
+          const r = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs })
+          return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr }
+        } catch (err) {
+          const msg = message(err)
+          return { exitCode: -1, stdout: '', stderr: msg, spawnError: isSpawnErrMsg(msg) }
+        }
+      },
+      newId: () => crypto.randomUUID(),
+      dataDir,
+      sessionCwd: cwd,
+    }
+    const report = await runDoctor({ probe_model: probeModel }, config, deps, pluginCtx, {
+      version,
+      availableTools: [...availHost, 'ask_caller'],
+      permissionSample: { Read: readV, Edit: editV, Bash: bashV },
+    })
+    return { result: JSON.stringify(report) }
+  }).catch(() => ({ deny: 'mutualist: Doctor check failed or ran past its time budget' }))
 
   on('tool.run', { tool: 'mcp__mutualist__Agent' }, async ($, e, next) => {
     const ev = e as unknown as {
       tool_use_id?: unknown
       prompt?: unknown
       mutualist_id?: unknown
+      continue?: unknown
       model?: unknown
       cwd?: unknown
       write_root?: unknown
       mode?: unknown
       reasoning?: unknown
       max_output_tokens?: unknown
+      max_steps?: unknown
+      timeout_s?: unknown
+      verify?: unknown
     }
     const tuKey = typeof ev.tool_use_id === 'string' ? ev.tool_use_id : ''
     const validInputId = typeof ev.mutualist_id === 'string' && ID_PATTERN.test(ev.mutualist_id) ? ev.mutualist_id : undefined
@@ -188,7 +339,20 @@ export const register: Register = (on, options) => {
       }
       const signal = next.signal
       const sessionCwd = await $.session.cwd()
-      const { prompt, mutualist_id, model, cwd, write_root, mode, reasoning, max_output_tokens } = ev as unknown as AgentInput
+      const {
+        prompt,
+        mutualist_id,
+        continue: cont,
+        model,
+        cwd,
+        write_root,
+        mode,
+        reasoning,
+        max_output_tokens,
+        max_steps,
+        timeout_s,
+        verify,
+      } = ev as unknown as AgentInput
       const effectiveCwd = typeof cwd === 'string' && cwd !== ''
         ? resolvePath(sessionCwd, cwd)
         : sessionCwd
@@ -198,6 +362,8 @@ export const register: Register = (on, options) => {
         const listedForKeys = await loadEndpoints(config, { readFile: (p: string) => $.fs.read(p) } as Deps, pluginCtx).catch(() => undefined)
         if (listedForKeys && 'endpoints' in listedForKeys) knownKeys.push(...listedForKeys.endpoints.map(x => x.apiKey))
       }
+
+      const envContext = await readEnvContext($, effectiveCwd)
 
       const realPath = async (targetPath: string): Promise<string | undefined> => {
         const norm = resolvePath(sessionCwd, targetPath)
@@ -231,10 +397,63 @@ export const register: Register = (on, options) => {
         }
       }
 
+      const promptAskConsent = async (
+        cacheKey: string,
+        question: string,
+        denyLabel: string,
+        reason?: string,
+      ): Promise<{ ok: true } | { ok: false; text: string }> => {
+        if (conversationApprovals.has(cacheKey)) return { ok: true }
+        let choice: string
+        try {
+          choice = await $.ui.ask(question, ['Allow once', 'Allow for this conversation', 'Deny'])
+        } catch {
+          return {
+            ok: false,
+            text: `error: ${denyLabel} requires permission approval (ask)${reason ? ': ' + reason : ''}; user prompt dismissed or unavailable`,
+          }
+        }
+        if (choice === 'Allow for this conversation') {
+          conversationApprovals.add(cacheKey)
+          return { ok: true }
+        }
+        if (choice === 'Allow once') return { ok: true }
+        return {
+          ok: false,
+          text: `error: ${denyLabel} denied by user (${choice || 'dismissed'})${reason ? ': ' + reason : ''}`,
+        }
+      }
+
+      const checkRunnerPermission = async (
+        runner: 'opencode' | 'pi',
+        argv: string[],
+        opts: { cwd: string; mode: 'read_only' | 'write'; conversationId: string },
+      ): Promise<{ allowed: true } | { allowed: false; reason: string }> => {
+        const cmdDisplay = redact(formatArgvForCheck(argv), knownKeys)
+        const chk = await $.tool.check({ tool: 'Bash', input: { command: cmdDisplay } })
+        if (chk.decision === 'allow') return { allowed: true }
+        if (chk.decision === 'ask') {
+          const safeCmd = cmdDisplay.slice(0, 140)
+          const cacheKey = `${opts.conversationId || activeId}:runner:${runner}:${opts.mode}`
+          const askRes = await promptAskConsent(
+            cacheKey,
+            `Allow mutualist ${runner} runner (${opts.mode}): ${safeCmd}?`,
+            `runner ${runner}`,
+            chk.reason,
+          )
+          if (askRes.ok) return { allowed: true }
+          return { allowed: false, reason: askRes.text }
+        }
+        return {
+          allowed: false,
+          reason: `error: runner ${runner} denied by permission policy${chk.reason ? ': ' + chk.reason : ''}`,
+        }
+      }
+
       const execHostTool = async (
         name: string,
         input: Record<string, unknown>,
-        opts?: { outsideWriteRoot?: boolean; conversationId?: string },
+        opts?: { outsideWriteRoot?: boolean; conversationId?: string; checkCommand?: string },
       ): Promise<{ text: string; ok: boolean }> => {
         const picked = pickHostToolArgs(name, input)
         if ('error' in picked) return { text: picked.error, ok: false }
@@ -245,7 +464,10 @@ export const register: Register = (on, options) => {
             resolved[k] = resolvePath(effectiveCwd, v)
           }
         }
-        const chk = await $.tool.check({ tool: name, input: resolved })
+        const checkInput = name === 'Bash' && opts?.checkCommand !== undefined
+          ? { ...resolved, command: opts.checkCommand }
+          : resolved
+        const chk = await $.tool.check({ tool: name, input: checkInput })
         let approvedViaAsk = false
         if (chk.decision === 'ask') {
           if (name === 'Read' && opts?.outsideWriteRoot) {
@@ -256,30 +478,17 @@ export const register: Register = (on, options) => {
           }
           const convId = opts?.conversationId ?? activeId
           const cacheKey = `${convId}:${name}`
-          if (!conversationApprovals.has(cacheKey)) {
-            const targetRaw = name === 'Bash'
-              ? String(resolved.command ?? '')
-              : String(resolved.file_path ?? resolved.path ?? resolved.pattern ?? '')
-            const safeTarget = redact(targetRaw, knownKeys).slice(0, 140)
-            const question = `Allow mutualist ${name}${safeTarget ? ': ' + safeTarget : ''}?`
-            let choice: string
-            try {
-              choice = await $.ui.ask(question, ['Allow once', 'Allow for this conversation', 'Deny'])
-            } catch {
-              return {
-                text: `error: tool ${name} requires permission approval (ask)${chk.reason ? ': ' + chk.reason : ''}; user prompt dismissed or unavailable`,
-                ok: false,
-              }
-            }
-            if (choice === 'Allow for this conversation') {
-              conversationApprovals.add(cacheKey)
-            } else if (choice !== 'Allow once') {
-              return {
-                text: `error: tool ${name} denied by user (${choice || 'dismissed'})${chk.reason ? ': ' + chk.reason : ''}`,
-                ok: false,
-              }
-            }
-          }
+          const targetRaw = name === 'Bash'
+            ? String(checkInput.command ?? '')
+            : String(resolved.file_path ?? resolved.path ?? resolved.pattern ?? '')
+          const safeTarget = redact(targetRaw, knownKeys).slice(0, 140)
+          const askRes = await promptAskConsent(
+            cacheKey,
+            `Allow mutualist ${name}${safeTarget ? ': ' + safeTarget : ''}?`,
+            `tool ${name}`,
+            chk.reason,
+          )
+          if (!askRes.ok) return { text: askRes.text, ok: false }
           approvedViaAsk = true
         } else if (chk.decision !== 'allow') {
           return {
@@ -316,11 +525,25 @@ export const register: Register = (on, options) => {
 
       const deps: Deps = {
         fetch: async (url, init) => {
-          const r = await $.http.fetch(url, init)
+          const r = await $.http.fetch(url, {
+            method: init.method,
+            headers: init.headers,
+            ...(init.method !== 'GET' && init.body !== undefined ? { body: init.body } : {}),
+            timeoutMs: init.timeoutMs,
+          })
           return { status: r.status, ok: r.ok, headers: r.headers, text: r.text }
         },
         fetchStream: (url, init) => {
-          const stream = $.http.stream(url, init, { signal })
+          const stream = $.http.stream(
+            url,
+            {
+              method: init.method,
+              headers: init.headers,
+              ...(init.body !== undefined ? { body: init.body } : {}),
+              timeoutMs: init.timeoutMs,
+            },
+            { signal },
+          )
           const resultPromise = stream.result.then(r => ({ status: r.status, ok: r.ok, headers: r.headers, text: r.text }))
           resultPromise.catch(() => {})
           async function* chunks(): AsyncIterable<string> {
@@ -341,16 +564,31 @@ export const register: Register = (on, options) => {
         writeFile: (path, text) => $.fs.write(path, text), // creates missing folders
         fileExists,
         realPath,
+        listDir: path => $.fs.list(path),
+        removeFile: path => $.fs.remove(path),
         exec: async () => {
           throw new Error('portable bash -c fallback is disabled on Claude Code')
         },
         execArgv: async (argv, opts) => {
-          const r = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs })
-          return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr }
+          try {
+            const r = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs })
+            return {
+              exitCode: r.exitCode,
+              stdout: r.stdout,
+              stderr: r.stderr,
+              stdoutTruncated: r.isStdoutTruncated,
+              stderrTruncated: r.isStderrTruncated,
+            }
+          } catch (err) {
+            const msg = message(err)
+            return { exitCode: -1, stdout: '', stderr: msg, spawnError: isSpawnErrMsg(msg) }
+          }
         },
         probeHostTools: tools => probeAvailableHostTools($, tools, effectiveCwd),
         execHostTool,
         callHostTool: async (name, input) => (await execHostTool(name, input)).text,
+        checkRunnerPermission,
+        envContext,
         onConversationUpdate: info => {
           if (!tuKey) return
           activeCalls.set(tuKey, { id: info.id, saved: info.saved, filesChanged: info.filesChanged })
@@ -361,7 +599,20 @@ export const register: Register = (on, options) => {
         signal,
       }
       const result = await runAgent(
-        { prompt, mutualist_id, model, cwd, write_root, mode, reasoning, max_output_tokens },
+        {
+          prompt,
+          mutualist_id,
+          continue: cont,
+          model,
+          cwd,
+          write_root,
+          mode,
+          reasoning,
+          max_output_tokens,
+          max_steps,
+          timeout_s,
+          verify,
+        },
         config,
         deps,
         pluginCtx,

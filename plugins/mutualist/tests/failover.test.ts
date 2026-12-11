@@ -356,7 +356,7 @@ test('AC19: a unicode-spelled key in a JSON error body after leading whitespace 
   const f = mk()
   f.replies.push(status(401, {}, '\n {"error":"' + spell('test-key-a') + '"}'), status(401, {}, 'no'), new Error('down'), new Error('down'))
   const d = (await runAgent({ prompt: 'p' }, S, f.deps) as { deny: string }).deny
-  expect(d).toContain('{"error":"[redacted]"}')
+  expect(JSON.parse(d).message).toContain('{"error":"[redacted]"}')
   expect(d).not.toContain(spell('test-key-a'))
 })
 
@@ -391,7 +391,7 @@ test('AC3: opencode and pi participate in ordered failover, pinning, and runner_
     argvs.push(argv)
     if (argv[0] === 'opencode') {
       ocCalls++
-      if (ocCalls === 1) return { exitCode: 1, stdout: '', stderr: 'opencode down' }
+      if (ocCalls === 1) return { exitCode: -1, stdout: '', stderr: 'spawn opencode ENOENT', spawnError: true }
       return { exitCode: 0, stdout: JSON.stringify({ type: 'text', sessionID: 'oc_s2', part: { text: 'oc ok' } }), stderr: '' }
     }
     if (argv[0] === 'pi') {
@@ -432,4 +432,28 @@ test('AC3: opencode and pi participate in ordered failover, pinning, and runner_
   const r3 = await runAgent({ prompt: 'fail', mutualist_id: r1.mutualist_id }, { baseUrl: '', apiKey: '', model: '', endpointsFile: FILE }, f.deps)
   expect('deny' in r3 && r3.deny).toContain('endpoint pi failed')
   expect(f.requests).toHaveLength(0)
+})
+
+test('AC4 (D4): post-start runner failure (non-zero exit or timeout) NEVER fails over to next endpoint', async () => {
+  const f = mk()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'oc', runner: 'opencode', model: 'oc-model' },
+      { name: 'oa', runner: 'builtin', base_url: 'https://oa.example.invalid/v1', model: 'oa-model', api_key: 'test-key-b' },
+    ],
+  }))
+  const ran: string[] = []
+  f.deps.execArgv = async argv => {
+    ran.push(argv[0]!)
+    return { exitCode: 1, stdout: '', stderr: 'partial edits then failed' }
+  }
+  f.replies.push(reply({ content: 'must never run on oa' }))
+  const r = await runAgent({ prompt: 'edit repo' }, { baseUrl: '', apiKey: '', model: '', endpointsFile: FILE }, f.deps)
+  expect(ran).toEqual(['opencode'])
+  expect(f.requests).toHaveLength(0)
+  expect('deny' in r).toBe(true)
+  const err = JSON.parse((r as { deny: string }).deny) as { kind: string; endpoint?: string; message: string }
+  expect(err.kind).toBe('runner')
+  expect(err.endpoint).toBe('oc')
+  expect(err.message).toContain('exited with code 1')
 })

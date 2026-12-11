@@ -47,7 +47,14 @@ test('loop: one call posts system + user, the configured model and the tools; do
   expect(f.requests[0]!.init.headers.authorization).toBe('Bearer ' + KEY)
   const b = body(f, 0)
   expect(b.model).toBe('test-model')
-  expect(b.messages).toEqual([{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content: 'do it' }])
+  expect(b.messages).toHaveLength(2)
+  expect(b.messages[0]!.role).toBe('system')
+  expect(b.messages[0]!.content).toContain('cwd=/work')
+  expect(b.messages[0]!.content).toContain('write_root=/work')
+  expect(b.messages[0]!.content).toContain('Final report format')
+  expect(b.messages[0]!.content!.length).toBeLessThan(2400)
+  expect(b.messages[1]).toEqual({ role: 'user', content: 'do it' })
+  expect(parsed.endpoint_info).toEqual({ name: 'default', base_url_host: 'api.example.invalid', model: 'test-model' })
   expect(b.tools.map((t: { function: { name: string } }) => t.function.name).sort()).toEqual(['ask_caller', 'edit_file', 'read_file', 'shell', 'write_file'])
   expect(saved(f, f.tag + 1).model).toBe('test-model')
   expect(saved(f, f.tag + 1).cwd).toBe('/work')
@@ -265,23 +272,26 @@ test('loop: the api key is in no deny text', async () => {
 test('loop: the api key is in no saved history file', async () => {
   const f = mk(() => ({ exitCode: 0, stdout: 'token ' + KEY, stderr: '' }))
   f.replies.push(toolReply([['shell', { command: 'env' }]]), reply({ content: 'the key is ' + KEY }))
-  await runAgent({ prompt: 'use ' + KEY }, CFG, f.deps)
-  expect(f.files.size).toBe(1)
+  const res = parse(await runAgent({ prompt: 'use ' + KEY }, CFG, f.deps))
+  expect(f.files.has('/data/conversations/' + res.mutualist_id + '.json')).toBe(true)
+  expect(f.files.has('/data/conversations/' + res.mutualist_id + '.transcript.json')).toBe(true)
   for (const t of f.files.values()) expect(t).not.toContain(KEY)
 })
 
 test('loop: a tool output over 30000 characters is stored truncated (head + tail) with a marker', async () => {
   const f = mk(() => ({ exitCode: 0, stdout: 'H'.repeat(15000) + 'M'.repeat(10000) + 'T'.repeat(15000), stderr: '' }))
   f.replies.push(toolReply([['shell', { command: 'big' }]]), reply({ content: 'ok' }))
-  await runAgent({ prompt: 'p' }, CFG, f.deps)
+  const res = parse(await runAgent({ prompt: 'p' }, CFG, f.deps))
   expect(f.execs).toHaveLength(1)
   const tool = saved(f, f.tag + 1).messages.find(m => m.role === 'tool')!
-  // cut to first 15000 + marker + last 15000
+  // cut to first 15000 + marker (naming spill path + line count) + last 15000
   expect(tool.content.length).toBeLessThan(31000)
   expect(tool.content.slice(0, 15000)).toContain('H'.repeat(14900))
   expect(tool.content.slice(-15000)).toContain('T'.repeat(14900))
   expect(tool.content).not.toContain('M'.repeat(100))
   expect(tool.content).toMatch(/truncated/)
+  expect(tool.content).toContain(`/data/outputs/${res.mutualist_id}/1.txt`)
+  expect(f.files.get(`/data/outputs/${res.mutualist_id}/1.txt`)).toContain('M'.repeat(100))
 })
 
 test('loop: a request body over 1000000 bytes has its oldest tool contents trimmed', async () => {
@@ -561,4 +571,307 @@ test('AC6 (P0.6): mode persists in History; continuation without mode keeps read
   expect(f.files.get('/work/x.txt')).toBe('yes')
   expect(saved(f, r1.mutualist_id).mode).toBe('write')
   expect(body(f, 3).messages[0].content).not.toContain('Mode: read_only')
+})
+
+test('AC1 (P1.1): reasoning off disables thinking, reasoning high enables thinking, length+empty explains reasoning exhausted, and completed turns strip reasoning_content', async () => {
+  // reasoning: off -> chat_template_kwargs.enable_thinking = false
+  const fOff = mk()
+  fOff.replies.push({
+    status: 200,
+    ok: true,
+    headers: {},
+    text: JSON.stringify({
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: '391' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14, prompt_tokens_details: { cached_tokens: 6 }, completion_tokens_details: { reasoning_tokens: 0 } },
+    }),
+  })
+  const rOff = parse(await runAgent({ prompt: 'compute', reasoning: 'off' }, CFG, fOff.deps))
+  expect(body(fOff, 0).chat_template_kwargs).toEqual({ enable_thinking: false })
+  expect('reasoning_effort' in body(fOff, 0)).toBe(false)
+  expect(rOff.usage).toEqual({ prompt_tokens: 10, completion_tokens: 4, total_tokens: 14, cached_tokens: 6, reasoning_tokens: 0 })
+
+  // reasoning: high -> reasoning_effort + enable_thinking: true
+  // finish_reason: length with empty visible text -> incomplete explaining reasoning exhausted max_output_tokens
+  const fLen = mk()
+  fLen.replies.push({
+    status: 200,
+    ok: true,
+    headers: {},
+    text: JSON.stringify({
+      choices: [{ index: 0, finish_reason: 'length', message: { role: 'assistant', content: '   ', reasoning_content: 'long chain of thought' } }],
+      usage: { prompt_tokens: 20, completion_tokens: 40, total_tokens: 60, completion_tokens_details: { reasoning_tokens: 40 } },
+    }),
+  })
+  const rLen = parse(await runAgent({ prompt: 'solve', reasoning: 'high', max_output_tokens: 40 }, CFG, fLen.deps))
+  expect(body(fLen, 0).reasoning_effort).toBe('high')
+  expect(body(fLen, 0).chat_template_kwargs).toEqual({ enable_thinking: true })
+  expect(rLen.status).toBe('incomplete')
+  expect(rLen.result.toLowerCase()).toContain('reasoning')
+  expect(rLen.result).toContain('max_output_tokens')
+  expect(rLen.result).toContain('off')
+  expect(rLen.result).not.toContain('call again with this mutualist_id to continue')
+
+  // Completed turns strip reasoning_content in active history & next request while preserving full transcript
+  const fStrip = mk()
+  fStrip.files.set('/work/a.txt', 'hi')
+  fStrip.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{
+          index: 0,
+          finish_reason: 'tool_calls',
+          message: {
+            role: 'assistant',
+            content: null,
+            reasoning_content: 'turn 1 step 1 thought',
+            tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.txt"}' } }],
+          },
+        }],
+      }),
+    },
+    reply({ content: 'turn 1 done', reasoning_content: 'turn 1 final thought' }),
+  )
+  const t1 = parse(await runAgent({ prompt: 'step1', reasoning: 'medium' }, CFG, fStrip.deps))
+  expect(t1.status).toBe('done')
+  expect(saved(fStrip, t1.mutualist_id).messages.some(m => m.role === 'assistant' && m.reasoning_content !== undefined)).toBe(false)
+  const txText = fStrip.files.get('/data/conversations/' + t1.mutualist_id + '.transcript.json')!
+  expect(txText).toContain('turn 1 step 1 thought')
+  expect(txText).toContain('turn 1 final thought')
+
+  fStrip.replies.push(reply({ content: 'turn 2 done' }))
+  await runAgent({ prompt: 'step2', mutualist_id: t1.mutualist_id }, CFG, fStrip.deps)
+  expect(body(fStrip, 2).messages.some((m: Message) => m.role === 'assistant' && m.reasoning_content !== undefined)).toBe(false)
+})
+
+test('AC2 (P1.2): content_filter/unknown finish_reason -> incomplete; broken length tool_calls NOT in history; continue: true adds no user turn', async () => {
+  // content_filter and unknown finish_reason -> incomplete
+  for (const reason of ['content_filter', 'custom_stop_reason']) {
+    const f = mk()
+    f.replies.push({
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({ choices: [{ index: 0, finish_reason: reason, message: { role: 'assistant', content: 'partial' } }] }),
+    })
+    const r = parse(await runAgent({ prompt: 'test' }, CFG, f.deps))
+    expect(r.status).toBe('incomplete')
+    expect(r.result).toContain(reason)
+  }
+
+  // finish_reason: length with broken JSON arguments in tool_calls -> NOT persisted in history
+  const g = mk()
+  g.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{
+          index: 0,
+          finish_reason: 'length',
+          message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'write_file', arguments: '{"path":"broken' } }] },
+        }],
+      }),
+    },
+    reply({ content: 'repaired ok' }),
+  )
+  const r2 = parse(await runAgent({ prompt: 'write' }, CFG, g.deps))
+  expect(r2.status).toBe('done')
+  const h2 = saved(g, r2.mutualist_id)
+  for (const m of h2.messages) {
+    if (m.role === 'assistant' && m.tool_calls) {
+      for (const tc of m.tool_calls) expect(() => JSON.parse(tc.function.arguments)).not.toThrow()
+    }
+  }
+
+  // continue: true (and empty prompt on incomplete) adds NO spurious user turn
+  const k = mk()
+  k.replies.push(status(429, { 'retry-after': '10' }))
+  const rInc = parse(await runAgent({ prompt: 'original task' }, CFG, k.deps))
+  expect(rInc.status).toBe('incomplete')
+  k.replies.push(reply({ content: 'continued cleanly' }))
+  const rCont = parse(await runAgent({ prompt: '', mutualist_id: rInc.mutualist_id, continue: true }, CFG, k.deps))
+  expect(rCont.status).toBe('done')
+  expect(rCont.result).toBe('continued cleanly')
+  const sentMsgs = body(k, 1).messages as Message[]
+  expect(sentMsgs.filter(m => m.role === 'user')).toEqual([{ role: 'user', content: 'original task' }])
+})
+
+test('AC3 (P1.3): 85% threshold runs lossless Step 1 reduction and Handoff-compact when still above threshold, keeping transcript untouched', async () => {
+  // Step 1 alone brings estimated tokens under threshold -> no compaction request needed
+  const f1 = mk()
+  const bigTool = 'X'.repeat(8000)
+  f1.deps.exec = async () => ({ exitCode: 0, stdout: bigTool, stderr: '' })
+  f1.replies.push(
+    toolReply([['shell', { command: 'big1' }]]),
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'step 1 ok' } }],
+        usage: { prompt_tokens: 2500, completion_tokens: 10, total_tokens: 2510 },
+      }),
+    },
+  )
+  const settings1 = { ...CFG, contextTokens: 2800, compactAtPct: 85 } // threshold = 2380; prompt_tokens 2500 >= 2380
+  const t1 = parse(await runAgent({ prompt: 'run big' }, settings1, f1.deps))
+  f1.replies.push(reply({ content: 'turn 2 ok' }))
+  const t2 = parse(await runAgent({ prompt: 'next', mutualist_id: t1.mutualist_id }, settings1, f1.deps))
+  expect(t2.status).toBe('done')
+  expect(f1.requests).toHaveLength(3) // no extra handoff request needed after lossless spill
+  const req2Msgs = body(f1, 2).messages as Message[]
+  expect(req2Msgs.some(m => m.role === 'tool' && m.content.includes(`/data/outputs/${t1.mutualist_id}/`))).toBe(true)
+
+  // Step 2: when lossless Step 1 is not enough, runs Handoff-compact with # Handoff structure
+  const f2 = mk()
+  const settings2 = { ...CFG, contextTokens: 1000, compactAtPct: 85 } // threshold = 850
+  f2.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'turn 1 answer ' + 'A'.repeat(200) } }],
+        usage: { prompt_tokens: 500, completion_tokens: 50, total_tokens: 550 },
+      }),
+    },
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'turn 2 answer ' + 'B'.repeat(200) } }],
+        usage: { prompt_tokens: 900, completion_tokens: 50, total_tokens: 950 }, // >= 850!
+      }),
+    },
+    // On turn 3, Handoff-compact fires BEFORE the main turn 3 model request
+    reply({ content: '# Handoff\n## Objective\nGoal\n## Current state\nMidway\n## Completed work\nTurn 1-2\n## Files changed\nNone\n## Decisions & gotchas\nNone\n## Next actions\nContinue' }),
+    reply({ content: 'turn 3 after handoff' }),
+  )
+  const c1 = parse(await runAgent({ prompt: 't1 ' + 'U'.repeat(200) }, settings2, f2.deps))
+  const c2 = parse(await runAgent({ prompt: 't2 ' + 'V'.repeat(200), mutualist_id: c1.mutualist_id }, settings2, f2.deps))
+  expect(c2.compacted).toBeUndefined()
+  const c3 = parse(await runAgent({ prompt: 't3', mutualist_id: c1.mutualist_id }, settings2, f2.deps))
+  expect(c3.status).toBe('done')
+  expect(c3.result).toBe('turn 3 after handoff')
+  expect(c3.compacted).toBe(true)
+  expect(f2.requests).toHaveLength(4) // t1, t2, handoff-compact, t3
+  const handoffReq = body(f2, 2)
+  expect(handoffReq.tools).toEqual([])
+  expect(handoffReq.messages[0].content).toContain('# Handoff')
+  expect(handoffReq.messages[0].content).toContain('## Objective')
+  const t3Msgs = body(f2, 3).messages as Message[]
+  expect(t3Msgs[0]!.role).toBe('system')
+  expect(t3Msgs[1]!.role).toBe('user')
+  expect(t3Msgs[1]!.content).toContain('# Handoff')
+  const savedHist = saved(f2, c1.mutualist_id)
+  expect(savedHist.handoff_summary).toContain('# Handoff')
+  const tx = JSON.parse(f2.files.get(`/data/conversations/${c1.mutualist_id}.transcript.json`)!) as { messages: Message[] }
+  expect(tx.messages.some(m => m.content?.includes('turn 1 answer'))).toBe(true)
+})
+
+test('AC5: timing.generation_ms excludes tool execution time and tokens_per_s divides by generation time only; errors carry structured fields', async () => {
+  const f = mk()
+  let clockMs = 1_000
+  f.deps.now = () => clockMs
+  const origFetch = f.deps.fetch
+  f.deps.fetch = async (u, init) => {
+    clockMs += 100 // 100 ms generation
+    return origFetch(u, init)
+  }
+  f.deps.exec = async () => {
+    clockMs += 5_000 // 5000 ms tool execution (must NOT dilute tokens_per_s!)
+    return { exitCode: 0, stdout: 'ok', stderr: '' }
+  }
+  f.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: { 'x-served-by': 'node-a' },
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'shell', arguments: '{"command":"sleep 5"}' } }] } }],
+        usage: { prompt_tokens: 10, completion_tokens: 50, total_tokens: 60 },
+      }),
+    },
+    {
+      status: 200,
+      ok: true,
+      headers: { 'x-served-by': 'node-a' },
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'done' } }],
+        usage: { prompt_tokens: 20, completion_tokens: 50, total_tokens: 70 },
+      }),
+    },
+  )
+  const r = parse(await runAgent({ prompt: 'work' }, CFG, f.deps))
+  expect(r.endpoint).toBe('default')
+  expect(r.endpoint_info).toEqual({ name: 'default', base_url_host: 'api.example.invalid', model: 'test-model', served_by: 'node-a' })
+  expect(r.timing.wall_ms).toBe(5200)
+  expect(r.timing.generation_ms).toBe(200)
+  expect(r.timing.tokens_per_s).toBe(500) // 100 completion tokens / 0.2s = 500 tok/s (not 100 / 5.2s!)
+
+  // Structured error fields on deny
+  const g = mk()
+  g.replies.push(status(504, {}, 'gateway timeout'))
+  const d = await runAgent({ prompt: 'fail' }, CFG, g.deps)
+  expect('deny' in d).toBe(true)
+  const err = JSON.parse((d as { deny: string }).deny) as { kind: string; retryable: boolean; endpoint?: string; message: string }
+  expect(err.kind).toBe('timeout')
+  expect(err.retryable).toBe(false)
+  expect(err.endpoint).toBe('default')
+})
+
+test('AC7 (P4 core): system prompt includes env/git, max_steps, timeout_s, and verify runs in write mode and is refused in read_only', async () => {
+  const f = mk((cmd) => ({ exitCode: cmd.includes('fail') ? 1 : 0, stdout: 'verified: ' + cmd, stderr: '' }))
+  let clockMs = 1_000
+  f.deps.now = () => clockMs
+  f.deps.envContext = { os: 'linux', date: '2026-12-11', git: 'main (clean)' }
+  f.replies.push(
+    toolReply([['shell', { command: 'step1' }]]),
+    toolReply([['shell', { command: 'step2' }]]),
+  )
+  // max_steps: 2 stops after 2 requests
+  const rMax = parse(await runAgent({ prompt: 'do work', max_steps: 2 }, CFG, f.deps))
+  expect(rMax.status).toBe('incomplete')
+  expect(rMax.requests).toBe(2)
+  const sysPrompt = body(f, 0).messages[0].content as string
+  expect(sysPrompt).toContain('os=linux')
+  expect(sysPrompt).toContain('date=2026-12-11')
+  expect(sysPrompt).toContain('git=main (clean)')
+  expect(sysPrompt).toContain('Commands & exit codes')
+  expect(sysPrompt.length).toBeLessThan(2400)
+
+  // Refresh git status on continuation
+  f.deps.envContext = { os: 'linux', date: '2026-12-11', git: 'main (dirty: 2)' }
+  f.replies.push(reply({ content: 'done' }))
+  const rDone = parse(await runAgent({ prompt: 'finish', mutualist_id: rMax.mutualist_id, verify: 'npm test' }, CFG, f.deps))
+  expect(body(f, 2).messages[0].content).toContain('git=main (dirty: 2)')
+  expect(rDone.status).toBe('done')
+  expect(rDone.verify).toEqual({ command: 'npm test', exit_code: 0, output: 'verified: npm test' })
+
+  // verify is refused cleanly in read_only mode without executing
+  const g = mk()
+  g.replies.push(reply({ content: 'read only review' }))
+  const rRo = parse(await runAgent({ prompt: 'review', mode: 'read_only', verify: 'rm -rf /' }, CFG, g.deps))
+  expect(g.execs).toHaveLength(0)
+  expect(rRo.verify).toMatchObject({ command: 'rm -rf /', exit_code: -1 })
+  expect(rRo.verify.output).toContain('read_only')
+
+  // timeout_s soft deadline checked before each model request
+  const h = mk()
+  let hMs = 0
+  h.deps.now = () => hMs
+  h.deps.exec = async () => {
+    hMs += 2500
+    return { exitCode: 0, stdout: 'slow', stderr: '' }
+  }
+  h.replies.push(toolReply([['shell', { command: 'slow' }]]), reply({ content: 'must not be requested' }))
+  const rTo = parse(await runAgent({ prompt: 'timebox', timeout_s: 2 }, CFG, h.deps))
+  expect(rTo.status).toBe('incomplete')
+  expect(rTo.result).toContain('timeout_s')
+  expect(h.requests).toHaveLength(1)
 })

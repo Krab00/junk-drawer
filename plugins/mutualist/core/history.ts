@@ -1,15 +1,44 @@
 import { AGENT_MODES, ID_PATTERN, MAX_BODY_BYTES, MAX_TOOL_OUTPUT_CHARS } from './contract'
-import type { ChatRequest, Deps, History } from './contract'
-import { isRunnerKind, redact } from './endpoints'
+import type { AssistantMessage, ChatRequest, Deps, History, Message, Transcript } from './contract'
+import { isRunnerKind, redact, redactMessage } from './endpoints'
 
 const ROLES = ['system', 'user', 'assistant', 'tool']
 const TRIMMED = '[tool output removed to fit the request size limit]'
 const encoder = new TextEncoder()
-const utf8Bytes = (s: string) => encoder.encode(s).length
+export const utf8Bytes = (s: string) => encoder.encode(s).length
 const TRIMMED_JSON_BYTES = utf8Bytes(JSON.stringify(TRIMMED))
+
+const msgByteCache = new WeakMap<object, number>()
+export function messageJsonBytes(msg: Message): number {
+  let n = msgByteCache.get(msg)
+  if (n === undefined) {
+    n = utf8Bytes(JSON.stringify(msg))
+    msgByteCache.set(msg, n)
+  }
+  return n
+}
 
 export function historyPath(dataDir: string, id: string): string {
   return dataDir + '/conversations/' + id + '.json'
+}
+
+export function transcriptPath(dataDir: string, id: string): string {
+  return dataDir + '/conversations/' + id + '.transcript.json'
+}
+
+export function spilledOutputPath(dataDir: string, id: string, seq: number): string {
+  return dataDir + '/outputs/' + id + '/' + seq + '.txt'
+}
+
+function isValidOutputRefs(v: unknown): boolean {
+  if (v === undefined) return true
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false
+  for (const val of Object.values(v)) {
+    if (typeof val !== 'object' || val === null || Array.isArray(val)) return false
+    const rec = val as Record<string, unknown>
+    if (typeof rec.path !== 'string' || typeof rec.lines !== 'number' || !Number.isFinite(rec.lines)) return false
+  }
+  return true
 }
 
 function isHistory(v: unknown): v is History {
@@ -27,6 +56,12 @@ function isHistory(v: unknown): v is History {
     && (h.pending_tool_call_id === undefined || typeof h.pending_tool_call_id === 'string')
     && (h.runner === undefined || isRunnerKind(h.runner))
     && (h.runner_session_id === undefined || typeof h.runner_session_id === 'string')
+    && (h.last_status === undefined || h.last_status === 'done' || h.last_status === 'needs_input' || h.last_status === 'incomplete')
+    && (h.last_prompt_tokens === undefined || (typeof h.last_prompt_tokens === 'number' && Number.isFinite(h.last_prompt_tokens) && h.last_prompt_tokens >= 0))
+    && (h.handoff_summary === undefined || typeof h.handoff_summary === 'string')
+    && (h.next_output_seq === undefined || (typeof h.next_output_seq === 'number' && Number.isInteger(h.next_output_seq) && h.next_output_seq >= 0))
+    && (h.redacted_fp === undefined || typeof h.redacted_fp === 'string')
+    && isValidOutputRefs(h.tool_output_refs)
 }
 
 // An id that fails ID_PATTERN: { deny } with no fs call. A missing file: { deny } (unknown id).
@@ -48,37 +83,311 @@ export async function loadHistory(deps: Deps, id: string): Promise<{ history: Hi
   return { history: value }
 }
 
-// Writes the history; every non-empty secret is redacted (redact reads the history text as JSON) before the write.
-export async function saveHistory(deps: Deps, id: string, history: History, secrets: string[]): Promise<void> {
+// Writes the history; every non-empty secret is redacted before write unless the caller already performed incremental redaction.
+export async function saveHistory(
+  deps: Deps,
+  id: string,
+  history: History,
+  secrets: string[],
+  opts?: { alreadyRedacted?: boolean },
+): Promise<void> {
   if (!ID_PATTERN.test(id)) throw new Error('invalid mutualist_id')
-  const text = redact(JSON.stringify(history), secrets)
+  const raw = JSON.stringify(history)
+  const text = opts?.alreadyRedacted ? raw : redact(raw, secrets)
   await deps.writeFile(historyPath(deps.dataDir, id), text)
 }
 
+export async function loadTranscript(deps: Deps, id: string, fallbackMessages: Message[]): Promise<Message[]> {
+  if (!ID_PATTERN.test(id)) return fallbackMessages.slice()
+  try {
+    const text = await deps.readFile(transcriptPath(deps.dataDir, id))
+    const parsed = JSON.parse(text) as { messages?: unknown }
+    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.messages)) {
+      return parsed.messages as Message[]
+    }
+  } catch { /* missing or unreadable transcript falls back to active history messages */ }
+  return fallbackMessages.slice()
+}
+
+export async function saveTranscript(
+  deps: Deps,
+  id: string,
+  transcript: Transcript,
+  secrets: string[],
+  opts?: { alreadyRedacted?: boolean },
+): Promise<void> {
+  if (!ID_PATTERN.test(id)) throw new Error('invalid mutualist_id')
+  const raw = JSON.stringify(transcript)
+  const text = opts?.alreadyRedacted ? raw : redact(raw, secrets)
+  await deps.writeFile(transcriptPath(deps.dataDir, id), text)
+}
+
 // Text longer than max is cut to head + marker + tail (first max/2 + marker + last max/2).
-export function truncateToolOutput(text: string, max: number = MAX_TOOL_OUTPUT_CHARS): string {
+// When spill metadata is supplied, the marker names the spilled file path and line count for ranged Read.
+export function truncateToolOutput(
+  text: string,
+  max: number = MAX_TOOL_OUTPUT_CHARS,
+  spill?: { path: string; lines: number },
+): string {
   if (text.length <= max) return text
   const head = Math.floor(max / 2)
   const tail = max - head
-  const marker = '\n[output truncated: ' + text.length + ' characters, first ' + head + ' and last ' + tail + ' kept]\n'
+  const spillNote = spill
+    ? `; full output saved to ${spill.path} (${spill.lines} lines); use Read with offset/limit to inspect`
+    : ''
+  const marker = '\n[output truncated: ' + text.length + ' characters, first ' + head + ' and last ' + tail + ' kept' + spillNote + ']\n'
   return text.slice(0, head) + marker + (tail > 0 ? text.slice(text.length - tail) : '')
 }
 
-// Replaces the oldest role:tool contents by a short marker in O(n) until JSON.stringify(body) is at most limit UTF-8 bytes.
-// Returns a new request (the input is not mutated), or null when it cannot fit.
+// Strip reasoning_content from completed assistant turns while preserving an active in-turn tool-calling chain when requested.
+export function stripCompletedReasoning(messages: Message[], keepActiveChain: boolean): Message[] {
+  let lastUserIdx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'user') {
+      lastUserIdx = i
+      break
+    }
+  }
+  let changed = false
+  const out = messages.map((msg, idx) => {
+    if (msg.role !== 'assistant' || msg.reasoning_content === undefined) return msg
+    const inActiveToolChain = keepActiveChain && idx > lastUserIdx && Boolean(msg.tool_calls?.length)
+    if (inActiveToolChain) return msg
+    changed = true
+    const copy: AssistantMessage = { ...msg }
+    delete copy.reasoning_content
+    return copy
+  })
+  return changed ? out : messages
+}
+
+// Strips reasoning_content first, then replaces oldest role:tool contents by a short marker until JSON.stringify(body) <= limit UTF-8 bytes.
 export function trimToFit(body: ChatRequest, limit: number = MAX_BODY_BYTES): ChatRequest | null {
   const out: ChatRequest = { ...body, messages: body.messages.slice() }
-  let totalBytes = utf8Bytes(JSON.stringify(out))
+  const framingBytes = utf8Bytes(JSON.stringify({ ...body, messages: [] }))
+  const sepBytes = Math.max(0, out.messages.length - 1)
+  let totalBytes = framingBytes + sepBytes
+  for (const m of out.messages) totalBytes += messageJsonBytes(m)
+
+  // Step 1: trim reasoning_content from oldest assistant messages first.
+  for (let i = 0; totalBytes > limit && i < out.messages.length; i++) {
+    const msg = out.messages[i]!
+    if (msg.role !== 'assistant' || msg.reasoning_content === undefined) continue
+    const before = messageJsonBytes(msg)
+    const stripped: AssistantMessage = { ...msg }
+    delete stripped.reasoning_content
+    totalBytes += messageJsonBytes(stripped) - before
+    out.messages[i] = stripped
+  }
+
+  // Step 2: replace oldest tool outputs with short marker.
   for (let next = 0; totalBytes > limit && next < out.messages.length; next++) {
     const msg = out.messages[next]!
     if (msg.role !== 'tool' || msg.content === TRIMMED) continue
+    const before = messageJsonBytes(msg)
     const replaced = { ...msg, content: TRIMMED } as ChatRequest['messages'][number]
     if (typeof msg.content === 'string') {
       totalBytes += TRIMMED_JSON_BYTES - utf8Bytes(JSON.stringify(msg.content))
     } else {
-      totalBytes += utf8Bytes(JSON.stringify(replaced)) - utf8Bytes(JSON.stringify(msg))
+      totalBytes += messageJsonBytes(replaced) - before
     }
     out.messages[next] = replaced
   }
   return totalBytes <= limit ? out : null
+}
+
+// Lossless Step 1 context reduction before model-based Handoff-compact:
+// 1) strip reasoning_content from older turns;
+// 2) spill and replace oldest large tool outputs in active window with file references.
+export async function applyStep1ContextReduction(
+  deps: Deps,
+  id: string,
+  history: History,
+  keys: string[],
+  opts?: { minToolChars?: number },
+): Promise<{ removedBytes: number; modified: boolean }> {
+  const minChars = opts?.minToolChars ?? 500
+  let removedBytes = 0
+  let modified = false
+
+  // Strip older reasoning_content first
+  const stripped = stripCompletedReasoning(history.messages, true)
+  if (stripped !== history.messages) {
+    for (let i = 0; i < history.messages.length; i++) {
+      if (stripped[i] !== history.messages[i]) {
+        removedBytes += Math.max(0, messageJsonBytes(history.messages[i]!) - messageJsonBytes(stripped[i]!))
+      }
+    }
+    history.messages = stripped
+    modified = true
+  }
+
+  // Keep the most recent user message index so we prefer spilling older turns first, then earlier tool results in current turn
+  let lastUserIdx = -1
+  for (let i = history.messages.length - 1; i >= 0; i--) {
+    if (history.messages[i]?.role === 'user') {
+      lastUserIdx = i
+      break
+    }
+  }
+
+  const processToolAt = async (idx: number) => {
+    const msg = history.messages[idx]
+    if (!msg || msg.role !== 'tool') return
+    if (typeof msg.content !== 'string' || msg.content.length <= minChars) return
+    if (msg.content === TRIMMED || msg.content.startsWith('[output saved to ')) return
+
+    let ref = history.tool_output_refs?.[msg.tool_call_id]
+    if (!ref) {
+      const clean = redact(msg.content, keys)
+      const seq = (history.next_output_seq ?? 0) + 1
+      history.next_output_seq = seq
+      const path = spilledOutputPath(deps.dataDir, id, seq)
+      const lines = clean === '' ? 0 : clean.split('\n').length
+      await deps.writeFile(path, clean)
+      ref = { path, lines }
+      history.tool_output_refs ??= {}
+      history.tool_output_refs[msg.tool_call_id] = ref
+    }
+    const marker = `[output saved to ${ref.path} (${ref.lines} lines); use Read with offset/limit if needed]`
+    if (marker.length >= msg.content.length) return
+    const updated: Message = { ...msg, content: marker }
+    removedBytes += Math.max(0, messageJsonBytes(msg) - messageJsonBytes(updated))
+    history.messages[idx] = updated
+    modified = true
+  }
+
+  for (let i = 0; i < lastUserIdx; i++) {
+    await processToolAt(i)
+  }
+  // If nothing before lastUserIdx was large enough, also spill older tool outputs inside the current turn (leaving the very last message untouched)
+  if (removedBytes === 0) {
+    for (let i = lastUserIdx + 1; i < history.messages.length - 1; i++) {
+      await processToolAt(i)
+    }
+  }
+
+  return { removedBytes, modified }
+}
+
+// Partition active messages into [system], oldMessages (to summarize into Handoff), and recentMessages (to retain verbatim).
+// Never breaks an assistant(tool_calls) + tool response group.
+export function partitionForHandoff(messages: Message[]): {
+  systemMessage?: Message
+  oldMessages: Message[]
+  recentMessages: Message[]
+} {
+  if (messages.length <= 3) return { systemMessage: messages[0], oldMessages: [], recentMessages: messages.slice(1) }
+  const systemMessage = messages[0]?.role === 'system' ? messages[0] : undefined
+  const bodyStart = systemMessage ? 1 : 0
+
+  // Prefer keeping from the latest user turn (or latest clean turn boundary so at least 2 messages go to oldMessages).
+  let splitIdx = messages.length - 1
+  for (let i = messages.length - 1; i >= bodyStart; i--) {
+    if (messages[i]?.role === 'user') {
+      splitIdx = i
+      break
+    }
+  }
+  // If splitIdx leaves fewer than 2 old messages (e.g. a very long single-turn tool chain), keep only the last assistant+tool step.
+  if (splitIdx - bodyStart < 2) {
+    splitIdx = Math.max(bodyStart + 2, messages.length - 2)
+    while (splitIdx > bodyStart && messages[splitIdx]?.role === 'tool') {
+      splitIdx--
+    }
+  }
+  // Never start recentMessages on a tool message or in the middle of an assistant(tool_calls) group
+  while (splitIdx < messages.length && messages[splitIdx]?.role === 'tool') {
+    splitIdx++
+  }
+  if (splitIdx - bodyStart < 2) {
+    return { systemMessage, oldMessages: [], recentMessages: messages.slice(bodyStart) }
+  }
+  return {
+    systemMessage,
+    oldMessages: messages.slice(bodyStart, splitIdx),
+    recentMessages: messages.slice(splitIdx),
+  }
+}
+
+export function redactHistoryMessages(history: History, keys: string[]): void {
+  const active = keys.filter(Boolean)
+  if (!active.length) return
+  history.endpoint = redact(history.endpoint, active)
+  history.model = redact(history.model, active)
+  history.cwd = redact(history.cwd, active)
+  if (history.write_root !== undefined) history.write_root = redact(history.write_root, active)
+  if (history.handoff_summary !== undefined) history.handoff_summary = redact(history.handoff_summary, active)
+  if (history.runner_session_id !== undefined) history.runner_session_id = redact(history.runner_session_id, active)
+  history.messages = history.messages.map(m => redactMessage(m, active))
+}
+
+// Best-effort retention pruning for expired conversation and output files older than retentionDays.
+export async function pruneExpiredData(
+  deps: Pick<Deps, 'dataDir' | 'listDir' | 'removeFile'>,
+  retentionDays: number,
+  nowMs: number = Date.now(),
+): Promise<{ removedFiles: number; removedDirs: number }> {
+  if (!deps.listDir || !deps.removeFile || !Number.isFinite(retentionDays) || retentionDays <= 0) {
+    return { removedFiles: 0, removedDirs: 0 }
+  }
+  const cutoffMs = nowMs - retentionDays * 86_400_000
+  let removedFiles = 0
+  let removedDirs = 0
+
+  const convDir = deps.dataDir + '/conversations'
+  try {
+    const entries = await deps.listDir(convDir)
+    for (const ent of entries) {
+      if (ent.kind !== 'file') continue
+      if (ent.mtimeMs > 0 && ent.mtimeMs < cutoffMs) {
+        try {
+          await deps.removeFile(convDir + '/' + ent.name)
+          removedFiles++
+        } catch { /* ignore individual removal errors */ }
+      }
+    }
+  } catch { /* missing dir or unavailable listDir */ }
+
+  const outDir = deps.dataDir + '/outputs'
+  try {
+    const idDirs = await deps.listDir(outDir)
+    for (const dirEnt of idDirs) {
+      const subPath = outDir + '/' + dirEnt.name
+      if (dirEnt.kind === 'file') {
+        if (dirEnt.mtimeMs > 0 && dirEnt.mtimeMs < cutoffMs) {
+          try {
+            await deps.removeFile(subPath)
+            removedFiles++
+          } catch { /* ignore */ }
+        }
+        continue
+      }
+      if (dirEnt.kind !== 'dir') continue
+      try {
+        const children = await deps.listDir(subPath)
+        let kept = 0
+        for (const child of children) {
+          if (child.kind === 'file' && child.mtimeMs > 0 && child.mtimeMs < cutoffMs) {
+            try {
+              await deps.removeFile(subPath + '/' + child.name)
+              removedFiles++
+            } catch {
+              kept++
+            }
+          } else {
+            kept++
+          }
+        }
+        if (kept === 0) {
+          try {
+            await deps.removeFile(subPath)
+            removedDirs++
+          } catch { /* ignore non-empty or denied dir */ }
+        }
+      } catch { /* ignore */ }
+    }
+  } catch { /* missing dir or unavailable listDir */ }
+
+  return { removedFiles, removedDirs }
 }

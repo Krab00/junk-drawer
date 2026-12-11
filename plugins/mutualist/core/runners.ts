@@ -10,6 +10,7 @@ export interface RunnerExecOptions {
   model: string
   mode: AgentMode
   sessionId?: string
+  conversationId?: string
 }
 
 export interface ParsedRunnerOutput {
@@ -21,11 +22,31 @@ export interface ParsedRunnerOutput {
 }
 
 export type CliRunnerOutcome =
-  | { text: string; sessionId?: string; usage?: Usage; steps: number }
-  | { error: string }
+  | { text: string; sessionId?: string; usage?: Usage; steps: number; generationMs: number }
+  | { error: string; spawned: boolean; permissionDenied?: boolean }
 
 const SNIPPET_CHARS = 400
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+export function validateRunnerArgs(_runner: CliRunner, ep: Endpoint, mode: AgentMode): string | undefined {
+  if (!ep.args?.length) return undefined
+  if (mode === 'read_only') {
+    for (const raw of ep.args) {
+      const lower = raw.toLowerCase()
+      if (
+        lower === '--auto'
+        || lower === '--agent'
+        || lower.startsWith('--agent=')
+        || lower === '--tools'
+        || lower.startsWith('--tools=')
+        || lower.startsWith('--dangerously-')
+      ) {
+        return `conflicting mode flag ${raw} in args is not allowed in read_only mode`
+      }
+    }
+  }
+  return undefined
+}
 
 export function buildRunnerArgv(runner: CliRunner, ep: Endpoint, opts: RunnerExecOptions): string[] {
   if (runner === 'opencode') {
@@ -36,8 +57,8 @@ export function buildRunnerArgv(runner: CliRunner, ep: Endpoint, opts: RunnerExe
       '--dir', opts.cwd,
       ...(opts.model ? ['-m', opts.model] : []),
       ...(opts.sessionId ? ['-s', opts.sessionId] : []),
-      ...(opts.mode === 'read_only' ? ['--agent', 'plan'] : ['--auto']),
       ...(ep.args ?? []),
+      ...(opts.mode === 'read_only' ? ['--agent', 'plan'] : ['--auto']),
       '--',
       opts.prompt,
     ]
@@ -48,8 +69,9 @@ export function buildRunnerArgv(runner: CliRunner, ep: Endpoint, opts: RunnerExe
     '--mode', 'json',
     ...(opts.model ? ['--model', opts.model] : []),
     ...(opts.sessionId ? ['--session', opts.sessionId] : []),
-    ...(opts.mode === 'read_only' ? ['--tools', 'read,grep,find,ls'] : []),
     ...(ep.args ?? []),
+    ...(opts.mode === 'read_only' ? ['--tools', 'read,grep,find,ls'] : []),
+    '--',
     opts.prompt,
   ]
 }
@@ -237,6 +259,9 @@ export function parseRunnerOutput(_runner: CliRunner, stdout: string): ParsedRun
   return out
 }
 
+const isPreSpawnErrorText = (msg: string) =>
+  /\b(ENOENT|EACCES|EPERM|EISDIR|ENOEXEC|ENOTDIR|spawn)\b|cannot start|not found/i.test(msg)
+
 export async function runCliRunner(
   runner: CliRunner,
   ep: Endpoint,
@@ -247,27 +272,58 @@ export async function runCliRunner(
   const keys = [ep.apiKey, ...secrets]
   const scrub = (s: string) => redact(s, keys)
   if (deps.signal?.aborted) {
-    return { error: 'interrupted: the call was aborted before running ' + runner }
+    return { error: 'interrupted: the call was aborted before running ' + runner, spawned: false }
+  }
+  const argErr = validateRunnerArgs(runner, ep, opts.mode)
+  if (argErr) {
+    return { error: scrub(`${runner} ${argErr}`), spawned: false }
   }
   if (!deps.execArgv) {
-    return { error: `runner ${runner} requires execArgv` }
+    return { error: `runner ${runner} requires execArgv`, spawned: false }
   }
   const argv = buildRunnerArgv(runner, ep, opts)
+  if (deps.checkRunnerPermission) {
+    const perm = await deps.checkRunnerPermission(runner, argv, {
+      cwd: opts.cwd,
+      mode: opts.mode,
+      conversationId: opts.conversationId ?? '',
+    })
+    if (!perm.allowed) {
+      return { error: scrub(perm.reason).slice(0, SNIPPET_CHARS), spawned: false, permissionDenied: true }
+    }
+  }
+  const now = deps.now ?? Date.now
+  const t0 = now()
   let res
   try {
     res = await deps.execArgv(argv, { cwd: opts.cwd, timeoutMs: REQUEST_TIMEOUT_MS })
   } catch (err) {
-    return { error: scrub(`${runner} failed: ${message(err)}`).slice(0, SNIPPET_CHARS) }
+    const msg = message(err)
+    return { error: scrub(`${runner} failed: ${msg}`).slice(0, SNIPPET_CHARS), spawned: !isPreSpawnErrorText(msg) }
+  }
+  const generationMs = Math.max(0, now() - t0)
+  if (res.spawnError) {
+    const detail = scrub((res.stderr || res.stdout || 'spawn failed').trim()).slice(0, SNIPPET_CHARS)
+    return { error: `${runner} failed to start: ${detail}`, spawned: false }
+  }
+  if (res.stdoutTruncated) {
+    return { error: `${runner} output was truncated (>4 MiB); refusing incomplete output`, spawned: true }
   }
   if (res.exitCode !== 0) {
     const detail = scrub((res.stderr || res.stdout || '').trim()).slice(0, SNIPPET_CHARS)
-    return { error: `${runner} exited with code ${res.exitCode}${detail ? ': ' + detail : ''}` }
+    return { error: `${runner} exited with code ${res.exitCode}${detail ? ': ' + detail : ''}`, spawned: true }
+  }
+  if (res.stdout.trim() === '') {
+    return { error: `${runner} returned empty output`, spawned: true }
   }
   const parsed = parseRunnerOutput(runner, res.stdout)
   if (parsed.error) {
-    return { error: `${runner} error: ${scrub(parsed.error).slice(0, SNIPPET_CHARS)}` }
+    return { error: `${runner} error: ${scrub(parsed.error).slice(0, SNIPPET_CHARS)}`, spawned: true }
   }
-  const out: CliRunnerOutcome = { text: scrub(parsed.text), steps: parsed.steps }
+  if (parsed.text.trim() === '') {
+    return { error: `${runner} returned empty response`, spawned: true }
+  }
+  const out: CliRunnerOutcome = { text: scrub(parsed.text), steps: parsed.steps, generationMs }
   if (parsed.sessionId !== undefined) out.sessionId = scrub(parsed.sessionId)
   if (parsed.usage !== undefined) out.usage = parsed.usage
   return out

@@ -62,7 +62,8 @@ test('AC5: tool_calls run, one role:tool message per call id, then a final reply
   expect(o.steps).toBe(2)
   expect(o.requests).toBe(2)
   expect(ID_PATTERN.test(o.mutualist_id as string)).toBe(true)
-  expect(Object.keys(o).sort()).toEqual(['endpoint', 'files_changed', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
+  expect(o.endpoint_info).toEqual({ name: 'default', base_url_host: 'api.example.invalid', model: MODEL })
+  expect(Object.keys(o).sort()).toEqual(['endpoint', 'endpoint_info', 'files_changed', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
 })
 
 test('AC2: Write, Edit, Read, Grep, Glob, Bash delegate via $.tool.check + $.tool.call respecting cwd and read_only', OPTS, async ($, on) => {
@@ -87,10 +88,11 @@ test('AC2: Write, Edit, Read, Grep, Glob, Bash delegate via $.tool.check + $.too
   expect(toolMsgs(w.body(3)).at(-1)!.content).toContain('one three')
   expect(toolMsgs(w.body(4)).slice(-2).map(m => m.content)).toEqual(['/proj/out.txt', '/proj/out.txt'])
 
-  // Bash in different cwd wraps cd <quoted cwd> && <cmd>; in sessionCwd runs verbatim
+  // Bash in different cwd wraps (cd <quoted cwd> && <cmd>) while $.tool.check sees bare command; in sessionCwd runs verbatim
   w.replies.push(toolReply([['Bash', { command: 'echo hi' }]]), reply({ content: 'ran1' }))
   expect(done(await run($, { prompt: 'bash1', cwd: '/proj' })).status).toBe('done')
-  expect(w.runs.at(-1)!.argv).toEqual(['bash', '-c', "cd '/proj' && echo hi"])
+  expect(w.runs.at(-1)!.argv).toEqual(['bash', '-c', "(cd '/proj' && echo hi)"])
+  expect(w.toolChecks.filter(c => c.tool === 'Bash' && !c.tool_use_id).at(-1)!.input).toEqual({ command: 'echo hi' })
 
   w.replies.push(toolReply([['Bash', { command: 'echo lo' }]]), reply({ content: 'ran2' }))
   expect(done(await run($, { prompt: 'bash2' })).status).toBe('done')
@@ -263,7 +265,7 @@ test('AC9: no stored history file holds the api key', OPTS, async ($, on) => {
   const r = done(await run($, { prompt: 'remember ' + KEY }))
   expect(r.status).toBe('done')
   const stored = [...w.files.entries()].filter(([p]) => p.startsWith(DATA + '/conversations/'))
-  expect(stored.length).toBe(1)
+  expect(stored.length).toBe(2) // .json + .transcript.json
   for (const [, text] of stored) expect(text).not.toContain(KEY)
 })
 
@@ -530,7 +532,7 @@ test('AC3: runner=pi executes via $.process.run(argv) in read_only and write mod
   expect(r.status).toBe('done')
   expect(r.runner).toBe('pi')
   expect(r.result).toBe('pi ok')
-  expect(w.runs[0]!.argv).toEqual(['pi', '-p', '--mode', 'json', '--model', 'sonnet', '--tools', 'read,grep,find,ls', 'scan'])
+  expect(w.runs[0]!.argv).toEqual(['pi', '-p', '--mode', 'json', '--model', 'sonnet', '--tools', 'read,grep,find,ls', '--', 'scan'])
 })
 
 test('AC2: $.tool.check ask blocks $.tool.call and unlisted host tool parameters are stripped before check and call', OPTS, async ($, on) => {
@@ -953,4 +955,113 @@ test('AC7 (P0.7): catch and outer .catch handler preserve mutualist_id and files
   expect(innerCaught.deny).toContain(r1.mutualist_id)
   const outerCaught = y.triggerCatch({ prompt: 'turn 2', mutualist_id: r1.mutualist_id })
   expect(outerCaught.deny).toContain(r1.mutualist_id)
+})
+
+test('AC4 (D3/D4/D17/D18): CLI runner is gated by P0.3 (ask/deny), rejects truncated/empty stdout, and never fails over post-start', {
+  options: { endpoints_file: '/home/u/cli-ep.json', api_key: KEY },
+}, async ($, on) => {
+  const w = world(on)
+  w.files.set('/home/u/cli-ep.json', JSON.stringify({
+    endpoints: [
+      { name: 'oc', runner: 'opencode', model: 'oc-model', args: ['--agent', 'build'] },
+    ],
+  }))
+  await start($)
+
+  // 1. Conflicting mode flag in ep.args rejected in read_only mode without spawning
+  const conflict = await run($, { prompt: 'scan', mode: 'read_only' })
+  expect(conflict.deny).toBeDefined()
+  expect(w.runs).toHaveLength(0)
+
+  // 2. P0.3 ask -> headless refuses without running; Allow once permits once
+  w.files.set('/home/u/cli-ep.json', JSON.stringify({
+    endpoints: [
+      { name: 'oc', runner: 'opencode', model: 'oc-model' },
+      { name: 'oa', runner: 'builtin', base_url: BASE, model: MODEL, api_key: KEY },
+    ],
+  }))
+  w.checkTool = (t) => (t === 'Bash' ? { decision: 'ask', reason: 'confirm runner' } : { decision: 'allow' })
+  w.askUser = undefined
+  const rNoUi = await run($, { prompt: 'do work' })
+  expect(rNoUi.deny).toContain('confirm runner')
+  expect(w.runs).toHaveLength(0)
+
+  w.askUser = () => 'Allow once'
+  w.exec = () => ({ exitCode: 0, stdout: JSON.stringify({ type: 'text', sessionID: 's1', part: { text: 'oc ok' } }), stderr: '' })
+  const rOk = done(await run($, { prompt: 'do work' }))
+  expect(rOk.status).toBe('done')
+  expect(w.runs).toHaveLength(1)
+
+  // 3. Truncated stdout -> error, NO failover to oa
+  w.checkTool = () => ({ decision: 'allow' })
+  w.exec = () => ({ exitCode: 0, stdout: 'cut...', stderr: '', isStdoutTruncated: true })
+  w.replies.push(reply({ content: 'must not fail over' }))
+  const rTrunc = await run($, { prompt: 'big' })
+  expect(rTrunc.deny).toContain('truncated')
+  expect(w.sent).toHaveLength(0)
+
+  // 4. Pre-spawn ENOENT fails over to oa cleanly
+  w.exec = () => new Error('spawn opencode ENOENT')
+  const rFailover = done(await run($, { prompt: 'fallback' }))
+  expect(rFailover.endpoint).toBe('oa')
+  expect(w.sent).toHaveLength(1)
+})
+
+test('AC3 + AC19: spilled >30k output, untouched transcript.json, 85% Handoff-compact with key redaction across all files', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL, context_tokens: 1000, compact_at_pct: 85 },
+}, async ($, on) => {
+  const w = world(on)
+  w.files.set(SESSION_CWD + '/big.txt', 'H'.repeat(16000) + 'KEY=' + KEY + 'M'.repeat(5000) + 'T'.repeat(16000))
+  w.replies.push(
+    toolReply([['Read', { file_path: 'big.txt' }]]),
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'read big ' + KEY } }],
+        usage: { prompt_tokens: 900, completion_tokens: 20, total_tokens: 920 },
+      }),
+    },
+  )
+  await start($)
+  const r1 = done(await run($, { prompt: 'read big.txt' }))
+  expect(r1.status).toBe('done')
+  const spillFile = DATA + '/outputs/' + r1.mutualist_id + '/1.txt'
+  expect(w.files.has(spillFile)).toBe(true)
+  expect(w.files.get(spillFile)).not.toContain(KEY)
+  expect(w.files.get(spillFile)).toContain('[redacted]')
+  expect(w.files.has(DATA + '/conversations/' + r1.mutualist_id + '.transcript.json')).toBe(true)
+
+  // Turn 2: prompt_tokens 900 >= 850 -> Step 1 spills/replaces tool output; if still above threshold (or via another big turn), runs Handoff-compact
+  w.replies.push(reply({ content: 'turn 2 ok' }))
+  const r2 = done(await run($, { prompt: 'next', mutualist_id: r1.mutualist_id }))
+  expect(r2.status).toBe('done')
+  for (const [p, text] of w.files) {
+    if (p.startsWith(DATA)) expect(text).not.toContain(KEY)
+  }
+})
+
+test('AC7: system prompt carries session.info platform and vcs.detect/status git state refreshed on continuation; verify gated by P0.3', OPTS, async ($, on) => {
+  const w = world(on, { platform: 'linux', git: { branch: 'feat/x', dirtyCount: 1 } })
+  w.exec = () => ({ exitCode: 0, stdout: 'tests passed', stderr: '' })
+  await start($)
+  w.replies.push(reply({ content: 'done 1' }))
+  const r1 = done(await run($, { prompt: 'implement', verify: 'npm test' })) as Record<string, unknown>
+  expect(r1.status).toBe('done')
+  expect(r1.verify).toEqual({ command: 'npm test', exit_code: 0, output: 'exit code: 0\nstdout:\ntests passed\nstderr:\n' })
+  const sys1 = w.body(0).messages[0]!.content!
+  expect(sys1).toContain('os=linux')
+  expect(sys1).toContain('feat/x')
+  expect(sys1).toContain('dirty')
+
+  // Git state refreshes on continuation and verify in read_only is refused without calling Bash
+  w.gitInfo = { branch: 'feat/x', dirtyCount: 0 }
+  w.toolCalls.length = 0
+  w.replies.push(reply({ content: 'reviewed' }))
+  const r2 = done(await run($, { prompt: 'review', mutualist_id: r1.mutualist_id, mode: 'read_only', verify: 'npm test' })) as Record<string, unknown>
+  expect(w.body(1).messages[0]!.content!).toContain('clean')
+  expect(w.toolCalls).toHaveLength(0)
+  expect((r2.verify as { exit_code: number; output: string }).exit_code).toBe(-1)
+  expect((r2.verify as { exit_code: number; output: string }).output).toContain('read_only')
 })

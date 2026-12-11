@@ -1,5 +1,19 @@
 import { expect, test } from 'claude-code/testing'
-import { historyPath, loadHistory, saveHistory, trimToFit, truncateToolOutput } from '../core/history'
+import {
+  applyStep1ContextReduction,
+  historyPath,
+  loadHistory,
+  loadTranscript,
+  partitionForHandoff,
+  pruneExpiredData,
+  saveHistory,
+  saveTranscript,
+  spilledOutputPath,
+  stripCompletedReasoning,
+  transcriptPath,
+  trimToFit,
+  truncateToolOutput,
+} from '../core/history'
 import type { ChatRequest, Deps, History, Message } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
@@ -323,4 +337,129 @@ test('AC6: trimToFit handles thousands of messages in O(n) linear time and match
   expect(out).not.toBeNull()
   expect(bytes(out)).toBeLessThanOrEqual(limit)
   expect(elapsed).toBeLessThan(1000)
+})
+
+test('AC1: trimToFit strips reasoning_content from older assistant messages before trimming tool outputs', () => {
+  const bigReasoning = 'R'.repeat(600)
+  const toolContent = 'T'.repeat(200)
+  const r: ChatRequest = {
+    model: 'm',
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'go' },
+      { role: 'assistant', content: null, reasoning_content: bigReasoning, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: toolContent },
+    ],
+    tools: [],
+  }
+  const out = trimToFit(r, bytes(r) - 200)!
+  expect(out).not.toBeNull()
+  expect((out.messages[2] as { reasoning_content?: string }).reasoning_content).toBeUndefined()
+  expect((out.messages[3] as { content: string }).content).toBe(toolContent)
+})
+
+test('AC1: stripCompletedReasoning removes reasoning_content from completed turns while preserving active chain when requested', () => {
+  const msgs: Message[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'turn 1' },
+    { role: 'assistant', content: null, reasoning_content: 'old step', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+    { role: 'assistant', content: 'done 1', reasoning_content: 'old final' },
+    { role: 'user', content: 'turn 2' },
+    { role: 'assistant', content: null, reasoning_content: 'active step', tool_calls: [{ id: 'c2', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c2', content: 'ok2' },
+  ]
+  const active = stripCompletedReasoning(msgs, true)
+  expect((active[2] as { reasoning_content?: string }).reasoning_content).toBeUndefined()
+  expect((active[4] as { reasoning_content?: string }).reasoning_content).toBeUndefined()
+  expect((active[6] as { reasoning_content?: string }).reasoning_content).toBe('active step')
+
+  const completed = stripCompletedReasoning(msgs, false)
+  expect((completed[6] as { reasoning_content?: string }).reasoning_content).toBeUndefined()
+})
+
+test('AC3: truncateToolOutput includes spill path and line count when provided and transcriptPath/saveTranscript stay separate', async () => {
+  const { fake, deps } = spy()
+  const spill = spilledOutputPath('/data', 'id1', 1)
+  expect(spill).toBe('/data/outputs/id1/1.txt')
+  expect(transcriptPath('/data', 'id1')).toBe('/data/conversations/id1.transcript.json')
+  const longText = Array.from({ length: 400 }, (_, i) => `line-${i}-${'x'.repeat(80)}`).join('\n')
+  const cut = truncateToolOutput(longText, 30000, { path: spill, lines: 400 })
+  expect(cut).toContain(spill)
+  expect(cut).toContain('400 lines')
+  expect(cut).toContain('Read')
+  expect(cut.length).toBeLessThan(31000)
+
+  const tx = { id: 'id1', endpoint: 'default', model: 'm', cwd: '/work', messages: H.messages }
+  await saveTranscript(deps, 'id1', tx, [])
+  expect(fake.files.has('/data/conversations/id1.transcript.json')).toBe(true)
+  expect(await loadTranscript(deps, 'id1', [])).toEqual(tx.messages)
+})
+
+test('AC3: applyStep1ContextReduction spills large tool outputs and partitionForHandoff keeps assistant+tool pairs intact', async () => {
+  const { fake, deps } = spy()
+  const bigOut = 'line1\nline2\n' + 'Z'.repeat(2000)
+  const msgs: Message[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'u1' },
+    { role: 'assistant', content: null, reasoning_content: 'r1', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'shell', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: bigOut },
+    { role: 'assistant', content: 'a1' },
+    { role: 'user', content: 'u2' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c2', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c2', content: 'recent' },
+  ]
+  const h: History = { endpoint: 'default', model: 'm', cwd: '/work', messages: msgs }
+  const reduced = await applyStep1ContextReduction(deps, 'id1', h, [])
+  expect(reduced.removedBytes).toBeGreaterThan(1500)
+  expect((h.messages[2] as { reasoning_content?: string }).reasoning_content).toBeUndefined()
+  expect((h.messages[3] as { content: string }).content).toContain('/data/outputs/id1/1.txt')
+  expect(fake.files.get('/data/outputs/id1/1.txt')).toBe(bigOut)
+
+  const part = partitionForHandoff(h.messages)
+  expect(part.oldMessages.length).toBeGreaterThan(0)
+  expect(part.recentMessages[0]?.role).not.toBe('tool')
+})
+
+test('AC5 (D21): pruneExpiredData deletes expired conversation and output files older than retention_days', async () => {
+  const f = fakeDeps()
+  const now = 100 * 86_400_000
+  const mtimes = new Map<string, number>([
+    ['/data/conversations/old1.json', now - 31 * 86_400_000],
+    ['/data/conversations/old1.transcript.json', now - 31 * 86_400_000],
+    ['/data/conversations/fresh.json', now - 5 * 86_400_000],
+    ['/data/outputs/old1/1.txt', now - 35 * 86_400_000],
+    ['/data/outputs/fresh/1.txt', now - 2 * 86_400_000],
+  ])
+  for (const p of mtimes.keys()) f.files.set(p, 'data')
+  const removed: string[] = []
+  f.deps.listDir = async dir => {
+    if (dir === '/data/conversations') {
+      return [...f.files.keys()]
+        .filter(p => p.startsWith('/data/conversations/'))
+        .map(p => ({ name: p.split('/').pop()!, kind: 'file' as const, size: 4, mtimeMs: mtimes.get(p) ?? 0, isLink: false }))
+    }
+    if (dir === '/data/outputs') {
+      const dirs = new Set([...f.files.keys()].filter(p => p.startsWith('/data/outputs/')).map(p => p.split('/')[3]!))
+      return [...dirs].map(name => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false }))
+    }
+    if (dir.startsWith('/data/outputs/')) {
+      const prefix = dir + '/'
+      return [...f.files.keys()]
+        .filter(p => p.startsWith(prefix))
+        .map(p => ({ name: p.split('/').pop()!, kind: 'file' as const, size: 4, mtimeMs: mtimes.get(p) ?? 0, isLink: false }))
+    }
+    return []
+  }
+  f.deps.removeFile = async p => {
+    removed.push(p)
+    f.files.delete(p)
+  }
+  await pruneExpiredData(f.deps, 30, now)
+  expect(f.files.has('/data/conversations/old1.json')).toBe(false)
+  expect(f.files.has('/data/conversations/old1.transcript.json')).toBe(false)
+  expect(f.files.has('/data/outputs/old1/1.txt')).toBe(false)
+  expect(removed).toContain('/data/outputs/old1')
+  expect(f.files.has('/data/conversations/fresh.json')).toBe(true)
+  expect(f.files.has('/data/outputs/fresh/1.txt')).toBe(true)
 })

@@ -1,5 +1,5 @@
 import { MAX_ATTEMPTS, MAX_INLINE_RETRY_AFTER_S, REQUEST_TIMEOUT_MS, RETRY_STATUSES } from './contract'
-import type { AssistantMessage, ChatRequest, Config, Deps, ToolCall, Usage } from './contract'
+import type { AssistantMessage, ChatRequest, Config, Deps, FetchInit, ToolCall, Usage } from './contract'
 import { redact } from './endpoints'
 
 const MAX_RETRY_AFTER_S = 600
@@ -12,7 +12,7 @@ export interface RetryBudget {
 
 export interface RequestOptions {
   budget?: RetryBudget
-  stats?: { requests: number }
+  stats?: { requests: number; generationMs?: number }
 }
 
 export type CompletionResult =
@@ -26,12 +26,15 @@ export type CompletionResult =
   | {
       error: string
       retryAfterS?: number
+      httpStatus?: number
+      midStream?: boolean
     }
 
 type AttemptOutcome =
-  | { done: Extract<CompletionResult, { message: AssistantMessage }> }
+  | { done: Extract<CompletionResult, { message: AssistantMessage }>; generationMs?: number }
   | { httpError: { status: number; headers: Record<string, string>; bodyText: string } }
-  | { parseError: string }
+  | { parseError: string; midStream?: boolean }
+  | { networkError: unknown; sawFirstByte: boolean }
 
 function header(headers: Record<string, string>, name: string): string | undefined {
   const direct = headers[name]
@@ -58,13 +61,25 @@ function parseUsage(v: unknown): Usage | undefined {
   if (prompt === undefined && completion === undefined && total === undefined) return undefined
   const p = prompt ?? 0
   const c = completion ?? 0
-  return { prompt_tokens: p, completion_tokens: c, total_tokens: total ?? p + c }
+  const out: Usage = { prompt_tokens: p, completion_tokens: c, total_tokens: total ?? p + c }
+  const pDetails = typeof u.prompt_tokens_details === 'object' && u.prompt_tokens_details !== null && !Array.isArray(u.prompt_tokens_details)
+    ? (u.prompt_tokens_details as Record<string, unknown>)
+    : undefined
+  const cDetails = typeof u.completion_tokens_details === 'object' && u.completion_tokens_details !== null && !Array.isArray(u.completion_tokens_details)
+    ? (u.completion_tokens_details as Record<string, unknown>)
+    : undefined
+  const cached = num(pDetails?.cached_tokens) ?? num(u.cached_tokens)
+  const reasoning = num(cDetails?.reasoning_tokens) ?? num(u.reasoning_tokens)
+  if (cached !== undefined) out.cached_tokens = cached
+  if (reasoning !== undefined) out.reasoning_tokens = reasoning
+  return out
 }
 
 function parseJsonCompletion(
   text: string,
   servedBy: string | undefined,
   snippet: (t: string) => string,
+  generationMs?: number,
 ): AttemptOutcome {
   let parsed: unknown
   try {
@@ -93,34 +108,45 @@ function parseJsonCompletion(
   const usage = parseUsage(obj?.usage)
   if (usage !== undefined) done.usage = usage
   if (servedBy !== undefined) done.servedBy = servedBy
-  return { done }
+  return { done, ...(generationMs !== undefined ? { generationMs } : {}) }
 }
 
 async function fetchAttempt(
   url: string,
-  init: { method: 'POST'; headers: Record<string, string>; body: string; timeoutMs: number },
+  init: FetchInit,
   deps: Deps,
   snippet: (t: string) => string,
 ): Promise<AttemptOutcome> {
-  const res = await deps.fetch(url, init)
+  const now = deps.now ?? Date.now
+  const t0 = now()
+  let res
+  try {
+    res = await deps.fetch(url, init)
+  } catch (err) {
+    return { networkError: err, sawFirstByte: false }
+  }
+  const genMs = Math.max(0, now() - t0)
   if (!res.ok) return { httpError: { status: res.status, headers: res.headers, bodyText: res.text } }
-  return parseJsonCompletion(res.text, servedByFromHeaders(res.headers), snippet)
+  return parseJsonCompletion(res.text, servedByFromHeaders(res.headers), snippet, genMs)
 }
 
 async function streamAttempt(
   url: string,
-  init: { method: 'POST'; headers: Record<string, string>; body: string; timeoutMs: number },
+  init: FetchInit,
   deps: Deps,
   snippet: (t: string) => string,
 ): Promise<AttemptOutcome> {
-  const reqStartMs = Date.now()
+  const now = deps.now ?? Date.now
+  const reqStartMs = now()
   const feed = deps.fetchStream!(url, init)
   feed.result.catch(() => {}) // prevent unhandled rejection if chunk iteration rejects early
 
   let lineBuf = ''
   let rawAccum = ''
+  let sawFirstByte = false
   let sawSseData = false
   let sawValidEvent = false
+  let sawDone = false
   let streamError: string | undefined
   let content = ''
   let hasContent = false
@@ -135,7 +161,11 @@ async function streamAttempt(
     if (!line.startsWith('data:')) return
     sawSseData = true
     const payload = line.slice(5).trim()
-    if (payload === '' || payload === '[DONE]') return
+    if (payload === '') return
+    if (payload === '[DONE]') {
+      sawDone = true
+      return
+    }
     let ev: unknown
     try {
       ev = JSON.parse(payload)
@@ -170,7 +200,7 @@ async function streamAttempt(
     const d = delta as Record<string, unknown>
 
     if (typeof d.content === 'string') {
-      if (d.content.length > 0 && firstTokenMs === undefined) firstTokenMs = Math.max(0, Date.now() - reqStartMs)
+      if (d.content.length > 0 && firstTokenMs === undefined) firstTokenMs = Math.max(0, now() - reqStartMs)
       content += d.content
       hasContent = true
     }
@@ -180,14 +210,14 @@ async function streamAttempt(
         ? d.reasoning
         : undefined
     if (rDelta !== undefined && rDelta.length > 0) {
-      if (firstTokenMs === undefined) firstTokenMs = Math.max(0, Date.now() - reqStartMs)
+      if (firstTokenMs === undefined) firstTokenMs = Math.max(0, now() - reqStartMs)
       reasoningContent += rDelta
     }
     if (Array.isArray(d.tool_calls)) {
       for (const rawTc of d.tool_calls) {
         if (!rawTc || typeof rawTc !== 'object') continue
         const tc = rawTc as Record<string, unknown>
-        if (firstTokenMs === undefined) firstTokenMs = Math.max(0, Date.now() - reqStartMs)
+        if (firstTokenMs === undefined) firstTokenMs = Math.max(0, now() - reqStartMs)
         const idx = typeof tc.index === 'number'
           ? tc.index
           : typeof tc.id === 'string' && tc.id !== ''
@@ -206,27 +236,37 @@ async function streamAttempt(
     }
   }
 
-  for await (const chunk of feed) {
-    if (!sawSseData || rawAccum.length < MAX_ERROR_BODY_CHARS) {
-      rawAccum += chunk
+  let res
+  try {
+    for await (const chunk of feed) {
+      if (chunk.length > 0) sawFirstByte = true
+      if (!sawSseData || rawAccum.length < MAX_ERROR_BODY_CHARS) {
+        rawAccum += chunk
+      }
+      lineBuf += chunk
+      let nl: number
+      while ((nl = lineBuf.indexOf('\n')) !== -1) {
+        const line = lineBuf.slice(0, nl).replace(/\r$/, '')
+        lineBuf = lineBuf.slice(nl + 1)
+        handleLine(line)
+      }
     }
-    lineBuf += chunk
-    let nl: number
-    while ((nl = lineBuf.indexOf('\n')) !== -1) {
-      const line = lineBuf.slice(0, nl).replace(/\r$/, '')
-      lineBuf = lineBuf.slice(nl + 1)
-      handleLine(line)
-    }
+    if (lineBuf.length > 0) handleLine(lineBuf.replace(/\r$/, ''))
+    res = await feed.result
+  } catch (err) {
+    return { networkError: err, sawFirstByte }
   }
-  if (lineBuf.length > 0) handleLine(lineBuf.replace(/\r$/, ''))
 
-  const res = await feed.result
+  const generationMs = Math.max(0, now() - reqStartMs)
   const servedBy = servedByFromHeaders(res.headers)
   const bodyText = rawAccum || res.text
   if (!res.ok) return { httpError: { status: res.status, headers: res.headers, bodyText } }
-  if (streamError !== undefined) return { parseError: 'model stream error: ' + snippet(streamError) }
-  if (!sawSseData) return parseJsonCompletion(bodyText, servedBy, snippet)
-  if (!sawValidEvent) return { parseError: 'model reply stream had no completion events: ' + snippet(bodyText) }
+  if (streamError !== undefined) return { parseError: 'model stream error: ' + snippet(streamError), midStream: sawFirstByte }
+  if (!sawSseData) return parseJsonCompletion(bodyText, servedBy, snippet, generationMs)
+  if (!sawValidEvent) return { parseError: 'model reply stream had no completion events: ' + snippet(bodyText), midStream: sawFirstByte }
+  if (finishReason === undefined && !sawDone) {
+    return { parseError: 'model reply stream closed without finish_reason or [DONE]', midStream: sawFirstByte }
+  }
 
   const toolCalls = [...toolCallsMap.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v)
   const msgContent = hasContent && (content !== '' || toolCalls.length === 0) ? content : null
@@ -239,7 +279,7 @@ async function streamAttempt(
   if (usage !== undefined) done.usage = usage
   if (firstTokenMs !== undefined) done.firstTokenMs = firstTokenMs
   if (servedBy !== undefined) done.servedBy = servedBy
-  return { done }
+  return { done, generationMs }
 }
 
 // Wait before retry number attempt + 1 (attempt counts from 0): Retry-After seconds when given, else exponential.
@@ -249,7 +289,7 @@ export function backoffMs(attempt: number, retryAfter: string | undefined): numb
   return 1000 * 2 ** attempt
 }
 
-// POST <baseUrl>/chat/completions with streaming, retry (429/503/529, 1x network retry), and 3s call-level sleep budget cap.
+// POST <baseUrl>/chat/completions with streaming, retry (429/503/529, 1x pre-first-byte network retry), and 3s call-level sleep budget cap shared across endpoints.
 // Never throws; an error text holds neither config.apiKey nor any of secrets.
 export async function requestCompletion(
   config: Config,
@@ -263,27 +303,36 @@ export async function requestCompletion(
   const url = config.baseUrl.replace(/\/+$/, '') + '/chat/completions'
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (config.apiKey) headers.authorization = 'Bearer ' + config.apiKey
-  const payload = deps.fetchStream ? { ...body, stream: true } : body
-  const init = { method: 'POST' as const, headers, body: JSON.stringify(payload), timeoutMs: REQUEST_TIMEOUT_MS }
+  const payload = deps.fetchStream ? { ...body, stream: true, stream_options: { include_usage: true } } : body
+  const init: FetchInit = { method: 'POST', headers, body: JSON.stringify(payload), timeoutMs: REQUEST_TIMEOUT_MS }
   const budget = opts.budget ?? { remainingMs: MAX_INLINE_RETRY_AFTER_S * 1000 }
   let networkRetried = false
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     if (deps.signal?.aborted) return { error: 'interrupted: the call was aborted before the model request' }
     if (opts.stats) opts.stats.requests++
-    let outcome: AttemptOutcome
-    try {
-      outcome = deps.fetchStream
-        ? await streamAttempt(url, init, deps, snippet)
-        : await fetchAttempt(url, init, deps, snippet)
-    } catch (err) {
+    const outcome = deps.fetchStream
+      ? await streamAttempt(url, init, deps, snippet)
+      : await fetchAttempt(url, init, deps, snippet)
+
+    if ('done' in outcome) {
+      if (opts.stats && outcome.generationMs !== undefined) {
+        opts.stats.generationMs = (opts.stats.generationMs ?? 0) + outcome.generationMs
+      }
+      return outcome.done
+    }
+    if ('parseError' in outcome) return { error: outcome.parseError, ...(outcome.midStream ? { midStream: true } : {}) }
+    if ('networkError' in outcome) {
       if (deps.signal?.aborted) return { error: 'interrupted: the call was aborted during the model request' }
+      if (outcome.sawFirstByte) {
+        return { error: snippet('model stream failed mid-response: ' + String(outcome.networkError)), midStream: true }
+      }
       if (!networkRetried && attempt < MAX_ATTEMPTS - 1) {
         networkRetried = true
         const waitMs = backoffMs(attempt, undefined)
         if (waitMs > budget.remainingMs) {
           return {
-            error: snippet('model request failed: ' + String(err)),
+            error: snippet('model request failed: ' + String(outcome.networkError)),
             retryAfterS: Math.max(1, Math.ceil(waitMs / 1000)),
           }
         }
@@ -291,15 +340,15 @@ export async function requestCompletion(
         await deps.sleep(waitMs)
         continue
       }
-      return { error: snippet('model request failed: ' + String(err)) }
+      return { error: snippet('model request failed: ' + String(outcome.networkError)) }
     }
-    if ('done' in outcome) return outcome.done
-    if ('parseError' in outcome) return { error: outcome.parseError }
 
     const { status, headers: resHeaders, bodyText } = outcome.httpError
-    if (!RETRY_STATUSES.includes(status)) return { error: `model request failed: HTTP ${status}: ${snippet(bodyText)}` }
+    if (!RETRY_STATUSES.includes(status)) {
+      return { error: `model request failed: HTTP ${status}: ${snippet(bodyText)}`, httpStatus: status }
+    }
     if (attempt === MAX_ATTEMPTS - 1) {
-      return { error: `model request failed: HTTP ${status} after ${MAX_ATTEMPTS} attempts: ${snippet(bodyText)}` }
+      return { error: `model request failed: HTTP ${status} after ${MAX_ATTEMPTS} attempts: ${snippet(bodyText)}`, httpStatus: status }
     }
     const waitMs = backoffMs(attempt, header(resHeaders, 'retry-after'))
     if (waitMs > budget.remainingMs) {
@@ -307,6 +356,7 @@ export async function requestCompletion(
       return {
         error: `model request failed: HTTP ${status}: retry wait ${retryAfterS}s exceeds inline limit: ${snippet(bodyText)}`,
         retryAfterS,
+        httpStatus: status,
       }
     }
     budget.remainingMs -= waitMs

@@ -11,13 +11,15 @@ export const OPTS = { options: { base_url: BASE, api_key: KEY, model: MODEL } }
 export const DATA = '/data/mutualist'
 export const SESSION_CWD = '/work'
 export const TOOL = 'mcp__mutualist__Agent'
+export const DOCTOR_TOOL = 'mcp__mutualist__Doctor'
 
 export interface Sent { url: string; init: { method: string; headers: Record<string, string>; body: string; timeoutMs: number } }
 export interface Run { argv: string[]; init: Record<string, unknown> }
-export interface ExecAnswer { exitCode: number; stdout: string; stderr: string }
+export interface ExecAnswer { exitCode: number; stdout: string; stderr: string; isStdoutTruncated?: boolean; isStderrTruncated?: boolean }
 
 export interface World {
   files: Map<string, string>
+  fileMtimes: Map<string, number>
   symlinks: Map<string, string>
   dirs: Set<string>
   fsCalls: string[]
@@ -32,17 +34,20 @@ export interface World {
   checkTool: (tool: string, input: unknown) => { decision: 'allow' | 'ask' | 'deny'; reason?: string }
   callTool?: (tool: string, input: Record<string, unknown>) => { deny?: string; isError?: boolean; result?: unknown; text?: string } | Promise<{ deny?: string; isError?: boolean; result?: unknown; text?: string }>
   exec: (argv: string[]) => ExecAnswer | Error // an Error makes $.process.run reject (as on a timeout)
-  body(i: number): { model: string; messages: { role: string; content: string | null; tool_call_id?: string; reasoning_content?: string }[]; tools: unknown[]; stream?: boolean; max_tokens?: number; reasoning_effort?: string }
+  gitInfo: { branch: string | null; dirtyCount?: number } | null
+  platform: 'linux' | 'macos' | 'windows' | 'wsl' | 'unknown'
+  body(i: number): { model: string; messages: { role: string; content: string | null; tool_call_id?: string; reasoning_content?: string }[]; tools: unknown[]; stream?: boolean; stream_options?: { include_usage: boolean }; max_tokens?: number; reasoning_effort?: string; chat_template_kwargs?: { enable_thinking: boolean } }
 }
 
 const DEFAULT_HOST_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash']
 
 export function world(
   on: On,
-  o: { dataDir?: string; hookEnvDeny?: string; hostTools?: string[]; availableHostTools?: string[] } = {},
+  o: { dataDir?: string; hookEnvDeny?: string; hostTools?: string[]; availableHostTools?: string[]; platform?: 'linux' | 'macos' | 'windows' | 'wsl' | 'unknown'; git?: { branch: string | null; dirtyCount?: number } | null } = {},
 ): World {
   const w: World = {
     files: new Map(),
+    fileMtimes: new Map(),
     symlinks: new Map(),
     dirs: new Set(['/', SESSION_CWD]),
     fsCalls: [],
@@ -55,6 +60,8 @@ export function world(
     askCalls: [],
     checkTool: () => ({ decision: 'allow' }),
     exec: () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    gitInfo: o.git ?? null,
+    platform: o.platform ?? 'linux',
     body: i => JSON.parse(w.sent[i]!.init.body),
   }
 
@@ -150,10 +157,58 @@ export function world(
     return t === undefined ? { deny: 'ENOENT ' + e.path } : { value: t }
   })
   on('fs.write', (_$, e) => { w.fsCalls.push('write ' + e.path); w.files.set(e.path, String(e.text)); return { value: undefined } })
+  on('fs.list', (_$, e) => {
+    const dir = resolvePath(SESSION_CWD, e.path ?? SESSION_CWD)
+    const prefix = dir === '/' ? '/' : dir + '/'
+    const seen = new Map<string, { name: string; kind: 'file' | 'dir' | 'other'; size: number; mtimeMs: number; isLink: boolean }>()
+    for (const [p, text] of w.files) {
+      if (!p.startsWith(prefix)) continue
+      const rest = p.slice(prefix.length)
+      if (!rest) continue
+      const slash = rest.indexOf('/')
+      if (slash === -1) {
+        seen.set(rest, { name: rest, kind: 'file', size: text.length, mtimeMs: w.fileMtimes.get(p) ?? 0, isLink: false })
+      } else {
+        const sub = rest.slice(0, slash)
+        if (!seen.has(sub)) seen.set(sub, { name: sub, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })
+      }
+    }
+    for (const d of w.dirs) {
+      if (!d.startsWith(prefix)) continue
+      const rest = d.slice(prefix.length)
+      if (!rest || rest.includes('/')) continue
+      if (!seen.has(rest)) seen.set(rest, { name: rest, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })
+    }
+    if (!isExistingDir(dir) && seen.size === 0) return { deny: 'ENOENT ' + dir }
+    return { value: [...seen.values()] }
+  })
+  on('fs.remove', (_$, e) => {
+    const norm = resolvePath(SESSION_CWD, e.path)
+    w.fsCalls.push('remove ' + norm)
+    if (w.files.delete(norm)) {
+      w.fileMtimes.delete(norm)
+      return { value: undefined }
+    }
+    if (w.dirs.delete(norm)) return { value: undefined }
+    return { deny: 'ENOENT ' + norm }
+  })
+  on('session.info', () => ({ value: { transcriptPath: '', platform: w.platform, isHosted: false } }))
+  on('vcs.detect', () => {
+    if (!w.gitInfo) return null
+    return { vcs: 'git', root: SESSION_CWD, mainRoot: SESSION_CWD, revision: 'abc1234', branch: w.gitInfo.branch, defaultBranch: 'main', remote: null }
+  })
+  on('vcs.status', () => {
+    if (!w.gitInfo) return { unknown: 'no repo' }
+    const count = w.gitInfo.dirtyCount ?? 0
+    const changes = Array.from({ length: count }, (_, idx) => ({ path: `f${idx}.ts`, state: 'modified' as const }))
+    return { changes, unpublished: 0 }
+  })
   on('process.run', (_$, e) => {
     w.runs.push(e as never)
     const r = w.exec([...e.argv])
-    return r instanceof Error ? { deny: r.message } : { value: { ...r, isStdoutTruncated: false, isStderrTruncated: false } }
+    return r instanceof Error
+      ? { deny: r.message }
+      : { value: { isStdoutTruncated: false, isStderrTruncated: false, ...r } }
   })
   const availTools = o.availableHostTools ?? DEFAULT_HOST_TOOLS
   for (const name of availTools) {
@@ -247,6 +302,9 @@ export const start = ($: Engine) => $.session.start({ cwd: '/', surface: 'termin
 
 export const run = ($: Engine, args: Record<string, unknown>) =>
   $.tool.run({ tool: TOOL, tool_use_id: 'tu1', ...args } as never) as Promise<{ result?: string; deny?: string }>
+
+export const runDoctorTool = ($: Engine, args: Record<string, unknown> = {}) =>
+  $.tool.run({ tool: DOCTOR_TOOL, tool_use_id: 'tu_doc', ...args } as never) as Promise<{ result?: string; deny?: string }>
 
 // Moves a mocked clock on until the call settles (backoff waits of any length).
 export async function drain<T>(clock: MockClock, p: Promise<T>): Promise<T> {

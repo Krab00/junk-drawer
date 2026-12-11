@@ -263,7 +263,7 @@ test('AC2: host tools resolve relative paths, wrap Bash cd when cwd differs from
     { name: 'Grep', input: { pattern: 'foo', path: '/proj/src' } },
     { name: 'Grep', input: { pattern: 'bar', path: '/proj' } },
     { name: 'Glob', input: { pattern: '*.ts' } },
-    { name: 'Bash', input: { command: "cd '/proj/with'\\''quote' && ls -la", timeout: 5000 } },
+    { name: 'Bash', input: { command: "(cd '/proj/with'\\''quote' && ls -la)", timeout: 5000 } },
     { name: 'Bash', input: { command: 'pwd' } },
   ])
 
@@ -507,4 +507,22 @@ test('AC2 + AC5: runTool enforces write_root, symlink realPath containment, and 
   expect(isError(await runTool(call('Write', { file_path: 'new.txt', content: 'fresh' }), '/work', deps, 'write', ctx))).toBe(false)
   expect(ctx.filesChanged!.get('/work/existing.txt')).toBe('modified')
   expect(ctx.filesChanged!.get('/work/new.txt')).toBe('created')
+})
+
+test('AC5 (D16): Bash passes bare command as checkCommand and wraps in subshell only when cwd !== sessionCwd', async () => {
+  const seen: { name: string; command: string; checkCommand?: string }[] = []
+  const deps: Deps = {
+    ...fakeDeps().deps,
+    sessionCwd: '/session',
+    execHostTool: async (name, input, opts) => {
+      seen.push({ name, command: String(input.command), checkCommand: opts?.checkCommand })
+      return { text: 'ok', ok: true }
+    },
+  }
+  await runTool(call('Bash', { command: 'npm test' }), '/proj', deps)
+  await runTool(call('Bash', { command: 'npm test' }), '/session', deps)
+  expect(seen).toEqual([
+    { name: 'Bash', command: "(cd '/proj' && npm test)", checkCommand: 'npm test' },
+    { name: 'Bash', command: 'npm test', checkCommand: 'npm test' },
+  ])
 })

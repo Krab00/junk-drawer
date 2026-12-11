@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
-import { buildToolDescription, loadEndpoints, redact, validateBaseUrl } from '../core/endpoints'
-import type { Settings } from '../core/contract'
+import { buildToolDescription, endpointHost, keysFingerprint, loadEndpoints, redact, redactMessage, validateBaseUrl } from '../core/endpoints'
+import type { Message, Settings } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
 const FILE = '/home/u/endpoints.json'
@@ -253,4 +253,46 @@ test('AC8 (P2.3): loadEndpoints includes loaded pluginId and --plugin-dir warnin
   }
   const rLocal = await loadEndpoints(NONE, f.deps, { pluginId: 'mutualist@mutualist-local' })
   expect('deny' in rLocal && rLocal.deny).toContain('mutualist@mutualist-local')
+})
+
+test('AC3 + AC5: loadEndpoints validates context_tokens / compact_at_pct; endpointHost, redactMessage, keysFingerprint work cleanly', async () => {
+  const f = fakeDeps()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'ctx', base_url: 'https://b.example.invalid:8443/v1', model: 'm', context_tokens: 131072, compact_at_pct: 80 },
+    ],
+  }))
+  const ok = await loadEndpoints({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect(ok).toEqual({
+    endpoints: [
+      { name: 'ctx', baseUrl: 'https://b.example.invalid:8443/v1', apiKey: '', model: 'm', contextTokens: 131072, compactAtPct: 80 },
+    ],
+  })
+
+  for (const bad of [
+    { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', context_tokens: -1 },
+    { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', context_tokens: '1000' },
+    { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', compact_at_pct: 0 },
+    { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', compact_at_pct: 101 },
+  ]) {
+    f.files.set(FILE, JSON.stringify({ endpoints: [bad] }))
+    const res = await loadEndpoints({ ...NONE, endpointsFile: FILE }, f.deps)
+    expect('deny' in res).toBe(true)
+  }
+
+  expect(endpointHost('https://openrouter.ai/api/v1')).toBe('openrouter.ai')
+  expect(endpointHost('http://localhost:4000/v1')).toBe('localhost:4000')
+  expect(endpointHost('')).toBeUndefined()
+
+  const msg: Message = {
+    role: 'assistant',
+    content: 'key test-key-a',
+    reasoning_content: 'thought test-key-a',
+    tool_calls: [{ id: 'c1', type: 'function', function: { name: 'shell', arguments: '{"k":"test-key-a"}' } }],
+  }
+  const red = redactMessage(msg, ['test-key-a'])
+  expect(JSON.stringify(red)).not.toContain('test-key-a')
+  expect(JSON.stringify(red)).toContain('[redacted]')
+  expect(keysFingerprint(['b', 'a', ''])).toBe(keysFingerprint(['a', 'b']))
+  expect(keysFingerprint(['a'])).not.toBe(keysFingerprint(['b']))
 })

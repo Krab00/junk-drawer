@@ -32,7 +32,25 @@
     "endpoints_file": {
       "type": "file",
       "title": "Endpoints file",
-      "description": "Absolute path of a JSON file { \"endpoints\": [ { \"name\", \"model\", \"base_url\"?, \"api_key\"?, \"runner\"?, \"command\"?, \"args\"? } ] }, tried after the default endpoint in file order. It holds keys in plain text: keep it outside any repository"
+      "description": "Absolute path of a JSON file { \"endpoints\": [ { \"name\", \"model\", \"base_url\"?, \"api_key\"?, \"runner\"?, \"command\"?, \"args\"?, \"context_tokens\"?, \"compact_at_pct\"? } ] }, tried after the default endpoint in file order. It holds keys in plain text: keep it outside any repository"
+    },
+    "context_tokens": {
+      "type": "number",
+      "title": "Context window (tokens)",
+      "description": "Optional context window size in tokens for the default endpoint (0 disables token-based compaction). Triggers Handoff-compact at compact_at_pct%",
+      "default": 0
+    },
+    "compact_at_pct": {
+      "type": "number",
+      "title": "Compaction threshold (%)",
+      "description": "Percentage of context_tokens (1-100, default 85) at which mutualist trims older outputs and runs Handoff-compact",
+      "default": 85
+    },
+    "retention_days": {
+      "type": "number",
+      "title": "History retention (days)",
+      "description": "Days to keep conversation transcripts and spilled tool outputs before pruning on session start (0 disables pruning; default 30)",
+      "default": 30
     }
   }
 }
