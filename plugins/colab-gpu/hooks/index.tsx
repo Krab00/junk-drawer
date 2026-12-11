@@ -10,11 +10,13 @@ import {
   clampIndex,
   initialState,
   parseStatusJson,
+  recipeAutoGpus,
   safeJsonParse,
   type ActiveSession,
   type AuthActionId,
   type ConfigSnapshot,
   type DoctorCheck,
+  type GpuBusyMap,
   type GpuId,
   type HistoryEntry,
   type PaneState,
@@ -37,12 +39,14 @@ type SnapshotPayload = {
   recipes?: RecipeInfo[]
   config?: Partial<ConfigSnapshot>
   mutualist_path?: string
+  gpu_busy?: GpuBusyMap
 }
 
 type ProgressPayload = {
   progress?: ProgressInfo | null
   active?: ActiveSession[]
   logs?: Record<string, string[]>
+  gpu_busy?: GpuBusyMap
 }
 
 const S: PaneState = initialState()
@@ -112,6 +116,9 @@ async function pollProgress($: $): Promise<void> {
         if (p.logs && typeof p.logs === 'object') {
           S.remoteLogs = { ...S.remoteLogs, ...p.logs }
         }
+        if (p.gpu_busy && typeof p.gpu_busy === 'object') {
+          S.gpuBusy = p.gpu_busy
+        }
       }
     }
   } finally {
@@ -157,6 +164,7 @@ async function refreshAll($: $): Promise<void> {
     if (Array.isArray(snap.recipes) && snap.recipes.length > 0) S.recipes = snap.recipes
     if (snap.config) S.config = { ...S.config, ...snap.config }
     if (snap.mutualist_path) S.mutualistPath = snap.mutualist_path
+    if (snap.gpu_busy && typeof snap.gpu_busy === 'object') S.gpuBusy = snap.gpu_busy
     S.selRecipe = clampIndex(S.selRecipe, S.recipes.length)
     S.selGpu = clampIndex(S.selGpu, GPUS.length)
     S.selActive = clampIndex(S.selActive, S.active.length)
@@ -193,18 +201,23 @@ async function doDeploy($: $): Promise<void> {
   S.busy = true
   S.deploying = true
   S.deployStartedAt = Date.now()
-  S.progress = { active: true, step: 1, total: 4, stage: `Provisioning ${S.draft.gpu} VM on Google Colab…` }
+  const firstCand = recipeAutoGpus(S.recipes, S.draft.recipe)[0] ?? 'G4'
+  const initStage = S.draft.gpu === 'AUTO'
+    ? `Provisioning ${firstCand} (AUTO failover)…`
+    : `Provisioning ${S.draft.gpu} VM on Google Colab…`
+  S.progress = { active: true, step: 1, total: 4, stage: initStage }
   S.note = `deploying ${S.draft.model} on ${S.draft.gpu}…`
   syncPoll($)
   void redraw($)
   try {
     const argv = ['python3', ...buildDeployArgv(cliScript($), S.draft)]
-    const r = await $.process.run(argv, { timeoutMs: 120_000 })
+    const r = await $.process.run(argv, { timeoutMs: 180_000 })
     if (r.exitCode !== 0) {
       S.note = `✗ ${cliError(r, 'deploy failed')}`
     } else {
-      const d = safeJsonParse<{ session?: string; url?: string }>(r.stdout)
-      S.note = `✓ VM & tunnel up (${d?.session ?? S.draft.recipe}) — streaming model startup logs below…`
+      const d = safeJsonParse<{ session?: string; gpu?: string; url?: string }>(r.stdout)
+      const gpuTag = d?.gpu ? ` on ${d.gpu}` : ''
+      S.note = `✓ VM & tunnel up (${d?.session ?? S.draft.recipe}${gpuTag}) — streaming model startup logs below…`
       S.tab = 'active'
     }
   } catch (err) {

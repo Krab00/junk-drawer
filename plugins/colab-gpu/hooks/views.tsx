@@ -1,7 +1,7 @@
 // Pure list-driven TSX views for the colab-gpu Claude Code pane ($-free).
 // Every row uses flexDirection="row", explicit unique hotkeys, click support, and Tab/focus highlighting.
 import type { ElementTable, RenderInput } from 'claude-code'
-import { GPU_SPECS, SPINNER, TABS, fit, pad, progressBar, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
+import { GPU_SPECS, SPINNER, TABS, fit, pad, progressBar, recipeAutoGpus, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
 
 export type Els = Pick<ElementTable<'terminal'>, 'Box' | 'Text' | 'Button' | 'Input'>
 
@@ -38,7 +38,7 @@ export type PaneActs = {
 
 const EDGE = 2
 const RECIPE_KEYS = ['a', 'b', 'c', 'e', 'f', 'g', 'i', 'l', 'n', 'p'] as const
-const GPU_KEYS = ['5', '6', '7', '8', '9'] as const
+const GPU_KEYS = ['0', '5', '6', '7', '8', '9'] as const
 const P = {
   accent: 'claude',
   secondary: 'inactive',
@@ -116,8 +116,9 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
   let keys: string[] = ['1-4 tabs', 'tab/click select', 'r refresh', 'q close']
 
   if (S.tab === 'deploy') {
-    keys = ['1-4 tabs', 'a-i recipe', '5-9 GPU', 'd deploy', 'h high-mem', 'm drive', 'o edit', 'q close']
+    keys = ['1-4 tabs', 'a-i recipe', '0/5-9 GPU', 'd deploy', 'h high-mem', 'm drive', 'o edit', 'q close']
     const modelW = Math.max(16, cols - 38)
+    const autoOrder = recipeAutoGpus(S.recipes, S.draft.recipe).join('→')
     body = (
       <Box key="body-deploy" flexDirection="column">
         {!S.showEditFields && hidden('cg-dep-down', 'j', () => act.moveSel(1))}
@@ -151,7 +152,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
 
         <Box marginTop={1} flexDirection="row">
           <Text bold color={S.deployFocus === 'gpus' ? P.accent : P.secondary}>
-            {`${S.deployFocus === 'gpus' ? '▸ ' : '  '}Colab GPUs (click or press 5-9)`}
+            {`${S.deployFocus === 'gpus' ? '▸ ' : '  '}Colab GPUs (click or press 0, 5-9)`}
           </Text>
         </Box>
         {GPU_SPECS.map((g, i) => {
@@ -160,7 +161,11 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
           const btnKey = `gpu-${g.id}`
           const cursor = S.focused === btnKey || (S.deployFocus === 'gpus' && i === S.selGpu)
           const prefix = hk ? `[${hk}] ` : '    '
-          const line = `${prefix}${pad(g.id, 5)} ${pad(g.vram, 6)} ${pad(g.cu, 13)} ${fit(g.label, Math.max(10, cols - 34))}`
+          const busyInfo = S.gpuBusy[g.id]
+          const busyTag = busyInfo ? `[busy ${busyInfo.reason || '503'}]` : ''
+          const line = g.id === 'AUTO'
+            ? `${prefix}${pad('AUTO', 6)} first free (${fit(autoOrder, Math.max(10, cols - 28))})`
+            : `${prefix}${pad(g.id, 5)} ${pad(g.vram, 6)} ${pad(g.cu, 13)} ${fit(g.label, Math.max(10, cols - (busyTag ? 46 : 34)))}`
           return (
             <Box key={`gpu-row:${g.id}`} flexDirection="row" height={1} overflow="hidden" backgroundColor={cursor ? P.bg : undefined}>
               <Box width={2} flexShrink={0}>
@@ -169,6 +174,11 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
               <Box flexGrow={1} flexShrink={1} overflow="hidden">
                 <Button key={btnKey} plain hotkey={hk} label={line} onPress={() => act.pickGpu(g.id, i)} />
               </Box>
+              {busyTag ? (
+                <Box flexShrink={0} marginLeft={1}>
+                  <Text bold color={P.warn}>{busyTag}</Text>
+                </Box>
+              ) : null}
             </Box>
           )
         })}
@@ -198,7 +208,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
         ) : (
           <Box marginTop={1}>
             <Text color={P.secondary} wrap="truncate-end">
-              {`Ready to deploy: ${S.draft.model} on ${S.draft.gpu} -> http://127.0.0.1:${S.draft.port}/v1`}
+              {`Ready to deploy: ${S.draft.model} on ${S.draft.gpu === 'AUTO' ? `AUTO (${autoOrder})` : S.draft.gpu} -> http://127.0.0.1:${S.draft.port}/v1`}
             </Text>
           </Box>
         )}

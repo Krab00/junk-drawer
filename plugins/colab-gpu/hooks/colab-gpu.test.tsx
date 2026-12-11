@@ -13,6 +13,7 @@ import {
   parsePresetsJson,
   parseStatusJson,
   progressBar,
+  recipeAutoGpus,
 } from './state'
 
 const composer = { origin: { kind: 'composer' as const }, presentation: { isFullscreen: false, columns: 120 } }
@@ -33,21 +34,29 @@ const allText = async (ui: Mounted) => {
   return [...texts, ...btns].join('\n')
 }
 
-test('state helpers: recipe selection, argv builder, masking, JSON parsing', () => {
+test('state helpers: recipe selection, AUTO failover preservation, argv builder, masking, JSON parsing', () => {
   const s = initialState()
   expect(s.draft.recipe).toBe('qwen4-fp8')
-  expect(s.draft.gpu).toBe('G4')
+  expect(s.draft.gpu).toBe('AUTO')
   expect(s.draft.model).toBe('Qwen/Qwen4-35B-A3B-FP8')
+  expect(recipeAutoGpus(FALLBACK_RECIPES, 'qwen4-fp8')).toEqual(['G4', 'H100', 'A100'])
+  expect(recipeAutoGpus(FALLBACK_RECIPES, 'qwen4-gguf')).toEqual(['L4', 'G4', 'T4'])
 
-  const gguf = applyRecipeToDraft(s.draft, 'qwen4-gguf', FALLBACK_RECIPES)
-  expect(gguf.gpu).toBe('L4')
-  expect(gguf.highMem).toBe(true)
+  // Switching recipe while on AUTO preserves AUTO
+  const ggufAuto = applyRecipeToDraft(s.draft, 'qwen4-gguf', FALLBACK_RECIPES)
+  expect(ggufAuto.gpu).toBe('AUTO')
+  expect(ggufAuto.highMem).toBe(true)
+
+  // Switching recipe after explicitly picking a GPU updates to the recipe default GPU
+  const ggufExplicit = applyRecipeToDraft({ ...s.draft, gpu: 'G4' }, 'qwen4-gguf', FALLBACK_RECIPES)
+  expect(ggufExplicit.gpu).toBe('L4')
+  expect(ggufExplicit.highMem).toBe(true)
 
   const argv = buildDeployArgv('/p/bin/colab-gpu', s.draft)
   expect(argv).toEqual([
     '/p/bin/colab-gpu', 'up',
     '--recipe', 'qwen4-fp8',
-    '--gpu', 'G4',
+    '--gpu', 'AUTO',
     '--model', 'Qwen/Qwen4-35B-A3B-FP8',
     '--port', '8000',
     '--no-high-mem', '--no-drive-cache', '--no-wait', '--json',
@@ -108,6 +117,7 @@ function stubCli(on: On) {
         recipes: FALLBACK_RECIPES,
         config: { default_gpu: 'G4', default_recipe: 'qwen4-fp8', default_port: 8000, api_key_mode: 'fixed', api_key: 'sk-colab-...beef', hf_token: '(unset)', drive_cache: false, mutualist_endpoints_file: '' },
         mutualist_path: '/tmp/mutualist-endpoints.json',
+        gpu_busy: { G4: { ts: '2026-12-11T23:45:00Z', epoch: Math.floor(Date.now() / 1000), reason: '503' } },
       }))
     }
     if (sub === 'progress') {
@@ -115,6 +125,7 @@ function stubCli(on: On) {
         progress: null,
         active: activeNow,
         logs: deployed ? { 'qwen4-fp8-g4': ['[stage] GPU check: RTX PRO 6000', 'Fetching 12 files: 50%'] } : {},
+        gpu_busy: { G4: { ts: '2026-12-11T23:45:00Z', epoch: Math.floor(Date.now() / 1000), reason: '503' } },
       }))
     }
     if (sub === 'status') {
@@ -177,22 +188,40 @@ test('pane lifecycle: /colab-gpu opens pane, deploys Qwen4 on G4, reveals key, s
   expect(rec.opened).toContain(PANE_ID)
 
   const ui = await mountPane($)
+  await new Promise(r => setTimeout(r, 20))
   let txt = await allText(ui)
   expect(txt).toContain('qwen4-fp8')
+  expect(txt).toContain('[0] AUTO')
+  expect(txt).toContain('first free (G4→H100→A100)')
+  expect(txt).toContain('[busy 503]')
   expect(txt).toContain('96 GB')
 
-  // Pick another recipe & GPU from the vertical lists, then switch back to qwen4-fp8 on G4
+  // Switching recipe while on AUTO keeps AUTO active and updates dynamic failover order
   await ui.press({ key: 'rec-qwen4-gguf' })
   await new Promise(r => setTimeout(r, 10))
   txt = await allText(ui)
   expect(txt).toContain('unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M')
-  await ui.press({ key: 'rec-qwen4-fp8' })
-  await ui.press({ key: 'gpu-G4' })
-  await new Promise(r => setTimeout(r, 10))
+  expect(txt).toContain('first free (L4→G4→T4)')
+  expect(txt).toContain('Deploy qwen4-gguf on AUTO')
 
-  // Press Deploy button -> calls bin/colab-gpu up and switches to Active tab
+  // Explicitly select G4, switch back to qwen4-fp8, then re-select AUTO via hotkey [0]
+  await ui.press({ key: 'gpu-G4' })
+  await ui.press({ key: 'rec-qwen4-fp8' })
+  await new Promise(r => setTimeout(r, 10))
+  txt = await allText(ui)
+  expect(txt).toContain('Deploy qwen4-fp8 on G4')
+
+  await ui.press({ key: 'gpu-AUTO' })
+  await new Promise(r => setTimeout(r, 10))
+  txt = await allText(ui)
+  expect(txt).toContain('Deploy qwen4-fp8 on AUTO')
+
+  // Press Deploy button -> calls bin/colab-gpu up --gpu AUTO and switches to Active tab
   await ui.press({ key: 'cg-deploy' })
   await new Promise(r => setTimeout(r, 20))
+  const upCall = rec.calls.find(argv => argv.includes('up'))
+  expect(upCall).toBeDefined()
+  expect(upCall).toContain('AUTO')
   txt = await allText(ui)
   expect(txt).toContain('http://127.0.0.1:8000/v1')
   expect(txt).toContain('Qwen/Qwen4-35B-A3B-FP8')

@@ -4,7 +4,7 @@ export const PANE_ID = 'colab-gpu'
 export const TABS = ['deploy', 'active', 'history', 'auth'] as const
 export type Tab = (typeof TABS)[number]
 
-export const GPUS = ['G4', 'H100', 'A100', 'L4', 'T4'] as const
+export const GPUS = ['AUTO', 'G4', 'H100', 'A100', 'L4', 'T4'] as const
 export type GpuId = (typeof GPUS)[number]
 
 export type GpuSpec = {
@@ -15,12 +15,21 @@ export type GpuSpec = {
 }
 
 export const GPU_SPECS: readonly GpuSpec[] = [
+  { id: 'AUTO', vram: 'auto', cu: 'failover', label: 'first free (recommended order)' },
   { id: 'G4', vram: '96 GB', cu: '~6.5-10 CU/h', label: 'RTX PRO 6000 Blackwell (best for Qwen4)' },
   { id: 'H100', vram: '80 GB', cu: '~18-20+ CU/h', label: 'NVIDIA H100 SXM (max speed)' },
   { id: 'A100', vram: '80 GB', cu: '~10-15 CU/h', label: 'NVIDIA A100' },
   { id: 'L4', vram: '22 GB', cu: '~3-5 CU/h', label: 'NVIDIA L4 (Qwen4 GGUF + high-mem)' },
   { id: 'T4', vram: '15 GB', cu: '~1.5-2 CU/h', label: 'NVIDIA T4 (small models / tests)' },
 ]
+
+export type GpuBusyEntry = {
+  ts: string
+  epoch: number
+  reason?: string
+}
+
+export type GpuBusyMap = Record<string, GpuBusyEntry>
 
 export const AUTH_ACTIONS = [
   'install',
@@ -39,6 +48,7 @@ export type RecipeInfo = {
   backend: string
   default_model: string
   default_gpu: string
+  recommended_gpus?: string[]
   default_high_mem: boolean
   min_vram_gb?: number
 }
@@ -140,6 +150,7 @@ export type PaneState = {
   oauthCode: string
   progress: ProgressInfo | null
   remoteLogs: Record<string, string[]>
+  gpuBusy: GpuBusyMap
   deployFocus: 'recipes' | 'gpus'
   selRecipe: number
   selGpu: number
@@ -160,14 +171,20 @@ export type PaneState = {
 }
 
 export const FALLBACK_RECIPES: RecipeInfo[] = [
-  { name: 'qwen4-fp8', title: 'Qwen4-35B-A3B (FP8 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', default_high_mem: false, min_vram_gb: 48 },
-  { name: 'qwen4-bf16', title: 'Qwen4-35B-A3B (BF16 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B', default_gpu: 'G4', default_high_mem: false, min_vram_gb: 80 },
-  { name: 'qwen4-gguf', title: 'Qwen4-35B-A3B (GGUF · llama.cpp)', backend: 'llamacpp', default_model: 'unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M', default_gpu: 'L4', default_high_mem: true, min_vram_gb: 16 },
-  { name: 'vllm', title: 'Generic vLLM', backend: 'vllm', default_model: 'Qwen/Qwen3-32B', default_gpu: 'G4', default_high_mem: false, min_vram_gb: 22 },
-  { name: 'sglang', title: 'Generic SGLang', backend: 'sglang', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', default_high_mem: false, min_vram_gb: 48 },
-  { name: 'llamacpp', title: 'Generic llama.cpp', backend: 'llamacpp', default_model: 'unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M', default_gpu: 'L4', default_high_mem: false, min_vram_gb: 15 },
-  { name: 'custom', title: 'Custom HTTP Server', backend: 'custom', default_model: 'custom', default_gpu: 'L4', default_high_mem: false, min_vram_gb: 15 },
+  { name: 'qwen4-fp8', title: 'Qwen4-35B-A3B (FP8 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', recommended_gpus: ['G4', 'H100', 'A100'], default_high_mem: false, min_vram_gb: 48 },
+  { name: 'qwen4-bf16', title: 'Qwen4-35B-A3B (BF16 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B', default_gpu: 'G4', recommended_gpus: ['G4', 'H100', 'A100'], default_high_mem: false, min_vram_gb: 80 },
+  { name: 'qwen4-gguf', title: 'Qwen4-35B-A3B (GGUF · llama.cpp)', backend: 'llamacpp', default_model: 'unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M', default_gpu: 'L4', recommended_gpus: ['L4', 'G4', 'T4'], default_high_mem: true, min_vram_gb: 16 },
+  { name: 'vllm', title: 'Generic vLLM', backend: 'vllm', default_model: 'Qwen/Qwen3-32B', default_gpu: 'G4', recommended_gpus: ['G4', 'A100', 'H100', 'L4'], default_high_mem: false, min_vram_gb: 22 },
+  { name: 'sglang', title: 'Generic SGLang', backend: 'sglang', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', recommended_gpus: ['G4', 'H100', 'A100'], default_high_mem: false, min_vram_gb: 48 },
+  { name: 'llamacpp', title: 'Generic llama.cpp', backend: 'llamacpp', default_model: 'unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M', default_gpu: 'L4', recommended_gpus: ['L4', 'T4', 'G4'], default_high_mem: false, min_vram_gb: 15 },
+  { name: 'custom', title: 'Custom HTTP Server', backend: 'custom', default_model: 'custom', default_gpu: 'L4', recommended_gpus: ['G4', 'L4', 'T4', 'A100', 'H100'], default_high_mem: false, min_vram_gb: 15 },
 ]
+
+export function recipeAutoGpus(recipes: readonly RecipeInfo[], recipeName: string): string[] {
+  const rec = recipes.find(r => r.name === recipeName)
+  if (rec?.recommended_gpus && rec.recommended_gpus.length > 0) return rec.recommended_gpus
+  return ['G4', 'H100', 'A100', 'L4', 'T4']
+}
 
 export function initialState(): PaneState {
   return {
@@ -185,6 +202,7 @@ export function initialState(): PaneState {
     oauthCode: '',
     progress: null,
     remoteLogs: {},
+    gpuBusy: {},
     deployFocus: 'recipes',
     selRecipe: 0,
     selGpu: 0,
@@ -212,7 +230,7 @@ export function initialState(): PaneState {
     },
     draft: {
       recipe: 'qwen4-fp8',
-      gpu: 'G4',
+      gpu: 'AUTO',
       model: 'Qwen/Qwen4-35B-A3B-FP8',
       port: '8000',
       highMem: false,
@@ -249,7 +267,9 @@ export function safeJsonParse<T>(raw: string): T | undefined {
 export function applyRecipeToDraft(draft: DeployDraft, recipeName: string, recipes: readonly RecipeInfo[]): DeployDraft {
   const rec = recipes.find(r => r.name === recipeName)
   if (!rec) return { ...draft, recipe: recipeName }
-  const gpu = (GPUS as readonly string[]).includes(rec.default_gpu) ? (rec.default_gpu as GpuId) : draft.gpu
+  const gpu = draft.gpu === 'AUTO'
+    ? 'AUTO'
+    : ((GPUS as readonly string[]).includes(rec.default_gpu) ? (rec.default_gpu as GpuId) : draft.gpu)
   return {
     ...draft,
     recipe: rec.name,

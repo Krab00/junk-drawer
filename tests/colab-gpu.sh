@@ -18,7 +18,7 @@ STATE="$tmp/state"
 STUB="$tmp/stub"
 mkdir -p "$STUB"
 
-# Stub colab CLI recording calls
+# Stub colab CLI recording calls (supports STUB_BUSY_GPUS="G4,A100" to simulate 503 capacity errors)
 cat > "$STUB/colab" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_LOG"
@@ -26,7 +26,24 @@ case "${1:-}" in
   version) echo "google-colab-cli 0.8.1" ;;
   usage) echo "Balance: 2000.00 CU (rate: 0.00 CU/h)" ;;
   sessions) echo "No active sessions" ;;
-  new|stop|drivemount) exit 0 ;;
+  new)
+    req_gpu=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--gpu" ]; then req_gpu="$arg"; break; fi
+      prev="$arg"
+    done
+    if [ -n "${STUB_BUSY_GPUS:-}" ] && [ -n "$req_gpu" ]; then
+      case ",$STUB_BUSY_GPUS," in
+        *",$req_gpu,"*)
+          echo "HTTP 503 Service Unavailable: no free $req_gpu capacity" >&2
+          exit 1
+          ;;
+      esac
+    fi
+    exit 0
+    ;;
+  stop|drivemount) exit 0 ;;
   ssh)
     if [ "${2:-}" = "--proxy-mode" ]; then
       sleep 60
@@ -147,6 +164,40 @@ k1=$(run_cli up --recipe qwen4-fp8 --dry-run --json | jq -r '.api_key')
 k2=$(run_cli up --recipe qwen4-fp8 --dry-run --json | jq -r '.api_key')
 [ "$k1" != "$k2" ] || fail "ephemeral mode must generate distinct keys"
 
+# 10b. AUTO GPU failover: G4 returns 503 Service Unavailable -> fails over to H100 and records G4 in gpu_busy
+run_cli config set default_gpu=AUTO >/dev/null
+[ "$(run_cli config get default_gpu)" = "AUTO" ] || fail "config set default_gpu=AUTO failed"
+run_cli config set default_gpu=G4 >/dev/null
+
+run_cli preset save q4auto --recipe qwen4-fp8 --gpu auto >/dev/null
+[ "$(run_cli preset ls --json | jq -r '.presets.q4auto.gpu')" = "AUTO" ] || fail "preset save --gpu auto failed"
+
+auto_json=$(STUB_BUSY_GPUS="G4" run_cli up --recipe qwen4-fp8 --gpu auto --port 18092 --no-wait --json)
+[ "$(jq -r '.gpu' <<<"$auto_json")" = "H100" ] || fail "AUTO failover expected H100, got: $auto_json"
+[ "$(jq -r '.session' <<<"$auto_json")" = "qwen4-fp8-h100" ] || fail "AUTO failover expected session qwen4-fp8-h100, got: $auto_json"
+[ "$(jq -r '.gpu' "$STATE/active.json")" = "H100" ] || fail "active.json should record winning GPU H100"
+[ "$(jq -r '.endpoints[0].name' "$USER_MUT")" = "colab-qwen4-fp8-h100" ] || fail "mutualist should use winning session colab-qwen4-fp8-h100"
+[ "$(tail -n 1 "$STATE/history.jsonl" | jq -r '.gpu')" = "H100" ] || fail "history.jsonl should record winning GPU H100"
+
+busy_perm=$(stat -c '%a' "$STATE/gpu-busy.json")
+[ "$busy_perm" = "600" ] || fail "gpu-busy.json permissions should be 600, got $busy_perm"
+
+snap_json=$(run_cli snapshot --json)
+[ "$(jq -r '.gpu_busy.G4.reason' <<<"$snap_json")" = "503" ] || fail "snapshot --json missing G4 in gpu_busy: $snap_json"
+prog_json=$(run_cli progress --json)
+[ "$(jq -r '.gpu_busy.G4.reason' <<<"$prog_json")" = "503" ] || fail "progress --json missing G4 in gpu_busy: $prog_json"
+recs_busy=$(run_cli recipes --json)
+[ "$(jq -r '.gpu_busy.G4.reason' <<<"$recs_busy")" = "503" ] || fail "recipes --json missing G4 in gpu_busy: $recs_busy"
+
+rep_auto=$(run_cli replay last --gpu auto --dry-run --json)
+[ "$(jq -r '.gpu' <<<"$rep_auto")" = "AUTO" ] || fail "replay --gpu auto dry-run failed: $rep_auto"
+
+# Deploying G4 successfully clears G4 from gpu_busy
+run_cli up --recipe qwen4-fp8 --gpu G4 --port 18093 --no-wait --json >/dev/null
+snap_after=$(run_cli snapshot --json)
+[ "$(jq -r '.gpu_busy | has("G4")' <<<"$snap_after")" = "false" ] || fail "G4 should be cleared from gpu_busy after success: $snap_after"
+run_cli down --all --json >/dev/null
+
 # 11. offline web panel: SSH hint, GET /api/state, and CSRF rejection on POST without token
 WEB_OUT="$tmp/web.out"
 SSH_CONNECTION="1.2.3.4 1234 5.6.7.8 22" \
@@ -169,6 +220,9 @@ WEB_BASE="${WEB_BASE%/}"
 
 state_resp=$(curl -fsS "$WEB_BASE/api/state")
 [ "$(jq -r '.recipes[0].name' <<<"$state_resp")" = "qwen4-fp8" ] || fail "web /api/state missing recipes"
+jq -e 'has("gpu_busy")' <<<"$state_resp" >/dev/null || fail "web /api/state missing gpu_busy"
+html_resp=$(curl -fsS "$WEB_BASE/")
+grep -q "AUTO — first free (recommended order)" <<<"$html_resp" || fail "web HTML missing AUTO option"
 
 # POST without CSRF token must return 403
 http_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$WEB_BASE/api/rotate-key")

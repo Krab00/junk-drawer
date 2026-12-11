@@ -40,6 +40,9 @@ GPUS: List[Dict[str, Any]] = [
     {"id": "T4", "name": "NVIDIA T4", "vram_gb": 15, "cu_per_hr": "~1.5-2", "tier": "Free/Pro/Ultra", "best_for": "Small models, embeddings, Whisper, testing"},
 ]
 VALID_GPUS = {g["id"] for g in GPUS}
+VALID_GPU_CHOICES = VALID_GPUS | {"AUTO"}
+FALLBACK_AUTO_GPUS = ["G4", "H100", "A100", "L4", "T4"]
+GPU_BUSY_TTL_S = 600
 VALID_TPUS = {"v5e1", "v6e1"}
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve()
@@ -107,6 +110,87 @@ def presets_path() -> pathlib.Path:
 
 def progress_path() -> pathlib.Path:
     return state_dir() / "progress.json"
+
+
+def gpu_busy_path() -> pathlib.Path:
+    return state_dir() / "gpu-busy.json"
+
+
+def read_gpu_busy(ttl_s: int = GPU_BUSY_TTL_S) -> Dict[str, Dict[str, Any]]:
+    raw = load_json_file(gpu_busy_path(), {})
+    if not isinstance(raw, dict):
+        return {}
+    now_epoch = int(time.time())
+    active: Dict[str, Dict[str, Any]] = {}
+    for gpu_id, entry in raw.items():
+        g = str(gpu_id).upper()
+        if g not in VALID_GPUS or not isinstance(entry, dict):
+            continue
+        try:
+            ep = int(entry.get("epoch", 0))
+        except (TypeError, ValueError):
+            ep = 0
+        if ep > 0 and (now_epoch - ep) < ttl_s:
+            active[g] = {
+                "ts": str(entry.get("ts") or ""),
+                "epoch": ep,
+                "reason": str(entry.get("reason") or "503"),
+            }
+    if len(active) != len(raw):
+        try:
+            atomic_write_json(gpu_busy_path(), active, mode=0o600)
+        except OSError:
+            pass
+    return active
+
+
+def mark_gpu_busy(gpu_id: Optional[str], reason: str = "503") -> None:
+    g = (gpu_id or "").strip().upper()
+    if g not in VALID_GPUS:
+        return
+    data = read_gpu_busy()
+    data[g] = {
+        "ts": now_iso(),
+        "epoch": int(time.time()),
+        "reason": reason or "503",
+    }
+    try:
+        atomic_write_json(gpu_busy_path(), data, mode=0o600)
+    except OSError:
+        pass
+
+
+def clear_gpu_busy(gpu_id: Optional[str]) -> None:
+    g = (gpu_id or "").strip().upper()
+    if g not in VALID_GPUS:
+        return
+    data = read_gpu_busy()
+    if g in data:
+        del data[g]
+        try:
+            atomic_write_json(gpu_busy_path(), data, mode=0o600)
+        except OSError:
+            pass
+
+
+def auto_gpu_candidates(recipe: Dict[str, Any]) -> List[str]:
+    out: List[str] = []
+    raw = recipe.get("recommended_gpus")
+    if isinstance(raw, list):
+        for item in raw:
+            g = str(item or "").strip().upper()
+            if g in VALID_GPUS and g not in out:
+                out.append(g)
+    return out or list(FALLBACK_AUTO_GPUS)
+
+
+def classify_capacity_error(returncode: int, raw_err: str) -> Optional[str]:
+    low = (raw_err or "").lower()
+    if "503" in (raw_err or "") or "service unavailable" in low:
+        return "503"
+    if returncode == 124 or "timed out" in low:
+        return "timeout"
+    return None
 
 
 def write_progress(step: int, total: int, stage: str, detail: str = "", session: str = "", gpu: str = "", model: str = "") -> None:
@@ -806,9 +890,19 @@ def deploy_up(
     recipe = load_recipe(recipe_name)
 
     resolved_tpu = (tpu or "").strip() or None
-    resolved_gpu = None if resolved_tpu else (gpu or recipe.get("default_gpu") or cfg.get("default_gpu") or "G4").upper()
-    if resolved_gpu and resolved_gpu not in VALID_GPUS:
-        raise ValueError(f"Unsupported GPU '{resolved_gpu}'. Valid: {', '.join(sorted(VALID_GPUS))}")
+    cfg_default_gpu = str(cfg.get("default_gpu") or "G4").strip().upper()
+    if resolved_tpu:
+        requested_gpu: Optional[str] = None
+    elif gpu:
+        requested_gpu = gpu.strip().upper()
+    elif cfg_default_gpu == "AUTO":
+        requested_gpu = "AUTO"
+    else:
+        requested_gpu = str(recipe.get("default_gpu") or cfg_default_gpu or "G4").strip().upper()
+
+    is_auto_gpu = (requested_gpu == "AUTO")
+    if requested_gpu and not is_auto_gpu and requested_gpu not in VALID_GPUS:
+        raise ValueError(f"Unsupported GPU '{requested_gpu}'. Valid: AUTO, {', '.join(sorted(VALID_GPUS))}")
     if resolved_tpu and resolved_tpu not in VALID_TPUS:
         raise ValueError(f"Unsupported TPU '{resolved_tpu}'. Valid: {', '.join(sorted(VALID_TPUS))}")
 
@@ -822,9 +916,12 @@ def deploy_up(
     resolved_drive = bool(cfg.get("drive_cache", False)) if drive_cache is None else bool(drive_cache)
     merged_extra = list(recipe.get("extra_args") or []) + list(extra_args or [])
 
-    accel_tag = (resolved_tpu or resolved_gpu or "cpu").lower()
-    default_sess = sanitize_session_name(f"{recipe['name']}-{accel_tag}")
-    resolved_session = sanitize_session_name(session_name or default_sess)
+    candidates: List[Optional[str]] = (
+        list(auto_gpu_candidates(recipe)) if is_auto_gpu else ([None] if resolved_tpu else [requested_gpu])
+    )
+    resolved_gpu: Optional[str] = requested_gpu
+    preview_accel = (resolved_tpu or (candidates[0] if is_auto_gpu else requested_gpu) or "cpu").lower()
+    resolved_session = sanitize_session_name(session_name or f"{recipe['name']}-{preview_accel}")
 
     if api_key_override is not None:
         resolved_key = api_key_override
@@ -838,38 +935,39 @@ def deploy_up(
     health_path = str(recipe.get("health_path", "/v1/models"))
     base_url = f"http://127.0.0.1:{resolved_lport}{api_path}"
 
-    remote_script = build_remote_script(
-        recipe=recipe,
-        model=resolved_model,
-        served_model=resolved_served,
-        remote_port=resolved_rport,
-        api_key=resolved_key,
-        hf_token=hf_token,
-        extra_args=merged_extra,
-        drive_cache=resolved_drive,
-        session_name=resolved_session,
-        custom_cmd=custom_cmd,
-    )
-
-    plan = {
-        "dry_run": True,
-        "session": resolved_session,
-        "recipe": recipe["name"],
-        "backend": recipe.get("backend", "vllm"),
-        "gpu": resolved_gpu,
-        "tpu": resolved_tpu,
-        "high_mem": resolved_high_mem,
-        "drive_cache": resolved_drive,
-        "model": resolved_model,
-        "served_model": resolved_served,
-        "local_port": resolved_lport,
-        "remote_port": resolved_rport,
-        "url": base_url,
-        "api_key": resolved_key,
-        "extra_args": merged_extra,
-        "remote_script": remote_script,
-    }
     if dry_run:
+        remote_script = build_remote_script(
+            recipe=recipe,
+            model=resolved_model,
+            served_model=resolved_served,
+            remote_port=resolved_rport,
+            api_key=resolved_key,
+            hf_token=hf_token,
+            extra_args=merged_extra,
+            drive_cache=resolved_drive,
+            session_name=resolved_session,
+            custom_cmd=custom_cmd,
+        )
+        plan: Dict[str, Any] = {
+            "dry_run": True,
+            "session": resolved_session,
+            "recipe": recipe["name"],
+            "backend": recipe.get("backend", "vllm"),
+            "gpu": resolved_gpu,
+            "tpu": resolved_tpu,
+            "high_mem": resolved_high_mem,
+            "drive_cache": resolved_drive,
+            "model": resolved_model,
+            "served_model": resolved_served,
+            "local_port": resolved_lport,
+            "remote_port": resolved_rport,
+            "url": base_url,
+            "api_key": resolved_key,
+            "extra_args": merged_extra,
+            "remote_script": remote_script,
+        }
+        if is_auto_gpu:
+            plan["candidate_gpus"] = candidates
         return plan
 
     colab_bin = resolve_colab_bin(cfg)
@@ -882,32 +980,107 @@ def deploy_up(
     total_steps = 4 if not resolved_drive else 5
     step_i = 1
     try:
-        # 1. Provision Colab runtime (large GPUs like H100/G4/A100 already come in a single high-RAM
-        # shape and return HTTP 400 if --high-mem is passed; retry automatically without --high-mem).
-        write_progress(step_i, total_steps, f"Provisioning {resolved_gpu or resolved_tpu} VM on Google Colab…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model)
-        new_argv = [colab_bin, "new", "-s", resolved_session]
-        if resolved_tpu:
-            new_argv += ["--tpu", resolved_tpu]
-        elif resolved_gpu:
-            new_argv += ["--gpu", resolved_gpu]
-        if resolved_high_mem:
-            new_argv.append("--high-mem")
-        r_new = run_cmd(new_argv, check=False, timeout=55, env=colab_env(force_file_token=True))
-        if r_new.returncode != 0 and resolved_high_mem and resolved_gpu in ("H100", "G4", "A100"):
-            retry_argv = [a for a in new_argv if a != "--high-mem"]
-            r_retry = run_cmd(retry_argv, check=False, timeout=55, env=colab_env(force_file_token=True))
-            if r_retry.returncode == 0:
-                r_new = r_retry
-                resolved_high_mem = False
+        # 1. Provision Colab runtime (supports AUTO failover across recipe's recommended_gpus,
+        # plus automatic retry without --high-mem for single-shape large GPUs H100/G4/A100).
+        attempt_timeout = 35 if is_auto_gpu else 55
+        total_cands = len(candidates)
+        failures: List[str] = []
+        prev_fail_msg = ""
+        provisioned = False
+
+        for idx, cand_gpu in enumerate(candidates):
+            cand_accel = (resolved_tpu or cand_gpu or "cpu")
+            cand_session = sanitize_session_name(session_name or f"{recipe['name']}-{cand_accel.lower()}")
+            cand_high_mem = resolved_high_mem
+
+            if is_auto_gpu:
+                if idx == 0:
+                    stage_msg = f"Provisioning {cand_gpu} ({idx + 1}/{total_cands})…"
+                else:
+                    stage_msg = f"{prev_fail_msg} → trying {cand_gpu} ({idx + 1}/{total_cands})…"
             else:
-                r_new = r_retry
-        if r_new.returncode != 0:
-            raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout)
-            if r_new.returncode == 124 or "503" in raw_err or "service unavailable" in raw_err.lower() or "timed out" in raw_err.lower():
-                raise RuntimeError(f"Google Colab has no free {resolved_gpu or resolved_tpu} capacity right now (503 / timeout). Try another GPU (e.g. H100, A100, or L4) and press [d].")
+                stage_msg = f"Provisioning {cand_accel} VM on Google Colab…"
+            write_progress(step_i, total_steps, stage_msg, session=cand_session, gpu=str(cand_accel), model=resolved_model)
+
+            new_argv = [colab_bin, "new", "-s", cand_session]
+            if resolved_tpu:
+                new_argv += ["--tpu", resolved_tpu]
+            elif cand_gpu:
+                new_argv += ["--gpu", cand_gpu]
+            if cand_high_mem:
+                new_argv.append("--high-mem")
+
+            r_new = run_cmd(new_argv, check=False, timeout=attempt_timeout, env=colab_env(force_file_token=True))
+            raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout) if r_new.returncode != 0 else ""
+
+            if (
+                r_new.returncode != 0
+                and cand_high_mem
+                and cand_gpu in ("H100", "G4", "A100")
+                and classify_capacity_error(r_new.returncode, raw_err) is None
+                and "authorization code" not in raw_err.lower()
+                and "visit this url" not in raw_err.lower()
+                and "eof when reading a line" not in raw_err.lower()
+            ):
+                retry_argv = [a for a in new_argv if a != "--high-mem"]
+                r_retry = run_cmd(retry_argv, check=False, timeout=attempt_timeout, env=colab_env(force_file_token=True))
+                if r_retry.returncode == 0:
+                    r_new = r_retry
+                    cand_high_mem = False
+                    raw_err = ""
+                else:
+                    r_new = r_retry
+                    raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout)
+
+            if r_new.returncode == 0:
+                if cand_gpu:
+                    clear_gpu_busy(cand_gpu)
+                resolved_gpu = cand_gpu
+                resolved_session = cand_session
+                resolved_high_mem = cand_high_mem
+                provisioned = True
+                break
+
             if "authorization code" in raw_err.lower() or "visit this url" in raw_err.lower() or "eof when reading a line" in raw_err.lower():
                 raise RuntimeError("Not logged in to Google Colab yet — open [4:auth] and press [l] to login.")
-            raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {raw_err}")
+
+            cap_reason = classify_capacity_error(r_new.returncode, raw_err)
+            if cap_reason and cand_gpu:
+                mark_gpu_busy(cand_gpu, reason=cap_reason)
+
+            if not is_auto_gpu:
+                if cap_reason:
+                    raise RuntimeError(
+                        f"Google Colab has no free {cand_accel} capacity right now ({cap_reason}). "
+                        "Try --gpu AUTO or another GPU (e.g. H100, A100, or L4) and press [d]."
+                    )
+                raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {raw_err}")
+
+            if cap_reason:
+                prev_fail_msg = f"{cand_gpu} busy ({cap_reason})"
+                failures.append(f"{cand_gpu}: {cap_reason}")
+            else:
+                prev_fail_msg = f"{cand_gpu} failed"
+                failures.append(f"{cand_gpu}: {raw_err or f'exit {r_new.returncode}'}")
+
+        if not provisioned:
+            raise RuntimeError(
+                f"All AUTO GPUs failed ({', '.join(failures)}). "
+                "Google Colab appears out of capacity right now — try again shortly or pick another GPU."
+            )
+
+        remote_script = build_remote_script(
+            recipe=recipe,
+            model=resolved_model,
+            served_model=resolved_served,
+            remote_port=resolved_rport,
+            api_key=resolved_key,
+            hf_token=hf_token,
+            extra_args=merged_extra,
+            drive_cache=resolved_drive,
+            session_name=resolved_session,
+            custom_cmd=custom_cmd,
+        )
 
         # 2. Optional Google Drive mount
         if resolved_drive:
@@ -1164,6 +1337,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
         "progress": read_progress(),
         "active": st["active"],
         "logs": log_lines,
+        "gpu_busy": read_gpu_busy(),
     }
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -1194,6 +1368,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         "recipes": list_recipes(),
         "config": masked_cfg,
         "mutualist_path": str(cfg.get("mutualist_endpoints_file") or default_mutualist_path()),
+        "gpu_busy": read_gpu_busy(),
     }
     print(json.dumps(payload, indent=2))
     return 0
@@ -1212,7 +1387,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_recipes(args: argparse.Namespace) -> int:
     recs = list_recipes()
     if args.json:
-        print(json.dumps({"recipes": recs, "gpus": GPUS}, indent=2))
+        print(json.dumps({"recipes": recs, "gpus": GPUS, "gpu_busy": read_gpu_busy()}, indent=2))
         return 0
     print(f"{'RECIPE':12s} {'GPU':5s} {'BACKEND':9s} {'DEFAULT MODEL':34s} DESCRIPTION")
     for r in recs:
@@ -1367,8 +1542,8 @@ def cmd_login(args: argparse.Namespace) -> int:
     if args.api_key is not None:
         cfg["api_key"] = args.api_key.strip()
     if args.default_gpu:
-        g = args.default_gpu.upper()
-        if g not in VALID_GPUS:
+        g = args.default_gpu.strip().upper()
+        if g not in VALID_GPU_CHOICES:
             print(f"error: invalid GPU {g}", file=sys.stderr)
             return 2
         cfg["default_gpu"] = g
@@ -1574,13 +1749,20 @@ def cmd_history(args: argparse.Namespace) -> int:
 
 def cmd_replay(args: argparse.Namespace) -> int:
     item = resolve_history_entry(args.target)
+    eff_gpu = args.gpu or item.get("gpu")
+    eff_session = args.session
+    if not eff_session:
+        if args.gpu and args.gpu.strip().upper() != str(item.get("gpu") or "").upper():
+            eff_session = None
+        else:
+            eff_session = item.get("session")
     rec = deploy_up(
         recipe_name=args.recipe or item["recipe"],
-        gpu=args.gpu or item.get("gpu"),
+        gpu=eff_gpu,
         tpu=args.tpu or item.get("tpu"),
         model=args.model or item.get("model"),
         served_name=args.served_name or item.get("served_model"),
-        session_name=args.session or item.get("session"),
+        session_name=eff_session,
         local_port=args.port or item.get("local_port"),
         remote_port=item.get("remote_port"),
         high_mem=item.get("high_mem") if args.high_mem is None else args.high_mem,
@@ -1630,11 +1812,15 @@ def cmd_preset(args: argparse.Namespace) -> int:
         print(f"Removed preset '{args.name}'.")
         return 0
     if act == "save":
+        if args.gpu:
+            g_check = args.gpu.strip().upper()
+            if g_check not in VALID_GPU_CHOICES:
+                raise ValueError(f"Unsupported GPU '{g_check}'. Valid: AUTO, {', '.join(sorted(VALID_GPUS))}")
         if args.from_history:
             src = resolve_history_entry(args.from_history)
             spec = {
                 "recipe": args.recipe or src["recipe"],
-                "gpu": args.gpu or src.get("gpu"),
+                "gpu": args.gpu.strip().upper() if args.gpu else src.get("gpu"),
                 "tpu": src.get("tpu"),
                 "model": args.model or src.get("model"),
                 "served_model": src.get("served_model") or src.get("model"),
@@ -1650,7 +1836,7 @@ def cmd_preset(args: argparse.Namespace) -> int:
             rec = load_recipe(args.recipe or "qwen4-fp8")
             spec = {
                 "recipe": rec["name"],
-                "gpu": (args.gpu or rec.get("default_gpu") or "G4").upper(),
+                "gpu": (args.gpu or rec.get("default_gpu") or "G4").strip().upper(),
                 "tpu": None,
                 "model": args.model or rec.get("default_model"),
                 "served_model": args.model or rec.get("default_model"),
@@ -1742,9 +1928,9 @@ def cmd_config(args: argparse.Namespace) -> int:
         elif k == "drive_cache":
             cfg[k] = v.lower() in ("1", "true", "yes", "on")
         elif k == "default_gpu":
-            g = v.upper()
-            if g not in VALID_GPUS:
-                print(f"error: invalid GPU '{g}'", file=sys.stderr)
+            g = v.strip().upper()
+            if g not in VALID_GPU_CHOICES:
+                print(f"error: invalid GPU '{g}' (valid: AUTO, {', '.join(sorted(VALID_GPUS))})", file=sys.stderr)
                 return 2
             cfg[k] = g
         elif k == "api_key_mode":
@@ -1935,9 +2121,14 @@ def cmd_ui(_args: argparse.Namespace) -> int:
             if not rec_name:
                 continue
             rec = load_recipe(rec_name)
+            rec_order = auto_gpu_candidates(rec)
+            busy_map = read_gpu_busy()
             default_gpu = str(rec.get("default_gpu") or cfg.get("default_gpu") or "G4")
             ordered_gpus = sorted(GPUS, key=lambda g: (0 if g["id"] == default_gpu else 1))
-            gpu_items = [(g["id"], f"{g['id']:4s} · {g['vram_gb']:2d} GB VRAM · {g['cu_per_hr']:8s} CU/h · {g['name']}") for g in ordered_gpus]
+            gpu_items: List[Tuple[str, str]] = [("AUTO", f"AUTO · first free ({' → '.join(rec_order)})")]
+            for g in ordered_gpus:
+                btag = f" [busy {busy_map[g['id']].get('reason', '503')}]" if g["id"] in busy_map else ""
+                gpu_items.append((g["id"], f"{g['id']:4s} · {g['vram_gb']:2d} GB VRAM · {g['cu_per_hr']:8s} CU/h · {g['name']}{btag}"))
             gpu = pick_from_list(f"2/2 · Pick GPU for {rec['default_model']}", gpu_items)
             if not gpu:
                 continue
@@ -2184,7 +2375,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("up", help="Provision Colab GPU, deploy model, start SSH tunnel, and sync mutualist")
     sp.add_argument("--recipe", "-r", default="qwen4-fp8")
-    sp.add_argument("--gpu", "-g", default=None, help="T4 | L4 | G4 | A100 | H100")
+    sp.add_argument("--gpu", "-g", default=None, help="AUTO | G4 | H100 | A100 | L4 | T4")
     sp.add_argument("--tpu", default=None, help="v5e1 | v6e1")
     sp.add_argument("--model", "-m", default=None)
     sp.add_argument("--served-name", default=None)

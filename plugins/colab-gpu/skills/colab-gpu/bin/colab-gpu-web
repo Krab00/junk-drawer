@@ -257,26 +257,60 @@ function setTab(t) {
 }
 document.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => setTab(b.dataset.tab)));
 
+function buildGpuOptions(includeBusy) {
+  const busy = (STATE && STATE.gpu_busy) || {};
+  const autoOpt = `<option value="AUTO">AUTO — first free (recommended order)</option>`;
+  const rest = STATE.gpus.map(g => {
+    const b = includeBusy ? busy[g.id] : null;
+    const tag = b ? ` [busy ${esc(b.reason || "503")}]` : "";
+    return `<option value="${esc(g.id)}">${esc(g.id)} · ${g.vram_gb}GB (${esc(g.cu_per_hr)} CU/h)${tag}</option>`;
+  }).join("");
+  return autoOpt + rest;
+}
+
+function renderGpuTable() {
+  const busy = (STATE && STATE.gpu_busy) || {};
+  document.getElementById("gpu-table").innerHTML = `<table><thead><tr><th>GPU</th><th>Status</th><th>VRAM</th><th>CU/h</th><th>Best For</th></tr></thead><tbody>` +
+    STATE.gpus.map(g => {
+      const b = busy[g.id];
+      const badge = b
+        ? `<span class="badge WARN">busy (${esc(b.reason || "503")})</span>`
+        : `<span class="badge PASS">available</span>`;
+      return `<tr><td><b>${esc(g.id)}</b> · ${esc(g.name)}</td><td>${badge}</td><td>${g.vram_gb} GB</td><td>${esc(g.cu_per_hr)}</td><td>${esc(g.best_for)}</td></tr>`;
+    }).join("") +
+    `</tbody></table>`;
+}
+
+function syncGpuSelectLabels() {
+  const dGpu = document.getElementById("d-gpu");
+  const cGpu = document.getElementById("c-gpu");
+  const prevD = dGpu.value || "AUTO";
+  const prevC = cGpu.value || (STATE.config && STATE.config.default_gpu) || "G4";
+  dGpu.innerHTML = buildGpuOptions(true);
+  cGpu.innerHTML = buildGpuOptions(false);
+  dGpu.value = prevD;
+  cGpu.value = prevC;
+}
+
 function populateSelects() {
   const rSel = document.getElementById("d-recipe");
   rSel.innerHTML = STATE.recipes.map(r => `<option value="${esc(r.name)}">${esc(r.name)} — ${esc(r.title)}</option>`).join("");
-  const gOpts = STATE.gpus.map(g => `<option value="${esc(g.id)}">${esc(g.id)} · ${g.vram_gb}GB (${esc(g.cu_per_hr)} CU/h)</option>`).join("");
-  document.getElementById("d-gpu").innerHTML = gOpts;
-  document.getElementById("c-gpu").innerHTML = gOpts;
+  document.getElementById("d-gpu").innerHTML = buildGpuOptions(true);
+  document.getElementById("c-gpu").innerHTML = buildGpuOptions(false);
+  document.getElementById("d-gpu").value = "AUTO";
   rSel.onchange = () => {
     const r = STATE.recipes.find(x => x.name === rSel.value);
     if (!r) return;
     document.getElementById("d-model").value = r.default_model || "";
-    if (r.default_gpu) document.getElementById("d-gpu").value = r.default_gpu;
+    const gSel = document.getElementById("d-gpu");
+    if (gSel.value !== "AUTO" && r.default_gpu) gSel.value = r.default_gpu;
     document.getElementById("d-highmem").checked = !!r.default_high_mem;
   };
   rSel.value = STATE.config.default_recipe || "qwen4-fp8";
   rSel.onchange();
   document.getElementById("d-port").value = STATE.config.default_port || 8000;
   document.getElementById("d-drive").checked = !!STATE.config.drive_cache;
-  document.getElementById("gpu-table").innerHTML = `<table><thead><tr><th>GPU</th><th>VRAM</th><th>CU/h</th><th>Best For</th></tr></thead><tbody>` +
-    STATE.gpus.map(g => `<tr><td><b>${esc(g.id)}</b> · ${esc(g.name)}</td><td>${g.vram_gb} GB</td><td>${esc(g.cu_per_hr)}</td><td>${esc(g.best_for)}</td></tr>`).join("") +
-    `</tbody></table>`;
+  renderGpuTable();
 }
 
 function renderActive() {
@@ -334,6 +368,10 @@ function renderAuth() {
 async function refresh(initSelects = false) {
   STATE = await api("/api/state");
   if (initSelects) populateSelects();
+  else {
+    syncGpuSelectLabels();
+    renderGpuTable();
+  }
   renderActive();
   renderHistory();
   renderAuth();
@@ -481,6 +519,11 @@ setInterval(async () => {
     STATE.progress = p.progress;
     STATE.active = p.active || STATE.active;
     STATE.remote_logs = p.logs || {};
+    if (p.gpu_busy) {
+      STATE.gpu_busy = p.gpu_busy;
+      syncGpuSelectLabels();
+      renderGpuTable();
+    }
     renderActive();
   } catch (_e) {}
 }, 3000);
@@ -560,6 +603,7 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                     "config": masked_cfg,
                     "recipes": CLI.list_recipes(),
                     "gpus": CLI.GPUS,
+                    "gpu_busy": CLI.read_gpu_busy(),
                     "active": CLI.collect_status(local_only=True)["active"],
                     "history": list(reversed(CLI.read_history()[-30:])),
                     "presets": CLI.load_presets(),
@@ -576,7 +620,7 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                 for row in st["active"]:
                     if not row.get("http_ready"):
                         logs[row["session"]] = CLI.tail_remote_log(cb, row["session"], lines=8)
-                self._send_json(200, {"progress": CLI.read_progress(), "active": st["active"], "logs": logs})
+                self._send_json(200, {"progress": CLI.read_progress(), "active": st["active"], "logs": logs, "gpu_busy": CLI.read_gpu_busy()})
                 return
             if path == "/api/usage":
                 cfg = CLI.load_config()
@@ -694,8 +738,8 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                     return
                 if path == "/api/config":
                     cfg = CLI.load_config()
-                    if body.get("default_gpu") in CLI.VALID_GPUS:
-                        cfg["default_gpu"] = body["default_gpu"]
+                    if str(body.get("default_gpu") or "").upper() in CLI.VALID_GPU_CHOICES:
+                        cfg["default_gpu"] = str(body["default_gpu"]).upper()
                     if body.get("api_key_mode") in ("fixed", "ephemeral"):
                         cfg["api_key_mode"] = body["api_key_mode"]
                     if body.get("default_port"):
