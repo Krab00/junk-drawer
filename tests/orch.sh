@@ -251,7 +251,7 @@ for src in startup resume clear compact; do
         [ "$out" = "$(cat "$sheet")" ] || fail "delegate_tools $val ($src): expected the full sheet"
         rg -qF 'mcp__mutualist__Agent' <<<"$out" || fail "delegate_tools $val ($src): missing mcp__mutualist__Agent"
     done
-    # Empty ("", "   ", "[]", []): omits Local worker bullet, mcp__mutualist__Agent, and orch_delegate_tools
+    # Empty ("", "   ", "[]", []): omits Local worker bullet, its continuation lines, mcp__mutualist__Agent, and orch_delegate_tools
     for val in '""' '"   "' '"[]"' '[]'; do
         printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_enabled":true,"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
         out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools empty $val ($src): exit non-zero"
@@ -259,22 +259,28 @@ for src in startup resume clear compact; do
         rg -qF 'the Agent tool):' <<<"$out" || fail "delegate_tools empty $val ($src): missing Agent tool clause"
         rg -qF 'Model per subagent:' <<<"$out" || fail "delegate_tools empty $val ($src): missing Model per subagent bullet"
         if rg -qF 'mcp__mutualist__Agent' <<<"$out"; then fail "delegate_tools empty $val ($src): still names mcp__mutualist__Agent"; fi
-        if rg -qF 'Local worker' <<<"$out"; then fail "delegate_tools empty $val ($src): still names Local worker"; fi
+        if rg -qiF 'local worker' <<<"$out"; then fail "delegate_tools empty $val ($src): still names local worker"; fi
+        if rg -qF 'self-contained subtasks' <<<"$out"; then fail "delegate_tools empty $val ($src): leaked Local worker continuation line"; fi
+        if rg -qF 'worktree orchestration' <<<"$out"; then fail "delegate_tools empty $val ($src): leaked Local worker last continuation line"; fi
         if rg -qF 'orch_delegate_tools' <<<"$out"; then fail "delegate_tools empty $val ($src): still names orch_delegate_tools"; fi
     done
-    # Non-empty without mcp__mutualist__Agent: keeps orch_delegate_tools mention, omits mcp__mutualist__Agent and Local worker
-    for val in '"mcp__other__Agent"' '"mcp__mutualist__Agent2"' '"[\"mcp__a__One\",\"mcp__b__Two\"]"'; do
+    # Non-empty without mcp__mutualist__Agent: keeps orch_delegate_tools mention, omits mcp__mutualist__Agent, Local worker and its continuation lines
+    for val in '"mcp__other__Agent"' '"mcp__mutualist__Agent2"' '"[\"mcp__a__One\",\"mcp__b__Two\"]"' '["mcp__a__One","mcp__b__Two"]'; do
         printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_enabled":true,"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
         out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools other $val ($src): exit non-zero"
         rg -qF 'Orchestrator mode' <<<"$out" || fail "delegate_tools other $val ($src): missing sheet header"
         rg -qF 'configured `orch_delegate_tools` worker):' <<<"$out" || fail "delegate_tools other $val ($src): missing orch_delegate_tools worker clause"
         rg -qF 'Model per subagent:' <<<"$out" || fail "delegate_tools other $val ($src): missing Model per subagent bullet"
         if rg -qF 'mcp__mutualist__Agent' <<<"$out"; then fail "delegate_tools other $val ($src): still names mcp__mutualist__Agent"; fi
-        if rg -qF 'Local worker' <<<"$out"; then fail "delegate_tools other $val ($src): still names Local worker"; fi
+        if rg -qiF 'local worker' <<<"$out"; then fail "delegate_tools other $val ($src): still names local worker"; fi
+        if rg -qF 'self-contained subtasks' <<<"$out"; then fail "delegate_tools other $val ($src): leaked Local worker continuation line"; fi
+        if rg -qF 'worktree orchestration' <<<"$out"; then fail "delegate_tools other $val ($src): leaked Local worker last continuation line"; fi
     done
 done
 # Invalid orch_delegate_tools falls back to default (includes mcp__mutualist__Agent); jd-rule precedence applies
-for val in '"mcp__*"' '"bad name"' '"[broken"' '123' 'null' 'true'; do
+for val in '"mcp__*"' '"bad name"' '"[broken"' '","' '" , "' '123' 'null' 'true' \
+    '["mcp__*"]' '["bad name"]' '[123]' '[""]' '["ok",42]' \
+    '"[\"mcp__*\"]"' '"[\"bad name\"]"' '"[123]"' '"[\"\"]"' '"[\"ok\",42]"'; do
     printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
     out=$(printf '{"session_id":"s1","source":"resume"}' | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools invalid $val: exit non-zero"
     [ "$out" = "$(cat "$sheet")" ] || fail "delegate_tools invalid $val: expected default full sheet"
