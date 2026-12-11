@@ -59,7 +59,7 @@ export type OrchValues = {
   watchdog: boolean; idle_stop: boolean; idle_stop_minutes: number; stall_minutes: number
   auto_merge: boolean; merge_method: MergeMethod; auto_merge_allow_pm_review: boolean; delegate_tools: string
 } & DashValues
-export const DEFAULT_DELEGATE_TOOLS = 'mcp__mutualist__Agent'
+export const DEFAULT_DELEGATE_TOOLS = 'mcp__mutualist__Agent,mcp__mutualist__Doctor'
 const DELEGATE_TOOL = /^[A-Za-z0-9_.-]+$/
 export const O: OrchValues = {
   enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false,

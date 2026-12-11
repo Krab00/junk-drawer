@@ -387,7 +387,7 @@ cfgd="$tmp/cfg-store"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_auto_merge)" = "false" ] || fail "junkd-cfg default orch_auto_merge is not false"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_merge_method)" = "merge" ] || fail "junkd-cfg default orch_merge_method is not merge"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_auto_merge_allow_pm_review)" = "false" ] || fail "junkd-cfg default orch_auto_merge_allow_pm_review is not false"
-[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_delegate_tools)" = "mcp__mutualist__Agent" ] || fail "junkd-cfg default orch_delegate_tools is not mcp__mutualist__Agent"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_delegate_tools)" = "mcp__mutualist__Agent,mcp__mutualist__Doctor" ] || fail "junkd-cfg default orch_delegate_tools is not mcp__mutualist__Agent,mcp__mutualist__Doctor"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get unknown_future_key --default fallback)" = "fallback" ] ||
     fail "junkd-cfg get --default did not return fallback for unknown key"
 [ ! -e "$cfgd" ] || fail "junkd-cfg read-only commands created $cfgd"
@@ -412,7 +412,7 @@ jq -e '
     and (.[] | select(.key == "orch_auto_merge") | .default == false and .type == "boolean" and .tab == "orch")
     and (.[] | select(.key == "orch_merge_method") | .default == "merge" and .options == ["squash","merge","rebase"] and .tab == "orch")
     and (.[] | select(.key == "orch_auto_merge_allow_pm_review") | .default == false and .type == "boolean" and .tab == "orch")
-    and (.[] | select(.key == "orch_delegate_tools") | .default == "mcp__mutualist__Agent" and .type == "string" and .tab == "orch")
+    and (.[] | select(.key == "orch_delegate_tools") | .default == "mcp__mutualist__Agent,mcp__mutualist__Doctor" and .type == "string" and .tab == "orch")
 ' <<<"$schema_json" >/dev/null || fail "junkd-cfg schema missing expected metadata"
 
 # Set (<key>=<val> and <key> <val>), list --json, unset, reset.
@@ -468,7 +468,7 @@ am_state() { env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy JD_
 "${noh[@]}" "$jcfg_link" --data-dir "$cfgd" set orch_delegate_tools=""
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_delegate_tools)" = "" ] || fail "junkd-cfg set orch_delegate_tools empty failed"
 "${noh[@]}" "$jcfg_link" --data-dir "$cfgd" reset orch_delegate_tools
-[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_delegate_tools)" = "mcp__mutualist__Agent" ] || fail "junkd-cfg reset orch_delegate_tools failed"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_delegate_tools)" = "mcp__mutualist__Agent,mcp__mutualist__Doctor" ] || fail "junkd-cfg reset orch_delegate_tools failed"
 
 # Cross-field constraint: egm_enabled=true + egm_models=true together succeeds.
 "${noh[@]}" "$jcfg_link" --data-dir "$cfgd" set egm_enabled=true egm_models=true

@@ -30,6 +30,7 @@ binds Opus the same way. On any other model this sheet does not apply: work inli
   `Agent`: use the local worker for self-contained subtasks that fit in one written brief; use
   Claude `Agent` (`Opus`/`Sonnet`/`Haiku`) for deep review, `junkd:*` roles, or tasks needing
   Claude tool hooks, sandboxing, or worktree orchestration.
+- Local diagnostics (`mcp__mutualist__Doctor` via `orch_delegate_tools`): call directly to check mutualist endpoints and setup.
 - Model per subagent: implementation and deep review on **Opus**; search and read-only work on
   **Sonnet**; trivial lookups and mechanical steps on **Haiku**. A subagent never inherits the
   main-loop model; going above these defaults needs the user's explicit confirmation.

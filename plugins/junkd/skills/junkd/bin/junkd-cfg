@@ -389,10 +389,10 @@ SCHEMA: List[Dict[str, Any]] = [
         "tab": "orch",
         "field": "delegate_tools",
         "type": "string",
-        "default": "mcp__mutualist__Agent",
+        "default": "mcp__mutualist__Agent,mcp__mutualist__Doctor",
         "main": False,
         "title": "Main-loop delegate tools",
-        "description": "Comma-separated exact tool names (for example mcp__mutualist__Agent) that the guarded main loop may call directly as delegation; empty disables external delegate tools.",
+        "description": "Comma-separated exact tool names (for example mcp__mutualist__Agent,mcp__mutualist__Doctor) that the guarded main loop may call directly as delegation; empty disables external delegate tools.",
     },
     # ── tldr (tab: junkd) ────────────────────────────────────────────────────
     {
