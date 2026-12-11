@@ -84,20 +84,32 @@ function stubCli(on: On) {
   on('process.run', (_$, ev) => {
     const argv = ev.argv as string[]
     calls.push(argv)
-    const sub = argv[1]
+    // argv is ['python3', '<plugin_root>/skills/colab-gpu/bin/colab-gpu', sub, ...]
+    const sub = argv[0] === 'python3' ? argv[2] : argv[1]
+    const activeNow = deployed ? [{
+      session: 'qwen4-fp8-g4',
+      recipe: 'qwen4-fp8',
+      model: 'Qwen/Qwen4-35B-A3B-FP8',
+      gpu: 'G4',
+      url: 'http://127.0.0.1:8000/v1',
+      api_key_masked: 'sk-colab-...beef',
+      tunnel_alive: true,
+      http_ready: true,
+      http_status: 'HTTP 200',
+    }] : []
+    if (sub === 'snapshot') {
+      return ok(JSON.stringify({
+        active: activeNow,
+        history: [{ id: 1, ts: '2026-12-10T23:00:00Z', session: 'qwen4-fp8-g4', recipe: 'qwen4-fp8', model: 'Qwen/Qwen4-35B-A3B-FP8', gpu: 'G4', local_port: 8000, status: 'ready' }],
+        presets: {},
+        doctor: { ok: true, checks: [{ name: 'google-colab-cli', status: 'PASS', detail: '0.8.1' }] },
+        recipes: FALLBACK_RECIPES,
+        config: { default_gpu: 'G4', default_recipe: 'qwen4-fp8', default_port: 8000, api_key_mode: 'fixed', api_key: 'sk-colab-...beef', hf_token: '(unset)', drive_cache: false, mutualist_endpoints_file: '' },
+        mutualist_path: '/tmp/mutualist-endpoints.json',
+      }))
+    }
     if (sub === 'status') {
-      const active = deployed ? [{
-        session: 'qwen4-fp8-g4',
-        recipe: 'qwen4-fp8',
-        model: 'Qwen/Qwen4-35B-A3B-FP8',
-        gpu: 'G4',
-        url: 'http://127.0.0.1:8000/v1',
-        api_key_masked: 'sk-colab-...beef',
-        tunnel_alive: true,
-        http_ready: true,
-        http_status: 'HTTP 200',
-      }] : []
-      return ok(JSON.stringify({ active, count: active.length }))
+      return ok(JSON.stringify({ active: activeNow, count: activeNow.length }))
     }
     if (sub === 'up') {
       deployed = true

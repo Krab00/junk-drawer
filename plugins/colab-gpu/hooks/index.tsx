@@ -9,16 +9,17 @@ import {
   buildDeployArgv,
   clampIndex,
   initialState,
-  parseDoctorJson,
-  parseHistoryJson,
-  parsePresetsJson,
-  parseRecipesJson,
   parseStatusJson,
   safeJsonParse,
+  type ActiveSession,
   type AuthActionId,
   type ConfigSnapshot,
+  type DoctorCheck,
   type GpuId,
+  type HistoryEntry,
   type PaneState,
+  type PresetEntry,
+  type RecipeInfo,
   type Tab,
 } from './state'
 import { colabView, type Els } from './views'
@@ -26,46 +27,68 @@ import { colabView, type Els } from './views'
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type $ = any
 
+type SnapshotPayload = {
+  active?: ActiveSession[]
+  history?: HistoryEntry[]
+  presets?: Record<string, Partial<PresetEntry>>
+  doctor?: { checks?: DoctorCheck[] }
+  recipes?: RecipeInfo[]
+  config?: Partial<ConfigSnapshot>
+  mutualist_path?: string
+}
+
 const S: PaneState = initialState()
 let isOpen = false
 
 const reason = (err: unknown) => (err as Error)?.message ?? String(err)
 
-function cliPath($: $): string {
-  return `${$.plugin.root}/bin/colab-gpu`
+function cliScript($: $): string {
+  return `${$.plugin.root}/skills/colab-gpu/bin/colab-gpu`
 }
 
 function redraw($: $) {
   return $.ui.invalidate('ui.render')
 }
 
-async function runCli($: $, args: string[]) {
-  return $.process.run([cliPath($), ...args])
+async function runCli($: $, args: string[], timeoutMs = 15_000) {
+  return $.process.run(['python3', cliScript($), ...args], { timeoutMs })
 }
 
 async function refreshAll($: $): Promise<void> {
   S.busy = true
   void redraw($)
   try {
-    const [st, his, pre, doc, rec, cfg, mpath] = await Promise.all([
-      runCli($, ['status', '--local', '--json']).catch(() => undefined),
-      runCli($, ['history', '-n', '20', '--json']).catch(() => undefined),
-      runCli($, ['preset', 'ls', '--json']).catch(() => undefined),
-      runCli($, ['doctor', '--json']).catch(() => undefined),
-      runCli($, ['recipes', '--json']).catch(() => undefined),
-      runCli($, ['config', 'list', '--json']).catch(() => undefined),
-      runCli($, ['mutualist', 'path']).catch(() => undefined),
-    ])
-    if (st?.exitCode === 0) S.active = parseStatusJson(st.stdout)
-    if (his?.exitCode === 0) S.history = parseHistoryJson(his.stdout)
-    if (pre?.exitCode === 0) S.presets = parsePresetsJson(pre.stdout)
-    if (doc?.exitCode === 0 || doc?.stdout) S.checks = parseDoctorJson(doc.stdout)
-    if (rec?.exitCode === 0) S.recipes = parseRecipesJson(rec.stdout)
-    if (cfg?.exitCode === 0) {
-      const parsedCfg = safeJsonParse<Partial<ConfigSnapshot>>(cfg.stdout)
-      if (parsedCfg) S.config = { ...S.config, ...parsedCfg }
+    const r = await runCli($, ['snapshot', '--json'], 12_000)
+    if (r.exitCode !== 0) {
+      const msg = (r.stderr || r.stdout || `exit ${r.exitCode}`).trim()
+      S.checks = [{ name: 'colab-gpu', status: 'FAIL', detail: msg }]
+      if (!S.note) S.note = `✗ ${msg}`
+      return
     }
-    if (mpath?.exitCode === 0 && mpath.stdout.trim()) S.mutualistPath = mpath.stdout.trim()
+    const snap = safeJsonParse<SnapshotPayload>(r.stdout)
+    if (!snap) {
+      const msg = `invalid JSON from snapshot: ${r.stdout.slice(0, 120)}`
+      S.checks = [{ name: 'colab-gpu', status: 'FAIL', detail: msg }]
+      if (!S.note) S.note = `✗ ${msg}`
+      return
+    }
+    if (Array.isArray(snap.active)) S.active = snap.active
+    if (Array.isArray(snap.history)) S.history = snap.history
+    if (snap.presets && typeof snap.presets === 'object') {
+      S.presets = Object.entries(snap.presets)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([name, p]) => ({
+          name,
+          recipe: String(p?.recipe ?? 'qwen4-fp8'),
+          gpu: String(p?.gpu ?? 'G4'),
+          model: String(p?.model ?? ''),
+          local_port: Number(p?.local_port ?? 8000),
+        }))
+    }
+    if (Array.isArray(snap.doctor?.checks)) S.checks = snap.doctor.checks
+    if (Array.isArray(snap.recipes) && snap.recipes.length > 0) S.recipes = snap.recipes
+    if (snap.config) S.config = { ...S.config, ...snap.config }
+    if (snap.mutualist_path) S.mutualistPath = snap.mutualist_path
     S.selRecipe = clampIndex(S.selRecipe, S.recipes.length)
     S.selGpu = clampIndex(S.selGpu, GPUS.length)
     S.selActive = clampIndex(S.selActive, S.active.length)
@@ -73,7 +96,9 @@ async function refreshAll($: $): Promise<void> {
     S.selPreset = clampIndex(S.selPreset, S.presets.length)
     S.selAuth = clampIndex(S.selAuth, AUTH_ACTIONS.length)
   } catch (err) {
-    S.note = `✗ ${reason(err)}`
+    const msg = reason(err)
+    S.checks = [{ name: 'colab-gpu', status: 'FAIL', detail: msg }]
+    S.note = `✗ ${msg}`
   } finally {
     S.busy = false
     void redraw($)
@@ -99,7 +124,8 @@ async function doDeploy($: $): Promise<void> {
   S.note = `deploying ${S.draft.model} on ${S.draft.gpu}…`
   void redraw($)
   try {
-    const r = await $.process.run(buildDeployArgv(cliPath($), S.draft))
+    const argv = ['python3', ...buildDeployArgv(cliScript($), S.draft)]
+    const r = await $.process.run(argv, { timeoutMs: 90_000 })
     if (r.exitCode !== 0) {
       S.note = `✗ ${(r.stderr || r.stdout || 'deploy failed').trim()}`
     } else {
@@ -109,6 +135,8 @@ async function doDeploy($: $): Promise<void> {
     }
   } catch (err) {
     S.note = `✗ ${reason(err)}`
+  } finally {
+    S.busy = false
   }
   await refreshAll($)
 }
@@ -116,9 +144,15 @@ async function doDeploy($: $): Promise<void> {
 async function doStop($: $, session?: string, all = false): Promise<void> {
   S.busy = true
   void redraw($)
-  const args = all ? ['down', '--all', '--json'] : ['down', ...(session ? [session] : []), '--json']
-  const r = await runCli($, args).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-  S.note = r.exitCode === 0 ? `✓ stopped ${all ? 'all' : (session ?? 'active')}` : `✗ ${(r.stderr || r.stdout).trim()}`
+  try {
+    const args = all ? ['down', '--all', '--json'] : ['down', ...(session ? [session] : []), '--json']
+    const r = await runCli($, args, 25_000)
+    S.note = r.exitCode === 0 ? `✓ stopped ${all ? 'all' : (session ?? 'active')}` : `✗ ${(r.stderr || r.stdout).trim()}`
+  } catch (err) {
+    S.note = `✗ ${reason(err)}`
+  } finally {
+    S.busy = false
+  }
   await refreshAll($)
 }
 
@@ -136,8 +170,12 @@ async function doRevealToggle($: $): Promise<void> {
 }
 
 async function doSyncMutualist($: $): Promise<void> {
-  const r = await runCli($, ['mutualist', 'sync']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-  S.note = r.exitCode === 0 ? '✓ synced mutualist endpoints_file' : `✗ ${(r.stderr || r.stdout).trim()}`
+  try {
+    const r = await runCli($, ['mutualist', 'sync'])
+    S.note = r.exitCode === 0 ? '✓ synced mutualist endpoints_file' : `✗ ${(r.stderr || r.stdout).trim()}`
+  } catch (err) {
+    S.note = `✗ ${reason(err)}`
+  }
   await refreshAll($)
 }
 
@@ -152,12 +190,18 @@ async function doReplayAt($: $, idx: number): Promise<void> {
   S.busy = true
   S.note = `replaying #${item.id} (${item.model})…`
   void redraw($)
-  const r = await runCli($, ['replay', String(item.id), '--no-wait', '--json']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-  if (r.exitCode === 0) {
-    S.note = `✓ replayed #${item.id}`
-    S.tab = 'active'
-  } else {
-    S.note = `✗ ${(r.stderr || r.stdout).trim()}`
+  try {
+    const r = await runCli($, ['replay', String(item.id), '--no-wait', '--json'], 90_000)
+    if (r.exitCode === 0) {
+      S.note = `✓ replayed #${item.id}`
+      S.tab = 'active'
+    } else {
+      S.note = `✗ ${(r.stderr || r.stdout).trim()}`
+    }
+  } catch (err) {
+    S.note = `✗ ${reason(err)}`
+  } finally {
+    S.busy = false
   }
   await refreshAll($)
 }
@@ -166,8 +210,12 @@ async function doSavePreset($: $): Promise<void> {
   const item = S.history[S.selHistory]
   if (!item) return
   const name = `${item.recipe}-${(item.gpu || 'gpu').toLowerCase()}`
-  const r = await runCli($, ['preset', 'save', name, String(item.id), '--json']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-  S.note = r.exitCode === 0 ? `✓ saved preset ${name}` : `✗ ${(r.stderr || r.stdout).trim()}`
+  try {
+    const r = await runCli($, ['preset', 'save', name, String(item.id), '--json'])
+    S.note = r.exitCode === 0 ? `✓ saved preset ${name}` : `✗ ${(r.stderr || r.stdout).trim()}`
+  } catch (err) {
+    S.note = `✗ ${reason(err)}`
+  }
   await refreshAll($)
 }
 
@@ -178,12 +226,18 @@ async function doRunPresetAt($: $, idx: number): Promise<void> {
   S.busy = true
   S.note = `launching preset ${p.name}…`
   void redraw($)
-  const r = await runCli($, ['preset', 'run', p.name, '--no-wait', '--json']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-  if (r.exitCode === 0) {
-    S.note = `✓ launched preset ${p.name}`
-    S.tab = 'active'
-  } else {
-    S.note = `✗ ${(r.stderr || r.stdout).trim()}`
+  try {
+    const r = await runCli($, ['preset', 'run', p.name, '--no-wait', '--json'], 90_000)
+    if (r.exitCode === 0) {
+      S.note = `✓ launched preset ${p.name}`
+      S.tab = 'active'
+    } else {
+      S.note = `✗ ${(r.stderr || r.stdout).trim()}`
+    }
+  } catch (err) {
+    S.note = `✗ ${reason(err)}`
+  } finally {
+    S.busy = false
   }
   await refreshAll($)
 }
@@ -191,8 +245,12 @@ async function doRunPresetAt($: $, idx: number): Promise<void> {
 async function doRemovePreset($: $): Promise<void> {
   const p = S.presets[S.selPreset]
   if (!p) return
-  const r = await runCli($, ['preset', 'rm', p.name]).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-  S.note = r.exitCode === 0 ? `✓ removed preset ${p.name}` : `✗ ${(r.stderr || r.stdout).trim()}`
+  try {
+    const r = await runCli($, ['preset', 'rm', p.name])
+    S.note = r.exitCode === 0 ? `✓ removed preset ${p.name}` : `✗ ${(r.stderr || r.stdout).trim()}`
+  } catch (err) {
+    S.note = `✗ ${reason(err)}`
+  }
   await refreshAll($)
 }
 
@@ -206,15 +264,21 @@ async function doSubmitOauthCode($: $, code: string): Promise<void> {
   S.busy = true
   S.note = 'exchanging authorization code…'
   void redraw($)
-  const r = await runCli($, ['auth-finish', '--code', trimmed, '--json']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-  const d = safeJsonParse<{ ok?: boolean; usage?: string; error?: string }>(r.stdout)
-  if (r.exitCode === 0 && d?.ok) {
-    S.oauthUrl = ''
-    S.oauthCode = ''
-    if (d.usage) S.usageText = d.usage
-    S.note = '✓ logged into Google Colab'
-  } else {
-    S.note = `✗ ${d?.error || (r.stderr || r.stdout || 'auth failed').trim()}`
+  try {
+    const r = await runCli($, ['auth-finish', '--code', trimmed, '--json'], 25_000)
+    const d = safeJsonParse<{ ok?: boolean; usage?: string; error?: string }>(r.stdout)
+    if (r.exitCode === 0 && d?.ok) {
+      S.oauthUrl = ''
+      S.oauthCode = ''
+      if (d.usage) S.usageText = d.usage
+      S.note = '✓ logged into Google Colab'
+    } else {
+      S.note = `✗ ${d?.error || (r.stderr || r.stdout || 'auth failed').trim()}`
+    }
+  } catch (err) {
+    S.note = `✗ ${reason(err)}`
+  } finally {
+    S.busy = false
   }
   await refreshAll($)
 }
@@ -223,59 +287,62 @@ async function doAuthAction($: $, action: AuthActionId, idx?: number): Promise<v
   if (idx !== undefined) S.selAuth = idx
   S.busy = true
   void redraw($)
-  if (action === 'install') {
-    S.note = 'installing google-colab-cli into isolated venv…'
-    void redraw($)
-    const r = await runCli($, ['install', '--json']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-    S.note = r.exitCode === 0 ? '✓ installed google-colab-cli' : `✗ ${(r.stderr || r.stdout).trim()}`
-  } else if (action === 'login') {
-    S.note = 'generating Google OAuth2 link…'
-    void redraw($)
-    const r = await runCli($, ['auth-url', '--json']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-    const d = safeJsonParse<{ ok?: boolean; url?: string; error?: string }>(r.stdout)
-    if (r.exitCode === 0 && d?.ok && d.url) {
-      S.oauthUrl = d.url
+  try {
+    if (action === 'install') {
+      S.note = 'installing google-colab-cli into isolated venv…'
+      void redraw($)
+      const r = await runCli($, ['install', '--json'], 90_000)
+      S.note = r.exitCode === 0 ? '✓ installed google-colab-cli' : `✗ ${(r.stderr || r.stdout || `exit ${r.exitCode}`).trim()}`
+    } else if (action === 'login') {
+      S.note = 'generating Google OAuth2 link…'
+      void redraw($)
+      const r = await runCli($, ['auth-url', '--json'], 15_000)
+      const d = safeJsonParse<{ ok?: boolean; url?: string; error?: string }>(r.stdout)
+      if (r.exitCode === 0 && d?.ok && d.url) {
+        S.oauthUrl = d.url
+        S.oauthCode = ''
+        S.note = '✓ open the URL above, copy the code, paste it below & press Enter'
+      } else {
+        S.note = `✗ ${d?.error || (r.stderr || r.stdout || 'could not generate OAuth URL').trim()}`
+      }
+      return
+    } else if (action === 'usage') {
+      const r = await runCli($, ['usage', '--json'], 15_000)
+      const d = safeJsonParse<{ ok?: boolean; stdout?: string; stderr?: string }>(r.stdout)
+      S.usageText = (d?.stdout || d?.stderr || r.stderr || '').replace(/\s+/g, ' ').trim()
+      S.note = d?.ok ? '✓ updated CU balance' : `✗ ${S.usageText || 'usage check failed'}`
+      return
+    } else if (action === 'toggle-key-mode') {
+      const nextMode = S.config.api_key_mode === 'fixed' ? 'ephemeral' : 'fixed'
+      const r = await runCli($, ['config', 'set', `api_key_mode=${nextMode}`])
+      S.note = r.exitCode === 0 ? `✓ api_key_mode = ${nextMode}` : `✗ ${(r.stderr || r.stdout).trim()}`
+    } else if (action === 'rotate-key') {
+      const r = await runCli($, ['config', 'rotate-key'])
+      S.note = r.exitCode === 0 ? '✓ rotated fixed API key' : `✗ ${(r.stderr || r.stdout).trim()}`
+    } else if (action === 'toggle-drive') {
+      const nextVal = !S.config.drive_cache
+      const r = await runCli($, ['config', 'set', `drive_cache=${nextVal}`])
+      S.note = r.exitCode === 0 ? `✓ drive_cache = ${nextVal ? 'ON' : 'off'}` : `✗ ${(r.stderr || r.stdout).trim()}`
+    } else if (action === 'logout') {
+      const r = await runCli($, ['logout'])
+      S.oauthUrl = ''
       S.oauthCode = ''
-      S.note = '✓ open the URL above, copy the code, paste it below & press Enter'
-    } else {
-      S.note = `✗ ${d?.error || (r.stderr || r.stdout || 'could not generate OAuth URL').trim()}`
+      S.usageText = ''
+      S.note = r.exitCode === 0 ? '✓ logged out of Google Colab' : `✗ ${(r.stderr || r.stdout).trim()}`
     }
+  } catch (err) {
+    S.note = `✗ ${reason(err)}`
+  } finally {
     S.busy = false
     void redraw($)
-    return
-  } else if (action === 'usage') {
-    const r = await runCli($, ['usage', '--json']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-    const d = safeJsonParse<{ ok?: boolean; stdout?: string; stderr?: string }>(r.stdout)
-    S.usageText = (d?.stdout || d?.stderr || r.stderr || '').replace(/\s+/g, ' ').trim()
-    S.note = d?.ok ? '✓ updated CU balance' : `✗ ${S.usageText || 'usage check failed'}`
-    S.busy = false
-    void redraw($)
-    return
-  } else if (action === 'toggle-key-mode') {
-    const nextMode = S.config.api_key_mode === 'fixed' ? 'ephemeral' : 'fixed'
-    const r = await runCli($, ['config', 'set', `api_key_mode=${nextMode}`]).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-    S.note = r.exitCode === 0 ? `✓ api_key_mode = ${nextMode}` : `✗ ${(r.stderr || r.stdout).trim()}`
-  } else if (action === 'rotate-key') {
-    const r = await runCli($, ['config', 'rotate-key']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-    S.note = r.exitCode === 0 ? '✓ rotated fixed API key' : `✗ ${(r.stderr || r.stdout).trim()}`
-  } else if (action === 'toggle-drive') {
-    const nextVal = !S.config.drive_cache
-    const r = await runCli($, ['config', 'set', `drive_cache=${nextVal}`]).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-    S.note = r.exitCode === 0 ? `✓ drive_cache = ${nextVal ? 'ON' : 'off'}` : `✗ ${(r.stderr || r.stdout).trim()}`
-  } else if (action === 'logout') {
-    const r = await runCli($, ['logout']).catch(err => ({ exitCode: 1, stdout: '', stderr: reason(err) }))
-    S.oauthUrl = ''
-    S.oauthCode = ''
-    S.usageText = ''
-    S.note = r.exitCode === 0 ? '✓ logged out of Google Colab' : `✗ ${(r.stderr || r.stdout).trim()}`
   }
-  await refreshAll($)
+  if (action !== 'login' && action !== 'usage') await refreshAll($)
 }
 
 export const register: Register = (on, _options) => {
   on('session.start', async ($, e, next) => {
     isOpen = (await $.ui.panes().catch(() => [])).some((p: { id: string }) => p.id === PANE_ID)
-    const st = await runCli($, ['status', '--local', '--json']).catch(() => undefined)
+    const st = await runCli($, ['status', '--local', '--json'], 8_000).catch(() => undefined)
     if (st?.exitCode === 0) S.active = parseStatusJson(st.stdout)
     if (isOpen) void refreshAll($)
     return next(e)

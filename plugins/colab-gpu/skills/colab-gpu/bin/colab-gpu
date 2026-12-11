@@ -1036,6 +1036,25 @@ def print_connection_summary(rec: Dict[str, Any], reveal: bool = True) -> None:
         print(f"Mutualist endpoints_file: {rec['mutualist_files'][-1]}")
 
 
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    """Single-call JSON snapshot for UI panels (avoids spawning 7 subprocesses)."""
+    cfg = load_config()
+    masked_cfg = dict(cfg)
+    masked_cfg["api_key"] = mask_secret(str(cfg.get("api_key", "")))
+    masked_cfg["hf_token"] = mask_secret(str(cfg.get("hf_token", "")))
+    payload = {
+        "active": collect_status(local_only=True)["active"],
+        "history": list(reversed(read_history()[-20:])),
+        "presets": load_presets(),
+        "doctor": check_doctor(),
+        "recipes": list_recipes(),
+        "config": masked_cfg,
+        "mutualist_path": str(cfg.get("mutualist_endpoints_file") or default_mutualist_path()),
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     res = check_doctor()
     if args.json:
@@ -1973,6 +1992,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_install)
+
+    sp = sub.add_parser("snapshot", help="Single-call JSON snapshot for Claude Code / TUI panels")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_snapshot)
 
     sp = sub.add_parser("doctor", help="Check colab CLI, ssh, OAuth status, HF token and mutualist sync")
     sp.add_argument("--json", action="store_true")
