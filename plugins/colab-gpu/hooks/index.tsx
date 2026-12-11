@@ -42,6 +42,12 @@ let isOpen = false
 
 const reason = (err: unknown) => (err as Error)?.message ?? String(err)
 
+function cliError(r: { exitCode: number; stdout: string; stderr: string }, fallback: string): string {
+  const parsed = safeJsonParse<{ error?: string }>(r.stdout)
+  if (parsed?.error) return parsed.error
+  return (r.stderr || r.stdout || `${fallback} (exit ${r.exitCode})`).trim()
+}
+
 function cliScript($: $): string {
   return `${$.plugin.root}/skills/colab-gpu/bin/colab-gpu`
 }
@@ -127,7 +133,7 @@ async function doDeploy($: $): Promise<void> {
     const argv = ['python3', ...buildDeployArgv(cliScript($), S.draft)]
     const r = await $.process.run(argv, { timeoutMs: 90_000 })
     if (r.exitCode !== 0) {
-      S.note = `✗ ${(r.stderr || r.stdout || 'deploy failed').trim()}`
+      S.note = `✗ ${cliError(r, 'deploy failed')}`
     } else {
       const d = safeJsonParse<{ session?: string; url?: string }>(r.stdout)
       S.note = `✓ deployed ${d?.session ?? S.draft.recipe} -> ${d?.url ?? '127.0.0.1'}`
@@ -147,7 +153,7 @@ async function doStop($: $, session?: string, all = false): Promise<void> {
   try {
     const args = all ? ['down', '--all', '--json'] : ['down', ...(session ? [session] : []), '--json']
     const r = await runCli($, args, 25_000)
-    S.note = r.exitCode === 0 ? `✓ stopped ${all ? 'all' : (session ?? 'active')}` : `✗ ${(r.stderr || r.stdout).trim()}`
+    S.note = r.exitCode === 0 ? `✓ stopped ${all ? 'all' : (session ?? 'active')}` : `✗ ${cliError(r, 'stop failed')}`
   } catch (err) {
     S.note = `✗ ${reason(err)}`
   } finally {
@@ -196,7 +202,7 @@ async function doReplayAt($: $, idx: number): Promise<void> {
       S.note = `✓ replayed #${item.id}`
       S.tab = 'active'
     } else {
-      S.note = `✗ ${(r.stderr || r.stdout).trim()}`
+      S.note = `✗ ${cliError(r, 'replay failed')}`
     }
   } catch (err) {
     S.note = `✗ ${reason(err)}`
@@ -232,7 +238,7 @@ async function doRunPresetAt($: $, idx: number): Promise<void> {
       S.note = `✓ launched preset ${p.name}`
       S.tab = 'active'
     } else {
-      S.note = `✗ ${(r.stderr || r.stdout).trim()}`
+      S.note = `✗ ${cliError(r, 'preset launch failed')}`
     }
   } catch (err) {
     S.note = `✗ ${reason(err)}`

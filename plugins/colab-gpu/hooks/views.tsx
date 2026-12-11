@@ -341,7 +341,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
           <Box key="cg-oauth-box" flexDirection="column" marginTop={1} borderStyle="single" borderColor={P.accent} paddingX={1}>
             <Text bold color={P.accent}>Google Colab OAuth2 Login</Text>
             <Text color={P.secondary}>1. Open this URL in any browser and approve:</Text>
-            <Text>{S.oauthUrl}</Text>
+            <Text wrap="wrap">{S.oauthUrl}</Text>
             <Text color={P.secondary}>2. Paste the authorization code below and press Enter:</Text>
             <Box borderStyle="single" borderColor={S.focused === 'cg-oauth-code' ? P.accent : P.dim} paddingX={1}>
               <Input
@@ -387,7 +387,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
 
         {S.usageText ? (
           <Box marginTop={1}>
-            <Text color={P.ok} wrap="truncate-end">{`CU: ${S.usageText}`}</Text>
+            <Text color={P.ok} wrap="wrap">{`CU: ${S.usageText}`}</Text>
           </Box>
         ) : null}
       </Box>
@@ -396,8 +396,8 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
 
   const sign = /^[✓✗]/.exec(S.note)?.[0]
   const noteEl = S.note ? (
-    <Box key="cg-note" height={1} overflow="hidden">
-      <Text color={P.secondary} wrap="truncate-end">
+    <Box key="cg-note" flexDirection="column">
+      <Text color={P.secondary} wrap="wrap">
         {sign ? <Text color={sign === '✓' ? P.ok : P.bad}>{sign}</Text> : null}
         {sign ? S.note.slice(1) : S.note}
       </Text>

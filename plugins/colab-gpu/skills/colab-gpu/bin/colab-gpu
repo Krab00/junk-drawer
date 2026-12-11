@@ -799,18 +799,21 @@ def deploy_up(
         new_argv += ["--gpu", resolved_gpu]
     if resolved_high_mem:
         new_argv.append("--high-mem")
-    r_new = run_cmd(new_argv, check=False, env=colab_env())
+    r_new = run_cmd(new_argv, check=False, timeout=90, env=colab_env(force_file_token=True))
     if r_new.returncode != 0:
-        raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {(r_new.stderr or r_new.stdout).strip()}")
+        raw_err = (r_new.stderr or r_new.stdout).strip()
+        if "authorization code" in raw_err.lower() or "visit this url" in raw_err.lower() or "eof when reading a line" in raw_err.lower():
+            raise RuntimeError("Not logged in to Google Colab yet — open [4:auth] and press [l] to login.")
+        raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {raw_err}")
 
     # 2. Optional Google Drive mount
     if resolved_drive:
-        r_drv = run_cmd([colab_bin, "drivemount", "-s", resolved_session], check=False, env=colab_env())
+        r_drv = run_cmd([colab_bin, "drivemount", "-s", resolved_session], check=False, timeout=60, env=colab_env(force_file_token=True))
         if r_drv.returncode != 0:
             sys.stderr.write(f"warning: colab drivemount failed: {(r_drv.stderr or r_drv.stdout).strip()}\n")
 
     # 3. Bootstrap & start model server remotely
-    r_boot = run_cmd([colab_bin, "ssh", "-s", resolved_session, "--", "bash", "-s"], input_text=remote_script, check=False, env=colab_env())
+    r_boot = run_cmd([colab_bin, "ssh", "-s", resolved_session, "--", "bash", "-s"], input_text=remote_script, check=False, timeout=180, env=colab_env(force_file_token=True))
     if r_boot.returncode != 0:
         raise RuntimeError(f"Remote launch failed ({r_boot.returncode}): {(r_boot.stderr or r_boot.stdout).strip()}")
 
