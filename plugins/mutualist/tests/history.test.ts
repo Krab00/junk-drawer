@@ -4,6 +4,7 @@ import {
   historyPath,
   loadHistory,
   loadTranscript,
+  normalizeFilesRead,
   partitionForHandoff,
   pruneExpiredData,
   redactHistoryMessages,
@@ -11,6 +12,7 @@ import {
   redactTranscriptMetadata,
   saveHistory,
   saveTranscript,
+  serializeFilesRead,
   spilledOutputPath,
   stripCompletedReasoning,
   transcriptPath,
@@ -506,4 +508,49 @@ test('AC5 / AC19: saveHistory/saveTranscript({ alreadyRedacted: true }) and reda
   expect(JSON.stringify(rotated)).not.toContain(K)
   expect(JSON.stringify(redactHistoryMetadata(metaHist, [K]))).not.toContain(K)
   expect(JSON.stringify(redactTranscriptMetadata(tx, [K]))).not.toContain(K)
+})
+
+test('AC7 + AC8 (P2-5 / D6): FileReadEntry + legacy files_read migration, reasoning persistence, and Step 1 never stubs current-turn tool outputs', async () => {
+  const { fake, deps } = spy()
+  const h: History = {
+    endpoint: 'default',
+    model: 'm',
+    cwd: '/work',
+    reasoning: 'low',
+    last_incomplete_reason: 'length',
+    files_read: ['/legacy.txt', { path: '/new.txt', full: false, mtimeMs: 1234 }],
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  await saveHistory(deps, 'compat1', h, [])
+  const loaded = await loadHistory(deps, 'compat1')
+  expect(loaded).toEqual({ history: h })
+  const normalized = normalizeFilesRead(h.files_read)
+  expect(normalized.get('/legacy.txt')).toEqual({ full: true })
+  expect(normalized.get('/new.txt')).toEqual({ full: false, mtimeMs: 1234 })
+  expect(serializeFilesRead(normalized)).toEqual([
+    { path: '/legacy.txt', full: true },
+    { path: '/new.txt', full: false, mtimeMs: 1234 },
+  ])
+
+  // Step 1 NEVER stubs tool outputs in the current turn (only before lastUserIdx)
+  const bigCurrent = 'C'.repeat(2000)
+  const hCur: History = {
+    endpoint: 'default',
+    model: 'm',
+    cwd: '/work',
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'current turn' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: bigCurrent },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c2', type: 'function', function: { name: 'Read', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c2', content: bigCurrent },
+    ],
+  }
+  const resCur = await applyStep1ContextReduction(deps, 'cur1', hCur, [])
+  expect(resCur.removedBytes).toBe(0)
+  expect(resCur.modified).toBe(false)
+  expect((hCur.messages[3] as { content: string }).content).toBe(bigCurrent)
+  expect((hCur.messages[5] as { content: string }).content).toBe(bigCurrent)
+  expect(fake.files.has('/data/outputs/cur1/1.txt')).toBe(false)
 })

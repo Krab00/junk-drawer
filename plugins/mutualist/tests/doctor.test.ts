@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { runDoctor } from '../core/doctor'
+import { clearDiscoveredContextTokens, getDiscoveredContextTokens } from '../core/endpoints'
 import type { Settings } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
@@ -69,6 +70,8 @@ test('AC6 (P2.4): runDoctor reports plugin info, endpoint reachability, models, 
     sample_models: ['model-a', 'model-a2'],
     probe_ok: true,
   })
+  expect(report.missing_required_tools).toEqual({ read_only: [], write: [] })
+  expect(report.missing_optional_tools).toEqual([])
   expect(report.endpoints[1]).toMatchObject({
     name: 'backup',
     runner: 'builtin',
@@ -110,4 +113,55 @@ test('AC6 (P2.4): runDoctor reports config_error cleanly without throwing when n
   expect(report.endpoints).toEqual([])
   expect(report.config_error).toContain('mutualist@inline')
   expect(JSON.stringify(report)).not.toContain(KEY_A)
+})
+
+test('AC6 + AC8: runDoctor reports missing_required_tools / missing_optional_tools, discovers context_tokens from /models, and gates runner --version', async () => {
+  clearDiscoveredContextTokens()
+  const f = fakeDeps()
+  const FILE = '/home/u/ep-doc.json'
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'oc', runner: 'opencode', model: 'oc-model' },
+    ],
+  }))
+  f.replies.push({
+    status: 200,
+    ok: true,
+    headers: {},
+    text: JSON.stringify({ data: [{ id: 'model-a', max_model_len: 65536 }] }),
+  })
+  let spawned = false
+  f.deps.execArgv = async () => {
+    spawned = true
+    return { exitCode: 0, stdout: '1.0.0', stderr: '' }
+  }
+  f.deps.checkRunnerPermission = async () => ({ allowed: false, reason: 'headless ask denied' })
+
+  const report = await runDoctor(
+    {},
+    { baseUrl: 'https://a.example.invalid/v1', apiKey: '', model: 'model-a', endpointsFile: FILE },
+    f.deps,
+    { pluginId: 'mutualist@local' },
+    {
+      version: '0.3.0',
+      availableTools: ['Edit', 'Write', 'ask_caller'],
+      permissionSample: {
+        Read: { decision: 'allow', sample: '/work/.mutualist-probe' },
+        Edit: { decision: 'allow', sample: '/work/.mutualist-probe' },
+        Bash: { decision: 'ask', sample: "python3 -c 'print(1)'" },
+      },
+    },
+  )
+
+  expect(spawned).toBe(false)
+  expect(report.endpoints[0]!.context_tokens).toBe(65536)
+  expect(getDiscoveredContextTokens('https://a.example.invalid/v1', 'model-a')).toBe(65536)
+  expect(report.endpoints[1]!.reachable).toBe(false)
+  expect(report.endpoints[1]!.error).toContain('permission_denied')
+  expect(report.missing_required_tools).toEqual({
+    read_only: ['Read'],
+    write: ['Read', 'Bash'],
+  })
+  expect(report.missing_optional_tools).toEqual(['Grep', 'Glob'])
+  clearDiscoveredContextTokens()
 })

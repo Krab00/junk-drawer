@@ -66,9 +66,9 @@ test('loop: the system prompt names the tools, read-before-write rule, and the a
 
 test('loop: model and cwd inputs override the defaults; no authorization header without a key', async () => {
   const f = mk()
-  f.replies.push(reply({ content: null }))
+  f.replies.push(reply({ content: 'ok' }))
   const r = await runAgent({ prompt: 'p', model: 'other-model', cwd: '/elsewhere' }, { ...CFG, apiKey: '' }, f.deps)
-  expect(parse(r)).toMatchObject({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: '', runner: 'builtin', model: 'other-model' })
+  expect(parse(r)).toMatchObject({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: 'ok', runner: 'builtin', model: 'other-model' })
   expect(body(f, 0).model).toBe('other-model')
   expect(f.requests[0]!.init.headers.authorization).toBeUndefined()
   expect(saved(f, f.tag + 1).cwd).toBe('/elsewhere')
@@ -99,7 +99,7 @@ test('loop: tool_calls get one tool message each, in order, then a second reques
   const f = mk()
   f.replies.push(toolReply([['read_file', { path: 'a' }], ['shell', { command: 'true' }], ['no_such_tool', {}]]), reply({ content: 'fin' }))
   const r = await runAgent({ prompt: 'p' }, CFG, f.deps)
-  expect(parse(r)).toMatchObject({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: 'fin', steps: 3, requests: 2 })
+  expect(parse(r)).toMatchObject({ status: 'done', mutualist_id: f.tag + 1, endpoint: 'default', result: 'fin', steps: 2, requests: 2 })
   expect(f.requests).toHaveLength(2)
   const m = body(f, 1).messages as Message[]
   expect(m).toHaveLength(6)
@@ -511,10 +511,11 @@ test('AC1 (P0.1): missing required host tools fail before first model request wi
   expect(f.requests).toHaveLength(0)
   expect(f.execs).toHaveLength(0)
   expect('deny' in r).toBe(true)
-  const err = JSON.parse((r as { deny: string }).deny) as { kind: string; retryable: boolean; missing: string[] }
+  const err = JSON.parse((r as { deny: string }).deny) as { kind: string; retryable: boolean; missing: string[]; message: string }
   expect(err.kind).toBe('missing_tools')
   expect(err.retryable).toBe(false)
-  expect(err.missing).toEqual(['Read', 'Grep', 'Glob', 'Bash'])
+  expect(err.missing).toEqual(['Read', 'Bash'])
+  expect(err.message).toContain('--tools Bash,Read,Edit,Write,Grep,Glob,ToolSearch')
 })
 
 test('AC2 (P0.2): read-before-write refuses unread existing files; files_changed included on done, needs_input, incomplete, and deny', async () => {
@@ -533,7 +534,7 @@ test('AC2 (P0.2): read-before-write refuses unread existing files; files_changed
     { path: '/work/brand_new.txt', change: 'created' },
   ])
   expect(f.files.get('/work/existing.txt')).toBe('updated')
-  expect(saved(f, r1.mutualist_id).files_read).toEqual(['/work/existing.txt'])
+  expect(saved(f, r1.mutualist_id).files_read).toEqual([{ path: '/work/existing.txt', full: true }])
   const firstToolMsgs = body(f, 1).messages.filter((m: Message) => m.role === 'tool')
   expect(firstToolMsgs[0]!.content).toContain('unread')
   expect(firstToolMsgs[1]!.content).toContain('unread')
@@ -858,7 +859,7 @@ test('AC7 (P4 core): system prompt includes env/git, max_steps, timeout_s, and v
   g.replies.push(reply({ content: 'read only review' }))
   const rRo = parse(await runAgent({ prompt: 'review', mode: 'read_only', verify: 'rm -rf /' }, CFG, g.deps))
   expect(g.execs).toHaveLength(0)
-  expect(rRo.verify).toMatchObject({ command: 'rm -rf /', exit_code: -1 })
+  expect(rRo.verify).toMatchObject({ command: 'rm -rf /', exit_code: null, denied: true })
   expect(rRo.verify.output).toContain('read_only')
 
   // timeout_s soft deadline checked before each model request
@@ -905,7 +906,7 @@ test('AC5 / AC19: metadata (model, cwd, write_root, files_created, files_read) i
   expect(rawHistA).not.toContain(KEY_A)
   expect(rawTxA).not.toContain(KEY_A)
   const parsedHistA = JSON.parse(rawHistA) as History
-  expect(parsedHistA.files_read).toEqual(['/work/sub-[redacted]/in.txt'])
+  expect(parsedHistA.files_read).toEqual([{ path: '/work/sub-[redacted]/in.txt', full: true }])
   expect(parsedHistA.files_created).toEqual(['/work/sub-[redacted]/out-[redacted].txt'])
 
   // Part B: Key rotation across turns re-scrubs older messages, metadata (files_created/files_read), and .transcript.json
@@ -950,4 +951,228 @@ test('AC5 / AC19: metadata (model, cwd, write_root, files_created, files_read) i
   expect(rawHistB).not.toContain(KEY_B)
   expect(rawTxB).not.toContain(KEY_A)
   expect(rawTxB).not.toContain(KEY_B)
+})
+
+test('AC4 (P1-4 & N8): empty/whitespace/think-only stop -> incomplete; endpoint flags control chat_template_kwargs and reasoning_off_mode; compaction errors surface', async () => {
+  for (const emptyContent of [null, '', '   \n\t  ', '<think>only internal thinking</think>   ']) {
+    const f = mk()
+    f.replies.push(reply({ content: emptyContent as never }))
+    const res = parse(await runAgent({ prompt: 'capital of Poland?' }, CFG, f.deps))
+    expect(res.status).toBe('incomplete')
+    expect(res.result.toLowerCase()).toContain('empty visible output')
+    // Blank turn is kept in transcript, NOT pushed into active history
+    expect(saved(f, res.mutualist_id).messages.every(m => m.role !== 'assistant')).toBe(true)
+  }
+
+  // Per-endpoint send_chat_template_kwargs=false & reasoning_off_mode variants
+  const checkReq = async (
+    epExtra: Partial<Config>,
+    reasoning: 'off' | 'low',
+    assertBody: (b: Record<string, unknown>) => void,
+  ) => {
+    const f = mk()
+    f.replies.push(reply({ content: 'ok' }))
+    await runAgent({ prompt: 'hi', reasoning }, { ...CFG, ...epExtra }, f.deps)
+    assertBody(body(f, 0))
+  }
+  await checkReq({ sendChatTemplateKwargs: false }, 'low', b => {
+    expect(b.reasoning_effort).toBe('low')
+    expect('chat_template_kwargs' in b).toBe(false)
+  })
+  await checkReq({ sendChatTemplateKwargs: false, reasoningOffMode: 'chat_template_kwargs' }, 'off', b => {
+    expect('chat_template_kwargs' in b).toBe(false)
+    expect('reasoning_effort' in b).toBe(false)
+  })
+  await checkReq({ reasoningOffMode: 'reasoning_effort_none' }, 'off', b => {
+    expect(b.reasoning_effort).toBe('none')
+    expect('chat_template_kwargs' in b).toBe(false)
+  })
+  await checkReq({ reasoningOffMode: 'map_to_low' }, 'off', b => {
+    expect(b.reasoning_effort).toBe('low')
+    expect(b.chat_template_kwargs).toEqual({ enable_thinking: true })
+  })
+  await checkReq({ reasoningOffMode: 'omit' }, 'off', b => {
+    expect('reasoning_effort' in b).toBe(false)
+    expect('chat_template_kwargs' in b).toBe(false)
+  })
+
+  // Compaction: send_chat_template_kwargs=false omits chat_template_kwargs from compaction too; compaction error surfaces in TurnMeta
+  const fc = mk()
+  const strictCfg: Config = { ...CFG, contextTokens: 1000, compactAtPct: 85, sendChatTemplateKwargs: false }
+  fc.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 't1' } }], usage: { prompt_tokens: 500, completion_tokens: 5, total_tokens: 505 } }),
+    },
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 't2' } }], usage: { prompt_tokens: 900, completion_tokens: 5, total_tokens: 905 } }),
+    },
+    status(400, {}, 'strict endpoint rejected compaction'),
+    reply({ content: 't3 continued despite compaction fail' }),
+  )
+  const r1 = parse(await runAgent({ prompt: 'p1' }, strictCfg, fc.deps))
+  await runAgent({ prompt: 'p2', mutualist_id: r1.mutualist_id }, strictCfg, fc.deps)
+  const r3 = parse(await runAgent({ prompt: 'p3', mutualist_id: r1.mutualist_id }, strictCfg, fc.deps))
+  expect(r3.status).toBe('done')
+  expect('chat_template_kwargs' in body(fc, 2)).toBe(false) // compaction request
+  expect(r3.compaction_error).toContain('400')
+  expect(r3.compaction?.error).toContain('400')
+})
+
+test('AC7 (P2-3, P2-4, N13): reasoning persists across continuations, length continuation nudges cutoff, continue:true on done fails, and mutualist_id on every deny', async () => {
+  const f = mk()
+  f.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'length', message: { role: 'assistant', content: 'Part 1 cutoff' } }] }),
+    },
+    reply({ content: 'Part 2 continued' }),
+  )
+  const r1 = parse(await runAgent({ prompt: 'write essay', reasoning: 'low' }, CFG, f.deps))
+  expect(r1.status).toBe('incomplete')
+  expect(saved(f, r1.mutualist_id).reasoning).toBe('low')
+  expect(saved(f, r1.mutualist_id).last_incomplete_reason).toBe('length')
+
+  // Continuation omits reasoning -> keeps 'low', and adds cutoff continuation instruction
+  const r2 = parse(await runAgent({ prompt: '', mutualist_id: r1.mutualist_id, continue: true }, CFG, f.deps))
+  expect(r2.status).toBe('done')
+  expect(body(f, 1).reasoning_effort).toBe('low')
+  expect(body(f, 1).messages.at(-1)!.content).toContain('cutoff')
+
+  // continue: true on a done conversation returns validation deny WITH mutualist_id
+  const dDone = await runAgent({ prompt: '', mutualist_id: r1.mutualist_id, continue: true }, CFG, f.deps)
+  expect('deny' in dDone).toBe(true)
+  const errDone = JSON.parse((dDone as { deny: string }).deny) as { kind: string; mutualist_id?: string }
+  expect(errDone.kind).toBe('validation')
+  expect(errDone.mutualist_id).toBe(r1.mutualist_id)
+
+  // Every validation/config deny with valid mutualist_id carries mutualist_id (N13)
+  const dVal = await runAgent({ prompt: 'p', mutualist_id: r1.mutualist_id, max_steps: 999 }, CFG, f.deps)
+  expect(JSON.parse((dVal as { deny: string }).deny).mutualist_id).toBe(r1.mutualist_id)
+  const dCfg = await runAgent({ prompt: 'p', mutualist_id: r1.mutualist_id }, { baseUrl: '', apiKey: '', model: '' }, f.deps)
+  expect(JSON.parse((dCfg as { deny: string }).deny).mutualist_id).toBe(r1.mutualist_id)
+
+  // Read > 30k output does NOT say "full output saved to ..."
+  const fr = mk()
+  const bigLines = Array.from({ length: 1000 }, (_, idx) => `L${idx}-${'A'.repeat(35)}`).join('\n')
+  fr.files.set('/work/huge.txt', bigLines)
+  fr.replies.push(toolReply([['read_file', { path: 'huge.txt' }]]), reply({ content: 'ok' }))
+  await runAgent({ prompt: 'read huge' }, CFG, fr.deps)
+  const readToolMsg = body(fr, 1).messages.find((m: Message) => m.role === 'tool')!
+  expect(readToolMsg.content).not.toContain('full output saved to')
+  expect(readToolMsg.content).toContain('1000 lines')
+  expect(readToolMsg.content).toContain('/work/huge.txt')
+})
+
+test('AC8 (P2-6, P2-7, P3, N16, D14): 400 context overflow recovery, default 32768 / -1 disable, read_only prompt, cwd check, N16 steps, D14 periodic save', async () => {
+  // 1. Default 32768 triggers Step 1 compaction when prompt_tokens >= 27852; -1 disables it
+  const fDef = mk()
+  fDef.replies.push(
+    toolReply([['shell', { command: 'echo big' }]]),
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 't1' } }],
+        usage: { prompt_tokens: 28000, completion_tokens: 5, total_tokens: 28005 },
+      }),
+    },
+    reply({ content: 't2' }),
+  )
+  fDef.deps.exec = async () => ({ exitCode: 0, stdout: 'Z'.repeat(5000), stderr: '' })
+  const rDef1 = parse(await runAgent({ prompt: 'step1' }, CFG, fDef.deps))
+  const rDef2 = parse(await runAgent({ prompt: 'step2', mutualist_id: rDef1.mutualist_id }, CFG, fDef.deps))
+  expect(rDef2.compacted).toBe(true)
+  expect(rDef2.compaction?.step1_pruned_bytes).toBeGreaterThan(0)
+
+  // -1 disables compaction
+  const fNoCmp = mk()
+  fNoCmp.replies.push(
+    toolReply([['shell', { command: 'echo big' }]]),
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 't1' } }],
+        usage: { prompt_tokens: 28000, completion_tokens: 5, total_tokens: 28005 },
+      }),
+    },
+    reply({ content: 't2' }),
+  )
+  fNoCmp.deps.exec = async () => ({ exitCode: 0, stdout: 'Z'.repeat(5000), stderr: '' })
+  const rNc1 = parse(await runAgent({ prompt: 'step1' }, { ...CFG, contextTokens: -1 }, fNoCmp.deps))
+  const rNc2 = parse(await runAgent({ prompt: 'step2', mutualist_id: rNc1.mutualist_id }, { ...CFG, contextTokens: -1 }, fNoCmp.deps))
+  expect(rNc2.compacted).toBeUndefined()
+
+  // 2. HTTP 400 matching context-length overflow runs compaction and retries ONCE
+  const f400 = mk()
+  f400.replies.push(
+    reply({ content: 'turn 1 ' + 'X'.repeat(300) }),
+    status(400, {}, 'This model maximum context length is 4096 tokens'),
+    reply({ content: '# Handoff\n## Objective\nRecover\n## Current state\nOK\n## Completed work\nT1\n## Files changed\nNone\n## Decisions & gotchas\nNone\n## Next actions\nReply' }),
+    reply({ content: 'recovered from 400' }),
+  )
+  const ro1 = parse(await runAgent({ prompt: 'turn 1 ' + 'Y'.repeat(300) }, { ...CFG, contextTokens: -1 }, f400.deps))
+  const ro2 = parse(await runAgent({ prompt: 'turn 2', mutualist_id: ro1.mutualist_id }, { ...CFG, contextTokens: -1 }, f400.deps))
+  expect(ro2.status).toBe('done')
+  expect(ro2.result).toBe('recovered from 400')
+  expect(ro2.compacted).toBe(true)
+
+  // 3. read_only system prompt omits fixed report footer and honors caller format
+  const fRo = mk()
+  fRo.replies.push(reply({ content: 'Warszawa' }))
+  await runAgent({ prompt: 'Stolica Polski, jedno slowo', mode: 'read_only' }, CFG, fRo.deps)
+  const roSys = body(fRo, 0).messages[0].content as string
+  expect(roSys).not.toContain('Final report format')
+  expect(roSys).toContain('precedence')
+  expect(roSys.length).toBeLessThan(1200)
+
+  // 4. cwd validation fails before first LLM request (both new conversation and saved continuation)
+  const fCwd = mk()
+  fCwd.deps.statFile = async p => {
+    if (p === '/work/file.txt') return { kind: 'file', size: 1, mtimeMs: 0, isLink: false }
+    if (p === '/work') return { kind: 'dir', size: 0, mtimeMs: 0, isLink: false }
+    throw new Error('ENOENT')
+  }
+  fCwd.files.set('/data/conversations/valid-id-1.json', JSON.stringify({
+    endpoint: 'default',
+    model: CFG.model,
+    cwd: '/work',
+    write_root: '/work',
+    mode: 'write',
+    files_read: [],
+    files_created: [],
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }],
+  }))
+  fCwd.replies.push(reply({ content: 'never' }))
+  const dMissingNew = await runAgent({ prompt: 'hi', cwd: '/nonexistent' }, CFG, fCwd.deps)
+  expect(JSON.parse((dMissingNew as { deny: string }).deny)).toMatchObject({ kind: 'validation' })
+  const dMissingCwd = await runAgent({ prompt: 'hi', cwd: '/nonexistent', mutualist_id: 'valid-id-1' }, CFG, fCwd.deps)
+  expect(JSON.parse((dMissingCwd as { deny: string }).deny)).toMatchObject({ kind: 'validation', mutualist_id: 'valid-id-1' })
+  const dFileCwd = await runAgent({ prompt: 'hi', cwd: '/work/file.txt' }, CFG, fCwd.deps)
+  expect(JSON.parse((dFileCwd as { deny: string }).deny)).toMatchObject({ kind: 'validation' })
+  expect(fCwd.requests).toHaveLength(0)
+
+  // 5. D14: 7-step tool loop writes history/transcript at step 1, step 6, and done (not every step)
+  const fD14 = mk()
+  let histWrites = 0
+  const origWrite = fD14.deps.writeFile
+  fD14.deps.writeFile = async (p, t) => {
+    if (p.endsWith('.json') && !p.endsWith('.transcript.json')) histWrites++
+    return origWrite(p, t)
+  }
+  for (let s = 0; s < 7; s++) fD14.replies.push(toolReply([['shell', { command: 'echo ' + s }]]))
+  fD14.replies.push(reply({ content: 'all 7 done' }))
+  const rD14 = parse(await runAgent({ prompt: '7 steps' }, CFG, fD14.deps))
+  expect(rD14.steps).toBe(7)
+  expect(histWrites).toBe(3) // n=0 (step 1), n=5 (step 6), final done
 })

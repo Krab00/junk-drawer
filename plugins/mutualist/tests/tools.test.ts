@@ -1,7 +1,21 @@
 import { expect, test } from 'claude-code/testing'
-import { isWithinRoot, pickHostToolArgs, runTool, TOOL_SCHEMAS, toolSchemas } from '../core/tools'
+import {
+  applyFileChange,
+  isWithinRoot,
+  OPTIONAL_HOST_TOOLS,
+  pickHostToolArgs,
+  recordSnapshotDiff,
+  REQUIRED_HOST_TOOLS_READ_ONLY,
+  REQUIRED_HOST_TOOLS_WRITE,
+  runTool,
+  runToolDetailed,
+  snapshotWriteRoot,
+  TOOL_SCHEMAS,
+  toolSchemas,
+  wrapBashCommand,
+} from '../core/tools'
 import type { ToolRunContext } from '../core/tools'
-import type { Deps, ToolCall } from '../core/contract'
+import type { Deps, FileChange, FsDirEntry, FsStat, ToolCall } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
 const call = (name: string, args: unknown): ToolCall =>
@@ -264,7 +278,7 @@ test('AC2: host tools resolve relative paths, wrap Bash cd when cwd differs from
     { name: 'Grep', input: { pattern: 'bar', path: '/proj' } },
     { name: 'Glob', input: { pattern: '*.ts' } },
     { name: 'Bash', input: { command: "(cd '/proj/with'\\''quote' && ls -la)", timeout: 5000 } },
-    { name: 'Bash', input: { command: 'pwd' } },
+    { name: 'Bash', input: { command: '(pwd)' } },
   ])
 
   // read_only blocks Edit, Write, Bash without calling callHostTool
@@ -368,7 +382,7 @@ test('host tools allowlist only declared schema parameters, normalize paths, and
   }), '/work', deps)).toBe('ok:Glob')
 
   expect(calls).toEqual([
-    { name: 'Bash', input: { command: 'ls', timeout: 5000, description: 'List files' } },
+    { name: 'Bash', input: { command: '(ls)', timeout: 5000, description: 'List files' } },
     { name: 'Read', input: { file_path: '/work/outside.txt', offset: 2, limit: 5, pages: '1-2', allow_large: true } },
     { name: 'Edit', input: { file_path: '/work/a.ts', old_string: 'a', new_string: 'b', replace_all: true } },
     { name: 'Write', input: { file_path: '/other/c.ts', content: 'hi' } },
@@ -509,7 +523,7 @@ test('AC2 + AC5: runTool enforces write_root, symlink realPath containment, and 
   expect(ctx.filesChanged!.get('/work/new.txt')).toBe('created')
 })
 
-test('AC5 (D16): Bash passes bare command as checkCommand and wraps in subshell only when cwd !== sessionCwd', async () => {
+test('AC5 (N5): Bash passes bare command as checkCommand and ALWAYS wraps in subshell (with cd when cwd !== sessionCwd)', async () => {
   const seen: { name: string; command: string; checkCommand?: string }[] = []
   const deps: Deps = {
     ...fakeDeps().deps,
@@ -523,6 +537,202 @@ test('AC5 (D16): Bash passes bare command as checkCommand and wraps in subshell 
   await runTool(call('Bash', { command: 'npm test' }), '/session', deps)
   expect(seen).toEqual([
     { name: 'Bash', command: "(cd '/proj' && npm test)", checkCommand: 'npm test' },
-    { name: 'Bash', command: 'npm test', checkCommand: 'npm test' },
+    { name: 'Bash', command: '(npm test)', checkCommand: 'npm test' },
   ])
+
+  expect(wrapBashCommand('echo hi # note', '/session', '/session')).toEqual({
+    command: '(echo hi # note\n)',
+    checkCommand: 'echo hi # note',
+  })
+  expect(wrapBashCommand('(echo nested)', '/session', '/session')).toEqual({
+    command: '( (echo nested))',
+    checkCommand: '(echo nested)',
+  })
+})
+
+test('AC6 (P2-1): Grep and Glob are optional host tools', () => {
+  expect([...REQUIRED_HOST_TOOLS_READ_ONLY]).toEqual(['Read'])
+  expect([...REQUIRED_HOST_TOOLS_WRITE].sort()).toEqual(['Bash', 'Edit', 'Read', 'Write'])
+  expect([...OPTIONAL_HOST_TOOLS].sort()).toEqual(['Glob', 'Grep'])
+})
+
+test('AC2 (P1-1 / N4): snapshotWriteRoot skips .git/node_modules, enforces cap, and merges created/modified/deleted cleanly', async () => {
+  const f = fakeDeps()
+  const mtimes = new Map<string, number>([
+    ['/work/a.txt', 100],
+    ['/work/b.txt', 100],
+    ['/work/.git/HEAD', 100],
+    ['/work/node_modules/pkg/index.js', 100],
+  ])
+  f.files.set('/work/a.txt', 'alpha')
+  f.files.set('/work/b.txt', 'beta')
+  f.files.set('/work/.git/HEAD', 'ref: refs/heads/main')
+  f.files.set('/work/node_modules/pkg/index.js', 'module.exports = 1')
+
+  const makeFsDeps = (): Deps => ({
+    ...f.deps,
+    statFile: async (p): Promise<FsStat> => {
+      if (p === '/work' || p === '/work/.git' || p === '/work/node_modules' || p === '/work/node_modules/pkg') {
+        return { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: p }
+      }
+      const txt = f.files.get(p)
+      if (txt !== undefined) return { kind: 'file', size: txt.length, mtimeMs: mtimes.get(p) ?? 0, isLink: false, realPath: p }
+      throw new Error('ENOENT: ' + p)
+    },
+    listDir: async (dir): Promise<FsDirEntry[]> => {
+      const prefix = dir === '/' ? '/' : dir + '/'
+      const entries = new Map<string, FsDirEntry>()
+      for (const [p, txt] of f.files) {
+        if (!p.startsWith(prefix)) continue
+        const rest = p.slice(prefix.length)
+        const slash = rest.indexOf('/')
+        if (slash === -1) entries.set(rest, { name: rest, kind: 'file', size: txt.length, mtimeMs: mtimes.get(p) ?? 0, isLink: false })
+        else {
+          const sub = rest.slice(0, slash)
+          if (!entries.has(sub)) entries.set(sub, { name: sub, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })
+        }
+      }
+      return [...entries.values()]
+    },
+  })
+
+  const d = makeFsDeps()
+  const pre = await snapshotWriteRoot('/work', d)
+  expect(pre.complete).toBe(true)
+  expect([...pre.files.keys()].sort()).toEqual(['/work/a.txt', '/work/b.txt'])
+
+  // Create c.txt, modify a.txt, delete b.txt, touch .git (ignored)
+  f.files.set('/work/c.txt', 'new')
+  mtimes.set('/work/c.txt', 200)
+  f.files.set('/work/a.txt', 'alpha-modified')
+  mtimes.set('/work/a.txt', 200)
+  f.files.delete('/work/b.txt')
+  f.files.set('/work/.git/index', 'ignored')
+
+  const post = await snapshotWriteRoot('/work', d)
+  const ctx: ToolRunContext = {
+    writeRoot: '/work',
+    filesCreated: new Set(['/work/d.txt']),
+    filesChanged: new Map<string, FileChange['change']>([['/work/d.txt', 'created']]),
+  }
+  recordSnapshotDiff(pre, post, ctx)
+  expect(ctx.filesChangedComplete).not.toBe(false)
+  expect([...ctx.filesChanged!.entries()].sort()).toEqual([
+    ['/work/a.txt', 'modified'],
+    ['/work/b.txt', 'deleted'],
+    ['/work/c.txt', 'created'],
+    ['/work/d.txt', 'created'],
+  ])
+
+  // created + modified => created; created + deleted => removed
+  applyFileChange(ctx.filesChanged!, '/work/c.txt', 'modified')
+  expect(ctx.filesChanged!.get('/work/c.txt')).toBe('created')
+  applyFileChange(ctx.filesChanged!, '/work/d.txt', 'deleted', ctx.filesCreated)
+  expect(ctx.filesChanged!.has('/work/d.txt')).toBe(false)
+  expect(ctx.filesCreated!.has('/work/d.txt')).toBe(false)
+
+  // Cap overflow sets complete: false and ctx.filesChangedComplete = false
+  const capped = await snapshotWriteRoot('/work', d, 1)
+  expect(capped.complete).toBe(false)
+  recordSnapshotDiff(pre, capped, ctx)
+  expect(ctx.filesChangedComplete).toBe(false)
+})
+
+test('AC7 + AC8 (P2-3 / N3, P2-5 / N15, N7): spill reads work in-plugin, partial/stale reads block Write/Edit, and Grep/Glob enforce write_root read containment', async () => {
+  const f = fakeDeps()
+  const mtimes = new Map<string, number>([
+    ['/work/doc.txt', 100],
+    ['/outside/secret.txt', 100],
+  ])
+  f.files.set('/work/doc.txt', 'line1\nline2\nline3\n')
+  f.files.set('/outside/secret.txt', 'top-secret')
+  f.files.set('/data/outputs/conv1/1.txt', 's1\ns2\ns3\ns4\ns5')
+  f.files.set('/data/outputs/other/1.txt', 'other-conv-secret')
+  const symlinks = new Map<string, string>([['/data/outputs/conv1/esc.txt', '/outside/secret.txt']])
+  const hostCalls: { name: string; outside?: boolean }[] = []
+
+  const deps: Deps = {
+    ...f.deps,
+    fileExists: async p => f.files.has(p) || symlinks.has(p),
+    statFile: async (p): Promise<FsStat> => {
+      if (p === '/work' || p === '/outside' || p === '/data/outputs/conv1') return { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: p }
+      const txt = f.files.get(p)
+      if (txt !== undefined) return { kind: 'file', size: txt.length, mtimeMs: mtimes.get(p) ?? 0, isLink: false, realPath: p }
+      throw new Error('ENOENT: ' + p)
+    },
+    realPath: async p => symlinks.get(p) ?? p,
+    execHostTool: async (name, input, opts) => {
+      hostCalls.push({ name, outside: opts?.outsideWriteRoot })
+      if (opts?.outsideWriteRoot && (name === 'Read' || name === 'Grep' || name === 'Glob')) {
+        return { text: `error: ${name} outside write_root refused`, ok: false, denied: true }
+      }
+      if (name === 'Read') {
+        const txt = f.files.get(String(input.file_path))!
+        return { text: txt, ok: true }
+      }
+      if (name === 'Edit') {
+        const p = String(input.file_path)
+        f.files.set(p, 'edited')
+        mtimes.set(p, (mtimes.get(p) ?? 0) + 1)
+        return { text: 'ok', ok: true }
+      }
+      if (name === 'Write') {
+        const p = String(input.file_path)
+        f.files.set(p, String(input.content))
+        mtimes.set(p, (mtimes.get(p) ?? 0) + 1)
+        return { text: 'ok', ok: true }
+      }
+      return { text: 'ok', ok: true }
+    },
+  }
+
+  const ctx: ToolRunContext = {
+    writeRoot: '/work',
+    conversationId: 'conv1',
+    filesRead: new Map(),
+    filesCreated: new Set(),
+    createdMtimes: new Map(),
+    filesChanged: new Map(),
+  }
+
+  // 1. Spill read inside own outputs dir is served in-plugin with offset/limit without calling execHostTool
+  const spillSlice = await runToolDetailed(call('Read', { file_path: '/data/outputs/conv1/1.txt', offset: 2, limit: 2 }), '/work', deps, 'read_only', ctx)
+  expect(spillSlice.ok).toBe(true)
+  expect(spillSlice.text).toContain('lines 2-3 of 5')
+  expect(spillSlice.text).toContain('s2\ns3')
+  expect(hostCalls).toHaveLength(0)
+
+  // Traversal / symlink escape / other conversation spill dir NOT served in-plugin
+  const symRes = await runToolDetailed(call('Read', { file_path: '/data/outputs/conv1/esc.txt' }), '/work', deps, 'read_only', ctx)
+  expect(symRes.ok).toBe(false)
+  expect(symRes.text).toContain('refusing')
+  const otherConv = await runToolDetailed(call('Read', { file_path: '/data/outputs/other/1.txt' }), '/work', deps, 'read_only', ctx)
+  expect(otherConv.ok).toBe(false)
+  expect(otherConv.executed).toBe(false)
+
+  // 2. N7: Grep and Glob outside write_root get outsideWriteRoot: true
+  const grepOut = await runToolDetailed(call('Grep', { pattern: 'secret', path: '/outside' }), '/work', deps, 'read_only', ctx)
+  expect(grepOut.ok).toBe(false)
+  expect(grepOut.executed).toBe(false)
+  const globOut = await runToolDetailed(call('Glob', { pattern: '*.txt', path: '../outside' }), '/work', deps, 'read_only', ctx)
+  expect(globOut.ok).toBe(false)
+  expect(globOut.executed).toBe(false)
+
+  // 3. P2-5 / N15: Partial Read (limit: 1) blocks Write on existing file, allows Edit
+  await runToolDetailed(call('Read', { file_path: 'doc.txt', limit: 1 }), '/work', deps, 'write', ctx)
+  const blindOverwrite = await runToolDetailed(call('Write', { file_path: 'doc.txt', content: 'new full' }), '/work', deps, 'write', ctx)
+  expect(blindOverwrite.ok).toBe(false)
+  expect(blindOverwrite.text).toContain('partial')
+  const editAfterPartial = await runToolDetailed(call('Edit', { file_path: 'doc.txt', old_string: 'line1', new_string: 'L1' }), '/work', deps, 'write', ctx)
+  expect(editAfterPartial.ok).toBe(true)
+
+  // 4. Full Read allows Write, then external mtime bump blocks stale Edit & Write until re-read
+  await runToolDetailed(call('Read', { file_path: 'doc.txt' }), '/work', deps, 'write', ctx)
+  mtimes.set('/work/doc.txt', 999)
+  const staleEdit = await runToolDetailed(call('Edit', { file_path: 'doc.txt', old_string: 'x', new_string: 'y' }), '/work', deps, 'write', ctx)
+  expect(staleEdit.ok).toBe(false)
+  expect(staleEdit.text).toContain('stale')
+  const staleWrite = await runToolDetailed(call('Write', { file_path: 'doc.txt', content: 'overwrite' }), '/work', deps, 'write', ctx)
+  expect(staleWrite.ok).toBe(false)
+  expect(staleWrite.text).toContain('stale')
 })

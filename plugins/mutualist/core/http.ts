@@ -75,6 +75,58 @@ function parseUsage(v: unknown): Usage | undefined {
   return out
 }
 
+const OPEN_THINK = '<think>'
+const CLOSE_THINK = '</think>'
+
+export function extractThinkTags(raw: string): { content: string; thinking: string } {
+  const lower = raw.toLowerCase()
+  if (!lower.includes(OPEN_THINK) && !lower.includes(CLOSE_THINK)) {
+    return { content: raw, thinking: '' }
+  }
+  const thinkingParts: string[] = []
+  const visibleParts: string[] = []
+  let pos = 0
+
+  while (pos < raw.length) {
+    const openIdx = lower.indexOf(OPEN_THINK, pos)
+    const closeIdx = lower.indexOf(CLOSE_THINK, pos)
+
+    if (pos === 0 && closeIdx !== -1 && (openIdx === -1 || closeIdx < openIdx)) {
+      const thought = raw.slice(0, closeIdx).trim()
+      if (thought) thinkingParts.push(thought)
+      pos = closeIdx + CLOSE_THINK.length
+      continue
+    }
+
+    if (openIdx === -1) {
+      visibleParts.push(raw.slice(pos))
+      break
+    }
+
+    if (openIdx > pos) {
+      visibleParts.push(raw.slice(pos, openIdx))
+    }
+
+    const afterOpen = openIdx + OPEN_THINK.length
+    const matchClose = lower.indexOf(CLOSE_THINK, afterOpen)
+    if (matchClose === -1) {
+      const thought = raw.slice(afterOpen).trim()
+      if (thought) thinkingParts.push(thought)
+      pos = raw.length
+      break
+    }
+
+    const thought = raw.slice(afterOpen, matchClose).trim()
+    if (thought) thinkingParts.push(thought)
+    pos = matchClose + CLOSE_THINK.length
+  }
+
+  return {
+    content: visibleParts.join('').trim(),
+    thinking: thinkingParts.join('\n'),
+  }
+}
+
 function parseJsonCompletion(
   text: string,
   servedBy: string | undefined,
@@ -94,14 +146,23 @@ function parseJsonCompletion(
     return { parseError: 'model reply has no choices[0].message: ' + snippet(text) }
   }
   const m = message as { content?: unknown; tool_calls?: unknown; reasoning_content?: unknown; reasoning?: unknown }
-  const out: AssistantMessage = { role: 'assistant', content: typeof m.content === 'string' ? m.content : null }
-  if (Array.isArray(m.tool_calls) && m.tool_calls.length) out.tool_calls = m.tool_calls as ToolCall[]
+  const hasToolCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0
+  let visibleContent: string | null = null
+  let extractedThinking = ''
+  if (typeof m.content === 'string') {
+    const ext = extractThinkTags(m.content)
+    extractedThinking = ext.thinking
+    visibleContent = hasToolCalls && ext.content === '' ? null : ext.content
+  }
+  const out: AssistantMessage = { role: 'assistant', content: visibleContent }
+  if (hasToolCalls) out.tool_calls = m.tool_calls as ToolCall[]
   const rc = typeof m.reasoning_content === 'string' && m.reasoning_content !== ''
     ? m.reasoning_content
     : typeof m.reasoning === 'string' && m.reasoning !== ''
       ? m.reasoning
-      : undefined
-  if (rc !== undefined) out.reasoning_content = rc
+      : ''
+  const combinedRc = [rc, extractedThinking].filter(Boolean).join('\n')
+  if (combinedRc !== '') out.reasoning_content = combinedRc
 
   const done: Extract<CompletionResult, { message: AssistantMessage }> = { message: out }
   if (typeof c0?.finish_reason === 'string' && c0.finish_reason !== '') done.finishReason = c0.finish_reason
@@ -269,10 +330,17 @@ async function streamAttempt(
   }
 
   const toolCalls = [...toolCallsMap.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v)
-  const msgContent = hasContent && (content !== '' || toolCalls.length === 0) ? content : null
+  let msgContent: string | null = null
+  let extractedThinking = ''
+  if (hasContent) {
+    const ext = extractThinkTags(content)
+    extractedThinking = ext.thinking
+    msgContent = toolCalls.length > 0 && ext.content === '' ? null : ext.content
+  }
   const out: AssistantMessage = { role: 'assistant', content: msgContent }
   if (toolCalls.length > 0) out.tool_calls = toolCalls
-  if (reasoningContent !== '') out.reasoning_content = reasoningContent
+  const combinedRc = [reasoningContent, extractedThinking].filter(Boolean).join('\n')
+  if (combinedRc !== '') out.reasoning_content = combinedRc
 
   const done: Extract<CompletionResult, { message: AssistantMessage }> = { message: out }
   if (finishReason !== undefined) done.finishReason = finishReason

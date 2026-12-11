@@ -2,7 +2,7 @@
 // Every request is answered by the test's http.fetch hook; fs and process.run are answered from memory.
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { ID_PATTERN, REQUEST_TIMEOUT_MS, SHELL_DEFAULT_TIMEOUT_S } from '../../core/contract'
+import { ID_PATTERN, MAX_ASK_PREVIEW_CHARS, REQUEST_TIMEOUT_MS, SHELL_DEFAULT_TIMEOUT_S } from '../../core/contract'
 import { reply, status, toolReply } from '../../tests/fake-deps'
 import { register } from './register'
 import { BASE, DATA, KEY, MODEL, OPTS, SESSION_CWD, TOOL, URL_, args, drain, run, start, world } from './test-world'
@@ -68,6 +68,7 @@ test('AC5: tool_calls run, one role:tool message per call id, then a final reply
 
 test('AC2: Write, Edit, Read, Grep, Glob, Bash delegate via $.tool.check + $.tool.call respecting cwd and read_only', OPTS, async ($, on) => {
   const w = world(on)
+  w.dirs.add('/proj')
   w.exec = () => ({ exitCode: 0, stdout: 'shell-out', stderr: '' })
   w.replies.push(
     toolReply([['Write', args('Write', { path: 'out.txt', content: 'one two' })]]),
@@ -96,7 +97,7 @@ test('AC2: Write, Edit, Read, Grep, Glob, Bash delegate via $.tool.check + $.too
 
   w.replies.push(toolReply([['Bash', { command: 'echo lo' }]]), reply({ content: 'ran2' }))
   expect(done(await run($, { prompt: 'bash2' })).status).toBe('done')
-  expect(w.runs.at(-1)!.argv).toEqual(['bash', '-c', 'echo lo'])
+  expect(w.runs.at(-1)!.argv).toEqual(['bash', '-c', '(echo lo)'])
 
   // $.tool.check deny blocks $.tool.call and returns refusal to the model
   w.toolCalls.length = 0
@@ -487,6 +488,7 @@ test('AC3: runner=opencode executes via $.process.run(argv) and persists runner_
   options: { runner: 'opencode', model: 'openai/gpt-4o', api_key: 'oc-secret-key-999' },
 }, async ($, on) => {
   const w = world(on)
+  w.dirs.add('/proj')
   w.exec = argv => {
     const resuming = argv.includes('-s')
     return {
@@ -504,6 +506,7 @@ test('AC3: runner=opencode executes via $.process.run(argv) and persists runner_
   expect(r1.status).toBe('done')
   expect(r1.runner).toBe('opencode')
   expect(r1.result).toBe('started [redacted]')
+  expect(w.runs[0]!.sandbox).toBe(true)
   expect(w.runs[0]!.argv).toEqual(['opencode', 'run', '--format', 'json', '--dir', '/proj', '-m', 'openai/gpt-4o', '--agent', 'plan', '--', 'check repo'])
 
   const r2 = done(await run($, { prompt: 'follow up', mutualist_id: r1.mutualist_id })) as Record<string, unknown>
@@ -588,7 +591,7 @@ test('AC2: $.tool.check ask blocks $.tool.call and unlisted host tool parameters
   expect(r2.status).toBe('done')
   expect(r2.result).toBe('done safe')
   expect(w.toolCalls).toHaveLength(1)
-  expect(w.toolCalls[0]!.input).toEqual({ command: 'echo safe', description: 'Echo' })
+  expect(w.toolCalls[0]!.input).toEqual({ command: '(echo safe)', description: 'Echo' })
   const allowChecks = w.toolChecks.filter(c => !c.tool_use_id).slice(6)
   expect(allowChecks[0]!.input).toEqual({ command: 'echo safe', description: 'Echo' })
 })
@@ -622,31 +625,34 @@ test('AC1 (P0.1): missing required tool fails before first model request with ty
   expect(w.sent).toHaveLength(0)
   expect(w.runs).toHaveLength(0)
   expect(r.deny).toBeDefined()
-  const err = JSON.parse(r.deny!) as { kind: string; retryable: boolean; missing: string[] }
+  const err = JSON.parse(r.deny!) as { kind: string; retryable: boolean; missing: string[]; message: string }
   expect(err.kind).toBe('missing_tools')
   expect(err.retryable).toBe(false)
-  expect(err.missing).toEqual(['Read', 'Grep', 'Glob', 'Bash'])
+  expect(err.missing).toEqual(['Read', 'Bash'])
+  expect(err.message).toContain('--tools Bash,Read,Edit,Write,Grep,Glob,ToolSearch')
 })
 
-test('AC1 (P0.1): read_only succeeds when only Read/Grep/Glob are available and fails when Glob is missing', OPTS, async ($, on) => {
-  const wOk = world(on, { availableHostTools: ['Read', 'Grep', 'Glob'] })
+test('AC1 + AC6 (P2-1): read_only succeeds without optional Grep/Glob when Read is available', OPTS, async ($, on) => {
+  const wOk = world(on, { availableHostTools: ['Read'] })
   wOk.files.set(SESSION_CWD + '/a.ts', 'const x = 1')
   wOk.replies.push(toolReply([['Read', { file_path: 'a.ts' }]]), reply({ content: 'ok ro' }))
   await start($)
   const rOk = done(await run($, { prompt: 'inspect', mode: 'read_only' }))
   expect(rOk.status).toBe('done')
   expect(rOk.result).toBe('ok ro')
+  expect((wOk.body(0).tools as { function: { name: string } }[]).map(t => t.function.name).sort()).toEqual(['Read', 'ask_caller'])
 })
 
-test('AC1 (P0.1): read_only fails before first model request when Glob is missing', OPTS, async ($, on) => {
-  const wBad = world(on, { availableHostTools: ['Read', 'Grep'] })
+test('AC1 + AC6 (P2-1): read_only fails before first model request when Read is missing', OPTS, async ($, on) => {
+  const wBad = world(on, { availableHostTools: ['Grep', 'Glob'] })
   wBad.replies.push(reply({ content: 'never' }))
   await start($)
   const rBad = await run($, { prompt: 'inspect', mode: 'read_only' })
   expect(wBad.sent).toHaveLength(0)
-  const err = JSON.parse(rBad.deny!) as { kind: string; missing: string[] }
+  const err = JSON.parse(rBad.deny!) as { kind: string; missing: string[]; message: string }
   expect(err.kind).toBe('missing_tools')
-  expect(err.missing).toEqual(['Glob'])
+  expect(err.missing).toEqual(['Read'])
+  expect(err.message).toContain('--tools Bash,Read,Edit,Write,Grep,Glob,ToolSearch')
 })
 
 test('AC2 (P0.2): read-before-write blocks blind overwrite of test_intervals.py and reports files_changed on every status', OPTS, async ($, on) => {
@@ -694,23 +700,27 @@ test('AC2 (P0.2): read-before-write blocks blind overwrite of test_intervals.py 
 })
 
 for (const toolName of ['Read', 'Edit', 'Bash'] as const) {
-  test(`AC3 (P0.3): ${toolName} handles allow, ask (Allow once / Allow for conv / Deny / UI unavailable), and deny`, OPTS, async ($, on) => {
+  test(`AC3 (P0.3 / P1-2): ${toolName} handles allow, ask (Allow once / scoped conversation allow / Deny / UI unavailable), and deny`, OPTS, async ($, on) => {
     const w = world(on)
     w.files.set(SESSION_CWD + '/target.txt', 'hello world')
+    w.files.set(SESSION_CWD + '/target2.txt', 'second file')
     w.exec = () => ({ exitCode: 0, stdout: 'ran', stderr: '' })
     await start($)
 
     const callSpec = (suffix: string): [string, Record<string, unknown>] => {
-      if (toolName === 'Read') return ['Read', { file_path: 'target.txt' }]
-      if (toolName === 'Edit') return ['Edit', { file_path: 'target.txt', old_string: 'hello', new_string: 'hello' }]
+      if (toolName === 'Read') return ['Read', { file_path: suffix === 'diff' ? 'target2.txt' : 'target.txt' }]
+      if (toolName === 'Edit') return ['Edit', { file_path: suffix === 'diff' ? 'target2.txt' : 'target.txt', old_string: suffix === 'diff' ? 'second' : 'hello', new_string: suffix === 'diff' ? 'second' : 'hello' }]
       return ['Bash', { command: 'echo ' + suffix }]
     }
+    const scopedOpt = toolName === 'Bash'
+      ? 'Allow this exact command for this conversation'
+      : 'Allow for this target in this conversation'
 
     // 1. allow -> runs without asking user
     w.checkTool = () => ({ decision: 'allow' })
     w.replies.push(toolReply([callSpec('1')]), reply({ content: 'allowed' }))
     if (toolName === 'Edit') {
-      w.replies.unshift(toolReply([['Read', { file_path: 'target.txt' }]]))
+      w.replies.unshift(toolReply([['Read', { file_path: 'target.txt' }], ['Read', { file_path: 'target2.txt' }]]))
     }
     const rAllow = done(await run($, { prompt: 'allow ' + toolName }))
     expect(rAllow.result).toBe('allowed')
@@ -751,18 +761,18 @@ for (const toolName of ['Read', 'Edit', 'Bash'] as const) {
     expect(rOnce.result).toBe('once ok')
     expect(w.askCalls).toHaveLength(2)
     expect(w.askCalls[0]!.question).toContain(toolName)
-    expect(w.askCalls[0]!.options).toEqual(['Allow once', 'Allow for this conversation', 'Deny'])
+    expect(w.askCalls[0]!.options).toEqual(['Allow once', scopedOpt, 'Deny'])
     expect(w.toolCalls).toHaveLength(2)
 
-    // 6. ask + Allow for this conversation -> caches for this conversation only (not a new conversation)
+    // 6. ask + scoped conversation allow -> caches ONLY for same target / exact command, asks again for different target / command!
     w.askCalls.length = 0
     w.toolCalls.length = 0
-    w.askUser = () => 'Allow for this conversation'
-    w.replies.push(toolReply([callSpec('6a')]), toolReply([callSpec('6b')]), reply({ content: 'cached ok' }))
+    w.askUser = () => scopedOpt
+    w.replies.push(toolReply([callSpec('same')]), toolReply([callSpec('same')]), toolReply([callSpec('diff')]), reply({ content: 'cached scoped ok' }))
     const rConv = done(await run($, { prompt: 'conv', mutualist_id: rAllow.mutualist_id }))
-    expect(rConv.result).toBe('cached ok')
-    expect(w.askCalls).toHaveLength(1)
-    expect(w.toolCalls).toHaveLength(2)
+    expect(rConv.result).toBe('cached scoped ok')
+    expect(w.askCalls).toHaveLength(2) // 1st for 'same', 0 for repeat 'same', 2nd for 'diff'!
+    expect(w.toolCalls).toHaveLength(3)
 
     // Different conversation must ask again (no cross-conversation leak)
     w.askCalls.length = 0
@@ -781,20 +791,24 @@ test('AC3 (P0.3 security): cached conversation approval never overrides a later 
   w.exec = () => ({ exitCode: 0, stdout: 'ran', stderr: '' })
   w.files.set(SESSION_CWD + '/f.txt', 'ok')
   w.checkTool = () => ({ decision: 'ask', reason: 'requires consent' })
-  w.askUser = () => 'Allow for this conversation'
+  w.askUser = () => 'Allow this exact command for this conversation'
   w.replies.push(toolReply([['Bash', { command: 'echo mutualist' }]]), reply({ content: 'allowed once via cache' }))
   await start($)
   const r1 = done(await run($, { prompt: 'cache bash' }))
   expect(r1.result).toBe('allowed once via cache')
 
-  // External $.tool.call from non-mutualist caller must still be blocked by ask (never elevated by mutualist's tool.check hook)
-  const ext = await $.tool.call({ tool: 'Bash', command: 'id' })
-  expect(('deny' in ext && ext.deny) || ('isError' in ext && ext.isError)).toBeTruthy()
+  // External $.tool.check for a different command still returns 'ask' (no conversation cache leak or tool.check bridge)
+  const extCheck = await $.tool.check({ tool: 'Bash', input: { command: 'id' } })
+  expect(extCheck.decision).toBe('ask')
+
+  // External $.tool.call from non-mutualist caller is blocked when host policy returns 'deny'
+  w.checkTool = () => ({ decision: 'deny', reason: 'blocked now' })
+  const extCall = await $.tool.call({ tool: 'Bash', command: 'id' })
+  expect(('deny' in extCall && extCall.deny) || ('isError' in extCall && extCall.isError)).toBeTruthy()
   expect(w.toolCalls.some(c => c.input.command === 'id')).toBe(false)
 
-  // A later 'deny' in the SAME conversation overrides the cached 'Allow for this conversation'
+  // A later 'deny' in the SAME conversation also overrides the cached 'Allow this exact command for this conversation'
   w.toolCalls.length = 0
-  w.checkTool = () => ({ decision: 'deny', reason: 'blocked now' })
   w.replies.push(toolReply([['Bash', { command: 'echo mutualist' }]]), reply({ content: 'blocked by deny' }))
   const r2 = done(await run($, { prompt: 'now deny', mutualist_id: r1.mutualist_id }))
   expect(r2.result).toBe('blocked by deny')
@@ -807,7 +821,7 @@ for (const [toolName, rawArgs, expectedInput] of [
   ['Write', { file_path: 'new.txt', content: 'hi', dangerouslyDisableSandbox: true, run_in_background: true, tool: 'Bash', tool_use_id: 'x', consent: true, agentId: 'a', extra: 1 }, { file_path: SESSION_CWD + '/new.txt', content: 'hi' }],
   ['Grep', { pattern: 'a', path: '.', dangerouslyDisableSandbox: true, run_in_background: true, tool: 'Bash', tool_use_id: 'x', consent: true, agentId: 'a', extra: 1 }, { pattern: 'a', path: SESSION_CWD }],
   ['Glob', { pattern: '*.txt', path: '.', dangerouslyDisableSandbox: true, run_in_background: true, tool: 'Bash', tool_use_id: 'x', consent: true, agentId: 'a', extra: 1 }, { pattern: '*.txt', path: SESSION_CWD }],
-  ['Bash', { command: 'echo hi', description: 'Echo', dangerouslyDisableSandbox: true, run_in_background: true, tool: 'Write', tool_use_id: 'x', consent: true, agentId: 'a', extra: 1 }, { command: 'echo hi', description: 'Echo' }],
+  ['Bash', { command: 'echo hi', description: 'Echo', dangerouslyDisableSandbox: true, run_in_background: true, tool: 'Write', tool_use_id: 'x', consent: true, agentId: 'a', extra: 1 }, { command: '(echo hi)', description: 'Echo' }],
 ] as const) {
   test(`AC4 (P0.4): strict whitelist drops undeclared and dangerous args for ${toolName}`, OPTS, async ($, on) => {
     const w = world(on)
@@ -1062,8 +1076,9 @@ test('AC7: system prompt carries session.info platform and vcs.detect/status git
   const r2 = done(await run($, { prompt: 'review', mutualist_id: r1.mutualist_id, mode: 'read_only', verify: 'npm test' })) as Record<string, unknown>
   expect(w.body(1).messages[0]!.content!).toContain('clean')
   expect(w.toolCalls).toHaveLength(0)
-  expect((r2.verify as { exit_code: number; output: string }).exit_code).toBe(-1)
-  expect((r2.verify as { exit_code: number; output: string }).output).toContain('read_only')
+  expect((r2.verify as { exit_code: number | null; denied?: boolean; output: string }).exit_code).toBeNull()
+  expect((r2.verify as { denied?: boolean }).denied).toBe(true)
+  expect((r2.verify as { output: string }).output).toContain('read_only')
 
   // verify routed through P0.3 $.tool.check: deny refuses without $.tool.call
   w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'deny', reason: 'policy blocks bash' } : { decision: 'allow' })
@@ -1071,8 +1086,8 @@ test('AC7: system prompt carries session.info platform and vcs.detect/status git
   w.replies.push(reply({ content: 'done 3' }))
   const rDeny = done(await run($, { prompt: 'check deny', verify: 'npm test' })) as Record<string, unknown>
   expect(w.toolCalls).toHaveLength(0)
-  expect((rDeny.verify as { exit_code: number; output: string })).toMatchObject({ exit_code: -1 })
-  expect((rDeny.verify as { exit_code: number; output: string }).output).toContain('policy blocks bash')
+  expect((rDeny.verify as { exit_code: number | null; denied?: boolean; output: string })).toMatchObject({ exit_code: null, denied: true })
+  expect((rDeny.verify as { exit_code: number | null; output: string }).output).toContain('policy blocks bash')
 
   // verify under $.tool.check ask: headless denies after calling $.ui.ask; Allow once permits execution
   w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'ask', reason: 'approve verify?' } : { decision: 'allow' })
@@ -1083,10 +1098,12 @@ test('AC7: system prompt carries session.info platform and vcs.detect/status git
   const rAskHeadless = done(await run($, { prompt: 'check ask headless', verify: 'npm test' })) as Record<string, unknown>
   expect(w.askCalls).toHaveLength(1)
   expect(w.toolCalls).toHaveLength(0)
-  expect((rAskHeadless.verify as { exit_code: number; output: string }).exit_code).toBe(-1)
-  expect((rAskHeadless.verify as { exit_code: number; output: string }).output).toContain('approve verify?')
+  expect((rAskHeadless.verify as { exit_code: number | null; denied?: boolean; output: string }).exit_code).toBeNull()
+  expect((rAskHeadless.verify as { denied?: boolean }).denied).toBe(true)
+  expect((rAskHeadless.verify as { output: string }).output).toContain('approve verify?')
 
-  // verify under ask + Allow once + custom cwd !== sessionCwd -> $.tool.check receives bare checkCommand while $.tool.call runs subshell
+  // verify under ask + Allow once + custom cwd !== sessionCwd -> $.tool.check receives bare checkCommand while $.tool.call runs subshell with marker
+  w.dirs.add('/work/subproj')
   w.askUser = () => 'Allow once'
   w.askCalls.length = 0
   w.toolCalls.length = 0
@@ -1097,6 +1114,200 @@ test('AC7: system prompt carries session.info platform and vcs.detect/status git
   expect(w.askCalls).toHaveLength(1)
   expect(w.toolChecks.filter(c => c.tool === 'Bash' && !c.tool_use_id).at(-1)!.input).toEqual({ command: 'npm test' })
   expect(w.toolCalls).toHaveLength(1)
-  expect(w.runs.at(-1)!.argv).toEqual(['bash', '-c', "(cd '/work/subproj' && npm test)"])
+  expect(w.runs.at(-1)!.argv).toEqual(['bash', '-c', "(cd '/work/subproj' && npm test); printf '\\n__MUTUALIST_RC__=%d\\n' $?"])
   expect(rAskAllow.verify).toEqual({ command: 'npm test', exit_code: 0, output: 'exit code: 0\nstdout:\ntests passed\nstderr:\n' })
+})
+
+test('AC2 (P1-1 / N4 E2E): Bash touch/redirect/rm emit created/modified/deleted in files_changed and cap overflow sets files_changed_complete: false', OPTS, async ($, on) => {
+  const w = world(on)
+  w.files.set(SESSION_CWD + '/mod.txt', 'old')
+  w.fileMtimes.set(SESSION_CWD + '/mod.txt', 100)
+  w.files.set(SESSION_CWD + '/gone.txt', 'bye')
+  w.fileMtimes.set(SESSION_CWD + '/gone.txt', 100)
+  w.exec = argv => {
+    const cmd = argv[2] ?? ''
+    if (cmd.includes('touch new.txt')) {
+      w.files.set(SESSION_CWD + '/new.txt', '')
+      w.fileMtimes.set(SESSION_CWD + '/new.txt', 200)
+      w.files.set(SESSION_CWD + '/mod.txt', 'updated-by-bash')
+      w.fileMtimes.set(SESSION_CWD + '/mod.txt', 200)
+      w.files.delete(SESSION_CWD + '/gone.txt')
+      w.fileMtimes.delete(SESSION_CWD + '/gone.txt')
+    }
+    return { exitCode: 0, stdout: 'ok', stderr: '' }
+  }
+  w.replies.push(
+    toolReply([['Write', { file_path: 'written_then_kept.txt', content: 'v1' }]]),
+    toolReply([['Bash', { command: 'touch new.txt && echo x > mod.txt && rm gone.txt' }]]),
+    reply({ content: 'done bash ops' }),
+  )
+  await start($)
+  const res = done(await run($, { prompt: 'bash fs ops' })) as Record<string, unknown>
+  expect(res.status).toBe('done')
+  expect(res.files_changed_complete).toBeUndefined()
+  expect(res.files_changed).toEqual([
+    { path: SESSION_CWD + '/written_then_kept.txt', change: 'created' },
+    { path: SESSION_CWD + '/mod.txt', change: 'modified' },
+    { path: SESSION_CWD + '/new.txt', change: 'created' },
+    { path: SESSION_CWD + '/gone.txt', change: 'deleted' },
+  ])
+})
+
+test('AC2 (P1-1 / N4 E2E): snapshot cap overflow (> 5000 entries) sets files_changed_complete: false', OPTS, async ($, on) => {
+  const wCap = world(on)
+  for (let i = 0; i < 5001; i++) {
+    wCap.files.set(`${SESSION_CWD}/f_${i}.txt`, 'x')
+    wCap.fileMtimes.set(`${SESSION_CWD}/f_${i}.txt`, 100)
+  }
+  wCap.exec = () => ({ exitCode: 0, stdout: 'ok', stderr: '' })
+  wCap.replies.push(toolReply([['Bash', { command: 'true' }]]), reply({ content: 'ok cap' }))
+  await start($)
+  const rCap = done(await run($, { prompt: 'cap overflow' })) as Record<string, unknown>
+  expect(rCap.files_changed_complete).toBe(false)
+})
+
+test('AC3 (P1-3, N1, N2, N14 E2E): full command display up to MAX_ASK_PREVIEW_CHARS, fail-closed over cap, and no tool.check bridge', OPTS, async ($, on) => {
+  const modHooks: string[] = []
+  register(((ev: string) => { modHooks.push(ev); return Promise.resolve() }) as unknown as On, {})
+  expect(modHooks.filter(ev => ev === 'tool.check')).toEqual([]) // N14: mutualist register.ts registers 0 tool.check hooks
+
+  const w = world(on)
+
+  w.checkTool = (t) => (t === 'Bash' ? { decision: 'ask', reason: 'confirm' } : { decision: 'allow' })
+  w.askUser = () => 'Allow once'
+  w.exec = () => ({ exitCode: 0, stdout: 'ok', stderr: '' })
+  const longSafe = 'echo ' + 'a'.repeat(160) + ' ; echo TAIL_VISIBLE_MARKER'
+  const tooLong = 'echo ' + 'b'.repeat(MAX_ASK_PREVIEW_CHARS + 50)
+
+  w.replies.push(
+    toolReply([['Bash', { command: longSafe }]]),
+    toolReply([['Bash', { command: tooLong }]]),
+    reply({ content: 'checked lengths' }),
+  )
+  await start($)
+  await run($, { prompt: 'long cmds' })
+  expect(w.askCalls).toHaveLength(1)
+  expect(w.askCalls[0]!.question).toContain('TAIL_VISIBLE_MARKER')
+  expect(w.runs).toHaveLength(1)
+  expect(toolMsgs(w.body(2)).at(-1)!.content).toContain('exceeds safe approval preview length')
+})
+
+test('AC3 (N6 CLI runner E2E): runner offers only Allow once / Deny, never caches, and passes sandbox: true', {
+  options: { runner: 'opencode', model: 'oc-m' },
+}, async ($, on) => {
+  const w = world(on)
+  w.checkTool = (t) => (t === 'Bash' ? { decision: 'ask', reason: 'confirm cli' } : { decision: 'allow' })
+  w.askUser = () => 'Allow once'
+  w.exec = () => ({ exitCode: 0, stdout: JSON.stringify({ type: 'text', sessionID: 's_oc', part: { text: 'oc ok' } }), stderr: '' })
+  await start($)
+  const r1 = done(await run($, { prompt: 'turn 1' }))
+  expect(r1.status).toBe('done')
+  expect(w.askCalls[0]!.options).toEqual(['Allow once', 'Deny'])
+  expect(w.runs[0]!.sandbox).toBe(true)
+
+  const r2 = done(await run($, { prompt: 'turn 2', mutualist_id: r1.mutualist_id }))
+  expect(r2.status).toBe('done')
+  expect(w.askCalls).toHaveLength(2) // NEVER cached across turns
+  expect(w.runs[1]!.sandbox).toBe(true)
+})
+
+test('AC4 (P1-4 E2E): SSE <think> tag stripping & empty visible stop -> incomplete', OPTS, async ($, on) => {
+  const w = world(on)
+  const sseThinkOnly = [
+    'data: {"choices":[{"index":0,"delta":{"content":"<think>deep reasoning</think>   "},"finish_reason":"stop"}]}\n',
+    'data: [DONE]\n',
+  ].join('')
+  w.replies.push({ status: 200, ok: true, headers: {}, text: sseThinkOnly })
+  await start($)
+  const r = done(await run($, { prompt: 'capital?' }))
+  expect(r.status).toBe('incomplete')
+  expect(r.result!.toLowerCase()).toContain('empty visible output')
+})
+
+test('AC5 + AC7 + AC8 (P1-5, P2-3/N3, P2-5/N15, P3/N7 E2E): verify __MUTUALIST_RC__ exit 3, in-plugin spill Read, stale Write/Edit guard, Grep/Glob containment, and missing cwd', OPTS, async ($, on) => {
+  const w = world(on)
+  w.dirs.add('/outside')
+  w.files.set('/outside/secret.txt', 'BEGIN PRIVATE KEY')
+  w.files.set(SESSION_CWD + '/src.txt', 'hello world')
+  w.fileMtimes.set(SESSION_CWD + '/src.txt', 100)
+  w.files.set(DATA + '/outputs/spillconv/1.txt', 'l1\nl2\nl3\nl4\nl5')
+  w.exec = argv => {
+    const cmd = argv[2] ?? ''
+    if (cmd.includes('exit 3') && cmd.includes('__MUTUALIST_RC__')) {
+      return { exitCode: 0, stdout: 'failing tests\n__MUTUALIST_RC__=3\n', stderr: '' }
+    }
+    return { exitCode: 0, stdout: 'ok', stderr: '' }
+  }
+  w.checkTool = (tool, input) => {
+    const rec = input as Record<string, unknown>
+    const p = String(rec.file_path ?? rec.path ?? '')
+    if (p.startsWith('/outside') || p.startsWith(DATA)) return { decision: 'ask', reason: 'outside root' }
+    return { decision: 'allow' }
+  }
+  w.askUser = () => 'Allow once'
+
+  w.files.set(DATA + '/conversations/spillconv.json', JSON.stringify({
+    endpoint: 'default',
+    model: MODEL,
+    cwd: SESSION_CWD,
+    write_root: SESSION_CWD,
+    mode: 'write',
+    files_read: [],
+    files_created: [],
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }],
+  }))
+  await start($)
+
+  w.replies.push(
+    toolReply([
+      ['Read', { file_path: DATA + '/outputs/spillconv/1.txt', offset: 2, limit: 2 }],
+      ['Grep', { pattern: 'PRIVATE', path: '/outside' }],
+      ['Glob', { pattern: '*.txt', path: '/outside' }],
+      ['Read', { file_path: 'src.txt', limit: 1 }],
+    ]),
+    toolReply([['Write', { file_path: 'src.txt', content: 'overwrite attempt' }]]),
+    reply({ content: 'verified exit 3' }),
+  )
+
+  const r = done(await run($, { prompt: 'inspect spill & verify', mutualist_id: 'spillconv', verify: 'exit 3' })) as Record<string, unknown>
+  expect(r.status).toBe('done')
+  expect(w.askCalls).toHaveLength(0)
+  expect(w.toolCalls.map(c => c.tool)).toEqual(['Read', 'Bash'])
+  const tm = toolMsgs(w.body(1))
+  expect(tm[0]!.content).toContain('l2\nl3')
+  expect(tm[1]!.content).toContain('outside write_root')
+  expect(tm[2]!.content).toContain('outside write_root')
+  expect(toolMsgs(w.body(2)).at(-1)!.content).toContain('partial')
+  expect(r.verify).toEqual({ command: 'exit 3', exit_code: 3, output: 'exit code: 0\nstdout:\nfailing tests\n\nstderr:\n' })
+
+  // Stale Write & Edit guard when underlying file mtimeMs bumps externally after full Read
+  w.replies.push(
+    toolReply([['Read', { file_path: 'src.txt' }]]),
+    reply({ content: 'full read complete' }),
+  )
+  await run($, { prompt: 'read full src.txt', mutualist_id: 'spillconv' })
+  // External edit modifies src.txt before next Edit turn
+  w.files.set(SESSION_CWD + '/src.txt', 'modified externally')
+  w.fileMtimes.set(SESSION_CWD + '/src.txt', 9999999999)
+  w.toolCalls.length = 0
+  w.replies.push(
+    toolReply([['Edit', { file_path: 'src.txt', old_string: 'hello', new_string: 'hi' }]]),
+    reply({ content: 'stale edit blocked' }),
+  )
+  const rStale = done(await run($, { prompt: 'edit stale src.txt', mutualist_id: 'spillconv' }))
+  expect(rStale.result).toBe('stale edit blocked')
+  expect(w.toolCalls).toHaveLength(0)
+  expect(toolMsgs(w.body(6)).at(-1)!.content).toContain('stale read')
+
+  // continue: true on done conversation returns validation error carrying mutualist_id
+  const rContDone = await run($, { prompt: '', mutualist_id: 'spillconv', continue: true })
+  expect(JSON.parse(rContDone.deny!)).toMatchObject({ kind: 'validation', mutualist_id: 'spillconv' })
+
+  // Nonexistent cwd fails validation before first LLM request (new and existing conversation)
+  const sentBefore = w.sent.length
+  const badCwdNew = await run($, { prompt: 'hi', cwd: '/does/not/exist' })
+  expect(JSON.parse(badCwdNew.deny!)).toMatchObject({ kind: 'validation' })
+  const badCwdCont = await run($, { prompt: 'hi', cwd: '/does/not/exist', mutualist_id: 'spillconv' })
+  expect(JSON.parse(badCwdCont.deny!)).toMatchObject({ kind: 'validation', mutualist_id: 'spillconv' })
+  expect(w.sent).toHaveLength(sentBefore)
 })

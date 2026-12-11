@@ -1,8 +1,12 @@
-import { DEFAULT_ENDPOINT, MAX_DESCRIPTION_CHARS, RUNNER_KINDS } from './contract'
-import type { AssistantMessage, Deps, Endpoint, Message, RunnerKind, Settings } from './contract'
+import { DEFAULT_ENDPOINT, MAX_DESCRIPTION_CHARS, REASONING_OFF_MODES, RUNNER_KINDS } from './contract'
+import type { AssistantMessage, Deps, Endpoint, Message, ReasoningOffMode, RunnerKind, Settings } from './contract'
 
 export function isRunnerKind(v: unknown): v is RunnerKind {
   return typeof v === 'string' && (RUNNER_KINDS as readonly string[]).includes(v)
+}
+
+export function isReasoningOffMode(v: unknown): v is ReasoningOffMode {
+  return typeof v === 'string' && (REASONING_OFF_MODES as readonly string[]).includes(v)
 }
 
 export function effectiveRunner(ep: Pick<Endpoint, 'runner'>): RunnerKind {
@@ -40,11 +44,17 @@ export async function loadEndpoints(
   if (settings.baseUrl !== '' && !validateBaseUrl(settings.baseUrl)) {
     return { deny: 'default: base_url must start with http:// or https://' }
   }
-  if (settings.contextTokens !== undefined && (typeof settings.contextTokens !== 'number' || !Number.isFinite(settings.contextTokens) || settings.contextTokens < 0)) {
-    return { deny: 'default: context_tokens must be a non-negative number' }
+  if (settings.contextTokens !== undefined && (typeof settings.contextTokens !== 'number' || !Number.isFinite(settings.contextTokens) || (settings.contextTokens < 0 && settings.contextTokens !== -1))) {
+    return { deny: 'default: context_tokens must be -1 (disable), 0 (auto/default), or a positive number' }
   }
   if (settings.compactAtPct !== undefined && (typeof settings.compactAtPct !== 'number' || !Number.isFinite(settings.compactAtPct) || settings.compactAtPct <= 0 || settings.compactAtPct > 100)) {
     return { deny: 'default: compact_at_pct must be a number between 1 and 100' }
+  }
+  if (settings.sendChatTemplateKwargs !== undefined && typeof settings.sendChatTemplateKwargs !== 'boolean') {
+    return { deny: 'default: send_chat_template_kwargs must be a boolean' }
+  }
+  if (settings.reasoningOffMode !== undefined && !isReasoningOffMode(settings.reasoningOffMode)) {
+    return { deny: 'default: reasoning_off_mode must be chat_template_kwargs, reasoning_effort_none, map_to_low, or omit' }
   }
   const defaultRunner = settings.runner ?? 'builtin'
   const list: Endpoint[] = []
@@ -61,8 +71,10 @@ export async function loadEndpoints(
     if (settings.runner !== undefined) def.runner = settings.runner
     if (settings.command !== undefined) def.command = settings.command
     if (settings.args !== undefined) def.args = settings.args
-    if (settings.contextTokens !== undefined && settings.contextTokens > 0) def.contextTokens = settings.contextTokens
+    if (settings.contextTokens !== undefined && (settings.contextTokens === -1 || settings.contextTokens > 0)) def.contextTokens = settings.contextTokens
     if (settings.compactAtPct !== undefined) def.compactAtPct = settings.compactAtPct
+    if (settings.sendChatTemplateKwargs !== undefined) def.sendChatTemplateKwargs = settings.sendChatTemplateKwargs
+    if (settings.reasoningOffMode !== undefined) def.reasoningOffMode = settings.reasoningOffMode
     list.push(def)
   }
   const path = settings.endpointsFile
@@ -109,11 +121,17 @@ export async function loadEndpoints(
       if (e.args !== undefined && (!Array.isArray(e.args) || !e.args.every(a => typeof a === 'string'))) {
         return { deny: at + ': args must be an array of strings' }
       }
-      if (e.context_tokens !== undefined && (typeof e.context_tokens !== 'number' || !Number.isFinite(e.context_tokens) || e.context_tokens < 0)) {
-        return { deny: at + ': context_tokens must be a non-negative number' }
+      if (e.context_tokens !== undefined && (typeof e.context_tokens !== 'number' || !Number.isFinite(e.context_tokens) || (e.context_tokens < 0 && e.context_tokens !== -1))) {
+        return { deny: at + ': context_tokens must be -1 (disable), 0 (auto/default), or a positive number' }
       }
       if (e.compact_at_pct !== undefined && (typeof e.compact_at_pct !== 'number' || !Number.isFinite(e.compact_at_pct) || e.compact_at_pct <= 0 || e.compact_at_pct > 100)) {
         return { deny: at + ': compact_at_pct must be a number between 1 and 100' }
+      }
+      if (e.send_chat_template_kwargs !== undefined && typeof e.send_chat_template_kwargs !== 'boolean') {
+        return { deny: at + ': send_chat_template_kwargs must be a boolean' }
+      }
+      if (e.reasoning_off_mode !== undefined && !isReasoningOffMode(e.reasoning_off_mode)) {
+        return { deny: at + ': reasoning_off_mode must be chat_template_kwargs, reasoning_effort_none, map_to_low, or omit' }
       }
       const ep: Endpoint = {
         name: e.name,
@@ -124,8 +142,10 @@ export async function loadEndpoints(
       if (e.runner !== undefined) ep.runner = runner
       if (typeof e.command === 'string') ep.command = e.command
       if (e.args !== undefined) ep.args = e.args as string[]
-      if (typeof e.context_tokens === 'number' && e.context_tokens > 0) ep.contextTokens = e.context_tokens
+      if (typeof e.context_tokens === 'number' && (e.context_tokens === -1 || e.context_tokens > 0)) ep.contextTokens = e.context_tokens
       if (typeof e.compact_at_pct === 'number') ep.compactAtPct = e.compact_at_pct
+      if (typeof e.send_chat_template_kwargs === 'boolean') ep.sendChatTemplateKwargs = e.send_chat_template_kwargs
+      if (isReasoningOffMode(e.reasoning_off_mode)) ep.reasoningOffMode = e.reasoning_off_mode
       list.push(ep)
     }
   }
@@ -171,7 +191,7 @@ export function buildToolDescription(
   const missingWrite = allHost.filter(t => !presentHost.includes(t))
   const toolsLine = usesHostTools
     ? missingWrite.length === 0
-      ? 'Builtin runner tools: Read, Edit, Write, Grep, Glob, Bash, ask_caller (mode="read_only" allows only Read, Grep, Glob, ask_caller). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).'
+      ? 'Builtin runner tools: Read, Edit, Write, Grep, Glob, Bash, ask_caller (mode="read_only" allows only Read, Grep, Glob, ask_caller; Grep and Glob are optional). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).'
       : `Builtin runner tools available: ${[...presentHost, 'ask_caller'].join(', ')} (mode="read_only": ${[...readOnlyHost, 'ask_caller'].join(', ')}; unavailable for write: ${missingWrite.join(', ')}). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).`
     : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller (mode="read_only" allows only read_file, ask_caller).'
   const tail = [
@@ -289,4 +309,41 @@ export function keysFingerprint(keys: string[]): string {
     h2 = Math.imul(h2 ^ 0xfe, 0x85ebca6b) >>> 0
   }
   return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0')
+}
+
+const discoveredContextCache = new Map<string, number>()
+
+function ctxCacheKey(baseUrl: string, model: string): string {
+  return `${baseUrl.replace(/\/+$/, '')}::${model}`
+}
+
+export function setDiscoveredContextTokens(baseUrl: string, model: string, contextTokens: number): void {
+  if (!baseUrl || !model || !Number.isFinite(contextTokens) || contextTokens <= 0) return
+  discoveredContextCache.set(ctxCacheKey(baseUrl, model), Math.floor(contextTokens))
+}
+
+export function getDiscoveredContextTokens(baseUrl: string, model: string): number | undefined {
+  if (!baseUrl || !model) return undefined
+  return discoveredContextCache.get(ctxCacheKey(baseUrl, model))
+}
+
+export function clearDiscoveredContextTokens(): void {
+  discoveredContextCache.clear()
+}
+
+export function extractModelContextTokens(rec: Record<string, unknown>): number | undefined {
+  const meta = typeof rec.meta === 'object' && rec.meta !== null && !Array.isArray(rec.meta)
+    ? (rec.meta as Record<string, unknown>)
+    : undefined
+  const candidates = [
+    rec.context_length,
+    rec.max_model_len,
+    rec.context_window,
+    rec.n_ctx_train,
+    meta?.n_ctx_train,
+  ]
+  for (const c of candidates) {
+    if (typeof c === 'number' && Number.isFinite(c) && c > 0) return Math.floor(c)
+  }
+  return undefined
 }

@@ -1,5 +1,17 @@
 import { expect, test } from 'claude-code/testing'
-import { buildToolDescription, endpointHost, keysFingerprint, loadEndpoints, redact, redactMessage, validateBaseUrl } from '../core/endpoints'
+import {
+  buildToolDescription,
+  clearDiscoveredContextTokens,
+  endpointHost,
+  extractModelContextTokens,
+  getDiscoveredContextTokens,
+  keysFingerprint,
+  loadEndpoints,
+  redact,
+  redactMessage,
+  setDiscoveredContextTokens,
+  validateBaseUrl,
+} from '../core/endpoints'
 import type { Message, Settings } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
@@ -260,25 +272,41 @@ test('AC3 + AC5: loadEndpoints validates context_tokens / compact_at_pct; endpoi
   f.files.set(FILE, JSON.stringify({
     endpoints: [
       { name: 'ctx', base_url: 'https://b.example.invalid:8443/v1', model: 'm', context_tokens: 131072, compact_at_pct: 80 },
+      { name: 'nocompact', base_url: 'https://c.example.invalid/v1', model: 'm2', context_tokens: -1, send_chat_template_kwargs: false, reasoning_off_mode: 'reasoning_effort_none' },
     ],
   }))
   const ok = await loadEndpoints({ ...NONE, endpointsFile: FILE }, f.deps)
   expect(ok).toEqual({
     endpoints: [
       { name: 'ctx', baseUrl: 'https://b.example.invalid:8443/v1', apiKey: '', model: 'm', contextTokens: 131072, compactAtPct: 80 },
+      { name: 'nocompact', baseUrl: 'https://c.example.invalid/v1', apiKey: '', model: 'm2', contextTokens: -1, sendChatTemplateKwargs: false, reasoningOffMode: 'reasoning_effort_none' },
     ],
   })
 
   for (const bad of [
-    { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', context_tokens: -1 },
+    { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', context_tokens: -2 },
+    { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', context_tokens: -0.5 },
     { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', context_tokens: '1000' },
     { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', compact_at_pct: 0 },
     { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', compact_at_pct: 101 },
+    { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', send_chat_template_kwargs: 'false' },
+    { name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', reasoning_off_mode: 'unknown_mode' },
   ]) {
     f.files.set(FILE, JSON.stringify({ endpoints: [bad] }))
     const res = await loadEndpoints({ ...NONE, endpointsFile: FILE }, f.deps)
     expect('deny' in res).toBe(true)
   }
+
+  expect(extractModelContextTokens({ context_length: 65536 })).toBe(65536)
+  expect(extractModelContextTokens({ max_model_len: 32768 })).toBe(32768)
+  expect(extractModelContextTokens({ context_window: 16384 })).toBe(16384)
+  expect(extractModelContextTokens({ n_ctx_train: 8192 })).toBe(8192)
+  expect(extractModelContextTokens({ meta: { n_ctx_train: 4096 } })).toBe(4096)
+
+  clearDiscoveredContextTokens()
+  setDiscoveredContextTokens('https://b.example.invalid/v1/', 'm1', 65536)
+  expect(getDiscoveredContextTokens('https://b.example.invalid/v1', 'm1')).toBe(65536)
+  clearDiscoveredContextTokens()
 
   expect(endpointHost('https://openrouter.ai/api/v1')).toBe('openrouter.ai')
   expect(endpointHost('http://localhost:4000/v1')).toBe('localhost:4000')

@@ -1,5 +1,5 @@
-import { AGENT_MODES, ID_PATTERN, MAX_BODY_BYTES, MAX_TOOL_OUTPUT_CHARS } from './contract'
-import type { AssistantMessage, ChatRequest, Deps, History, Message, Transcript } from './contract'
+import { AGENT_MODES, ID_PATTERN, MAX_BODY_BYTES, MAX_TOOL_OUTPUT_CHARS, REASONING_LEVELS } from './contract'
+import type { AssistantMessage, ChatRequest, Deps, FileReadEntry, History, Message, Transcript } from './contract'
 import { isRunnerKind, redact, redactMessage } from './endpoints'
 
 const ROLES = ['system', 'user', 'assistant', 'tool']
@@ -41,6 +41,36 @@ function isValidOutputRefs(v: unknown): boolean {
   return true
 }
 
+function isValidFileReadEntry(x: unknown): boolean {
+  if (typeof x === 'string') return true
+  if (typeof x !== 'object' || x === null || Array.isArray(x)) return false
+  const rec = x as Record<string, unknown>
+  return typeof rec.path === 'string'
+    && typeof rec.full === 'boolean'
+    && (rec.mtimeMs === undefined || (typeof rec.mtimeMs === 'number' && Number.isFinite(rec.mtimeMs)))
+}
+
+export function normalizeFilesRead(entries?: Array<string | FileReadEntry>): Map<string, { full: boolean; mtimeMs?: number }> {
+  const map = new Map<string, { full: boolean; mtimeMs?: number }>()
+  if (!entries) return map
+  for (const entry of entries) {
+    if (typeof entry === 'string') {
+      map.set(entry, { full: true })
+    } else {
+      map.set(entry.path, { full: entry.full, ...(entry.mtimeMs !== undefined ? { mtimeMs: entry.mtimeMs } : {}) })
+    }
+  }
+  return map
+}
+
+export function serializeFilesRead(map: Map<string, { full: boolean; mtimeMs?: number }>): FileReadEntry[] {
+  return [...map.entries()].map(([path, v]) => ({
+    path,
+    full: v.full,
+    ...(v.mtimeMs !== undefined ? { mtimeMs: v.mtimeMs } : {}),
+  }))
+}
+
 function isHistory(v: unknown): v is History {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return false
   const h = v as Record<string, unknown>
@@ -49,7 +79,8 @@ function isHistory(v: unknown): v is History {
     && typeof h.cwd === 'string'
     && (h.write_root === undefined || typeof h.write_root === 'string')
     && (h.mode === undefined || (typeof h.mode === 'string' && (AGENT_MODES as readonly string[]).includes(h.mode)))
-    && (h.files_read === undefined || (Array.isArray(h.files_read) && h.files_read.every(x => typeof x === 'string')))
+    && (h.reasoning === undefined || (typeof h.reasoning === 'string' && (REASONING_LEVELS as readonly string[]).includes(h.reasoning)))
+    && (h.files_read === undefined || (Array.isArray(h.files_read) && h.files_read.every(isValidFileReadEntry)))
     && (h.files_created === undefined || (Array.isArray(h.files_created) && h.files_created.every(x => typeof x === 'string')))
     && Array.isArray(h.messages)
     && h.messages.every(m => typeof m === 'object' && m !== null && ROLES.includes((m as { role: unknown }).role as string))
@@ -57,6 +88,7 @@ function isHistory(v: unknown): v is History {
     && (h.runner === undefined || isRunnerKind(h.runner))
     && (h.runner_session_id === undefined || typeof h.runner_session_id === 'string')
     && (h.last_status === undefined || h.last_status === 'done' || h.last_status === 'needs_input' || h.last_status === 'incomplete')
+    && (h.last_incomplete_reason === undefined || ['length', 'max_steps', 'timeout', 'rate_limit', 'aborted', 'other'].includes(h.last_incomplete_reason as string))
     && (h.last_prompt_tokens === undefined || (typeof h.last_prompt_tokens === 'number' && Number.isFinite(h.last_prompt_tokens) && h.last_prompt_tokens >= 0))
     && (h.handoff_summary === undefined || typeof h.handoff_summary === 'string')
     && (h.next_output_seq === undefined || (typeof h.next_output_seq === 'number' && Number.isInteger(h.next_output_seq) && h.next_output_seq >= 0))
@@ -262,12 +294,6 @@ export async function applyStep1ContextReduction(
   for (let i = 0; i < lastUserIdx; i++) {
     await processToolAt(i)
   }
-  // If nothing before lastUserIdx was large enough, also spill older tool outputs inside the current turn (leaving the very last message untouched)
-  if (removedBytes === 0) {
-    for (let i = lastUserIdx + 1; i < history.messages.length - 1; i++) {
-      await processToolAt(i)
-    }
-  }
 
   return { removedBytes, modified }
 }
@@ -323,7 +349,9 @@ export function redactHistoryMetadata(history: History, keys: string[]): History
     cwd: scrub(history.cwd),
   }
   if (history.write_root !== undefined) out.write_root = scrub(history.write_root)
-  if (history.files_read !== undefined) out.files_read = history.files_read.map(scrub)
+  if (history.files_read !== undefined) {
+    out.files_read = history.files_read.map(e => (typeof e === 'string' ? scrub(e) : { ...e, path: scrub(e.path) }))
+  }
   if (history.files_created !== undefined) out.files_created = history.files_created.map(scrub)
   if (history.pending_tool_call_id !== undefined) out.pending_tool_call_id = scrub(history.pending_tool_call_id)
   if (history.handoff_summary !== undefined) out.handoff_summary = scrub(history.handoff_summary)

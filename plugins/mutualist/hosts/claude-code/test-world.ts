@@ -14,7 +14,7 @@ export const TOOL = 'mcp__mutualist__Agent'
 export const DOCTOR_TOOL = 'mcp__mutualist__Doctor'
 
 export interface Sent { url: string; init: { method: string; headers: Record<string, string>; body: string; timeoutMs: number } }
-export interface Run { argv: string[]; init: Record<string, unknown> }
+export interface Run { argv: string[]; init?: Record<string, unknown>; cwd?: string; timeoutMs?: number; sandbox?: boolean }
 export interface ExecAnswer { exitCode: number; stdout: string; stderr: string; isStdoutTruncated?: boolean; isStderrTruncated?: boolean }
 
 export interface World {
@@ -132,7 +132,7 @@ export function world(
         value: {
           kind: 'file' as const,
           size: w.files.get(r.path)!.length,
-          mtimeMs: 0,
+          mtimeMs: w.fileMtimes.get(r.path) ?? 0,
           isLink: r.isLink,
           ...(e.resolve ? { realPath: r.path } : {}),
         },
@@ -143,7 +143,7 @@ export function world(
         value: {
           kind: 'dir' as const,
           size: 0,
-          mtimeMs: 0,
+          mtimeMs: w.fileMtimes.get(r.path) ?? 0,
           isLink: r.isLink,
           ...(e.resolve ? { realPath: r.path } : {}),
         },
@@ -156,7 +156,12 @@ export function world(
     const t = w.files.get(e.path)
     return t === undefined ? { deny: 'ENOENT ' + e.path } : { value: t }
   })
-  on('fs.write', (_$, e) => { w.fsCalls.push('write ' + e.path); w.files.set(e.path, String(e.text)); return { value: undefined } })
+  on('fs.write', (_$, e) => {
+    w.fsCalls.push('write ' + e.path)
+    w.files.set(e.path, String(e.text))
+    w.fileMtimes.set(e.path, Math.max(Date.now(), (w.fileMtimes.get(e.path) ?? 0) + 1))
+    return { value: undefined }
+  })
   on('fs.list', (_$, e) => {
     const dir = resolvePath(SESSION_CWD, e.path ?? SESSION_CWD)
     const prefix = dir === '/' ? '/' : dir + '/'
@@ -177,7 +182,13 @@ export function world(
       if (!d.startsWith(prefix)) continue
       const rest = d.slice(prefix.length)
       if (!rest || rest.includes('/')) continue
-      if (!seen.has(rest)) seen.set(rest, { name: rest, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })
+      if (!seen.has(rest)) seen.set(rest, { name: rest, kind: 'dir', size: 0, mtimeMs: w.fileMtimes.get(d) ?? 0, isLink: false })
+    }
+    for (const s of w.symlinks.keys()) {
+      if (!s.startsWith(prefix)) continue
+      const rest = s.slice(prefix.length)
+      if (!rest || rest.includes('/')) continue
+      if (!seen.has(rest)) seen.set(rest, { name: rest, kind: 'other', size: 0, mtimeMs: 0, isLink: true })
     }
     if (!isExistingDir(dir) && seen.size === 0) return { deny: 'ENOENT ' + dir }
     return { value: [...seen.values()] }
@@ -206,7 +217,8 @@ export function world(
     return { changes, unpublished: 0 }
   })
   on('process.run', (_$, e) => {
-    w.runs.push(e as never)
+    const init = (e as { init?: { cwd?: string; timeoutMs?: number; sandbox?: boolean } }).init
+    w.runs.push({ argv: [...e.argv], init, cwd: init?.cwd, timeoutMs: init?.timeoutMs, sandbox: init?.sandbox })
     const r = w.exec([...e.argv])
     return r instanceof Error
       ? { deny: r.message }
@@ -216,7 +228,11 @@ export function world(
   for (const name of availTools) {
     on('tool.check', { tool: name }, (_$, e) => {
       w.toolChecks.push({ tool: e.tool, input: e.input, tool_use_id: e.tool_use_id })
-      return w.checkTool(e.tool, e.input)
+      const v = w.checkTool(e.tool, e.input)
+      // Mirror real Claude Code (claude-code.d.ts): $.tool.call sets e.tool_use_id and treats 'ask' as 'allow'
+      // (only 'deny' blocks $.tool.call), whereas direct $.tool.check (!e.tool_use_id) reports 'ask'.
+      if (e.tool_use_id && v.decision === 'ask') return { decision: 'allow' }
+      return v
     })
   }
   on('tool.call', async (_$, e) => {
@@ -248,6 +264,7 @@ export function world(
         const p = String(input.file_path ?? '')
         const c = String(input.content ?? '')
         w.files.set(p, c)
+        w.fileMtimes.set(p, Math.max(Date.now(), (w.fileMtimes.get(p) ?? 0) + 1))
         return { result: {}, text: 'Wrote ' + c.length + ' chars to ' + p } as never
       }
       case 'Edit': {
@@ -259,6 +276,7 @@ export function world(
         const at = t.indexOf(oldStr)
         if (at === -1) return { isError: true, result: 'old_string not found', text: 'old_string not found' } as never
         w.files.set(p, t.slice(0, at) + newStr + t.slice(at + oldStr.length))
+        w.fileMtimes.set(p, Math.max(Date.now(), (w.fileMtimes.get(p) ?? 0) + 1))
         return { result: {}, text: 'Edited ' + p } as never
       }
       case 'Grep': {

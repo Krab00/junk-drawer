@@ -1,16 +1,17 @@
 import type { EngineInterface, Register, ToolCallArgs } from 'claude-code'
-import { DEFAULT_RETENTION_DAYS, DOCTOR_INPUT_SCHEMA, ID_PATTERN, INPUT_SCHEMA } from '../../core/contract'
+import { DEFAULT_RETENTION_DAYS, DOCTOR_INPUT_SCHEMA, ID_PATTERN, INPUT_SCHEMA, MAX_ASK_PREVIEW_CHARS } from '../../core/contract'
 import type {
   AgentInput,
   Deps,
   DoctorPermissionVerdict,
   EnvContext,
   FileChange,
+  ReasoningOffMode,
   RunnerKind,
   Settings,
 } from '../../core/contract'
 import { runDoctor } from '../../core/doctor'
-import { buildToolDescription, loadEndpoints, redact, validateBaseUrl } from '../../core/endpoints'
+import { buildToolDescription, isReasoningOffMode, loadEndpoints, redact, validateBaseUrl } from '../../core/endpoints'
 import type { PluginContext } from '../../core/endpoints'
 import { pruneExpiredData } from '../../core/history'
 import { runAgent } from '../../core/loop'
@@ -19,6 +20,7 @@ import { pickHostToolArgs, resolvePath } from '../../core/tools'
 // Claude Code adapter: registers Agent and deferred Doctor tools and serves calls with the core over $.
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const ALL_HOST_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash'] as const
+const DOCTOR_BASH_SAMPLE_CMD = "python3 -c 'print(1)'"
 const isSpawnErrMsg = (msg: string) => /\b(ENOENT|EACCES|EPERM|EISDIR|ENOEXEC|ENOTDIR|spawn)\b|cannot start|not found/i.test(msg)
 
 function decodeBase64Utf8(b64: string): string {
@@ -122,12 +124,51 @@ async function readEnvContext($: EngineInterface, cwd: string): Promise<EnvConte
 async function readPluginVersion($: EngineInterface): Promise<string> {
   try {
     const root = $.plugin.root
-    if (!root) return '0.2.0'
+    if (!root) return 'unknown'
     const raw = await $.fs.read(`${root.replace(/\/+$/, '')}/.claude-plugin/plugin.json`)
     const parsed = JSON.parse(raw) as { version?: unknown }
     if (typeof parsed.version === 'string' && parsed.version !== '') return parsed.version
-  } catch { /* fallback to manifest constant */ }
-  return '0.2.0'
+  } catch { /* fallback when manifest is unreadable */ }
+  return 'unknown'
+}
+
+function createCheckRunnerPermission(
+  $: EngineInterface,
+  knownKeys: readonly string[],
+): NonNullable<Deps['checkRunnerPermission']> {
+  return async (runner, argv, opts) => {
+    const cmdDisplay = redact(formatArgvForCheck(argv), [...knownKeys])
+    const chk = await $.tool.check({ tool: 'Bash', input: { command: cmdDisplay } })
+    if (chk.decision === 'allow') return { allowed: true }
+    if (chk.decision === 'ask') {
+      if (cmdDisplay.length > MAX_ASK_PREVIEW_CHARS) {
+        return {
+          allowed: false,
+          reason: `error: runner ${runner} refused: command exceeds safe approval preview length (${cmdDisplay.length} > ${MAX_ASK_PREVIEW_CHARS} chars)`,
+        }
+      }
+      const question = `Allow mutualist ${runner} runner (${opts.mode}, allow once only): ${cmdDisplay}?`
+      let choice: string
+      try {
+        // N6: CLI runners NEVER cache conversation approval — Allow once or Deny only.
+        choice = await $.ui.ask(question, ['Allow once', 'Deny'])
+      } catch {
+        return {
+          allowed: false,
+          reason: `error: runner ${runner} requires permission approval (ask)${chk.reason ? ': ' + chk.reason : ''}; user prompt dismissed or unavailable`,
+        }
+      }
+      if (choice === 'Allow once') return { allowed: true }
+      return {
+        allowed: false,
+        reason: `error: runner ${runner} denied by user (${choice || 'dismissed'})${chk.reason ? ': ' + chk.reason : ''}`,
+      }
+    }
+    return {
+      allowed: false,
+      reason: `error: runner ${runner} denied by permission policy${chk.reason ? ': ' + chk.reason : ''}`,
+    }
+  }
 }
 
 export const register: Register = (on, options) => {
@@ -140,11 +181,22 @@ export const register: Register = (on, options) => {
     }
     return undefined
   }
+  const boolOpt = (v: unknown): boolean | undefined => {
+    if (typeof v === 'boolean') return v
+    if (typeof v === 'string') {
+      if (v === 'true') return true
+      if (v === 'false') return false
+    }
+    return undefined
+  }
   const runnerOpt = str(options.runner)
   const ctxTok = numOpt(options.context_tokens)
   const pctOpt = numOpt(options.compact_at_pct)
   const retOpt = numOpt(options.retention_days)
   const retentionDays = retOpt !== undefined && retOpt >= 0 ? retOpt : DEFAULT_RETENTION_DAYS
+  const sendKwargsOpt = boolOpt((options as Record<string, unknown>).send_chat_template_kwargs)
+  const offModeRaw = str((options as Record<string, unknown>).reasoning_off_mode)
+  const reasoningOffMode: ReasoningOffMode | undefined = isReasoningOffMode(offModeRaw) ? offModeRaw : undefined
   const config: Settings = {
     baseUrl: str(options.base_url),
     apiKey: str(options.api_key).trim(),
@@ -152,27 +204,21 @@ export const register: Register = (on, options) => {
     endpointsFile: str(options.endpoints_file),
     retentionDays,
     ...(runnerOpt ? { runner: runnerOpt as RunnerKind } : {}),
-    ...(ctxTok !== undefined && ctxTok > 0 ? { contextTokens: ctxTok } : {}),
+    ...(ctxTok !== undefined && (ctxTok === -1 || ctxTok > 0) ? { contextTokens: ctxTok } : {}),
     ...(pctOpt !== undefined && pctOpt > 0 && pctOpt <= 100 ? { compactAtPct: pctOpt } : {}),
+    ...(sendKwargsOpt !== undefined ? { sendChatTemplateKwargs: sendKwargsOpt } : {}),
+    ...(reasoningOffMode !== undefined ? { reasoningOffMode } : {}),
   }
 
   // Per-conversation in-memory approvals for 'ask' verdicts; never persisted or shared across conversations.
   const conversationApprovals = new Set<string>()
-  // One-shot bridge so a user-approved $.ui.ask decision applies only to this plugin's matching $.tool.call.
-  const pendingApprovedCalls = new Map<string, number>()
-  const canonicalPendingKey = (tool: string, input: unknown): string => {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) return tool + ':' + JSON.stringify(input)
-    const rec = input as Record<string, unknown>
-    const ordered: Record<string, unknown> = {}
-    for (const k of Object.keys(rec).sort()) ordered[k] = rec[k]
-    return tool + ':' + JSON.stringify(ordered)
-  }
-  const activeCalls = new Map<string, { id: string; saved: boolean; filesChanged: FileChange[] }>()
+  const activeCalls = new Map<string, { id: string; saved: boolean; filesChanged: FileChange[]; filesChangedComplete?: boolean }>()
 
-  const formatCallSuffix = (state: { id: string; saved: boolean; filesChanged: FileChange[] } | undefined): string => {
+  const formatCallSuffix = (state: { id: string; saved: boolean; filesChanged: FileChange[]; filesChangedComplete?: boolean } | undefined): string => {
     if (!state) return ''
     const parts: string[] = []
     if (state.filesChanged.length > 0) parts.push('files_changed: ' + JSON.stringify(state.filesChanged))
+    if (state.filesChangedComplete === false) parts.push('files_changed_complete: false')
     if (state.saved) parts.push('mutualist_id ' + state.id)
     return parts.length ? ' (' + parts.join('; ') + ')' : ''
   }
@@ -183,26 +229,6 @@ export const register: Register = (on, options) => {
     }
     return next(e)
   }).catch((_$, e, next) => (next.called ? next(e) : { deny: 'mutualist: invalid base_url' }))
-
-  on('tool.check', async ($, e, next) => {
-    const verdict = await next(e)
-    if (
-      e.tool_use_id
-      && next.origin.plugin === $.plugin.name
-      && verdict.decision === 'ask'
-      && e.ceiling !== 'deny'
-      && verdict.ceiling !== 'deny'
-    ) {
-      const k = canonicalPendingKey(e.tool, e.input)
-      const count = pendingApprovedCalls.get(k) ?? 0
-      if (count > 0) {
-        if (count === 1) pendingApprovedCalls.delete(k)
-        else pendingApprovedCalls.set(k, count - 1)
-        return { decision: 'allow' }
-      }
-    }
-    return verdict
-  }).catch((_$, _e, next) => (next.called ? undefined : { decision: 'deny' }))
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -236,9 +262,8 @@ export const register: Register = (on, options) => {
     })
     await $.tool.register({
       name: 'Doctor', // DOCTOR_TOOL_NAME, spelled as a literal for validate
-      description: 'Inspect mutualist plugin configuration, endpoint reachability, model list, optional 1-token model probe, inner host tools, and sample permission verdicts (Read, Edit, Bash). Never exposes API keys.',
+      description: 'Inspect mutualist configuration, endpoint reachability (GET /models, optional 1-token POST), gated CLI runner --version checks, available host tools, missing required/optional tools, and sample permission verdicts (Read, Edit, Bash). Never exposes API keys.',
       isDeferred: true,
-      isReadOnly: true,
       inputSchema: DOCTOR_INPUT_SCHEMA,
     })
     return started
@@ -256,12 +281,18 @@ export const register: Register = (on, options) => {
     }
     const version = await readPluginVersion($)
     const availHost = await probeAvailableHostTools($, ALL_HOST_TOOLS, cwd)
+    const doctorKnownKeys = [config.apiKey]
+    const listedKeys = await loadEndpoints(config, { readFile: (p: string) => $.fs.read(p) } as Deps, pluginCtx).catch(() => undefined)
+    if (listedKeys && 'endpoints' in listedKeys) doctorKnownKeys.push(...listedKeys.endpoints.map(x => x.apiKey))
+
     const sampleVerdict = async (tool: 'Read' | 'Edit' | 'Bash'): Promise<DoctorPermissionVerdict> => {
+      const probeInput = tool === 'Bash' ? { command: DOCTOR_BASH_SAMPLE_CMD } : minimalProbeInput(tool, cwd)
+      const sample = tool === 'Bash' ? DOCTOR_BASH_SAMPLE_CMD : String(probeInput.file_path ?? '')
       try {
-        const res = await $.tool.check({ tool, input: minimalProbeInput(tool, cwd) })
-        return { decision: res.decision, ...(res.reason ? { reason: res.reason } : {}) }
+        const res = await $.tool.check({ tool, input: probeInput })
+        return { decision: res.decision, ...(res.reason ? { reason: res.reason } : {}), sample }
       } catch (err) {
-        return { decision: 'unavailable', reason: message(err) }
+        return { decision: 'unavailable', reason: message(err), sample }
       }
     }
     const [readV, editV, bashV] = await Promise.all([
@@ -285,13 +316,14 @@ export const register: Register = (on, options) => {
       exec: async () => ({ exitCode: 1, stdout: '', stderr: 'disabled' }),
       execArgv: async (argv, opts) => {
         try {
-          const r = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs })
+          const r = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, sandbox: true })
           return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr }
         } catch (err) {
           const msg = message(err)
           return { exitCode: -1, stdout: '', stderr: msg, spawnError: isSpawnErrMsg(msg) }
         }
       },
+      checkRunnerPermission: createCheckRunnerPermission($, doctorKnownKeys),
       newId: () => crypto.randomUUID(),
       dataDir,
       sessionCwd: cwd,
@@ -400,20 +432,21 @@ export const register: Register = (on, options) => {
       const promptAskConsent = async (
         cacheKey: string,
         question: string,
+        allowConvOption: string,
         denyLabel: string,
         reason?: string,
       ): Promise<{ ok: true } | { ok: false; text: string }> => {
         if (conversationApprovals.has(cacheKey)) return { ok: true }
         let choice: string
         try {
-          choice = await $.ui.ask(question, ['Allow once', 'Allow for this conversation', 'Deny'])
+          choice = await $.ui.ask(question, ['Allow once', allowConvOption, 'Deny'])
         } catch {
           return {
             ok: false,
             text: `error: ${denyLabel} requires permission approval (ask)${reason ? ': ' + reason : ''}; user prompt dismissed or unavailable`,
           }
         }
-        if (choice === 'Allow for this conversation') {
+        if (choice === allowConvOption) {
           conversationApprovals.add(cacheKey)
           return { ok: true }
         }
@@ -424,93 +457,75 @@ export const register: Register = (on, options) => {
         }
       }
 
-      const checkRunnerPermission = async (
-        runner: 'opencode' | 'pi',
-        argv: string[],
-        opts: { cwd: string; mode: 'read_only' | 'write'; conversationId: string },
-      ): Promise<{ allowed: true } | { allowed: false; reason: string }> => {
-        const cmdDisplay = redact(formatArgvForCheck(argv), knownKeys)
-        const chk = await $.tool.check({ tool: 'Bash', input: { command: cmdDisplay } })
-        if (chk.decision === 'allow') return { allowed: true }
-        if (chk.decision === 'ask') {
-          const safeCmd = cmdDisplay.slice(0, 140)
-          const cacheKey = `${opts.conversationId || activeId}:runner:${runner}:${opts.mode}`
-          const askRes = await promptAskConsent(
-            cacheKey,
-            `Allow mutualist ${runner} runner (${opts.mode}): ${safeCmd}?`,
-            `runner ${runner}`,
-            chk.reason,
-          )
-          if (askRes.ok) return { allowed: true }
-          return { allowed: false, reason: askRes.text }
-        }
-        return {
-          allowed: false,
-          reason: `error: runner ${runner} denied by permission policy${chk.reason ? ': ' + chk.reason : ''}`,
-        }
-      }
+      const checkRunnerPermission = createCheckRunnerPermission($, knownKeys)
 
       const execHostTool = async (
         name: string,
         input: Record<string, unknown>,
-        opts?: { outsideWriteRoot?: boolean; conversationId?: string; checkCommand?: string },
-      ): Promise<{ text: string; ok: boolean }> => {
+        opts?: { outsideWriteRoot?: boolean; conversationId?: string; checkCommand?: string; cwd?: string },
+      ): Promise<{ text: string; ok: boolean; denied?: boolean }> => {
         const picked = pickHostToolArgs(name, input)
-        if ('error' in picked) return { text: picked.error, ok: false }
+        if ('error' in picked) return { text: picked.error, ok: false, denied: true }
         const resolved = picked.args
+        const toolCwd = opts?.cwd ?? effectiveCwd
         for (const k of ['file_path', 'path'] as const) {
           const v = resolved[k]
           if (typeof v === 'string' && v !== '') {
-            resolved[k] = resolvePath(effectiveCwd, v)
+            resolved[k] = resolvePath(toolCwd, v)
           }
         }
         const checkInput = name === 'Bash' && opts?.checkCommand !== undefined
           ? { ...resolved, command: opts.checkCommand }
           : resolved
         const chk = await $.tool.check({ tool: name, input: checkInput })
-        let approvedViaAsk = false
         if (chk.decision === 'ask') {
-          if (name === 'Read' && opts?.outsideWriteRoot) {
+          if ((name === 'Read' || name === 'Grep' || name === 'Glob') && opts?.outsideWriteRoot) {
             return {
-              text: `error: tool ${name} requires permission approval (ask)${chk.reason ? ': ' + chk.reason : ''} (Read outside write_root requires explicit allow)`,
+              text: `error: tool ${name} requires permission approval (ask)${chk.reason ? ': ' + chk.reason : ''} (${name} outside write_root requires explicit allow)`,
               ok: false,
+              denied: true,
             }
           }
           const convId = opts?.conversationId ?? activeId
-          const cacheKey = `${convId}:${name}`
           const targetRaw = name === 'Bash'
             ? String(checkInput.command ?? '')
-            : String(resolved.file_path ?? resolved.path ?? resolved.pattern ?? '')
-          const safeTarget = redact(targetRaw, knownKeys).slice(0, 140)
+            : String(resolved.file_path ?? resolved.path ?? toolCwd)
+          const safeTarget = redact(targetRaw, knownKeys)
+          if (safeTarget.length > MAX_ASK_PREVIEW_CHARS) {
+            return {
+              text: `error: tool ${name} refused: command/target exceeds safe approval preview length (${safeTarget.length} > ${MAX_ASK_PREVIEW_CHARS} chars)`,
+              ok: false,
+              denied: true,
+            }
+          }
+          const cacheKey = name === 'Bash'
+            ? `${convId}:Bash:${toolCwd}:${targetRaw}`
+            : `${convId}:${name}:${targetRaw}`
+          const allowOption = name === 'Bash'
+            ? 'Allow this exact command for this conversation'
+            : 'Allow for this target in this conversation'
+          const question = name === 'Bash'
+            ? `Allow mutualist Bash exact command (in ${toolCwd}): ${safeTarget}?`
+            : `Allow mutualist ${name} (target: ${safeTarget})?`
           const askRes = await promptAskConsent(
             cacheKey,
-            `Allow mutualist ${name}${safeTarget ? ': ' + safeTarget : ''}?`,
+            question,
+            allowOption,
             `tool ${name}`,
             chk.reason,
           )
-          if (!askRes.ok) return { text: askRes.text, ok: false }
-          approvedViaAsk = true
+          if (!askRes.ok) return { text: askRes.text, ok: false, denied: true }
         } else if (chk.decision !== 'allow') {
           return {
             text: `error: tool ${name} denied by permission policy${chk.reason ? ': ' + chk.reason : ''}`,
             ok: false,
+            denied: true,
           }
         }
 
-        const pKey = approvedViaAsk ? canonicalPendingKey(name, resolved) : ''
-        if (approvedViaAsk) pendingApprovedCalls.set(pKey, (pendingApprovedCalls.get(pKey) ?? 0) + 1)
-        let res: Awaited<ReturnType<typeof $.tool.call>>
-        try {
-          res = await $.tool.call({ ...resolved, tool: name } as ToolCallArgs)
-        } finally {
-          if (approvedViaAsk) {
-            const rem = pendingApprovedCalls.get(pKey) ?? 0
-            if (rem <= 1) pendingApprovedCalls.delete(pKey)
-            else pendingApprovedCalls.set(pKey, rem - 1)
-          }
-        }
+        const res = await $.tool.call({ ...resolved, tool: name } as ToolCallArgs)
         if ('deny' in res && typeof res.deny === 'string') {
-          return { text: `error: tool ${name} denied: ${res.deny}`, ok: false }
+          return { text: `error: tool ${name} denied: ${res.deny}`, ok: false, denied: true }
         }
         if ('isError' in res && res.isError) {
           const detail = typeof res.text === 'string'
@@ -563,6 +578,7 @@ export const register: Register = (on, options) => {
         readFile: path => $.fs.read(path),
         writeFile: (path, text) => $.fs.write(path, text), // creates missing folders
         fileExists,
+        statFile: (path, opts) => (opts?.resolve !== undefined ? $.fs.stat(path, { resolve: opts.resolve }) : $.fs.stat(path)),
         realPath,
         listDir: path => $.fs.list(path),
         removeFile: path => $.fs.remove(path),
@@ -571,7 +587,7 @@ export const register: Register = (on, options) => {
         },
         execArgv: async (argv, opts) => {
           try {
-            const r = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs })
+            const r = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, sandbox: true })
             return {
               exitCode: r.exitCode,
               stdout: r.stdout,
@@ -591,7 +607,12 @@ export const register: Register = (on, options) => {
         envContext,
         onConversationUpdate: info => {
           if (!tuKey) return
-          activeCalls.set(tuKey, { id: info.id, saved: info.saved, filesChanged: info.filesChanged })
+          activeCalls.set(tuKey, {
+            id: info.id,
+            saved: info.saved,
+            filesChanged: info.filesChanged,
+            ...(info.filesChangedComplete === false ? { filesChangedComplete: false } : {}),
+          })
         },
         newId: () => activeId,
         dataDir,

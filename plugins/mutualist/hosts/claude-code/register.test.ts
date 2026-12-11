@@ -33,7 +33,7 @@ test('AC3 + AC6: session.start registers Agent (not deferred) and Doctor (deferr
   const doc = w.registered[1]!
   expect(doc.name).toBe(DOCTOR_TOOL_NAME)
   expect(doc.isDeferred).toBe(true)
-  expect(doc.isReadOnly).toBe(true)
+  expect(doc.isReadOnly).toBeUndefined()
   expect(doc.inputSchema).toEqual(JSON.parse(JSON.stringify(DOCTOR_INPUT_SCHEMA)))
 })
 
@@ -158,11 +158,11 @@ test('AC8 (P2.3): no endpoint configured names mutualist@mutualist-local when lo
   expect(err.message).toContain('pluginConfigs["mutualist@mutualist-local"]')
 })
 
-test('AC6 (P2.4): Doctor tool reports plugin_id, version, paths, reachable endpoints (no keys!), available tools, and permission_sample', OPTS, async ($, on) => {
+test('AC6 (P2.2 / P2.4 / N12 / N18): Doctor reports plugin_id, version (unknown fallback or manifest), missing tools, permission_sample details, and gates runner --version', OPTS, async ($, on) => {
   const w = world(on, { dataDir: '/home/u/.claude/plugins/data/mutualist-mutualist-local', availableHostTools: ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash'] })
   w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'ask', reason: 'confirm shell' } : { decision: 'allow' })
   w.replies.push(
-    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL }, { id: 'other' }] }) },
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL, context_length: 65536 }, { id: 'other' }] }) },
     { status: 200, ok: true, headers: {}, text: JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }] }) },
   )
   await start($)
@@ -171,7 +171,7 @@ test('AC6 (P2.4): Doctor tool reports plugin_id, version, paths, reachable endpo
   expect(res.result).not.toContain(KEY)
   const doc = JSON.parse(res.result!)
   expect(doc.plugin_id).toBe('mutualist@mutualist-local')
-  expect(doc.version).toBe('0.2.0')
+  expect(doc.version).toBe('unknown')
   expect(doc.data_dir).toBe('/home/u/.claude/plugins/data/mutualist-mutualist-local')
   expect(doc.endpoints[0]).toMatchObject({
     name: 'default',
@@ -180,11 +180,43 @@ test('AC6 (P2.4): Doctor tool reports plugin_id, version, paths, reachable endpo
     base_url_host: 'api.example.invalid',
     reachable: true,
     models_count: 2,
+    context_tokens: 65536,
     probe_ok: true,
   })
   expect(doc.available_tools).toEqual(['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash', 'ask_caller'])
-  expect(doc.permission_sample.Read).toEqual({ decision: 'allow' })
-  expect(doc.permission_sample.Bash).toEqual({ decision: 'ask', reason: 'confirm shell' })
+  expect(doc.missing_required_tools).toEqual({ read_only: [], write: [] })
+  expect(doc.missing_optional_tools).toEqual([])
+  expect(doc.permission_sample.Read).toEqual({ decision: 'allow', sample: '/work/.mutualist-probe' })
+  expect(doc.permission_sample.Edit).toEqual({ decision: 'allow', sample: '/work/.mutualist-probe' })
+  expect(doc.permission_sample.Bash).toEqual({ decision: 'ask', reason: 'confirm shell', sample: "python3 -c 'print(1)'" })
+
+  // When manifest exists in plugin_root, Doctor reads 0.3.0 instead of 'unknown' fallback
+  if (doc.plugin_root) {
+    w.files.set(String(doc.plugin_root).replace(/\/+$/, '') + '/.claude-plugin/plugin.json', JSON.stringify({ version: '0.3.0' }))
+    w.replies.push({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL }] }) })
+    const doc2 = JSON.parse((await runDoctorTool($)).result!)
+    expect(doc2.version).toBe('0.3.0')
+  }
+})
+
+test('AC6 (N12): Doctor gates runner --version spawns via P0.3 permission check and uses sandbox: true when allowed', {
+  options: { runner: 'opencode', model: 'oc-model' },
+}, async ($, on) => {
+  const w = world(on)
+  w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'ask', reason: 'confirm cli' } : { decision: 'allow' })
+  w.askUser = undefined
+  await start($)
+  const deniedDoc = JSON.parse((await runDoctorTool($)).result!)
+  expect(w.runs).toHaveLength(0)
+  expect(deniedDoc.endpoints[0].reachable).toBe(false)
+  expect(deniedDoc.endpoints[0].error).toContain('permission_denied')
+
+  w.askUser = () => 'Allow once'
+  w.exec = () => ({ exitCode: 0, stdout: '1.18.15', stderr: '' })
+  const allowedDoc = JSON.parse((await runDoctorTool($)).result!)
+  expect(w.runs).toHaveLength(1)
+  expect(w.runs[0]!.sandbox).toBe(true)
+  expect(allowedDoc.endpoints[0].reachable).toBe(true)
 })
 
 test('AC5 (D21): session.start prunes expired conversations and spilled outputs older than retention_days', {

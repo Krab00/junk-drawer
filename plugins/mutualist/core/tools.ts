@@ -1,5 +1,5 @@
-import { SHELL_DEFAULT_TIMEOUT_S, SHELL_MAX_TIMEOUT_S } from './contract'
-import type { AgentMode, Deps, ToolCall, ToolSchema } from './contract'
+import { DEFAULT_SNAPSHOT_MAX_ENTRIES, ID_PATTERN, MAX_TOOL_OUTPUT_CHARS, SHELL_DEFAULT_TIMEOUT_S, SHELL_MAX_TIMEOUT_S } from './contract'
+import type { AgentMode, Deps, FileChange, FsDirEntry, ToolCall, ToolSchema } from './contract'
 
 function schema(name: string, description: string, properties: Record<string, unknown>, required: string[]): ToolSchema {
   return { type: 'function', function: { name, description, parameters: { type: 'object', properties, required } } }
@@ -93,20 +93,43 @@ const HOST_TOOL_PROPS = new Map<string, Record<string, FieldSpec>>(
     ]),
 )
 
-export const REQUIRED_HOST_TOOLS_READ_ONLY = ['Read', 'Grep', 'Glob'] as const
-export const REQUIRED_HOST_TOOLS_WRITE = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash'] as const
+export const REQUIRED_HOST_TOOLS_READ_ONLY = ['Read'] as const
+export const REQUIRED_HOST_TOOLS_WRITE = ['Read', 'Edit', 'Write', 'Bash'] as const
+export const OPTIONAL_HOST_TOOLS = ['Grep', 'Glob'] as const
+export const ALL_HOST_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash'] as const
 
 export function requiredHostTools(mode: AgentMode): readonly string[] {
   return mode === 'read_only' ? REQUIRED_HOST_TOOLS_READ_ONLY : REQUIRED_HOST_TOOLS_WRITE
 }
 
+export interface FileReadState {
+  full: boolean
+  mtimeMs?: number
+}
+
 export interface ToolRunContext {
   writeRoot?: string
   conversationId?: string
-  filesRead?: Set<string>
+  filesRead?: Set<string> | Map<string, FileReadState>
   filesCreated?: Set<string>
+  createdMtimes?: Map<string, number>
   filesChanged?: Map<string, 'created' | 'modified' | 'deleted'>
+  filesChangedComplete?: boolean
   hostTools?: readonly string[]
+}
+
+export interface ToolRunDetailedResult {
+  text: string
+  executed: boolean
+  ok: boolean
+  toolName?: string
+  readMeta?: {
+    filePath: string
+    sourceLines?: number
+    sourceSize?: number
+    hostTruncated?: boolean
+    isSpill?: boolean
+  }
 }
 
 const BLOCKED_HOST_ARG_KEYS = new Set([
@@ -142,10 +165,11 @@ const normDir = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p)
 const shellQuote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'"
 
 export function wrapBashCommand(rawCmd: string, cwd: string, sessionCwd: string): { command: string; checkCommand: string } {
-  if (normDir(cwd) === normDir(sessionCwd)) {
-    return { command: rawCmd, checkCommand: rawCmd }
-  }
   const end = rawCmd.includes('\n') || rawCmd.includes('#') ? '\n)' : ')'
+  if (normDir(cwd) === normDir(sessionCwd)) {
+    const open = rawCmd.trimStart().startsWith('(') ? '( ' : '('
+    return { command: open + rawCmd + end, checkCommand: rawCmd }
+  }
   return { command: '(cd ' + shellQuote(normDir(cwd)) + ' && ' + rawCmd + end, checkCommand: rawCmd }
 }
 
@@ -254,30 +278,244 @@ async function checkReadOutsideRoot(
   return { outside: false, realTarget }
 }
 
-function isKnownFile(normPath: string, realTarget: string | undefined, ctx: ToolRunContext): boolean {
-  if (ctx.filesRead?.has(normPath) || ctx.filesCreated?.has(normPath)) return true
-  if (realTarget !== undefined && (ctx.filesRead?.has(realTarget) || ctx.filesCreated?.has(realTarget))) return true
-  return false
+export interface SnapshotEntry {
+  size: number
+  mtimeMs: number
 }
 
-function recordRead(normPath: string, realTarget: string | undefined, ctx?: ToolRunContext): void {
-  ctx?.filesRead?.add(normPath)
-  if (realTarget !== undefined) ctx?.filesRead?.add(realTarget)
+export interface WriteRootSnapshot {
+  complete: boolean
+  files: Map<string, SnapshotEntry>
+}
+
+export async function snapshotWriteRoot(
+  root: string,
+  deps: Deps,
+  maxEntries: number = deps.snapshotMaxEntries ?? DEFAULT_SNAPSHOT_MAX_ENTRIES,
+): Promise<WriteRootSnapshot> {
+  const files = new Map<string, SnapshotEntry>()
+  if (!deps.listDir || !deps.statFile) {
+    return { complete: false, files }
+  }
+  const normRoot = normalizePosix(root)
+  let realRoot: string
+  try {
+    const rootStat = await deps.statFile(normRoot, { resolve: true })
+    if (rootStat.kind !== 'dir') return { complete: false, files }
+    realRoot = rootStat.realPath ? normalizePosix(rootStat.realPath) : normRoot
+  } catch (err) {
+    if (/ENOENT|not found|no such file/i.test(message(err))) return { complete: true, files }
+    return { complete: false, files }
+  }
+
+  const visitedDirs = new Set<string>([realRoot])
+  const queue: string[] = [normRoot]
+  let seenEntries = 0
+
+  while (queue.length > 0) {
+    const dir = queue.shift()!
+    let entries: FsDirEntry[]
+    try {
+      entries = await deps.listDir(dir)
+    } catch {
+      return { complete: false, files }
+    }
+    for (const ent of entries) {
+      if (ent.name === '.' || ent.name === '..' || ent.name === '.git' || ent.name === 'node_modules') continue
+      seenEntries++
+      if (seenEntries > maxEntries) return { complete: false, files }
+      const childPath = dir === '/' ? '/' + ent.name : dir + '/' + ent.name
+      if (ent.kind === 'dir') {
+        if (ent.isLink) continue
+        try {
+          const st = await deps.statFile(childPath, { resolve: true })
+          if (st.kind !== 'dir') continue
+          const realChild = st.realPath ? normalizePosix(st.realPath) : childPath
+          if (!isWithinRoot(realChild, realRoot)) continue
+          if (visitedDirs.has(realChild)) continue
+          visitedDirs.add(realChild)
+          queue.push(childPath)
+        } catch {
+          return { complete: false, files }
+        }
+      } else if (ent.kind === 'file') {
+        if (ent.isLink) continue
+        let size = ent.size
+        let mtimeMs = ent.mtimeMs
+        if (mtimeMs === 0 && size === 0) {
+          try {
+            const st = await deps.statFile(childPath)
+            size = st.size
+            mtimeMs = st.mtimeMs
+          } catch {
+            return { complete: false, files }
+          }
+        }
+        files.set(childPath, { size, mtimeMs })
+      }
+    }
+  }
+  return { complete: true, files }
+}
+
+export function applyFileChange(
+  filesChanged: Map<string, FileChange['change']>,
+  path: string,
+  change: FileChange['change'],
+  filesCreated?: Set<string>,
+  filesRead?: Set<string> | Map<string, FileReadState>,
+  createdMtimes?: Map<string, number>,
+): void {
+  const existing = filesChanged.get(path)
+  if (existing === undefined) {
+    filesChanged.set(path, change)
+  } else if (existing === 'created') {
+    if (change === 'deleted') filesChanged.delete(path)
+  } else if (existing === 'modified') {
+    if (change === 'deleted') filesChanged.set(path, 'deleted')
+  } else if (existing === 'deleted') {
+    if (change === 'created' || change === 'modified') filesChanged.set(path, 'modified')
+  }
+  if (change === 'deleted') {
+    filesCreated?.delete(path)
+    createdMtimes?.delete(path)
+    filesRead?.delete(path)
+  }
+}
+
+export function recordSnapshotDiff(
+  pre: WriteRootSnapshot,
+  post: WriteRootSnapshot,
+  ctx?: ToolRunContext,
+): void {
+  if (!pre.complete || !post.complete) {
+    if (ctx) ctx.filesChangedComplete = false
+  }
+  if (!ctx?.filesChanged) return
+  if (pre.complete) {
+    for (const [path, postEntry] of post.files) {
+      const preEntry = pre.files.get(path)
+      if (!preEntry) {
+        applyFileChange(ctx.filesChanged, path, 'created', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+      } else if (postEntry.mtimeMs !== preEntry.mtimeMs || postEntry.size !== preEntry.size) {
+        applyFileChange(ctx.filesChanged, path, 'modified', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+        if (ctx.filesRead instanceof Map) {
+          const prevRead = ctx.filesRead.get(path)
+          if (prevRead && prevRead.mtimeMs !== undefined && prevRead.mtimeMs !== postEntry.mtimeMs) {
+            ctx.filesRead.delete(path)
+          }
+        }
+        if (ctx.createdMtimes) {
+          const prevCreatedMtime = ctx.createdMtimes.get(path)
+          if (prevCreatedMtime !== undefined && prevCreatedMtime !== postEntry.mtimeMs) {
+            ctx.createdMtimes.delete(path)
+          }
+        }
+      }
+    }
+  }
+  if (pre.complete && post.complete) {
+    for (const path of pre.files.keys()) {
+      if (!post.files.has(path)) {
+        applyFileChange(ctx.filesChanged, path, 'deleted', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+      }
+    }
+  }
+}
+
+function getReadEntry(
+  filesRead: Set<string> | Map<string, FileReadState> | undefined,
+  normPath: string,
+  realTarget?: string,
+): FileReadState | undefined {
+  if (!filesRead) return undefined
+  if (filesRead instanceof Set) {
+    if (filesRead.has(normPath) || (realTarget !== undefined && filesRead.has(realTarget))) {
+      return { full: true }
+    }
+    return undefined
+  }
+  return filesRead.get(normPath) ?? (realTarget !== undefined ? filesRead.get(realTarget) : undefined)
+}
+
+function setReadEntry(
+  filesRead: Set<string> | Map<string, FileReadState> | undefined,
+  normPath: string,
+  realTarget: string | undefined,
+  entry: FileReadState,
+): void {
+  if (!filesRead) return
+  if (filesRead instanceof Set) {
+    filesRead.add(normPath)
+    if (realTarget !== undefined) filesRead.add(realTarget)
+    return
+  }
+  const prev = filesRead.get(normPath) ?? (realTarget !== undefined ? filesRead.get(realTarget) : undefined)
+  const keepFull = Boolean(prev?.full && (entry.mtimeMs === undefined || prev.mtimeMs === undefined || prev.mtimeMs === entry.mtimeMs))
+  const merged: FileReadState = {
+    full: entry.full || keepFull,
+    ...(entry.mtimeMs !== undefined
+      ? { mtimeMs: entry.mtimeMs }
+      : prev?.mtimeMs !== undefined
+        ? { mtimeMs: prev.mtimeMs }
+        : {}),
+  }
+  filesRead.set(normPath, merged)
+  if (realTarget !== undefined) filesRead.set(realTarget, merged)
+}
+
+function recordRead(
+  normPath: string,
+  realTarget: string | undefined,
+  full: boolean,
+  mtimeMs: number | undefined,
+  ctx?: ToolRunContext,
+): void {
+  setReadEntry(ctx?.filesRead, normPath, realTarget, { full, ...(mtimeMs !== undefined ? { mtimeMs } : {}) })
+}
+
+async function refreshTrackedMtime(
+  normPath: string,
+  deps: Deps,
+  action: 'edit' | 'write',
+  ctx?: ToolRunContext,
+): Promise<void> {
+  if (!deps.statFile) return
+  let mtimeMs: number | undefined
+  let realTarget: string | undefined
+  try {
+    const st = await deps.statFile(normPath, { resolve: true })
+    mtimeMs = st.mtimeMs
+    realTarget = st.realPath ?? normPath
+  } catch {
+    return
+  }
+  if (ctx?.filesCreated?.has(normPath) || (realTarget && ctx?.filesCreated?.has(realTarget))) {
+    ctx.createdMtimes?.set(normPath, mtimeMs)
+    if (realTarget) ctx.createdMtimes?.set(realTarget, mtimeMs)
+  }
+  if (ctx?.filesRead instanceof Map) {
+    const existing = getReadEntry(ctx.filesRead, normPath, realTarget)
+    if (existing) {
+      const updated: FileReadState = { full: action === 'write' ? true : existing.full, mtimeMs }
+      ctx.filesRead.set(normPath, updated)
+      if (realTarget) ctx.filesRead.set(realTarget, updated)
+    }
+  }
 }
 
 function recordChange(normPath: string, existedBefore: boolean, ctx?: ToolRunContext): void {
   if (!existedBefore) ctx?.filesCreated?.add(normPath)
   if (!ctx?.filesChanged) return
-  if (ctx.filesChanged.get(normPath) === 'created') return
-  ctx.filesChanged.set(normPath, existedBefore ? 'modified' : 'created')
+  applyFileChange(ctx.filesChanged, normPath, existedBefore ? 'modified' : 'created')
 }
 
 async function invokeHostTool(
   name: string,
   input: Record<string, unknown>,
   deps: Deps,
-  opts?: { outsideWriteRoot?: boolean; conversationId?: string; checkCommand?: string },
-): Promise<{ text: string; ok: boolean }> {
+  opts?: { outsideWriteRoot?: boolean; conversationId?: string; checkCommand?: string; cwd?: string },
+): Promise<{ text: string; ok: boolean; denied?: boolean }> {
   if (deps.execHostTool) return await deps.execHostTool(name, input, opts)
   const text = await deps.callHostTool!(name, input)
   return { text, ok: !text.startsWith('Error:') && !text.startsWith('error:') }
@@ -293,16 +531,100 @@ async function checkWritableTarget(
     const err = await checkWriteContainment(normPath, ctx.writeRoot, deps, action)
     if (err) return { error: err }
   }
-  const existed = (ctx?.filesRead || ctx?.filesChanged) ? await checkFileExists(normPath, deps) : false
+  const existed = (ctx?.filesRead || ctx?.filesChanged || ctx?.filesCreated) ? await checkFileExists(normPath, deps) : false
   if (ctx?.filesRead) {
     const realTarget = deps.realPath ? await deps.realPath(normPath) : normPath
-    if (existed && !isKnownFile(normPath, realTarget, ctx)) {
-      return {
-        error: 'Error: refusing to modify existing unread file ' + normPath + '. Read it first before editing or overwriting; never invent file contents.',
+    const isCreated = Boolean(ctx.filesCreated?.has(normPath) || (realTarget !== undefined && ctx.filesCreated?.has(realTarget)))
+    const readEntry = getReadEntry(ctx.filesRead, normPath, realTarget)
+    if (existed) {
+      if (!isCreated && !readEntry) {
+        return {
+          error: 'Error: refusing to modify existing unread file ' + normPath + '. Read it first before editing or overwriting; never invent file contents.',
+        }
+      }
+      if (action === 'write' && !isCreated && !readEntry?.full) {
+        return {
+          error: 'Error: refusing to overwrite existing file ' + normPath + ' after a partial or truncated Read. Read the full file without offset/limit first, or use Edit.',
+        }
+      }
+      const recordedMtime = readEntry?.mtimeMs ?? ctx.createdMtimes?.get(normPath) ?? (realTarget !== undefined ? ctx.createdMtimes?.get(realTarget) : undefined)
+      if (deps.statFile && recordedMtime !== undefined) {
+        try {
+          const st = await deps.statFile(normPath, { resolve: true })
+          if (st.mtimeMs !== recordedMtime) {
+            return {
+              error: 'Error: refusing to ' + action + ' ' + normPath + ' because it changed on disk since last read (stale read). Read it again first.',
+            }
+          }
+        } catch {
+          // If stat fails on an existing file, let host tool handle or avoid passing stale check silently
+        }
       }
     }
   }
   return { existed }
+}
+
+function isConvSpillPath(filePath: string, cwd: string, deps: Deps, convId?: string): { spillDir: string; inside: boolean } {
+  if (!deps.dataDir || !convId || !ID_PATTERN.test(convId)) return { spillDir: '', inside: false }
+  const spillDir = resolvePath(cwd, deps.dataDir + '/outputs/' + convId)
+  return { spillDir, inside: isWithinRoot(filePath, spillDir) && filePath !== spillDir }
+}
+
+const HOST_TRUNCATED_RE = /\[.*truncat|exceeds?\s+max|lines?\s+omitted|showing\s+lines|token\s+limit/i
+
+async function readSpillInPlugin(
+  filePath: string,
+  spillDir: string,
+  resolved: Record<string, unknown>,
+  deps: Deps,
+): Promise<ToolRunDetailedResult> {
+  if (deps.realPath) {
+    const [realSpillDir, realTarget] = await Promise.all([deps.realPath(spillDir), deps.realPath(filePath)])
+    if (!realSpillDir || !realTarget || !isWithinRoot(realTarget, realSpillDir)) {
+      return {
+        text: 'Error: refusing to read symlink escaping spill outputs directory: ' + filePath,
+        executed: false,
+        ok: false,
+        toolName: 'Read',
+      }
+    }
+  }
+  try {
+    const raw = await deps.readFile(filePath)
+    if (raw === '') {
+      return { text: `[spill file ${filePath} is empty (0 lines)]`, executed: true, ok: true, toolName: 'Read', readMeta: { filePath, isSpill: true } }
+    }
+    const lines = raw.split('\n')
+    const totalLines = lines.length
+    const startLine = typeof resolved.offset === 'number' && resolved.offset >= 1 ? Math.floor(resolved.offset) : 1
+    const limit = typeof resolved.limit === 'number' && resolved.limit >= 1 ? Math.floor(resolved.limit) : undefined
+    if (startLine > totalLines) {
+      return {
+        text: `[offset ${startLine} is past end of spill file ${filePath} (${totalLines} lines)]`,
+        executed: true,
+        ok: true,
+        toolName: 'Read',
+        readMeta: { filePath, sourceLines: totalLines, isSpill: true },
+      }
+    }
+    const endLine = limit !== undefined ? Math.min(totalLines, startLine - 1 + limit) : totalLines
+    const slice = lines.slice(startLine - 1, endLine).join('\n')
+    return {
+      text: `[spill file ${filePath}: lines ${startLine}-${endLine} of ${totalLines}]\n${slice}`,
+      executed: true,
+      ok: true,
+      toolName: 'Read',
+      readMeta: { filePath, sourceLines: totalLines, isSpill: true },
+    }
+  } catch (e) {
+    return {
+      text: 'Error: cannot read spill file ' + filePath + ': ' + message(e),
+      executed: true,
+      ok: false,
+      toolName: 'Read',
+    }
+  }
 }
 
 async function runHost(
@@ -312,54 +634,57 @@ async function runHost(
   deps: Deps,
   mode: AgentMode,
   ctx?: ToolRunContext,
-): Promise<string> {
-  if (name === 'ask_caller') return 'Error: ask_caller is handled by the agent loop, not by runTool'
-  if (!HOST_TOOL_NAMES.has(name)) return 'Error: unknown tool ' + name
+): Promise<ToolRunDetailedResult> {
+  if (name === 'ask_caller') return { text: 'Error: ask_caller is handled by the agent loop, not by runTool', executed: false, ok: false, toolName: name }
+  if (!HOST_TOOL_NAMES.has(name)) return { text: 'Error: unknown tool ' + name, executed: false, ok: false, toolName: name }
   const activeHostTools = ctx?.hostTools ?? deps.hostTools
-  if (activeHostTools !== undefined && !activeHostTools.includes(name)) return 'Error: tool ' + name + ' is not enabled'
+  if (activeHostTools !== undefined && !activeHostTools.includes(name)) return { text: 'Error: tool ' + name + ' is not enabled', executed: false, ok: false, toolName: name }
   if (mode === 'read_only' && !READ_ONLY_HOST_TOOLS.has(name)) {
-    return 'Error: tool ' + name + ' is not allowed in read_only mode'
+    return { text: 'Error: tool ' + name + ' is not allowed in read_only mode', executed: false, ok: false, toolName: name }
   }
   const need = (...fields: string[]) => fields.find(f => typeof args[f] !== 'string' || args[f] === '')
   switch (name) {
     case 'Read':
-      if (need('file_path')) return 'Error: Read needs a non-empty string file_path'
+      if (need('file_path')) return { text: 'Error: Read needs a non-empty string file_path', executed: false, ok: false, toolName: name }
       break
     case 'Edit': {
       const missing = need('file_path', 'old_string')
-      if (missing) return 'Error: Edit needs a non-empty string ' + missing
-      if (typeof args.new_string !== 'string') return 'Error: Edit needs a string new_string'
+      if (missing) return { text: 'Error: Edit needs a non-empty string ' + missing, executed: false, ok: false, toolName: name }
+      if (typeof args.new_string !== 'string') return { text: 'Error: Edit needs a string new_string', executed: false, ok: false, toolName: name }
       break
     }
     case 'Write':
-      if (need('file_path')) return 'Error: Write needs a non-empty string file_path'
-      if (typeof args.content !== 'string') return 'Error: Write needs a string content'
+      if (need('file_path')) return { text: 'Error: Write needs a non-empty string file_path', executed: false, ok: false, toolName: name }
+      if (typeof args.content !== 'string') return { text: 'Error: Write needs a string content', executed: false, ok: false, toolName: name }
       break
     case 'Grep':
     case 'Glob':
-      if (need('pattern')) return 'Error: ' + name + ' needs a non-empty string pattern'
+      if (need('pattern')) return { text: 'Error: ' + name + ' needs a non-empty string pattern', executed: false, ok: false, toolName: name }
       break
     case 'Bash':
-      if (need('command')) return 'Error: Bash needs a non-empty string command'
+      if (need('command')) return { text: 'Error: Bash needs a non-empty string command', executed: false, ok: false, toolName: name }
       if (args.timeout !== undefined && (typeof args.timeout !== 'number' || !Number.isFinite(args.timeout) || args.timeout <= 0)) {
-        return 'Error: timeout must be a positive number of milliseconds'
+        return { text: 'Error: timeout must be a positive number of milliseconds', executed: false, ok: false, toolName: name }
       }
       break
   }
 
   const picked = pickHostToolArgs(name, args)
-  if ('error' in picked) return picked.error
+  if ('error' in picked) return { text: picked.error, executed: false, ok: false, toolName: name }
   const resolved = picked.args
 
   if (typeof resolved.file_path === 'string') {
     resolved.file_path = resolvePath(cwd, resolved.file_path)
   }
+  let searchOutsideWriteRoot = false
   if (name === 'Grep' || name === 'Glob') {
     if (resolved.path === '') delete resolved.path
     else if (typeof resolved.path === 'string') resolved.path = resolvePath(cwd, resolved.path)
     if (resolved.path === undefined && normDir(cwd) !== normDir(deps.sessionCwd)) {
       resolved.path = normDir(cwd)
     }
+    const searchTarget = typeof resolved.path === 'string' ? resolved.path : normDir(cwd)
+    searchOutsideWriteRoot = (await checkReadOutsideRoot(searchTarget, ctx?.writeRoot, deps)).outside
   }
   let checkCommand: string | undefined
   if (name === 'Bash') {
@@ -373,123 +698,225 @@ async function runHost(
 
   if (name === 'Read') {
     const filePath = resolved.file_path as string
+    const spillCheck = isConvSpillPath(filePath, cwd, deps, ctx?.conversationId)
+    if (spillCheck.inside) {
+      return await readSpillInPlugin(filePath, spillCheck.spillDir, resolved, deps)
+    }
     const { outside, realTarget } = await checkReadOutsideRoot(filePath, ctx?.writeRoot, deps)
-    const r = await invokeHostTool(name, resolved, deps, { outsideWriteRoot: outside, conversationId: ctx?.conversationId })
-    if (r.ok) recordRead(filePath, realTarget, ctx)
-    return r.text
+    const r = await invokeHostTool(name, resolved, deps, { outsideWriteRoot: outside, conversationId: ctx?.conversationId, cwd })
+    if (!r.ok) return { text: r.text, executed: !r.denied, ok: false, toolName: name }
+
+    const requestedPartial = resolved.offset !== undefined || resolved.limit !== undefined || resolved.pages !== undefined
+    let mtimeMs: number | undefined
+    let sourceSize: number | undefined
+    let sourceLines: number | undefined
+    if (deps.statFile) {
+      try {
+        const st = await deps.statFile(filePath, { resolve: true })
+        mtimeMs = st.mtimeMs
+        sourceSize = st.size
+      } catch { /* ignore */ }
+    }
+    const hostTruncated = HOST_TRUNCATED_RE.test(r.text)
+      || (!requestedPartial && sourceSize !== undefined && sourceSize > 1000 && r.text.length < sourceSize * 0.9)
+      || (!requestedPartial && sourceSize !== undefined && sourceSize - r.text.length > 512)
+    const pluginTruncated = r.text.length > MAX_TOOL_OUTPUT_CHARS
+    const isFull = !requestedPartial && !hostTruncated && !pluginTruncated
+
+    if ((hostTruncated || pluginTruncated) && !outside && (sourceSize === undefined || sourceSize <= 10_000_000)) {
+      try {
+        const fullSource = await deps.readFile(filePath)
+        sourceLines = fullSource === '' ? 0 : fullSource.split('\n').length
+      } catch { /* ignore */ }
+    }
+
+    recordRead(filePath, realTarget, isFull, mtimeMs, ctx)
+
+    let outText = r.text
+    if (hostTruncated && !pluginTruncated) {
+      const sizeInfo = sourceLines !== undefined
+        ? ` (${sourceLines} lines total)`
+        : sourceSize !== undefined
+          ? ` (${sourceSize} bytes total)`
+          : ''
+      outText += `\n[Read output truncated by host: returned ${r.text.length} chars of ${filePath}${sizeInfo}; the full source file was NOT read — use Read with offset/limit on ${filePath} or search with Grep]`
+    }
+
+    return {
+      text: outText,
+      executed: true,
+      ok: true,
+      toolName: name,
+      readMeta: {
+        filePath,
+        ...(sourceLines !== undefined ? { sourceLines } : {}),
+        ...(sourceSize !== undefined ? { sourceSize } : {}),
+        ...(hostTruncated ? { hostTruncated: true } : {}),
+      },
+    }
   }
 
   if (name === 'Edit') {
     const filePath = resolved.file_path as string
     const checked = await checkWritableTarget(filePath, deps, 'edit', ctx)
-    if ('error' in checked) return checked.error
-    const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId })
-    if (r.ok) recordChange(filePath, true, ctx)
-    return r.text
+    if ('error' in checked) return { text: checked.error, executed: false, ok: false, toolName: name }
+    const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId, cwd })
+    if (r.ok) {
+      recordChange(filePath, true, ctx)
+      await refreshTrackedMtime(filePath, deps, 'edit', ctx)
+    }
+    return { text: r.text, executed: !r.denied, ok: r.ok, toolName: name }
   }
 
   if (name === 'Write') {
     const filePath = resolved.file_path as string
     const checked = await checkWritableTarget(filePath, deps, 'write', ctx)
-    if ('error' in checked) return checked.error
-    const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId })
+    if ('error' in checked) return { text: checked.error, executed: false, ok: false, toolName: name }
+    const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId, cwd })
     if (r.ok) {
       const createdEarlier = Boolean(ctx?.filesCreated?.has(filePath))
       recordChange(filePath, checked.existed && !createdEarlier, ctx)
+      await refreshTrackedMtime(filePath, deps, 'write', ctx)
     }
-    return r.text
+    return { text: r.text, executed: !r.denied, ok: r.ok, toolName: name }
+  }
+
+  if (name === 'Bash') {
+    const root = ctx?.writeRoot ?? cwd
+    const pre = await snapshotWriteRoot(root, deps)
+    const r = await invokeHostTool(name, resolved, deps, {
+      conversationId: ctx?.conversationId,
+      ...(checkCommand !== undefined ? { checkCommand } : {}),
+      cwd,
+    })
+    if (!r.denied) {
+      const post = await snapshotWriteRoot(root, deps)
+      recordSnapshotDiff(pre, post, ctx)
+    }
+    return { text: r.text, executed: !r.denied, ok: r.ok, toolName: name }
   }
 
   const r = await invokeHostTool(name, resolved, deps, {
+    ...(searchOutsideWriteRoot ? { outsideWriteRoot: true } : {}),
     conversationId: ctx?.conversationId,
-    ...(checkCommand !== undefined ? { checkCommand } : {}),
+    cwd,
   })
-  return r.text
+  return { text: r.text, executed: !r.denied, ok: r.ok, toolName: name }
 }
 
-async function run(
+async function runDetailed(
   call: ToolCall,
   cwd: string,
   deps: Deps,
   mode: AgentMode,
   ctx?: ToolRunContext,
-): Promise<string> {
+): Promise<ToolRunDetailedResult> {
   const name = call.function.name
   let args: Record<string, unknown>
   try {
     args = JSON.parse(call.function.arguments)
   } catch {
-    return 'Error: the arguments of ' + name + ' are not valid JSON'
+    return { text: 'Error: the arguments of ' + name + ' are not valid JSON', executed: false, ok: false, toolName: name }
   }
-  if (typeof args !== 'object' || args === null || Array.isArray(args)) return 'Error: the arguments of ' + name + ' must be a JSON object'
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+    return { text: 'Error: the arguments of ' + name + ' must be a JSON object', executed: false, ok: false, toolName: name }
+  }
   if (deps.execHostTool || deps.callHostTool) return await runHost(name, args, cwd, deps, mode, ctx)
 
   if (mode === 'read_only' && !READ_ONLY_PORTABLE_TOOLS.has(name)) {
-    return 'Error: tool ' + name + ' is not allowed in read_only mode'
+    return { text: 'Error: tool ' + name + ' is not allowed in read_only mode', executed: false, ok: false, toolName: name }
   }
   const need = (...fields: string[]) => fields.find(f => typeof args[f] !== 'string')
   const s = (f: string) => args[f] as string
 
   switch (name) {
     case 'read_file': {
-      if (need('path')) return 'Error: read_file needs a string path'
+      if (need('path')) return { text: 'Error: read_file needs a string path', executed: false, ok: false, toolName: name }
       const path = resolvePath(cwd, s('path'))
       try {
         const text = await deps.readFile(path)
         const realTarget = deps.realPath ? await deps.realPath(path) : path
-        recordRead(path, realTarget, ctx)
-        return text
+        let mtimeMs: number | undefined
+        if (deps.statFile) {
+          try { mtimeMs = (await deps.statFile(path, { resolve: true })).mtimeMs } catch { /* ignore */ }
+        }
+        const sourceLines = text === '' ? 0 : text.split('\n').length
+        const isFull = text.length <= MAX_TOOL_OUTPUT_CHARS
+        recordRead(path, realTarget, isFull, mtimeMs, ctx)
+        return { text, executed: true, ok: true, toolName: name, readMeta: { filePath: path, sourceLines } }
       } catch (e) {
-        return 'Error: cannot read ' + path + ': ' + message(e)
+        return { text: 'Error: cannot read ' + path + ': ' + message(e), executed: true, ok: false, toolName: name }
       }
     }
     case 'write_file': {
       const missing = need('path', 'content')
-      if (missing) return 'Error: write_file needs a string ' + missing
+      if (missing) return { text: 'Error: write_file needs a string ' + missing, executed: false, ok: false, toolName: name }
       const path = resolvePath(cwd, s('path'))
       const checked = await checkWritableTarget(path, deps, 'write', ctx)
-      if ('error' in checked) return checked.error
-      try { await deps.writeFile(path, s('content')) } catch (e) { return 'Error: cannot write ' + path + ': ' + message(e) }
+      if ('error' in checked) return { text: checked.error, executed: false, ok: false, toolName: name }
+      try { await deps.writeFile(path, s('content')) } catch (e) { return { text: 'Error: cannot write ' + path + ': ' + message(e), executed: true, ok: false, toolName: name } }
       const createdEarlier = Boolean(ctx?.filesCreated?.has(path))
       recordChange(path, checked.existed && !createdEarlier, ctx)
-      return 'Wrote ' + s('content').length + ' characters to ' + path
+      await refreshTrackedMtime(path, deps, 'write', ctx)
+      return { text: 'Wrote ' + s('content').length + ' characters to ' + path, executed: true, ok: true, toolName: name }
     }
     case 'edit_file': {
       const missing = need('path', 'old_string', 'new_string')
-      if (missing) return 'Error: edit_file needs a string ' + missing
+      if (missing) return { text: 'Error: edit_file needs a string ' + missing, executed: false, ok: false, toolName: name }
       const old = s('old_string')
-      if (!old) return 'Error: old_string must not be empty'
+      if (!old) return { text: 'Error: old_string must not be empty', executed: false, ok: false, toolName: name }
       const path = resolvePath(cwd, s('path'))
       const checked = await checkWritableTarget(path, deps, 'edit', ctx)
-      if ('error' in checked) return checked.error
+      if ('error' in checked) return { text: checked.error, executed: false, ok: false, toolName: name }
       let text: string
-      try { text = await deps.readFile(path) } catch (e) { return 'Error: cannot read ' + path + ': ' + message(e) }
+      try { text = await deps.readFile(path) } catch (e) { return { text: 'Error: cannot read ' + path + ': ' + message(e), executed: true, ok: false, toolName: name } }
       const at = text.indexOf(old)
-      if (at === -1) return 'Error: old_string not found in ' + path
-      if (text.indexOf(old, at + 1) !== -1) return 'Error: old_string occurs more than once in ' + path + '; give more context'
-      try { await deps.writeFile(path, text.slice(0, at) + s('new_string') + text.slice(at + old.length)) } catch (e) { return 'Error: cannot write ' + path + ': ' + message(e) }
+      if (at === -1) return { text: 'Error: old_string not found in ' + path, executed: true, ok: false, toolName: name }
+      if (text.indexOf(old, at + 1) !== -1) return { text: 'Error: old_string occurs more than once in ' + path + '; give more context', executed: true, ok: false, toolName: name }
+      try { await deps.writeFile(path, text.slice(0, at) + s('new_string') + text.slice(at + old.length)) } catch (e) { return { text: 'Error: cannot write ' + path + ': ' + message(e), executed: true, ok: false, toolName: name } }
       recordChange(path, true, ctx)
-      return 'Edited ' + path
+      await refreshTrackedMtime(path, deps, 'edit', ctx)
+      return { text: 'Edited ' + path, executed: true, ok: true, toolName: name }
     }
     case 'shell': {
-      if (need('command')) return 'Error: shell needs a string command'
+      if (need('command')) return { text: 'Error: shell needs a string command', executed: false, ok: false, toolName: name }
       let seconds = SHELL_DEFAULT_TIMEOUT_S
       if (args.timeout_s !== undefined) {
         const t = args.timeout_s
-        if (typeof t !== 'number' || !Number.isFinite(t) || t <= 0) return 'Error: timeout_s must be a positive number of seconds'
+        if (typeof t !== 'number' || !Number.isFinite(t) || t <= 0) return { text: 'Error: timeout_s must be a positive number of seconds', executed: false, ok: false, toolName: name }
         seconds = Math.min(t, SHELL_MAX_TIMEOUT_S)
       }
+      const root = ctx?.writeRoot ?? cwd
+      const pre = await snapshotWriteRoot(root, deps)
       try {
         const r = await deps.exec(s('command'), { cwd, timeoutMs: seconds * 1000 })
-        return 'exit code: ' + r.exitCode + '\nstdout:\n' + r.stdout + '\nstderr:\n' + r.stderr
+        const post = await snapshotWriteRoot(root, deps)
+        recordSnapshotDiff(pre, post, ctx)
+        return { text: 'exit code: ' + r.exitCode + '\nstdout:\n' + r.stdout + '\nstderr:\n' + r.stderr, executed: true, ok: r.exitCode === 0, toolName: name }
       } catch (e) {
-        return 'Error: the shell command failed: ' + message(e)
+        const post = await snapshotWriteRoot(root, deps)
+        recordSnapshotDiff(pre, post, ctx)
+        return { text: 'Error: the shell command failed: ' + message(e), executed: true, ok: false, toolName: name }
       }
     }
     case 'ask_caller':
-      return 'Error: ask_caller is handled by the agent loop, not by runTool'
+      return { text: 'Error: ask_caller is handled by the agent loop, not by runTool', executed: false, ok: false, toolName: name }
     default:
-      return 'Error: unknown tool ' + name
+      return { text: 'Error: unknown tool ' + name, executed: false, ok: false, toolName: name }
+  }
+}
+
+export async function runToolDetailed(
+  call: ToolCall,
+  cwd: string,
+  deps: Deps,
+  mode: AgentMode = 'write',
+  ctx?: ToolRunContext,
+): Promise<ToolRunDetailedResult> {
+  try {
+    return await runDetailed(call, cwd, deps, mode, ctx)
+  } catch (e) {
+    return { text: 'Error: ' + message(e), executed: false, ok: false }
   }
 }
 
@@ -502,9 +929,6 @@ export async function runTool(
   mode: AgentMode = 'write',
   ctx?: ToolRunContext,
 ): Promise<string> {
-  try {
-    return await run(call, cwd, deps, mode, ctx)
-  } catch (e) {
-    return 'Error: ' + message(e)
-  }
+  const res = await runToolDetailed(call, cwd, deps, mode, ctx)
+  return res.text
 }

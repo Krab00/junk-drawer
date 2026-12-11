@@ -5,8 +5,16 @@ import type {
   DoctorReport,
   Settings,
 } from './contract'
-import { effectiveRunner, endpointHost, loadEndpoints, redact } from './endpoints'
+import {
+  effectiveRunner,
+  endpointHost,
+  extractModelContextTokens,
+  loadEndpoints,
+  redact,
+  setDiscoveredContextTokens,
+} from './endpoints'
 import type { PluginContext } from './endpoints'
+import { OPTIONAL_HOST_TOOLS, REQUIRED_HOST_TOOLS_READ_ONLY, REQUIRED_HOST_TOOLS_WRITE } from './tools'
 
 export interface DoctorHostState {
   version: string
@@ -27,7 +35,8 @@ const MAX_SAMPLE_MODELS = 10
 const SNIPPET_CHARS = 200
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
-function parseModelIds(text: string): string[] {
+function parseModelsList(text: string): { ids: string[]; contexts: Map<string, number> } {
+  const contexts = new Map<string, number>()
   try {
     const data = JSON.parse(text) as unknown
     const rawList = Array.isArray(data)
@@ -43,14 +52,22 @@ function parseModelIds(text: string): string[] {
     for (const item of rawList) {
       if (typeof item === 'string' && item !== '') ids.push(item)
       else if (item && typeof item === 'object') {
-        const rec = item as { id?: unknown; name?: unknown }
-        if (typeof rec.id === 'string' && rec.id !== '') ids.push(rec.id)
-        else if (typeof rec.name === 'string' && rec.name !== '') ids.push(rec.name)
+        const rec = item as Record<string, unknown>
+        const id = typeof rec.id === 'string' && rec.id !== ''
+          ? rec.id
+          : typeof rec.name === 'string' && rec.name !== ''
+            ? rec.name
+            : undefined
+        if (id) {
+          ids.push(id)
+          const ctx = extractModelContextTokens(rec)
+          if (ctx !== undefined) contexts.set(id, ctx)
+        }
       }
     }
-    return ids
+    return { ids, contexts }
   } catch {
-    return []
+    return { ids: [], contexts }
   }
 }
 
@@ -89,9 +106,14 @@ export async function runDoctor(
           entry.latency_ms = Math.max(0, now() - t0)
           entry.reachable = res.ok
           if (res.ok) {
-            const ids = parseModelIds(res.text)
+            const { ids, contexts } = parseModelsList(res.text)
             entry.models_count = ids.length
             entry.sample_models = ids.slice(0, MAX_SAMPLE_MODELS)
+            for (const [mId, ctxTok] of contexts) {
+              setDiscoveredContextTokens(ep.baseUrl, mId, ctxTok)
+            }
+            const epCtx = contexts.get(ep.model)
+            if (epCtx !== undefined) entry.context_tokens = epCtx
             if (input.probe_model) {
               const postHeaders: Record<string, string> = { 'content-type': 'application/json', ...headers }
               try {
@@ -129,6 +151,19 @@ export async function runDoctor(
           entry.reachable = false
           entry.error = 'execArgv unavailable'
         } else {
+          if (deps.checkRunnerPermission) {
+            const perm = await deps.checkRunnerPermission(runner, [bin, '--version'], {
+              cwd: deps.sessionCwd,
+              mode: 'read_only',
+              conversationId: 'doctor',
+            })
+            if (!perm.allowed) {
+              entry.reachable = false
+              entry.error = scrub('permission_denied: ' + perm.reason).slice(0, SNIPPET_CHARS)
+              endpointReports.push(entry)
+              continue
+            }
+          }
           const t0 = now()
           try {
             const res = await deps.execArgv([bin, '--version'], { cwd: deps.sessionCwd, timeoutMs: 3000 })
@@ -156,6 +191,11 @@ export async function runDoctor(
     ...('deny' in listed ? { config_error: scrub(listed.deny) } : {}),
     endpoints: endpointReports,
     available_tools: hostState.availableTools,
+    missing_required_tools: {
+      read_only: REQUIRED_HOST_TOOLS_READ_ONLY.filter(t => !hostState.availableTools.includes(t)),
+      write: REQUIRED_HOST_TOOLS_WRITE.filter(t => !hostState.availableTools.includes(t)),
+    },
+    missing_optional_tools: OPTIONAL_HOST_TOOLS.filter(t => !hostState.availableTools.includes(t)),
     permission_sample: hostState.permissionSample,
   }
   return JSON.parse(scrub(JSON.stringify(report))) as DoctorReport

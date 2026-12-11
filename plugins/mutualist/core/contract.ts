@@ -15,6 +15,9 @@ export const MAX_BODY_BYTES = 1_000_000
 export const SHELL_DEFAULT_TIMEOUT_S = 120
 export const SHELL_MAX_TIMEOUT_S = 600
 export const MAX_DESCRIPTION_CHARS = 4096
+export const MAX_ASK_PREVIEW_CHARS = 4000
+export const DEFAULT_CONTEXT_TOKENS = 32_768
+export const DEFAULT_SNAPSHOT_MAX_ENTRIES = 5000
 export const DEFAULT_COMPACT_AT_PCT = 85
 export const DEFAULT_RETENTION_DAYS = 30
 
@@ -24,6 +27,8 @@ export const AGENT_MODES = ['read_only', 'write'] as const
 export type AgentMode = (typeof AGENT_MODES)[number]
 export const REASONING_LEVELS = ['off', 'low', 'medium', 'high'] as const
 export type ReasoningLevel = (typeof REASONING_LEVELS)[number]
+export const REASONING_OFF_MODES = ['chat_template_kwargs', 'reasoning_effort_none', 'map_to_low', 'omit'] as const
+export type ReasoningOffMode = (typeof REASONING_OFF_MODES)[number]
 
 // JSON schema of the Agent tool input, registered by the host.
 export const INPUT_SCHEMA = {
@@ -40,7 +45,7 @@ export const INPUT_SCHEMA = {
     max_output_tokens: { type: 'integer', minimum: 1, description: 'Maximum output tokens per model response' },
     max_steps: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum model requests per call (1..100, default 50)' },
     timeout_s: { type: 'number', minimum: 1, maximum: 600, description: 'Whole-call soft deadline in seconds (1..600); returns incomplete if exceeded before a model request' },
-    verify: { type: 'string', description: 'Shell command executed by the plugin after done via the permission gate (write mode only); returns verify { command, exit_code, output }' },
+    verify: { type: 'string', description: 'Shell command executed by the plugin after done via the permission gate (write mode only); returns verify { command, exit_code, denied?, output }' },
   },
   required: ['prompt'],
 } as const
@@ -79,6 +84,8 @@ export interface Config {
   args?: string[]
   contextTokens?: number
   compactAtPct?: number
+  sendChatTemplateKwargs?: boolean
+  reasoningOffMode?: ReasoningOffMode
 }
 
 export const DEFAULT_ENDPOINT = 'default' // the name of the /config endpoint
@@ -132,6 +139,14 @@ export interface FsDirEntry {
   isLink: boolean
 }
 
+export interface FsStat {
+  kind: 'file' | 'dir' | 'other'
+  size: number
+  mtimeMs: number
+  isLink: boolean
+  realPath?: string
+}
+
 export interface EnvContext {
   os?: string
   date?: string
@@ -145,17 +160,19 @@ export interface Deps {
   readFile(path: string): Promise<string> // absolute path; rejects when missing or unreadable
   writeFile(path: string, text: string): Promise<void> // absolute path; creates missing parent folders
   fileExists?: (path: string) => Promise<boolean>
+  statFile?: (path: string, opts?: { resolve?: boolean }) => Promise<FsStat>
   realPath?: (path: string) => Promise<string | undefined>
   listDir?: (path: string) => Promise<FsDirEntry[]>
   removeFile?: (path: string) => Promise<void>
+  snapshotMaxEntries?: number
   exec(command: string, opts: { cwd: string; timeoutMs: number }): Promise<ExecResult> // bash -c; rejects on timeout
   execArgv?: (argv: string[], opts: { cwd: string; timeoutMs: number }) => Promise<ExecResult>
   callHostTool?: (name: string, input: Record<string, unknown>) => Promise<string>
   execHostTool?: (
     name: string,
     input: Record<string, unknown>,
-    opts?: { outsideWriteRoot?: boolean; conversationId?: string; checkCommand?: string },
-  ) => Promise<{ text: string; ok: boolean }>
+    opts?: { outsideWriteRoot?: boolean; conversationId?: string; checkCommand?: string; cwd?: string },
+  ) => Promise<{ text: string; ok: boolean; denied?: boolean }>
   checkRunnerPermission?: (
     runner: 'opencode' | 'pi',
     argv: string[],
@@ -165,7 +182,7 @@ export interface Deps {
   hostTools?: readonly string[]
   envContext?: EnvContext
   now?: () => number
-  onConversationUpdate?: (info: { id: string; saved: boolean; filesChanged: FileChange[] }) => void
+  onConversationUpdate?: (info: { id: string; saved: boolean; filesChanged: FileChange[]; filesChangedComplete?: boolean }) => void
   newId(): string // a fresh random id that matches ID_PATTERN
   dataDir: string // the plugin's data folder; histories live in <dataDir>/conversations/<id>.json
   sessionCwd: string // default working directory
@@ -199,10 +216,16 @@ export interface ChatRequest {
   messages: Message[]
   tools: ToolSchema[]
   max_tokens?: number
-  reasoning_effort?: Exclude<ReasoningLevel, 'off'>
+  reasoning_effort?: Exclude<ReasoningLevel, 'off'> | 'none'
   chat_template_kwargs?: { enable_thinking: boolean }
   stream?: boolean
   stream_options?: { include_usage: boolean }
+}
+
+export interface FileReadEntry {
+  path: string
+  full: boolean
+  mtimeMs?: number
 }
 
 // History file <dataDir>/conversations/<id>.json
@@ -212,13 +235,15 @@ export interface History {
   cwd: string
   write_root?: string
   mode?: AgentMode
-  files_read?: string[]
+  reasoning?: ReasoningLevel
+  files_read?: Array<string | FileReadEntry>
   files_created?: string[]
   messages: Message[]
   pending_tool_call_id?: string // set while an ask_caller question waits for the caller's answer
   runner?: RunnerKind
   runner_session_id?: string
   last_status?: 'done' | 'needs_input' | 'incomplete'
+  last_incomplete_reason?: 'length' | 'max_steps' | 'timeout' | 'rate_limit' | 'aborted' | 'other'
   last_prompt_tokens?: number
   handoff_summary?: string
   next_output_seq?: number
@@ -258,8 +283,15 @@ export interface EndpointInfo {
 
 export interface VerifyResult {
   command: string
-  exit_code: number
+  exit_code: number | null
+  denied?: boolean
   output: string
+}
+
+export interface CompactionMeta {
+  step1_pruned_bytes?: number
+  step2_handoff?: boolean
+  error?: string
 }
 
 export type ErrorKind =
@@ -286,6 +318,7 @@ export interface StructuredError {
   endpoint?: string
   mutualist_id?: string
   files_changed?: FileChange[]
+  files_changed_complete?: boolean
 }
 
 export interface TurnMeta {
@@ -295,6 +328,7 @@ export interface TurnMeta {
   mode: AgentMode
   mode_changed?: string
   files_changed: FileChange[]
+  files_changed_complete?: boolean
   steps: number
   requests: number
   usage: Usage
@@ -302,6 +336,8 @@ export interface TurnMeta {
   served_by?: string
   retry_after_s?: number
   compacted?: boolean
+  compaction_error?: string
+  compaction?: CompactionMeta
   verify?: VerifyResult
 }
 
@@ -318,6 +354,7 @@ export type ToolOutcome = { result: string } | { deny: string }
 export interface DoctorPermissionVerdict {
   decision: string
   reason?: string
+  sample?: string
 }
 
 export interface DoctorEndpointReport {
@@ -328,6 +365,7 @@ export interface DoctorEndpointReport {
   reachable: boolean
   models_count?: number
   sample_models?: string[]
+  context_tokens?: number
   probe_ok?: boolean
   latency_ms?: number
   error?: string
@@ -341,6 +379,11 @@ export interface DoctorReport {
   config_error?: string
   endpoints: DoctorEndpointReport[]
   available_tools: string[]
+  missing_required_tools: {
+    read_only: string[]
+    write: string[]
+  }
+  missing_optional_tools: string[]
   permission_sample: {
     Read: DoctorPermissionVerdict
     Edit: DoctorPermissionVerdict

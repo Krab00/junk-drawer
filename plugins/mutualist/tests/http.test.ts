@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { backoffMs, requestCompletion } from '../core/http'
+import { backoffMs, extractThinkTags, requestCompletion } from '../core/http'
 import type { ChatRequest, Config } from '../core/contract'
 import { fakeDeps, reply, status } from './fake-deps'
 
@@ -366,4 +366,57 @@ test('AC2 (D9): mid-stream throw after first byte does NOT retry; pre-first-byte
   expect(g.requests).toHaveLength(2)
   expect(g.sleeps).toEqual([1000])
   expect('message' in r2 && r2.message.content).toBe('recovered')
+})
+
+test('AC4 (P1-4): strips <think>...</think>, leading ...</think>, and unclosed <think>... into reasoning_content in JSON and streaming', async () => {
+  expect(extractThinkTags('<think>step 1</think>\n\nWarsaw')).toEqual({ content: 'Warsaw', thinking: 'step 1' })
+  expect(extractThinkTags('implicit thought</think>\nAnswer')).toEqual({ content: 'Answer', thinking: 'implicit thought' })
+  expect(extractThinkTags('<think>cut off before close')).toEqual({ content: '', thinking: 'cut off before close' })
+  expect(extractThinkTags('Prefix <think>cut off')).toEqual({ content: 'Prefix', thinking: 'cut off' })
+  expect(extractThinkTags('plain answer')).toEqual({ content: 'plain answer', thinking: '' })
+
+  // Non-streaming JSON completion
+  const f = fakeDeps()
+  f.replies.push(
+    reply({ content: '<think>secret thought</think>\nFinal answer' }),
+    reply({ content: 'lead thought</think>Clean answer', reasoning_content: 'pre' }),
+    reply({ content: '<think>only thinking</think>' }),
+  )
+  const r1 = await requestCompletion(CFG, BODY, f.deps)
+  expect('message' in r1 && r1.message).toEqual({
+    role: 'assistant',
+    content: 'Final answer',
+    reasoning_content: 'secret thought',
+  })
+  const r2 = await requestCompletion(CFG, BODY, f.deps)
+  expect('message' in r2 && r2.message).toEqual({
+    role: 'assistant',
+    content: 'Clean answer',
+    reasoning_content: 'pre\nlead thought',
+  })
+  const r3 = await requestCompletion(CFG, BODY, f.deps)
+  expect('message' in r3 && r3.message).toEqual({
+    role: 'assistant',
+    content: '',
+    reasoning_content: 'only thinking',
+  })
+
+  // Streaming SSE completion split across tag boundaries
+  const g = fakeDeps()
+  const sse = [
+    'data: {"choices":[{"index":0,"delta":{"content":"<thi"}}]}\n',
+    'data: {"choices":[{"index":0,"delta":{"content":"nk>stream thought</th"}}]}\n',
+    'data: {"choices":[{"index":0,"delta":{"content":"ink>Visible reply"},"finish_reason":"stop"}]}\n',
+    'data: [DONE]\n',
+  ].join('')
+  g.deps.fetchStream = () => ({
+    async *[Symbol.asyncIterator]() { yield sse },
+    result: Promise.resolve({ status: 200, ok: true, headers: {}, text: '' }),
+  })
+  const rs = await requestCompletion(CFG, BODY, g.deps)
+  expect('message' in rs && rs.message).toEqual({
+    role: 'assistant',
+    content: 'Visible reply',
+    reasoning_content: 'stream thought',
+  })
 })

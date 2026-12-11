@@ -3,19 +3,27 @@ name: mutualist
 description: When and how to call mcp__mutualist__Agent (delegate self-contained coding, verification, or review subtasks to a non-Anthropic model or opencode/pi CLI runner) and mcp__mutualist__Doctor (inspect endpoint/tool/permission health). Use when the user asks to delegate work to mutualist or another model, or diagnose mutualist configuration.
 ---
 
-# mutualist
+# mutualist (0.3.0)
 
 `mcp__mutualist__Agent` delegates a subtask to the configured endpoint (`builtin` OpenAI-compatible loop, `opencode`, or
-`pi`). `mcp__mutualist__Doctor` (deferred, read-only) inspects plugin id, version, endpoint reachability, available
-inner tools, and sample permission verdicts without exposing API keys.
+`pi`). `mcp__mutualist__Doctor` (deferred; contacts endpoints and permission-gates `<runner> --version`) inspects plugin
+id, version, endpoint reachability, discovered context windows, missing/available tools, and sample permission verdicts
+without exposing API keys.
 
-On Claude Code, `builtin` runs these exact inner tools via Claude Code's built-in tools:
-- `write` mode: `Read`, `Edit`, `Write`, `Grep`, `Glob`, `Bash`, plus `ask_caller`.
-- `read_only` mode: `Read`, `Grep`, `Glob`, plus `ask_caller` (`Edit`, `Write`, and `Bash` are hidden and refused).
+On Claude Code, `builtin` runs these inner tools via Claude Code's built-in tools:
+- `write` mode: required `Read`, `Edit`, `Write`, `Bash`; optional `Grep`, `Glob` (when enabled); plus `ask_caller`.
+- `read_only` mode: required `Read`; optional `Grep`, `Glob`; plus `ask_caller` (`Edit`, `Write`, and `Bash` are hidden and refused).
+  Headless `--tools` allowlists must include required tools (`--tools Bash,Read,Edit,Write,Grep,Glob,ToolSearch` for write mode).
 
-Only `$.tool.check` verdicts of `allow` execute automatically. `ask` prompts the user via `$.ui.ask` (with `Read` outside
-`write_root` refused automatically unless `allow`). `deny` is refused. External CLI runners (`opencode`, `pi`) do not check
-inner tool calls, so every CLI runner invocation is gated beforehand via `$.tool.check` on a synthetic `Bash` call.
+Permission & containment gates:
+- `$.tool.check` verdicts of `allow` execute automatically; `deny` is refused.
+- On `ask`, `Read`, `Grep`, and `Glob` outside `write_root` are refused without prompting. Spill reads strictly inside
+  `<CLAUDE_PLUGIN_DATA>/outputs/<this_mutualist_id>/` are served in-plugin (`deps.readFile`) without host `Read`.
+- File tools allow conversation caching per exact target (`Allow for this target in this conversation`); `Bash` allows
+  caching ONLY per `${mutualist_id}:Bash:${cwd}:${bareCommand}` (`Allow this exact command for this conversation`) and
+  always executes in a subshell `( ... )`. Previews show full redacted commands/targets up to `4000` chars (fail-closed above).
+- External CLI runners (`opencode`, `pi`) prompt `["Allow once", "Deny"]` only (never cached) and run via
+  `$.process.run(..., { sandbox: true })`.
 
 ## What leaves the machine
 
@@ -24,19 +32,22 @@ inner tool calls, so every CLI runner invocation is gated beforehand via `$.tool
   the configured endpoint (`base_url` or CLI runner).
 - Do not send secrets or files the user did not want to leave the machine. Configured `api_key` values are redacted before
   spilling, truncating, saving histories/transcripts, or returning errors (`api_key` is unused by `opencode` and `pi`).
+  Note: `$.fs.write` sets no `0600`/`0700` file mode on `<CLAUDE_PLUGIN_DATA>` files (rely on host permissions/umask).
 
 ## When & how to call `mcp__mutualist__Agent`
 
-- Pass `mode: "read_only"` for reviews, inspections, or searches: `builtin` exposes `Read`, `Grep`, `Glob`, `ask_caller`;
-  `opencode` runs with `--agent plan`; `pi` restricts to `--tools read,grep,find,ls`. Mode flags follow `ep.args`, and
-  conflicting flags in `ep.args` (`--auto`, `--agent`, `--tools`, `--dangerously-*`) are refused in `read_only` mode.
-  `mode` persists in history; escalating `read_only` to `write` requires explicit `mode: "write"`.
-- Pass `cwd` when working in another directory and `write_root` to confine `Edit`/`Write` (default: `cwd`; `Bash` is
-  gated by permission checks, not `write_root`). Existing files must be read via `Read` before editing.
-- Optional controls: `reasoning` (`"off" | "low" | "medium" | "high"`), `max_output_tokens`, `max_steps` (`1..100`, default
-  `50`), `timeout_s` (`1..600` whole-call soft deadline), `continue` (`true` to resume an `incomplete` conversation without
-  a spurious user turn; `prompt: ""` is accepted), and `verify` (shell command executed after `done` via the permission
-  gate in `write` mode; refused in `read_only`). Pass `model` only to override the endpoint's model.
+- Pass `mode: "read_only"` for reviews, inspections, or searches: `builtin` exposes `Read` (plus optional `Grep`/`Glob`),
+  `ask_caller`; `opencode` passes `--agent plan` and `pi` passes `--tools read,grep,find,ls` after `ep.args` (actual
+  inner restrictions depend on those external CLIs' built-in agent/tool definitions), rejecting conflicting mode flags in
+  `ep.args`. `mode` persists in history; switching `read_only` <-> `write` requires passing `mode` explicitly.
+- Pass `cwd` (must exist as a directory) and `write_root` to confine `Edit`/`Write` (default: `cwd`; `Bash` is gated by
+  permission checks, not `write_root`). Existing files require a read before `Edit`, a full non-truncated read before
+  `Write`, and a matching on-disk `mtimeMs` (stale reads are refused).
+- Optional controls: `reasoning` (`"off" | "low" | "medium" | "high"`, persisted across continuations; strict OpenAI
+  endpoints can set `send_chat_template_kwargs: false` / `reasoning_off_mode`), `max_output_tokens`, `max_steps` (`1..100`,
+  default `50`), `timeout_s` (`1..600` whole-call soft deadline), `continue` (`true` to resume an `incomplete`
+  conversation without a user turn; rejected on `done`), and `verify` (subshell shell check run after `done` with
+  `__MUTUALIST_RC__` exit-code capture in `write` mode; `denied: true, exit_code: null` if refused). Pass `model` only to override.
 
 ## Writing a good brief
 
@@ -45,7 +56,7 @@ The mutualist agent sees **zero context** from this session — include every ne
 2. **Files & paths**: exact files/symbols to read or modify, plus `cwd` and `write_root` if narrower than the repo root.
 3. **Constraints**: `mode`, invariants to preserve, and what not to change.
 4. **Acceptance check**: exact command (`verify` or command to run) and expected result.
-5. **Output format**: summarize what changed, commands + exit codes, and anything unverified.
+5. **Output format**: caller-requested output format/language always takes precedence over mutualist's `write`-mode default report footer (`read_only` omits the fixed footer).
 
 ## Result & limits
 
@@ -58,6 +69,7 @@ The mutualist agent sees **zero context** from this session — include every ne
   "mode": "write | read_only",
   "mode_changed": "<optional, e.g. read_only->write>",
   "files_changed": [{ "path": "<abs path>", "change": "created | modified | deleted" }],
+  "files_changed_complete": true,
   "result": "<final answer or stop reason>",
   "question": "<present when needs_input>",
   "runner": "builtin | opencode | pi",
@@ -69,22 +81,30 @@ The mutualist agent sees **zero context** from this session — include every ne
   "served_by": "<optional header>",
   "retry_after_s": 0,
   "compacted": true,
-  "verify": { "command": "<cmd>", "exit_code": 0, "output": "<trimmed output>" }
+  "compaction": { "step1_pruned_bytes": 0, "step2_handoff": true },
+  "compaction_error": "<optional>",
+  "verify": { "command": "<cmd>", "exit_code": 0, "denied": false, "output": "<trimmed output>" }
 }
 ```
 
-- `endpoint` is a string naming the serving endpoint (`endpoint_info` gives structured host/model/`served_by`). New
-  conversations use the first endpoint that answers and stay pinned to it; post-start CLI runner errors do not fail over.
-- `steps` counts executed inner tool calls excluding `ask_caller`; `requests` counts model/runner requests.
+- `files_changed` combines `Edit`/`Write` tracking with pre/post `write_root` snapshots around `Bash`, CLI runners, and
+  `verify` (`created | modified | deleted`); `files_changed_complete: false` indicates snapshot failure, cap overflow (`> 5000`),
+  or missing `statFile`/`listDir`.
+- `steps` counts executed inner tool calls (excluding `ask_caller` and refused/blocked calls); `requests` counts model/runner requests.
   `timing.tokens_per_s` divides `completion_tokens` by `timing.generation_ms` only (excluding tool execution time).
 - `needs_input`: `ask_caller` paused with `question`. Reply with `mutualist_id` and `prompt` containing the answer.
-- `incomplete`: hit `max_steps`, `timeout_s`, `finish_reason` (`length` / `content_filter` / other), or a `Retry-After`
-  wait exceeding the remaining 3 s inline retry budget. Continue with `{ mutualist_id, continue: true, prompt: "" }` (wait
-  `retry_after_s` seconds first if present; if reasoning exhausted `max_output_tokens`, raise `max_output_tokens` or pass
-  `reasoning: "off"`).
+- `incomplete`: hit `max_steps`, `timeout_s`, `finish_reason` (`length` / `content_filter` / other), empty visible `stop`
+  output after `<think>...</think>` stripping, or a `Retry-After` wait exceeding the remaining 3 s inline retry budget.
+  Continue with `{ mutualist_id, continue: true, prompt: "" }` (wait `retry_after_s` first; `length` continuations automatically
+  nudge continuing from cutoff; raise `max_output_tokens` or adjust `reasoning` if reasoning consumed the response).
 - **Hard & configured limits**:
   - `max_steps`: `1..100` (default `50` requests); `timeout_s`: `1..600`; per-request / CLI timeout: `600 s`; inline retry sleep cap: `3 s` shared per call.
-  - **Spill-to-file (`> 30,000` chars)**: large redacted tool outputs save to `<CLAUDE_PLUGIN_DATA>/outputs/<mutualist_id>/<n>.txt` with path and line count noted so the agent can `Read` slices.
-  - **Context window (`1 MB` body trim & `85%` Handoff-compact)**: when `context_tokens` is configured and `prompt_tokens` hits `compact_at_pct%` (default `85%`), older reasoning/tool outputs spill losslessly first, then `# Handoff` compaction summarizes older turns while keeping `conversations/<id>.transcript.json` verbatim on disk.
+  - **Spill-to-file (`> 30,000` chars)**: large non-`Read` tool outputs save to `<CLAUDE_PLUGIN_DATA>/outputs/<mutualist_id>/<n>.txt`
+    and can be sliced in-plugin with `Read` (`offset`/`limit`); truncated workspace `Read` outputs direct the model to slice
+    the source file or search with `Grep`.
+  - **Context window (`1 MB` body trim & `85%` Handoff-compact)**: uses `context_tokens` (default `32768` fallback / `/models`
+    discovery via `Doctor`; `-1` disables) plus automatic 1x compaction & retry on HTTP `400` context-length errors; Step 1
+    never stubs current-turn tool outputs; `conversations/<id>.transcript.json` stays verbatim on disk.
   - **Retention**: `retention_days` (default `30`, `0` disables) prunes expired conversations and outputs on `session.start`.
-  - **Structured errors (`deny`)**: returned as JSON `{ kind, retryable, endpoint?, mutualist_id?, files_changed?, message }` — report instead of retrying in a loop.
+  - **Structured errors (`deny`)**: JSON `{ kind, retryable, endpoint?, mutualist_id?, files_changed?, files_changed_complete?, message }`
+    (carrying `mutualist_id` whenever a valid input id was given) — report instead of retrying in a loop.
