@@ -105,6 +105,74 @@ def presets_path() -> pathlib.Path:
     return state_dir() / "presets.json"
 
 
+def progress_path() -> pathlib.Path:
+    return state_dir() / "progress.json"
+
+
+def write_progress(step: int, total: int, stage: str, detail: str = "", session: str = "", gpu: str = "", model: str = "") -> None:
+    try:
+        atomic_write_json(
+            progress_path(),
+            {
+                "active": True,
+                "step": step,
+                "total": total,
+                "stage": stage,
+                "detail": detail,
+                "session": session,
+                "gpu": gpu,
+                "model": model,
+                "updated_at": now_iso(),
+            },
+            mode=0o600,
+        )
+    except OSError:
+        pass
+
+
+def clear_progress() -> None:
+    try:
+        if progress_path().exists():
+            progress_path().unlink()
+    except OSError:
+        pass
+
+
+def read_progress() -> Optional[Dict[str, Any]]:
+    data = load_json_file(progress_path(), None)
+    return data if isinstance(data, dict) and data.get("active") else None
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def clean_log_lines(raw: str, max_lines: int = 8) -> List[str]:
+    out: List[str] = []
+    for raw_line in (raw or "").splitlines():
+        # Handle carriage-return progress bars (tqdm) by keeping the last segment
+        if "\r" in raw_line:
+            parts = [p for p in raw_line.split("\r") if p.strip()]
+            raw_line = parts[-1] if parts else ""
+        cleaned = _ANSI_RE.sub("", raw_line).strip()
+        if cleaned:
+            out.append(cleaned)
+    return out[-max_lines:]
+
+
+def tail_remote_log(colab_bin: Optional[str], session_name: str, lines: int = 6) -> List[str]:
+    if not colab_bin:
+        return []
+    r = run_cmd(
+        [colab_bin, "ssh", "-s", session_name, "--", f"tail -n {int(lines) * 3} /tmp/colab-gpu-{shlex.quote(session_name)}.log 2>/dev/null || true"],
+        check=False,
+        timeout=6,
+        env=colab_env(force_file_token=True),
+    )
+    if r.returncode != 0:
+        return []
+    return clean_log_lines(r.stdout, max_lines=lines)
+
+
 def default_mutualist_path() -> pathlib.Path:
     return state_dir() / "mutualist-endpoints.json"
 
@@ -496,38 +564,17 @@ def build_remote_script(
     backend = recipe.get("backend", "vllm")
     packages = list(recipe.get("packages") or [])
     env_file = f"/tmp/colab-gpu-{session_name}.env"
+    runner_file = f"/tmp/colab-gpu-{session_name}-run.sh"
     log_file = f"/tmp/colab-gpu-{session_name}.log"
     pid_file = f"/tmp/colab-gpu-{session_name}.pid"
 
-    lines = [
-        "#!/usr/bin/env bash",
-        "set -euo pipefail",
-        f"umask 077",
-        f"cat > {shlex.quote(env_file)} <<'__COLAB_GPU_ENV__'",
-        f"export PORT={shlex.quote(str(remote_port))}",
-        f"export MODEL={shlex.quote(model)}",
-        f"export SERVED_MODEL={shlex.quote(served_model)}",
-        f"export API_KEY={shlex.quote(api_key)}",
-    ]
-    if hf_token:
-        lines.append(f"export HF_TOKEN={shlex.quote(hf_token)}")
-        lines.append(f"export HUGGING_FACE_HUB_TOKEN={shlex.quote(hf_token)}")
-    if drive_cache:
-        lines.append("export HF_HOME=/content/drive/MyDrive/.cache/huggingface")
-        lines.append("mkdir -p /content/drive/MyDrive/.cache/huggingface")
-    lines += [
-        "__COLAB_GPU_ENV__",
-        f"chmod 600 {shlex.quote(env_file)}",
-        f". {shlex.quote(env_file)}",
-        # Stop any previous server for this session cleanly
-        f"if [ -f {shlex.quote(pid_file)} ]; then kill \"$(cat {shlex.quote(pid_file)})\" 2>/dev/null || true; rm -f {shlex.quote(pid_file)}; fi",
-    ]
-
+    install_block: List[str] = []
     if backend == "vllm":
         pkg_str = " ".join(shlex.quote(p) for p in (packages or ["vllm", "huggingface-hub"]))
-        lines += [
+        install_block = [
             "if ! command -v vllm >/dev/null 2>&1; then",
-            f"  if command -v uv >/dev/null 2>&1; then uv pip install --system --quiet {pkg_str}; else pip install -q {pkg_str}; fi",
+            f"  echo '[stage] Installing {pkg_str} (this takes 1-3 min on a fresh VM)...'",
+            f"  if command -v uv >/dev/null 2>&1; then uv pip install --system {pkg_str}; else pip install {pkg_str}; fi",
             "fi",
         ]
         cmd = [
@@ -547,9 +594,10 @@ def build_remote_script(
         cmd_str = " ".join(x if x == "$API_KEY" else shlex.quote(x) for x in cmd)
     elif backend == "sglang":
         pkg_str = " ".join(shlex.quote(p) for p in (packages or ["sglang[all]", "huggingface-hub"]))
-        lines += [
+        install_block = [
             "if ! python3 -c 'import sglang' >/dev/null 2>&1; then",
-            f"  if command -v uv >/dev/null 2>&1; then uv pip install --system --quiet {pkg_str}; else pip install -q {pkg_str}; fi",
+            f"  echo '[stage] Installing {pkg_str}...'",
+            f"  if command -v uv >/dev/null 2>&1; then uv pip install --system {pkg_str}; else pip install {pkg_str}; fi",
             "fi",
         ]
         cmd = [
@@ -570,8 +618,9 @@ def build_remote_script(
         cmd += extra_args
         cmd_str = " ".join(x if x == "$API_KEY" else shlex.quote(x) for x in cmd)
     elif backend == "llamacpp":
-        lines += [
+        install_block = [
             "if ! command -v llama-server >/dev/null 2>&1; then",
+            "  echo '[stage] Building llama-server with CUDA (first run takes a few min)...'",
             "  if command -v brew >/dev/null 2>&1; then brew install llama.cpp; else",
             "    apt-get update -qq && apt-get install -y -qq cmake build-essential libcurl4-openssl-dev >/dev/null",
             "    git clone --depth 1 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp",
@@ -601,15 +650,45 @@ def build_remote_script(
             raise ValueError("Recipe 'custom' requires --cmd '<command>'.")
         if packages:
             pkg_str = " ".join(shlex.quote(p) for p in packages)
-            lines.append(
-                f"if command -v uv >/dev/null 2>&1; then uv pip install --system --quiet {pkg_str}; else pip install -q {pkg_str}; fi"
-            )
+            install_block = [
+                f"echo '[stage] Installing {pkg_str}...'",
+                f"if command -v uv >/dev/null 2>&1; then uv pip install --system {pkg_str}; else pip install {pkg_str}; fi",
+            ]
         cmd_str = custom_cmd.strip()
     else:
         raise ValueError(f"Unsupported recipe backend: {backend}")
 
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "umask 077",
+        f"cat > {shlex.quote(env_file)} <<'__COLAB_GPU_ENV__'",
+        f"export PORT={shlex.quote(str(remote_port))}",
+        f"export MODEL={shlex.quote(model)}",
+        f"export SERVED_MODEL={shlex.quote(served_model)}",
+        f"export API_KEY={shlex.quote(api_key)}",
+    ]
+    if hf_token:
+        lines.append(f"export HF_TOKEN={shlex.quote(hf_token)}")
+        lines.append(f"export HUGGING_FACE_HUB_TOKEN={shlex.quote(hf_token)}")
+    if drive_cache:
+        lines.append("export HF_HOME=/content/drive/MyDrive/.cache/huggingface")
+        lines.append("mkdir -p /content/drive/MyDrive/.cache/huggingface")
     lines += [
-        f"nohup bash -lc {shlex.quote(f'. {shlex.quote(env_file)} && exec {cmd_str}')} > {shlex.quote(log_file)} 2>&1 < /dev/null &",
+        "__COLAB_GPU_ENV__",
+        f"chmod 600 {shlex.quote(env_file)}",
+        f"if [ -f {shlex.quote(pid_file)} ]; then kill \"$(cat {shlex.quote(pid_file)})\" 2>/dev/null || true; rm -f {shlex.quote(pid_file)}; fi",
+        f"cat > {shlex.quote(runner_file)} <<'__COLAB_GPU_RUNNER__'",
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        f". {shlex.quote(env_file)}",
+        f"echo '[stage] GPU check:' && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || true",
+        *install_block,
+        f"echo '[stage] Starting {backend} for {model} on port {remote_port}...'",
+        f"exec {cmd_str}",
+        "__COLAB_GPU_RUNNER__",
+        f"chmod 700 {shlex.quote(runner_file)}",
+        f"nohup {shlex.quote(runner_file)} > {shlex.quote(log_file)} 2>&1 < /dev/null &",
         f"echo $! > {shlex.quote(pid_file)}",
         f"echo STARTED_PID=$(cat {shlex.quote(pid_file)})",
     ]
@@ -800,58 +879,71 @@ def deploy_up(
     if not ssh_bin:
         raise RuntimeError("`ssh` binary not found in PATH.")
 
-    # 1. Provision Colab runtime (large GPUs like H100/G4/A100 already come in a single high-RAM
-    # shape and return HTTP 400 if --high-mem is passed; retry automatically without --high-mem).
-    new_argv = [colab_bin, "new", "-s", resolved_session]
-    if resolved_tpu:
-        new_argv += ["--tpu", resolved_tpu]
-    elif resolved_gpu:
-        new_argv += ["--gpu", resolved_gpu]
-    if resolved_high_mem:
-        new_argv.append("--high-mem")
-    r_new = run_cmd(new_argv, check=False, timeout=90, env=colab_env(force_file_token=True))
-    if r_new.returncode != 0 and resolved_high_mem and resolved_gpu in ("H100", "G4", "A100"):
-        retry_argv = [a for a in new_argv if a != "--high-mem"]
-        r_retry = run_cmd(retry_argv, check=False, timeout=90, env=colab_env(force_file_token=True))
-        if r_retry.returncode == 0:
-            r_new = r_retry
-            resolved_high_mem = False
-        else:
-            r_new = r_retry
-    if r_new.returncode != 0:
-        raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout)
-        if "authorization code" in raw_err.lower() or "visit this url" in raw_err.lower() or "eof when reading a line" in raw_err.lower():
-            raise RuntimeError("Not logged in to Google Colab yet — open [4:auth] and press [l] to login.")
-        raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {raw_err}")
+    total_steps = 4 if not resolved_drive else 5
+    step_i = 1
+    try:
+        # 1. Provision Colab runtime (large GPUs like H100/G4/A100 already come in a single high-RAM
+        # shape and return HTTP 400 if --high-mem is passed; retry automatically without --high-mem).
+        write_progress(step_i, total_steps, f"Provisioning {resolved_gpu or resolved_tpu} VM on Google Colab…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model)
+        new_argv = [colab_bin, "new", "-s", resolved_session]
+        if resolved_tpu:
+            new_argv += ["--tpu", resolved_tpu]
+        elif resolved_gpu:
+            new_argv += ["--gpu", resolved_gpu]
+        if resolved_high_mem:
+            new_argv.append("--high-mem")
+        r_new = run_cmd(new_argv, check=False, timeout=90, env=colab_env(force_file_token=True))
+        if r_new.returncode != 0 and resolved_high_mem and resolved_gpu in ("H100", "G4", "A100"):
+            retry_argv = [a for a in new_argv if a != "--high-mem"]
+            r_retry = run_cmd(retry_argv, check=False, timeout=90, env=colab_env(force_file_token=True))
+            if r_retry.returncode == 0:
+                r_new = r_retry
+                resolved_high_mem = False
+            else:
+                r_new = r_retry
+        if r_new.returncode != 0:
+            raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout)
+            if "authorization code" in raw_err.lower() or "visit this url" in raw_err.lower() or "eof when reading a line" in raw_err.lower():
+                raise RuntimeError("Not logged in to Google Colab yet — open [4:auth] and press [l] to login.")
+            raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {raw_err}")
 
-    # 2. Optional Google Drive mount
-    if resolved_drive:
-        r_drv = run_cmd([colab_bin, "drivemount", "-s", resolved_session], check=False, timeout=60, env=colab_env(force_file_token=True))
-        if r_drv.returncode != 0:
-            sys.stderr.write(f"warning: colab drivemount failed: {(r_drv.stderr or r_drv.stdout).strip()}\n")
+        # 2. Optional Google Drive mount
+        if resolved_drive:
+            step_i += 1
+            write_progress(step_i, total_steps, "Mounting Google Drive HF cache…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model)
+            r_drv = run_cmd([colab_bin, "drivemount", "-s", resolved_session], check=False, timeout=60, env=colab_env(force_file_token=True))
+            if r_drv.returncode != 0:
+                sys.stderr.write(f"warning: colab drivemount failed: {(r_drv.stderr or r_drv.stdout).strip()}\n")
 
-    # 3. Bootstrap & start model server remotely
-    r_boot = run_cmd([colab_bin, "ssh", "-s", resolved_session, "--", "bash", "-s"], input_text=remote_script, check=False, timeout=180, env=colab_env(force_file_token=True))
-    if r_boot.returncode != 0:
-        raise RuntimeError(f"Remote launch failed ({r_boot.returncode}): {(r_boot.stderr or r_boot.stdout).strip()}")
+        # 3. Bootstrap & start detached model installer/server remotely (returns immediately!)
+        step_i += 1
+        write_progress(step_i, total_steps, f"Launching {recipe.get('backend', 'vllm')} bootstrap on VM…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model)
+        r_boot = run_cmd([colab_bin, "ssh", "-s", resolved_session, "--", "bash", "-s"], input_text=remote_script, check=False, timeout=60, env=colab_env(force_file_token=True))
+        if r_boot.returncode != 0:
+            raise RuntimeError(f"Remote launch failed ({r_boot.returncode}): {strip_keyring_warnings(r_boot.stderr or r_boot.stdout)}")
 
-    # 4. Establish local SSH tunnel
-    tunnel_pid = start_ssh_tunnel(colab_bin, ssh_bin, resolved_session, resolved_lport, resolved_rport)
+        # 4. Establish local SSH tunnel
+        step_i += 1
+        write_progress(step_i, total_steps, f"Opening private SSH tunnel on 127.0.0.1:{resolved_lport}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model)
+        tunnel_pid = start_ssh_tunnel(colab_bin, ssh_bin, resolved_session, resolved_lport, resolved_rport)
 
-    # 5. Wait for healthcheck (if requested)
-    ready = False
-    last_probe = "not probed"
-    if wait_ready:
-        deadline = time.monotonic() + max(1, timeout_s)
-        while time.monotonic() < deadline:
-            if not pid_alive(tunnel_pid):
-                raise RuntimeError(f"SSH tunnel exited prematurely. Check {logs_dir() / (resolved_session + '-tunnel.log')}")
-            ok, msg = probe_http_health(resolved_lport, health_path, resolved_key, timeout_s=2.0)
-            last_probe = msg
-            if ok:
-                ready = True
-                break
-            time.sleep(2.0)
+        # 5. Wait for healthcheck (if requested)
+        ready = False
+        last_probe = "starting (installing/loading model)"
+        if wait_ready:
+            write_progress(total_steps, total_steps, f"Waiting for {resolved_model} to load & answer {health_path}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model)
+            deadline = time.monotonic() + max(1, timeout_s)
+            while time.monotonic() < deadline:
+                if not pid_alive(tunnel_pid):
+                    raise RuntimeError(f"SSH tunnel exited prematurely. Check {logs_dir() / (resolved_session + '-tunnel.log')}")
+                ok, msg = probe_http_health(resolved_lport, health_path, resolved_key, timeout_s=2.0)
+                last_probe = msg
+                if ok:
+                    ready = True
+                    break
+                time.sleep(2.0)
+    finally:
+        clear_progress()
 
     # 6. Persist history, active state, and mutualist endpoints
     hist = append_history({
@@ -1057,6 +1149,34 @@ def print_connection_summary(rec: Dict[str, Any], reveal: bool = True) -> None:
         print(f"Mutualist endpoints_file: {rec['mutualist_files'][-1]}")
 
 
+def cmd_progress(args: argparse.Namespace) -> int:
+    """Fast lightweight poll returning bootstrap progress + active status + remote log tail."""
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    st = collect_status(args.session, local_only=True)
+    log_lines: Dict[str, List[str]] = {}
+    for row in st["active"]:
+        if args.logs or not row.get("http_ready"):
+            log_lines[row["session"]] = tail_remote_log(colab_bin, row["session"], lines=args.lines)
+    payload = {
+        "progress": read_progress(),
+        "active": st["active"],
+        "logs": log_lines,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        pr = payload["progress"]
+        if pr:
+            print(f"[{pr.get('step')}/{pr.get('total')}] {pr.get('stage')}")
+        for row in st["active"]:
+            state_lbl = "READY" if row["http_ready"] else "STARTING"
+            print(f"{row['session']} [{row['gpu']}] {state_lbl} · {row['url']}")
+            for ln in log_lines.get(row["session"], []):
+                print(f"  | {ln}")
+    return 0
+
+
 def cmd_snapshot(args: argparse.Namespace) -> int:
     """Single-call JSON snapshot for UI panels (avoids spawning 7 subprocesses)."""
     cfg = load_config()
@@ -1064,6 +1184,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     masked_cfg["api_key"] = mask_secret(str(cfg.get("api_key", "")))
     masked_cfg["hf_token"] = mask_secret(str(cfg.get("hf_token", "")))
     payload = {
+        "progress": read_progress(),
         "active": collect_status(local_only=True)["active"],
         "history": list(reversed(read_history()[-20:])),
         "presets": load_presets(),
@@ -2013,6 +2134,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_install)
+
+    sp = sub.add_parser("progress", help="Lightweight progress poll (bootstrap stage + active health + server log tail)")
+    sp.add_argument("session", nargs="?", default=None)
+    sp.add_argument("-n", "--lines", type=int, default=6)
+    sp.add_argument("--logs", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_progress)
 
     sp = sub.add_parser("snapshot", help="Single-call JSON snapshot for Claude Code / TUI panels")
     sp.add_argument("--json", action="store_true")

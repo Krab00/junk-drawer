@@ -104,15 +104,42 @@ export type DeployDraft = {
   driveCache: boolean
 }
 
+export type ProgressInfo = {
+  active: boolean
+  step: number
+  total: number
+  stage: string
+  detail?: string
+  session?: string
+  gpu?: string
+  model?: string
+  updated_at?: string
+}
+
+export const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const
+
+export function progressBar(step: number, total: number, width = 12): string {
+  const safeTotal = Math.max(1, total)
+  const clamped = Math.max(0, Math.min(step, safeTotal))
+  const filled = Math.round((clamped / safeTotal) * width)
+  return `${'█'.repeat(filled)}${'░'.repeat(Math.max(0, width - filled))}`
+}
+
 export type PaneState = {
   tab: Tab
   busy: boolean
+  deploying: boolean
+  deployStartedAt: number
+  spinTick: number
   note: string
   focused?: string
   revealKey: boolean
+  showLogs: boolean
   showEditFields: boolean
   oauthUrl: string
   oauthCode: string
+  progress: ProgressInfo | null
+  remoteLogs: Record<string, string[]>
   deployFocus: 'recipes' | 'gpus'
   selRecipe: number
   selGpu: number
@@ -146,12 +173,18 @@ export function initialState(): PaneState {
   return {
     tab: 'deploy',
     busy: false,
+    deploying: false,
+    deployStartedAt: 0,
+    spinTick: 0,
     note: '',
     focused: undefined,
     revealKey: false,
+    showLogs: false,
     showEditFields: false,
     oauthUrl: '',
     oauthCode: '',
+    progress: null,
+    remoteLogs: {},
     deployFocus: 'recipes',
     selRecipe: 0,
     selGpu: 0,

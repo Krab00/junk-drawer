@@ -19,6 +19,7 @@ import {
   type HistoryEntry,
   type PaneState,
   type PresetEntry,
+  type ProgressInfo,
   type RecipeInfo,
   type Tab,
 } from './state'
@@ -28,6 +29,7 @@ import { colabView, type Els } from './views'
 type $ = any
 
 type SnapshotPayload = {
+  progress?: ProgressInfo | null
   active?: ActiveSession[]
   history?: HistoryEntry[]
   presets?: Record<string, Partial<PresetEntry>>
@@ -37,8 +39,16 @@ type SnapshotPayload = {
   mutualist_path?: string
 }
 
+type ProgressPayload = {
+  progress?: ProgressInfo | null
+  active?: ActiveSession[]
+  logs?: Record<string, string[]>
+}
+
 const S: PaneState = initialState()
 let isOpen = false
+let pollTimer: { cancel(): void } | null = null
+let pollInFlight = false
 
 const reason = (err: unknown) => (err as Error)?.message ?? String(err)
 
@@ -60,6 +70,57 @@ async function runCli($: $, args: string[], timeoutMs = 15_000) {
   return $.process.run(['python3', cliScript($), ...args], { timeoutMs })
 }
 
+function needsPolling(): boolean {
+  if (!isOpen) return false
+  return S.deploying || Boolean(S.progress) || S.active.some(a => !a.http_ready) || S.showLogs
+}
+
+function stopPoll() {
+  pollTimer?.cancel()
+  pollTimer = null
+}
+
+function syncPoll($: $) {
+  if (needsPolling()) {
+    if (!pollTimer) pollTimer = $.clock.every(2_500, () => void pollProgress($))
+  } else {
+    stopPoll()
+  }
+}
+
+async function pollProgress($: $): Promise<void> {
+  if (!isOpen) {
+    stopPoll()
+    return
+  }
+  S.spinTick = (S.spinTick + 1) % 10
+  void redraw($)
+  if (pollInFlight) return
+  pollInFlight = true
+  try {
+    const args = ['progress', '--json', ...(S.showLogs ? ['--logs', '-n', '10'] : ['-n', '6'])]
+    const r = await runCli($, args, 10_000).catch(() => undefined)
+    if (r?.exitCode === 0) {
+      const p = safeJsonParse<ProgressPayload>(r.stdout)
+      if (p) {
+        S.progress = p.progress ?? null
+        if (Array.isArray(p.active)) {
+          // Preserve revealed plaintext key for existing sessions
+          const prevKeys = new Map(S.active.map(a => [a.session, a.api_key_plain]))
+          S.active = p.active.map(a => ({ ...a, api_key_plain: prevKeys.get(a.session) }))
+        }
+        if (p.logs && typeof p.logs === 'object') {
+          S.remoteLogs = { ...S.remoteLogs, ...p.logs }
+        }
+      }
+    }
+  } finally {
+    pollInFlight = false
+    syncPoll($)
+    void redraw($)
+  }
+}
+
 async function refreshAll($: $): Promise<void> {
   S.busy = true
   void redraw($)
@@ -78,6 +139,7 @@ async function refreshAll($: $): Promise<void> {
       if (!S.note) S.note = `✗ ${msg}`
       return
     }
+    S.progress = snap.progress ?? null
     if (Array.isArray(snap.active)) S.active = snap.active
     if (Array.isArray(snap.history)) S.history = snap.history
     if (snap.presets && typeof snap.presets === 'object') {
@@ -107,6 +169,7 @@ async function refreshAll($: $): Promise<void> {
     S.note = `✗ ${msg}`
   } finally {
     S.busy = false
+    syncPoll($)
     void redraw($)
   }
 }
@@ -114,6 +177,7 @@ async function refreshAll($: $): Promise<void> {
 async function togglePane($: $, initialTab?: Tab): Promise<void> {
   if (isOpen && !initialTab) {
     isOpen = false
+    stopPoll()
     await $.ui.close({ id: PANE_ID })
     return
   }
@@ -127,24 +191,32 @@ async function togglePane($: $, initialTab?: Tab): Promise<void> {
 
 async function doDeploy($: $): Promise<void> {
   S.busy = true
+  S.deploying = true
+  S.deployStartedAt = Date.now()
+  S.progress = { active: true, step: 1, total: 4, stage: `Provisioning ${S.draft.gpu} VM on Google Colab…` }
   S.note = `deploying ${S.draft.model} on ${S.draft.gpu}…`
+  syncPoll($)
   void redraw($)
   try {
     const argv = ['python3', ...buildDeployArgv(cliScript($), S.draft)]
-    const r = await $.process.run(argv, { timeoutMs: 90_000 })
+    const r = await $.process.run(argv, { timeoutMs: 120_000 })
     if (r.exitCode !== 0) {
       S.note = `✗ ${cliError(r, 'deploy failed')}`
     } else {
       const d = safeJsonParse<{ session?: string; url?: string }>(r.stdout)
-      S.note = `✓ deployed ${d?.session ?? S.draft.recipe} -> ${d?.url ?? '127.0.0.1'}`
+      S.note = `✓ VM & tunnel up (${d?.session ?? S.draft.recipe}) — streaming model startup logs below…`
       S.tab = 'active'
     }
   } catch (err) {
     S.note = `✗ ${reason(err)}`
   } finally {
+    S.deploying = false
+    S.deployStartedAt = 0
+    S.progress = null
     S.busy = false
   }
   await refreshAll($)
+  if (S.active.some(a => !a.http_ready)) void pollProgress($)
 }
 
 async function doStop($: $, session?: string, all = false): Promise<void> {
@@ -380,6 +452,7 @@ export const register: Register = (on, _options) => {
 
   on('ui.close', { id: PANE_ID }, async (_$, e, next) => {
     isOpen = false
+    stopPoll()
     S.focused = undefined
     return next(e)
   })
@@ -430,6 +503,12 @@ export const register: Register = (on, _options) => {
       stopOne: s => void doStop($, s, false),
       stopAll: () => void doStop($, undefined, true),
       toggleReveal: () => void doRevealToggle($),
+      toggleLogs: () => {
+        S.showLogs = !S.showLogs
+        syncPoll($)
+        if (S.showLogs) void pollProgress($)
+        else void redraw($)
+      },
       syncMutualist: () => void doSyncMutualist($),
       moveSel: delta => {
         if (S.tab === 'deploy') {

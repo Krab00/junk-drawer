@@ -293,6 +293,7 @@ function renderActive() {
         <div class="mono" style="margin-top:8px;">URL     : ${esc(s.url)}
 Model   : ${esc(s.model)}
 API Key : ${esc(s.api_key_masked)}</div>
+        ${(STATE.remote_logs && STATE.remote_logs[s.session] && STATE.remote_logs[s.session].length) ? `<div class="mono" style="margin-top:8px;border-color:var(--warn);"><b>Live Server Progress:</b>\n${esc(STATE.remote_logs[s.session].join("\n"))}</div>` : ""}
         <div class="row">
           <button onclick="copyField('${esc(s.session)}','url')">Copy URL</button>
           <button onclick="copyField('${esc(s.session)}','model')">Copy Model</button>
@@ -471,6 +472,18 @@ document.getElementById("btn-rotate-key").onclick = async () => {
 const startTab = (location.hash || "").replace("#", "") || INITIAL_TAB;
 setTab(["deploy","active","history","auth"].includes(startTab) ? startTab : "deploy");
 refresh(true).catch(e => toast("Load error: " + e.message));
+setInterval(async () => {
+  if (!STATE) return;
+  const starting = (STATE.active || []).some(a => !a.http_ready);
+  if (!starting && !STATE.progress) return;
+  try {
+    const p = await api("/api/progress");
+    STATE.progress = p.progress;
+    STATE.active = p.active || STATE.active;
+    STATE.remote_logs = p.logs || {};
+    renderActive();
+  } catch (_e) {}
+}, 3000);
 </script>
 </body>
 </html>
@@ -554,6 +567,16 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                     "mutualist_path": str(m_path),
                     "mutualist_json": {"endpoints": redacted_eps},
                 })
+                return
+            if path == "/api/progress":
+                cfg = CLI.load_config()
+                cb = CLI.resolve_colab_bin(cfg)
+                st = CLI.collect_status(local_only=True)
+                logs = {}
+                for row in st["active"]:
+                    if not row.get("http_ready"):
+                        logs[row["session"]] = CLI.tail_remote_log(cb, row["session"], lines=8)
+                self._send_json(200, {"progress": CLI.read_progress(), "active": st["active"], "logs": logs})
                 return
             if path == "/api/usage":
                 cfg = CLI.load_config()

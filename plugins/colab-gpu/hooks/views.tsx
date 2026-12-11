@@ -1,7 +1,7 @@
 // Pure list-driven TSX views for the colab-gpu Claude Code pane ($-free).
 // Every row uses flexDirection="row", explicit unique hotkeys, click support, and Tab/focus highlighting.
 import type { ElementTable, RenderInput } from 'claude-code'
-import { GPU_SPECS, TABS, fit, pad, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
+import { GPU_SPECS, SPINNER, TABS, fit, pad, progressBar, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
 
 export type Els = Pick<ElementTable<'terminal'>, 'Box' | 'Text' | 'Button' | 'Input'>
 
@@ -22,6 +22,7 @@ export type PaneActs = {
   stopOne(session: string): void
   stopAll(): void
   toggleReveal(): void
+  toggleLogs(): void
   syncMutualist(): void
   moveSel(delta: number): void
   toggleHistoryFocus(): void
@@ -80,13 +81,18 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
     </Box>
   )
 
+  const spin = SPINNER[S.spinTick % SPINNER.length]!
+  const elapsedSec = S.deployStartedAt > 0 ? Math.max(0, Math.floor((Date.now() - S.deployStartedAt) / 1000)) : 0
+  const hasStarting = S.active.some(a => !a.http_ready)
+
   const header = (
     <Box flexDirection="row">
       <Box flexGrow={1} flexShrink={1} overflow="hidden">
         <Text wrap="truncate-end">
           <Text bold color={P.accent}>colab-gpu</Text>
           <Text color={P.secondary}>{` · ${S.active.length} active`}</Text>
-          {S.busy ? <Text color={P.warn}>{' · working…'}</Text> : null}
+          {S.deploying || S.busy ? <Text color={P.warn}>{` · ${spin} ${S.deploying ? `deploying (${elapsedSec}s)` : 'working…'}`}</Text> : null}
+          {!S.deploying && !S.busy && hasStarting ? <Text color={P.warn}>{` · ${spin} loading model…`}</Text> : null}
         </Text>
       </Box>
       <Box flexShrink={0} flexDirection="row" columnGap={2} marginLeft={2}>
@@ -95,6 +101,16 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
       </Box>
     </Box>
   )
+
+  const progressBanner = S.deploying || S.progress ? (
+    <Box key="cg-progress" flexDirection="column" borderStyle="single" borderColor={P.warn} paddingX={1} marginTop={1}>
+      <Text bold color={P.warn} wrap="wrap">
+        {S.progress
+          ? `${spin} [${S.progress.step}/${S.progress.total}] ${progressBar(S.progress.step, S.progress.total)}  ${S.progress.stage}${elapsedSec ? ` (${elapsedSec}s)` : ''}`
+          : `${spin} ${progressBar(1, 4)}  Provisioning ${S.draft.gpu} & launching ${S.draft.model}… (${elapsedSec}s)`}
+      </Text>
+    </Box>
+  ) : null
 
   let body: JSX.Element
   let keys: string[] = ['1-4 tabs', 'tab/click select', 'r refresh', 'q close']
@@ -189,8 +205,10 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
       </Box>
     )
   } else if (S.tab === 'active') {
-    keys = ['1-4 tabs', 'j/k select', 'v reveal key', 'm sync mutualist', 'x stop', 'a stop all', 'q close']
+    keys = ['1-4 tabs', 'j/k select', 'l logs', 'v reveal key', 'm sync mutualist', 'x stop', 'a stop all', 'q close']
     const sel = S.active[S.selActive]
+    const selLogs = sel ? (S.remoteLogs[sel.session] ?? []) : []
+    const showLogBox = Boolean(sel && (!sel.http_ready || S.showLogs))
     body = (
       <Box key="body-active" flexDirection="column" rowGap={1}>
         {hidden('cg-down', 'j', () => act.moveSel(1))}
@@ -202,6 +220,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
             {S.active.map((a, idx) => {
               const btnKey = `act-btn:${a.session}`
               const on = S.focused === btnKey || idx === S.selActive
+              const badge = a.http_ready ? 'READY' : `${spin} STARTING (${a.http_status})`
               return (
                 <Box key={`act-${a.session}`} flexDirection="column" backgroundColor={on ? P.bg : undefined}>
                   <Box flexDirection="row" height={1} overflow="hidden">
@@ -212,7 +231,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
                       <Button
                         key={btnKey}
                         plain
-                        label={`${a.session} [${a.gpu}] · ${a.http_ready ? 'READY' : a.http_status}`}
+                        label={`${a.session} [${a.gpu}] · ${badge}`}
                         onPress={() => act.selectActive(idx)}
                       />
                     </Box>
@@ -225,7 +244,22 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
                 </Box>
               )
             })}
+            {showLogBox ? (
+              <Box key="cg-log-box" flexDirection="column" borderStyle="single" borderColor={sel?.http_ready ? P.dim : P.warn} paddingX={1}>
+                <Text bold color={sel?.http_ready ? P.secondary : P.warn}>
+                  {sel?.http_ready ? `Server Log · ${sel.session}` : `${spin} Live Server Progress · ${sel?.session} (auto-refreshing)`}
+                </Text>
+                {selLogs.length === 0 ? (
+                  <Text dimColor>  waiting for first log lines from VM…</Text>
+                ) : (
+                  selLogs.map((ln, idx) => (
+                    <Text key={`log-${idx}`} color={P.secondary} wrap="wrap">{`  ${ln}`}</Text>
+                  ))
+                )}
+              </Box>
+            ) : null}
             <Box flexDirection="row" columnGap={2}>
+              <Button key="cg-logs" plain hotkey="l" label={S.showLogs ? '[l] hide logs' : '[l] logs'} onPress={act.toggleLogs} />
               <Button key="cg-reveal" plain hotkey="v" label={S.revealKey ? '[v] hide key' : '[v] reveal key'} onPress={act.toggleReveal} />
               <Button key="cg-sync" plain hotkey="m" label="[m] sync mutualist" onPress={act.syncMutualist} />
               {sel ? <Button key="cg-stop1" plain hotkey="x" label={`[x] stop ${sel.session}`} onPress={() => act.stopOne(sel.session)} /> : null}
@@ -414,6 +448,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
       {header}
       {tabBar}
       {rule('rule-top')}
+      {progressBanner}
       <Box flexDirection="column" flexGrow={1}>
         {body}
       </Box>

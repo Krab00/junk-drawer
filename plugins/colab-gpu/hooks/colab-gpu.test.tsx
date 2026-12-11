@@ -12,6 +12,7 @@ import {
   parseHistoryJson,
   parsePresetsJson,
   parseStatusJson,
+  progressBar,
 } from './state'
 
 const composer = { origin: { kind: 'composer' as const }, presentation: { isFullscreen: false, columns: 120 } }
@@ -54,6 +55,7 @@ test('state helpers: recipe selection, argv builder, masking, JSON parsing', () 
 
   expect(maskSecret('')).toBe('(unset)')
   expect(maskSecret('sk-colab-1234567890abcdef')).toBe('sk-colab-...cdef')
+  expect(progressBar(2, 4, 8)).toBe('████░░░░')
 
   expect(parseStatusJson('{"active":[{"session":"q","recipe":"qwen4-fp8","model":"Qwen/Qwen4-35B-A3B-FP8","gpu":"G4","url":"http://127.0.0.1:8000/v1","api_key_masked":"sk-colab-...1111","tunnel_alive":true,"http_ready":true,"http_status":"HTTP 200"}]}')).toHaveLength(1)
   expect(parseHistoryJson('{"history":[{"id":2,"ts":"2026-12-10T00:00:00Z","session":"q","recipe":"qwen4-fp8","model":"Qwen/Qwen4-35B-A3B-FP8","gpu":"G4","local_port":8000,"status":"ready"}]}')[0]?.id).toBe(2)
@@ -106,6 +108,13 @@ function stubCli(on: On) {
         recipes: FALLBACK_RECIPES,
         config: { default_gpu: 'G4', default_recipe: 'qwen4-fp8', default_port: 8000, api_key_mode: 'fixed', api_key: 'sk-colab-...beef', hf_token: '(unset)', drive_cache: false, mutualist_endpoints_file: '' },
         mutualist_path: '/tmp/mutualist-endpoints.json',
+      }))
+    }
+    if (sub === 'progress') {
+      return ok(JSON.stringify({
+        progress: null,
+        active: activeNow,
+        logs: deployed ? { 'qwen4-fp8-g4': ['[stage] GPU check: RTX PRO 6000', 'Fetching 12 files: 50%'] } : {},
       }))
     }
     if (sub === 'status') {
