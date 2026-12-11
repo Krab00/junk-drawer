@@ -1,0 +1,20 @@
+{
+  "name": "vllm",
+  "title": "Generic vLLM (OpenAI API)",
+  "description": "Serve any Hugging Face LLM or VLM via vLLM with an OpenAI-compatible /v1 API and bearer API key.",
+  "backend": "vllm",
+  "default_model": "Qwen/Qwen3-32B",
+  "recommended_gpus": ["G4", "A100", "H100", "L4"],
+  "default_gpu": "G4",
+  "default_high_mem": true,
+  "remote_port": 8000,
+  "api_path": "/v1",
+  "health_path": "/v1/models",
+  "min_vram_gb": 22,
+  "packages": ["vllm", "huggingface-hub"],
+  "extra_args": [
+    "--trust-remote-code",
+    "--enable-prefix-caching"
+  ],
+  "notes": "Pass model-specific parsers via --extra-arg (e.g. --enable-auto-tool-choice --tool-call-parser hermes)."
+}

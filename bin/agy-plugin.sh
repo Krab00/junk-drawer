@@ -18,7 +18,7 @@ Build and install native Antigravity CLI (agy) plugin packages for junkd and jun
 Options:
   --out <dir>                       Write packages into <dir> instead of
                                     ${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}
-  --plugin <junkd|junk-drawer|all>  Select package(s) to build or remove (default: all)
+  --plugin <junkd|junk-drawer|colab-gpu|all>  Select package(s) to build or remove (default: all)
   --validate                        Run `agy plugin validate --strict` on built package(s)
   --uninstall, --clean              Remove selected package(s) from target directory
   -h, --help                        Show this help
@@ -58,7 +58,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --plugin)
-            [ $# -ge 2 ] || die "--plugin requires junkd, junk-drawer, or all"
+            [ $# -ge 2 ] || die "--plugin requires junkd, junk-drawer, colab-gpu, or all"
             PLUGIN_SEL="$2"
             shift 2
             ;;
@@ -81,8 +81,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$PLUGIN_SEL" in
-    junkd|junk-drawer|all) ;;
-    *) die "invalid --plugin '$PLUGIN_SEL' (expected junkd, junk-drawer, or all)" ;;
+    junkd|junk-drawer|colab-gpu|all) ;;
+    *) die "invalid --plugin '$PLUGIN_SEL' (expected junkd, junk-drawer, colab-gpu, or all)" ;;
 esac
 
 [ -n "$OUT_DIR" ] || die "target directory must not be empty"
@@ -93,7 +93,7 @@ done
 [ "$OUT_DIR" != "/" ] || die "refusing to target /"
 
 if [ "$MODE" = "uninstall" ]; then
-    for pkg in junkd junk-drawer; do
+    for pkg in junkd junk-drawer colab-gpu; do
         case "$PLUGIN_SEL" in
             all|"$pkg") ;;
             *) continue ;;
@@ -412,12 +412,37 @@ def build_junk_drawer(stage_pkg: pathlib.Path) -> None:
     copy_skills_namespaced(src_pkg / "skills", stage_pkg / "skills", "junk-drawer")
 
 
+def build_colab_gpu(stage_pkg: pathlib.Path) -> None:
+    src_pkg = repo_root / "plugins" / "colab-gpu"
+    claude_manifest = json.loads((src_pkg / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    codex_manifest_path = src_pkg / ".codex-plugin" / "plugin.json"
+    codex_manifest = (
+        json.loads(codex_manifest_path.read_text(encoding="utf-8"))
+        if codex_manifest_path.exists()
+        else {}
+    )
+
+    manifest = {
+        "name": claude_manifest["name"],
+        "version": claude_manifest["version"],
+        "description": claude_manifest["description"],
+        "author": claude_manifest.get("author", {"name": "Krab00"}),
+        "license": "MIT",
+        "repository": codex_manifest.get("repository", "https://github.com/Krab00/junk-drawer"),
+        "homepage": codex_manifest.get("repository", "https://github.com/Krab00/junk-drawer"),
+        "keywords": codex_manifest.get("keywords", ["colab", "gpu", "qwen4", "vllm"]),
+    }
+    write_json(stage_pkg / ".antigravity-plugin" / "plugin.json", manifest)
+    copy_skills_namespaced(src_pkg / "skills", stage_pkg / "skills", "colab-gpu")
+
+
 BUILDERS = {
     "junkd": build_junkd,
     "junk-drawer": build_junk_drawer,
+    "colab-gpu": build_colab_gpu,
 }
 
-selected = ["junkd", "junk-drawer"] if plugin_sel == "all" else [plugin_sel]
+selected = ["junkd", "junk-drawer", "colab-gpu"] if plugin_sel == "all" else [plugin_sel]
 
 stage_parent = pathlib.Path(tempfile.mkdtemp(prefix=".agy-plugin-stage-", dir=str(out_dir)))
 try:

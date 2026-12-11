@@ -1,0 +1,17 @@
+{
+  "name": "colab-gpu",
+  "version": "0.1.0",
+  "description": "Provision Google Colab GPUs (G4 96GB, H100, A100, L4, T4), deploy OpenAI-compatible models (Qwen4-35B-A3B FP8/BF16/GGUF, vLLM, SGLang, llama.cpp, custom) over a private SSH tunnel, replay history/presets, and sync url, model, and api_key into mutualist or any OpenAI-compatible plugin.",
+  "author": { "name": "Krab00" },
+  "homepage": "https://github.com/Krab00/junk-drawer",
+  "keywords": ["colab", "gpu", "qwen4", "vllm", "sglang", "llamacpp", "openai", "mutualist"],
+  "skills": "./skills/",
+  "agents": [],
+  "hooks": [],
+  "interface": {
+    "displayName": "colab-gpu",
+    "shortDescription": "Deploy Qwen4 & OpenAI-compatible models on Google Colab GPUs",
+    "longDescription": "Wraps google-colab-cli to spin up Colab GPUs (G4 96GB, H100, A100, L4, T4), launch vLLM/SGLang/llama.cpp servers with private SSH port forwarding to 127.0.0.1, replay deployments from history or named presets, and expose url, model, and api_key (including live mutualist endpoints_file sync).",
+    "developerName": "Krab00"
+  }
+}

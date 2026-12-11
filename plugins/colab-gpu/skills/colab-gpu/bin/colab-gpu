@@ -1,0 +1,1957 @@
+#!/usr/bin/env python3
+"""colab-gpu: Provision Google Colab GPUs, deploy OpenAI-compatible models (Qwen4, vLLM,
+SGLang, llama.cpp, custom), tunnel securely over SSH, track history/presets, and sync
+url + model + api_key into mutualist or any OpenAI-compatible plugin.
+
+Standard library only. Wraps the official `google-colab-cli` (`colab`).
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import getpass
+import json
+import os
+import pathlib
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+sys.dont_write_bytecode = True
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+
+VERSION = "0.1.0"
+
+GPUS: List[Dict[str, Any]] = [
+    {"id": "G4", "name": "NVIDIA RTX PRO 6000 Blackwell", "vram_gb": 96, "cu_per_hr": "~6.5-10", "tier": "Ultra/Pro+", "best_for": "Qwen4-35B-A3B FP8/BF16, large 32B-72B models"},
+    {"id": "H100", "name": "NVIDIA H100 SXM", "vram_gb": 80, "cu_per_hr": "~18-20+", "tier": "Ultra/Pro+", "best_for": "Max throughput FP8/BF16, long context"},
+    {"id": "A100", "name": "NVIDIA A100 (40/80 GB)", "vram_gb": 80, "cu_per_hr": "~10-15", "tier": "Pro/Ultra", "best_for": "General 32B-70B models, training"},
+    {"id": "L4", "name": "NVIDIA L4", "vram_gb": 22, "cu_per_hr": "~3-5", "tier": "Pro/Ultra", "best_for": "7B-14B FP16/FP8, Qwen4 GGUF + high-mem"},
+    {"id": "T4", "name": "NVIDIA T4", "vram_gb": 15, "cu_per_hr": "~1.5-2", "tier": "Free/Pro/Ultra", "best_for": "Small models, embeddings, Whisper, testing"},
+]
+VALID_GPUS = {g["id"] for g in GPUS}
+VALID_TPUS = {"v5e1", "v6e1"}
+
+SCRIPT_PATH = pathlib.Path(__file__).resolve()
+SKILL_DIR = SCRIPT_PATH.parent.parent
+RECIPES_DIR = SKILL_DIR / "recipes"
+WEB_BIN = SCRIPT_PATH.parent / "colab-gpu-web"
+INSTALL_SCRIPT = SKILL_DIR / "scripts" / "install.sh"
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "default_gpu": "G4",
+    "default_recipe": "qwen4-fp8",
+    "default_port": 8000,
+    "api_key_mode": "fixed",  # "fixed" | "ephemeral"
+    "api_key": "",
+    "hf_token": "",
+    "drive_cache": False,
+    "mutualist_endpoints_file": "",
+    "colab_bin": "",
+}
+
+
+# --------------------------------------------------------------------------- paths & io
+
+def config_dir() -> pathlib.Path:
+    override = os.environ.get("COLAB_GPU_CONFIG_DIR", "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = pathlib.Path(xdg).expanduser() if xdg else pathlib.Path.home() / ".config"
+    return base / "colab-gpu"
+
+
+def state_dir() -> pathlib.Path:
+    override = os.environ.get("COLAB_GPU_STATE_DIR", "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = pathlib.Path(xdg).expanduser() if xdg else pathlib.Path.home() / ".local" / "state"
+    return base / "colab-gpu"
+
+
+def config_path() -> pathlib.Path:
+    return config_dir() / "config.json"
+
+
+def active_path() -> pathlib.Path:
+    return state_dir() / "active.json"
+
+
+def sessions_dir() -> pathlib.Path:
+    return state_dir() / "sessions"
+
+
+def logs_dir() -> pathlib.Path:
+    return state_dir() / "logs"
+
+
+def history_path() -> pathlib.Path:
+    return state_dir() / "history.jsonl"
+
+
+def presets_path() -> pathlib.Path:
+    return state_dir() / "presets.json"
+
+
+def default_mutualist_path() -> pathlib.Path:
+    return state_dir() / "mutualist-endpoints.json"
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ensure_private_dir(path: pathlib.Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def atomic_write_text(path: pathlib.Path, content: str, mode: int = 0o600) -> None:
+    ensure_private_dir(path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.chmod(tmp_name, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(path: pathlib.Path, data: Any, mode: int = 0o600) -> None:
+    atomic_write_text(path, json.dumps(data, indent=2, sort_keys=False) + "\n", mode=mode)
+
+
+def load_json_file(path: pathlib.Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def generate_api_key() -> str:
+    return f"sk-colab-{secrets.token_hex(16)}"
+
+
+def mask_secret(value: str) -> str:
+    if not value:
+        return "(unset)"
+    if len(value) <= 10:
+        return "*" * len(value)
+    return f"{value[:9]}...{value[-4:]}"
+
+
+def load_config() -> Dict[str, Any]:
+    raw = load_json_file(config_path(), {})
+    cfg = dict(DEFAULT_CONFIG)
+    if isinstance(raw, dict):
+        cfg.update(raw)
+    if cfg.get("api_key_mode") not in ("fixed", "ephemeral"):
+        cfg["api_key_mode"] = "fixed"
+    if not cfg.get("api_key") and cfg["api_key_mode"] == "fixed":
+        cfg["api_key"] = generate_api_key()
+        try:
+            atomic_write_json(config_path(), cfg, mode=0o600)
+        except OSError:
+            pass
+    return cfg
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    atomic_write_json(config_path(), cfg, mode=0o600)
+
+
+def resolve_colab_bin(cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    env_bin = os.environ.get("COLAB_GPU_COLAB_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    if cfg and cfg.get("colab_bin"):
+        p = pathlib.Path(str(cfg["colab_bin"])).expanduser()
+        if p.exists():
+            return str(p)
+    found = shutil.which("colab")
+    if found:
+        return found
+    candidates = [
+        pathlib.Path.home() / ".local" / "share" / "colab-gpu" / "venv" / "bin" / "colab",
+        pathlib.Path.home() / ".local" / "bin" / "colab",
+    ]
+    for cand in candidates:
+        if cand.exists() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def resolve_ssh_bin() -> Optional[str]:
+    env_bin = os.environ.get("COLAB_GPU_SSH_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    return shutil.which("ssh")
+
+
+def sanitize_session_name(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw.strip().lower()).strip("-")
+    return cleaned[:40] or "colab-model"
+
+
+def pid_alive(pid: Optional[int]) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def port_open(port: int, host: str = "127.0.0.1") -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex((host, port)) == 0
+
+
+# --------------------------------------------------------------------------- recipes
+
+def list_recipes() -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if RECIPES_DIR.is_dir():
+        for fp in sorted(RECIPES_DIR.glob("*.json")):
+            data = load_json_file(fp, None)
+            if isinstance(data, dict) and data.get("name"):
+                data["_path"] = str(fp)
+                out.append(data)
+    user_recipes = config_dir() / "recipes"
+    if user_recipes.is_dir():
+        by_name = {r["name"]: idx for idx, r in enumerate(out)}
+        for fp in sorted(user_recipes.glob("*.json")):
+            data = load_json_file(fp, None)
+            if isinstance(data, dict) and data.get("name"):
+                data["_path"] = str(fp)
+                if data["name"] in by_name:
+                    out[by_name[data["name"]]] = data
+                else:
+                    out.append(data)
+    # Put priority Qwen4 recipes first
+    priority = {"qwen4-fp8": 0, "qwen4-bf16": 1, "qwen4-gguf": 2, "vllm": 3, "sglang": 4, "llamacpp": 5, "custom": 6}
+    out.sort(key=lambda r: (priority.get(r["name"], 50), r["name"]))
+    return out
+
+
+def load_recipe(name_or_path: str) -> Dict[str, Any]:
+    p = pathlib.Path(name_or_path).expanduser()
+    if p.is_file():
+        data = load_json_file(p, None)
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid recipe JSON: {p}")
+        data.setdefault("name", p.stem)
+        return data
+    for r in list_recipes():
+        if r["name"] == name_or_path:
+            return r
+    avail = ", ".join(r["name"] for r in list_recipes())
+    raise ValueError(f"Unknown recipe '{name_or_path}'. Available: {avail}")
+
+
+# --------------------------------------------------------------------------- history & presets
+
+def read_history() -> List[Dict[str, Any]]:
+    p = history_path()
+    if not p.exists():
+        return []
+    items: List[Dict[str, Any]] = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                items.append(obj)
+        except Exception:
+            continue
+    return items
+
+
+def append_history(entry: Dict[str, Any]) -> Dict[str, Any]:
+    items = read_history()
+    next_id = (max((int(i.get("id", 0)) for i in items), default=0)) + 1
+    safe = {k: v for k, v in entry.items() if k not in ("api_key", "hf_token")}
+    safe["id"] = next_id
+    safe.setdefault("ts", now_iso())
+    ensure_private_dir(state_dir())
+    p = history_path()
+    with open(p, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(safe) + "\n")
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    return safe
+
+
+def mark_history_stopped(history_id: Optional[int], session_name: str) -> None:
+    items = read_history()
+    changed = False
+    for item in reversed(items):
+        if (history_id is not None and item.get("id") == history_id) or (
+            history_id is None and item.get("session") == session_name and not item.get("stopped_at")
+        ):
+            item["stopped_at"] = now_iso()
+            item["status"] = "stopped"
+            changed = True
+            break
+    if changed:
+        lines = "\n".join(json.dumps(i) for i in items) + ("\n" if items else "")
+        atomic_write_text(history_path(), lines, mode=0o600)
+
+
+def resolve_history_entry(target: str) -> Dict[str, Any]:
+    items = read_history()
+    if not items:
+        raise ValueError("No deployment history yet. Run `colab-gpu up` first.")
+    t = (target or "last").strip()
+    if t in ("last", "latest", ""):
+        return items[-1]
+    if t.startswith("#"):
+        t = t[1:]
+    if t.isdigit():
+        num = int(t)
+        for item in items:
+            if int(item.get("id", -1)) == num:
+                return item
+        raise ValueError(f"History entry #{num} not found.")
+    for item in reversed(items):
+        if item.get("session") == t or item.get("preset") == t:
+            return item
+    raise ValueError(f"No history entry matching '{target}'.")
+
+
+def load_presets() -> Dict[str, Dict[str, Any]]:
+    raw = load_json_file(presets_path(), {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def save_presets(data: Dict[str, Dict[str, Any]]) -> None:
+    atomic_write_json(presets_path(), data, mode=0o600)
+
+
+# --------------------------------------------------------------------------- sessions & mutualist sync
+
+def list_sessions_state() -> List[Dict[str, Any]]:
+    d = sessions_dir()
+    if not d.is_dir():
+        return []
+    out: List[Dict[str, Any]] = []
+    for fp in sorted(d.glob("*.json")):
+        obj = load_json_file(fp, None)
+        if isinstance(obj, dict) and obj.get("session"):
+            out.append(obj)
+    out.sort(key=lambda s: s.get("started_at", ""), reverse=True)
+    return out
+
+
+def get_session_state(name: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    if name:
+        fp = sessions_dir() / f"{sanitize_session_name(name)}.json"
+        obj = load_json_file(fp, None)
+        return obj if isinstance(obj, dict) else None
+    act = load_json_file(active_path(), None)
+    if isinstance(act, dict) and act.get("session"):
+        return act
+    all_s = list_sessions_state()
+    return all_s[0] if all_s else None
+
+
+def save_session_state(rec: Dict[str, Any]) -> None:
+    ensure_private_dir(sessions_dir())
+    fp = sessions_dir() / f"{rec['session']}.json"
+    atomic_write_json(fp, rec, mode=0o600)
+    atomic_write_json(active_path(), rec, mode=0o600)
+
+
+def delete_session_state(session_name: str) -> None:
+    fp = sessions_dir() / f"{session_name}.json"
+    if fp.exists():
+        fp.unlink()
+    remaining = list_sessions_state()
+    if remaining:
+        atomic_write_json(active_path(), remaining[0], mode=0o600)
+    elif active_path().exists():
+        active_path().unlink()
+
+
+def mutualist_endpoint_entry(rec: Dict[str, Any]) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "name": f"colab-{rec['session']}",
+        "runner": "builtin",
+        "base_url": rec["url"],
+        "model": rec["served_model"],
+    }
+    if rec.get("api_key"):
+        entry["api_key"] = rec["api_key"]
+    return entry
+
+
+def _sync_single_mutualist_file(target: pathlib.Path, active_sessions: List[Dict[str, Any]], preserve_foreign: bool) -> None:
+    managed_prefix = "colab-"
+    foreign: List[Dict[str, Any]] = []
+    if preserve_foreign and target.exists():
+        existing = load_json_file(target, {})
+        if isinstance(existing, dict) and isinstance(existing.get("endpoints"), list):
+            for ep in existing["endpoints"]:
+                if isinstance(ep, dict) and not str(ep.get("name", "")).startswith(managed_prefix):
+                    foreign.append(ep)
+    managed = [mutualist_endpoint_entry(s) for s in active_sessions]
+    # Put live Colab endpoints first (highest priority) and preserve all user fallback endpoints behind them.
+    payload = {"endpoints": managed + foreign}
+    atomic_write_json(target, payload, mode=0o600)
+
+
+def sync_mutualist(cfg: Dict[str, Any]) -> List[str]:
+    sessions = list_sessions_state()
+    written: List[str] = []
+    default_fp = default_mutualist_path()
+    _sync_single_mutualist_file(default_fp, sessions, preserve_foreign=False)
+    written.append(str(default_fp))
+
+    custom = str(cfg.get("mutualist_endpoints_file", "")).strip()
+    if custom:
+        custom_fp = pathlib.Path(custom).expanduser()
+        if custom_fp.resolve() != default_fp.resolve():
+            _sync_single_mutualist_file(custom_fp, sessions, preserve_foreign=True)
+            written.append(str(custom_fp))
+    return written
+
+
+# --------------------------------------------------------------------------- remote bootstrap builder
+
+def build_remote_script(
+    recipe: Dict[str, Any],
+    model: str,
+    served_model: str,
+    remote_port: int,
+    api_key: str,
+    hf_token: str,
+    extra_args: List[str],
+    drive_cache: bool,
+    session_name: str,
+    custom_cmd: str = "",
+) -> str:
+    backend = recipe.get("backend", "vllm")
+    packages = list(recipe.get("packages") or [])
+    env_file = f"/tmp/colab-gpu-{session_name}.env"
+    log_file = f"/tmp/colab-gpu-{session_name}.log"
+    pid_file = f"/tmp/colab-gpu-{session_name}.pid"
+
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        f"umask 077",
+        f"cat > {shlex.quote(env_file)} <<'__COLAB_GPU_ENV__'",
+        f"export PORT={shlex.quote(str(remote_port))}",
+        f"export MODEL={shlex.quote(model)}",
+        f"export SERVED_MODEL={shlex.quote(served_model)}",
+        f"export API_KEY={shlex.quote(api_key)}",
+    ]
+    if hf_token:
+        lines.append(f"export HF_TOKEN={shlex.quote(hf_token)}")
+        lines.append(f"export HUGGING_FACE_HUB_TOKEN={shlex.quote(hf_token)}")
+    if drive_cache:
+        lines.append("export HF_HOME=/content/drive/MyDrive/.cache/huggingface")
+        lines.append("mkdir -p /content/drive/MyDrive/.cache/huggingface")
+    lines += [
+        "__COLAB_GPU_ENV__",
+        f"chmod 600 {shlex.quote(env_file)}",
+        f". {shlex.quote(env_file)}",
+        # Stop any previous server for this session cleanly
+        f"if [ -f {shlex.quote(pid_file)} ]; then kill \"$(cat {shlex.quote(pid_file)})\" 2>/dev/null || true; rm -f {shlex.quote(pid_file)}; fi",
+    ]
+
+    if backend == "vllm":
+        pkg_str = " ".join(shlex.quote(p) for p in (packages or ["vllm", "huggingface-hub"]))
+        lines += [
+            "if ! command -v vllm >/dev/null 2>&1; then",
+            f"  if command -v uv >/dev/null 2>&1; then uv pip install --system --quiet {pkg_str}; else pip install -q {pkg_str}; fi",
+            "fi",
+        ]
+        cmd = [
+            "vllm",
+            "serve",
+            model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(remote_port),
+            "--served-model-name",
+            served_model,
+        ]
+        if api_key:
+            cmd += ["--api-key", "$API_KEY"]
+        cmd += extra_args
+        cmd_str = " ".join(x if x == "$API_KEY" else shlex.quote(x) for x in cmd)
+    elif backend == "sglang":
+        pkg_str = " ".join(shlex.quote(p) for p in (packages or ["sglang[all]", "huggingface-hub"]))
+        lines += [
+            "if ! python3 -c 'import sglang' >/dev/null 2>&1; then",
+            f"  if command -v uv >/dev/null 2>&1; then uv pip install --system --quiet {pkg_str}; else pip install -q {pkg_str}; fi",
+            "fi",
+        ]
+        cmd = [
+            "python3",
+            "-m",
+            "sglang.launch_server",
+            "--model-path",
+            model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(remote_port),
+            "--served-model-name",
+            served_model,
+        ]
+        if api_key:
+            cmd += ["--api-key", "$API_KEY"]
+        cmd += extra_args
+        cmd_str = " ".join(x if x == "$API_KEY" else shlex.quote(x) for x in cmd)
+    elif backend == "llamacpp":
+        lines += [
+            "if ! command -v llama-server >/dev/null 2>&1; then",
+            "  if command -v brew >/dev/null 2>&1; then brew install llama.cpp; else",
+            "    apt-get update -qq && apt-get install -y -qq cmake build-essential libcurl4-openssl-dev >/dev/null",
+            "    git clone --depth 1 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp",
+            "    cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build -DGGML_CUDA=ON -DLLAMA_CURL=ON",
+            "    cmake --build /tmp/llama.cpp/build --target llama-server -j \"$(nproc)\"",
+            "    install -m 755 /tmp/llama.cpp/build/bin/llama-server /usr/local/bin/llama-server",
+            "  fi",
+            "fi",
+        ]
+        cmd = [
+            "llama-server",
+            "-hf",
+            model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(remote_port),
+            "--alias",
+            served_model,
+        ]
+        if api_key:
+            cmd += ["--api-key", "$API_KEY"]
+        cmd += extra_args
+        cmd_str = " ".join(x if x == "$API_KEY" else shlex.quote(x) for x in cmd)
+    elif backend == "custom":
+        if not custom_cmd.strip():
+            raise ValueError("Recipe 'custom' requires --cmd '<command>'.")
+        if packages:
+            pkg_str = " ".join(shlex.quote(p) for p in packages)
+            lines.append(
+                f"if command -v uv >/dev/null 2>&1; then uv pip install --system --quiet {pkg_str}; else pip install -q {pkg_str}; fi"
+            )
+        cmd_str = custom_cmd.strip()
+    else:
+        raise ValueError(f"Unsupported recipe backend: {backend}")
+
+    lines += [
+        f"nohup bash -lc {shlex.quote(f'. {shlex.quote(env_file)} && exec {cmd_str}')} > {shlex.quote(log_file)} 2>&1 < /dev/null &",
+        f"echo $! > {shlex.quote(pid_file)}",
+        f"echo STARTED_PID=$(cat {shlex.quote(pid_file)})",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def start_ssh_tunnel(colab_bin: str, ssh_bin: str, session_name: str, local_port: int, remote_port: int) -> int:
+    ensure_private_dir(logs_dir())
+    tunnel_log = logs_dir() / f"{session_name}-tunnel.log"
+    proxy_cmd = f"{shlex.quote(colab_bin)} ssh --proxy-mode -s {shlex.quote(session_name)}"
+    argv = [
+        ssh_bin,
+        "-N",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", f"ProxyCommand={proxy_cmd}",
+        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+        "colab",
+    ]
+    log_fh = open(tunnel_log, "ab")
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    log_fh.close()
+    return proc.pid
+
+
+def probe_http_health(local_port: int, health_path: str, api_key: str, timeout_s: float = 3.0) -> Tuple[bool, str]:
+    path = health_path if health_path.startswith("/") else f"/{health_path}"
+    url = f"http://127.0.0.1:{local_port}{path}"
+    req = urllib.request.Request(url, method="GET")
+    if api_key:
+        req.add_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return (200 <= resp.status < 300), f"HTTP {resp.status}"
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code}"
+    except Exception as e:
+        return False, str(e)
+
+
+def run_cmd(argv: List[str], input_text: Optional[str] = None, check: bool = True, capture: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        argv,
+        input=input_text,
+        text=True,
+        capture_output=capture,
+        check=check,
+    )
+
+
+# --------------------------------------------------------------------------- core actions
+
+def deploy_up(
+    recipe_name: str,
+    gpu: Optional[str] = None,
+    tpu: Optional[str] = None,
+    model: Optional[str] = None,
+    served_name: Optional[str] = None,
+    session_name: Optional[str] = None,
+    local_port: Optional[int] = None,
+    remote_port: Optional[int] = None,
+    high_mem: Optional[bool] = None,
+    drive_cache: Optional[bool] = None,
+    api_key_override: Optional[str] = None,
+    extra_args: Optional[List[str]] = None,
+    custom_cmd: str = "",
+    preset_name: Optional[str] = None,
+    wait_ready: bool = True,
+    timeout_s: int = 600,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    cfg = load_config()
+    recipe = load_recipe(recipe_name)
+
+    resolved_tpu = (tpu or "").strip() or None
+    resolved_gpu = None if resolved_tpu else (gpu or recipe.get("default_gpu") or cfg.get("default_gpu") or "G4").upper()
+    if resolved_gpu and resolved_gpu not in VALID_GPUS:
+        raise ValueError(f"Unsupported GPU '{resolved_gpu}'. Valid: {', '.join(sorted(VALID_GPUS))}")
+    if resolved_tpu and resolved_tpu not in VALID_TPUS:
+        raise ValueError(f"Unsupported TPU '{resolved_tpu}'. Valid: {', '.join(sorted(VALID_TPUS))}")
+
+    resolved_model = (model or recipe.get("default_model") or "").strip()
+    if not resolved_model:
+        raise ValueError("Model id is required (--model).")
+    resolved_served = (served_name or resolved_model).strip()
+    resolved_rport = int(remote_port or recipe.get("remote_port") or 8000)
+    resolved_lport = int(local_port or cfg.get("default_port") or resolved_rport)
+    resolved_high_mem = bool(recipe.get("default_high_mem", False)) if high_mem is None else bool(high_mem)
+    resolved_drive = bool(cfg.get("drive_cache", False)) if drive_cache is None else bool(drive_cache)
+    merged_extra = list(recipe.get("extra_args") or []) + list(extra_args or [])
+
+    accel_tag = (resolved_tpu or resolved_gpu or "cpu").lower()
+    default_sess = sanitize_session_name(f"{recipe['name']}-{accel_tag}")
+    resolved_session = sanitize_session_name(session_name or default_sess)
+
+    if api_key_override is not None:
+        resolved_key = api_key_override
+    elif cfg.get("api_key_mode") == "ephemeral":
+        resolved_key = generate_api_key()
+    else:
+        resolved_key = cfg.get("api_key") or generate_api_key()
+
+    hf_token = os.environ.get("HF_TOKEN", "").strip() or str(cfg.get("hf_token", "")).strip()
+    api_path = str(recipe.get("api_path", "/v1"))
+    health_path = str(recipe.get("health_path", "/v1/models"))
+    base_url = f"http://127.0.0.1:{resolved_lport}{api_path}"
+
+    remote_script = build_remote_script(
+        recipe=recipe,
+        model=resolved_model,
+        served_model=resolved_served,
+        remote_port=resolved_rport,
+        api_key=resolved_key,
+        hf_token=hf_token,
+        extra_args=merged_extra,
+        drive_cache=resolved_drive,
+        session_name=resolved_session,
+        custom_cmd=custom_cmd,
+    )
+
+    plan = {
+        "dry_run": True,
+        "session": resolved_session,
+        "recipe": recipe["name"],
+        "backend": recipe.get("backend", "vllm"),
+        "gpu": resolved_gpu,
+        "tpu": resolved_tpu,
+        "high_mem": resolved_high_mem,
+        "drive_cache": resolved_drive,
+        "model": resolved_model,
+        "served_model": resolved_served,
+        "local_port": resolved_lport,
+        "remote_port": resolved_rport,
+        "url": base_url,
+        "api_key": resolved_key,
+        "extra_args": merged_extra,
+        "remote_script": remote_script,
+    }
+    if dry_run:
+        return plan
+
+    colab_bin = resolve_colab_bin(cfg)
+    if not colab_bin:
+        raise RuntimeError(f"`colab` CLI not found. Run: bash {INSTALL_SCRIPT}")
+    ssh_bin = resolve_ssh_bin()
+    if not ssh_bin:
+        raise RuntimeError("`ssh` binary not found in PATH.")
+
+    # 1. Provision Colab runtime
+    new_argv = [colab_bin, "new", "-s", resolved_session]
+    if resolved_tpu:
+        new_argv += ["--tpu", resolved_tpu]
+    elif resolved_gpu:
+        new_argv += ["--gpu", resolved_gpu]
+    if resolved_high_mem:
+        new_argv.append("--high-mem")
+    r_new = run_cmd(new_argv, check=False)
+    if r_new.returncode != 0:
+        raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {(r_new.stderr or r_new.stdout).strip()}")
+
+    # 2. Optional Google Drive mount
+    if resolved_drive:
+        r_drv = run_cmd([colab_bin, "drivemount", "-s", resolved_session], check=False)
+        if r_drv.returncode != 0:
+            sys.stderr.write(f"warning: colab drivemount failed: {(r_drv.stderr or r_drv.stdout).strip()}\n")
+
+    # 3. Bootstrap & start model server remotely
+    r_boot = run_cmd([colab_bin, "ssh", "-s", resolved_session, "--", "bash", "-s"], input_text=remote_script, check=False)
+    if r_boot.returncode != 0:
+        raise RuntimeError(f"Remote launch failed ({r_boot.returncode}): {(r_boot.stderr or r_boot.stdout).strip()}")
+
+    # 4. Establish local SSH tunnel
+    tunnel_pid = start_ssh_tunnel(colab_bin, ssh_bin, resolved_session, resolved_lport, resolved_rport)
+
+    # 5. Wait for healthcheck (if requested)
+    ready = False
+    last_probe = "not probed"
+    if wait_ready:
+        deadline = time.monotonic() + max(1, timeout_s)
+        while time.monotonic() < deadline:
+            if not pid_alive(tunnel_pid):
+                raise RuntimeError(f"SSH tunnel exited prematurely. Check {logs_dir() / (resolved_session + '-tunnel.log')}")
+            ok, msg = probe_http_health(resolved_lport, health_path, resolved_key, timeout_s=2.0)
+            last_probe = msg
+            if ok:
+                ready = True
+                break
+            time.sleep(2.0)
+
+    # 6. Persist history, active state, and mutualist endpoints
+    hist = append_history({
+        "session": resolved_session,
+        "preset": preset_name or "",
+        "recipe": recipe["name"],
+        "backend": recipe.get("backend", "vllm"),
+        "model": resolved_model,
+        "served_model": resolved_served,
+        "gpu": resolved_gpu,
+        "tpu": resolved_tpu,
+        "high_mem": resolved_high_mem,
+        "drive_cache": resolved_drive,
+        "local_port": resolved_lport,
+        "remote_port": resolved_rport,
+        "extra_args": list(extra_args or []),
+        "custom_cmd": custom_cmd,
+        "status": "ready" if ready else "starting",
+    })
+
+    rec = {
+        "session": resolved_session,
+        "history_id": hist["id"],
+        "recipe": recipe["name"],
+        "backend": recipe.get("backend", "vllm"),
+        "model": resolved_model,
+        "served_model": resolved_served,
+        "gpu": resolved_gpu,
+        "tpu": resolved_tpu,
+        "high_mem": resolved_high_mem,
+        "drive_cache": resolved_drive,
+        "local_port": resolved_lport,
+        "remote_port": resolved_rport,
+        "url": base_url,
+        "health_path": health_path,
+        "api_key": resolved_key,
+        "tunnel_pid": tunnel_pid,
+        "ready": ready,
+        "last_probe": last_probe,
+        "started_at": now_iso(),
+    }
+    save_session_state(rec)
+    synced = sync_mutualist(cfg)
+    rec["mutualist_files"] = synced
+    return rec
+
+
+def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> Dict[str, Any]:
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+
+    targets: List[Dict[str, Any]]
+    if stop_all:
+        targets = list_sessions_state()
+    else:
+        one = get_session_state(session_name)
+        targets = [one] if one else []
+
+    stopped: List[str] = []
+    warnings: List[str] = []
+
+    if not targets and session_name:
+        # Even if local state is missing, still attempt `colab stop -s <name>`
+        if colab_bin:
+            r = run_cmd([colab_bin, "stop", "-s", session_name], check=False)
+            if r.returncode == 0:
+                stopped.append(session_name)
+            else:
+                warnings.append((r.stderr or r.stdout).strip())
+        synced = sync_mutualist(cfg)
+        return {"stopped": stopped, "warnings": warnings, "mutualist_files": synced}
+
+    for rec in targets:
+        sname = rec["session"]
+        pid = rec.get("tunnel_pid")
+        if pid_alive(pid):
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+                time.sleep(0.2)
+                if pid_alive(pid):
+                    os.kill(int(pid), signal.SIGKILL)
+            except OSError as e:
+                warnings.append(f"kill tunnel {pid}: {e}")
+        if colab_bin:
+            r = run_cmd([colab_bin, "stop", "-s", sname], check=False)
+            if r.returncode != 0:
+                warnings.append(f"colab stop {sname}: {(r.stderr or r.stdout).strip()}")
+        delete_session_state(sname)
+        mark_history_stopped(rec.get("history_id"), sname)
+        stopped.append(sname)
+
+    synced = sync_mutualist(cfg)
+    return {"stopped": stopped, "warnings": warnings, "mutualist_files": synced}
+
+
+def collect_status(session_name: Optional[str] = None, local_only: bool = False) -> Dict[str, Any]:
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    sessions = [get_session_state(session_name)] if session_name else list_sessions_state()
+    sessions = [s for s in sessions if s]
+
+    rows: List[Dict[str, Any]] = []
+    for rec in sessions:
+        tunnel_ok = pid_alive(rec.get("tunnel_pid"))
+        http_ok, http_msg = probe_http_health(
+            int(rec.get("local_port", 8000)),
+            str(rec.get("health_path", "/v1/models")),
+            str(rec.get("api_key", "")),
+            timeout_s=1.5,
+        )
+        gpu_info = ""
+        if not local_only and colab_bin:
+            r = run_cmd(
+                [colab_bin, "ssh", "-s", rec["session"], "--",
+                 "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader"],
+                check=False,
+            )
+            if r.returncode == 0:
+                gpu_info = r.stdout.strip()
+        rows.append({
+            "session": rec["session"],
+            "recipe": rec.get("recipe"),
+            "model": rec.get("served_model") or rec.get("model"),
+            "gpu": rec.get("gpu") or rec.get("tpu"),
+            "url": rec.get("url"),
+            "api_key_masked": mask_secret(str(rec.get("api_key", ""))),
+            "tunnel_pid": rec.get("tunnel_pid"),
+            "tunnel_alive": tunnel_ok,
+            "http_ready": http_ok,
+            "http_status": http_msg,
+            "nvidia_smi": gpu_info,
+            "started_at": rec.get("started_at"),
+            "history_id": rec.get("history_id"),
+        })
+    return {"active": rows, "count": len(rows)}
+
+
+def check_doctor() -> Dict[str, Any]:
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    ssh_bin = resolve_ssh_bin()
+    checks: List[Dict[str, Any]] = []
+
+    checks.append({
+        "name": "python3",
+        "status": "PASS",
+        "detail": sys.version.split()[0],
+    })
+    checks.append({
+        "name": "ssh",
+        "status": "PASS" if ssh_bin else "FAIL",
+        "detail": ssh_bin or "OpenSSH client not found on PATH",
+    })
+    if colab_bin:
+        rv = run_cmd([colab_bin, "version"], check=False)
+        ver = (rv.stdout or rv.stderr).strip().splitlines()[0] if (rv.stdout or rv.stderr).strip() else "unknown"
+        checks.append({"name": "google-colab-cli", "status": "PASS" if rv.returncode == 0 else "WARN", "detail": f"{colab_bin} ({ver})"})
+        ru = run_cmd([colab_bin, "usage"], check=False)
+        if ru.returncode == 0:
+            first = (ru.stdout.strip().splitlines() or ["authenticated"])[0]
+            checks.append({"name": "colab-auth", "status": "PASS", "detail": first})
+        else:
+            checks.append({"name": "colab-auth", "status": "WARN", "detail": "Not logged in yet — run `colab-gpu login`"})
+    else:
+        checks.append({
+            "name": "google-colab-cli",
+            "status": "FAIL",
+            "detail": f"Not installed — run `bash {INSTALL_SCRIPT}`",
+        })
+        checks.append({"name": "colab-auth", "status": "WARN", "detail": "Skipped (colab CLI missing)"})
+
+    checks.append({
+        "name": "hf-token",
+        "status": "PASS" if (os.environ.get("HF_TOKEN") or cfg.get("hf_token")) else "INFO",
+        "detail": "configured" if (os.environ.get("HF_TOKEN") or cfg.get("hf_token")) else "not set (optional; needed for gated HF models)",
+    })
+    checks.append({
+        "name": "mutualist-endpoints",
+        "status": "PASS",
+        "detail": str(cfg.get("mutualist_endpoints_file") or default_mutualist_path()),
+    })
+
+    ok = all(c["status"] != "FAIL" for c in checks)
+    return {"ok": ok, "version": VERSION, "config_dir": str(config_dir()), "state_dir": str(state_dir()), "checks": checks}
+
+
+# --------------------------------------------------------------------------- CLI handlers
+
+def print_connection_summary(rec: Dict[str, Any], reveal: bool = True) -> None:
+    key_show = rec.get("api_key", "") if reveal else mask_secret(str(rec.get("api_key", "")))
+    print(f"Session : {rec['session']} (history #{rec.get('history_id', '-')})")
+    print(f"GPU/TPU : {rec.get('gpu') or rec.get('tpu')} (high-mem={rec.get('high_mem')})")
+    print(f"URL     : {rec['url']}")
+    print(f"Model   : {rec.get('served_model') or rec.get('model')}")
+    print(f"API Key : {key_show}")
+    print(f"Ready   : {'yes' if rec.get('ready') else 'starting (' + str(rec.get('last_probe', '')) + ')'}")
+    if rec.get("mutualist_files"):
+        print(f"Mutualist endpoints_file: {rec['mutualist_files'][-1]}")
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    res = check_doctor()
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        for c in res["checks"]:
+            print(f"[{c['status']:4s}] {c['name']}: {c['detail']}")
+    return 0 if res["ok"] else 1
+
+
+def cmd_recipes(args: argparse.Namespace) -> int:
+    recs = list_recipes()
+    if args.json:
+        print(json.dumps({"recipes": recs, "gpus": GPUS}, indent=2))
+        return 0
+    print(f"{'RECIPE':12s} {'GPU':5s} {'BACKEND':9s} {'DEFAULT MODEL':34s} DESCRIPTION")
+    for r in recs:
+        print(
+            f"{r['name']:12s} {str(r.get('default_gpu','-')):5s} "
+            f"{str(r.get('backend','-')):9s} {str(r.get('default_model','-'))[:34]:34s} {r.get('title','')}"
+        )
+    return 0
+
+
+def cmd_usage(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    if not colab_bin:
+        print(f"error: `colab` CLI not installed. Run: bash {INSTALL_SCRIPT}", file=sys.stderr)
+        return 1
+    r = run_cmd([colab_bin, "usage"], check=False)
+    if args.json:
+        print(json.dumps({"ok": r.returncode == 0, "stdout": r.stdout.strip(), "stderr": r.stderr.strip()}, indent=2))
+    else:
+        if r.stdout:
+            print(r.stdout.strip())
+        if r.stderr:
+            print(r.stderr.strip(), file=sys.stderr)
+    return r.returncode
+
+
+def cmd_login(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if args.hf_token is not None:
+        cfg["hf_token"] = args.hf_token.strip()
+    if args.api_key_mode:
+        cfg["api_key_mode"] = args.api_key_mode
+    if args.api_key is not None:
+        cfg["api_key"] = args.api_key.strip()
+    if args.default_gpu:
+        g = args.default_gpu.upper()
+        if g not in VALID_GPUS:
+            print(f"error: invalid GPU {g}", file=sys.stderr)
+            return 2
+        cfg["default_gpu"] = g
+    if args.mutualist_endpoints is not None:
+        cfg["mutualist_endpoints_file"] = args.mutualist_endpoints.strip()
+    if args.drive_cache is not None:
+        cfg["drive_cache"] = args.drive_cache
+    save_config(cfg)
+
+    if not args.no_browser:
+        colab_bin = resolve_colab_bin(cfg)
+        if not colab_bin:
+            print(f"error: `colab` CLI not installed. Run: bash {INSTALL_SCRIPT}", file=sys.stderr)
+            return 1
+        print("Running `colab sessions` to verify/start Google OAuth2 login...")
+        r = subprocess.run([colab_bin, "sessions"])
+        if r.returncode != 0:
+            return r.returncode
+
+    print(f"Saved config to {config_path()} (chmod 600).")
+    print(f"  default_gpu     : {cfg['default_gpu']}")
+    print(f"  api_key_mode    : {cfg['api_key_mode']} ({mask_secret(cfg.get('api_key', ''))})")
+    print(f"  hf_token        : {mask_secret(cfg.get('hf_token', ''))}")
+    print(f"  mutualist_file  : {cfg.get('mutualist_endpoints_file') or default_mutualist_path()}")
+    return 0
+
+
+def cmd_logout(_args: argparse.Namespace) -> int:
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    if not colab_bin:
+        print("colab CLI not found.", file=sys.stderr)
+        return 1
+    r = subprocess.run([colab_bin, "logout"])
+    return r.returncode
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    high_mem: Optional[bool] = None
+    if args.high_mem:
+        high_mem = True
+    elif args.no_high_mem:
+        high_mem = False
+
+    drive_cache: Optional[bool] = None
+    if args.drive_cache:
+        drive_cache = True
+    elif args.no_drive_cache:
+        drive_cache = False
+
+    rec = deploy_up(
+        recipe_name=args.recipe,
+        gpu=args.gpu,
+        tpu=args.tpu,
+        model=args.model,
+        served_name=args.served_name,
+        session_name=args.session,
+        local_port=args.port,
+        remote_port=args.remote_port,
+        high_mem=high_mem,
+        drive_cache=drive_cache,
+        api_key_override=args.api_key,
+        extra_args=args.extra_arg or [],
+        custom_cmd=args.cmd or "",
+        wait_ready=not args.no_wait,
+        timeout_s=args.timeout,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(rec, indent=2))
+    elif args.dry_run:
+        print(f"[dry-run] session={rec['session']} recipe={rec['recipe']} gpu={rec['gpu'] or rec['tpu']} model={rec['model']} url={rec['url']}")
+        print("--- remote bootstrap script ---")
+        print(rec["remote_script"])
+    else:
+        print_connection_summary(rec, reveal=True)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    st = collect_status(args.session, local_only=args.local)
+    if args.json:
+        print(json.dumps(st, indent=2))
+        return 0
+    if not st["active"]:
+        print("No active colab-gpu deployments.")
+        return 0
+    for row in st["active"]:
+        tun = "up" if row["tunnel_alive"] else "DOWN"
+        http = "ready" if row["http_ready"] else row["http_status"]
+        print(f"{row['session']}  [{row['gpu']}]  model={row['model']}  url={row['url']}  tunnel={tun}  api={http}")
+        if row.get("nvidia_smi"):
+            print(f"  nvidia-smi: {row['nvidia_smi']}")
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    rec = get_session_state(args.session)
+    if not rec:
+        print("No active deployment found.", file=sys.stderr)
+        return 1
+    sname = rec["session"]
+    if args.tunnel:
+        fp = logs_dir() / f"{sname}-tunnel.log"
+        if not fp.exists():
+            print(f"No tunnel log at {fp}")
+            return 0
+        lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        print("\n".join(lines[-args.lines:]))
+        return 0
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    if not colab_bin:
+        print("colab CLI not found.", file=sys.stderr)
+        return 1
+    r = run_cmd([colab_bin, "ssh", "-s", sname, "--", f"tail -n {int(args.lines)} /tmp/colab-gpu-{shlex.quote(sname)}.log"], check=False)
+    if r.stdout:
+        print(r.stdout.rstrip())
+    if r.stderr:
+        print(r.stderr.rstrip(), file=sys.stderr)
+    return r.returncode
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    rec = get_session_state(args.session)
+    if not rec:
+        if args.json:
+            print(json.dumps({"active": False}))
+        else:
+            print("No active deployment.", file=sys.stderr)
+        return 1
+    payload = {
+        "session": rec["session"],
+        "url": rec["url"],
+        "base_url": rec["url"],
+        "model": rec.get("served_model") or rec.get("model"),
+        "api_key": rec.get("api_key", "") if (args.reveal or args.json or args.env or args.mutualist) else mask_secret(str(rec.get("api_key", ""))),
+        "gpu": rec.get("gpu") or rec.get("tpu"),
+        "recipe": rec.get("recipe"),
+        "local_port": rec.get("local_port"),
+        "mutualist_endpoints_file": str(load_config().get("mutualist_endpoints_file") or default_mutualist_path()),
+    }
+    if args.mutualist:
+        print(json.dumps({"endpoints": [mutualist_endpoint_entry(rec)]}, indent=2))
+        return 0
+    if args.env:
+        print(f"export OPENAI_BASE_URL={shlex.quote(payload['url'])}")
+        print(f"export OPENAI_MODEL={shlex.quote(payload['model'])}")
+        print(f"export OPENAI_API_KEY={shlex.quote(str(rec.get('api_key', '')))}")
+        return 0
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+    print_connection_summary(rec, reveal=args.reveal)
+    return 0
+
+
+def cmd_down(args: argparse.Namespace) -> int:
+    res = deploy_down(session_name=args.session, stop_all=args.all)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        if res["stopped"]:
+            print(f"Stopped: {', '.join(res['stopped'])}")
+        else:
+            print("No active deployments to stop.")
+        for w in res["warnings"]:
+            print(f"warning: {w}", file=sys.stderr)
+    return 0
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    items = read_history()
+    shown = items[-args.limit:] if args.limit > 0 else items
+    if args.json:
+        print(json.dumps({"history": list(reversed(shown))}, indent=2))
+        return 0
+    if not shown:
+        print("No deployment history yet.")
+        return 0
+    print(f"{'ID':4s} {'TIMESTAMP':20s} {'GPU':5s} {'RECIPE':11s} {'PORT':5s} {'STATUS':8s} MODEL")
+    for item in reversed(shown):
+        print(
+            f"#{str(item.get('id','-')):3s} {str(item.get('ts','-'))[:20]:20s} "
+            f"{str(item.get('gpu') or item.get('tpu') or '-'):5s} "
+            f"{str(item.get('recipe','-'))[:11]:11s} {str(item.get('local_port','-')):5s} "
+            f"{str(item.get('status','-'))[:8]:8s} {item.get('model','-')}"
+        )
+    return 0
+
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    item = resolve_history_entry(args.target)
+    rec = deploy_up(
+        recipe_name=args.recipe or item["recipe"],
+        gpu=args.gpu or item.get("gpu"),
+        tpu=args.tpu or item.get("tpu"),
+        model=args.model or item.get("model"),
+        served_name=args.served_name or item.get("served_model"),
+        session_name=args.session or item.get("session"),
+        local_port=args.port or item.get("local_port"),
+        remote_port=item.get("remote_port"),
+        high_mem=item.get("high_mem") if args.high_mem is None else args.high_mem,
+        drive_cache=item.get("drive_cache"),
+        extra_args=(item.get("extra_args") or []) + (args.extra_arg or []),
+        custom_cmd=item.get("custom_cmd", ""),
+        preset_name=item.get("preset") or None,
+        wait_ready=not args.no_wait,
+        timeout_s=args.timeout,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(rec, indent=2))
+    elif args.dry_run:
+        print(f"[dry-run replay #{item['id']}] session={rec['session']} recipe={rec['recipe']} gpu={rec['gpu'] or rec['tpu']} model={rec['model']} url={rec['url']}")
+    else:
+        print_connection_summary(rec, reveal=True)
+    return 0
+
+
+def cmd_preset(args: argparse.Namespace) -> int:
+    presets = load_presets()
+    act = args.preset_action
+    if act == "ls":
+        if args.json:
+            print(json.dumps({"presets": presets}, indent=2))
+            return 0
+        if not presets:
+            print("No saved presets. Save one with: colab-gpu preset save <name> [last|#id]")
+            return 0
+        print(f"{'PRESET':16s} {'GPU':5s} {'RECIPE':11s} {'PORT':5s} MODEL")
+        for pname, p in sorted(presets.items()):
+            print(f"{pname:16s} {str(p.get('gpu') or p.get('tpu') or '-'):5s} {str(p.get('recipe','-')):11s} {str(p.get('local_port','-')):5s} {p.get('model','-')}")
+        return 0
+    if act == "show":
+        if args.name not in presets:
+            print(f"error: preset '{args.name}' not found", file=sys.stderr)
+            return 1
+        print(json.dumps(presets[args.name], indent=2))
+        return 0
+    if act == "rm":
+        if args.name not in presets:
+            print(f"error: preset '{args.name}' not found", file=sys.stderr)
+            return 1
+        del presets[args.name]
+        save_presets(presets)
+        print(f"Removed preset '{args.name}'.")
+        return 0
+    if act == "save":
+        if args.from_history:
+            src = resolve_history_entry(args.from_history)
+            spec = {
+                "recipe": args.recipe or src["recipe"],
+                "gpu": args.gpu or src.get("gpu"),
+                "tpu": src.get("tpu"),
+                "model": args.model or src.get("model"),
+                "served_model": src.get("served_model") or src.get("model"),
+                "local_port": args.port or src.get("local_port", 8000),
+                "remote_port": src.get("remote_port", 8000),
+                "high_mem": src.get("high_mem", True),
+                "drive_cache": src.get("drive_cache", False),
+                "extra_args": list(src.get("extra_args") or []) + list(args.extra_arg or []),
+                "custom_cmd": src.get("custom_cmd", ""),
+                "saved_at": now_iso(),
+            }
+        else:
+            rec = load_recipe(args.recipe or "qwen4-fp8")
+            spec = {
+                "recipe": rec["name"],
+                "gpu": (args.gpu or rec.get("default_gpu") or "G4").upper(),
+                "tpu": None,
+                "model": args.model or rec.get("default_model"),
+                "served_model": args.model or rec.get("default_model"),
+                "local_port": args.port or rec.get("remote_port", 8000),
+                "remote_port": rec.get("remote_port", 8000),
+                "high_mem": rec.get("default_high_mem", True),
+                "drive_cache": False,
+                "extra_args": list(args.extra_arg or []),
+                "custom_cmd": "",
+                "saved_at": now_iso(),
+            }
+        presets[args.name] = spec
+        save_presets(presets)
+        if args.json:
+            print(json.dumps({"name": args.name, "preset": spec}, indent=2))
+        else:
+            print(f"Saved preset '{args.name}' ({spec['recipe']} · {spec['gpu']} · {spec['model']}).")
+        return 0
+    if act == "run":
+        if args.name not in presets:
+            print(f"error: preset '{args.name}' not found", file=sys.stderr)
+            return 1
+        p = presets[args.name]
+        rec = deploy_up(
+            recipe_name=p["recipe"],
+            gpu=args.gpu or p.get("gpu"),
+            tpu=p.get("tpu"),
+            model=args.model or p.get("model"),
+            served_name=p.get("served_model"),
+            session_name=args.session or sanitize_session_name(args.name),
+            local_port=args.port or p.get("local_port"),
+            remote_port=p.get("remote_port"),
+            high_mem=p.get("high_mem"),
+            drive_cache=p.get("drive_cache"),
+            extra_args=p.get("extra_args") or [],
+            custom_cmd=p.get("custom_cmd", ""),
+            preset_name=args.name,
+            wait_ready=not args.no_wait,
+            timeout_s=args.timeout,
+            dry_run=args.dry_run,
+        )
+        if args.json:
+            print(json.dumps(rec, indent=2))
+        elif args.dry_run:
+            print(f"[dry-run preset {args.name}] session={rec['session']} gpu={rec['gpu']} model={rec['model']} url={rec['url']}")
+        else:
+            print_connection_summary(rec, reveal=True)
+        return 0
+    return 1
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    act = args.cfg_action
+    if act == "list":
+        shown = dict(cfg)
+        if not args.reveal:
+            shown["api_key"] = mask_secret(str(shown.get("api_key", "")))
+            shown["hf_token"] = mask_secret(str(shown.get("hf_token", "")))
+        if args.json:
+            print(json.dumps(shown, indent=2))
+        else:
+            for k, v in shown.items():
+                print(f"{k} = {v}")
+        return 0
+    if act == "get":
+        if args.key not in DEFAULT_CONFIG:
+            print(f"error: unknown config key '{args.key}'", file=sys.stderr)
+            return 2
+        val = cfg.get(args.key)
+        if args.key in ("api_key", "hf_token") and not args.reveal:
+            val = mask_secret(str(val or ""))
+        print(val)
+        return 0
+    if act == "set":
+        if "=" in args.pair:
+            k, v = args.pair.split("=", 1)
+        elif args.value is not None:
+            k, v = args.pair, args.value
+        else:
+            print("error: expected KEY=VALUE or KEY VALUE", file=sys.stderr)
+            return 2
+        k = k.strip()
+        if k not in DEFAULT_CONFIG:
+            print(f"error: unknown config key '{k}'. Valid: {', '.join(DEFAULT_CONFIG.keys())}", file=sys.stderr)
+            return 2
+        if k == "default_port":
+            cfg[k] = int(v)
+        elif k == "drive_cache":
+            cfg[k] = v.lower() in ("1", "true", "yes", "on")
+        elif k == "default_gpu":
+            g = v.upper()
+            if g not in VALID_GPUS:
+                print(f"error: invalid GPU '{g}'", file=sys.stderr)
+                return 2
+            cfg[k] = g
+        elif k == "api_key_mode":
+            if v not in ("fixed", "ephemeral"):
+                print("error: api_key_mode must be 'fixed' or 'ephemeral'", file=sys.stderr)
+                return 2
+            cfg[k] = v
+        else:
+            cfg[k] = v
+        save_config(cfg)
+        if k == "mutualist_endpoints_file":
+            sync_mutualist(cfg)
+        shown_v = mask_secret(str(cfg[k])) if k in ("api_key", "hf_token") else cfg[k]
+        print(f"{k} = {shown_v}")
+        return 0
+    if act == "rotate-key":
+        cfg["api_key"] = generate_api_key()
+        save_config(cfg)
+        print(f"Rotated fixed API key: {cfg['api_key']}")
+        return 0
+    return 1
+
+
+def cmd_mutualist(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if args.m_action == "path":
+        print(cfg.get("mutualist_endpoints_file") or default_mutualist_path())
+        return 0
+    if args.m_action == "sync":
+        if args.file:
+            cfg["mutualist_endpoints_file"] = str(pathlib.Path(args.file).expanduser())
+            save_config(cfg)
+        files = sync_mutualist(cfg)
+        print(json.dumps({"synced": files}, indent=2))
+        return 0
+    if args.m_action == "show":
+        target = pathlib.Path(cfg.get("mutualist_endpoints_file") or default_mutualist_path()).expanduser()
+        if not target.exists():
+            print(json.dumps({"endpoints": []}, indent=2))
+        else:
+            print(target.read_text(encoding="utf-8").rstrip())
+        return 0
+    return 1
+
+
+def cmd_web(args: argparse.Namespace) -> int:
+    if not WEB_BIN.exists():
+        print(f"error: web panel script not found at {WEB_BIN}", file=sys.stderr)
+        return 1
+    argv = [sys.executable, str(WEB_BIN), "--tab", args.tab, "--port", str(args.port)]
+    if args.no_open:
+        argv.append("--no-open")
+    os.execv(sys.executable, argv)
+    return 0
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    if not INSTALL_SCRIPT.exists():
+        print(f"error: installer not found at {INSTALL_SCRIPT}", file=sys.stderr)
+        return 1
+    argv = ["bash", str(INSTALL_SCRIPT)]
+    if args.dry_run:
+        argv.append("--dry-run")
+    r = run_cmd(argv, check=False)
+    if args.json:
+        print(json.dumps({"ok": r.returncode == 0, "stdout": r.stdout.strip(), "stderr": r.stderr.strip()}, indent=2))
+    else:
+        if r.stdout:
+            print(r.stdout.strip())
+        if r.stderr:
+            print(r.stderr.strip(), file=sys.stderr)
+    return r.returncode
+
+
+def pick_from_list(title: str, items: List[Tuple[str, str]], subtitle: str = "") -> Optional[str]:
+    """Arrow-key selectable vertical list (↑/↓/j/k + Enter, q/Esc to go back).
+    Falls back cleanly to numbered input when stdin is not a TTY.
+    """
+    if not items:
+        return None
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(f"\n=== {title} ===")
+        if subtitle:
+            print(subtitle)
+        for i, (_, label) in enumerate(items, 1):
+            print(f"  [{i}] {label}")
+        print("  [q] Back")
+        try:
+            raw = input("Pick> ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if raw in ("q", "quit", "exit", ""):
+            return None
+        if raw.isdigit() and 1 <= int(raw) <= len(items):
+            return items[int(raw) - 1][0]
+        return None
+
+    import termios
+    import tty
+
+    idx = 0
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        while True:
+            buf = ["\x1b[2J\x1b[H"]
+            buf.append(f"\x1b[1;33m{title}\x1b[0m\r\n")
+            if subtitle:
+                buf.append(f"\x1b[2m{subtitle}\x1b[0m\r\n")
+            buf.append("\x1b[2m↑/↓ (j/k) move · Enter select · q back\x1b[0m\r\n\r\n")
+            for i, (_, label) in enumerate(items):
+                if i == idx:
+                    buf.append(f"\x1b[7m ▸ {label} \x1b[0m\r\n")
+                else:
+                    buf.append(f"   {label}\r\n")
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+
+            ch = os.read(fd, 1)
+            if ch in (b"\r", b"\n"):
+                sys.stdout.write("\r\n")
+                sys.stdout.flush()
+                return items[idx][0]
+            if ch in (b"q", b"Q", b"\x03"):
+                sys.stdout.write("\r\n")
+                sys.stdout.flush()
+                return None
+            if ch == b"j":
+                idx = (idx + 1) % len(items)
+            elif ch == b"k":
+                idx = (idx - 1) % len(items)
+            elif ch == b"\x1b":
+                nxt = os.read(fd, 2)
+                if nxt == b"[A":
+                    idx = (idx - 1) % len(items)
+                elif nxt == b"[B":
+                    idx = (idx + 1) % len(items)
+                else:
+                    sys.stdout.write("\r\n")
+                    sys.stdout.flush()
+                    return None
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def cmd_ui(_args: argparse.Namespace) -> int:
+    """List-driven interactive TUI menu (↑/↓ + Enter, works over SSH with zero deps)."""
+    while True:
+        cfg = load_config()
+        st = collect_status(local_only=True)
+        cb = resolve_colab_bin(cfg)
+        sub_lines = []
+        if not cb:
+            sub_lines.append("⚠ google-colab-cli not installed yet — pick 'Setup & Auth -> Install'")
+        if st["active"]:
+            for r in st["active"]:
+                sub_lines.append(f"ACTIVE: {r['session']} [{r['gpu']}] -> {r['url']} ({r['model']})")
+        else:
+            sub_lines.append("No active deployments.")
+
+        main_items: List[Tuple[str, str]] = []
+        if not cb:
+            main_items.append(("install", "Install google-colab-cli (isolated venv + ~/.local/bin)"))
+        main_items += [
+            ("deploy", "Deploy model (pick Recipe -> GPU from list)"),
+            ("active", f"Active deployments ({len(st['active'])}) — url / model / api_key / stop"),
+            ("history", "Replay from deployment history"),
+            ("presets", "Run or save named presets"),
+            ("setup", "Setup & Auth (Google login, CU balance, HF token, API key mode, mutualist)"),
+            ("web", "Open offline localhost Web Panel (127.0.0.1)"),
+            ("quit", "Quit"),
+        ]
+        choice = pick_from_list("colab-gpu", main_items, subtitle=" | ".join(sub_lines))
+        if choice in (None, "quit"):
+            return 0
+
+        if choice == "install":
+            cmd_install(argparse.Namespace(dry_run=False, json=False))
+            if sys.stdin.isatty():
+                input("\nPress Enter to continue...")
+            continue
+
+        if choice == "deploy":
+            recs = list_recipes()
+            rec_items = [(r["name"], f"{r['name']:11s} · {r.get('default_gpu','-'):4s} · {r.get('default_model','-')}  ({r.get('title','')})") for r in recs]
+            rec_name = pick_from_list("1/2 · Pick Model / Recipe", rec_items)
+            if not rec_name:
+                continue
+            rec = load_recipe(rec_name)
+            default_gpu = str(rec.get("default_gpu") or cfg.get("default_gpu") or "G4")
+            ordered_gpus = sorted(GPUS, key=lambda g: (0 if g["id"] == default_gpu else 1))
+            gpu_items = [(g["id"], f"{g['id']:4s} · {g['vram_gb']:2d} GB VRAM · {g['cu_per_hr']:8s} CU/h · {g['name']}") for g in ordered_gpus]
+            gpu = pick_from_list(f"2/2 · Pick GPU for {rec['default_model']}", gpu_items)
+            if not gpu:
+                continue
+            confirm_items = [
+                ("go", f"Deploy {rec['default_model']} on {gpu} (port {cfg.get('default_port', 8000)}, high-mem={'ON' if rec.get('default_high_mem') else 'off'})"),
+                ("custom_model", "Override model ID / port first..."),
+            ]
+            act = pick_from_list("Confirm Deploy", confirm_items)
+            if not act:
+                continue
+            model = rec.get("default_model")
+            port = int(cfg.get("default_port", 8000))
+            if act == "custom_model":
+                model = input(f"Model [{model}]: ").strip() or model
+                port = int(input(f"Local port [{port}]: ").strip() or port)
+            try:
+                res = deploy_up(recipe_name=rec_name, gpu=gpu, model=model, local_port=port)
+                print_connection_summary(res, reveal=True)
+            except Exception as e:
+                print(f"deploy failed: {e}")
+            if sys.stdin.isatty():
+                input("\nPress Enter to continue...")
+
+        elif choice == "active":
+            if not st["active"]:
+                print("No active deployments.")
+                if sys.stdin.isatty():
+                    input("\nPress Enter to continue...")
+                continue
+            act_items = [(r["session"], f"{r['session']} [{r['gpu']}] · {r['url']} · {r['model']}") for r in st["active"]]
+            act_items.append(("__stop_all__", "Stop ALL active deployments (save CU)"))
+            picked = pick_from_list("Active Deployments", act_items)
+            if not picked:
+                continue
+            if picked == "__stop_all__":
+                res = deploy_down(stop_all=True)
+                print(f"Stopped: {', '.join(res['stopped']) or 'none'}")
+            else:
+                sub_act = pick_from_list(f"Session: {picked}", [
+                    ("info", "Show full connection (url, model, api_key + mutualist path)"),
+                    ("env", "Print shell export lines (OPENAI_BASE_URL / MODEL / API_KEY)"),
+                    ("logs", "Show recent server logs"),
+                    ("stop", f"Stop {picked} (terminate Colab VM)"),
+                ])
+                if sub_act == "info":
+                    rec_s = get_session_state(picked)
+                    if rec_s:
+                        print_connection_summary(rec_s, reveal=True)
+                elif sub_act == "env":
+                    cmd_info(argparse.Namespace(session=picked, json=False, env=True, mutualist=False, reveal=True))
+                elif sub_act == "logs":
+                    cmd_logs(argparse.Namespace(session=picked, lines=40, tunnel=False))
+                elif sub_act == "stop":
+                    res = deploy_down(session_name=picked)
+                    print(f"Stopped: {', '.join(res['stopped']) or 'none'}")
+            if sys.stdin.isatty():
+                input("\nPress Enter to continue...")
+
+        elif choice == "history":
+            items = read_history()
+            if not items:
+                print("No deployment history yet.")
+                if sys.stdin.isatty():
+                    input("\nPress Enter to continue...")
+                continue
+            h_items = [
+                (str(it["id"]), f"#{it['id']} · [{it.get('gpu') or it.get('tpu')}] · {it['recipe']} · {it['model']} (:{it.get('local_port')})")
+                for it in reversed(items[-15:])
+            ]
+            hid = pick_from_list("Pick History Entry to Replay", h_items)
+            if not hid:
+                continue
+            h_act = pick_from_list(f"History #{hid}", [
+                ("replay", "Replay now with identical settings"),
+                ("preset", "Save as a named preset"),
+            ])
+            if h_act == "replay":
+                try:
+                    item = resolve_history_entry(hid)
+                    res = deploy_up(
+                        recipe_name=item["recipe"], gpu=item.get("gpu"), tpu=item.get("tpu"),
+                        model=item.get("model"), served_name=item.get("served_model"),
+                        local_port=item.get("local_port"), remote_port=item.get("remote_port"),
+                        high_mem=item.get("high_mem"), drive_cache=item.get("drive_cache"),
+                        extra_args=item.get("extra_args") or [], custom_cmd=item.get("custom_cmd", ""),
+                    )
+                    print_connection_summary(res, reveal=True)
+                except Exception as e:
+                    print(f"replay failed: {e}")
+            elif h_act == "preset":
+                pname = input("Preset name: ").strip()
+                if pname:
+                    src = resolve_history_entry(hid)
+                    presets = load_presets()
+                    presets[pname] = {k: src.get(k) for k in ("recipe", "gpu", "tpu", "model", "served_model", "local_port", "remote_port", "high_mem", "drive_cache", "extra_args", "custom_cmd")}
+                    presets[pname]["saved_at"] = now_iso()
+                    save_presets(presets)
+                    print(f"Saved preset '{pname}'.")
+            if sys.stdin.isatty():
+                input("\nPress Enter to continue...")
+
+        elif choice == "presets":
+            presets = load_presets()
+            p_items = [(k, f"{k:14s} · [{p.get('gpu')}] · {p['recipe']} · {p['model']}") for k, p in sorted(presets.items())]
+            p_items.append(("__save_last__", "+ Save last history entry as a new preset"))
+            picked = pick_from_list("Saved Presets", p_items)
+            if not picked:
+                continue
+            if picked == "__save_last__":
+                pname = input("Preset name: ").strip()
+                if pname:
+                    try:
+                        src = resolve_history_entry("last")
+                        presets[pname] = {k: src.get(k) for k in ("recipe", "gpu", "tpu", "model", "served_model", "local_port", "remote_port", "high_mem", "drive_cache", "extra_args", "custom_cmd")}
+                        presets[pname]["saved_at"] = now_iso()
+                        save_presets(presets)
+                        print(f"Saved preset '{pname}'.")
+                    except Exception as e:
+                        print(f"save failed: {e}")
+            else:
+                p_act = pick_from_list(f"Preset: {picked}", [("run", f"Deploy preset '{picked}' now"), ("rm", f"Delete preset '{picked}'")])
+                if p_act == "run":
+                    p = presets[picked]
+                    try:
+                        res = deploy_up(recipe_name=p["recipe"], gpu=p.get("gpu"), model=p.get("model"), local_port=p.get("local_port"), preset_name=picked)
+                        print_connection_summary(res, reveal=True)
+                    except Exception as e:
+                        print(f"preset run failed: {e}")
+                elif p_act == "rm":
+                    presets.pop(picked, None)
+                    save_presets(presets)
+                    print(f"Removed preset '{picked}'.")
+            if sys.stdin.isatty():
+                input("\nPress Enter to continue...")
+
+        elif choice == "setup":
+            setup_items = [
+                ("install", "Install / update google-colab-cli (isolated venv)"),
+                ("login", "Login to Google Colab (OAuth2 browser flow)"),
+                ("usage", "Check Colab Compute Unit balance (usage)"),
+                ("keymode", f"Toggle API key mode (current: {cfg['api_key_mode']})"),
+                ("rotate", "Rotate fixed API key"),
+                ("drive", f"Toggle Google Drive HF cache (current: {'ON' if cfg.get('drive_cache') else 'off'})"),
+                ("hf", f"Set HF_TOKEN (current: {mask_secret(cfg.get('hf_token', ''))})"),
+                ("mutualist", f"Set mutualist endpoints_file ({cfg.get('mutualist_endpoints_file') or default_mutualist_path()})"),
+                ("logout", "Logout of Google Colab"),
+            ]
+            s_act = pick_from_list("Setup & Auth", setup_items)
+            if s_act == "install":
+                cmd_install(argparse.Namespace(dry_run=False, json=False))
+            elif s_act == "login":
+                cmd_login(argparse.Namespace(hf_token=None, api_key_mode=None, api_key=None, default_gpu=None, mutualist_endpoints=None, drive_cache=None, no_browser=False))
+            elif s_act == "usage":
+                cmd_usage(argparse.Namespace(json=False))
+            elif s_act == "keymode":
+                cfg["api_key_mode"] = "ephemeral" if cfg["api_key_mode"] == "fixed" else "fixed"
+                save_config(cfg)
+                print(f"api_key_mode = {cfg['api_key_mode']}")
+            elif s_act == "rotate":
+                cfg["api_key"] = generate_api_key()
+                save_config(cfg)
+                print(f"Rotated fixed API key: {cfg['api_key']}")
+            elif s_act == "drive":
+                cfg["drive_cache"] = not bool(cfg.get("drive_cache"))
+                save_config(cfg)
+                print(f"drive_cache = {cfg['drive_cache']}")
+            elif s_act == "hf":
+                hf = getpass.getpass("HF_TOKEN: ").strip()
+                if hf:
+                    cfg["hf_token"] = hf
+                    save_config(cfg)
+                    print("Saved HF_TOKEN (chmod 600).")
+            elif s_act == "mutualist":
+                mf = input("Path to mutualist endpoints.json (blank = managed default): ").strip()
+                cfg["mutualist_endpoints_file"] = mf
+                save_config(cfg)
+                sync_mutualist(cfg)
+                print(f"mutualist_endpoints_file = {mf or default_mutualist_path()}")
+            elif s_act == "logout":
+                cmd_logout(argparse.Namespace())
+            if s_act and sys.stdin.isatty():
+                input("\nPress Enter to continue...")
+
+        elif choice == "web":
+            return cmd_web(argparse.Namespace(port=0, tab="deploy", no_open=False))
+
+
+# --------------------------------------------------------------------------- parser
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="colab-gpu", description="Deploy OpenAI-compatible models on Google Colab GPUs and connect your plugins.")
+    p.add_argument("--version", action="version", version=f"colab-gpu {VERSION}")
+    sub = p.add_subparsers(dest="command")
+
+    sp = sub.add_parser("install", help="Install google-colab-cli in isolated venv and link ~/.local/bin/colab-gpu")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_install)
+
+    sp = sub.add_parser("doctor", help="Check colab CLI, ssh, OAuth status, HF token and mutualist sync")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_doctor)
+
+    sp = sub.add_parser("recipes", help="List built-in and user deployment recipes")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_recipes)
+
+    sp = sub.add_parser("usage", help="Show Google Colab Compute Unit balance and burn rate")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_usage)
+
+    sp = sub.add_parser("login", help="Authenticate Google Colab OAuth2 and save credentials/preferences")
+    sp.add_argument("--hf-token", default=None)
+    sp.add_argument("--api-key-mode", choices=("fixed", "ephemeral"), default=None)
+    sp.add_argument("--api-key", default=None)
+    sp.add_argument("--default-gpu", default=None)
+    sp.add_argument("--mutualist-endpoints", default=None)
+    sp.add_argument("--drive-cache", action=argparse.BooleanOptionalAction, default=None)
+    sp.add_argument("--no-browser", action="store_true")
+    sp.set_defaults(func=cmd_login)
+
+    sp = sub.add_parser("logout", help="Sign out of Google Colab OAuth2")
+    sp.set_defaults(func=cmd_logout)
+
+    sp = sub.add_parser("up", help="Provision Colab GPU, deploy model, start SSH tunnel, and sync mutualist")
+    sp.add_argument("--recipe", "-r", default="qwen4-fp8")
+    sp.add_argument("--gpu", "-g", default=None, help="T4 | L4 | G4 | A100 | H100")
+    sp.add_argument("--tpu", default=None, help="v5e1 | v6e1")
+    sp.add_argument("--model", "-m", default=None)
+    sp.add_argument("--served-name", default=None)
+    sp.add_argument("--session", "-s", default=None)
+    sp.add_argument("--port", "-p", type=int, default=None)
+    sp.add_argument("--remote-port", type=int, default=None)
+    sp.add_argument("--high-mem", action="store_true")
+    sp.add_argument("--no-high-mem", action="store_true")
+    sp.add_argument("--drive-cache", action="store_true")
+    sp.add_argument("--no-drive-cache", action="store_true")
+    sp.add_argument("--api-key", default=None)
+    sp.add_argument("--extra-arg", action="append", default=[])
+    sp.add_argument("--cmd", default="")
+    sp.add_argument("--timeout", type=int, default=600)
+    sp.add_argument("--no-wait", action="store_true")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_up)
+
+    sp = sub.add_parser("status", help="Show active deployments, tunnel health, and nvidia-smi")
+    sp.add_argument("session", nargs="?", default=None)
+    sp.add_argument("--local", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("logs", help="Tail remote model server log or local SSH tunnel log")
+    sp.add_argument("session", nargs="?", default=None)
+    sp.add_argument("-n", "--lines", type=int, default=80)
+    sp.add_argument("--tunnel", action="store_true")
+    sp.set_defaults(func=cmd_logs)
+
+    sp = sub.add_parser("info", help="Print active connection details (url, model, api_key)")
+    sp.add_argument("session", nargs="?", default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--env", action="store_true")
+    sp.add_argument("--mutualist", action="store_true")
+    sp.add_argument("--reveal", action="store_true")
+    sp.set_defaults(func=cmd_info)
+
+    sp = sub.add_parser("down", help="Close SSH tunnel and terminate Colab runtime (stops CU burn)")
+    sp.add_argument("session", nargs="?", default=None)
+    sp.add_argument("--all", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_down)
+
+    sp = sub.add_parser("history", help="Show past deployments")
+    sp.add_argument("-n", "--limit", type=int, default=20)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_history)
+
+    sp = sub.add_parser("replay", help="Replay a previous deployment from history")
+    sp.add_argument("target", nargs="?", default="last", help="last | #id | id | session")
+    sp.add_argument("--recipe", default=None)
+    sp.add_argument("--gpu", default=None)
+    sp.add_argument("--tpu", default=None)
+    sp.add_argument("--model", default=None)
+    sp.add_argument("--served-name", default=None)
+    sp.add_argument("--session", default=None)
+    sp.add_argument("--port", type=int, default=None)
+    sp.add_argument("--high-mem", action=argparse.BooleanOptionalAction, default=None)
+    sp.add_argument("--extra-arg", action="append", default=[])
+    sp.add_argument("--timeout", type=int, default=600)
+    sp.add_argument("--no-wait", action="store_true")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_replay)
+
+    sp = sub.add_parser("preset", help="Manage named deployment presets")
+    psub = sp.add_subparsers(dest="preset_action", required=True)
+    p_ls = psub.add_parser("ls", help="List presets")
+    p_ls.add_argument("--json", action="store_true")
+    p_show = psub.add_parser("show", help="Show a preset")
+    p_show.add_argument("name")
+    p_rm = psub.add_parser("rm", help="Delete a preset")
+    p_rm.add_argument("name")
+    p_save = psub.add_parser("save", help="Save a preset from history or flags")
+    p_save.add_argument("name")
+    p_save.add_argument("from_history", nargs="?", default=None)
+    p_save.add_argument("--recipe", default=None)
+    p_save.add_argument("--gpu", default=None)
+    p_save.add_argument("--model", default=None)
+    p_save.add_argument("--port", type=int, default=None)
+    p_save.add_argument("--extra-arg", action="append", default=[])
+    p_save.add_argument("--json", action="store_true")
+    p_run = psub.add_parser("run", help="Deploy a saved preset")
+    p_run.add_argument("name")
+    p_run.add_argument("--gpu", default=None)
+    p_run.add_argument("--model", default=None)
+    p_run.add_argument("--port", type=int, default=None)
+    p_run.add_argument("--session", default=None)
+    p_run.add_argument("--timeout", type=int, default=600)
+    p_run.add_argument("--no-wait", action="store_true")
+    p_run.add_argument("--dry-run", action="store_true")
+    p_run.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_preset)
+
+    sp = sub.add_parser("config", help="View or edit colab-gpu configuration")
+    csub = sp.add_subparsers(dest="cfg_action", required=True)
+    c_ls = csub.add_parser("list")
+    c_ls.add_argument("--json", action="store_true")
+    c_ls.add_argument("--reveal", action="store_true")
+    c_get = csub.add_parser("get")
+    c_get.add_argument("key")
+    c_get.add_argument("--reveal", action="store_true")
+    c_set = csub.add_parser("set")
+    c_set.add_argument("pair")
+    c_set.add_argument("value", nargs="?")
+    csub.add_parser("rotate-key")
+    sp.set_defaults(func=cmd_config)
+
+    sp = sub.add_parser("mutualist", help="Inspect or sync mutualist endpoints_file")
+    msub = sp.add_subparsers(dest="m_action", required=True)
+    msub.add_parser("path")
+    msub.add_parser("show")
+    m_sync = msub.add_parser("sync")
+    m_sync.add_argument("--file", default=None)
+    sp.set_defaults(func=cmd_mutualist)
+
+    sp = sub.add_parser("ui", help="Interactive terminal menu")
+    sp.set_defaults(func=cmd_ui)
+
+    sp = sub.add_parser("web", help="Launch offline localhost web panel on 127.0.0.1")
+    sp.add_argument("--port", type=int, default=0)
+    sp.add_argument("--tab", default="deploy", choices=("deploy", "active", "history", "auth"))
+    sp.add_argument("--no-open", action="store_true")
+    sp.set_defaults(func=cmd_web)
+
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        return cmd_ui(args)
+    try:
+        return int(args.func(args))
+    except Exception as e:
+        if getattr(args, "json", False):
+            print(json.dumps({"error": str(e)}))
+        else:
+            print(f"error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
