@@ -6,7 +6,7 @@
   "default_model": "Qwen/Qwen4-35B-A3B-FP8",
   "recommended_gpus": ["G4", "H100", "A100"],
   "default_gpu": "G4",
-  "default_high_mem": true,
+  "default_high_mem": false,
   "remote_port": 8000,
   "api_path": "/v1",
   "health_path": "/v1/models",

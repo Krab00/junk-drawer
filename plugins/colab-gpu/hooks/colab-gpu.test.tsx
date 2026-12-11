@@ -49,7 +49,7 @@ test('state helpers: recipe selection, argv builder, masking, JSON parsing', () 
     '--gpu', 'G4',
     '--model', 'Qwen/Qwen4-35B-A3B-FP8',
     '--port', '8000',
-    '--high-mem', '--no-drive-cache', '--no-wait', '--json',
+    '--no-high-mem', '--no-drive-cache', '--no-wait', '--json',
   ])
 
   expect(maskSecret('')).toBe('(unset)')

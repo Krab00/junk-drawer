@@ -661,6 +661,15 @@ def probe_http_health(local_port: int, health_path: str, api_key: str, timeout_s
         return False, str(e)
 
 
+def strip_keyring_warnings(text: str) -> str:
+    kept = []
+    for line in (text or "").splitlines():
+        if "OAuth token from the OS keyring" in line or "OAuth token to the OS keyring" in line or "Keyring '" in line:
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
 def run_cmd(
     argv: List[str],
     input_text: Optional[str] = None,
@@ -791,7 +800,8 @@ def deploy_up(
     if not ssh_bin:
         raise RuntimeError("`ssh` binary not found in PATH.")
 
-    # 1. Provision Colab runtime
+    # 1. Provision Colab runtime (large GPUs like H100/G4/A100 already come in a single high-RAM
+    # shape and return HTTP 400 if --high-mem is passed; retry automatically without --high-mem).
     new_argv = [colab_bin, "new", "-s", resolved_session]
     if resolved_tpu:
         new_argv += ["--tpu", resolved_tpu]
@@ -800,8 +810,16 @@ def deploy_up(
     if resolved_high_mem:
         new_argv.append("--high-mem")
     r_new = run_cmd(new_argv, check=False, timeout=90, env=colab_env(force_file_token=True))
+    if r_new.returncode != 0 and resolved_high_mem and resolved_gpu in ("H100", "G4", "A100"):
+        retry_argv = [a for a in new_argv if a != "--high-mem"]
+        r_retry = run_cmd(retry_argv, check=False, timeout=90, env=colab_env(force_file_token=True))
+        if r_retry.returncode == 0:
+            r_new = r_retry
+            resolved_high_mem = False
+        else:
+            r_new = r_retry
     if r_new.returncode != 0:
-        raw_err = (r_new.stderr or r_new.stdout).strip()
+        raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout)
         if "authorization code" in raw_err.lower() or "visit this url" in raw_err.lower() or "eof when reading a line" in raw_err.lower():
             raise RuntimeError("Not logged in to Google Colab yet — open [4:auth] and press [l] to login.")
         raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {raw_err}")
@@ -1093,8 +1111,8 @@ def cmd_usage(args: argparse.Namespace) -> int:
             print(f"error: {msg}", file=sys.stderr)
         return 1
     r = run_cmd([colab_bin, "usage"], check=False, timeout=12, env=colab_env(force_file_token=True))
-    out_text = r.stdout.strip()
-    err_text = r.stderr.strip()
+    out_text = strip_keyring_warnings(r.stdout)
+    err_text = strip_keyring_warnings(r.stderr)
     if r.returncode != 0 and ("authorization code" in (out_text + err_text).lower() or "visit this url" in (out_text + err_text).lower()):
         err_text = "Not logged in yet — pick Login (OAuth2) first."
         out_text = ""

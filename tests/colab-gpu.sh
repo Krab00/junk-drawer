@@ -99,8 +99,8 @@ key=$(jq -r '.api_key' <<<"$up_json")
 [ "$model" = "Qwen/Qwen4-35B-A3B-FP8" ] || fail "unexpected model: $model"
 case "$key" in sk-colab-*) ;; *) fail "unexpected api_key: $key" ;; esac
 
-# Verify colab new --gpu G4 --high-mem was called
-grep -q "new -s qwen4-fp8-g4 --gpu G4 --high-mem" "$tmp/stub.log" || fail "colab new args missing"
+# Verify colab new --gpu G4 was called (without --high-mem for single-shape large GPUs)
+grep -q "new -s qwen4-fp8-g4 --gpu G4" "$tmp/stub.log" || fail "colab new args missing"
 
 # Verify mutualist file has colab endpoint FIRST and preserves foreign endpoint SECOND
 [ "$(jq -r '.endpoints | length' "$USER_MUT")" = "2" ] || fail "expected 2 mutualist endpoints"

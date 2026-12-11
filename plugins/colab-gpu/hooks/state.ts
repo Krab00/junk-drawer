@@ -133,11 +133,11 @@ export type PaneState = {
 }
 
 export const FALLBACK_RECIPES: RecipeInfo[] = [
-  { name: 'qwen4-fp8', title: 'Qwen4-35B-A3B (FP8 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', default_high_mem: true, min_vram_gb: 48 },
-  { name: 'qwen4-bf16', title: 'Qwen4-35B-A3B (BF16 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B', default_gpu: 'G4', default_high_mem: true, min_vram_gb: 80 },
+  { name: 'qwen4-fp8', title: 'Qwen4-35B-A3B (FP8 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', default_high_mem: false, min_vram_gb: 48 },
+  { name: 'qwen4-bf16', title: 'Qwen4-35B-A3B (BF16 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B', default_gpu: 'G4', default_high_mem: false, min_vram_gb: 80 },
   { name: 'qwen4-gguf', title: 'Qwen4-35B-A3B (GGUF · llama.cpp)', backend: 'llamacpp', default_model: 'unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M', default_gpu: 'L4', default_high_mem: true, min_vram_gb: 16 },
-  { name: 'vllm', title: 'Generic vLLM', backend: 'vllm', default_model: 'Qwen/Qwen3-32B', default_gpu: 'G4', default_high_mem: true, min_vram_gb: 22 },
-  { name: 'sglang', title: 'Generic SGLang', backend: 'sglang', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', default_high_mem: true, min_vram_gb: 48 },
+  { name: 'vllm', title: 'Generic vLLM', backend: 'vllm', default_model: 'Qwen/Qwen3-32B', default_gpu: 'G4', default_high_mem: false, min_vram_gb: 22 },
+  { name: 'sglang', title: 'Generic SGLang', backend: 'sglang', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', default_high_mem: false, min_vram_gb: 48 },
   { name: 'llamacpp', title: 'Generic llama.cpp', backend: 'llamacpp', default_model: 'unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M', default_gpu: 'L4', default_high_mem: false, min_vram_gb: 15 },
   { name: 'custom', title: 'Custom HTTP Server', backend: 'custom', default_model: 'custom', default_gpu: 'L4', default_high_mem: false, min_vram_gb: 15 },
 ]
@@ -182,7 +182,7 @@ export function initialState(): PaneState {
       gpu: 'G4',
       model: 'Qwen/Qwen4-35B-A3B-FP8',
       port: '8000',
-      highMem: true,
+      highMem: false,
       driveCache: false,
     },
   }
