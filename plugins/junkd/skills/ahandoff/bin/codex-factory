@@ -53,12 +53,20 @@ def resume_arguments(report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["start", "resume", "pause", "status"])
+    parser.add_argument("command", choices=["start", "resume", "pause", "status", "answer"])
+    parser.add_argument("answer", nargs="?")
     parser.add_argument("--task", default="all")
     parser.add_argument("--base")
     parser.add_argument("--fresh", metavar="CHECKPOINT")
     parser.add_argument("--foreground", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
+    if args.command == "answer":
+        if not args.answer or not args.answer.strip():
+            parser.error("answer requires non-empty operator text")
+        if args.base:
+            parser.error("answer uses the recorded factory base")
+    elif args.answer is not None:
+        parser.error("operator text is supported only by answer")
     task = args.task
     backlog = task == "all"
     if not re.fullmatch(r"[A-Za-z0-9_-]+", task):
@@ -68,6 +76,7 @@ def main():
     os.umask(0o077)
     skills = Path(__file__).resolve().parents[2]
     orch_state = skills / "orch/bin/orch-state"
+    interactive_project = Path.cwd().resolve()
     project = Path(subprocess.check_output([orch_state, "root"], text=True).strip()).resolve()
     explicit_orch_checkout = project if (project.name == "orch" or project.name.startswith("orch-")) and project.parent.name == ".worktrees" else None
     if explicit_orch_checkout:
@@ -259,7 +268,8 @@ def main():
         try:
             with subprocess.Popen(cmd, stdin=instructions, stdout=output, stderr=errors,
                                   start_new_session=True, cwd=state.get("worker_cwd", str(project)),
-                                  env={**os.environ, "JUNKD_FACTORY_WORKER": "1"}) as worker:
+                                  env={**os.environ, "JUNK_DRAWER_RUNTIME": "codex",
+                                       "JUNKD_FACTORY_WORKER": "1"}) as worker:
                 checkpoint_deadline = time.monotonic() + 120
                 while worker.poll() is None:
                     if (pause.exists() or (not checkpointing and rotate.exists())
@@ -354,6 +364,18 @@ def main():
 
     def read():
         return json.loads(state_file.read_text()) if state_file.exists() else {"task": task, "phase": "IDLE"}
+
+    def print_status(state):
+        thread = os.environ.get("CODEX_THREAD_ID")
+        view = dict(state)
+        armed = None
+        if thread:
+            result = subprocess.run([Path(__file__).resolve().with_name("codex-handoff"), "status"],
+                                    cwd=interactive_project, capture_output=True, text=True)
+            if result.returncode == 0:
+                armed = result.stdout.strip() == "armed"
+        view["interactive"] = {"thread_id": thread, "project": str(interactive_project), "armed": armed}
+        print(json.dumps(view))
 
     def save():
         tmp = state_file.with_suffix(".tmp")
@@ -451,7 +473,7 @@ def main():
                 pause.touch()
                 return
             if args.command == "status":
-                print(json.dumps(read()))
+                print_status(read())
                 return
             sys.exit("worker active")
         state = read()
@@ -462,7 +484,7 @@ def main():
                     consume(stream)
             finish()
         if args.command == "status":
-            print(json.dumps(state))
+            print_status(state)
             return
         if args.command == "pause":
             return
@@ -494,6 +516,16 @@ def main():
                 tasks_dir = Path(subprocess.check_output([orch_state, "tasks-dir"], cwd=state["canonical_checkout"], text=True).strip())
                 spec = tasks_dir / (task + ".md")
                 prompt = f"Work on the explicitly selected task {task}. Read {spec.relative_to(project)}. " + orchestrate()
+        elif args.command == "answer":
+            if (not thread or state["phase"] != "WAITING_HUMAN" or state.get("worker_outcome") != "WAITING"
+                    or not state.get("started") or not state.get("completed") or state.get("error")):
+                sys.exit("answer requires a completed worker turn reporting BACKLOG: WAITING")
+            state.pop("checkpoint", None)
+            state.pop("source", None)
+            prompt = (orchestrate() + "\n\nThe operator supplied the following answer to your recorded "
+                      "question. If waiting on a task-draft question file, record the answer on its A: line "
+                      "before continuing. Follow normal approval and sandbox requirements. "
+                      "Operator answer:\n" + args.answer)
         else:
             if not thread:
                 sys.exit("no recorded worker id; inspect worker.jsonl before retrying")

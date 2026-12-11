@@ -113,9 +113,13 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), 
     mode.write_text("noop")
     assert ctl("resume", "--foreground", check=False).returncode
     assert state()["phase"] == "WAITING_HUMAN" and state()["thread_id"] == old
+    rejected = ctl("answer", "not an actual question", check=False)
+    assert rejected.returncode and "completed worker turn reporting BACKLOG: WAITING" in rejected.stderr
     mode.write_text("error")
     assert ctl("resume", "--foreground", check=False).returncode
     assert state()["error"] == "approval required" and state()["thread_id"] == old
+    rejected = ctl("answer", "approve", check=False)
+    assert rejected.returncode and "completed worker turn reporting BACKLOG: WAITING" in rejected.stderr
 
     def handoff(cmd, thread, *args, content=None):
         return subprocess.run([bin_dir / "codex-handoff", cmd, *args], input=content, capture_output=True,
@@ -153,6 +157,14 @@ import fcntl, json, os, shutil, subprocess, sys, time
 from pathlib import Path
 prompt = sys.stdin.read()
 if sys.argv[1:] == ["exec", "--model", "gpt-6.2-astra", "resume", "OLD", "--json", "-"]:
+    if "Operator answer:" in prompt:
+        assert prompt.endswith("Operator answer:\\nUse $(touch unwanted); keep literal")
+        assert "A: line" in prompt
+        print(json.dumps({"type":"thread.started","thread_id":"OLD"}), flush=True)
+        Path(".worktrees/orch/.orch/tasks/T2.md").write_text("---\\nstatus: done\\n---\\n")
+        print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"BACKLOG: DRAINED"}}), flush=True)
+        print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5}}), flush=True)
+        sys.exit(0)
     assert "Markdown handoff only" in prompt
     child_lock = open("detached-child", "a")
     fcntl.flock(child_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -161,7 +173,7 @@ if sys.argv[1:] == ["exec", "--model", "gpt-6.2-astra", "resume", "OLD", "--json
     print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), flush=True)
     sys.exit(0)
 assert sys.argv[1:] == ["exec", "--model", "gpt-6.2-astra", "--json", "-"]
-assert os.environ["JUNKD_FACTORY_WORKER"] == "1"
+assert os.environ["JUNKD_FACTORY_WORKER"] == "1" and os.environ["JUNK_DRAWER_RUNTIME"] == "codex"
 task = Path(".worktrees/orch/.orch/tasks/T2.md")
 third = task.with_name("T3.md")
 if Path("scenario").exists():
@@ -230,12 +242,48 @@ time.sleep(30)
 """.replace("OLD", old).replace("NEW", new).replace("LAST", last))
     fake.chmod(0o755)
 
-    def ctl(cmd, *extra, check=True, cwd=project):
-        return subprocess.run([bin_dir / "ahandoff-ctl", "codex", cmd, *extra], cwd=cwd, env=env,
+    host_env = {k: v for k, v in env.items() if k not in (
+        "JUNK_DRAWER_RUNTIME", "CLAUDECODE", "KIMI_PLUGIN_ROOT", "OPENCODE", "OPENCODE_PID",
+        "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_LS_ADDRESS",
+        "PLUGIN_DATA", "AHANDOFF_AGY_BIN", "PLUGIN_ROOT")}
+    host_env.update(HOME=tmp + "/shell-home", JD_DATA=tmp + "/agy")
+    env = {**host_env, "CODEX_THREAD_ID": old}
+
+    def ctl(*args, check=True, cwd=project, override=None):
+        return subprocess.run([bin_dir / "ahandoff-ctl", *args], cwd=cwd, env=env if override is None else override,
                               capture_output=True, text=True, timeout=15, check=check)
 
     def state():
         return json.loads(ctl("status").stdout)
+
+    assert json.loads(ctl().stdout)["phase"] == "IDLE"
+    assert json.loads(ctl("factory", "status").stdout)["phase"] == "IDLE"
+    assert ctl("--base", "release", check=False).returncode
+    assert state()["phase"] == "IDLE" and not (project / "started").exists()
+    ctl("arm")
+    assert ctl("interactive", "status").stdout.strip() == "armed"
+    assert state()["interactive"] == {"thread_id": old, "project": str(project), "armed": True}
+    ctl("disarm")
+    assert not state()["interactive"]["armed"]
+    subdir = project / "subdir"
+    subdir.mkdir()
+    ctl("arm", "--repo", str(subdir))
+    assert ctl("interactive", "status", cwd=subdir).stdout.strip() == "armed"
+    assert json.loads(ctl("status", "--repo", str(subdir)).stdout)["interactive"] == {
+        "thread_id": old, "project": str(subdir), "armed": True}
+    ctl("disarm", cwd=subdir)
+
+    # A profile alone and explicit other harness markers must preserve the
+    # Antigravity status route rather than starting or inspecting Codex.
+    plain = {k: v for k, v in host_env.items() if k != "CODEX_THREAD_ID"}
+    agy = {**env, "ANTIGRAVITY_CONVERSATION_ID": "agy-current", "JD_DATA": tmp + "/agy"}
+    for other in (plain, agy, {**env, "JUNK_DRAWER_RUNTIME": "agy"},
+                  {**env, "JUNK_DRAWER_RUNTIME": "unknown"}):
+        assert "supervisor_alive" in json.loads(ctl("status", "--json", override=other).stdout)
+    assert json.loads(ctl("status", override={**agy, "JUNK_DRAWER_RUNTIME": "codex"}).stdout)["phase"] == "IDLE"
+    assert json.loads(ctl("status", override={**env, "ANTIGRAVITY_CONVERSATION_ID": ""}).stdout)["task"] == "all"
+    assert "supervisor_alive" in json.loads(ctl("status", "--json", "--session", "agy-current").stdout)
+    assert not (project / "started").exists()
 
     ctl("start", "--base", "release")
     for _ in range(80):
@@ -276,6 +324,13 @@ time.sleep(30)
         env["CODEX_HOME"] = tmp + "/case-" + outcome
         ctl("start", "--base", "release", "--foreground", check=False)
         assert state()["phase"] == expected, state()
+        if outcome == "WAITING":
+            assert state()["worker_report"] == "BACKLOG: WAITING"
+            ctl("answer", "Use $(touch unwanted); keep literal", "--foreground")
+            assert state()["phase"] == "DRAINED" and state()["thread_id"] == old
+            assert not (project / "unwanted").exists()
+        elif expected == "WAITING_HUMAN":
+            assert ctl("answer", "not a question", check=False).returncode
 
     # Previously unfinished IDs and the designated checkout must remain available.
     for entry in (project / ".orch/tasks").glob("*.md"):
@@ -323,6 +378,16 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5}}), flush=Tr
     assert ctl("start", "--foreground").returncode == 0
     first = json.loads(ctl("status").stdout)
     assert first["phase"] == "DRAINED"
+    # A Git subdirectory shares the factory root, while interactive hooks
+    # preserve their exact invocation cwd and thread key.
+    env["CODEX_THREAD_ID"] = old
+    subdir = project / "subdir"
+    subdir.mkdir()
+    assert ctl("arm", "--repo", str(subdir)).returncode == 0
+    subdir_status = json.loads(ctl("status", "--repo", str(subdir)).stdout)
+    assert subdir_status["thread_id"] == first["thread_id"]
+    assert subdir_status["interactive"] == {"thread_id": old, "project": str(subdir), "armed": True}
+    assert ctl("disarm", "--repo", str(subdir)).returncode == 0
     second_task = task.with_name("T2.md")
     second_task.write_text("---\nstatus: todo\n---\n")
     assert ctl("start", "--foreground", "--base", "next-release").returncode == 0

@@ -93,7 +93,7 @@ source it fails with "not configured as a Git marketplace".
 
 Invoke Codex workflows by their qualified skill names, for example `$junkd:orch-init`, `$junkd:orch`, `$junkd:tldr`,
 or `$junkd:handoff` (bare names also work when resolved uniquely). Save an interactive checkpoint with `$junkd:handoff checkpoint`, open a fresh thread, and invoke
-`$junkd:handon <id>` to load it. Resume a selected orch task with `$junkd:orch <id>` when ready. The tested host is Codex CLI 0.174.0. See the
+`$junkd:handon <id>` to load it. Resume a selected orch task with `$junkd:orch <id>` when ready. For detached backlog orchestration, use `$junkd:ahandoff start [--base <branch>]`; bare `$junkd:ahandoff` shows status. The tested host is Codex CLI 0.174.0. See the
 [junkd host parity matrix](plugins/junkd/README.md#codex-cli-01740-parity) for tests and limits. Desktop integration
 is unverified, and Desktop does not render the native CLI footer.
 
@@ -171,7 +171,7 @@ With trusted Codex hooks, `$junkd set orch_guard=always` opts in to the root del
 `$orch` or `$junkd:orch`. It blocks root source patches and recognized direct implementation/test commands while
 allowing children and orchestration bookkeeping. A new ordinary user turn deactivates it; `$junkd set orch_guard=off`
 disables it. Shell recognition is limited to common direct commands. Interactive checkpoint requests require explicit
-arming with `$junkd:ahandoff arm`; the explicitly selected task factory can resume the recorded CLI thread. Automatic
+arming with `$junkd:ahandoff arm`; inspect it with `$junkd:ahandoff interactive status`. Control the detected Codex factory with `start`, `status`, `pause`, `resume` or `answer "<text>"` after a recorded worker question. Automatic
 quota recovery is unavailable on Codex. The dashboard and watchdog report scoped spawn edges and Git metadata from recorded launch directories,
 with explicit refresh.
 
@@ -189,7 +189,7 @@ line's wiring and `$.junkd` for other mods.
 - Antigravity CLI (`agy`): `bin/agy-plugin.sh --validate` installs `junkd` and `junk-drawer` into
   `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}`; skills answer as `/junkd:<name>` (and `/junk-drawer:junk-drawer`), `statusline-setup --agy on` wires the
   status line, `/junkd:junkd` drives the Duet UI (arrow menu or `/junkd:junkd web`), and `/junkd:ahandoff` runs the 24/7 factory.
-- Codex: `codex plugin add junkd@junk-drawer`; the skills answer as `$handoff`, `$orch-init`, `$orch`, `$direction`,
+- Codex: `codex plugin add junkd@junk-drawer`; the skills answer as `$handoff`, `$ahandoff`, `$orch-init`, `$orch`, `$direction`,
   `$tldr`, `$ctx-limit`, `$ctx-tokens`, `$statusline`.
 - Kimi: `/plugins marketplace /abs/path/to/junk-drawer/kimi-marketplace.json` from a clone (see "Install in Kimi
   Code CLI"); the skills answer as `/skill:<name>`, and its manifest declares tldr's terse-mode hook and
