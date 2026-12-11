@@ -1,7 +1,7 @@
 {
   "name": "mutualist",
   "description": "Agent tool (mcp__mutualist__Agent) that runs its own agent loop on a non-Anthropic model through an OpenAI-format chat/completions endpoint. The mutualist agent can read and write files and run shell commands; prompts and file content go to the configured endpoint.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": {
     "name": "Krab00"
   },

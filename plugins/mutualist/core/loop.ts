@@ -1,32 +1,43 @@
 import { AGENT_MODES, ID_PATTERN, MAX_INLINE_RETRY_AFTER_S, MAX_REQUESTS, REASONING_LEVELS } from './contract'
-import type { AgentInput, AgentMode, ChatRequest, Deps, Endpoint, History, RunnerKind, Settings, Timing, ToolOutcome, TurnMeta, TurnResult, Usage } from './contract'
+import type { AgentInput, AgentMode, ChatRequest, Deps, Endpoint, FileChange, History, RunnerKind, Settings, Timing, ToolOutcome, TurnMeta, TurnResult, Usage } from './contract'
 import { effectiveRunner, loadEndpoints, redact } from './endpoints'
+import type { PluginContext } from './endpoints'
 import { loadHistory, saveHistory, trimToFit, truncateToolOutput } from './history'
 import { requestCompletion } from './http'
 import type { CompletionResult } from './http'
 import { runCliRunner } from './runners'
-import { resolvePath, runTool, toolSchemas } from './tools'
+import { requiredHostTools, resolvePath, runTool, toolSchemas } from './tools'
+import type { ToolRunContext } from './tools'
 
 export const SYSTEM_PROMPT = [
   'You are a coding agent working for a calling agent, which gives you a task and reads your final reply.',
   'Tools: read_file, write_file, edit_file and shell work in your working directory; ask_caller sends one question to the calling agent.',
+  'Read a file before editing or overwriting it; never rewrite an unread file, ask the caller instead.',
   'Do the task with the tools, then reply with a short final answer and no tool call.',
   'Use ask_caller only when you cannot proceed without an answer.',
 ].join(' ')
 
-function systemPrompt(deps: Deps, mode: AgentMode): string {
-  if (!deps.callHostTool) {
-    return mode === 'read_only'
-      ? SYSTEM_PROMPT + ' Mode: read_only — you may only use read_file and ask_caller.'
-      : SYSTEM_PROMPT
+function systemPrompt(
+  deps: Deps,
+  mode: AgentMode,
+  writeRoot: string,
+  hostToolsOverride?: readonly string[],
+): string {
+  const usesHost = Boolean(deps.execHostTool || deps.callHostTool)
+  if (!usesHost) {
+    const extras: string[] = []
+    if (mode === 'read_only') extras.push('Mode: read_only — you may only use read_file and ask_caller.')
+    else if (writeRoot !== deps.sessionCwd) extras.push(`Write containment: write_file and edit_file are restricted to write_root (${writeRoot}).`)
+    return extras.length ? SYSTEM_PROMPT + ' ' + extras.join(' ') : SYSTEM_PROMPT
   }
-  const names = toolSchemas(deps, mode).map(t => t.function.name).join(', ')
+  const names = toolSchemas(deps, mode, hostToolsOverride).map(t => t.function.name).join(', ')
   const modeNote = mode === 'read_only'
     ? ' Mode: read_only — only read and search tools are allowed; do not modify files or execute commands.'
-    : ''
+    : ` Write containment: Edit and Write are restricted to write_root (${writeRoot}).`
   return [
     'You are a coding agent working for a calling agent, which gives you a task and reads your final reply.',
     `Tools: ${names} work in your working directory; ask_caller sends one question to the calling agent.${modeNote}`,
+    'Read a file before editing or overwriting it; never rewrite or invent contents for an unread file — ask the caller via ask_caller instead.',
     'Do the task with the tools, then reply with a short final answer and no tool call.',
     'Use ask_caller only when you cannot proceed without an answer.',
   ].join(' ')
@@ -37,13 +48,26 @@ const busy = new Set<string>()
 
 const done = (r: TurnResult): ToolOutcome => ({ result: JSON.stringify(r) })
 
+interface RunState {
+  saved: boolean
+  filesChanged: Map<string, FileChange['change']>
+}
+
 // One tool call: checks the input, loads or creates the history, runs the runner/tool loop, saves the history.
 // A new conversation tries the endpoints in order on its first request; a later turn stays on its recorded endpoint.
-export async function runAgent(input: AgentInput, settings: Settings, deps: Deps): Promise<ToolOutcome> {
+export async function runAgent(
+  input: AgentInput,
+  settings: Settings,
+  deps: Deps,
+  pluginContext?: PluginContext,
+): Promise<ToolOutcome> {
   const i = (input ?? {}) as unknown as Record<string, unknown>
   if (typeof i.prompt !== 'string' || i.prompt === '') return { deny: 'prompt must be a non-empty string' }
   for (const k of ['mutualist_id', 'model', 'cwd']) {
     if (i[k] !== undefined && typeof i[k] !== 'string') return { deny: k + ' must be a string' }
+  }
+  if (i.write_root !== undefined && (typeof i.write_root !== 'string' || i.write_root === '')) {
+    return { deny: 'write_root must be a non-empty string' }
   }
   if (i.mode !== undefined && (typeof i.mode !== 'string' || !(AGENT_MODES as readonly string[]).includes(i.mode))) {
     return { deny: 'mode must be read_only or write' }
@@ -64,39 +88,65 @@ export async function runAgent(input: AgentInput, settings: Settings, deps: Deps
   busy.add(id)
   // Every api_key of every endpoint, removed from whatever the call returns.
   const keys = [settings.apiKey.trim()] // a key is trimmed where it is loaded (loadEndpoints)
+  const state: RunState = { saved: false, filesChanged: new Map() }
+  const formatSuffix = () => {
+    const parts: string[] = []
+    if (state.filesChanged.size > 0) {
+      parts.push('files_changed: ' + JSON.stringify([...state.filesChanged.entries()].map(([path, change]) => ({ path, change }))))
+    }
+    if (state.saved) parts.push('mutualist_id ' + id)
+    return parts.length ? ' (' + parts.join('; ') + ')' : ''
+  }
   try {
-    const listed = await loadEndpoints(settings, deps)
+    const listed = await loadEndpoints(settings, deps, pluginContext)
     if ('endpoints' in listed) keys.push(...listed.endpoints.map(e => e.apiKey))
-    const out = 'deny' in listed ? listed : await turn(input, id, listed.endpoints, keys, deps)
+    const out = 'deny' in listed ? listed : await turn(input, id, listed.endpoints, keys, deps, state)
     return 'deny' in out ? { deny: redact(out.deny, keys) } : { result: redact(out.result, keys) }
   } catch (err) {
-    return { deny: 'mutualist failed: ' + redact(String(err), keys) }
+    return { deny: redact('mutualist failed: ' + String(err) + formatSuffix(), keys) }
   } finally {
     busy.delete(id)
   }
 }
 
-async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: string[], deps: Deps): Promise<ToolOutcome> {
+async function turn(
+  input: AgentInput,
+  id: string,
+  endpoints: Endpoint[],
+  keys: string[],
+  deps: Deps,
+  state: RunState,
+): Promise<ToolOutcome> {
   const callStartMs = Date.now()
-  const mode: AgentMode = input.mode ?? 'write'
   let history: History
-  let saved = false
+  let effectiveMode: AgentMode
+  let modeChanged: string | undefined
+  let writeRoot: string
   // The endpoint of the conversation; undefined until a new conversation's first request is answered.
   let endpoint: Endpoint | undefined
   if (input.mutualist_id !== undefined) {
     const r = await loadHistory(deps, id)
     if ('deny' in r) return r
     history = r.history
-    saved = true
+    state.saved = true
+    deps.onConversationUpdate?.({ id, saved: true, filesChanged: [] })
+    const prevMode: AgentMode = history.mode ?? 'write'
+    effectiveMode = input.mode ?? prevMode
+    if (prevMode !== effectiveMode) modeChanged = `${prevMode}->${effectiveMode}`
+    history.mode = effectiveMode
+
     endpoint = endpoints.find(e => e.name === history.endpoint)
     if (!endpoint) return { deny: 'endpoint ' + history.endpoint + ' of mutualist_id ' + id + ' is no longer configured' }
     const epRunner = effectiveRunner(endpoint)
     if (history.runner && history.runner !== epRunner) {
-      return { deny: 'endpoint ' + endpoint.name + ' changed runner from ' + history.runner + ' to ' + epRunner }
+      return { deny: 'endpoint ' + endpoint.name + ' changed runner from ' + history.runner + ' to ' + epRunner + ' (mutualist_id ' + id + ')' }
     }
     if (input.model !== undefined) history.model = input.model
     if (input.cwd !== undefined) history.cwd = resolvePath(deps.sessionCwd, input.cwd)
     history.cwd ??= deps.sessionCwd
+    if (input.write_root !== undefined) history.write_root = resolvePath(history.cwd, input.write_root)
+    writeRoot = history.write_root ?? history.cwd
+    history.write_root = writeRoot
     if (history.pending_tool_call_id) {
       history.messages.push({ role: 'tool', tool_call_id: history.pending_tool_call_id, content: input.prompt })
       delete history.pending_tool_call_id
@@ -104,13 +154,25 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
       history.messages.push({ role: 'user', content: input.prompt })
     }
   } else {
+    effectiveMode = input.mode ?? 'write'
+    const effectiveCwd = input.cwd !== undefined ? resolvePath(deps.sessionCwd, input.cwd) : deps.sessionCwd
+    writeRoot = input.write_root !== undefined ? resolvePath(effectiveCwd, input.write_root) : effectiveCwd
     history = {
       endpoint: '',
       model: input.model ?? '',
-      cwd: input.cwd !== undefined ? resolvePath(deps.sessionCwd, input.cwd) : deps.sessionCwd,
-      messages: [{ role: 'system', content: systemPrompt(deps, mode) }, { role: 'user', content: input.prompt }],
+      cwd: effectiveCwd,
+      write_root: writeRoot,
+      mode: effectiveMode,
+      files_read: [],
+      files_created: [],
+      messages: [{ role: 'system', content: systemPrompt(deps, effectiveMode, writeRoot) }, { role: 'user', content: input.prompt }],
     }
   }
+
+  const filesReadSet = new Set<string>(history.files_read ?? [])
+  const filesCreatedSet = new Set<string>(history.files_created ?? [])
+  const filesChangedList = (): FileChange[] =>
+    [...state.filesChanged.entries()].map(([path, change]) => ({ path, change }))
 
   let steps = 0
   const stats = { requests: 0 }
@@ -133,19 +195,77 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
     if (usage.completion_tokens > 0 && wallMs > 0) {
       timing.tokens_per_s = Math.round((usage.completion_tokens / (wallMs / 1000)) * 10) / 10
     }
-    const out: TurnMeta = { runner, model, steps, requests: stats.requests, usage, timing }
+    const out: TurnMeta = {
+      runner,
+      model,
+      mode: effectiveMode,
+      ...(modeChanged ? { mode_changed: modeChanged } : {}),
+      files_changed: filesChangedList(),
+      steps,
+      requests: stats.requests,
+      usage,
+      timing,
+    }
     if (servedBy !== undefined) out.served_by = servedBy
     if (retryAfterS !== undefined) out.retry_after_s = retryAfterS
     return out
   }
 
   const save = async () => {
+    history.files_read = [...filesReadSet]
+    history.files_created = [...filesCreatedSet]
     await saveHistory(deps, id, history, keys)
-    saved = true
+    state.saved = true
+    deps.onConversationUpdate?.({ id, saved: true, filesChanged: filesChangedList() })
   }
-  const fail = (text: string): ToolOutcome => ({ deny: saved ? text + ' (mutualist_id ' + id + ')' : text })
-  const schemas = toolSchemas(deps, mode)
+  const fail = (text: string): ToolOutcome => {
+    const parts: string[] = []
+    if (state.filesChanged.size > 0) parts.push('files_changed: ' + JSON.stringify(filesChangedList()))
+    if (state.saved) parts.push('mutualist_id ' + id)
+    return { deny: parts.length ? text + ' (' + parts.join('; ') + ')' : text }
+  }
+
+  const usesHostTools = Boolean(deps.execHostTool || deps.callHostTool)
+  let hostToolsChecked = false
+  let resolvedHostTools: readonly string[] | undefined = deps.hostTools
+
+  const ensureBuiltinTools = async (): Promise<ToolOutcome | undefined> => {
+    if (!usesHostTools || hostToolsChecked) return undefined
+    hostToolsChecked = true
+    const required = requiredHostTools(effectiveMode)
+    if (resolvedHostTools === undefined && deps.probeHostTools) {
+      resolvedHostTools = await deps.probeHostTools(required)
+    }
+    const available = resolvedHostTools ?? required
+    const missing = required.filter(t => !available.includes(t))
+    if (missing.length > 0) {
+      return {
+        deny: JSON.stringify({
+          kind: 'missing_tools',
+          retryable: false,
+          mode: effectiveMode,
+          missing,
+          ...(state.saved ? { mutualist_id: id } : {}),
+          ...(state.filesChanged.size > 0 ? { files_changed: filesChangedList() } : {}),
+          message: `missing required host tools for ${effectiveMode} mode: ${missing.join(', ')}`,
+        }),
+      }
+    }
+    if (history.messages[0]?.role === 'system') {
+      history.messages[0] = {
+        role: 'system',
+        content: systemPrompt(deps, effectiveMode, writeRoot, resolvedHostTools),
+      }
+    }
+    return undefined
+  }
+
+  if ((modeChanged || input.write_root !== undefined) && history.messages[0]?.role === 'system') {
+    history.messages[0] = { role: 'system', content: systemPrompt(deps, effectiveMode, writeRoot, resolvedHostTools) }
+  }
+
   const buildReq = (model: string): ChatRequest | null => {
+    const schemas = toolSchemas(deps, effectiveMode, resolvedHostTools)
     const base: ChatRequest = { model, messages: history.messages, tools: schemas }
     if (input.max_output_tokens !== undefined) base.max_tokens = input.max_output_tokens
     if (input.reasoning !== undefined && input.reasoning !== 'off') base.reasoning_effort = input.reasoning
@@ -164,7 +284,7 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
     const cli = await runCliRunner(
       runner,
       endpoint,
-      { prompt: input.prompt, cwd: history.cwd, model: history.model, mode, sessionId: history.runner_session_id },
+      { prompt: input.prompt, cwd: history.cwd, model: history.model, mode: effectiveMode, sessionId: history.runner_session_id },
       deps,
       keys,
     )
@@ -187,6 +307,15 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
     })
   }
 
+  const toolCtx: ToolRunContext = {
+    writeRoot,
+    conversationId: id,
+    filesRead: filesReadSet,
+    filesCreated: filesCreatedSet,
+    filesChanged: state.filesChanged,
+    get hostTools() { return resolvedHostTools },
+  }
+
   let lengthToolRetried = false
 
   for (let n = 0; n < MAX_REQUESTS; n++) {
@@ -194,12 +323,14 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
       if (endpoint) await save() // a new conversation with no answered request leaves no file
       return fail('interrupted: the call was aborted, no further model request was sent')
     }
-    const body = buildReq(history.model)
-    if (!body) return fail('the conversation is too large to send to the model')
-    history.messages = body.messages
 
     let r: CompletionResult
     if (endpoint) {
+      const missingErr = await ensureBuiltinTools()
+      if (missingErr) return missingErr
+      const body = buildReq(history.model)
+      if (!body) return fail('the conversation is too large to send to the model')
+      history.messages = body.messages
       r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys, { budget, stats })
       if ('error' in r) {
         if (deps.signal?.aborted) return fail(r.error)
@@ -228,7 +359,7 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
           const cli = await runCliRunner(
             epRunner,
             e,
-            { prompt: input.prompt, cwd: history.cwd, model, mode },
+            { prompt: input.prompt, cwd: history.cwd, model, mode: effectiveMode },
             deps,
             keys,
           )
@@ -253,6 +384,11 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
           failures.push(e.name + ': ' + cli.error)
           continue
         }
+        const missingErr = await ensureBuiltinTools()
+        if (missingErr) return missingErr
+        const body = buildReq(model)
+        if (!body) return fail('the conversation is too large to send to the model')
+        history.messages = body.messages
         r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
         if (!('error' in r)) {
           endpoint = e
@@ -354,7 +490,8 @@ async function turn(input: AgentInput, id: string, endpoints: Endpoint[], keys: 
       } else {
         steps++
         try {
-          content = await runTool(call, history.cwd, deps, mode)
+          content = await runTool(call, history.cwd, deps, effectiveMode, toolCtx)
+          deps.onConversationUpdate?.({ id, saved: state.saved, filesChanged: filesChangedList() })
         } catch (err) {
           content = 'error: ' + String(err)
         }

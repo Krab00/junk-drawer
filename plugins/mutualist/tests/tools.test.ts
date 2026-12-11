@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
-import { runTool, TOOL_SCHEMAS, toolSchemas } from '../core/tools'
+import { isWithinRoot, pickHostToolArgs, runTool, TOOL_SCHEMAS, toolSchemas } from '../core/tools'
+import type { ToolRunContext } from '../core/tools'
 import type { Deps, ToolCall } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
@@ -406,4 +407,104 @@ test('host tools allowlist only declared schema parameters, normalize paths, and
     expect(isError(await runTool(call(toolName, toolArgs), '/work', deps))).toBe(true)
   }
   expect(calls).toHaveLength(0)
+})
+
+test('AC4 (P0.4): pickHostToolArgs drops dangerouslyDisableSandbox, run_in_background, reserved keys, and undeclared args per tool', () => {
+  const blocked = {
+    dangerouslyDisableSandbox: true,
+    run_in_background: true,
+    tool: 'Bash',
+    tool_use_id: 'tu_9',
+    consent: 'allow',
+    agentId: 'ag_9',
+    __proto__: { evil: 1 },
+    extraField: 'nope',
+  }
+  expect(pickHostToolArgs('Read', { file_path: '/w/a.ts', offset: 1, limit: 2, ...blocked })).toEqual({
+    args: { file_path: '/w/a.ts', offset: 1, limit: 2 },
+  })
+  expect(pickHostToolArgs('Edit', { file_path: '/w/a.ts', old_string: 'a', new_string: 'b', replace_all: true, ...blocked })).toEqual({
+    args: { file_path: '/w/a.ts', old_string: 'a', new_string: 'b', replace_all: true },
+  })
+  expect(pickHostToolArgs('Write', { file_path: '/w/a.ts', content: 'hi', ...blocked })).toEqual({
+    args: { file_path: '/w/a.ts', content: 'hi' },
+  })
+  expect(pickHostToolArgs('Grep', { pattern: 'foo', path: '/w', ...blocked })).toEqual({
+    args: { pattern: 'foo', path: '/w' },
+  })
+  expect(pickHostToolArgs('Glob', { pattern: '*.ts', path: '/w', ...blocked })).toEqual({
+    args: { pattern: '*.ts', path: '/w' },
+  })
+  expect(pickHostToolArgs('Bash', { command: 'ls', timeout: 5000, description: 'List', ...blocked })).toEqual({
+    args: { command: 'ls', timeout: 5000, description: 'List' },
+  })
+})
+
+test('AC5 (P0.5): isWithinRoot enforces / boundary (never /tmp/foo matching /tmp/foobar) and normalizes dot segments', () => {
+  expect(isWithinRoot('/tmp/foo', '/tmp/foo')).toBe(true)
+  expect(isWithinRoot('/tmp/foo/bar.txt', '/tmp/foo')).toBe(true)
+  expect(isWithinRoot('/tmp/foobar/bar.txt', '/tmp/foo')).toBe(false)
+  expect(isWithinRoot('/tmp/foo/../foobar/bar.txt', '/tmp/foo')).toBe(false)
+  expect(isWithinRoot('/tmp/foo/sub/../bar.txt', '/tmp/foo')).toBe(true)
+  expect(isWithinRoot('/etc/passwd', '/')).toBe(true)
+})
+
+test('AC2 + AC5: runTool enforces write_root, symlink realPath containment, and read-before-write in host and portable modes', async () => {
+  const symlinks = new Map<string, string>([
+    ['/work/escape', '/outside'],
+    ['/work/link.txt', '/outside/secret.txt'],
+  ])
+  const hostCalls: string[] = []
+  const f = fakeDeps()
+  f.files.set('/work/existing.txt', 'hello world')
+  f.files.set('/outside/secret.txt', 'secret')
+  const deps: Deps = {
+    ...f.deps,
+    fileExists: async p => f.files.has(p) || symlinks.has(p),
+    realPath: async p => {
+      if (symlinks.has(p)) return symlinks.get(p)
+      if (p.startsWith('/work/escape/')) return '/outside/' + p.slice('/work/escape/'.length)
+      return p
+    },
+    execHostTool: async (name, input, opts) => {
+      hostCalls.push(`${name}:${String(input.file_path ?? '')}:outside=${String(Boolean(opts?.outsideWriteRoot))}`)
+      if (name === 'Read') return { text: f.files.get(String(input.file_path)) ?? 'ENOENT', ok: f.files.has(String(input.file_path)) }
+      if (name === 'Write') { f.files.set(String(input.file_path), String(input.content)); return { text: 'ok', ok: true } }
+      if (name === 'Edit') { f.files.set(String(input.file_path), 'edited'); return { text: 'ok', ok: true } }
+      return { text: 'ok', ok: true }
+    },
+  }
+  const ctx: ToolRunContext = {
+    writeRoot: '/work',
+    filesRead: new Set(),
+    filesCreated: new Set(),
+    filesChanged: new Map(),
+  }
+
+  // Unread existing file: Write and Edit refused before calling host tool
+  expect(isError(await runTool(call('Write', { file_path: 'existing.txt', content: 'x' }), '/work', deps, 'write', ctx))).toBe(true)
+  expect(isError(await runTool(call('Edit', { file_path: 'existing.txt', old_string: 'hello', new_string: 'bye' }), '/work', deps, 'write', ctx))).toBe(true)
+  expect(hostCalls).toHaveLength(0)
+
+  // Outside write_root via .., absolute path, and symlink: refused
+  expect(isError(await runTool(call('Write', { file_path: '../pwn.txt', content: 'x' }), '/work', deps, 'write', ctx))).toBe(true)
+  expect(isError(await runTool(call('Write', { file_path: '/outside/pwn.txt', content: 'x' }), '/work', deps, 'write', ctx))).toBe(true)
+  expect(isError(await runTool(call('Write', { file_path: '/work/escape/pwn.txt', content: 'x' }), '/work', deps, 'write', ctx))).toBe(true)
+  expect(isError(await runTool(call('Edit', { file_path: '/work/link.txt', old_string: 'a', new_string: 'b' }), '/work', deps, 'write', ctx))).toBe(true)
+  expect(hostCalls).toHaveLength(0)
+
+  // Read outside write_root flags outsideWriteRoot=true; Read inside sets outsideWriteRoot=false and records filesRead
+  await runTool(call('Read', { file_path: '/outside/secret.txt' }), '/work', deps, 'write', ctx)
+  await runTool(call('Read', { file_path: 'existing.txt' }), '/work', deps, 'write', ctx)
+  expect(hostCalls).toEqual([
+    'Read:/outside/secret.txt:outside=true',
+    'Read:/work/existing.txt:outside=false',
+  ])
+  expect(ctx.filesRead!.has('/work/existing.txt')).toBe(true)
+
+  // After Read, Edit succeeds and records modified; new Write succeeds and records created
+  expect(isError(await runTool(call('Edit', { file_path: 'existing.txt', old_string: 'hello', new_string: 'bye' }), '/work', deps, 'write', ctx))).toBe(false)
+  expect(isError(await runTool(call('Write', { file_path: 'new.txt', content: 'fresh' }), '/work', deps, 'write', ctx))).toBe(false)
+  expect(ctx.filesChanged!.get('/work/existing.txt')).toBe('modified')
+  expect(ctx.filesChanged!.get('/work/new.txt')).toBe('created')
 })

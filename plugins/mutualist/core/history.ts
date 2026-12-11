@@ -1,4 +1,4 @@
-import { ID_PATTERN, MAX_BODY_BYTES, MAX_TOOL_OUTPUT_CHARS } from './contract'
+import { AGENT_MODES, ID_PATTERN, MAX_BODY_BYTES, MAX_TOOL_OUTPUT_CHARS } from './contract'
 import type { ChatRequest, Deps, History } from './contract'
 import { isRunnerKind, redact } from './endpoints'
 
@@ -18,6 +18,10 @@ function isHistory(v: unknown): v is History {
   return typeof h.endpoint === 'string' && h.endpoint !== ''
     && typeof h.model === 'string'
     && typeof h.cwd === 'string'
+    && (h.write_root === undefined || typeof h.write_root === 'string')
+    && (h.mode === undefined || (typeof h.mode === 'string' && (AGENT_MODES as readonly string[]).includes(h.mode)))
+    && (h.files_read === undefined || (Array.isArray(h.files_read) && h.files_read.every(x => typeof x === 'string')))
+    && (h.files_created === undefined || (Array.isArray(h.files_created) && h.files_created.every(x => typeof x === 'string')))
     && Array.isArray(h.messages)
     && h.messages.every(m => typeof m === 'object' && m !== null && ROLES.includes((m as { role: unknown }).role as string))
     && (h.pending_tool_call_id === undefined || typeof h.pending_tool_call_id === 'string')

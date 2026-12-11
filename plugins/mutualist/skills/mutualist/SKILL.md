@@ -5,14 +5,15 @@ description: When and how to call the mcp__mutualist__Agent tool, which hands a 
 
 # mutualist
 
-`mcp__mutualist__Agent` runs an agent subtask on the configured endpoint (`builtin` OpenAI-compatible loop, `opencode`, or `pi`). On Claude Code, `builtin` delegates file and shell actions through Claude Code's own built-in tools (`Read`, `Edit`, `Write`, `Grep`, `Glob`, `Bash`, plus `ask_caller`) subject to `$.tool.check` permission policies. Everything the agent reads or produces goes to the endpoint that serves the conversation.
+`mcp__mutualist__Agent` runs an agent subtask on the configured endpoint (`builtin` OpenAI-compatible loop, `opencode`, or `pi`). On Claude Code, `builtin` delegates file and shell actions through Claude Code's own built-in tools (`Read`, `Edit`, `Write`, `Grep`, `Glob`, `Bash`, plus `ask_caller`): only `allow` runs automatically, `ask` prompts the human via `$.ui.ask` (with `Read` outside `write_root` requiring `allow`), and `deny` is refused. Everything the agent reads or produces goes to the endpoint that serves the conversation.
 
 ## When to call it
 
 - Delegate a self-contained subtask (code a change, run an e2e check, review a diff) that the other model can finish from a written prompt alone. The prompt carries every fact the agent needs: it does not see this conversation.
 - Do not send secrets or files the user did not want to leave the machine.
-- Use `mode: "read_only"` for inspections, code reviews, or searches: `builtin` exposes only `Read`, `Grep`, `Glob`, `ask_caller` and refuses edits/commands; `opencode` uses `--agent plan`; `pi` restricts to `--tools read,grep,find,ls`.
-- Pass `cwd` when the work belongs to a folder other than the session's; pass `model` only to override the endpoint's model for this call.
+- Use `mode: "read_only"` for inspections, code reviews, or searches: `builtin` exposes only `Read`, `Grep`, `Glob`, `ask_caller` and refuses edits/commands; `opencode` uses `--agent plan`; `pi` restricts to `--tools read,grep,find,ls` (unless overridden by `args`). `mode` persists in history across continuations; escalating from `read_only` to `write` requires explicit `mode: "write"`.
+- Pass `cwd` when the work belongs to a folder other than the session's; pass `write_root` to confine `Edit` and `Write` (default: `cwd`; `Bash` is gated by permission checks, not `write_root`). Pass `model` only to override the endpoint's model for this call.
+- Existing files cannot be modified or overwritten without being read first in the conversation; instruct the agent to read before editing.
 - Optionally pass `reasoning` (`"off" | "low" | "medium" | "high"`) and `max_output_tokens` (positive integer).
 
 ## The result
@@ -23,6 +24,9 @@ A successful call returns JSON text:
   "status": "done | needs_input | incomplete",
   "mutualist_id": "<id>",
   "endpoint": "<name>",
+  "mode": "write | read_only",
+  "mode_changed": "<optional, e.g. read_only->write>",
+  "files_changed": [{ "path": "<abs path>", "change": "created | modified | deleted" }],
   "result": "<final answer or stop reason>",
   "question": "<present when needs_input>",
   "runner": "builtin | opencode | pi",
@@ -40,7 +44,7 @@ A successful call returns JSON text:
 
 - `done`: `result` is the agent's final answer.
 - `needs_input`: the agent called `ask_caller` with `question`. Answer by calling the tool again with the same `mutualist_id`; that call's `prompt` is the answer. Ask the user first when only the user can answer.
-- `incomplete`: the agent stopped before finishing (50-request cap, `finish_reason: "length"` output limit, or `retry_after_s` > 15 s rate-limit wait); `result` says why. Call again with the same `mutualist_id` (waiting `retry_after_s` seconds if set) to continue.
+- `incomplete`: the agent stopped before finishing (50-request cap, `finish_reason: "length"` output limit, or retry wait exceeding the remaining 3 s inline call budget); `result` says why. Call again with the same `mutualist_id` (waiting `retry_after_s` seconds if set) to continue.
 
 `mutualist_id` continues a conversation across turns and sessions. A call without it starts a new conversation.
 

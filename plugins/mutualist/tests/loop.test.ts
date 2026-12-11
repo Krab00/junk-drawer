@@ -53,8 +53,8 @@ test('loop: one call posts system + user, the configured model and the tools; do
   expect(saved(f, f.tag + 1).cwd).toBe('/work')
 })
 
-test('loop: the system prompt names the tools and the ask_caller rule', () => {
-  for (const w of ['calling agent', 'read_file', 'write_file', 'edit_file', 'shell', 'ask_caller', 'only when you cannot proceed']) expect(SYSTEM_PROMPT).toContain(w)
+test('loop: the system prompt names the tools, read-before-write rule, and the ask_caller rule', () => {
+  for (const w of ['calling agent', 'read_file', 'write_file', 'edit_file', 'shell', 'ask_caller', 'only when you cannot proceed', 'Read a file before editing', 'never rewrite an unread file']) expect(SYSTEM_PROMPT).toContain(w)
 })
 
 test('loop: model and cwd inputs override the defaults; no authorization header without a key', async () => {
@@ -232,12 +232,20 @@ test('loop: HTTP errors are denied naming the status, with the id only once the 
   expect(answered(saved(f, f.tag + 2))).toBe(true)
 })
 
-test('loop: retryable statuses exhaust after 5 attempts into a deny naming the status', async () => {
+test('loop: retryable statuses exhaust after 5 attempts within 3s budget into a deny; unbudgeted waits return incomplete + retry_after_s', async () => {
   const f = mk()
-  for (let n = 0; n < 5; n++) f.replies.push(status(529))
+  for (let n = 0; n < 5; n++) f.replies.push(status(529, { 'retry-after': '0' }))
   const r = await runAgent({ prompt: 'p' }, CFG, f.deps)
   expect(f.requests).toHaveLength(5)
   expect('deny' in r && r.deny).toContain('529')
+
+  const g = mk()
+  for (let n = 0; n < 5; n++) g.replies.push(status(529))
+  const rCap = parse(await runAgent({ prompt: 'p' }, CFG, g.deps))
+  expect(g.requests).toHaveLength(3)
+  expect(g.sleeps).toEqual([1000, 2000])
+  expect(rCap.status).toBe('incomplete')
+  expect(rCap.retry_after_s).toBe(4)
 })
 
 test('loop: the api key is in no deny text', async () => {
@@ -459,18 +467,98 @@ test('AC5: mode, reasoning, max_output_tokens validation and wiring; reasoning_c
   expect('reasoning_effort' in body(g, 0)).toBe(false)
 })
 
-test('AC6: Retry-After > 15s returns incomplete with retry_after_s without sleeping and saves history', async () => {
-  const f = mk()
-  f.replies.push(status(429, { 'retry-after': '42' }, 'slow down'))
-  const r = parse(await runAgent({ prompt: 'wait later' }, CFG, f.deps))
-  expect(f.sleeps).toEqual([])
-  expect(r.status).toBe('incomplete')
-  expect(r.endpoint).toBe('default')
-  expect(r.retry_after_s).toBe(42)
-  expect(saved(f, r.mutualist_id).endpoint).toBe('default')
+test('AC6 / AC7: Retry-After <= 3s sleeps inline; > 3s returns incomplete with retry_after_s without sleeping and saves history', async () => {
+  const f2 = mk()
+  f2.replies.push(status(429, { 'retry-after': '2' }), reply({ content: 'after 2s' }))
+  const ok2 = parse(await runAgent({ prompt: 'wait 2' }, CFG, f2.deps))
+  expect(f2.sleeps).toEqual([2000])
+  expect(ok2.status).toBe('done')
+  expect(ok2.result).toBe('after 2s')
 
-  f.replies.push(reply({ content: 'resumed ok' }))
-  const r2 = parse(await runAgent({ prompt: 'continue', mutualist_id: r.mutualist_id }, CFG, f.deps))
-  expect(r2.status).toBe('done')
-  expect(r2.result).toBe('resumed ok')
+  for (const s of ['5', '12', '42', '60']) {
+    const f = mk()
+    f.replies.push(status(429, { 'retry-after': s }, 'slow down'))
+    const r = parse(await runAgent({ prompt: 'wait later' }, CFG, f.deps))
+    expect(f.sleeps).toEqual([])
+    expect(r.status).toBe('incomplete')
+    expect(r.endpoint).toBe('default')
+    expect(r.retry_after_s).toBe(Number(s))
+    expect(saved(f, r.mutualist_id).endpoint).toBe('default')
+
+    f.replies.push(reply({ content: 'resumed ok' }))
+    const r2 = parse(await runAgent({ prompt: 'continue', mutualist_id: r.mutualist_id }, CFG, f.deps))
+    expect(r2.status).toBe('done')
+    expect(r2.result).toBe('resumed ok')
+  }
+})
+
+test('AC1 (P0.1): missing required host tools fail before first model request with typed JSON error and no bash fallback', async () => {
+  const f = mk()
+  f.deps.execHostTool = async () => ({ text: 'ok', ok: true })
+  f.deps.probeHostTools = async () => ['Edit', 'Write']
+  f.replies.push(reply({ content: 'should not be called' }))
+  const r = await runAgent({ prompt: 'work', mode: 'write' }, CFG, f.deps)
+  expect(f.requests).toHaveLength(0)
+  expect(f.execs).toHaveLength(0)
+  expect('deny' in r).toBe(true)
+  const err = JSON.parse((r as { deny: string }).deny) as { kind: string; retryable: boolean; missing: string[] }
+  expect(err.kind).toBe('missing_tools')
+  expect(err.retryable).toBe(false)
+  expect(err.missing).toEqual(['Read', 'Grep', 'Glob', 'Bash'])
+})
+
+test('AC2 (P0.2): read-before-write refuses unread existing files; files_changed included on done, needs_input, incomplete, and deny', async () => {
+  const f = mk()
+  f.files.set('/work/existing.txt', 'orig')
+  f.replies.push(
+    toolReply([['write_file', { path: 'existing.txt', content: 'invented' }], ['edit_file', { path: 'existing.txt', old_string: 'orig', new_string: 'bad' }]]),
+    toolReply([['read_file', { path: 'existing.txt' }]]),
+    toolReply([['edit_file', { path: 'existing.txt', old_string: 'orig', new_string: 'updated' }], ['write_file', { path: 'brand_new.txt', content: 'new' }]]),
+    toolReply([['ask_caller', { question: 'confirm?' }]]),
+  )
+  const r1 = parse(await runAgent({ prompt: 'fix' }, CFG, f.deps))
+  expect(r1.status).toBe('needs_input')
+  expect(r1.files_changed).toEqual([
+    { path: '/work/existing.txt', change: 'modified' },
+    { path: '/work/brand_new.txt', change: 'created' },
+  ])
+  expect(f.files.get('/work/existing.txt')).toBe('updated')
+  expect(saved(f, r1.mutualist_id).files_read).toEqual(['/work/existing.txt'])
+  const firstToolMsgs = body(f, 1).messages.filter((m: Message) => m.role === 'tool')
+  expect(firstToolMsgs[0]!.content).toContain('unread')
+  expect(firstToolMsgs[1]!.content).toContain('unread')
+
+  // Later deny after a write includes both files_changed and mutualist_id
+  f.replies.push(toolReply([['write_file', { path: 'another.txt', content: 'x' }]]), status(400, {}, 'bad req'))
+  const r2 = await runAgent({ prompt: 'ok', mutualist_id: r1.mutualist_id }, CFG, f.deps)
+  expect('deny' in r2).toBe(true)
+  expect((r2 as { deny: string }).deny).toContain(r1.mutualist_id)
+  expect((r2 as { deny: string }).deny).toContain('/work/another.txt')
+})
+
+test('AC6 (P0.6): mode persists in History; continuation without mode keeps read_only; explicit write records mode_changed', async () => {
+  const f = mk()
+  f.replies.push(toolReply([['ask_caller', { question: 'proceed?' }]]))
+  const r1 = parse(await runAgent({ prompt: 'inspect', mode: 'read_only' }, CFG, f.deps))
+  expect(r1.status).toBe('needs_input')
+  expect(r1.mode).toBe('read_only')
+  expect(saved(f, r1.mutualist_id).mode).toBe('read_only')
+
+  // Continuation without mode stays read_only and refuses write_file
+  f.replies.push(toolReply([['write_file', { path: 'x.txt', content: 'nope' }]]), reply({ content: 'blocked' }))
+  const r2 = parse(await runAgent({ prompt: 'yes', mutualist_id: r1.mutualist_id }, CFG, f.deps))
+  expect(r2.mode).toBe('read_only')
+  expect(r2.mode_changed).toBeUndefined()
+  expect(f.files.has('/work/x.txt')).toBe(false)
+  expect(body(f, 1).tools.map((t: { function: { name: string } }) => t.function.name).sort()).toEqual(['ask_caller', 'read_file'])
+
+  // Explicit escalation to write updates history, system prompt, and reports mode_changed
+  f.replies.push(toolReply([['write_file', { path: 'x.txt', content: 'yes' }]]), reply({ content: 'wrote it' }))
+  const r3 = parse(await runAgent({ prompt: 'now write', mutualist_id: r1.mutualist_id, mode: 'write' }, CFG, f.deps))
+  expect(r3.mode).toBe('write')
+  expect(r3.mode_changed).toBe('read_only->write')
+  expect(r3.files_changed).toEqual([{ path: '/work/x.txt', change: 'created' }])
+  expect(f.files.get('/work/x.txt')).toBe('yes')
+  expect(saved(f, r1.mutualist_id).mode).toBe('write')
+  expect(body(f, 3).messages[0].content).not.toContain('Mode: read_only')
 })

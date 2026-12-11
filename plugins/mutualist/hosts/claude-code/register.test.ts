@@ -18,9 +18,9 @@ test('AC3: session.start registers Agent, not deferred, destructive, runs code, 
   expect(schema).toEqual(JSON.parse(JSON.stringify(INPUT_SCHEMA)))
   expect(schema.type).toBe('object')
   expect(schema.required).toEqual(['prompt'])
-  for (const k of ['prompt', 'mutualist_id', 'model', 'cwd', 'mode', 'reasoning']) expect(schema.properties[k]!.type).toBe('string')
+  for (const k of ['prompt', 'mutualist_id', 'model', 'cwd', 'write_root', 'mode', 'reasoning']) expect(schema.properties[k]!.type).toBe('string')
   expect(schema.properties.max_output_tokens!.type).toBe('integer')
-  expect(Object.keys(schema.properties).sort()).toEqual(['cwd', 'max_output_tokens', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning'])
+  expect(Object.keys(schema.properties).sort()).toEqual(['cwd', 'max_output_tokens', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning', 'write_root'])
   expect(r.description as string).toContain('default (builtin, ' + MODEL + ')')
   expect(r.description as string).toContain('Read, Edit, Write, Grep, Glob, Bash, ask_caller')
   expect(r.description as string).not.toContain(KEY)
@@ -107,4 +107,38 @@ test('AC8: session.start builds dynamic description with endpoints_file entries 
   expect(desc).toContain('pi (pi, gpt-4o)')
   expect(desc).not.toContain(KEY)
   expect(desc).not.toContain('secret-file-key-999')
+})
+
+test('AC1: session.start builds dynamic description reflecting only tools available via $.tool.check (even when $.tool.list omits them)', OPTS, async ($, on) => {
+  const w1 = world(on, { hostTools: ['Edit', 'Write', 'REPL'], availableHostTools: ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash'] })
+  await start($)
+  const desc1 = w1.registered[0]!.description as string
+  expect(desc1).toContain('Read, Edit, Write, Grep, Glob, Bash, ask_caller')
+})
+
+test('AC1: session.start notes unavailable tools when $.tool.check rejects Edit/Write/Bash', OPTS, async ($, on) => {
+  const w = world(on, { availableHostTools: ['Read', 'Grep', 'Glob'] })
+  await start($)
+  const desc = w.registered[0]!.description as string
+  expect(desc).toContain('Read, Grep, Glob, ask_caller')
+  expect(desc).toContain('unavailable for write: Edit, Write, Bash')
+})
+
+test('AC8 (P2.3): no endpoint configured names mutualist@inline and warns about --plugin-dir separate options', { options: {} }, async ($, on) => {
+  world(on, { dataDir: '/home/u/.claude/plugins/data/mutualist-inline' })
+  await start($)
+  const r = await run($, { prompt: 'p' })
+  expect(r.deny).toContain('no endpoint configured')
+  expect(r.deny).toContain('mutualist@inline')
+  expect(r.deny).toContain('--plugin-dir')
+  expect(r.deny).toContain('pluginConfigs["mutualist@inline"]')
+})
+
+test('AC8 (P2.3): no endpoint configured names mutualist@mutualist-local when loaded from local marketplace', { options: {} }, async ($, on) => {
+  world(on, { dataDir: '/home/u/.claude/plugins/data/mutualist-mutualist-local' })
+  await start($)
+  const r = await run($, { prompt: 'p' })
+  expect(r.deny).toContain('no endpoint configured')
+  expect(r.deny).toContain('mutualist@mutualist-local')
+  expect(r.deny).toContain('pluginConfigs["mutualist@mutualist-local"]')
 })

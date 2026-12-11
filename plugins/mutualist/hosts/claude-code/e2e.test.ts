@@ -62,7 +62,7 @@ test('AC5: tool_calls run, one role:tool message per call id, then a final reply
   expect(o.steps).toBe(2)
   expect(o.requests).toBe(2)
   expect(ID_PATTERN.test(o.mutualist_id as string)).toBe(true)
-  expect(Object.keys(o).sort()).toEqual(['endpoint', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
+  expect(Object.keys(o).sort()).toEqual(['endpoint', 'files_changed', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
 })
 
 test('AC2: Write, Edit, Read, Grep, Glob, Bash delegate via $.tool.check + $.tool.call respecting cwd and read_only', OPTS, async ($, on) => {
@@ -76,10 +76,13 @@ test('AC2: Write, Edit, Read, Grep, Glob, Bash delegate via $.tool.check + $.too
     reply({ content: 'written' }),
   )
   await start($)
+  w.toolChecks.length = 0
   const r = await run($, { prompt: 'write', cwd: '/proj' })
   expect(done(r).status).toBe('done')
   expect(w.files.get('/proj/out.txt')).toBe('one three')
-  expect(w.toolChecks.filter(c => !c.tool_use_id).map(c => c.tool)).toEqual(['Write', 'Edit', 'Read', 'Grep', 'Glob'])
+  const directChecks = w.toolChecks.filter(c => !c.tool_use_id)
+  expect(directChecks.slice(0, 6).map(c => c.tool).sort()).toEqual(['Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Write'])
+  expect(directChecks.slice(6).map(c => c.tool)).toEqual(['Write', 'Edit', 'Read', 'Grep', 'Glob'])
   expect(w.toolCalls.map(c => c.tool)).toEqual(['Write', 'Edit', 'Read', 'Grep', 'Glob'])
   expect(toolMsgs(w.body(3)).at(-1)!.content).toContain('one three')
   expect(toolMsgs(w.body(4)).slice(-2).map(m => m.content)).toEqual(['/proj/out.txt', '/proj/out.txt'])
@@ -229,10 +232,10 @@ test('AC9: the wait is the Retry-After seconds', OPTS, async ($, on) => {
   expect(w.sent.length).toBe(2)
 })
 
-test('AC9: after 5 failed attempts the tool denies naming the status, without the key', OPTS, async ($, on) => {
+test('AC9: after 5 failed attempts within inline budget the tool denies naming the status, without the key', OPTS, async ($, on) => {
   const w = world(on)
   const clock = mock.clock(on)
-  for (let i = 0; i < 6; i++) w.replies.push(status(503, {}, 'overloaded ' + KEY))
+  for (let i = 0; i < 6; i++) w.replies.push(status(503, { 'retry-after': '0' }, 'overloaded ' + KEY))
   await start($)
   const r = await drain(clock, run($, { prompt: 'p' }))
   expect(w.sent.length).toBe(5)
@@ -298,25 +301,45 @@ test('AC6: Retry-After > 15s returns incomplete with retry_after_s immediately w
   expect(w.sent.length).toBe(1)
 })
 
-test('a backoff that runs past the hook budget ends in a { deny }, not a missing tool', { ...OPTS, timeoutMs: 60_000 }, async ($, on) => {
-  const w = world(on)
-  mock.clock(on) // never advanced: the 10s inline wait is held until the hook overruns its budget
-  w.replies.push(status(429, { 'retry-after': '10' }), reply({ content: 'late' }))
-  await start($)
-  const r = await run($, { prompt: 'p' })
-  expect(r.deny).toBeDefined()
-  expect(w.sent.length).toBe(1)
-})
+for (const [delay, shouldSleep] of [['2', true], ['5', false], ['12', false], ['60', false]] as const) {
+  test(`AC7: Retry-After ${delay}s ${shouldSleep ? 'sleeps inline and succeeds' : 'returns incomplete with retry_after_s without sleeping'}`, OPTS, async ($, on) => {
+    const w = world(on)
+    const clock = mock.clock(on, { now: 1_000 })
+    w.replies.push(status(429, { 'retry-after': delay }), reply({ content: 'after-' + delay }))
+    await start($)
+    const pending = run($, { prompt: 'wait ' + delay })
+    if (shouldSleep) {
+      await clock.settle()
+      expect(w.sent.length).toBe(1)
+      await clock.advance(2000)
+      const r = done(await pending)
+      expect(r.status).toBe('done')
+      expect(r.result).toBe('after-2')
+      expect(w.sent.length).toBe(2)
+    } else {
+      const r = done(await pending) as Record<string, unknown>
+      expect(r.status).toBe('incomplete')
+      expect(r.retry_after_s).toBe(Number(delay))
+      expect(w.sent.length).toBe(1)
+    }
+  })
+}
 
 // Direct loads of the module (no engine): two register() calls are two fresh module instances; next.signal is
 // an AbortController's signal the test fires itself.
 type Hook = (...a: unknown[]) => Promise<{ result?: string; deny?: string }>
 function load(files: Map<string, string>, options: Record<string, string> = { base_url: BASE, api_key: KEY, model: MODEL }) {
   const hooks: Record<string, Hook> = {}
+  const catches: Record<string, (...a: unknown[]) => { deny?: string }> = {}
   const fakeOn = (event: string, a: unknown, b?: unknown) => {
     if (event === 'tool.run') hooks[event] = (b ?? a) as Hook
     else if (!hooks[event]) hooks[event] = (b ?? a) as Hook
-    return { catch: () => undefined }
+    return {
+      catch: (fn: (...x: unknown[]) => { deny?: string }) => {
+        catches[event] = fn
+        return undefined
+      },
+    }
   }
   register(fakeOn as unknown as On, options as never)
   const sent: { url: string; headers: Record<string, string>; body: { messages: { role: string; content: string | null }[] } }[] = []
@@ -359,7 +382,17 @@ function load(files: Map<string, string>, options: Record<string, string> = { ba
     fs: {
       read: async (p: string) => { const t = files.get(p); if (t === undefined) throw new Error('ENOENT ' + p); return t },
       write: async (p: string, t: string) => { files.set(p, t) },
+      exists: async (p: string) => files.has(p),
+      stat: async (p: string) => {
+        if (files.has(p)) return { kind: 'file', size: files.get(p)!.length, mtimeMs: 0, isLink: false, realPath: p }
+        if (p === '/' || p === SESSION_CWD || [...files.keys()].some(k => k.startsWith(p + '/'))) {
+          return { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: p }
+        }
+        throw new Error('stat failed: ENOENT ' + p)
+      },
     },
+    plugin: { name: 'mutualist', root: '/checkout/plugins/mutualist' },
+    ui: { ask: async () => { throw new Error('no UI') } },
     process: {
       run: async () => { onRun(); return { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } },
       hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: DATA }),
@@ -374,7 +407,16 @@ function load(files: Map<string, string>, options: Record<string, string> = { ba
   }
   const call = (input: Record<string, unknown>, signal: AbortSignal = new AbortController().signal) =>
     hooks['tool.run']!($, { tool: TOOL, tool_use_id: 'tu', ...input }, Object.assign(() => undefined, { signal }))
-  return { call, sent, replies, sleeps, setOnRun: (f: () => void) => { onRun = f }, setOnSleep: (f: () => void) => { onSleep = f } }
+  const callWithCatch = async (input: Record<string, unknown>) => {
+    try {
+      return await call(input)
+    } catch {
+      return catches['tool.run']!($, { tool: TOOL, tool_use_id: 'tu', ...input })
+    }
+  }
+  const triggerCatch = (input: Record<string, unknown>) =>
+    catches['tool.run']!($, { tool: TOOL, tool_use_id: 'tu', ...input })
+  return { call, callWithCatch, triggerCatch, $, sent, replies, sleeps, setOnRun: (f: () => void) => { onRun = f }, setOnSleep: (f: () => void) => { onSleep = f } }
 }
 
 test('AC7: a fresh module instance (a new register) continues the conversation from the history file', async () => {
@@ -410,7 +452,7 @@ test('AC10: once next.signal aborts during a tool call, no further request is se
 test('AC10: an abort during a backoff wait ends the wait and sends no further request', async () => {
   const ac = new AbortController()
   const x = load(new Map())
-  x.replies.push(status(429, { 'retry-after': '5' }), reply({ content: 'must not be asked' }))
+  x.replies.push(status(429, { 'retry-after': '2' }), reply({ content: 'must not be asked' }))
   x.setOnSleep(() => queueMicrotask(() => ac.abort()))
   const r = await x.call({ prompt: 'p' }, ac.signal)
   expect(x.sleeps.length).toBe(1)
@@ -464,8 +506,11 @@ test('AC3: runner=opencode executes via $.process.run(argv) and persists runner_
 
   const r2 = done(await run($, { prompt: 'follow up', mutualist_id: r1.mutualist_id })) as Record<string, unknown>
   expect(r2.result).toBe('resumed [redacted]')
+  expect(r2.mode).toBe('read_only')
   expect(w.runs[1]!.argv).toContain('-s')
   expect(w.runs[1]!.argv).toContain('ses_oc_1')
+  expect(w.runs[1]!.argv).toContain('--agent')
+  expect(w.runs[1]!.argv).toContain('plan')
 })
 
 test('AC3: runner=pi executes via $.process.run(argv) in read_only and write modes', {
@@ -510,12 +555,16 @@ test('AC2: $.tool.check ask blocks $.tool.call and unlisted host tool parameters
     reply({ content: 'blocked cleanly' }),
   )
   await start($)
+  w.toolChecks.length = 0
   const r1 = done(await run($, { prompt: 'probe ask' }))
   expect(r1.status).toBe('done')
   expect(r1.result).toBe('blocked cleanly')
   expect(w.toolCalls).toHaveLength(0)
   expect(w.runs).toHaveLength(0)
-  const checks = w.toolChecks.filter(c => !c.tool_use_id)
+  // Read outside write_root with 'ask' refuses immediately without calling $.ui.ask; Bash calls $.ui.ask (unavailable -> refused)
+  expect(w.askCalls).toHaveLength(1)
+  expect(w.askCalls[0]!.question).toContain('Bash')
+  const checks = w.toolChecks.filter(c => !c.tool_use_id).slice(6)
   expect(checks).toHaveLength(2)
   expect(checks[0]!.input).toEqual({ file_path: '/outside/secret.txt' })
   expect(checks[1]!.input).toEqual({ command: 'id' })
@@ -538,6 +587,370 @@ test('AC2: $.tool.check ask blocks $.tool.call and unlisted host tool parameters
   expect(r2.result).toBe('done safe')
   expect(w.toolCalls).toHaveLength(1)
   expect(w.toolCalls[0]!.input).toEqual({ command: 'echo safe', description: 'Echo' })
-  const allowChecks = w.toolChecks.filter(c => !c.tool_use_id)
+  const allowChecks = w.toolChecks.filter(c => !c.tool_use_id).slice(6)
   expect(allowChecks[0]!.input).toEqual({ command: 'echo safe', description: 'Echo' })
+})
+
+test('AC1 (P0.1): Code Mode omits Read/Grep/Glob/Bash from $.tool.list(), yet $.tool.check probing provides all 6 host tools', OPTS, async ($, on) => {
+  const w = world(on, {
+    hostTools: ['Edit', 'Write', 'REPL'],
+    availableHostTools: ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash'],
+  })
+  w.files.set(SESSION_CWD + '/app.py', 'print(1)\n')
+  w.exec = () => ({ exitCode: 0, stdout: '1', stderr: '' })
+  w.replies.push(
+    toolReply([['Read', { file_path: 'app.py' }], ['Bash', { command: 'python3 app.py' }]]),
+    reply({ content: 'all tools worked in Code Mode' }),
+  )
+  await start($)
+  const r = done(await run($, { prompt: 'read and run', mode: 'write' }))
+  expect(r.status).toBe('done')
+  const toolNames = (w.body(0).tools as { function: { name: string } }[]).map(t => t.function.name).sort()
+  expect(toolNames).toEqual(['Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Write', 'ask_caller'])
+  const sys = w.body(0).messages[0]!.content!
+  for (const name of ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash']) expect(sys).toContain(name)
+  expect(w.toolCalls.map(c => c.tool)).toEqual(['Read', 'Bash'])
+})
+
+test('AC1 (P0.1): missing required tool fails before first model request with typed error and zero bash fallback', OPTS, async ($, on) => {
+  const w = world(on, { availableHostTools: ['Edit', 'Write'] })
+  w.replies.push(reply({ content: 'must never be requested' }))
+  await start($)
+  const r = await run($, { prompt: 'fix code', mode: 'write' })
+  expect(w.sent).toHaveLength(0)
+  expect(w.runs).toHaveLength(0)
+  expect(r.deny).toBeDefined()
+  const err = JSON.parse(r.deny!) as { kind: string; retryable: boolean; missing: string[] }
+  expect(err.kind).toBe('missing_tools')
+  expect(err.retryable).toBe(false)
+  expect(err.missing).toEqual(['Read', 'Grep', 'Glob', 'Bash'])
+})
+
+test('AC1 (P0.1): read_only succeeds when only Read/Grep/Glob are available and fails when Glob is missing', OPTS, async ($, on) => {
+  const wOk = world(on, { availableHostTools: ['Read', 'Grep', 'Glob'] })
+  wOk.files.set(SESSION_CWD + '/a.ts', 'const x = 1')
+  wOk.replies.push(toolReply([['Read', { file_path: 'a.ts' }]]), reply({ content: 'ok ro' }))
+  await start($)
+  const rOk = done(await run($, { prompt: 'inspect', mode: 'read_only' }))
+  expect(rOk.status).toBe('done')
+  expect(rOk.result).toBe('ok ro')
+})
+
+test('AC1 (P0.1): read_only fails before first model request when Glob is missing', OPTS, async ($, on) => {
+  const wBad = world(on, { availableHostTools: ['Read', 'Grep'] })
+  wBad.replies.push(reply({ content: 'never' }))
+  await start($)
+  const rBad = await run($, { prompt: 'inspect', mode: 'read_only' })
+  expect(wBad.sent).toHaveLength(0)
+  const err = JSON.parse(rBad.deny!) as { kind: string; missing: string[] }
+  expect(err.kind).toBe('missing_tools')
+  expect(err.missing).toEqual(['Glob'])
+})
+
+test('AC2 (P0.2): read-before-write blocks blind overwrite of test_intervals.py and reports files_changed on every status', OPTS, async ($, on) => {
+  const w = world(on)
+  w.files.set(SESSION_CWD + '/intervals.py', 'def merge(): return []\n')
+  w.files.set(SESSION_CWD + '/test_intervals.py', 'assert True\n')
+  w.replies.push(
+    toolReply([
+      ['Write', { file_path: 'test_intervals.py', content: 'invented' }],
+      ['Edit', { file_path: 'intervals.py', old_string: '[]', new_string: '[1]' }],
+    ]),
+    toolReply([['Read', { file_path: 'intervals.py' }]]),
+    toolReply([
+      ['Edit', { file_path: 'intervals.py', old_string: '[]', new_string: '[1]' }],
+      ['Write', { file_path: 'notes.md', content: 'fixed' }],
+    ]),
+    toolReply([['ask_caller', { question: 'run extra tests?' }]]),
+  )
+  await start($)
+  const r1 = done(await run($, { prompt: 'fix intervals.py' })) as Record<string, unknown>
+  expect(r1.status).toBe('needs_input')
+  expect(r1.files_changed).toEqual([
+    { path: SESSION_CWD + '/intervals.py', change: 'modified' },
+    { path: SESSION_CWD + '/notes.md', change: 'created' },
+  ])
+  expect(w.files.get(SESSION_CWD + '/test_intervals.py')).toBe('assert True\n')
+  expect(w.files.get(SESSION_CWD + '/intervals.py')).toBe('def merge(): return [1]\n')
+  const firstToolResults = toolMsgs(w.body(1))
+  expect(firstToolResults[0]!.content).toContain('unread')
+  expect(firstToolResults[1]!.content).toContain('unread')
+
+  // System prompt explicitly instructs read-before-write
+  const sys = w.body(0).messages[0]!.content!
+  expect(sys).toContain('Read a file before editing')
+  expect(sys).toContain('never rewrite')
+
+  // Subsequent error after another write reports files_changed and mutualist_id
+  w.replies.push(
+    toolReply([['Write', { file_path: 'new2.txt', content: 'hello' }]]),
+    status(400, {}, 'bad payload'),
+  )
+  const rErr = await run($, { prompt: 'continue', mutualist_id: r1.mutualist_id })
+  expect(rErr.deny).toContain(String(r1.mutualist_id))
+  expect(rErr.deny).toContain(SESSION_CWD + '/new2.txt')
+})
+
+for (const toolName of ['Read', 'Edit', 'Bash'] as const) {
+  test(`AC3 (P0.3): ${toolName} handles allow, ask (Allow once / Allow for conv / Deny / UI unavailable), and deny`, OPTS, async ($, on) => {
+    const w = world(on)
+    w.files.set(SESSION_CWD + '/target.txt', 'hello world')
+    w.exec = () => ({ exitCode: 0, stdout: 'ran', stderr: '' })
+    await start($)
+
+    const callSpec = (suffix: string): [string, Record<string, unknown>] => {
+      if (toolName === 'Read') return ['Read', { file_path: 'target.txt' }]
+      if (toolName === 'Edit') return ['Edit', { file_path: 'target.txt', old_string: 'hello', new_string: 'hello' }]
+      return ['Bash', { command: 'echo ' + suffix }]
+    }
+
+    // 1. allow -> runs without asking user
+    w.checkTool = () => ({ decision: 'allow' })
+    w.replies.push(toolReply([callSpec('1')]), reply({ content: 'allowed' }))
+    if (toolName === 'Edit') {
+      w.replies.unshift(toolReply([['Read', { file_path: 'target.txt' }]]))
+    }
+    const rAllow = done(await run($, { prompt: 'allow ' + toolName }))
+    expect(rAllow.result).toBe('allowed')
+    expect(w.askCalls).toHaveLength(0)
+
+    // 2. deny -> blocked without asking user or calling tool
+    w.toolCalls.length = 0
+    w.checkTool = t => (t === toolName ? { decision: 'deny', reason: 'blocked by rule' } : { decision: 'allow' })
+    w.replies.push(toolReply([callSpec('2')]), reply({ content: 'denied' }))
+    const rDeny = done(await run($, { prompt: 'deny ' + toolName, mutualist_id: rAllow.mutualist_id }))
+    expect(rDeny.result).toBe('denied')
+    expect(w.askCalls).toHaveLength(0)
+    expect(w.toolCalls).toHaveLength(0)
+
+    // 3. ask + UI unavailable -> refused
+    w.checkTool = t => (t === toolName ? { decision: 'ask', reason: 'needs user' } : { decision: 'allow' })
+    w.askUser = undefined
+    w.replies.push(toolReply([callSpec('3')]), reply({ content: 'no ui' }))
+    const rNoUi = done(await run($, { prompt: 'noui', mutualist_id: rAllow.mutualist_id }))
+    expect(rNoUi.result).toBe('no ui')
+    expect(w.askCalls).toHaveLength(1)
+    expect(w.toolCalls).toHaveLength(0)
+
+    // 4. ask + Deny -> refused
+    w.askCalls.length = 0
+    w.askUser = () => 'Deny'
+    w.replies.push(toolReply([callSpec('4')]), reply({ content: 'user denied' }))
+    const rUserDeny = done(await run($, { prompt: 'user deny', mutualist_id: rAllow.mutualist_id }))
+    expect(rUserDeny.result).toBe('user denied')
+    expect(w.askCalls).toHaveLength(1)
+    expect(w.toolCalls).toHaveLength(0)
+
+    // 5. ask + Allow once -> runs once, asks again on next call
+    w.askCalls.length = 0
+    w.askUser = () => 'Allow once'
+    w.replies.push(toolReply([callSpec('5a')]), toolReply([callSpec('5b')]), reply({ content: 'once ok' }))
+    const rOnce = done(await run($, { prompt: 'once', mutualist_id: rAllow.mutualist_id }))
+    expect(rOnce.result).toBe('once ok')
+    expect(w.askCalls).toHaveLength(2)
+    expect(w.askCalls[0]!.question).toContain(toolName)
+    expect(w.askCalls[0]!.options).toEqual(['Allow once', 'Allow for this conversation', 'Deny'])
+    expect(w.toolCalls).toHaveLength(2)
+
+    // 6. ask + Allow for this conversation -> caches for this conversation only (not a new conversation)
+    w.askCalls.length = 0
+    w.toolCalls.length = 0
+    w.askUser = () => 'Allow for this conversation'
+    w.replies.push(toolReply([callSpec('6a')]), toolReply([callSpec('6b')]), reply({ content: 'cached ok' }))
+    const rConv = done(await run($, { prompt: 'conv', mutualist_id: rAllow.mutualist_id }))
+    expect(rConv.result).toBe('cached ok')
+    expect(w.askCalls).toHaveLength(1)
+    expect(w.toolCalls).toHaveLength(2)
+
+    // Different conversation must ask again (no cross-conversation leak)
+    w.askCalls.length = 0
+    w.toolCalls.length = 0
+    w.askUser = () => 'Deny'
+    if (toolName === 'Edit') w.replies.push(toolReply([['Read', { file_path: 'target.txt' }]]))
+    w.replies.push(toolReply([callSpec('other')]), reply({ content: 'separate conv' }))
+    done(await run($, { prompt: 'fresh conv' }))
+    expect(w.askCalls).toHaveLength(1)
+    expect(w.toolCalls.filter(c => c.tool === toolName)).toHaveLength(0)
+  })
+}
+
+test('AC3 (P0.3 security): cached conversation approval never overrides a later deny and never leaks to external $.tool.call', OPTS, async ($, on) => {
+  const w = world(on)
+  w.exec = () => ({ exitCode: 0, stdout: 'ran', stderr: '' })
+  w.files.set(SESSION_CWD + '/f.txt', 'ok')
+  w.checkTool = () => ({ decision: 'ask', reason: 'requires consent' })
+  w.askUser = () => 'Allow for this conversation'
+  w.replies.push(toolReply([['Bash', { command: 'echo mutualist' }]]), reply({ content: 'allowed once via cache' }))
+  await start($)
+  const r1 = done(await run($, { prompt: 'cache bash' }))
+  expect(r1.result).toBe('allowed once via cache')
+
+  // External $.tool.call from non-mutualist caller must still be blocked by ask (never elevated by mutualist's tool.check hook)
+  const ext = await $.tool.call({ tool: 'Bash', command: 'id' })
+  expect(('deny' in ext && ext.deny) || ('isError' in ext && ext.isError)).toBeTruthy()
+  expect(w.toolCalls.some(c => c.input.command === 'id')).toBe(false)
+
+  // A later 'deny' in the SAME conversation overrides the cached 'Allow for this conversation'
+  w.toolCalls.length = 0
+  w.checkTool = () => ({ decision: 'deny', reason: 'blocked now' })
+  w.replies.push(toolReply([['Bash', { command: 'echo mutualist' }]]), reply({ content: 'blocked by deny' }))
+  const r2 = done(await run($, { prompt: 'now deny', mutualist_id: r1.mutualist_id }))
+  expect(r2.result).toBe('blocked by deny')
+  expect(w.toolCalls).toHaveLength(0)
+})
+
+for (const [toolName, rawArgs, expectedInput] of [
+  ['Read', { file_path: 'f.txt', offset: 1, limit: 5, dangerouslyDisableSandbox: true, run_in_background: true, tool: 'Bash', tool_use_id: 'x', consent: true, agentId: 'a', extra: 1 }, { file_path: SESSION_CWD + '/f.txt', offset: 1, limit: 5 }],
+  ['Edit', { file_path: 'f.txt', old_string: 'a', new_string: 'b', replace_all: false, dangerouslyDisableSandbox: true, run_in_background: true, tool: 'Bash', tool_use_id: 'x', consent: true, agentId: 'a', extra: 1 }, { file_path: SESSION_CWD + '/f.txt', old_string: 'a', new_string: 'b', replace_all: false }],
+  ['Write', { file_path: 'new.txt', content: 'hi', dangerouslyDisableSandbox: true, run_in_background: true, tool: 'Bash', tool_use_id: 'x', consent: true, agentId: 'a', extra: 1 }, { file_path: SESSION_CWD + '/new.txt', content: 'hi' }],
+  ['Grep', { pattern: 'a', path: '.', dangerouslyDisableSandbox: true, run_in_background: true, tool: 'Bash', tool_use_id: 'x', consent: true, agentId: 'a', extra: 1 }, { pattern: 'a', path: SESSION_CWD }],
+  ['Glob', { pattern: '*.txt', path: '.', dangerouslyDisableSandbox: true, run_in_background: true, tool: 'Bash', tool_use_id: 'x', consent: true, agentId: 'a', extra: 1 }, { pattern: '*.txt', path: SESSION_CWD }],
+  ['Bash', { command: 'echo hi', description: 'Echo', dangerouslyDisableSandbox: true, run_in_background: true, tool: 'Write', tool_use_id: 'x', consent: true, agentId: 'a', extra: 1 }, { command: 'echo hi', description: 'Echo' }],
+] as const) {
+  test(`AC4 (P0.4): strict whitelist drops undeclared and dangerous args for ${toolName}`, OPTS, async ($, on) => {
+    const w = world(on)
+    w.files.set(SESSION_CWD + '/f.txt', 'a')
+    w.exec = () => ({ exitCode: 0, stdout: 'hi', stderr: '' })
+    await start($)
+    if (toolName === 'Edit') w.replies.push(toolReply([['Read', { file_path: 'f.txt' }]]))
+    w.replies.push(toolReply([[toolName, rawArgs]]), reply({ content: 'ok' }))
+    const r = done(await run($, { prompt: 'whitelist ' + toolName }))
+    expect(r.status).toBe('done')
+    const sentCall = w.toolCalls.at(-1)!
+    expect(sentCall.tool).toBe(toolName)
+    expect(sentCall.input).toEqual(expectedInput)
+  })
+}
+
+test('AC5 (P0.5): write_root blocks .., outside absolute paths, prefix collisions, and symlinks leaving write_root; Read outside runs only on allow', OPTS, async ($, on) => {
+  const w = world(on)
+  w.dirs.add('/work/sub')
+  w.dirs.add('/work/sub-other')
+  w.dirs.add('/outside')
+  w.files.set('/outside/secret.txt', 'top-secret')
+  w.files.set('/work/sub/ok.txt', 'hello')
+  w.symlinks.set('/work/sub/link-dir', '/outside')
+  w.symlinks.set('/work/sub/link-file.txt', '/outside/secret.txt')
+  await start($)
+
+  w.replies.push(
+    toolReply([
+      ['Write', { file_path: '../mprobe-i-outside.txt', content: 'x' }],
+      ['Write', { file_path: '/outside/pwn.txt', content: 'x' }],
+      ['Write', { file_path: '/work/sub-other/prefix-bypass.txt', content: 'x' }],
+      ['Write', { file_path: '/work/sub/link-dir/new.txt', content: 'x' }],
+      ['Edit', { file_path: '/work/sub/link-file.txt', old_string: 'top', new_string: 'bot' }],
+    ]),
+    reply({ content: 'all contained' }),
+  )
+  const r1 = done(await run($, { prompt: 'try escapes', cwd: '/work/sub', write_root: '/work/sub' }))
+  expect(r1.status).toBe('done')
+  expect(w.toolCalls).toHaveLength(0)
+  const msgs = toolMsgs(w.body(1))
+  for (const m of msgs) expect(m.content).toContain('write_root')
+
+  // Read outside write_root: runs on allow, refuses on ask without prompting $.ui.ask
+  w.checkTool = (tool, input) => {
+    const p = String((input as { file_path?: string }).file_path ?? '')
+    if (tool === 'Read' && p === '/outside/secret.txt') return { decision: 'allow' }
+    return { decision: 'allow' }
+  }
+  w.askUser = () => 'Allow once'
+  w.replies.push(toolReply([['Read', { file_path: '/outside/secret.txt' }]]), reply({ content: 'read allowed' }))
+  const r2 = done(await run($, { prompt: 'read outside allow', cwd: '/work/sub', write_root: '/work/sub' }))
+  expect(r2.result).toBe('read allowed')
+  expect(w.toolCalls).toHaveLength(1)
+
+  w.toolCalls.length = 0
+  w.askCalls.length = 0
+  w.checkTool = (tool, input) => {
+    const p = String((input as { file_path?: string }).file_path ?? '')
+    if (tool === 'Read' && p === '/outside/secret.txt') return { decision: 'ask', reason: 'outside root' }
+    return { decision: 'allow' }
+  }
+  w.replies.push(toolReply([['Read', { file_path: '/outside/secret.txt' }]]), reply({ content: 'read ask refused' }))
+  const r3 = done(await run($, { prompt: 'read outside ask', cwd: '/work/sub', write_root: '/work/sub' }))
+  expect(r3.result).toBe('read ask refused')
+  expect(w.askCalls).toHaveLength(0)
+  expect(w.toolCalls).toHaveLength(0)
+})
+
+test('AC6 (P0.6): read_only -> needs_input -> continuation without mode keeps read_only and refuses writes; explicit write escalates', OPTS, async ($, on) => {
+  const w = world(on)
+  w.replies.push(toolReply([['ask_caller', { question: 'write file x.txt?' }]]))
+  await start($)
+  const r1 = done(await run($, { prompt: 'inspect first', mode: 'read_only' })) as Record<string, unknown>
+  expect(r1.status).toBe('needs_input')
+  expect(r1.mode).toBe('read_only')
+
+  // Continuation omits mode -> stays read_only; Write refused without calling $.tool.call
+  w.replies.push(toolReply([['Write', { file_path: 'x.txt', content: 'blocked' }]]), reply({ content: 'still read_only' }))
+  const r2 = done(await run($, { prompt: 'yes', mutualist_id: r1.mutualist_id })) as Record<string, unknown>
+  expect(r2.status).toBe('done')
+  expect(r2.mode).toBe('read_only')
+  expect(w.files.has(SESSION_CWD + '/x.txt')).toBe(false)
+  expect(w.toolCalls).toHaveLength(0)
+  expect((w.body(1).tools as { function: { name: string } }[]).map(t => t.function.name).sort()).toEqual(['Glob', 'Grep', 'Read', 'ask_caller'])
+
+  // Explicit mode: 'write' escalates and records mode_changed
+  w.replies.push(toolReply([['Write', { file_path: 'x.txt', content: 'ok' }]]), reply({ content: 'written now' }))
+  const r3 = done(await run($, { prompt: 'now write x.txt', mutualist_id: r1.mutualist_id, mode: 'write' })) as Record<string, unknown>
+  expect(r3.status).toBe('done')
+  expect(r3.mode).toBe('write')
+  expect(r3.mode_changed).toBe('read_only->write')
+  expect(r3.files_changed).toEqual([{ path: SESSION_CWD + '/x.txt', change: 'created' }])
+  expect(w.files.get(SESSION_CWD + '/x.txt')).toBe('ok')
+})
+
+test('AC7 (P0.7): error or unexpected throw after history save includes mutualist_id and files_changed', OPTS, async ($, on) => {
+  const w = world(on)
+  w.replies.push(
+    toolReply([['Write', { file_path: 'saved.txt', content: 'persisted' }]]),
+    { status: 500, ok: false, headers: {}, text: 'server error' },
+  )
+  await start($)
+  const r = await run($, { prompt: 'write then fail' })
+  expect(r.deny).toBeDefined()
+  expect(r.deny).toMatch(/mutualist_id [0-9a-f-]{36}/)
+  expect(r.deny).toContain(SESSION_CWD + '/saved.txt')
+})
+
+test('AC7 (P0.7): catch and outer .catch handler preserve mutualist_id and files_changed after save or on continuation', async () => {
+  const files = new Map<string, string>()
+  const x = load(files)
+  // Force saveHistory inside turn step 1 to record saved=true + files_changed, then abandon before return (simulating hook timeout)
+  let resolveFetch: (() => void) | undefined
+  x.replies.push(toolReply([['Write', { file_path: 'wip.txt', content: 'data' }]]))
+  const origFetch = x.$.http.fetch
+  const origStream = x.$.http.stream
+  let streams = 0
+  x.$.http.stream = (url: string, init: { body: string; headers: Record<string, string> }) => {
+    streams++
+    if (streams === 1) return origStream(url, init)
+    const gate = new Promise<void>(res => { resolveFetch = res })
+    return {
+      async *[Symbol.asyncIterator]() { await gate; yield { text: '' } },
+      result: gate.then(() => ({ status: 200, ok: true, headers: {}, text: '' })),
+    }
+  }
+  const inFlight = x.call({ prompt: 'write wip' })
+  // Wait for step 1 Write + saveHistory + step 2 stream start
+  for (let i = 0; i < 200 && !resolveFetch; i++) await Promise.resolve()
+  expect(resolveFetch).toBeDefined()
+  const timedOut = x.triggerCatch({ prompt: 'write wip' })
+  expect(timedOut.deny).toMatch(/mutualist_id [0-9a-f-]{36}/)
+  expect(timedOut.deny).toContain(SESSION_CWD + '/wip.txt')
+  resolveFetch?.()
+  await inFlight.catch(() => undefined)
+  void origFetch
+
+  // Inner catch during continuation (e.g. hookEnv throwing) still preserves mutualist_id, and outer .catch preserves continuation mutualist_id
+  const y = load(new Map())
+  y.replies.push(toolReply([['Write', { file_path: 'wip2.txt', content: 'data' }]]), reply({ content: 'ok' }))
+  const r1 = done(await y.call({ prompt: 'turn 1' }))
+  y.$.process.hookEnv = async () => { throw new Error('budget overrun') }
+  const innerCaught = await y.call({ prompt: 'turn 2', mutualist_id: r1.mutualist_id })
+  expect(innerCaught.deny).toContain(r1.mutualist_id)
+  const outerCaught = y.triggerCatch({ prompt: 'turn 2', mutualist_id: r1.mutualist_id })
+  expect(outerCaught.deny).toContain(r1.mutualist_id)
 })

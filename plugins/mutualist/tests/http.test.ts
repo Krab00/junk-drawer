@@ -56,12 +56,19 @@ test('http: 429 with Retry-After 2 waits 2000 ms, then succeeds', async () => {
 })
 
 for (const code of [429, 503, 529]) {
-  test('http: ' + code + ' is retried with exponential backoff; 5 failures name the status', async () => {
+  test('http: ' + code + ' is retried within 3s budget and stops with retryAfterS when exceeded; 5 failures within budget name the status', async () => {
     const f = fakeDeps()
     for (let n = 0; n < 5; n++) f.replies.push(status(code))
-    const r = await requestCompletion(CFG, BODY, f.deps)
-    expect(f.requests).toHaveLength(5)
-    expect(f.sleeps).toEqual([1000, 2000, 4000, 8000])
+    const capped = await requestCompletion(CFG, BODY, f.deps)
+    expect(f.requests).toHaveLength(3)
+    expect(f.sleeps).toEqual([1000, 2000])
+    expect('error' in capped && capped.retryAfterS).toBe(4)
+
+    const g = fakeDeps()
+    for (let n = 0; n < 5; n++) g.replies.push(status(code))
+    const r = await requestCompletion(CFG, BODY, g.deps, [], { budget: { remainingMs: 15_000 } })
+    expect(g.requests).toHaveLength(5)
+    expect(g.sleeps).toEqual([1000, 2000, 4000, 8000])
     expect('error' in r && r.error).toContain('HTTP ' + code)
   })
 }
@@ -75,12 +82,13 @@ test('AC6: HTTP 504 is NOT retried and fails immediately', async () => {
   expect('error' in r && r.error).toContain('HTTP 504')
 })
 
-test('http: success on the 5th attempt', async () => {
+test('http: success on the 5th attempt within 3s inline budget', async () => {
   const f = fakeDeps()
-  for (let n = 0; n < 4; n++) f.replies.push(status(503))
+  for (let n = 0; n < 4; n++) f.replies.push(status(503, { 'retry-after': '0.5' }))
   f.replies.push(OK)
   expect(await requestCompletion(CFG, BODY, f.deps)).toEqual({ message: { role: 'assistant', content: 'hello' } })
   expect(f.requests).toHaveLength(5)
+  expect(f.sleeps).toEqual([500, 500, 500, 500])
 })
 
 for (const code of [400, 401, 404, 500, 502]) {
@@ -263,17 +271,19 @@ test('AC4: fetchStream handles single-chunk collapsed SSE, non-SSE JSON fallback
   expect('error' in r3 && r3.error).not.toContain(KEY)
 })
 
-test('AC6: Retry-After > 15s stops sleeping and returns retryAfterS', async () => {
-  const f = fakeDeps()
-  f.deps.fetchStream = (url, init) => {
-    f.requests.push({ url, init })
-    return {
-      async *[Symbol.asyncIterator]() { yield '{"error":"slow down"}' },
-      result: Promise.resolve({ status: 429, ok: false, headers: { 'retry-after': '25' }, text: '' }),
+test('AC6 / AC7: Retry-After > 3s stops sleeping and returns retryAfterS', async () => {
+  for (const s of ['5', '12', '25', '60']) {
+    const f = fakeDeps()
+    f.deps.fetchStream = (url, init) => {
+      f.requests.push({ url, init })
+      return {
+        async *[Symbol.asyncIterator]() { yield '{"error":"slow down"}' },
+        result: Promise.resolve({ status: 429, ok: false, headers: { 'retry-after': s }, text: '' }),
+      }
     }
+    const r = await requestCompletion(CFG, BODY, f.deps)
+    expect(f.sleeps).toEqual([])
+    expect(f.requests).toHaveLength(1)
+    expect('error' in r && r.retryAfterS).toBe(Number(s))
   }
-  const r = await requestCompletion(CFG, BODY, f.deps)
-  expect(f.sleeps).toEqual([])
-  expect(f.requests).toHaveLength(1)
-  expect('error' in r && r.retryAfterS).toBe(25)
 })

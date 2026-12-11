@@ -1,7 +1,7 @@
 // Test helpers for the adapter tests: a world beneath the plugin answered from memory (no network, no process, no disk).
 import type { HttpResponse, On } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
-import { HOST_TOOL_SCHEMAS } from '../../core/tools'
+import { HOST_TOOL_SCHEMAS, resolvePath } from '../../core/tools'
 
 export const KEY = 'test-key-123'
 export const BASE = 'https://api.example.invalid/v1'
@@ -18,6 +18,8 @@ export interface ExecAnswer { exitCode: number; stdout: string; stderr: string }
 
 export interface World {
   files: Map<string, string>
+  symlinks: Map<string, string>
+  dirs: Set<string>
   fsCalls: string[]
   sent: Sent[]
   replies: HttpResponse[]
@@ -25,15 +27,24 @@ export interface World {
   registered: Record<string, unknown>[]
   toolChecks: { tool: string; input: unknown; tool_use_id?: string | null }[]
   toolCalls: { tool: string; input: Record<string, unknown> }[]
+  askCalls: { question: string; options: string[] }[]
+  askUser?: (question: string, options: string[]) => string | Promise<string> | Error | { deny: string }
   checkTool: (tool: string, input: unknown) => { decision: 'allow' | 'ask' | 'deny'; reason?: string }
-  callTool?: (tool: string, input: Record<string, unknown>) => { deny?: string; isError?: boolean; result?: unknown; text?: string }
+  callTool?: (tool: string, input: Record<string, unknown>) => { deny?: string; isError?: boolean; result?: unknown; text?: string } | Promise<{ deny?: string; isError?: boolean; result?: unknown; text?: string }>
   exec: (argv: string[]) => ExecAnswer | Error // an Error makes $.process.run reject (as on a timeout)
   body(i: number): { model: string; messages: { role: string; content: string | null; tool_call_id?: string; reasoning_content?: string }[]; tools: unknown[]; stream?: boolean; max_tokens?: number; reasoning_effort?: string }
 }
 
-export function world(on: On, o: { dataDir?: string; hookEnvDeny?: string; hostTools?: string[] } = {}): World {
+const DEFAULT_HOST_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash']
+
+export function world(
+  on: On,
+  o: { dataDir?: string; hookEnvDeny?: string; hostTools?: string[]; availableHostTools?: string[] } = {},
+): World {
   const w: World = {
     files: new Map(),
+    symlinks: new Map(),
+    dirs: new Set(['/', SESSION_CWD]),
     fsCalls: [],
     sent: [],
     replies: [],
@@ -41,10 +52,55 @@ export function world(on: On, o: { dataDir?: string; hookEnvDeny?: string; hostT
     registered: [],
     toolChecks: [],
     toolCalls: [],
+    askCalls: [],
     checkTool: () => ({ decision: 'allow' }),
     exec: () => ({ exitCode: 0, stdout: '', stderr: '' }),
     body: i => JSON.parse(w.sent[i]!.init.body),
   }
+
+  const resolveSymlinks = (raw: string): { path: string; isLink: boolean; dangling: boolean } => {
+    let cur = resolvePath(SESSION_CWD, raw)
+    let isLink = false
+    for (let depth = 0; depth < 20; depth++) {
+      if (w.symlinks.has(cur)) {
+        isLink = true
+        const target = w.symlinks.get(cur)!
+        const parent = cur.includes('/') ? cur.slice(0, cur.lastIndexOf('/')) || '/' : '/'
+        cur = resolvePath(parent, target)
+        continue
+      }
+      // Check ancestor symlinks
+      let replaced = false
+      const parts = cur.split('/').filter(Boolean)
+      let prefix = ''
+      for (let i = 0; i < parts.length; i++) {
+        prefix += '/' + parts[i]
+        if (w.symlinks.has(prefix)) {
+          isLink = true
+          const target = w.symlinks.get(prefix)!
+          const parent = prefix.slice(0, prefix.lastIndexOf('/')) || '/'
+          const base = resolvePath(parent, target)
+          const rest = parts.slice(i + 1).join('/')
+          cur = rest ? (base === '/' ? '/' + rest : base + '/' + rest) : base
+          replaced = true
+          break
+        }
+      }
+      if (!replaced) break
+    }
+    const dangling = isLink && !w.files.has(cur) && !w.dirs.has(cur)
+      && ![...w.files.keys()].some(p => p.startsWith((cur === '/' ? '' : cur) + '/'))
+    return { path: cur, isLink, dangling }
+  }
+
+  const isExistingDir = (p: string): boolean => {
+    if (p === '/' || w.dirs.has(p)) return true
+    const prefix = p + '/'
+    for (const k of w.files.keys()) if (k.startsWith(prefix)) return true
+    for (const k of w.symlinks.keys()) if (k.startsWith(prefix)) return true
+    return false
+  }
+
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('tool.register', (_$, e) => { w.registered.push(e as never); return { value: { tool: 'mcp__mutualist__' + e.name } } })
   if (o.hostTools !== undefined) {
@@ -53,6 +109,41 @@ export function world(on: On, o: { dataDir?: string; hookEnvDeny?: string; hostT
   on('session.cwd', () => ({ value: SESSION_CWD }))
   on('config.set', (_$, e) => ({ value: e.value }))
   on('process.hookEnv', () => (o.hookEnvDeny ? { deny: o.hookEnvDeny } : { value: { CLAUDE_PLUGIN_DATA: o.dataDir ?? DATA } }))
+  on('fs.exists', (_$, e) => {
+    const r = resolveSymlinks(e.path)
+    if (r.dangling) return { value: false }
+    return { value: w.files.has(r.path) || isExistingDir(r.path) }
+  })
+  on('fs.stat', (_$, e) => {
+    const norm = resolvePath(SESSION_CWD, e.path)
+    const r = resolveSymlinks(norm)
+    if (r.dangling) {
+      return { value: { kind: 'other' as const, size: 0, mtimeMs: 0, isLink: true } }
+    }
+    if (w.files.has(r.path)) {
+      return {
+        value: {
+          kind: 'file' as const,
+          size: w.files.get(r.path)!.length,
+          mtimeMs: 0,
+          isLink: r.isLink,
+          ...(e.resolve ? { realPath: r.path } : {}),
+        },
+      }
+    }
+    if (isExistingDir(r.path)) {
+      return {
+        value: {
+          kind: 'dir' as const,
+          size: 0,
+          mtimeMs: 0,
+          isLink: r.isLink,
+          ...(e.resolve ? { realPath: r.path } : {}),
+        },
+      }
+    }
+    return { deny: 'stat failed: ENOENT' }
+  })
   on('fs.read', (_$, e) => {
     w.fsCalls.push('read ' + e.path)
     const t = w.files.get(e.path)
@@ -64,15 +155,29 @@ export function world(on: On, o: { dataDir?: string; hookEnvDeny?: string; hostT
     const r = w.exec([...e.argv])
     return r instanceof Error ? { deny: r.message } : { value: { ...r, isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('tool.check', (_$, e) => {
-    w.toolChecks.push({ tool: e.tool, input: e.input, tool_use_id: e.tool_use_id })
-    return w.checkTool(e.tool, e.input)
-  })
-  on('tool.call', (_$, e) => {
+  const availTools = o.availableHostTools ?? DEFAULT_HOST_TOOLS
+  for (const name of availTools) {
+    on('tool.check', { tool: name }, (_$, e) => {
+      w.toolChecks.push({ tool: e.tool, input: e.input, tool_use_id: e.tool_use_id })
+      return w.checkTool(e.tool, e.input)
+    })
+  }
+  on('tool.call', async (_$, e) => {
     const raw = e as unknown as Record<string, unknown>
     const input: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(raw)) {
       if (k !== 'tool' && k !== 'tool_use_id' && k !== 'agentId') input[k] = v
+    }
+    if (e.tool === 'AskUserQuestion') {
+      const qs = (input.questions as Array<{ question: string; options?: Array<{ label: string }> }> | undefined) ?? []
+      const q = qs[0]?.question ?? ''
+      const opts = (qs[0]?.options ?? []).map(x => x.label)
+      w.askCalls.push({ question: q, options: opts })
+      if (!w.askUser) return { deny: 'no UI available (-p)' } as never
+      const ans = await w.askUser(q, opts)
+      if (ans instanceof Error) return { deny: ans.message } as never
+      if (typeof ans === 'object' && ans !== null && 'deny' in ans) return ans as never
+      return { result: { questions: qs, answers: { [q]: ans } }, text: ans } as never
     }
     w.toolCalls.push({ tool: e.tool, input })
     if (w.callTool) return w.callTool(e.tool, input) as never

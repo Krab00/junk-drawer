@@ -93,16 +93,42 @@ const HOST_TOOL_PROPS = new Map<string, Record<string, FieldSpec>>(
     ]),
 )
 
+export const REQUIRED_HOST_TOOLS_READ_ONLY = ['Read', 'Grep', 'Glob'] as const
+export const REQUIRED_HOST_TOOLS_WRITE = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash'] as const
+
+export function requiredHostTools(mode: AgentMode): readonly string[] {
+  return mode === 'read_only' ? REQUIRED_HOST_TOOLS_READ_ONLY : REQUIRED_HOST_TOOLS_WRITE
+}
+
+export interface ToolRunContext {
+  writeRoot?: string
+  conversationId?: string
+  filesRead?: Set<string>
+  filesCreated?: Set<string>
+  filesChanged?: Map<string, 'created' | 'modified' | 'deleted'>
+  hostTools?: readonly string[]
+}
+
+const BLOCKED_HOST_ARG_KEYS = new Set([
+  'dangerouslyDisableSandbox',
+  'run_in_background',
+  'tool',
+  'tool_use_id',
+  'consent',
+  'agentId',
+])
+
 const HOST_TOOL_NAMES = new Set(HOST_TOOL_PROPS.keys())
 const READ_ONLY_HOST_TOOLS = new Set(['Read', 'Grep', 'Glob', 'ask_caller'])
 const READ_ONLY_PORTABLE_TOOLS = new Set(['read_file', 'ask_caller'])
 
-export function toolSchemas(deps: Deps, mode: AgentMode = 'write'): ToolSchema[] {
-  if (deps.callHostTool) {
+export function toolSchemas(deps: Deps, mode: AgentMode = 'write', hostToolsOverride?: readonly string[]): ToolSchema[] {
+  const activeHostTools = hostToolsOverride ?? deps.hostTools
+  if (deps.execHostTool || deps.callHostTool) {
     return HOST_TOOL_SCHEMAS.filter(s => {
       const name = s.function.name
       if (mode === 'read_only' && !READ_ONLY_HOST_TOOLS.has(name)) return false
-      if (name !== 'ask_caller' && deps.hostTools !== undefined && !deps.hostTools.includes(name)) return false
+      if (name !== 'ask_caller' && activeHostTools !== undefined && !activeHostTools.includes(name)) return false
       return true
     })
   }
@@ -135,6 +161,14 @@ export const resolvePath = (cwd: string, path: string): string => {
   return normalizePosix(base === '/' ? '/' + clean : base + '/' + clean)
 }
 
+// Check strict POSIX directory boundary containment (both paths normalized).
+export function isWithinRoot(target: string, root: string): boolean {
+  const normTarget = normalizePosix(target)
+  const normRoot = normalizePosix(root)
+  if (normRoot === '/') return normTarget.startsWith('/')
+  return normTarget === normRoot || normTarget.startsWith(normRoot + '/')
+}
+
 // Pick only declared HOST_TOOL_SCHEMAS fields for a host tool and check primitive types.
 export function pickHostToolArgs(
   name: string,
@@ -144,6 +178,8 @@ export function pickHostToolArgs(
   if (!props) return { error: 'Error: unknown tool ' + name }
   const out: Record<string, unknown> = {}
   for (const [key, spec] of Object.entries(props)) {
+    if (BLOCKED_HOST_ARG_KEYS.has(key)) continue
+    if (!Object.prototype.hasOwnProperty.call(args, key)) continue
     const val = args[key]
     if (val === undefined) continue
     if (spec.type === 'number') {
@@ -167,10 +203,112 @@ export function pickHostToolArgs(
   return { args: out }
 }
 
-async function runHost(name: string, args: Record<string, unknown>, cwd: string, deps: Deps, mode: AgentMode): Promise<string> {
+async function checkFileExists(normPath: string, deps: Deps): Promise<boolean> {
+  if (deps.fileExists) return await deps.fileExists(normPath)
+  try {
+    await deps.readFile(normPath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function checkWriteContainment(
+  normPath: string,
+  writeRoot: string,
+  deps: Deps,
+  action: 'edit' | 'write',
+): Promise<string | undefined> {
+  if (!isWithinRoot(normPath, writeRoot)) {
+    return 'Error: refusing to ' + action + ' outside write_root (' + writeRoot + '): ' + normPath
+  }
+  if (deps.realPath) {
+    const [realRoot, realTarget] = await Promise.all([deps.realPath(writeRoot), deps.realPath(normPath)])
+    if (!realRoot || !realTarget || !isWithinRoot(realTarget, realRoot)) {
+      return 'Error: refusing to ' + action + ' outside write_root (' + writeRoot + ') after resolving symlinks: ' + normPath
+    }
+  }
+  return undefined
+}
+
+async function checkReadOutsideRoot(
+  normPath: string,
+  writeRoot: string | undefined,
+  deps: Deps,
+): Promise<{ outside: boolean; realTarget?: string }> {
+  const realTarget = deps.realPath ? await deps.realPath(normPath) : normPath
+  if (!writeRoot) return { outside: false, realTarget }
+  if (!isWithinRoot(normPath, writeRoot)) return { outside: true, realTarget }
+  if (deps.realPath) {
+    const realRoot = await deps.realPath(writeRoot)
+    if (!realRoot || !realTarget || !isWithinRoot(realTarget, realRoot)) return { outside: true, realTarget }
+  }
+  return { outside: false, realTarget }
+}
+
+function isKnownFile(normPath: string, realTarget: string | undefined, ctx: ToolRunContext): boolean {
+  if (ctx.filesRead?.has(normPath) || ctx.filesCreated?.has(normPath)) return true
+  if (realTarget !== undefined && (ctx.filesRead?.has(realTarget) || ctx.filesCreated?.has(realTarget))) return true
+  return false
+}
+
+function recordRead(normPath: string, realTarget: string | undefined, ctx?: ToolRunContext): void {
+  ctx?.filesRead?.add(normPath)
+  if (realTarget !== undefined) ctx?.filesRead?.add(realTarget)
+}
+
+function recordChange(normPath: string, existedBefore: boolean, ctx?: ToolRunContext): void {
+  if (!existedBefore) ctx?.filesCreated?.add(normPath)
+  if (!ctx?.filesChanged) return
+  if (ctx.filesChanged.get(normPath) === 'created') return
+  ctx.filesChanged.set(normPath, existedBefore ? 'modified' : 'created')
+}
+
+async function invokeHostTool(
+  name: string,
+  input: Record<string, unknown>,
+  deps: Deps,
+  opts?: { outsideWriteRoot?: boolean; conversationId?: string },
+): Promise<{ text: string; ok: boolean }> {
+  if (deps.execHostTool) return await deps.execHostTool(name, input, opts)
+  const text = await deps.callHostTool!(name, input)
+  return { text, ok: !text.startsWith('Error:') && !text.startsWith('error:') }
+}
+
+async function checkWritableTarget(
+  normPath: string,
+  deps: Deps,
+  action: 'edit' | 'write',
+  ctx?: ToolRunContext,
+): Promise<{ error: string } | { existed: boolean }> {
+  if (ctx?.writeRoot) {
+    const err = await checkWriteContainment(normPath, ctx.writeRoot, deps, action)
+    if (err) return { error: err }
+  }
+  const existed = (ctx?.filesRead || ctx?.filesChanged) ? await checkFileExists(normPath, deps) : false
+  if (ctx?.filesRead) {
+    const realTarget = deps.realPath ? await deps.realPath(normPath) : normPath
+    if (existed && !isKnownFile(normPath, realTarget, ctx)) {
+      return {
+        error: 'Error: refusing to modify existing unread file ' + normPath + '. Read it first before editing or overwriting; never invent file contents.',
+      }
+    }
+  }
+  return { existed }
+}
+
+async function runHost(
+  name: string,
+  args: Record<string, unknown>,
+  cwd: string,
+  deps: Deps,
+  mode: AgentMode,
+  ctx?: ToolRunContext,
+): Promise<string> {
   if (name === 'ask_caller') return 'Error: ask_caller is handled by the agent loop, not by runTool'
   if (!HOST_TOOL_NAMES.has(name)) return 'Error: unknown tool ' + name
-  if (deps.hostTools !== undefined && !deps.hostTools.includes(name)) return 'Error: tool ' + name + ' is not enabled'
+  const activeHostTools = ctx?.hostTools ?? deps.hostTools
+  if (activeHostTools !== undefined && !activeHostTools.includes(name)) return 'Error: tool ' + name + ' is not enabled'
   if (mode === 'read_only' && !READ_ONLY_HOST_TOOLS.has(name)) {
     return 'Error: tool ' + name + ' is not allowed in read_only mode'
   }
@@ -223,10 +361,47 @@ async function runHost(name: string, args: Record<string, unknown>, cwd: string,
       resolved.command = 'cd ' + shellQuote(normDir(cwd)) + ' && ' + (resolved.command as string)
     }
   }
-  return await deps.callHostTool!(name, resolved)
+
+  if (name === 'Read') {
+    const filePath = resolved.file_path as string
+    const { outside, realTarget } = await checkReadOutsideRoot(filePath, ctx?.writeRoot, deps)
+    const r = await invokeHostTool(name, resolved, deps, { outsideWriteRoot: outside, conversationId: ctx?.conversationId })
+    if (r.ok) recordRead(filePath, realTarget, ctx)
+    return r.text
+  }
+
+  if (name === 'Edit') {
+    const filePath = resolved.file_path as string
+    const checked = await checkWritableTarget(filePath, deps, 'edit', ctx)
+    if ('error' in checked) return checked.error
+    const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId })
+    if (r.ok) recordChange(filePath, true, ctx)
+    return r.text
+  }
+
+  if (name === 'Write') {
+    const filePath = resolved.file_path as string
+    const checked = await checkWritableTarget(filePath, deps, 'write', ctx)
+    if ('error' in checked) return checked.error
+    const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId })
+    if (r.ok) {
+      const createdEarlier = Boolean(ctx?.filesCreated?.has(filePath))
+      recordChange(filePath, checked.existed && !createdEarlier, ctx)
+    }
+    return r.text
+  }
+
+  const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId })
+  return r.text
 }
 
-async function run(call: ToolCall, cwd: string, deps: Deps, mode: AgentMode): Promise<string> {
+async function run(
+  call: ToolCall,
+  cwd: string,
+  deps: Deps,
+  mode: AgentMode,
+  ctx?: ToolRunContext,
+): Promise<string> {
   const name = call.function.name
   let args: Record<string, unknown>
   try {
@@ -235,7 +410,7 @@ async function run(call: ToolCall, cwd: string, deps: Deps, mode: AgentMode): Pr
     return 'Error: the arguments of ' + name + ' are not valid JSON'
   }
   if (typeof args !== 'object' || args === null || Array.isArray(args)) return 'Error: the arguments of ' + name + ' must be a JSON object'
-  if (deps.callHostTool) return await runHost(name, args, cwd, deps, mode)
+  if (deps.execHostTool || deps.callHostTool) return await runHost(name, args, cwd, deps, mode, ctx)
 
   if (mode === 'read_only' && !READ_ONLY_PORTABLE_TOOLS.has(name)) {
     return 'Error: tool ' + name + ' is not allowed in read_only mode'
@@ -247,13 +422,24 @@ async function run(call: ToolCall, cwd: string, deps: Deps, mode: AgentMode): Pr
     case 'read_file': {
       if (need('path')) return 'Error: read_file needs a string path'
       const path = resolvePath(cwd, s('path'))
-      try { return await deps.readFile(path) } catch (e) { return 'Error: cannot read ' + path + ': ' + message(e) }
+      try {
+        const text = await deps.readFile(path)
+        const realTarget = deps.realPath ? await deps.realPath(path) : path
+        recordRead(path, realTarget, ctx)
+        return text
+      } catch (e) {
+        return 'Error: cannot read ' + path + ': ' + message(e)
+      }
     }
     case 'write_file': {
       const missing = need('path', 'content')
       if (missing) return 'Error: write_file needs a string ' + missing
       const path = resolvePath(cwd, s('path'))
+      const checked = await checkWritableTarget(path, deps, 'write', ctx)
+      if ('error' in checked) return checked.error
       try { await deps.writeFile(path, s('content')) } catch (e) { return 'Error: cannot write ' + path + ': ' + message(e) }
+      const createdEarlier = Boolean(ctx?.filesCreated?.has(path))
+      recordChange(path, checked.existed && !createdEarlier, ctx)
       return 'Wrote ' + s('content').length + ' characters to ' + path
     }
     case 'edit_file': {
@@ -262,12 +448,15 @@ async function run(call: ToolCall, cwd: string, deps: Deps, mode: AgentMode): Pr
       const old = s('old_string')
       if (!old) return 'Error: old_string must not be empty'
       const path = resolvePath(cwd, s('path'))
+      const checked = await checkWritableTarget(path, deps, 'edit', ctx)
+      if ('error' in checked) return checked.error
       let text: string
       try { text = await deps.readFile(path) } catch (e) { return 'Error: cannot read ' + path + ': ' + message(e) }
       const at = text.indexOf(old)
       if (at === -1) return 'Error: old_string not found in ' + path
       if (text.indexOf(old, at + 1) !== -1) return 'Error: old_string occurs more than once in ' + path + '; give more context'
       try { await deps.writeFile(path, text.slice(0, at) + s('new_string') + text.slice(at + old.length)) } catch (e) { return 'Error: cannot write ' + path + ': ' + message(e) }
+      recordChange(path, true, ctx)
       return 'Edited ' + path
     }
     case 'shell': {
@@ -294,9 +483,15 @@ async function run(call: ToolCall, cwd: string, deps: Deps, mode: AgentMode): Pr
 
 // Runs one tool call (not ask_caller: the loop handles it) and returns the text for the role:tool message.
 // Never throws: every failure is returned as text. The loop, not runTool, applies truncateToolOutput.
-export async function runTool(call: ToolCall, cwd: string, deps: Deps, mode: AgentMode = 'write'): Promise<string> {
+export async function runTool(
+  call: ToolCall,
+  cwd: string,
+  deps: Deps,
+  mode: AgentMode = 'write',
+  ctx?: ToolRunContext,
+): Promise<string> {
   try {
-    return await run(call, cwd, deps, mode)
+    return await run(call, cwd, deps, mode, ctx)
   } catch (e) {
     return 'Error: ' + message(e)
   }

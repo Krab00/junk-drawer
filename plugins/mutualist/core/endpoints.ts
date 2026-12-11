@@ -13,9 +13,18 @@ export function validateBaseUrl(url: string): boolean {
   return /^https?:\/\/[^/\s]+/.test(url) && !/\s/.test(url)
 }
 
+export interface PluginContext {
+  pluginId?: string
+  pluginRoot?: string
+}
+
 // The ordered endpoint list: the /config endpoint (when configured), then the endpoints file in
 // file order. The file is read at every call. A deny never quotes the file's content (it holds keys).
-export async function loadEndpoints(settings: Settings, deps: Deps): Promise<{ endpoints: Endpoint[] } | { deny: string }> {
+export async function loadEndpoints(
+  settings: Settings,
+  deps: Deps,
+  pluginContext?: PluginContext,
+): Promise<{ endpoints: Endpoint[] } | { deny: string }> {
   if (settings.runner !== undefined && !isRunnerKind(settings.runner)) {
     return { deny: 'runner must be builtin, opencode, or pi' }
   }
@@ -95,19 +104,33 @@ export async function loadEndpoints(settings: Settings, deps: Deps): Promise<{ e
       list.push(ep)
     }
   }
-  if (!list.length) return { deny: 'no endpoint configured: set base_url and model in /config, or endpoints_file' }
+  if (!list.length) {
+    const who = pluginContext?.pluginId ? ` for ${pluginContext.pluginId}` : ''
+    const isInline = pluginContext?.pluginId?.endsWith('@inline')
+    const hint = isInline
+      ? ` (loaded via --plugin-dir; options live under pluginConfigs["${pluginContext!.pluginId}"] separately from installed marketplace plugins such as mutualist@mutualist-local or mutualist@junk-drawer)`
+      : pluginContext?.pluginId
+        ? ` (options live under pluginConfigs["${pluginContext.pluginId}"] via /plugin or /config; --plugin-dir loads as mutualist@inline with separate empty options)`
+        : ''
+    const rootHint = pluginContext?.pluginRoot ? ` [root: ${pluginContext.pluginRoot}]` : ''
+    return { deny: `no endpoint configured${who}: set base_url and model in /config, or endpoints_file${hint}${rootHint}` }
+  }
   const names = list.map(e => e.name)
   const dup = names.find((n, i) => names.indexOf(n) !== i)
   if (dup !== undefined) return { deny: 'two endpoints are named ' + dup }
   return { endpoints: list }
 }
 
+export type HostToolsInfo = boolean | { usesHostTools: boolean; availableHostTools?: readonly string[] }
+
 // Concise tool description built at session.start; never contains any api_key and stays <= 4096 chars.
 export function buildToolDescription(
   settings: Settings,
   listed: { endpoints: Endpoint[] } | { deny: string },
-  usesHostTools: boolean,
+  hostToolsInfo: HostToolsInfo,
 ): string {
+  const usesHostTools = typeof hostToolsInfo === 'boolean' ? hostToolsInfo : hostToolsInfo.usesHostTools
+  const availableHostTools = typeof hostToolsInfo === 'boolean' ? undefined : hostToolsInfo.availableHostTools
   const keys = [settings.apiKey.trim()]
   let epLine: string
   if ('endpoints' in listed) {
@@ -117,12 +140,18 @@ export function buildToolDescription(
   } else {
     epLine = 'Configured endpoints: none ready (' + listed.deny + ').'
   }
+  const allHost = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash']
+  const presentHost = availableHostTools ? allHost.filter(t => availableHostTools.includes(t)) : allHost
+  const readOnlyHost = ['Read', 'Grep', 'Glob'].filter(t => presentHost.includes(t))
+  const missingWrite = allHost.filter(t => !presentHost.includes(t))
   const toolsLine = usesHostTools
-    ? 'Builtin runner tools: Read, Edit, Write, Grep, Glob, Bash, ask_caller (mode="read_only" allows only Read, Grep, Glob, ask_caller). External runners (opencode, pi) execute autonomously in cwd (mode="read_only" restricts to read-only tools).'
+    ? missingWrite.length === 0
+      ? 'Builtin runner tools: Read, Edit, Write, Grep, Glob, Bash, ask_caller (mode="read_only" allows only Read, Grep, Glob, ask_caller). External runners (opencode, pi) execute autonomously in cwd (mode="read_only" restricts to read-only tools).'
+      : `Builtin runner tools available: ${[...presentHost, 'ask_caller'].join(', ')} (mode="read_only": ${[...readOnlyHost, 'ask_caller'].join(', ')}; unavailable for write: ${missingWrite.join(', ')}). External runners (opencode, pi) execute autonomously in cwd (mode="read_only" restricts to read-only tools).`
     : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller (mode="read_only" allows only read_file, ask_caller).'
   const tail = [
-    'Inputs: prompt (required), mutualist_id (continue conversation), model (override), cwd (working directory), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), max_output_tokens.',
-    'Returns JSON { status, mutualist_id, endpoint, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
+    'Inputs: prompt (required), mutualist_id (continue conversation), model (override), cwd (working directory), write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), max_output_tokens.',
+    'Returns JSON { status, mutualist_id, endpoint, mode, files_changed, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
   ].join(' ')
   const fixed = toolsLine + ' ' + tail
   const maxEp = Math.max(40, MAX_DESCRIPTION_CHARS - fixed.length - 1)

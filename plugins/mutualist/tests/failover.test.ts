@@ -55,7 +55,7 @@ test('AC17: every failure kind moves on: exhausted retries, other status, networ
     { name: 'fifth', base_url: 'https://e.example.invalid/v1', model: 'model-e' },
   ] }))
   f.replies.push(
-    ...[1, 2, 3, 4, 5].map(() => status(429, { 'retry-after': '1' })), // default: 5 attempts
+    ...[1, 2, 3, 4, 5].map(() => status(429, { 'retry-after': '0.5' })), // default: 5 attempts within 3s budget
     status(401, {}, 'no'), // second
     new Error('connect refused'), new Error('connect refused'), // third: 1x retry on network throw
     status(200, {}, 'not json'), // fourth

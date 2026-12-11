@@ -234,4 +234,23 @@ test('AC8: buildToolDescription lists endpoints in order with runner/model, list
   const descErr = buildToolDescription({ ...NONE, apiKey: secretA }, { deny: 'bad ' + secretA }, false)
   expect(descErr).not.toContain(secretA)
   expect(descErr).toContain('read_file')
+
+  // Partial availableHostTools reflects exact tools available
+  const descPartial = buildToolDescription(s, listed, { usesHostTools: true, availableHostTools: ['Read', 'Grep', 'Glob'] })
+  expect(descPartial).toContain('Read, Grep, Glob, ask_caller')
+  expect(descPartial).toContain('unavailable for write: Edit, Write, Bash')
+})
+
+test('AC8 (P2.3): loadEndpoints includes loaded pluginId and --plugin-dir warning when no endpoint configured', async () => {
+  const f = fakeDeps()
+  const rInline = await loadEndpoints(NONE, f.deps, { pluginId: 'mutualist@inline', pluginRoot: '/checkout/plugins/mutualist' })
+  expect('deny' in rInline).toBe(true)
+  if ('deny' in rInline) {
+    expect(rInline.deny).toContain('no endpoint configured')
+    expect(rInline.deny).toContain('mutualist@inline')
+    expect(rInline.deny).toContain('--plugin-dir')
+    expect(rInline.deny).toContain('/checkout/plugins/mutualist')
+  }
+  const rLocal = await loadEndpoints(NONE, f.deps, { pluginId: 'mutualist@mutualist-local' })
+  expect('deny' in rLocal && rLocal.deny).toContain('mutualist@mutualist-local')
 })

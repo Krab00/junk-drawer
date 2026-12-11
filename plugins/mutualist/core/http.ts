@@ -249,7 +249,7 @@ export function backoffMs(attempt: number, retryAfter: string | undefined): numb
   return 1000 * 2 ** attempt
 }
 
-// POST <baseUrl>/chat/completions with streaming, retry (429/503/529, 1x network retry), and 15s sleep budget cap.
+// POST <baseUrl>/chat/completions with streaming, retry (429/503/529, 1x network retry), and 3s call-level sleep budget cap.
 // Never throws; an error text holds neither config.apiKey nor any of secrets.
 export async function requestCompletion(
   config: Config,

@@ -6,7 +6,7 @@ export const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 export const MAX_REQUESTS = 50 // model requests per tool call
 export const MAX_ATTEMPTS = 5 // HTTP attempts per model request
 export const RETRY_STATUSES = [429, 503, 529]
-export const MAX_INLINE_RETRY_AFTER_S = 15
+export const MAX_INLINE_RETRY_AFTER_S = 3
 export const REQUEST_TIMEOUT_MS = 600_000
 export const MAX_TOOL_OUTPUT_CHARS = 30_000
 export const MAX_BODY_BYTES = 1_000_000
@@ -29,7 +29,8 @@ export const INPUT_SCHEMA = {
     mutualist_id: { type: 'string', description: 'Continue this conversation (from an earlier result)' },
     model: { type: 'string', description: 'Model id for this call (default: the configured model)' },
     cwd: { type: 'string', description: 'Working directory for relative paths and the shell (default: the session directory)' },
-    mode: { type: 'string', enum: ['read_only', 'write'], description: 'Tool access mode: read_only allows only read/search/ask_caller; write (default) allows edits and commands too' },
+    write_root: { type: 'string', description: 'Directory tree that Edit and Write are confined to (default: cwd)' },
+    mode: { type: 'string', enum: ['read_only', 'write'], description: 'Tool access mode: read_only allows only read/search/ask_caller; write (default) allows edits and commands too (persisted across continuations)' },
     reasoning: { type: 'string', enum: ['off', 'low', 'medium', 'high'], description: 'Reasoning effort level passed to compatible endpoints (off | low | medium | high)' },
     max_output_tokens: { type: 'integer', minimum: 1, description: 'Maximum output tokens per model response' },
   },
@@ -42,6 +43,7 @@ export interface AgentInput {
   mutualist_id?: string
   model?: string
   cwd?: string
+  write_root?: string
   mode?: AgentMode
   reasoning?: ReasoningLevel
   max_output_tokens?: number
@@ -91,16 +93,30 @@ export interface ExecResult {
   stderr: string
 }
 
+export interface FileChange {
+  path: string
+  change: 'created' | 'modified' | 'deleted'
+}
+
 export interface Deps {
   fetch(url: string, init: FetchInit): Promise<HttpResponse> // rejects on a network error or timeout
   fetchStream?: (url: string, init: FetchInit) => FetchStreamResult
   sleep(ms: number): Promise<void>
   readFile(path: string): Promise<string> // absolute path; rejects when missing or unreadable
   writeFile(path: string, text: string): Promise<void> // absolute path; creates missing parent folders
+  fileExists?: (path: string) => Promise<boolean>
+  realPath?: (path: string) => Promise<string | undefined>
   exec(command: string, opts: { cwd: string; timeoutMs: number }): Promise<ExecResult> // bash -c; rejects on timeout
   execArgv?: (argv: string[], opts: { cwd: string; timeoutMs: number }) => Promise<ExecResult>
   callHostTool?: (name: string, input: Record<string, unknown>) => Promise<string>
+  execHostTool?: (
+    name: string,
+    input: Record<string, unknown>,
+    opts?: { outsideWriteRoot?: boolean; conversationId?: string },
+  ) => Promise<{ text: string; ok: boolean }>
+  probeHostTools?: (tools: readonly string[]) => Promise<readonly string[]>
   hostTools?: readonly string[]
+  onConversationUpdate?: (info: { id: string; saved: boolean; filesChanged: FileChange[] }) => void
   newId(): string // a fresh random id that matches ID_PATTERN
   dataDir: string // the plugin's data folder; histories live in <dataDir>/conversations/<id>.json
   sessionCwd: string // default working directory
@@ -143,6 +159,10 @@ export interface History {
   endpoint: string // the NAME of the endpoint that serves the conversation; never a URL or key
   model: string
   cwd: string
+  write_root?: string
+  mode?: AgentMode
+  files_read?: string[]
+  files_created?: string[]
   messages: Message[]
   pending_tool_call_id?: string // set while an ask_caller question waits for the caller's answer
   runner?: RunnerKind
@@ -164,6 +184,9 @@ export interface Timing {
 export interface TurnMeta {
   runner: RunnerKind
   model: string
+  mode: AgentMode
+  mode_changed?: string
+  files_changed: FileChange[]
   steps: number
   requests: number
   usage: Usage

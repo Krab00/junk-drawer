@@ -90,6 +90,11 @@ test('AC7: a wrong-shaped history file is denied (one case per check)', async ()
     { ...H, pending_tool_call_id: 5 },
     { ...H, runner: 'invalid' },
     { ...H, runner_session_id: 123 },
+    { ...H, write_root: 123 },
+    { ...H, mode: 'invalid' },
+    { ...H, files_read: 'not-array' },
+    { ...H, files_read: [123] },
+    { ...H, files_created: 'not-array' },
   ]
   for (const s of shapes) {
     const { fake, deps } = spy()
@@ -293,6 +298,19 @@ test('AC3: runner and runner_session_id survive round-trip in history', async ()
   const h: History = { ...H, runner: 'opencode', runner_session_id: 'ses_123' }
   await saveHistory(deps, 'oc1', h, [])
   expect(await loadHistory(deps, 'oc1')).toEqual({ history: h })
+})
+
+test('AC2 / AC5 / AC6: write_root, mode, files_read, and files_created survive round-trip in history', async () => {
+  const { deps } = spy()
+  const h: History = {
+    ...H,
+    write_root: '/work/sub',
+    mode: 'read_only',
+    files_read: ['/work/sub/a.ts'],
+    files_created: ['/work/sub/b.ts'],
+  }
+  await saveHistory(deps, 'm1', h, [])
+  expect(await loadHistory(deps, 'm1')).toEqual({ history: h })
 })
 
 test('AC6: trimToFit handles thousands of messages in O(n) linear time and matches exact UTF-8 byte limit', () => {
