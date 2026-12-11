@@ -234,6 +234,61 @@ done
 out=$(printf '{}' | env -u CLAUDE_AGENT_ID -u CLAUDE_CONFIG_DIR -u HOME ORCH_INJECT_RULES= "$hook") || fail "no HOME: exit non-zero"
 [ "$out" = "$(cat "$sheet")" ] || fail "no HOME: expected the sheet"
 
+# P2.5: orch_delegate_tools controls whether the emitted sheet names mcp__mutualist__Agent / Local worker,
+# identically across SessionStart sources (startup, resume, clear, compact).
+rm -f "$hsettings" "$flag" "$offflag"
+for src in startup resume clear compact; do
+    payload=$(printf '{"session_id":"s1","hook_event_name":"SessionStart","source":"%s"}' "$src")
+    # Default (no settings.json / unset orch_delegate_tools): full sheet with mcp__mutualist__Agent
+    rm -f "$hsettings"
+    out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools unset ($src): exit non-zero"
+    [ "$out" = "$(cat "$sheet")" ] || fail "delegate_tools unset ($src): expected the full sheet"
+    rg -qF 'mcp__mutualist__Agent' <<<"$out" || fail "delegate_tools unset ($src): missing mcp__mutualist__Agent"
+    # Explicitly includes mcp__mutualist__Agent (CSV or JSON array string): full sheet
+    for val in '"mcp__mutualist__Agent"' '" mcp__other__Tool , mcp__mutualist__Agent "' '"[\"mcp__other__Tool\",\"mcp__mutualist__Agent\"]"'; do
+        printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_enabled":true,"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
+        out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools $val ($src): exit non-zero"
+        [ "$out" = "$(cat "$sheet")" ] || fail "delegate_tools $val ($src): expected the full sheet"
+        rg -qF 'mcp__mutualist__Agent' <<<"$out" || fail "delegate_tools $val ($src): missing mcp__mutualist__Agent"
+    done
+    # Empty ("", "   ", "[]", []): omits Local worker bullet, mcp__mutualist__Agent, and orch_delegate_tools
+    for val in '""' '"   "' '"[]"' '[]'; do
+        printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_enabled":true,"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
+        out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools empty $val ($src): exit non-zero"
+        rg -qF 'Orchestrator mode' <<<"$out" || fail "delegate_tools empty $val ($src): missing sheet header"
+        rg -qF 'the Agent tool):' <<<"$out" || fail "delegate_tools empty $val ($src): missing Agent tool clause"
+        rg -qF 'Model per subagent:' <<<"$out" || fail "delegate_tools empty $val ($src): missing Model per subagent bullet"
+        if rg -qF 'mcp__mutualist__Agent' <<<"$out"; then fail "delegate_tools empty $val ($src): still names mcp__mutualist__Agent"; fi
+        if rg -qF 'Local worker' <<<"$out"; then fail "delegate_tools empty $val ($src): still names Local worker"; fi
+        if rg -qF 'orch_delegate_tools' <<<"$out"; then fail "delegate_tools empty $val ($src): still names orch_delegate_tools"; fi
+    done
+    # Non-empty without mcp__mutualist__Agent: keeps orch_delegate_tools mention, omits mcp__mutualist__Agent and Local worker
+    for val in '"mcp__other__Agent"' '"mcp__mutualist__Agent2"' '"[\"mcp__a__One\",\"mcp__b__Two\"]"'; do
+        printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_enabled":true,"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
+        out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools other $val ($src): exit non-zero"
+        rg -qF 'Orchestrator mode' <<<"$out" || fail "delegate_tools other $val ($src): missing sheet header"
+        rg -qF 'configured `orch_delegate_tools` worker):' <<<"$out" || fail "delegate_tools other $val ($src): missing orch_delegate_tools worker clause"
+        rg -qF 'Model per subagent:' <<<"$out" || fail "delegate_tools other $val ($src): missing Model per subagent bullet"
+        if rg -qF 'mcp__mutualist__Agent' <<<"$out"; then fail "delegate_tools other $val ($src): still names mcp__mutualist__Agent"; fi
+        if rg -qF 'Local worker' <<<"$out"; then fail "delegate_tools other $val ($src): still names Local worker"; fi
+    done
+done
+# Invalid orch_delegate_tools falls back to default (includes mcp__mutualist__Agent); jd-rule precedence applies
+for val in '"mcp__*"' '"bad name"' '"[broken"' '123' 'null' 'true'; do
+    printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
+    out=$(printf '{"session_id":"s1","source":"resume"}' | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools invalid $val: exit non-zero"
+    [ "$out" = "$(cat "$sheet")" ] || fail "delegate_tools invalid $val: expected default full sheet"
+done
+printf '{"pluginConfigs":{"junkd@a":{"options":{"orch_delegate_tools":""}},"junkd@inline":{"options":{"orch_delegate_tools":"mcp__mutualist__Agent"}}}}' > "$hsettings"
+out=$(printf '{"session_id":"s1","source":"resume"}' | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook" 2>/dev/null) || fail "delegate_tools jd-rule inline: exit non-zero"
+if rg -qF 'mcp__mutualist__Agent' <<<"$out"; then fail "delegate_tools jd-rule: junkd@inline should be lowest"; fi
+dcache="$tmp/dcache/plugins/cache/junk-drawer/junkd/0.16.3/scripts"
+mkdir -p "$dcache" && ln -s "$hook" "$dcache/orch-context.sh"
+printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_delegate_tools":""}},"junkd@other":{"options":{"orch_delegate_tools":"mcp__mutualist__Agent"}}}}' > "$hsettings"
+out=$(printf '{"session_id":"s1","source":"resume"}' | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$dcache/orch-context.sh" 2>/dev/null) || fail "delegate_tools cache copy: exit non-zero"
+if rg -qF 'mcp__mutualist__Agent' <<<"$out"; then fail "delegate_tools cache copy: did not prefer junkd@junk-drawer"; fi
+rm -rf "$tmp/dcache" "$hsettings"
+
 # a missing sheet: empty output, still exit 0 (a failing SessionStart hook would block the session)
 mkdir -p "$tmp/nosheet/scripts"
 cp "$plugin/skills/orch/scripts/orch-context.sh" "$tmp/nosheet/scripts/"

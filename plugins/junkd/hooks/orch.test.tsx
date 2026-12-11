@@ -676,6 +676,7 @@ function world(on: On) {
   const rec = { model: FABLE as string | undefined, agents: [] as Agent[], files, toasts: [] as string[],
     links: {} as Record<string, string>, dangling: {} as Record<string, string[]>, nowhere: [] as string[], envFails: false,
     config: [] as { key: string; value: unknown }[], opened: [] as string[], focus: [] as (true | undefined)[], closed: [] as string[], runs: [] as string[][],
+    toolCalls: [] as string[],
     existsFails: false, writeFails: false, notPlaced: false, dirs: [] as string[], // dirs: folders that exist (fs.exists true, stat kind dir)
     focused: [] as string[], unfocused: [] as string[], // the panes $.ui.panes lists, placed and shown, holding the keys or not (none by default)
     cwd: '/tmp' as string, cwdFails: false, git: {} as Record<string, string>, gitFails: [] as string[], // git: a cwd's `rev-parse --show-toplevel`; any other cwd is in no repo; gitFails: the cwds where it exits 128 with that stdout anyway
@@ -726,7 +727,7 @@ function world(on: On) {
   on('ui.focus', () => ({}))
   on('config.set', (_$, e) => { rec.config.push({ key: e.key, value: e.value }); return { value: e.value } })
   on('agent.list', () => ({ value: rec.agents.map(a => ({ description: '', status: 'completed' as const, ...a })) }))
-  on('tool.call', () => ({ result: 'ok', text: 'ok' }))
+  on('tool.call', (_$, e) => { rec.toolCalls.push(e.tool); return { result: 'ok', text: 'ok' } })
   on('fs.exists', (_$, e) => {
     if (rec.existsFails) throw new Error('EACCES')
     return { value: e.path in files || rec.dirs.includes(e.path) }
@@ -1964,6 +1965,19 @@ test('orch_delegate_tools invalid option at load falls back to default mcp__mutu
   await start($)
   expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe('mcp__mutualist__Agent')
   expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Agent' }))).toBeUndefined()
+})
+
+test('P2.5: module-level tool.call on a Fable main loop passes mcp__mutualist__Agent to the underlying handler while another MCP tool is denied', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  const allowed = await $.tool.call({ tool: 'mcp__mutualist__Agent', prompt: 'run checks' })
+  expect(denial(allowed)).toBeUndefined()
+  expect((allowed as { result?: string }).result).toBe('ok')
+  const denied = await $.tool.call({ tool: 'mcp__atlassian__getJiraIssue', issue: 'FREE-2' })
+  expect(denial(denied)).toMatch(/^Orchestrator mode \(orch\): the main loop may not run mcp__atlassian__getJiraIssue\./)
+  const deniedOther = await $.tool.call({ tool: 'mcp__other__Tool', arg: 1 })
+  expect(denial(deniedOther)).toMatch(/^Orchestrator mode \(orch\): the main loop may not run mcp__other__Tool\./)
+  expect(rec.toolCalls).toEqual(['mcp__mutualist__Agent'])
 })
 
 test('stages: rows and defaults by run; the args a pick runs with; the config\'s security; what counts as a run', () => {

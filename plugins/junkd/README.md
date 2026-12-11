@@ -828,6 +828,9 @@ main session only:
   value there (or without `jq`) does its flag file decide, `~/.claude/junkd/orch-off` or
   `~/.claude/junkd/orch-rules-off` (under `CLAUDE_CONFIG_DIR` when set), which the hooks module writes
   while the setting is off;
+- `orch_delegate_tools` controls whether the emitted sheet names the local worker (`mcp__mutualist__Agent`):
+  when empty (`""` or `"[]"`) or omitting `mcp__mutualist__Agent`, `orch-context.sh` omits that mention
+  (equally on `startup`, `resume`, `clear`, and `compact`);
 - the hook always exits 0, so a missing sheet never blocks a session. It is reached through links
   (`scripts/` → `skills/junkd/scripts/`, whose `orch-context.sh` links to `../../orch/scripts/`) and
   follows them to find the sheet beside the real file.
