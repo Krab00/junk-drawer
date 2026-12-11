@@ -263,13 +263,15 @@ st, state_raw, _ = req("/api/state")
 assert st == 200, state_raw
 state = json.loads(state_raw)
 assert state["ok"] is True
-assert state["version"] == "0.16.2", f"expected version 0.16.2, got {state['version']}"
+assert state["version"] == "0.16.3", f"expected version 0.16.3, got {state['version']}"
 csrf = state["csrf_token"]
 assert len(csrf) == 32
 assert state["settings"]["core_output_style"] == "off"
 assert state["settings"]["handoff_threshold"] == 300
-assert len(state["schema"]) == 50, f"expected 50 schema entries, got {len(state['schema'])}"
+assert len(state["schema"]) == 51, f"expected 51 schema entries, got {len(state['schema'])}"
 by_key = {row["key"]: row for row in state["schema"]}
+assert by_key["orch_delegate_tools"]["default"] == "mcp__mutualist__Agent", by_key["orch_delegate_tools"]
+assert by_key["orch_delegate_tools"]["type"] == "string", by_key["orch_delegate_tools"]
 assert by_key["handoff_enabled"]["title"] == "Auto handoff: master enable"
 assert by_key["handoff_autoOn"]["title"] == "Auto handoff: arm interactive TUI at session start"
 assert by_key["egm_enabled"]["title"] == "EGM task drafting", by_key["egm_enabled"]
@@ -335,6 +337,8 @@ assert disk_settings["statusline_effort"] is False
 # Invalid value -> 400, disk untouched
 st_inv, _, _ = req("/api/settings", method="POST", body={"updates": {"core_output_style": "markdown"}}, headers=auth_hdr)
 assert st_inv == 400
+st_inv_del, _, _ = req("/api/settings", method="POST", body={"updates": {"orch_delegate_tools": "mcp__*"}}, headers=auth_hdr)
+assert st_inv_del == 400
 st_egm_dep, _, _ = req("/api/settings", method="POST", body={"updates": {"egm_models": True}}, headers=auth_hdr)
 assert st_egm_dep == 400
 assert json.loads(open(os.path.join(data_dir, "settings.json"), encoding="utf-8").read()) == disk_settings

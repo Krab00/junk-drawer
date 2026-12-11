@@ -1,5 +1,5 @@
 {
-  "name": "junkd", "version": "0.16.2",
+  "name": "junkd", "version": "0.16.3",
   "description": "Save and resume durable context with $junkd:handoff and $junkd:handon; orchestrate tasks with independent verification, score the code against the spec files, summarize replies, and inspect or limit context. Codex CLI 0.174.0 supports trusted prompt, compaction and tool hooks, opt-in checkpoint requests and delegation guard, explicit-task factory resume, read-only agent/worktree snapshots, native footer configuration and optional EGM drafting. Claude Code panes and automatic quota recovery are unavailable here; Desktop parity is unverified.",
   "author": { "name": "Krab00" }, "repository": "https://github.com/Krab00/junk-drawer",
   "keywords": ["handoff", "orchestration", "subagents", "summary", "concise", "context", "tokens"], "skills": "./skills/", "hooks": "./.codex-plugin/hooks.json",

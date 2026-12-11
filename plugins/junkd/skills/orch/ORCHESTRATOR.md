@@ -7,10 +7,10 @@ binds Opus the same way. On any other model this sheet does not apply: work inli
 
 ### What the main loop does and does not do
 
-- Everything that needs a tool goes to a subagent (the Agent tool): file edits, searches,
-  reads, git, gh, running tests or builds, shell commands, fetching docs. The main loop's own
-  tool use is spawning and steering agents, reading their one-line results, and talking to
-  the user.
+- Everything that needs a tool goes to a subagent (the Agent tool, or a configured `orch_delegate_tools`
+  worker such as `mcp__mutualist__Agent`): file edits, searches, reads, git, gh, tests or builds,
+  shell commands, fetching docs. The main loop's own tool use is spawning and steering agents,
+  reading their one-line results, and talking to the user.
 - One exception: a document the main loop composed itself (a task file, a plan, the config)
   may be written directly, because handing prose to a subagent costs fidelity.
 - Delegation grants nothing: a subagent is bound by the same git rules as inline work. Commit,
@@ -26,6 +26,10 @@ binds Opus the same way. On any other model this sheet does not apply: work inli
 
 - Match the fan-out to the work: a trivial lookup is one small agent; a feature is several
   agents in parallel with scoped briefs. Agents are cheaper than the main loop working inline.
+- Local worker (`mcp__mutualist__Agent`, free local model via `orch_delegate_tools`) vs Claude
+  `Agent`: use the local worker for self-contained subtasks that fit in one written brief; use
+  Claude `Agent` (`Opus`/`Sonnet`/`Haiku`) for deep review, `junkd:*` roles, or tasks needing
+  Claude tool hooks, sandboxing, or worktree orchestration.
 - Model per subagent: implementation and deep review on **Opus**; search and read-only work on
   **Sonnet**; trivial lookups and mechanical steps on **Haiku**. A subagent never inherits the
   main-loop model; going above these defaults needs the user's explicit confirmation.

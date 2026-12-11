@@ -1,0 +1,509 @@
+import { expect, test } from 'claude-code/testing'
+import {
+  applyStep1ContextReduction,
+  historyPath,
+  loadHistory,
+  loadTranscript,
+  partitionForHandoff,
+  pruneExpiredData,
+  redactHistoryMessages,
+  redactHistoryMetadata,
+  redactTranscriptMetadata,
+  saveHistory,
+  saveTranscript,
+  spilledOutputPath,
+  stripCompletedReasoning,
+  transcriptPath,
+  trimToFit,
+  truncateToolOutput,
+} from '../core/history'
+import type { ChatRequest, Deps, History, Message, Transcript } from '../core/contract'
+import { fakeDeps } from './fake-deps'
+
+const H: History = { endpoint: 'default', model: 'test-model', cwd: '/work', messages: [{ role: 'system', content: 's' }, { role: 'user', content: 'hi' }] }
+
+// fake deps whose reads and writes are recorded
+function spy() {
+  const fake = fakeDeps()
+  const reads: string[] = []
+  const writes: string[] = []
+  const deps: Deps = {
+    ...fake.deps,
+    readFile: async p => { reads.push(p); return fake.deps.readFile(p) },
+    writeFile: async (p, t) => { writes.push(p); return fake.deps.writeFile(p, t) },
+  }
+  return { fake, deps, reads, writes }
+}
+
+test('historyPath is <dataDir>/conversations/<id>.json', () => {
+  expect(historyPath('/data', 'abc')).toBe('/data/conversations/abc.json')
+})
+
+test('AC7: save then load round-trips one file per id', async () => {
+  const { fake, deps } = spy()
+  await saveHistory(deps, 'a1', H, [])
+  await saveHistory(deps, 'b2', { ...H, model: 'other-model' }, [])
+  expect([...fake.files.keys()].sort()).toEqual(['/data/conversations/a1.json', '/data/conversations/b2.json'])
+  expect(await loadHistory(deps, 'a1')).toEqual({ history: H })
+  expect(await loadHistory(deps, 'b2')).toEqual({ history: { ...H, model: 'other-model' } })
+})
+
+test('AC7: pending_tool_call_id survives a round-trip', async () => {
+  const { deps } = spy()
+  const h: History = { ...H, pending_tool_call_id: 'call1' }
+  await saveHistory(deps, 'p', h, [])
+  expect(await loadHistory(deps, 'p')).toEqual({ history: h })
+})
+
+test('AC7: ids at the pattern bounds load (1 and 64 characters, all allowed characters)', async () => {
+  const { fake, deps, reads } = spy()
+  for (const id of ['a', 'x'.repeat(64), 'Az09_-']) {
+    fake.files.set(historyPath('/data', id), JSON.stringify(H))
+    expect(await loadHistory(deps, id)).toEqual({ history: H })
+  }
+  expect(reads.length).toBe(3)
+})
+
+test('AC7: an id failing the pattern is denied with no fs call', async () => {
+  const bad = ['', 'x'.repeat(65), '../x', 'a/b', 'a.b', 'a b', 'abc\n', '..', 'a\\b', 'é']
+  for (const id of bad) {
+    const { deps, reads, writes } = spy()
+    const r = await loadHistory(deps, id)
+    expect(r).toEqual({ deny: 'invalid mutualist_id' })
+    expect(reads.length).toBe(0)
+    expect(writes.length).toBe(0)
+  }
+})
+
+test('AC7: an unknown id is denied naming it', async () => {
+  const { deps, reads } = spy()
+  expect(await loadHistory(deps, 'nope')).toEqual({ deny: 'unknown mutualist_id nope' })
+  expect(reads).toEqual(['/data/conversations/nope.json'])
+})
+
+test('AC7: an unparsable history file is denied, not reported as unknown', async () => {
+  const { fake, deps } = spy()
+  fake.files.set(historyPath('/data', 'bad'), '{not json')
+  const r = await loadHistory(deps, 'bad') as { deny: string }
+  expect(typeof r.deny).toBe('string')
+  expect(r.deny).not.toContain('unknown')
+  expect(r.deny).toContain('bad')
+})
+
+test('AC7: a wrong-shaped history file is denied (one case per check)', async () => {
+  const shapes: unknown[] = [
+    null,
+    [],
+    {},
+    'text',
+    { ...H, model: 1 },
+    { ...H, endpoint: undefined },
+    { ...H, endpoint: '' },
+    { ...H, cwd: null },
+    { ...H, messages: 'x' },
+    { ...H, messages: [null] },
+    { ...H, messages: [{ content: 'no role' }] },
+    { ...H, messages: [{ role: 'robot', content: 'x' }] },
+    { ...H, pending_tool_call_id: 5 },
+    { ...H, runner: 'invalid' },
+    { ...H, runner_session_id: 123 },
+    { ...H, write_root: 123 },
+    { ...H, mode: 'invalid' },
+    { ...H, files_read: 'not-array' },
+    { ...H, files_read: [123] },
+    { ...H, files_created: 'not-array' },
+  ]
+  for (const s of shapes) {
+    const { fake, deps } = spy()
+    fake.files.set(historyPath('/data', 'w'), JSON.stringify(s))
+    const r = await loadHistory(deps, 'w') as { deny?: string; history?: History }
+    expect(r.history).toBeUndefined()
+    expect(typeof r.deny).toBe('string')
+  }
+})
+
+test('saveHistory throws on a bad id and writes nothing', async () => {
+  for (const id of ['', '../x', 'a/b', 'x'.repeat(65)]) {
+    const { deps, writes } = spy()
+    let threw = false
+    try { await saveHistory(deps, id, H, []) } catch { threw = true }
+    expect(threw).toBe(true)
+    expect(writes.length).toBe(0)
+  }
+})
+
+test('AC9: saveHistory removes every occurrence of the api_key and the file still parses', async () => {
+  const { fake, deps } = spy()
+  const key = 'test-key-123'
+  const h: History = {
+    endpoint: 'default',
+    model: 'm-' + key,
+    cwd: '/w/' + key,
+    messages: [
+      { role: 'system', content: key },
+      { role: 'user', content: 'a ' + key + ' b ' + key },
+      { role: 'tool', tool_call_id: 'c1', content: 'x' + key + key },
+    ],
+  }
+  await saveHistory(deps, 'r', h, [key])
+  const text = fake.files.get('/data/conversations/r.json')!
+  expect(text).not.toContain(key)
+  const parsed = JSON.parse(text) as History
+  expect(parsed.messages.length).toBe(3)
+  expect(parsed.messages[1]!.content).toMatch(/^a .+ b .+$/)
+  // the history object handed in is not changed
+  expect(h.messages[0]!.content).toBe(key)
+})
+
+test('AC9: a secret holding a quote and a backslash is removed from its JSON-escaped form', async () => {
+  const { fake, deps } = spy()
+  const key = 'test"key\\123'
+  await saveHistory(deps, 'q', { ...H, messages: [{ role: 'user', content: 'k=' + key }] }, [key])
+  const text = fake.files.get('/data/conversations/q.json')!
+  expect(text).not.toContain(JSON.stringify(key).slice(1, -1))
+  expect(JSON.parse(text).messages[0].content).not.toContain(key)
+})
+
+test('saveHistory with an empty secret writes JSON.stringify(history) byte for byte', async () => {
+  const { fake, deps } = spy()
+  await saveHistory(deps, 'e', H, [])
+  expect(fake.files.get('/data/conversations/e.json')).toBe(JSON.stringify(H))
+})
+
+test('AC11: truncateToolOutput keeps text up to the default 30000 characters untouched', () => {
+  expect(truncateToolOutput('')).toBe('')
+  const t = 'a'.repeat(30000)
+  expect(truncateToolOutput(t)).toBe(t)
+})
+
+test('AC11: truncateToolOutput cuts 30001 characters to first 15000 + marker + last 15000', () => {
+  const t = 'H'.repeat(15000) + 'MIDDLE' + 'T'.repeat(15000)
+  const out = truncateToolOutput(t)
+  expect(out.startsWith('H'.repeat(15000))).toBe(true)
+  expect(out.endsWith('T'.repeat(15000))).toBe(true)
+  expect(out).not.toContain('MIDDLE')
+  const marker = out.slice(15000, out.length - 15000)
+  expect(marker).toContain(String(t.length))
+  expect(marker).toContain('15000')
+  expect(marker).toContain('truncated')
+})
+
+test('AC11: truncateToolOutput honours a custom max at its bound (head + tail)', () => {
+  expect(truncateToolOutput('abcde', 5)).toBe('abcde')
+  const out = truncateToolOutput('abXYZcde', 5)
+  expect(out.startsWith('ab')).toBe(true)
+  expect(out.endsWith('cde')).toBe(true)
+  expect(out).not.toContain('XYZ')
+  expect(out).toContain('8')
+  expect(out).toContain('2')
+  expect(out).toContain('3')
+})
+
+// body helpers for trimToFit
+const bytes = (r: ChatRequest) => new TextEncoder().encode(JSON.stringify(r)).length
+function req(...tools: string[]): ChatRequest {
+  const messages: Message[] = [{ role: 'system', content: 'sys' }, { role: 'user', content: 'go' }]
+  tools.forEach((c, i) => {
+    messages.push({ role: 'assistant', content: null, tool_calls: [{ id: 'c' + i, type: 'function', function: { name: 'read_file', arguments: '{}' } }] })
+    messages.push({ role: 'tool', tool_call_id: 'c' + i, content: c })
+  })
+  return { model: 'test-model', messages, tools: [{ type: 'function', function: { name: 'shell', description: 'd', parameters: {} } }] }
+}
+const toolContents = (r: ChatRequest) => r.messages.filter(m => m.role === 'tool').map(m => m.content)
+
+test('AC11: trimToFit leaves a body at exactly the limit untouched and returns a copy', () => {
+  const r = req('x'.repeat(500))
+  const before = JSON.stringify(r)
+  const out = trimToFit(r, bytes(r))!
+  expect(out).toEqual(r)
+  expect(out === r).toBe(false)
+  expect(JSON.stringify(r)).toBe(before)
+})
+
+test('AC11: trimToFit trims at one byte below the limit', () => {
+  const r = req('x'.repeat(500))
+  const out = trimToFit(r, bytes(r) - 1)!
+  expect(out).not.toBeNull()
+  expect(toolContents(out)[0]).not.toBe('x'.repeat(500))
+  expect(bytes(out)).toBeLessThanOrEqual(bytes(r) - 1)
+})
+
+test('AC11: trimToFit counts UTF-8 bytes, not characters', () => {
+  const r = req('€'.repeat(300)) // 900 bytes, 300 characters
+  const chars = JSON.stringify(r).length
+  const out = trimToFit(r, chars + 10)!
+  expect(toolContents(out)[0]).not.toBe('€'.repeat(300))
+  expect(bytes(out)).toBeLessThanOrEqual(chars + 10)
+})
+
+test('AC11: trimToFit replaces the oldest tool contents first, only as many as needed', () => {
+  const big = 'y'.repeat(1000)
+  const r = req('A' + big, 'B' + big, 'C' + big)
+  const full = bytes(r)
+  const one = trimToFit(r, full - 500)!
+  expect(toolContents(one)[0]).not.toContain('A')
+  expect(toolContents(one).slice(1)).toEqual(['B' + big, 'C' + big])
+  const two = trimToFit(r, full - 1500)!
+  expect(toolContents(two)[0]).not.toContain('A')
+  expect(toolContents(two)[1]).not.toContain('B')
+  expect(toolContents(two)[2]).toBe('C' + big)
+  // the replacement is one short marker, the same for each trimmed message
+  expect(toolContents(two)[0]).toBe(toolContents(two)[1])
+  expect(toolContents(two)[0]!.length).toBeLessThan(200)
+  expect(toolContents(two)[0]!.length).toBeGreaterThan(0)
+})
+
+test('AC11: trimToFit never touches system, user or assistant messages, the model or the tools', () => {
+  const r = req('z'.repeat(2000), 'w'.repeat(2000))
+  const out = trimToFit(r, bytes(r) - 3000)!
+  expect(out.model).toBe(r.model)
+  expect(out.tools).toEqual(r.tools)
+  expect(out.messages.length).toBe(r.messages.length)
+  out.messages.forEach((m, i) => {
+    if (m.role !== 'tool') expect(m).toEqual(r.messages[i])
+    else expect((m as { tool_call_id: string }).tool_call_id).toBe((r.messages[i] as { tool_call_id: string }).tool_call_id)
+  })
+})
+
+test('AC11: trimToFit does not mutate its input', () => {
+  const r = req('q'.repeat(3000), 'r'.repeat(3000))
+  const before = JSON.stringify(r)
+  trimToFit(r, 500)
+  trimToFit(r, bytes(r) - 100)
+  expect(JSON.stringify(r)).toBe(before)
+})
+
+test('AC11: trimToFit returns null when there is no tool message and the body is too big', () => {
+  const r = req()
+  expect(trimToFit(r, bytes(r) - 1)).toBeNull()
+})
+
+test('AC11: trimToFit returns null when every tool message is trimmed and it still does not fit', () => {
+  const r = req('a'.repeat(100), 'b'.repeat(100))
+  r.messages[1] = { role: 'user', content: 'u'.repeat(5000) }
+  expect(trimToFit(r, 1000)).toBeNull()
+})
+
+test('AC11: trimToFit uses MAX_BODY_BYTES (1000000) by default', () => {
+  const small = req('s'.repeat(10))
+  expect(trimToFit(small)).toEqual(small)
+  const r = req('k'.repeat(600_000), 'l'.repeat(600_000))
+  const out = trimToFit(r)!
+  expect(toolContents(out)[0]).not.toContain('k')
+  expect(toolContents(out)[1]).toBe('l'.repeat(600_000))
+  expect(bytes(out)).toBeLessThanOrEqual(1_000_000)
+})
+
+test('AC19: saveHistory removes the keys of every endpoint', async () => {
+  const f = fakeDeps()
+  await saveHistory(f.deps, 'k2', { ...H, messages: [{ role: 'user', content: 'a=test-key-a b=test-key-b' }] }, ['test-key-a', '', 'test-key-b'])
+  const text = f.files.get('/data/conversations/k2.json')!
+  expect(text).not.toContain('test-key-a')
+  expect(text).not.toContain('test-key-b')
+})
+
+test('AC19: saveHistory replaces the longest secret first, whatever the secret order', async () => {
+  for (const secrets of [['sk', 'sk-or-v1-abc'], ['sk-or-v1-abc', 'sk']]) {
+    const { fake, deps } = spy()
+    await saveHistory(deps, 'o', { ...H, messages: [{ role: 'user', content: 'token=sk-or-v1-abc and sk' }] }, secrets)
+    expect(JSON.parse(fake.files.get('/data/conversations/o.json')!).messages[0].content).toBe('token=[redacted] and [redacted]')
+  }
+})
+
+test('AC3: runner and runner_session_id survive round-trip in history', async () => {
+  const { deps } = spy()
+  const h: History = { ...H, runner: 'opencode', runner_session_id: 'ses_123' }
+  await saveHistory(deps, 'oc1', h, [])
+  expect(await loadHistory(deps, 'oc1')).toEqual({ history: h })
+})
+
+test('AC2 / AC5 / AC6: write_root, mode, files_read, and files_created survive round-trip in history', async () => {
+  const { deps } = spy()
+  const h: History = {
+    ...H,
+    write_root: '/work/sub',
+    mode: 'read_only',
+    files_read: ['/work/sub/a.ts'],
+    files_created: ['/work/sub/b.ts'],
+  }
+  await saveHistory(deps, 'm1', h, [])
+  expect(await loadHistory(deps, 'm1')).toEqual({ history: h })
+})
+
+test('AC6: trimToFit handles thousands of messages in O(n) linear time and matches exact UTF-8 byte limit', () => {
+  const msgs = Array.from({ length: 1500 }, (_, i) => 'entry-' + i + '-€-' + 'x'.repeat(800))
+  const r = req(...msgs)
+  const limit = 450_000
+  const start = Date.now()
+  const out = trimToFit(r, limit)!
+  const elapsed = Date.now() - start
+  expect(out).not.toBeNull()
+  expect(bytes(out)).toBeLessThanOrEqual(limit)
+  expect(elapsed).toBeLessThan(1000)
+})
+
+test('AC1: trimToFit strips reasoning_content from older assistant messages before trimming tool outputs', () => {
+  const bigReasoning = 'R'.repeat(600)
+  const toolContent = 'T'.repeat(200)
+  const r: ChatRequest = {
+    model: 'm',
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'go' },
+      { role: 'assistant', content: null, reasoning_content: bigReasoning, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: toolContent },
+    ],
+    tools: [],
+  }
+  const out = trimToFit(r, bytes(r) - 200)!
+  expect(out).not.toBeNull()
+  expect((out.messages[2] as { reasoning_content?: string }).reasoning_content).toBeUndefined()
+  expect((out.messages[3] as { content: string }).content).toBe(toolContent)
+})
+
+test('AC1: stripCompletedReasoning removes reasoning_content from completed turns while preserving active chain when requested', () => {
+  const msgs: Message[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'turn 1' },
+    { role: 'assistant', content: null, reasoning_content: 'old step', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+    { role: 'assistant', content: 'done 1', reasoning_content: 'old final' },
+    { role: 'user', content: 'turn 2' },
+    { role: 'assistant', content: null, reasoning_content: 'active step', tool_calls: [{ id: 'c2', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c2', content: 'ok2' },
+  ]
+  const active = stripCompletedReasoning(msgs, true)
+  expect((active[2] as { reasoning_content?: string }).reasoning_content).toBeUndefined()
+  expect((active[4] as { reasoning_content?: string }).reasoning_content).toBeUndefined()
+  expect((active[6] as { reasoning_content?: string }).reasoning_content).toBe('active step')
+
+  const completed = stripCompletedReasoning(msgs, false)
+  expect((completed[6] as { reasoning_content?: string }).reasoning_content).toBeUndefined()
+})
+
+test('AC3: truncateToolOutput includes spill path and line count when provided and transcriptPath/saveTranscript stay separate', async () => {
+  const { fake, deps } = spy()
+  const spill = spilledOutputPath('/data', 'id1', 1)
+  expect(spill).toBe('/data/outputs/id1/1.txt')
+  expect(transcriptPath('/data', 'id1')).toBe('/data/conversations/id1.transcript.json')
+  const longText = Array.from({ length: 400 }, (_, i) => `line-${i}-${'x'.repeat(80)}`).join('\n')
+  const cut = truncateToolOutput(longText, 30000, { path: spill, lines: 400 })
+  expect(cut).toContain(spill)
+  expect(cut).toContain('400 lines')
+  expect(cut).toContain('Read')
+  expect(cut.length).toBeLessThan(31000)
+
+  const tx = { id: 'id1', endpoint: 'default', model: 'm', cwd: '/work', messages: H.messages }
+  await saveTranscript(deps, 'id1', tx, [])
+  expect(fake.files.has('/data/conversations/id1.transcript.json')).toBe(true)
+  expect(await loadTranscript(deps, 'id1', [])).toEqual(tx.messages)
+})
+
+test('AC3: applyStep1ContextReduction spills large tool outputs and partitionForHandoff keeps assistant+tool pairs intact', async () => {
+  const { fake, deps } = spy()
+  const bigOut = 'line1\nline2\n' + 'Z'.repeat(2000)
+  const msgs: Message[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'u1' },
+    { role: 'assistant', content: null, reasoning_content: 'r1', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'shell', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: bigOut },
+    { role: 'assistant', content: 'a1' },
+    { role: 'user', content: 'u2' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c2', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c2', content: 'recent' },
+  ]
+  const h: History = { endpoint: 'default', model: 'm', cwd: '/work', messages: msgs }
+  const reduced = await applyStep1ContextReduction(deps, 'id1', h, [])
+  expect(reduced.removedBytes).toBeGreaterThan(1500)
+  expect((h.messages[2] as { reasoning_content?: string }).reasoning_content).toBeUndefined()
+  expect((h.messages[3] as { content: string }).content).toContain('/data/outputs/id1/1.txt')
+  expect(fake.files.get('/data/outputs/id1/1.txt')).toBe(bigOut)
+
+  const part = partitionForHandoff(h.messages)
+  expect(part.oldMessages.length).toBeGreaterThan(0)
+  expect(part.recentMessages[0]?.role).not.toBe('tool')
+})
+
+test('AC5 (D21): pruneExpiredData deletes expired conversation and output files older than retention_days', async () => {
+  const f = fakeDeps()
+  const now = 100 * 86_400_000
+  const mtimes = new Map<string, number>([
+    ['/data/conversations/old1.json', now - 31 * 86_400_000],
+    ['/data/conversations/old1.transcript.json', now - 31 * 86_400_000],
+    ['/data/conversations/fresh.json', now - 5 * 86_400_000],
+    ['/data/outputs/old1/1.txt', now - 35 * 86_400_000],
+    ['/data/outputs/fresh/1.txt', now - 2 * 86_400_000],
+  ])
+  for (const p of mtimes.keys()) f.files.set(p, 'data')
+  const removed: string[] = []
+  f.deps.listDir = async dir => {
+    if (dir === '/data/conversations') {
+      return [...f.files.keys()]
+        .filter(p => p.startsWith('/data/conversations/'))
+        .map(p => ({ name: p.split('/').pop()!, kind: 'file' as const, size: 4, mtimeMs: mtimes.get(p) ?? 0, isLink: false }))
+    }
+    if (dir === '/data/outputs') {
+      const dirs = new Set([...f.files.keys()].filter(p => p.startsWith('/data/outputs/')).map(p => p.split('/')[3]!))
+      return [...dirs].map(name => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false }))
+    }
+    if (dir.startsWith('/data/outputs/')) {
+      const prefix = dir + '/'
+      return [...f.files.keys()]
+        .filter(p => p.startsWith(prefix))
+        .map(p => ({ name: p.split('/').pop()!, kind: 'file' as const, size: 4, mtimeMs: mtimes.get(p) ?? 0, isLink: false }))
+    }
+    return []
+  }
+  f.deps.removeFile = async p => {
+    removed.push(p)
+    f.files.delete(p)
+  }
+  await pruneExpiredData(f.deps, 30, now)
+  expect(f.files.has('/data/conversations/old1.json')).toBe(false)
+  expect(f.files.has('/data/conversations/old1.transcript.json')).toBe(false)
+  expect(f.files.has('/data/outputs/old1/1.txt')).toBe(false)
+  expect(removed).toContain('/data/outputs/old1')
+  expect(f.files.has('/data/conversations/fresh.json')).toBe(true)
+  expect(f.files.has('/data/outputs/fresh/1.txt')).toBe(true)
+})
+
+test('AC5 / AC19: saveHistory/saveTranscript({ alreadyRedacted: true }) and redactHistoryMessages scrub all metadata fields', async () => {
+  const f = fakeDeps()
+  const K = 'secret-meta-999'
+  const metaHist: History = {
+    endpoint: 'ep-' + K,
+    model: 'model-' + K,
+    cwd: '/dir/' + K,
+    write_root: '/wr/' + K,
+    files_read: ['/a/' + K],
+    files_created: ['/b/' + K],
+    pending_tool_call_id: 'call-' + K,
+    handoff_summary: '# Handoff ' + K,
+    runner_session_id: 'ses-' + K,
+    tool_output_refs: { ['tc-' + K]: { path: '/out/' + K + '/1.txt', lines: 3 } },
+    messages: [{ role: 'user', content: 'clean' }],
+  }
+  await saveHistory(f.deps, 'm1', metaHist, [K], { alreadyRedacted: true })
+  const savedHistText = f.files.get('/data/conversations/m1.json')!
+  expect(savedHistText).not.toContain(K)
+  expect(metaHist.model).toBe('model-' + K) // caller object not mutated by saveHistory
+
+  const tx: Transcript = {
+    id: 'm1',
+    endpoint: 'ep-' + K,
+    model: 'model-' + K,
+    cwd: '/dir/' + K,
+    messages: [{ role: 'user', content: 'clean' }],
+  }
+  await saveTranscript(f.deps, 'm1', tx, [K], { alreadyRedacted: true })
+  expect(f.files.get('/data/conversations/m1.transcript.json')!).not.toContain(K)
+
+  const rotated: History = {
+    ...metaHist,
+    messages: [{ role: 'assistant', content: 'msg-' + K }],
+  }
+  redactHistoryMessages(rotated, [K])
+  expect(JSON.stringify(rotated)).not.toContain(K)
+  expect(JSON.stringify(redactHistoryMetadata(metaHist, [K]))).not.toContain(K)
+  expect(JSON.stringify(redactTranscriptMetadata(tx, [K]))).not.toContain(K)
+})

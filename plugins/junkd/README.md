@@ -221,7 +221,7 @@ Every setting is a `userConfig` row of junkd, keyed `<group>_<field>`, and a `/c
 |---|---|---|
 | core | `core_output_style`, `core_cache_check_sessions` | [Output style](#output-style-ste), [prompt-cache check](#prompt-cache-check-claude-code-only) |
 | handoff | `handoff_enabled`, `handoff_threshold`, `handoff_checkEvery`, `handoff_autoOn`, `handoff_resumeAfterLimit`, `handoff_staleDays`, `handoff_segment` | [handoff settings](#settings-1) |
-| orch | `orch_enabled`, `orch_guard`, `orch_allow_fable_agents`, `orch_implementer_ctx_k`, `orch_ui_review`, `orch_monitor_pr`, `orch_inject_rules`, `orch_rounds`, `orch_claude_md`, `orch_dashboard_refresh`, `orch_dashboard_window_h`, `orch_watchdog`, `orch_idle_stop`, `orch_idle_stop_minutes`, `orch_stall_minutes`, `orch_auto_merge`, `orch_merge_method`, `orch_auto_merge_allow_pm_review` | [orch settings](#settings-2), [dashboard](#dashboard), [watchdog settings](#settings-7) |
+| orch | `orch_enabled`, `orch_guard`, `orch_allow_fable_agents`, `orch_implementer_ctx_k`, `orch_ui_review`, `orch_monitor_pr`, `orch_inject_rules`, `orch_rounds`, `orch_claude_md`, `orch_dashboard_refresh`, `orch_dashboard_window_h`, `orch_watchdog`, `orch_idle_stop`, `orch_idle_stop_minutes`, `orch_stall_minutes`, `orch_auto_merge`, `orch_merge_method`, `orch_auto_merge_allow_pm_review`, `orch_delegate_tools` | [orch settings](#settings-2), [dashboard](#dashboard), [watchdog settings](#settings-7) |
 | tldr | `tldr_enabled`, `tldr_terse`, `tldr_sentences` | [tldr settings](#settings-3) |
 | ctx | `ctx_enabled`, `ctx_threshold`, `ctx_action`, `ctx_cmd` | [ctx-limit settings](#settings-4) |
 | statusline | `statusline_enabled`, `statusline_ctx`, `statusline_branch`, `statusline_worktree`, `statusline_model`, `statusline_effort`, `statusline_limits` | [statusline settings](#settings-5) |
@@ -828,6 +828,9 @@ main session only:
   value there (or without `jq`) does its flag file decide, `~/.claude/junkd/orch-off` or
   `~/.claude/junkd/orch-rules-off` (under `CLAUDE_CONFIG_DIR` when set), which the hooks module writes
   while the setting is off;
+- `orch_delegate_tools` controls whether the emitted sheet names the local worker (`mcp__mutualist__Agent`):
+  when empty (`""` or `"[]"`) or omitting `mcp__mutualist__Agent`, `orch-context.sh` omits that mention
+  (equally on `startup`, `resume`, `clear`, and `compact`);
 - the hook always exits 0, so a missing sheet never blocks a session. It is reached through links
   (`scripts/` → `skills/junkd/scripts/`, whose `orch-context.sh` links to `../../orch/scripts/`) and
   follows them to find the sheet beside the real file.
@@ -897,7 +900,8 @@ Every denial starts with `Orchestrator mode (orch):` and says what to do instead
 | `Edit` | only on a `.md` in `<repo>/.orch/taskdraft/<id>/` and on a file in `projects/*/memory/` in the config dir (the memory index `MEMORY.md` and its files), with the conditions `Write` has there: a plain absolute ASCII path, no `..` segment, none of `Write`'s never-written paths, and where symlinks and case aliases land must pass too. Every path where `Write` is refused, and every other path, is refused. |
 | `Bash`, `Monitor` | only to run one of this plugin's own `bin/` scripts, by its path under the plugin root, with plain arguments (no quotes, `$`, backticks, `;`, `&`, `\|`, `<`, `>`) |
 | `CronCreate`, `ScheduleWakeup` | only to schedule `/junkd:orch` (or bare `/orch`), `/loop` of an allowed prompt, or a plain prompt, or to stop one |
-| anything else (`MultiEdit`, `NotebookEdit`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, `LSP`, MCP tools, …) | never |
+| tools in `orch_delegate_tools` | always when exact tool name matches (`mcp__mutualist__Agent` by default); never bypasses any dedicated built-in rule above |
+| anything else (`MultiEdit`, `NotebookEdit`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, `LSP`, unlisted MCP tools, …) | never |
 
 If the guard itself throws, the call is denied (`Orchestrator mode (orch): guard error`). Known
 gaps: a `context: fork` skill raises no spawn event, so the guard never sees it; a plugin loaded
@@ -941,7 +945,7 @@ session folders can be removed by hand.
 
 #### Settings
 
-`/junkd:orch panel` toggles the pane: one Settings tab with the eighteen rows (`tab` moves, `enter` saves a
+`/junkd:orch panel` toggles the pane: one Settings tab with the nineteen rows (`tab` moves, `enter` saves a
 field, a letter flips a switch or focuses a field, the guard's and the merge method's options are buttons, `q` closes) and the
 `dashboard: open ▸` line, which opens [the dashboard](#dashboard) as `/junkd:dashboard` does.
 The same rows are in `/config` under plugin `junkd` (`junkd.orch_<field>`), and the first four and
@@ -967,10 +971,11 @@ The same rows are in `/config` under plugin `junkd` (`junkd.orch_<field>`), and 
 | `orch_auto_merge` | boolean | `false` | Off: PRs stay draft and orch never merges. On: a task PR is marked ready only after the pre-ready phase of the fail-closed pre-merge gate of `/junkd:orch` passes and merged only after its post-ready read passes; any gap leaves it draft (a gap after ready undoes the ready). `--auto-merge` / `--no-auto-merge` override it for one run. Only a JSON `true` turns it on when read |
 | `orch_merge_method` | string (`squash`, `merge`, `rebase`) | `merge` | The `gh pr merge` method of an auto-merge; any other value reads as `merge`. The task branch is never deleted |
 | `orch_auto_merge_allow_pm_review` | boolean | `false` | Off: a task with a `PM-REVIEW` row is never auto-merged; its PR stays draft for a human. On: `PM-REVIEW` rows do not block the gate |
+| `orch_delegate_tools` | string | `mcp__mutualist__Agent` | Comma-separated exact external tool names (for example `mcp__mutualist__Agent`) that the guarded main loop may call directly as delegation; empty disables external delegate tools, and built-in tool rules above still apply |
 
 Scope: user-global; project/session overrides: planned.
 
-A value that does not fit (a guard word other than the three, a merge method other than the three, a number out of range or not whole)
+A value that does not fit (a guard word other than the three, a merge method other than the three, a number out of range or not whole, or an invalid delegate tool entry)
 is refused on every write path: the pane, `$.junkd.set` and the `/config` menu alike; a switch takes
 `true`, `'true'` or `'on'` as on, anything else as off.
 

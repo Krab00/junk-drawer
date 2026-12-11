@@ -1,12 +1,13 @@
 # junk-drawer
 
 A multi-host marketplace of independently installable plugins for **Claude Code, Antigravity CLI (`agy`), Codex, and Kimi
-Code CLI** — plus a skills-only install path for **OpenCode** and other agents. It holds two plugins: **junkd**, one
+Code CLI** — plus a skills-only install path for **OpenCode** and other agents. It holds three plugins: **junkd**, one
 plugin with durable handoffs (an automatic context-limit continuation and 5h-rate-limit resume on Claude Code and
 Antigravity CLI), a project-agnostic task orchestrator (*orch*) that delegates implementation and verification to subagents and gates
 acceptance criteria on real tool evidence, TL;DR summaries and terse mode, a context-size guard (*ctx-limit*) and
-reader (*ctx-tokens*), a colored status line for Claude Code and Antigravity CLI, and the `/junkd` frame and Duet UI over the marketplace; and
-**junk-drawer**, the marketplace's cheatsheet.
+reader (*ctx-tokens*), a colored status line for Claude Code and Antigravity CLI, and the `/junkd` frame and Duet UI over the marketplace;
+**junk-drawer**, the marketplace's cheatsheet; and **mutualist** (Claude Code only), an `Agent` tool that hands a
+self-contained subtask to a non-Anthropic model over an OpenAI-format endpoint (see `plugins/mutualist/README.md`).
 
 ## Install in Antigravity CLI (`agy`)
 
@@ -119,6 +120,10 @@ Codex notes:
 /plugin install junk-drawer@junk-drawer
 /plugin install junkd@junk-drawer
 ```
+
+mutualist is optional and installed on purpose: its agent writes files and runs shell commands, and prompts and file
+content go to the endpoint you configure. Read [`plugins/mutualist/README.md`](plugins/mutualist/README.md), then
+`/plugin install mutualist@junk-drawer`.
 
 handoff, orch, tldr, ctx-limit, ctx-tokens and statusline are part of junkd; every command is `/junkd:<name>`
 (`/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`, `/junkd:orch`, `/junkd:orch-init`, `/junkd:tldr`,
@@ -276,7 +281,7 @@ lifecycle hooks, so `tldr` and `ctx-limit` lose their automatic hook behavior an
 them explicitly instead.
 
 ```bash
-npx skills add Krab00/junk-drawer                     # all eighteen skills
+npx skills add Krab00/junk-drawer                     # all nineteen skills
 npx skills add Krab00/junk-drawer --skill orch        # just one
 npx skills add Krab00/junk-drawer --list              # preview, install nothing
 ```

@@ -1,0 +1,214 @@
+// Adapter tests that need no model loop: registration (AC3), option loading (AC1), and the adapter's own denies.
+import { expect, test } from 'claude-code/testing'
+import { DOCTOR_INPUT_SCHEMA, DOCTOR_TOOL_NAME, INPUT_SCHEMA, TOOL_NAME } from '../../core/contract'
+import { BASE, DATA, KEY, MODEL, OPTS, run, runDoctorTool, start, world } from './test-world'
+
+test('AC3 + AC6: session.start registers Agent (not deferred) and Doctor (deferred, read-only) with exact schemas', OPTS, async ($, on) => {
+  const w = world(on)
+  await start($)
+  expect(w.registered.length).toBe(2)
+  const r = w.registered[0]!
+  expect(r.name).toBe('Agent')
+  expect(r.name).toBe(TOOL_NAME)
+  expect(r.isDeferred).toBe(false)
+  expect(r.isDestructive).toBe(true)
+  expect(r.runsCode).toBe(true)
+  expect(typeof r.description).toBe('string')
+  const schema = r.inputSchema as { type: string; properties: Record<string, { type: string }>; required: string[] }
+  expect(schema).toEqual(JSON.parse(JSON.stringify(INPUT_SCHEMA)))
+  expect(schema.type).toBe('object')
+  expect(schema.required).toEqual(['prompt'])
+  for (const k of ['prompt', 'mutualist_id', 'model', 'cwd', 'write_root', 'mode', 'reasoning', 'verify']) expect(schema.properties[k]!.type).toBe('string')
+  expect(schema.properties.continue!.type).toBe('boolean')
+  expect(schema.properties.max_output_tokens!.type).toBe('integer')
+  expect(schema.properties.max_steps!.type).toBe('integer')
+  expect(schema.properties.timeout_s!.type).toBe('number')
+  expect(Object.keys(schema.properties).sort()).toEqual([
+    'continue', 'cwd', 'max_output_tokens', 'max_steps', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning', 'timeout_s', 'verify', 'write_root',
+  ])
+  expect(r.description as string).toContain('default (builtin, ' + MODEL + ')')
+  expect(r.description as string).toContain('Read, Edit, Write, Grep, Glob, Bash, ask_caller')
+  expect(r.description as string).not.toContain(KEY)
+
+  const doc = w.registered[1]!
+  expect(doc.name).toBe(DOCTOR_TOOL_NAME)
+  expect(doc.isDeferred).toBe(true)
+  expect(doc.isReadOnly).toBe(true)
+  expect(doc.inputSchema).toEqual(JSON.parse(JSON.stringify(DOCTOR_INPUT_SCHEMA)))
+})
+
+test('AC1: the module loads with api_key left out', { options: { base_url: BASE, model: MODEL } }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  expect(w.registered.length).toBe(2)
+})
+
+test('AC16: base_url and model are not required; with no endpoint a call is denied with no request', { options: { api_key: KEY } }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  expect(w.registered.length).toBe(2)
+  const r = await run($, { prompt: 'p' })
+  expect(r.deny).toContain('no endpoint configured')
+  expect(w.sent.length).toBe(0)
+})
+
+test('AC16: base_url without model is no endpoint', { options: { base_url: BASE, api_key: KEY } }, async ($, on) => {
+  const w = world(on)
+  await start($)
+  expect((await run($, { prompt: 'p' })).deny).toContain('no endpoint configured')
+  expect(w.sent.length).toBe(0)
+})
+
+test('a failing host call becomes { deny } with the api key redacted', OPTS, async ($, on) => {
+  const w = world(on, { hookEnvDeny: 'boom ' + KEY })
+  await start($)
+  const r = await run($, { prompt: 'hi' })
+  expect(r.result).toBeUndefined()
+  expect(r.deny).toContain('boom')
+  expect(r.deny).toContain('[redacted]')
+  expect(r.deny).not.toContain(KEY)
+  expect(w.sent.length).toBe(0)
+})
+
+test('a failing host call becomes { deny } when no api key is set', { options: { base_url: BASE, model: MODEL } }, async ($, on) => {
+  world(on, { hookEnvDeny: 'boom plain' })
+  await start($)
+  const r = await run($, { prompt: 'hi' })
+  expect(r.deny).toContain('boom plain')
+  expect(r.deny).not.toContain('[redacted]')
+})
+
+test('an unset CLAUDE_PLUGIN_DATA gives { deny } with no request and no fs call', OPTS, async ($, on) => {
+  const w = world(on, { dataDir: '' })
+  await start($)
+  const r = await run($, { prompt: 'hi' })
+  expect(r.deny).toBe('mutualist: CLAUDE_PLUGIN_DATA is not set')
+  expect(w.sent.length).toBe(0)
+  expect(w.fsCalls.length).toBe(0)
+})
+
+test('AC1: config.set on mutualist.base_url refuses invalid non-empty URLs and allows http/https or empty string', OPTS, async ($, on) => {
+  world(on)
+  await start($)
+  const bad = await $.config.set({ key: 'mutualist.base_url', value: 'ftp://bad.example.invalid' })
+  expect('deny' in bad && bad.deny).toContain('http')
+  const badNoScheme = await $.config.set({ key: 'mutualist.base_url', value: 'localhost:4000/v1' })
+  expect('deny' in badNoScheme).toBe(true)
+  const okHttps = await $.config.set({ key: 'mutualist.base_url', value: 'https://openrouter.ai/api/v1' })
+  expect(okHttps).toEqual({ value: 'https://openrouter.ai/api/v1' })
+  const okEmpty = await $.config.set({ key: 'mutualist.base_url', value: '' })
+  expect(okEmpty).toEqual({ value: '' })
+})
+
+test('AC8: session.start builds dynamic description with endpoints_file entries and zero api keys', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL, runner: 'builtin', endpoints_file: '/home/u/ep.json' },
+}, async ($, on) => {
+  const w = world(on)
+  w.files.set('/home/u/ep.json', JSON.stringify({
+    endpoints: [
+      { name: 'oc', runner: 'opencode', model: 'anthropic/claude', api_key: 'secret-file-key-999' },
+      { name: 'pi', runner: 'pi', model: 'gpt-4o' },
+    ],
+  }))
+  await start($)
+  const desc = w.registered[0]!.description as string
+  expect(desc.length).toBeLessThanOrEqual(4096)
+  expect(desc).toContain('default (builtin, ' + MODEL + ')')
+  expect(desc).toContain('oc (opencode, anthropic/claude)')
+  expect(desc).toContain('pi (pi, gpt-4o)')
+  expect(desc).not.toContain(KEY)
+  expect(desc).not.toContain('secret-file-key-999')
+})
+
+test('AC1: session.start builds dynamic description reflecting only tools available via $.tool.check (even when $.tool.list omits them)', OPTS, async ($, on) => {
+  const w1 = world(on, { hostTools: ['Edit', 'Write', 'REPL'], availableHostTools: ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash'] })
+  await start($)
+  const desc1 = w1.registered[0]!.description as string
+  expect(desc1).toContain('Read, Edit, Write, Grep, Glob, Bash, ask_caller')
+})
+
+test('AC1: session.start notes unavailable tools when $.tool.check rejects Edit/Write/Bash', OPTS, async ($, on) => {
+  const w = world(on, { availableHostTools: ['Read', 'Grep', 'Glob'] })
+  await start($)
+  const desc = w.registered[0]!.description as string
+  expect(desc).toContain('Read, Grep, Glob, ask_caller')
+  expect(desc).toContain('unavailable for write: Edit, Write, Bash')
+})
+
+test('AC8 (P2.3): no endpoint configured names mutualist@inline and warns about --plugin-dir separate options', { options: {} }, async ($, on) => {
+  world(on, { dataDir: '/home/u/.claude/plugins/data/mutualist-inline' })
+  await start($)
+  const r = await run($, { prompt: 'p' })
+  expect(r.deny).toContain('no endpoint configured')
+  expect(r.deny).toContain('mutualist@inline')
+  expect(r.deny).toContain('--plugin-dir')
+  const err = JSON.parse(r.deny!) as { kind: string; message: string }
+  expect(err.kind).toBe('config')
+  expect(err.message).toContain('pluginConfigs["mutualist@inline"]')
+})
+
+test('AC8 (P2.3): no endpoint configured names mutualist@mutualist-local when loaded from local marketplace', { options: {} }, async ($, on) => {
+  world(on, { dataDir: '/home/u/.claude/plugins/data/mutualist-mutualist-local' })
+  await start($)
+  const r = await run($, { prompt: 'p' })
+  expect(r.deny).toContain('no endpoint configured')
+  expect(r.deny).toContain('mutualist@mutualist-local')
+  const err = JSON.parse(r.deny!) as { kind: string; message: string }
+  expect(err.kind).toBe('config')
+  expect(err.message).toContain('pluginConfigs["mutualist@mutualist-local"]')
+})
+
+test('AC6 (P2.4): Doctor tool reports plugin_id, version, paths, reachable endpoints (no keys!), available tools, and permission_sample', OPTS, async ($, on) => {
+  const w = world(on, { dataDir: '/home/u/.claude/plugins/data/mutualist-mutualist-local', availableHostTools: ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash'] })
+  w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'ask', reason: 'confirm shell' } : { decision: 'allow' })
+  w.replies.push(
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL }, { id: 'other' }] }) },
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }] }) },
+  )
+  await start($)
+  const res = await runDoctorTool($, { probe_model: true })
+  expect(res.result).toBeDefined()
+  expect(res.result).not.toContain(KEY)
+  const doc = JSON.parse(res.result!)
+  expect(doc.plugin_id).toBe('mutualist@mutualist-local')
+  expect(doc.version).toBe('0.2.0')
+  expect(doc.data_dir).toBe('/home/u/.claude/plugins/data/mutualist-mutualist-local')
+  expect(doc.endpoints[0]).toMatchObject({
+    name: 'default',
+    runner: 'builtin',
+    model: MODEL,
+    base_url_host: 'api.example.invalid',
+    reachable: true,
+    models_count: 2,
+    probe_ok: true,
+  })
+  expect(doc.available_tools).toEqual(['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash', 'ask_caller'])
+  expect(doc.permission_sample.Read).toEqual({ decision: 'allow' })
+  expect(doc.permission_sample.Bash).toEqual({ decision: 'ask', reason: 'confirm shell' })
+})
+
+test('AC5 (D21): session.start prunes expired conversations and spilled outputs older than retention_days', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL, retention_days: 7 },
+}, async ($, on) => {
+  const w = world(on)
+  const now = Date.now()
+  const oldTime = now - 10 * 86_400_000
+  const freshTime = now - 2 * 86_400_000
+  w.files.set(DATA + '/conversations/old1.json', '{}')
+  w.fileMtimes.set(DATA + '/conversations/old1.json', oldTime)
+  w.files.set(DATA + '/conversations/old1.transcript.json', '{}')
+  w.fileMtimes.set(DATA + '/conversations/old1.transcript.json', oldTime)
+  w.files.set(DATA + '/conversations/keep1.json', '{}')
+  w.fileMtimes.set(DATA + '/conversations/keep1.json', freshTime)
+  w.files.set(DATA + '/outputs/old1/1.txt', 'old output')
+  w.fileMtimes.set(DATA + '/outputs/old1/1.txt', oldTime)
+  w.files.set(DATA + '/outputs/keep1/1.txt', 'new output')
+  w.fileMtimes.set(DATA + '/outputs/keep1/1.txt', freshTime)
+
+  await start($)
+  expect(w.files.has(DATA + '/conversations/old1.json')).toBe(false)
+  expect(w.files.has(DATA + '/conversations/old1.transcript.json')).toBe(false)
+  expect(w.files.has(DATA + '/outputs/old1/1.txt')).toBe(false)
+  expect(w.files.has(DATA + '/conversations/keep1.json')).toBe(true)
+  expect(w.files.has(DATA + '/outputs/keep1/1.txt')).toBe(true)
+})
