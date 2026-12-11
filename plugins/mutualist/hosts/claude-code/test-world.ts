@@ -303,6 +303,22 @@ export function world(
         w.runs.push({ argv, init: { cwd: SESSION_CWD, timeoutMs: input.timeout ?? 120_000 } })
         const r = w.exec(argv)
         if (r instanceof Error) return { isError: true, result: r.message, text: r.message } as never
+        const isVerifyWrap = cmd.includes('_mf=$(mktemp') && cmd.includes('__MUTUALIST_RC__=%d')
+        if (isVerifyWrap) {
+          if (r.isStdoutTruncated || r.stdout.includes('</persisted-output>')) {
+            const out = `exit code: ${r.exitCode}\nstdout:\n${r.stdout}${r.stderr ? '\nstderr:\n' + r.stderr : ''}`
+            return (r.exitCode !== 0 ? { isError: true, result: out, text: out } : { result: r, text: out }) as never
+          }
+          let body = r.stdout
+          if (!body.includes('__MUTUALIST_RC__=')) {
+            const combined = r.stderr ? (body ? body + (body.endsWith('\n') ? '' : '\n') + r.stderr : r.stderr) : body
+            const bytes = new TextEncoder().encode(combined)
+            const tail = bytes.length > 6000 ? new TextDecoder().decode(bytes.slice(bytes.length - 6000)) : combined
+            body = tail + (tail && !tail.endsWith('\n') ? '\n' : '') + `__MUTUALIST_RC__=${r.exitCode}\n`
+          }
+          const out = `exit code: 0\nstdout:\n${body}`
+          return { result: { ...r, exitCode: 0, stdout: body }, text: out } as never
+        }
         const out = `exit code: ${r.exitCode}\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`
         return (r.exitCode !== 0 ? { isError: true, result: out, text: out } : { result: r, text: out }) as never
       }

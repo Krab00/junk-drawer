@@ -1,5 +1,5 @@
-import { DEFAULT_SNAPSHOT_MAX_ENTRIES, ID_PATTERN, MAX_TOOL_OUTPUT_CHARS, SHELL_DEFAULT_TIMEOUT_S, SHELL_MAX_TIMEOUT_S } from './contract'
-import type { AgentMode, Deps, FileChange, FsDirEntry, ToolCall, ToolSchema } from './contract'
+import { DEFAULT_SNAPSHOT_IGNORES, DEFAULT_SNAPSHOT_MAX_ENTRIES, ID_PATTERN, MAX_TOOL_OUTPUT_CHARS, SHELL_DEFAULT_TIMEOUT_S, SHELL_MAX_TIMEOUT_S } from './contract'
+import type { AgentMode, Deps, FileChange, FsDirEntry, FsStat, ToolCall, ToolSchema } from './contract'
 
 function schema(name: string, description: string, properties: Record<string, unknown>, required: string[]): ToolSchema {
   return { type: 'function', function: { name, description, parameters: { type: 'object', properties, required } } }
@@ -107,6 +107,11 @@ export interface FileReadState {
   mtimeMs?: number
 }
 
+export interface FileChangeMeta {
+  source?: 'tool' | 'snapshot'
+  unread_overwrite?: boolean
+}
+
 export interface ToolRunContext {
   writeRoot?: string
   conversationId?: string
@@ -114,8 +119,11 @@ export interface ToolRunContext {
   filesCreated?: Set<string>
   createdMtimes?: Map<string, number>
   filesChanged?: Map<string, 'created' | 'modified' | 'deleted'>
+  filesChangedMeta?: Map<string, FileChangeMeta>
   filesChangedComplete?: boolean
   hostTools?: readonly string[]
+  snapshotIgnore?: readonly string[]
+  snapshotTaken?: boolean
 }
 
 export interface ToolRunDetailedResult {
@@ -204,6 +212,33 @@ export function isWithinRoot(target: string, root: string): boolean {
   return normTarget === normRoot || normTarget.startsWith(normRoot + '/')
 }
 
+export function isRefusedStatSentinel(st: FsStat): boolean {
+  return st.kind === 'other' && st.size === 0 && st.mtimeMs === 0 && st.isLink && !st.realPath
+}
+
+const HARMLESS_ABS_PATHS = new Set(['/dev/null'])
+
+// Heuristic check for whether a shell command may reference or modify paths outside writeRoot.
+export function commandMayAccessOutsideWriteRoot(cmd: string, cwd: string, writeRoot: string): boolean {
+  const stripped = cmd.replace(/https?:\/\/[^\s"'<>|;&)]+/g, ' ')
+  if (/\$(?:\{)?(?:HOME|TMPDIR)(?=[}/:\s"'|;&)]|$)/.test(stripped)) return true
+  if (/(?:^|[\s"'><;|&(:])~(?:[A-Za-z0-9._-]*(?=\/)|(?=\s|$|[;|&)]))|[=:]~[A-Za-z0-9._-]*\//.test(stripped)) {
+    return true
+  }
+  const tokens = stripped.split(/[\s"'|;&<>()=,:`]+/).filter(Boolean)
+  const hasCd = tokens.includes('cd')
+  for (const tok of tokens) {
+    if (tok.startsWith('/')) {
+      if (!HARMLESS_ABS_PATHS.has(tok) && !isWithinRoot(tok, writeRoot)) return true
+    }
+    if (tok === '..' || tok.startsWith('../') || tok.endsWith('/..') || tok.includes('/../')) {
+      if (!isWithinRoot(resolvePath(cwd, tok), writeRoot)) return true
+      if (hasCd) return true
+    }
+  }
+  return false
+}
+
 // Pick only declared HOST_TOOL_SCHEMAS fields for a host tool and check primitive types.
 export function pickHostToolArgs(
   name: string,
@@ -251,16 +286,23 @@ async function checkFileExists(normPath: string, deps: Deps): Promise<boolean> {
 async function checkWriteContainment(
   normPath: string,
   writeRoot: string,
+  cwd: string,
   deps: Deps,
   action: 'edit' | 'write',
 ): Promise<string | undefined> {
   if (!isWithinRoot(normPath, writeRoot)) {
-    return 'Error: refusing to ' + action + ' outside write_root (' + writeRoot + '): ' + normPath
+    return (
+      'Error: refusing to ' + action + ' outside write_root (' + writeRoot + '; cwd=' + cwd + '): ' +
+      normPath + '. Relative paths resolve from cwd, not write_root.'
+    )
   }
   if (deps.realPath) {
     const [realRoot, realTarget] = await Promise.all([deps.realPath(writeRoot), deps.realPath(normPath)])
     if (!realRoot || !realTarget || !isWithinRoot(realTarget, realRoot)) {
-      return 'Error: refusing to ' + action + ' outside write_root (' + writeRoot + ') after resolving symlinks: ' + normPath
+      return (
+        'Error: refusing to ' + action + ' outside write_root (' + writeRoot + '; cwd=' + cwd + ') after resolving symlinks: ' +
+        normPath + '. Relative paths resolve from cwd, not write_root.'
+      )
     }
   }
   return undefined
@@ -291,32 +333,104 @@ export interface WriteRootSnapshot {
   files: Map<string, SnapshotEntry>
 }
 
+function globToRegex(pattern: string): RegExp {
+  let re = '^'
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          re += '(?:.*/)?'
+          i += 2
+        } else {
+          re += '.*'
+          i += 1
+        }
+      } else {
+        re += '[^/]*'
+      }
+    } else if (ch === '?') {
+      re += '[^/]'
+    } else if ('.+^${}()|[]\\'.includes(ch)) {
+      re += '\\' + ch
+    } else {
+      re += ch
+    }
+  }
+  return new RegExp(re + '$')
+}
+
+function buildSnapshotIgnoreMatcher(patterns: readonly string[]): (relPath: string, name: string) => boolean {
+  const exactNames = new Set<string>()
+  const exactRel = new Set<string>()
+  const prefixRel: string[] = []
+  const globRel: RegExp[] = []
+  const globName: RegExp[] = []
+  for (const raw of patterns) {
+    let p = raw.trim().replace(/^\.\//, '').replace(/\/+$/, '')
+    if (!p) continue
+    if (p.endsWith('/**')) {
+      const base = p.slice(0, -3).replace(/\/+$/, '')
+      if (base) {
+        if (!base.includes('/') && !base.includes('*') && !base.includes('?')) exactNames.add(base)
+        else prefixRel.push(base)
+      }
+      continue
+    }
+    if (p.includes('*') || p.includes('?')) {
+      if (p.includes('/')) globRel.push(globToRegex(p))
+      else globName.push(globToRegex(p))
+      continue
+    }
+    if (!p.includes('/')) exactNames.add(p)
+    else exactRel.add(p)
+  }
+  return (relPath: string, name: string) => {
+    if (exactNames.has(name)) return true
+    if (exactRel.has(relPath)) return true
+    for (const pre of prefixRel) {
+      if (relPath === pre || relPath.startsWith(pre + '/')) return true
+    }
+    for (const re of globName) if (re.test(name)) return true
+    for (const re of globRel) if (re.test(relPath)) return true
+    return false
+  }
+}
+
 export async function snapshotWriteRoot(
   root: string,
   deps: Deps,
   maxEntries: number = deps.snapshotMaxEntries ?? DEFAULT_SNAPSHOT_MAX_ENTRIES,
+  extraIgnore?: readonly string[],
 ): Promise<WriteRootSnapshot> {
   const files = new Map<string, SnapshotEntry>()
-  if (!deps.listDir || !deps.statFile) {
+  if (!deps.listDir || !deps.statFile || maxEntries <= 0) {
     return { complete: false, files }
   }
   const normRoot = normalizePosix(root)
   let realRoot: string
   try {
     const rootStat = await deps.statFile(normRoot, { resolve: true })
-    if (rootStat.kind !== 'dir') return { complete: false, files }
+    if (isRefusedStatSentinel(rootStat) || rootStat.kind !== 'dir') return { complete: false, files }
     realRoot = rootStat.realPath ? normalizePosix(rootStat.realPath) : normRoot
   } catch (err) {
     if (/ENOENT|not found|no such file/i.test(message(err))) return { complete: true, files }
     return { complete: false, files }
   }
 
+  const ignorePatterns = [
+    ...DEFAULT_SNAPSHOT_IGNORES,
+    ...(deps.snapshotIgnore ?? []),
+    ...(extraIgnore ?? []),
+  ]
+  const isIgnored = buildSnapshotIgnoreMatcher(ignorePatterns)
   const visitedDirs = new Set<string>([realRoot])
-  const queue: string[] = [normRoot]
+  const queue: { dir: string; rel: string }[] = [{ dir: normRoot, rel: '' }]
   let seenEntries = 0
+  let complete = true
 
   while (queue.length > 0) {
-    const dir = queue.shift()!
+    const { dir, rel } = queue.shift()!
     let entries: FsDirEntry[]
     try {
       entries = await deps.listDir(dir)
@@ -324,7 +438,9 @@ export async function snapshotWriteRoot(
       return { complete: false, files }
     }
     for (const ent of entries) {
-      if (ent.name === '.' || ent.name === '..' || ent.name === '.git' || ent.name === 'node_modules') continue
+      if (ent.name === '.' || ent.name === '..') continue
+      const relPath = rel ? rel + '/' + ent.name : ent.name
+      if (isIgnored(relPath, ent.name)) continue
       seenEntries++
       if (seenEntries > maxEntries) return { complete: false, files }
       const childPath = dir === '/' ? '/' + ent.name : dir + '/' + ent.name
@@ -332,12 +448,16 @@ export async function snapshotWriteRoot(
         if (ent.isLink) continue
         try {
           const st = await deps.statFile(childPath, { resolve: true })
+          if (isRefusedStatSentinel(st)) {
+            complete = false
+            continue
+          }
           if (st.kind !== 'dir') continue
           const realChild = st.realPath ? normalizePosix(st.realPath) : childPath
           if (!isWithinRoot(realChild, realRoot)) continue
           if (visitedDirs.has(realChild)) continue
           visitedDirs.add(realChild)
-          queue.push(childPath)
+          queue.push({ dir: childPath, rel: relPath })
         } catch {
           return { complete: false, files }
         }
@@ -348,6 +468,10 @@ export async function snapshotWriteRoot(
         if (mtimeMs === 0 && size === 0) {
           try {
             const st = await deps.statFile(childPath)
+            if (isRefusedStatSentinel(st)) {
+              complete = false
+              continue
+            }
             size = st.size
             mtimeMs = st.mtimeMs
           } catch {
@@ -358,7 +482,7 @@ export async function snapshotWriteRoot(
       }
     }
   }
-  return { complete: true, files }
+  return { complete, files }
 }
 
 export function applyFileChange(
@@ -386,11 +510,18 @@ export function applyFileChange(
   }
 }
 
+function wasTrackedBeforeSnapshot(path: string, ctx: ToolRunContext): boolean {
+  if (ctx.filesCreated?.has(path)) return true
+  if (!ctx.filesRead) return false
+  return ctx.filesRead instanceof Set ? ctx.filesRead.has(path) : ctx.filesRead.has(path)
+}
+
 export function recordSnapshotDiff(
   pre: WriteRootSnapshot,
   post: WriteRootSnapshot,
   ctx?: ToolRunContext,
 ): void {
+  if (ctx) ctx.snapshotTaken = true
   if (!pre.complete || !post.complete) {
     if (ctx) ctx.filesChangedComplete = false
   }
@@ -399,9 +530,32 @@ export function recordSnapshotDiff(
     for (const [path, postEntry] of post.files) {
       const preEntry = pre.files.get(path)
       if (!preEntry) {
+        const prevChange = ctx.filesChanged.get(path)
+        const wasTracked = wasTrackedBeforeSnapshot(path, ctx)
         applyFileChange(ctx.filesChanged, path, 'created', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+        const nowChange = ctx.filesChanged.get(path)
+        if (ctx.filesChangedMeta && nowChange) {
+          if (nowChange === 'modified' && prevChange === 'deleted') {
+            const prevMeta = ctx.filesChangedMeta.get(path)
+            const unread = !wasTracked || Boolean(prevMeta?.unread_overwrite)
+            ctx.filesChangedMeta.set(path, { source: 'snapshot', ...(unread ? { unread_overwrite: true } : {}) })
+          } else {
+            ctx.filesChangedMeta.set(path, { source: 'snapshot' })
+          }
+        }
       } else if (postEntry.mtimeMs !== preEntry.mtimeMs || postEntry.size !== preEntry.size) {
+        const wasTracked = wasTrackedBeforeSnapshot(path, ctx)
+        const prevMeta = ctx.filesChangedMeta?.get(path)
         applyFileChange(ctx.filesChanged, path, 'modified', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+        const nowChange = ctx.filesChanged.get(path)
+        if (ctx.filesChangedMeta && nowChange) {
+          if (nowChange === 'created') {
+            ctx.filesChangedMeta.set(path, { source: prevMeta?.source ?? 'snapshot' })
+          } else {
+            const unread = !wasTracked || Boolean(prevMeta?.unread_overwrite)
+            ctx.filesChangedMeta.set(path, { source: 'snapshot', ...(unread ? { unread_overwrite: true } : {}) })
+          }
+        }
         const sizeChanged = postEntry.size !== preEntry.size
         if (ctx.filesRead instanceof Map) {
           const prevRead = ctx.filesRead.get(path)
@@ -422,6 +576,10 @@ export function recordSnapshotDiff(
     for (const path of pre.files.keys()) {
       if (!post.files.has(path)) {
         applyFileChange(ctx.filesChanged, path, 'deleted', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+        if (ctx.filesChangedMeta) {
+          if (ctx.filesChanged.has(path)) ctx.filesChangedMeta.set(path, { source: 'snapshot' })
+          else ctx.filesChangedMeta.delete(path)
+        }
       }
     }
   }
@@ -512,6 +670,13 @@ function recordChange(normPath: string, existedBefore: boolean, ctx?: ToolRunCon
   if (!existedBefore) ctx?.filesCreated?.add(normPath)
   if (!ctx?.filesChanged) return
   applyFileChange(ctx.filesChanged, normPath, existedBefore ? 'modified' : 'created')
+  if (ctx.filesChangedMeta && ctx.filesChanged.has(normPath)) {
+    const prevMeta = ctx.filesChangedMeta.get(normPath)
+    ctx.filesChangedMeta.set(normPath, {
+      source: 'tool',
+      ...(prevMeta?.unread_overwrite ? { unread_overwrite: true } : {}),
+    })
+  }
 }
 
 async function invokeHostTool(
@@ -527,12 +692,13 @@ async function invokeHostTool(
 
 async function checkWritableTarget(
   normPath: string,
+  cwd: string,
   deps: Deps,
   action: 'edit' | 'write',
   ctx?: ToolRunContext,
 ): Promise<{ error: string } | { existed: boolean }> {
   if (ctx?.writeRoot) {
-    const err = await checkWriteContainment(normPath, ctx.writeRoot, deps, action)
+    const err = await checkWriteContainment(normPath, ctx.writeRoot, cwd, deps, action)
     if (err) return { error: err }
   }
   const existed = (ctx?.filesRead || ctx?.filesChanged || ctx?.filesCreated) ? await checkFileExists(normPath, deps) : false
@@ -576,6 +742,21 @@ function isConvSpillPath(filePath: string, cwd: string, deps: Deps, convId?: str
 }
 
 const HOST_TRUNCATED_RE = /\[.*truncat|exceeds?\s+max|lines?\s+omitted|showing\s+lines|token\s+limit/i
+const NUMBERED_LINE_RE = /^\s*\d+[→\t]/
+const SPILL_READ_MAX_LINES = 400
+const SPILL_READ_MAX_CHARS = 25_000
+
+function countFileLines(text: string): number {
+  if (text === '') return 0
+  const body = text.endsWith('\n') ? text.slice(0, text.endsWith('\r\n') ? -2 : -1) : text
+  return body === '' ? 1 : body.split('\n').length
+}
+
+function splitOutputLines(text: string): string[] {
+  if (text === '') return []
+  const body = text.endsWith('\n') ? text.slice(0, text.endsWith('\r\n') ? -2 : -1) : text
+  return body === '' ? [''] : body.split(/\r?\n/)
+}
 
 async function readSpillInPlugin(
   filePath: string,
@@ -612,10 +793,35 @@ async function readSpillInPlugin(
         readMeta: { filePath, sourceLines: totalLines, isSpill: true },
       }
     }
-    const endLine = limit !== undefined ? Math.min(totalLines, startLine - 1 + limit) : totalLines
-    const slice = lines.slice(startLine - 1, endLine).join('\n')
+    const maxEnd = limit !== undefined
+      ? Math.min(totalLines, startLine - 1 + limit)
+      : Math.min(totalLines, startLine - 1 + SPILL_READ_MAX_LINES)
+    const kept: string[] = []
+    let usedChars = 0
+    let charTruncated = false
+    for (let idx = startLine - 1; idx < maxEnd; idx++) {
+      const line = lines[idx]!
+      const addLen = (kept.length > 0 ? 1 : 0) + line.length
+      if (kept.length > 0 && usedChars + addLen > SPILL_READ_MAX_CHARS) {
+        charTruncated = true
+        break
+      }
+      if (kept.length === 0 && line.length > SPILL_READ_MAX_CHARS) {
+        kept.push(line.slice(0, SPILL_READ_MAX_CHARS))
+        charTruncated = true
+        break
+      }
+      kept.push(line)
+      usedChars += addLen
+    }
+    const endLine = startLine - 1 + kept.length
+    const wasCapped = (limit === undefined && endLine < totalLines) || charTruncated
+    const slice = kept.join('\n')
+    const footer = wasCapped
+      ? `\n[spill file truncated to fit (lines ${startLine}-${endLine} of ${totalLines}); pass offset/limit to read further lines]`
+      : ''
     return {
-      text: `[spill file ${filePath}: lines ${startLine}-${endLine} of ${totalLines}]\n${slice}`,
+      text: `[spill file ${filePath}: lines ${startLine}-${endLine} of ${totalLines}]\n${slice}${footer}`,
       executed: true,
       ok: true,
       toolName: 'Read',
@@ -714,6 +920,7 @@ async function runHost(
     let mtimeMs: number | undefined
     let sourceSize: number | undefined
     let sourceLines: number | undefined
+    let fullSource: string | undefined
     if (deps.statFile) {
       try {
         const st = await deps.statFile(filePath, { resolve: true })
@@ -721,30 +928,46 @@ async function runHost(
         sourceSize = st.size
       } catch { /* ignore */ }
     }
-    const rBytes = utf8ByteLength(r.text)
-    const hostTruncated = HOST_TRUNCATED_RE.test(r.text)
-      || (!requestedPartial && sourceSize !== undefined && sourceSize > 1000 && rBytes < sourceSize * 0.9)
-      || (!requestedPartial && sourceSize !== undefined && sourceSize - rBytes > 512)
-    const pluginTruncated = r.text.length > MAX_TOOL_OUTPUT_CHARS
-    const isFull = !requestedPartial && !hostTruncated && !pluginTruncated
-
-    if ((hostTruncated || pluginTruncated) && !outside && (sourceSize === undefined || sourceSize <= 10_000_000)) {
+    if (!outside && (sourceSize === undefined || sourceSize <= 2_000_000)) {
       try {
-        const fullSource = await deps.readFile(filePath)
-        sourceLines = fullSource === '' ? 0 : fullSource.split('\n').length
+        fullSource = await deps.readFile(filePath)
+        sourceLines = countFileLines(fullSource)
       } catch { /* ignore */ }
     }
+    const rawLines = splitOutputLines(r.text)
+    const numberedLines = rawLines.filter(l => NUMBERED_LINE_RE.test(l))
+    const nonNumberedLines = rawLines.filter(l => !NUMBERED_LINE_RE.test(l))
+    const usesNumbered = numberedLines.length > 0
+    const returnedContentLines = usesNumbered ? numberedLines.length : rawLines.length
+    const exactUnnumberedFullMatch = !usesNumbered && fullSource !== undefined && r.text === fullSource
+    const nonNumberedMatchesNotice = !exactUnnumberedFullMatch && nonNumberedLines.some(l => HOST_TRUNCATED_RE.test(l))
+
+    let hostTruncated = false
+    if (requestedPartial) {
+      hostTruncated = nonNumberedMatchesNotice
+    } else if (sourceLines !== undefined && returnedContentLines > 0) {
+      hostTruncated = (returnedContentLines < sourceLines) || nonNumberedMatchesNotice
+    } else {
+      const rBytes = utf8ByteLength(r.text)
+      hostTruncated = nonNumberedMatchesNotice
+        || (sourceSize !== undefined && sourceSize > 30_000 && rBytes < sourceSize * 0.8)
+    }
+
+    const pluginTruncated = r.text.length > MAX_TOOL_OUTPUT_CHARS
+    const isFull = !requestedPartial && !hostTruncated && !pluginTruncated
 
     recordRead(filePath, realTarget, isFull, mtimeMs, ctx)
 
     let outText = r.text
     if (hostTruncated && !pluginTruncated) {
+      const hasGrep = activeHostTools === undefined || activeHostTools.includes('Grep')
+      const grepHint = hasGrep ? ' or search with Grep' : ''
       const sizeInfo = sourceLines !== undefined
         ? ` (${sourceLines} lines total)`
         : sourceSize !== undefined
           ? ` (${sourceSize} bytes total)`
           : ''
-      outText += `\n[Read output truncated by host: returned ${r.text.length} chars of ${filePath}${sizeInfo}; the full source file was NOT read — use Read with offset/limit on ${filePath} or search with Grep]`
+      outText += `\n[Read output truncated by host: returned ${r.text.length} chars of ${filePath}${sizeInfo}; the full source file was NOT read — use Read with offset/limit on ${filePath}${grepHint}]`
     }
 
     return {
@@ -763,7 +986,7 @@ async function runHost(
 
   if (name === 'Edit') {
     const filePath = resolved.file_path as string
-    const checked = await checkWritableTarget(filePath, deps, 'edit', ctx)
+    const checked = await checkWritableTarget(filePath, cwd, deps, 'edit', ctx)
     if ('error' in checked) return { text: checked.error, executed: false, ok: false, toolName: name }
     const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId, cwd })
     if (r.ok) {
@@ -775,7 +998,7 @@ async function runHost(
 
   if (name === 'Write') {
     const filePath = resolved.file_path as string
-    const checked = await checkWritableTarget(filePath, deps, 'write', ctx)
+    const checked = await checkWritableTarget(filePath, cwd, deps, 'write', ctx)
     if ('error' in checked) return { text: checked.error, executed: false, ok: false, toolName: name }
     const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId, cwd })
     if (r.ok) {
@@ -788,15 +1011,18 @@ async function runHost(
 
   if (name === 'Bash') {
     const root = ctx?.writeRoot ?? cwd
-    const pre = await snapshotWriteRoot(root, deps)
+    const pre = await snapshotWriteRoot(root, deps, undefined, ctx?.snapshotIgnore)
     const r = await invokeHostTool(name, resolved, deps, {
       conversationId: ctx?.conversationId,
       ...(checkCommand !== undefined ? { checkCommand } : {}),
       cwd,
     })
     if (!r.denied) {
-      const post = await snapshotWriteRoot(root, deps)
+      const post = await snapshotWriteRoot(root, deps, undefined, ctx?.snapshotIgnore)
       recordSnapshotDiff(pre, post, ctx)
+      if (commandMayAccessOutsideWriteRoot(checkCommand ?? String(resolved.command ?? ''), cwd, root)) {
+        if (ctx) ctx.filesChangedComplete = false
+      }
     }
     return { text: r.text, executed: !r.denied, ok: r.ok, toolName: name }
   }
@@ -845,7 +1071,7 @@ async function runDetailed(
         if (deps.statFile) {
           try { mtimeMs = (await deps.statFile(path, { resolve: true })).mtimeMs } catch { /* ignore */ }
         }
-        const sourceLines = text === '' ? 0 : text.split('\n').length
+        const sourceLines = countFileLines(text)
         const isFull = text.length <= MAX_TOOL_OUTPUT_CHARS
         recordRead(path, realTarget, isFull, mtimeMs, ctx)
         return { text, executed: true, ok: true, toolName: name, readMeta: { filePath: path, sourceLines } }
@@ -857,7 +1083,7 @@ async function runDetailed(
       const missing = need('path', 'content')
       if (missing) return { text: 'Error: write_file needs a string ' + missing, executed: false, ok: false, toolName: name }
       const path = resolvePath(cwd, s('path'))
-      const checked = await checkWritableTarget(path, deps, 'write', ctx)
+      const checked = await checkWritableTarget(path, cwd, deps, 'write', ctx)
       if ('error' in checked) return { text: checked.error, executed: false, ok: false, toolName: name }
       try { await deps.writeFile(path, s('content')) } catch (e) { return { text: 'Error: cannot write ' + path + ': ' + message(e), executed: true, ok: false, toolName: name } }
       const createdEarlier = Boolean(ctx?.filesCreated?.has(path))
@@ -871,7 +1097,7 @@ async function runDetailed(
       const old = s('old_string')
       if (!old) return { text: 'Error: old_string must not be empty', executed: false, ok: false, toolName: name }
       const path = resolvePath(cwd, s('path'))
-      const checked = await checkWritableTarget(path, deps, 'edit', ctx)
+      const checked = await checkWritableTarget(path, cwd, deps, 'edit', ctx)
       if ('error' in checked) return { text: checked.error, executed: false, ok: false, toolName: name }
       let text: string
       try { text = await deps.readFile(path) } catch (e) { return { text: 'Error: cannot read ' + path + ': ' + message(e), executed: true, ok: false, toolName: name } }
@@ -892,15 +1118,22 @@ async function runDetailed(
         seconds = Math.min(t, SHELL_MAX_TIMEOUT_S)
       }
       const root = ctx?.writeRoot ?? cwd
-      const pre = await snapshotWriteRoot(root, deps)
+      const cmd = s('command')
+      const pre = await snapshotWriteRoot(root, deps, undefined, ctx?.snapshotIgnore)
       try {
-        const r = await deps.exec(s('command'), { cwd, timeoutMs: seconds * 1000 })
-        const post = await snapshotWriteRoot(root, deps)
+        const r = await deps.exec(cmd, { cwd, timeoutMs: seconds * 1000 })
+        const post = await snapshotWriteRoot(root, deps, undefined, ctx?.snapshotIgnore)
         recordSnapshotDiff(pre, post, ctx)
+        if (commandMayAccessOutsideWriteRoot(cmd, cwd, root) && ctx) {
+          ctx.filesChangedComplete = false
+        }
         return { text: 'exit code: ' + r.exitCode + '\nstdout:\n' + r.stdout + '\nstderr:\n' + r.stderr, executed: true, ok: r.exitCode === 0, toolName: name }
       } catch (e) {
-        const post = await snapshotWriteRoot(root, deps)
+        const post = await snapshotWriteRoot(root, deps, undefined, ctx?.snapshotIgnore)
         recordSnapshotDiff(pre, post, ctx)
+        if (commandMayAccessOutsideWriteRoot(cmd, cwd, root) && ctx) {
+          ctx.filesChangedComplete = false
+        }
         return { text: 'Error: the shell command failed: ' + message(e), executed: true, ok: false, toolName: name }
       }
     }

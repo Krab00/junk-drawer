@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import {
   applyFileChange,
+  commandMayAccessOutsideWriteRoot,
   isWithinRoot,
   OPTIONAL_HOST_TOOLS,
   pickHostToolArgs,
@@ -772,4 +773,183 @@ test('AC7 + AC8 (P2-3 / N3, P2-5 / N15, N7): spill reads work in-plugin, partial
   expect((ctx.filesRead as Map<string, { full: boolean }>).get('/work/pl.txt')?.full).toBe(true)
   const plWrite = await runToolDetailed(call('Write', { file_path: 'pl.txt', content: 'updated pl' }), '/work', utf8StatDeps, 'write', ctx)
   expect(plWrite.ok).toBe(true)
+})
+
+test('AC1: commandMayAccessOutsideWriteRoot detects .., ~, $HOME/$TMPDIR, and outside absolute paths while ignoring /dev/null and URLs', () => {
+  expect(commandMayAccessOutsideWriteRoot('echo x > ../file', '/work', '/work')).toBe(true)
+  expect(commandMayAccessOutsideWriteRoot('cat ../inside.txt', '/work/sub', '/work')).toBe(false)
+  expect(commandMayAccessOutsideWriteRoot('cat ../../escape.txt', '/work/sub', '/work')).toBe(true)
+  expect(commandMayAccessOutsideWriteRoot('cd .. && cat ../escape.txt', '/work/sub', '/work')).toBe(true)
+  expect(commandMayAccessOutsideWriteRoot('echo x > /tmp/seq.txt', '/work', '/work')).toBe(true)
+  expect(commandMayAccessOutsideWriteRoot('cat ~/secret', '/work', '/work')).toBe(true)
+  expect(commandMayAccessOutsideWriteRoot('echo $HOME/out', '/work', '/work')).toBe(true)
+  expect(commandMayAccessOutsideWriteRoot('echo ${TMPDIR}/out', '/work', '/work')).toBe(true)
+  expect(commandMayAccessOutsideWriteRoot('FOO=~/bar cmd', '/work', '/work')).toBe(true)
+  expect(commandMayAccessOutsideWriteRoot('echo x > /dev/null 2>&1', '/work', '/work')).toBe(false)
+  expect(commandMayAccessOutsideWriteRoot('cat /work/sub/a.txt', '/work', '/work')).toBe(false)
+  expect(commandMayAccessOutsideWriteRoot('git show HEAD~1 && git diff a..b', '/work', '/work')).toBe(false)
+  expect(commandMayAccessOutsideWriteRoot('curl -s https://api.example.invalid/v1/models', '/work', '/work')).toBe(false)
+})
+
+test('AC1: snapshotWriteRoot ignores .remember and snapshot_ignore, preserves __pycache__, aborts immediately at cap, and catches refused-stat sentinels', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/a.py', '1')
+  f.files.set('/work/__pycache__/a.cpython-312.pyc', 'pyc')
+  f.files.set('/work/.remember/tmp/hook.json', 'remember')
+  f.files.set('/work/dist/bundle.js', 'dist')
+  f.files.set('/work/debug.log', 'log')
+  let statCalls = 0
+  let listCalls = 0
+  const dirs = new Set(['/work', '/work/__pycache__', '/work/.remember', '/work/.remember/tmp', '/work/dist'])
+  const d: Deps = {
+    ...f.deps,
+    statFile: async (p): Promise<FsStat> => {
+      statCalls++
+      if (dirs.has(p)) return { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: p }
+      const t = f.files.get(p)
+      if (t !== undefined) return { kind: 'file', size: t.length, mtimeMs: 100, isLink: false, realPath: p }
+      throw new Error('ENOENT')
+    },
+    listDir: async (dir): Promise<FsDirEntry[]> => {
+      listCalls++
+      const prefix = dir === '/' ? '/' : dir + '/'
+      const out = new Map<string, FsDirEntry>()
+      for (const [p, txt] of f.files) {
+        if (!p.startsWith(prefix)) continue
+        const rest = p.slice(prefix.length)
+        const slash = rest.indexOf('/')
+        if (slash === -1) out.set(rest, { name: rest, kind: 'file', size: txt.length, mtimeMs: 100, isLink: false })
+        else {
+          const sub = rest.slice(0, slash)
+          if (!out.has(sub)) out.set(sub, { name: sub, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })
+        }
+      }
+      return [...out.values()]
+    },
+  }
+
+  const snap = await snapshotWriteRoot('/work', d, 5000, ['dist', '*.log'])
+  expect(snap.complete).toBe(true)
+  expect([...snap.files.keys()].sort()).toEqual(['/work/__pycache__/a.cpython-312.pyc', '/work/a.py'])
+
+  // Cap overflow stops immediately without extra statFile/listDir calls on remaining entries
+  for (let i = 0; i < 50; i++) f.files.set(`/work/extra/f${i}.txt`, 'x')
+  dirs.add('/work/extra')
+  statCalls = 0
+  listCalls = 0
+  const capped = await snapshotWriteRoot('/work', d, 2)
+  expect(capped.complete).toBe(false)
+  expect(listCalls).toBe(1) // only root listDir before cap hit
+  expect(statCalls).toBeLessThanOrEqual(3) // root + at most first 2 entries
+
+  // Refused-stat sentinel on subdirectory sets complete: false
+  const sentinelDeps: Deps = {
+    ...d,
+    statFile: async (p): Promise<FsStat> => {
+      if (p === '/work/extra') return { kind: 'other', size: 0, mtimeMs: 0, isLink: true }
+      return d.statFile!(p, { resolve: true })
+    },
+  }
+  const sentSnap = await snapshotWriteRoot('/work', sentinelDeps, 5000)
+  expect(sentSnap.complete).toBe(false)
+  expect(sentSnap.files.has('/work/a.py')).toBe(true)
+})
+
+test('AC4 (F4): numbered Read with HOST_TRUNCATED_RE text in file content marks full: true without note and allows Write; real truncation blocks Write', async () => {
+  const f = fakeDeps()
+  const content1 = 'the token limit is 5\nshowing lines here\n'
+  const content2 = 'const notice = "[truncated tool calls]"\n'
+  f.files.set('/work/trunc.txt', content1)
+  f.files.set('/work/loop_sample.ts', content2)
+  f.files.set('/work/big.txt', 'l1\nl2\nl3\nl4\nl5\n')
+  const mtimes = new Map<string, number>([
+    ['/work/trunc.txt', 100],
+    ['/work/loop_sample.ts', 100],
+    ['/work/big.txt', 100],
+  ])
+  let readOverride: Record<string, string> = {
+    '/work/trunc.txt': '     1→the token limit is 5\n     2→showing lines here\n',
+    '/work/loop_sample.ts': '     1→const notice = "[truncated tool calls]"\n',
+    '/work/big.txt': '     1→l1\n     2→l2\n... [3 lines omitted]',
+  }
+  const deps: Deps = {
+    ...f.deps,
+    fileExists: async p => f.files.has(p),
+    statFile: async (p): Promise<FsStat> => {
+      if (p === '/work') return { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: p }
+      const txt = f.files.get(p)
+      if (txt !== undefined) return { kind: 'file', size: txt.length, mtimeMs: mtimes.get(p) ?? 0, isLink: false, realPath: p }
+      throw new Error('ENOENT')
+    },
+    realPath: async p => p,
+    execHostTool: async (name, input) => {
+      if (name === 'Read') {
+        const p = String(input.file_path)
+        return { text: readOverride[p] ?? f.files.get(p)!, ok: true }
+      }
+      if (name === 'Write') {
+        const p = String(input.file_path)
+        f.files.set(p, String(input.content))
+        mtimes.set(p, (mtimes.get(p) ?? 0) + 1)
+        return { text: 'wrote ' + p, ok: true }
+      }
+      return { text: 'ok', ok: true }
+    },
+  }
+  const ctx: ToolRunContext = {
+    writeRoot: '/work',
+    filesRead: new Map(),
+    filesCreated: new Set(),
+    createdMtimes: new Map(),
+    filesChanged: new Map(),
+    hostTools: ['Read', 'Write', 'Edit', 'Bash'], // no Grep
+  }
+
+  const r1 = await runToolDetailed(call('Read', { file_path: 'trunc.txt' }), '/work', deps, 'write', ctx)
+  expect(r1.ok).toBe(true)
+  expect(r1.readMeta?.hostTruncated).toBeUndefined()
+  expect(r1.text).not.toContain('truncated by host')
+  expect((ctx.filesRead as Map<string, { full: boolean }>).get('/work/trunc.txt')?.full).toBe(true)
+  const w1 = await runToolDetailed(call('Write', { file_path: 'trunc.txt', content: 'updated' }), '/work', deps, 'write', ctx)
+  expect(w1.ok).toBe(true)
+
+  const r2 = await runToolDetailed(call('Read', { file_path: 'loop_sample.ts' }), '/work', deps, 'write', ctx)
+  expect(r2.readMeta?.hostTruncated).toBeUndefined()
+  expect(r2.text).not.toContain('truncated by host')
+  const w2 = await runToolDetailed(call('Write', { file_path: 'loop_sample.ts', content: 'updated2' }), '/work', deps, 'write', ctx)
+  expect(w2.ok).toBe(true)
+
+  // Real truncation on numbered output -> hostTruncated: true, note omits Grep when absent, Write blocked
+  const r3 = await runToolDetailed(call('Read', { file_path: 'big.txt' }), '/work', deps, 'write', ctx)
+  expect(r3.readMeta?.hostTruncated).toBe(true)
+  expect(r3.text).toContain('truncated by host')
+  expect(r3.text).toContain('5 lines total')
+  expect(r3.text).not.toContain('Grep')
+  const w3 = await runToolDetailed(call('Write', { file_path: 'big.txt', content: 'overwrite' }), '/work', deps, 'write', ctx)
+  expect(w3.ok).toBe(false)
+  expect(w3.text).toContain('truncated')
+})
+
+test('AC6 (F10 + R5-6): checkWriteContainment includes cwd and write_root; readSpillInPlugin caps unbounded spill reads', async () => {
+  const f = fakeDeps()
+  const bigSpill = Array.from({ length: 600 }, (_, i) => `row-${i + 1}-${'x'.repeat(60)}`).join('\n')
+  f.files.set('/data/outputs/c1/1.txt', bigSpill)
+  const deps: Deps = {
+    ...f.deps,
+    fileExists: async () => false,
+    realPath: async p => p,
+    execHostTool: async () => ({ text: 'ok', ok: true }),
+  }
+  const ctx: ToolRunContext = { writeRoot: '/work', conversationId: 'c1', filesRead: new Map(), filesCreated: new Set(), filesChanged: new Map() }
+  const denied = await runToolDetailed(call('Write', { file_path: '../../escape.txt', content: 'x' }), '/work/sub', deps, 'write', ctx)
+  expect(denied.ok).toBe(false)
+  expect(denied.text).toContain('write_root (/work')
+  expect(denied.text).toContain('cwd=/work/sub')
+  expect(denied.text).toContain('Relative paths resolve from cwd, not write_root.')
+
+  const spillRes = await runToolDetailed(call('Read', { file_path: '/data/outputs/c1/1.txt' }), '/work', deps, 'read_only', ctx)
+  expect(spillRes.ok).toBe(true)
+  expect(spillRes.text.length).toBeLessThan(30_000)
+  expect(spillRes.text).toContain('spill file truncated to fit')
+  expect(spillRes.text).toContain('offset/limit')
 })

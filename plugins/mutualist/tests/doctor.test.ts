@@ -165,3 +165,44 @@ test('AC6 + AC8: runDoctor reports missing_required_tools / missing_optional_too
   expect(report.missing_optional_tools).toEqual(['Grep', 'Glob'])
   clearDiscoveredContextTokens()
 })
+
+test('AC2 (F2): runDoctor surfaces runner_version on success, sandbox_unavailable when sandbox is off, and permission_denied from execArgv', async () => {
+  const f = fakeDeps()
+  const FILE = '/home/u/ep-doc2.json'
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'oc_off', runner: 'opencode', model: 'm1' },
+      { name: 'oc_on', runner: 'opencode', model: 'm2', allow_unsandboxed_runners: true },
+      { name: 'pi_denied', runner: 'pi', model: 'm3', allow_unsandboxed_runners: true },
+    ],
+  }))
+  const seenOpts: (boolean | undefined)[] = []
+  f.deps.execArgv = async (argv, opts) => {
+    seenOpts.push(opts.allowUnsandboxed)
+    if (argv[0] === 'opencode' && !opts.allowUnsandboxed) {
+      return { exitCode: -1, stdout: '', stderr: 'sandbox_unavailable: the sandbox is off', spawnError: true, sandboxUnavailable: true }
+    }
+    if (argv[0] === 'opencode' && opts.allowUnsandboxed) {
+      return { exitCode: 0, stdout: 'opencode 1.18.15\n', stderr: '' }
+    }
+    return { exitCode: -1, stdout: '', stderr: 'error: runner pi denied by user', spawnError: true, permissionDenied: true }
+  }
+
+  const report = await runDoctor(
+    {},
+    { baseUrl: '', apiKey: '', model: '', endpointsFile: FILE },
+    f.deps,
+    { pluginId: 'mutualist@local' },
+    {
+      version: '0.4.0',
+      availableTools: ['Read', 'ask_caller'],
+      permissionSample: { Read: { decision: 'allow' }, Edit: { decision: 'allow' }, Bash: { decision: 'ask' } },
+    },
+  )
+  expect(seenOpts).toEqual([undefined, true, true])
+  expect(report.endpoints[0]).toMatchObject({ name: 'oc_off', reachable: false })
+  expect(report.endpoints[0]!.error).toContain('sandbox_unavailable')
+  expect(report.endpoints[1]).toMatchObject({ name: 'oc_on', reachable: true, runner_version: 'opencode 1.18.15' })
+  expect(report.endpoints[2]).toMatchObject({ name: 'pi_denied', reachable: false })
+  expect(report.endpoints[2]!.error).toContain('permission_denied')
+})

@@ -25,6 +25,7 @@ import type {
   ReasoningLevel,
   RunnerKind,
   Settings,
+  SystemMessage,
   Timing,
   ToolOutcome,
   TurnMeta,
@@ -38,6 +39,7 @@ import {
   getDiscoveredContextTokens,
   keysFingerprint,
   loadEndpoints,
+  parseSnapshotIgnore,
   redact,
   redactMessage,
 } from './endpoints'
@@ -63,6 +65,8 @@ import type { CompletionResult } from './http'
 import { runCliRunner } from './runners'
 import {
   ALL_HOST_TOOLS,
+  commandMayAccessOutsideWriteRoot,
+  isRefusedStatSentinel,
   recordSnapshotDiff,
   requiredHostTools,
   resolvePath,
@@ -70,7 +74,7 @@ import {
   snapshotWriteRoot,
   toolSchemas,
 } from './tools'
-import type { FileReadState, ToolRunContext } from './tools'
+import type { FileChangeMeta, FileReadState, ToolRunContext } from './tools'
 
 export const SYSTEM_PROMPT = [
   'You are a coding agent working for a calling agent, which gives you a task and reads your final reply.',
@@ -101,6 +105,8 @@ function systemPrompt(
   hostToolsOverride?: readonly string[],
 ): string {
   const usesHost = Boolean(deps.execHostTool || deps.callHostTool)
+  const activeTools = hostToolsOverride ?? deps.hostTools
+  const hasGrep = usesHost && (activeTools === undefined || activeTools.includes('Grep'))
   const envParts = [`cwd=${cwd}`]
   if (mode === 'write') envParts.push(`write_root=${writeRoot}`)
   if (deps.envContext?.os) envParts.push(`os=${deps.envContext.os}`)
@@ -109,9 +115,15 @@ function systemPrompt(
   const envLine = 'Env: ' + envParts.join(', ') + '.'
 
   const formatRule = "The caller's requested output format and language ALWAYS take precedence over any default format."
+  const largeFileRule = hasGrep
+    ? 'Use Grep to search large files; never claim you read an entire file after a truncated/partial Read.'
+    : 'Use Read with offset/limit on large files; never claim you read an entire file after a truncated/partial Read.'
   const sharedRules = [
     'Read a file before editing; Read in full before overwriting; never rewrite an unread file.',
-    'Use Grep to search large files; never claim you read an entire file after a truncated/partial Read.',
+    largeFileRule,
+    ...(mode === 'read_only'
+      ? ['Direct text answers are always allowed in read_only mode. Use ask_caller ONLY when required input data is genuinely missing; never ask for confirmation before answering.']
+      : []),
     'Use ask_caller only when blocked.',
     formatRule,
   ]
@@ -167,7 +179,9 @@ function makeDeny(
       retryable,
       ...(extra?.endpoint ? { endpoint: extra.endpoint } : {}),
       ...(extra?.mutualist_id ? { mutualist_id: extra.mutualist_id } : {}),
-      ...(extra?.files_changed && extra.files_changed.length > 0 ? { files_changed: extra.files_changed } : {}),
+      ...(extra?.files_changed && extra.files_changed.length > 0
+        ? { files_changed: extra.files_changed, files_changed_scope: 'write_root' as const }
+        : {}),
       ...(extra?.files_changed_complete === false ? { files_changed_complete: false } : {}),
       message,
     }),
@@ -187,7 +201,22 @@ function classifyHttpError(r: Extract<CompletionResult, { error: string }>): { k
 interface RunState {
   saved: boolean
   filesChanged: Map<string, FileChange['change']>
+  filesChangedMeta: Map<string, FileChangeMeta>
   filesChangedComplete: boolean
+  snapshotTaken: boolean
+  warnings: string[]
+}
+
+function buildFilesChanged(state: Pick<RunState, 'filesChanged' | 'filesChangedMeta'>): FileChange[] {
+  return [...state.filesChanged.entries()].map(([path, change]) => {
+    const m = state.filesChangedMeta.get(path)
+    return {
+      path,
+      change,
+      ...(m?.source ? { source: m.source } : {}),
+      ...(m?.unread_overwrite ? { unread_overwrite: true } : {}),
+    }
+  })
 }
 
 // One tool call: checks the input, loads or creates the history, runs the runner/tool loop, saves the history.
@@ -265,11 +294,18 @@ export async function runAgent(
   busy.add(id)
   // Every api_key of every endpoint, removed from whatever the call returns.
   const keys = [settings.apiKey.trim()] // a key is trimmed where it is loaded (loadEndpoints)
-  const state: RunState = { saved: false, filesChanged: new Map(), filesChangedComplete: true }
+  const state: RunState = {
+    saved: false,
+    filesChanged: new Map(),
+    filesChangedMeta: new Map(),
+    filesChangedComplete: true,
+    snapshotTaken: false,
+    warnings: [],
+  }
   const formatSuffix = () => {
     const parts: string[] = []
     if (state.filesChanged.size > 0) {
-      parts.push('files_changed: ' + JSON.stringify([...state.filesChanged.entries()].map(([path, change]) => ({ path, change }))))
+      parts.push('files_changed: ' + JSON.stringify(buildFilesChanged(state)))
     }
     if (state.saved || validInputId !== undefined) parts.push('mutualist_id ' + id)
     return parts.length ? ' (' + parts.join('; ') + ')' : ''
@@ -279,18 +315,17 @@ export async function runAgent(
     if ('endpoints' in listed) keys.push(...listed.endpoints.map(e => e.apiKey))
     const out = 'deny' in listed
       ? makeDeny('config', false, listed.deny, idExtra)
-      : await turn(input, id, validInputId !== undefined, listed.endpoints, keys, settings, deps, state)
+      : await turn(input, id, validInputId !== undefined, listed.endpoints, keys, settings, deps, state, listed.snapshotIgnore)
     return 'deny' in out ? { deny: redact(out.deny, keys) } : { result: redact(out.result, keys) }
   } catch (err) {
+    const fc = buildFilesChanged(state)
     return {
       deny: redact(
         JSON.stringify({
           kind: 'internal' satisfies ErrorKind,
           retryable: false,
           ...(state.saved || validInputId !== undefined ? { mutualist_id: id } : {}),
-          ...(state.filesChanged.size > 0
-            ? { files_changed: [...state.filesChanged.entries()].map(([path, change]) => ({ path, change })) }
-            : {}),
+          ...(fc.length > 0 ? { files_changed: fc, files_changed_scope: 'write_root' as const } : {}),
           ...(!state.filesChangedComplete ? { files_changed_complete: false } : {}),
           message: 'mutualist failed: ' + String(err) + formatSuffix(),
         }),
@@ -322,56 +357,79 @@ async function runVerifyCommand(
     const needsNewline = command.includes('\n') || command.includes('#')
     const end = needsNewline ? '\n)' : ')'
     const inner = normDir(cwd) === normDir(deps.sessionCwd)
-      ? '(' + (command.trimStart().startsWith('(') ? ' ' : '') + command + end
+      ? '( ' + command + end
       : '(cd ' + shellQuote(normDir(cwd)) + ' && ' + command + end
-    const markedCmd = `${inner}; printf '\\n__MUTUALIST_RC__=%d\\n' $?`
-    const pre = await snapshotWriteRoot(snapRoot, deps)
+    const wrapped = `_mf=$(mktemp 2>/dev/null); if [ -n "$_mf" ]; then ${inner} >"$_mf" 2>&1; _rc=$?; tail -c 6000 "$_mf" 2>/dev/null; rm -f "$_mf"; printf '\\n__MUTUALIST_RC__=%d\\n' "$_rc"; else ${inner}; printf '\\n__MUTUALIST_RC__=%d\\n' $?; fi`
+    const pre = await snapshotWriteRoot(snapRoot, deps, undefined, toolCtx.snapshotIgnore)
     const r = deps.execHostTool
-      ? await deps.execHostTool('Bash', { command: markedCmd }, { checkCommand: command, conversationId: id, cwd })
+      ? await deps.execHostTool('Bash', { command: wrapped }, { checkCommand: command, conversationId: id, cwd })
       : await (async () => {
-          const text = await deps.callHostTool!('Bash', { command: markedCmd })
+          const text = await deps.callHostTool!('Bash', { command: wrapped })
           const denied = /^error:\s*tool Bash (?:denied|requires permission)/i.test(text)
           return { text, ok: !text.startsWith('Error:') && !text.startsWith('error:'), ...(denied ? { denied: true } : {}) }
         })()
     if (r.denied) {
       return { command, exit_code: null, denied: true, output: truncateToolOutput(redact(r.text, keys), 8000) }
     }
-    const post = await snapshotWriteRoot(snapRoot, deps)
+    const post = await snapshotWriteRoot(snapRoot, deps, undefined, toolCtx.snapshotIgnore)
     recordSnapshotDiff(pre, post, toolCtx)
+    if (commandMayAccessOutsideWriteRoot(command, cwd, snapRoot)) {
+      toolCtx.filesChangedComplete = false
+    }
 
     const cleanRaw = redact(r.text, keys)
-    const rcRe = /(?:^|\r?\n)__MUTUALIST_RC__=(-?\d+)(?=\r?\n|$)/g
-    let lastMatch: RegExpExecArray | null = null
-    let m: RegExpExecArray | null
-    while ((m = rcRe.exec(cleanRaw)) !== null) lastMatch = m
-    let exitCode: number
-    let stripped = cleanRaw
-    if (lastMatch) {
-      const parsedRc = Number(lastMatch[1])
-      exitCode = Number.isFinite(parsedRc) ? parsedRc : -1
-      stripped = cleanRaw.slice(0, lastMatch.index) + cleanRaw.slice(lastMatch.index + lastMatch[0].length)
-    } else if (r.ok) {
-      exitCode = 0
-    } else {
-      const fallback = /exit code:\s*(-?\d+)/i.exec(cleanRaw)
-      const code = fallback ? Number(fallback[1]) : -1
-      exitCode = Number.isFinite(code) ? code : -1
+    const m = /\r?\n?__MUTUALIST_RC__=(-?\d+)\s*$/.exec(cleanRaw)
+    if (!m) {
+      return {
+        command,
+        exit_code: null,
+        error: 'verify exit code marker missing (output truncated or shell aborted)',
+        output: truncateToolOutput(cleanRaw, 8000),
+      }
     }
-    return { command, exit_code: exitCode, output: truncateToolOutput(stripped, 8000) }
+    const parsedRc = Number(m[1])
+    const exitCode = Number.isFinite(parsedRc) ? parsedRc : null
+    const stripped = cleanRaw.slice(0, m.index)
+    return {
+      command,
+      exit_code: exitCode,
+      ...(exitCode === null ? { error: 'verify exit code marker invalid' } : {}),
+      output: truncateToolOutput(stripped, 8000),
+    }
   }
-  const pre = await snapshotWriteRoot(snapRoot, deps)
+  const pre = await snapshotWriteRoot(snapRoot, deps, undefined, toolCtx.snapshotIgnore)
   try {
     const r = await deps.exec(command, { cwd, timeoutMs: SHELL_DEFAULT_TIMEOUT_S * 1000 })
-    const post = await snapshotWriteRoot(snapRoot, deps)
+    const post = await snapshotWriteRoot(snapRoot, deps, undefined, toolCtx.snapshotIgnore)
     recordSnapshotDiff(pre, post, toolCtx)
+    if (commandMayAccessOutsideWriteRoot(command, cwd, snapRoot)) {
+      toolCtx.filesChangedComplete = false
+    }
     const raw = `exit code: ${r.exitCode}\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`
     const combined = r.stderr ? raw : (r.stdout || raw)
     return { command, exit_code: r.exitCode, output: truncateToolOutput(redact(combined, keys), 8000) }
   } catch (err) {
-    const post = await snapshotWriteRoot(snapRoot, deps)
+    const post = await snapshotWriteRoot(snapRoot, deps, undefined, toolCtx.snapshotIgnore)
     recordSnapshotDiff(pre, post, toolCtx)
-    return { command, exit_code: -1, output: redact('error: ' + String(err), keys) }
+    if (commandMayAccessOutsideWriteRoot(command, cwd, snapRoot)) {
+      toolCtx.filesChangedComplete = false
+    }
+    const errText = redact(String(err), keys)
+    return { command, exit_code: null, error: errText, output: 'error: ' + errText }
   }
+}
+
+function formatVerifyTranscriptMessage(v: VerifyResult, keys: string[]): SystemMessage {
+  return redactMessage({
+    role: 'system',
+    content: '[verify] ' + JSON.stringify({
+      command: v.command,
+      exit_code: v.exit_code,
+      ...(v.denied !== undefined ? { denied: v.denied } : {}),
+      ...(v.error !== undefined ? { error: v.error } : {}),
+      output: v.output,
+    }),
+  }, keys)
 }
 
 async function turn(
@@ -383,6 +441,7 @@ async function turn(
   settings: Settings,
   deps: Deps,
   state: RunState,
+  fileSnapshotIgnore?: string[],
 ): Promise<ToolOutcome> {
   const now = deps.now ?? Date.now
   const callStartMs = now()
@@ -518,11 +577,22 @@ async function turn(
     transcriptMessages = [sysMsg, userMsg]
   }
 
-  // P3: Validate cwd exists and is a directory before first LLM / CLI runner request
+  // P3 + R5-13: Validate cwd exists and is a directory before first LLM / CLI runner request
   if (deps.statFile) {
     try {
       const st = await deps.statFile(history.cwd, { resolve: true })
-      if (st.kind !== 'dir') {
+      if (isRefusedStatSentinel(st)) {
+        if (deps.listDir) {
+          try {
+            await deps.listDir(history.cwd)
+            state.warnings.push(`cwd stat was refused by host permission rules (${history.cwd}); verified via directory listing`)
+          } catch {
+            return makeDeny('validation', false, `cwd stat was refused by host permission rules: ${history.cwd}`, idExtra)
+          }
+        } else {
+          return makeDeny('validation', false, `cwd stat was refused by host permission rules: ${history.cwd}`, idExtra)
+        }
+      } else if (st.kind !== 'dir') {
         return makeDeny('validation', false, `cwd is not a directory: ${history.cwd}`, idExtra)
       }
     } catch {
@@ -533,8 +603,7 @@ async function turn(
   const filesReadMap: Map<string, FileReadState> = normalizeFilesRead(history.files_read)
   const filesCreatedSet = new Set<string>(history.files_created ?? [])
   const createdMtimes = new Map<string, number>()
-  const filesChangedList = (): FileChange[] =>
-    [...state.filesChanged.entries()].map(([path, change]) => ({ path, change }))
+  const filesChangedList = (): FileChange[] => buildFilesChanged(state)
 
   let steps = 0
   const stats = { requests: 0, generationMs: 0 }
@@ -583,6 +652,14 @@ async function turn(
     const hasCompactionMeta = compactionInfo.step1_pruned_bytes !== undefined
       || compactionInfo.step2_handoff !== undefined
       || compactionInfo.error !== undefined
+    const warningsOut = state.warnings.slice()
+    if (
+      !input.cwd
+      && normDir(history.cwd) === normDir(deps.sessionCwd)
+      && (state.snapshotTaken || !state.filesChangedComplete)
+    ) {
+      warningsOut.push('cwd was not specified; defaulted to session directory for write_root and snapshots')
+    }
     const out: TurnMeta = {
       runner,
       model,
@@ -590,7 +667,9 @@ async function turn(
       mode: effectiveMode,
       ...(modeChanged ? { mode_changed: modeChanged } : {}),
       files_changed: filesChangedList(),
+      files_changed_scope: 'write_root',
       ...(!state.filesChangedComplete ? { files_changed_complete: false } : {}),
+      ...(warningsOut.length > 0 ? { warnings: warningsOut } : {}),
       steps,
       requests: stats.requests,
       usage,
@@ -603,6 +682,15 @@ async function turn(
     if (hasCompactionMeta) out.compaction = { ...compactionInfo }
     if (verifyResult) out.verify = verifyResult
     return out
+  }
+
+  const saveHistoryOnly = async () => {
+    history.files_read = serializeFilesRead(filesReadMap)
+    history.files_created = [...filesCreatedSet]
+    history.redacted_fp = keyFp
+    await saveHistory(deps, id, history, keys, { alreadyRedacted: true })
+    state.saved = true
+    deps.onConversationUpdate?.({ id, saved: true, filesChanged: filesChangedList(), filesChangedComplete: state.filesChangedComplete })
   }
 
   const save = async (
@@ -618,10 +706,7 @@ async function turn(
       }
       history.messages = stripCompletedReasoning(history.messages, false)
     }
-    history.files_read = serializeFilesRead(filesReadMap)
-    history.files_created = [...filesCreatedSet]
-    history.redacted_fp = keyFp
-    await saveHistory(deps, id, history, keys, { alreadyRedacted: true })
+    await saveHistoryOnly()
     await saveTranscript(
       deps,
       id,
@@ -629,8 +714,6 @@ async function turn(
       keys,
       { alreadyRedacted: true },
     )
-    state.saved = true
-    deps.onConversationUpdate?.({ id, saved: true, filesChanged: filesChangedList(), filesChangedComplete: state.filesChangedComplete })
   }
 
   const fail = (kind: ErrorKind, retryable: boolean, text: string, epName?: string): ToolOutcome => {
@@ -727,9 +810,13 @@ async function turn(
       const explicitLimit = ep.contextTokens ?? settings.contextTokens
       if (explicitLimit === -1) return false
       if (history.last_prompt_tokens === undefined) return false
-      const ctxLimit = explicitLimit !== undefined && explicitLimit > 0
+      let ctxLimit = explicitLimit !== undefined && explicitLimit > 0
         ? explicitLimit
-        : (getDiscoveredContextTokens(ep.baseUrl, model) ?? DEFAULT_CONTEXT_TOKENS)
+        : getDiscoveredContextTokens(ep.baseUrl, model)
+      if (ctxLimit === undefined && deps.discoverContextTokens) {
+        ctxLimit = await deps.discoverContextTokens({ ...ep, model })
+      }
+      ctxLimit ??= DEFAULT_CONTEXT_TOKENS
       const pct = ep.compactAtPct ?? settings.compactAtPct ?? DEFAULT_COMPACT_AT_PCT
       threshold = Math.floor(ctxLimit * (pct / 100))
       if (history.last_prompt_tokens < threshold) return false
@@ -749,9 +836,9 @@ async function turn(
       }
     }
 
-    // Step 2: Handoff-compact via local model using junkd:handoff structure
+    // Step 2: Handoff-compact via local model using junkd:handoff structure (preserving initial task prompt verbatim)
     const part = partitionForHandoff(history.messages)
-    if (part.oldMessages.length < 2) return step1.modified
+    if (part.oldMessages.length === 0 || (!force && part.oldMessages.length < 2)) return step1.modified
 
     const serializeTurns = (msgs: Message[]) =>
       msgs.map(m => {
@@ -797,6 +884,7 @@ async function turn(
     const handoffMsg = redactMessage({ role: 'user', content: '[Conversation handoff summary]\n' + summary }, keys)
     history.messages = [
       ...(part.systemMessage ? [part.systemMessage] : []),
+      ...(part.initialTaskMessage ? [part.initialTaskMessage] : []),
       handoffMsg,
       ...part.recentMessages,
     ]
@@ -808,6 +896,12 @@ async function turn(
     return true
   }
 
+  const snapshotIgnoreFor = (ep?: Endpoint): string[] => [
+    ...parseSnapshotIgnore(settings.snapshotIgnore),
+    ...(fileSnapshotIgnore ?? []),
+    ...(ep?.snapshotIgnore ?? []),
+  ]
+
   const toolCtx: ToolRunContext = {
     writeRoot,
     conversationId: id,
@@ -815,9 +909,20 @@ async function turn(
     filesCreated: filesCreatedSet,
     createdMtimes,
     filesChanged: state.filesChanged,
+    filesChangedMeta: state.filesChangedMeta,
     get filesChangedComplete() { return state.filesChangedComplete },
     set filesChangedComplete(v: boolean) { state.filesChangedComplete = v },
+    get snapshotTaken() { return state.snapshotTaken },
+    set snapshotTaken(v: boolean) { state.snapshotTaken = v },
     get hostTools() { return resolvedHostTools },
+    get snapshotIgnore() { return snapshotIgnoreFor(endpoint) },
+  }
+
+  const executeVerify = async (): Promise<VerifyResult | undefined> => {
+    if (input.verify === undefined) return undefined
+    const v = await runVerifyCommand(input.verify, history.cwd, effectiveMode, id, deps, keys, toolCtx)
+    transcriptMessages.push(formatVerifyTranscriptMessage(v, keys))
+    return v
   }
 
   const pinnedFailText = (epName: string, errText: string) =>
@@ -828,7 +933,7 @@ async function turn(
   if (endpoint && effectiveRunner(endpoint) !== 'builtin') {
     const runner = effectiveRunner(endpoint) as 'opencode' | 'pi'
     stats.requests++
-    const preSnap = await snapshotWriteRoot(writeRoot, deps)
+    const preSnap = await snapshotWriteRoot(writeRoot, deps, undefined, snapshotIgnoreFor(endpoint))
     const cli = await runCliRunner(
       runner,
       endpoint,
@@ -837,7 +942,8 @@ async function turn(
       keys,
     )
     if (!('error' in cli) || cli.spawned) {
-      const postSnap = await snapshotWriteRoot(writeRoot, deps)
+      state.filesChangedComplete = false
+      const postSnap = await snapshotWriteRoot(writeRoot, deps, undefined, snapshotIgnoreFor(endpoint))
       recordSnapshotDiff(preSnap, postSnap, toolCtx)
       deps.onConversationUpdate?.({ id, saved: state.saved, filesChanged: filesChangedList(), filesChangedComplete: state.filesChangedComplete })
     }
@@ -853,9 +959,7 @@ async function turn(
     transcriptMessages.push(assistantCliMsg)
     steps += cli.steps
     addUsage(cli.usage)
-    const verifyRes = input.verify !== undefined
-      ? await runVerifyCommand(input.verify, history.cwd, effectiveMode, id, deps, keys, toolCtx)
-      : undefined
+    const verifyRes = await executeVerify()
     await save('done')
     return done({
       status: 'done',
@@ -940,7 +1044,7 @@ async function turn(
         const model = input.model ?? e.model
         if (epRunner !== 'builtin') {
           stats.requests++
-          const preSnap = await snapshotWriteRoot(writeRoot, deps)
+          const preSnap = await snapshotWriteRoot(writeRoot, deps, undefined, snapshotIgnoreFor(e))
           const cli = await runCliRunner(
             epRunner,
             e,
@@ -949,11 +1053,13 @@ async function turn(
             keys,
           )
           if (!('error' in cli) || cli.spawned) {
-            const postSnap = await snapshotWriteRoot(writeRoot, deps)
+            state.filesChangedComplete = false
+            const postSnap = await snapshotWriteRoot(writeRoot, deps, undefined, snapshotIgnoreFor(e))
             recordSnapshotDiff(preSnap, postSnap, toolCtx)
             deps.onConversationUpdate?.({ id, saved: state.saved, filesChanged: filesChangedList(), filesChangedComplete: state.filesChangedComplete })
           }
           if (!('error' in cli)) {
+            endpoint = e
             stats.generationMs += cli.generationMs
             history.endpoint = e.name
             history.model = model
@@ -964,9 +1070,7 @@ async function turn(
             transcriptMessages.push(assistantCliMsg)
             steps += cli.steps
             addUsage(cli.usage)
-            const verifyRes = input.verify !== undefined
-              ? await runVerifyCommand(input.verify, history.cwd, effectiveMode, id, deps, keys, toolCtx)
-              : undefined
+            const verifyRes = await executeVerify()
             await save('done')
             return done({
               status: 'done',
@@ -1095,6 +1199,7 @@ async function turn(
       history.messages.push(retryPrompt)
       transcriptMessages.push(retryPrompt)
       if (!state.saved || n % 5 === 0) await save()
+      else await saveHistoryOnly()
       lengthToolRetried = true
       continue
     }
@@ -1133,9 +1238,7 @@ async function turn(
         })
       }
       history.messages.push(safeMsg)
-      const verifyRes = input.verify !== undefined
-        ? await runVerifyCommand(input.verify, history.cwd, effectiveMode, id, deps, keys, toolCtx)
-        : undefined
+      const verifyRes = await executeVerify()
       await save('done')
       return done({
         status: 'done',
@@ -1180,24 +1283,28 @@ async function turn(
       const clean = redact(content, keys)
       let activeToolText = clean
       if (clean.length > MAX_TOOL_OUTPUT_CHARS) {
-        const seq = (history.next_output_seq ?? 0) + 1
-        history.next_output_seq = seq
-        const spillPath = spilledOutputPath(deps.dataDir, id, seq)
-        const lines = clean === '' ? 0 : clean.split('\n').length
-        await deps.writeFile(spillPath, clean)
-        history.tool_output_refs ??= {}
-        history.tool_output_refs[call.id] = { path: spillPath, lines }
         if ((toolName === 'Read' || toolName === 'read_file') && readMeta && !readMeta.isSpill) {
           const head = Math.floor(MAX_TOOL_OUTPUT_CHARS / 2)
           const tail = MAX_TOOL_OUTPUT_CHARS - head
+          const hasGrep = usesHostTools && (resolvedHostTools === undefined || resolvedHostTools.includes('Grep'))
+          const grepHint = hasGrep ? ' or search with Grep' : ''
           const sourceInfo = readMeta.sourceLines !== undefined
             ? ` (${readMeta.sourceLines} lines in source file)`
             : readMeta.sourceSize !== undefined
               ? ` (${readMeta.sourceSize} bytes in source file)`
               : ''
-          const marker = `\n[output truncated: ${clean.length} characters, first ${head} and last ${tail} kept${sourceInfo}; full source file was NOT saved to spill — use Read with offset/limit on ${readMeta.filePath} or search with Grep]\n`
+          const marker = `\n[output truncated: ${clean.length} characters, first ${head} and last ${tail} kept${sourceInfo}; full source file was NOT saved to spill — use Read with offset/limit on ${readMeta.filePath}${grepHint}]\n`
           activeToolText = clean.slice(0, head) + marker + (tail > 0 ? clean.slice(clean.length - tail) : '')
+        } else if (readMeta?.isSpill) {
+          activeToolText = truncateToolOutput(clean, MAX_TOOL_OUTPUT_CHARS)
         } else {
+          const seq = (history.next_output_seq ?? 0) + 1
+          history.next_output_seq = seq
+          const spillPath = spilledOutputPath(deps.dataDir, id, seq)
+          const lines = clean === '' ? 0 : clean.split('\n').length
+          await deps.writeFile(spillPath, clean)
+          history.tool_output_refs ??= {}
+          history.tool_output_refs[call.id] = { path: spillPath, lines }
           activeToolText = truncateToolOutput(clean, MAX_TOOL_OUTPUT_CHARS, { path: spillPath, lines })
         }
       }
@@ -1214,9 +1321,11 @@ async function turn(
         ...meta('builtin', history.model, history.endpoint, endpoint),
       })
     }
-    // D14: save on first tool step (to establish conversation on disk) and every 5 steps, plus always at completion/error
+    // R5-10 / D14: save history.json after every tool step; checkpoint transcript on step 1, every 5th request, and completion/error/abort
     if (!state.saved || n % 5 === 0) {
       await save()
+    } else {
+      await saveHistoryOnly()
     }
   }
   await save('incomplete', 'max_steps')

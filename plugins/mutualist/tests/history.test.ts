@@ -554,3 +554,39 @@ test('AC7 + AC8 (P2-5 / D6): FileReadEntry + legacy files_read migration, reason
   expect((hCur.messages[5] as { content: string }).content).toBe(bigCurrent)
   expect(fake.files.has('/data/outputs/cur1/1.txt')).toBe(false)
 })
+
+test('AC6 (F11 / R5-3): partitionForHandoff ALWAYS preserves initial user task prompt verbatim in single-turn and multi-turn chains', () => {
+  // Single-turn long tool chain
+  const singleTurn: Message[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'INITIAL TASK PROMPT: fix bugs A and B' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'file A' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c2', type: 'function', function: { name: 'Read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c2', content: 'file B' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c3', type: 'function', function: { name: 'Edit', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c3', content: 'edited' },
+  ]
+  const p1 = partitionForHandoff(singleTurn)
+  expect(p1.systemMessage).toEqual({ role: 'system', content: 'sys' })
+  expect(p1.initialTaskMessage).toEqual({ role: 'user', content: 'INITIAL TASK PROMPT: fix bugs A and B' })
+  expect(p1.oldMessages).toHaveLength(4) // c1 assistant+tool, c2 assistant+tool (NEVER includes initialTaskMessage!)
+  expect(p1.oldMessages.some(m => m.content?.includes('INITIAL TASK PROMPT'))).toBe(false)
+  expect(p1.recentMessages).toHaveLength(2) // c3 assistant+tool
+  expect(p1.recentMessages[0]?.role).toBe('assistant')
+
+  // Second compaction after an earlier handoff summary still preserves initialTaskMessage
+  const secondRound: Message[] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'INITIAL TASK PROMPT: fix bugs A and B' },
+    { role: 'user', content: '[Conversation handoff summary]\nprior summary' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c4', type: 'function', function: { name: 'Read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c4', content: 'file C' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c5', type: 'function', function: { name: 'Bash', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c5', content: 'ok' },
+  ]
+  const p2 = partitionForHandoff(secondRound)
+  expect(p2.initialTaskMessage).toEqual({ role: 'user', content: 'INITIAL TASK PROMPT: fix bugs A and B' })
+  expect(p2.oldMessages.map(m => m.role)).toEqual(['user', 'assistant', 'tool'])
+  expect(p2.recentMessages).toHaveLength(2)
+})

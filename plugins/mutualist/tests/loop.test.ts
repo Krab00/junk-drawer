@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import { runAgent, SYSTEM_PROMPT } from '../core/loop'
-import type { Config, History, Message } from '../core/contract'
+import { clearDiscoveredContextTokens, setDiscoveredContextTokens } from '../core/endpoints'
+import type { Config, FsDirEntry, FsStat, History, Message } from '../core/contract'
 import { fakeDeps, reply, status, toolReply } from './fake-deps'
 
 const KEY = 'test-key-123'
@@ -530,8 +531,8 @@ test('AC2 (P0.2): read-before-write refuses unread existing files; files_changed
   const r1 = parse(await runAgent({ prompt: 'fix' }, CFG, f.deps))
   expect(r1.status).toBe('needs_input')
   expect(r1.files_changed).toEqual([
-    { path: '/work/existing.txt', change: 'modified' },
-    { path: '/work/brand_new.txt', change: 'created' },
+    { path: '/work/existing.txt', change: 'modified', source: 'tool' },
+    { path: '/work/brand_new.txt', change: 'created', source: 'tool' },
   ])
   expect(f.files.get('/work/existing.txt')).toBe('updated')
   expect(saved(f, r1.mutualist_id).files_read).toEqual([{ path: '/work/existing.txt', full: true }])
@@ -568,7 +569,7 @@ test('AC6 (P0.6): mode persists in History; continuation without mode keeps read
   const r3 = parse(await runAgent({ prompt: 'now write', mutualist_id: r1.mutualist_id, mode: 'write' }, CFG, f.deps))
   expect(r3.mode).toBe('write')
   expect(r3.mode_changed).toBe('read_only->write')
-  expect(r3.files_changed).toEqual([{ path: '/work/x.txt', change: 'created' }])
+  expect(r3.files_changed).toEqual([{ path: '/work/x.txt', change: 'created', source: 'tool' }])
   expect(f.files.get('/work/x.txt')).toBe('yes')
   expect(saved(f, r1.mutualist_id).mode).toBe('write')
   expect(body(f, 3).messages[0].content).not.toContain('Mode: read_only')
@@ -767,8 +768,9 @@ test('AC3 (P1.3): 85% threshold runs lossless Step 1 reduction and Handoff-compa
   expect(handoffReq.messages[0].content).toContain('## Objective')
   const t3Msgs = body(f2, 3).messages as Message[]
   expect(t3Msgs[0]!.role).toBe('system')
-  expect(t3Msgs[1]!.role).toBe('user')
-  expect(t3Msgs[1]!.content).toContain('# Handoff')
+  expect(t3Msgs[1]).toEqual({ role: 'user', content: 't1 ' + 'U'.repeat(200) })
+  expect(t3Msgs[2]!.role).toBe('user')
+  expect(t3Msgs[2]!.content).toContain('# Handoff')
   const savedHist = saved(f2, c1.mutualist_id)
   expect(savedHist.handoff_summary).toContain('# Handoff')
   const tx = JSON.parse(f2.files.get(`/data/conversations/${c1.mutualist_id}.transcript.json`)!) as { messages: Message[] }
@@ -1162,17 +1164,162 @@ test('AC8 (P2-6, P2-7, P3, N16, D14): 400 context overflow recovery, default 327
   expect(JSON.parse((dFileCwd as { deny: string }).deny)).toMatchObject({ kind: 'validation' })
   expect(fCwd.requests).toHaveLength(0)
 
-  // 5. D14: 7-step tool loop writes history/transcript at step 1, step 6, and done (not every step)
+  // 5. R5-10 / D14: 7-step tool loop writes history.json every tool step (+ done) and checkpoints transcript on step 1, step 6, and done
   const fD14 = mk()
   let histWrites = 0
+  let txWrites = 0
   const origWrite = fD14.deps.writeFile
   fD14.deps.writeFile = async (p, t) => {
-    if (p.endsWith('.json') && !p.endsWith('.transcript.json')) histWrites++
+    if (p.endsWith('.transcript.json')) txWrites++
+    else if (p.endsWith('.json')) histWrites++
     return origWrite(p, t)
   }
   for (let s = 0; s < 7; s++) fD14.replies.push(toolReply([['shell', { command: 'echo ' + s }]]))
   fD14.replies.push(reply({ content: 'all 7 done' }))
   const rD14 = parse(await runAgent({ prompt: '7 steps' }, CFG, fD14.deps))
   expect(rD14.steps).toBe(7)
-  expect(histWrites).toBe(3) // n=0 (step 1), n=5 (step 6), final done
+  expect(histWrites).toBe(8) // 7 tool steps + final done
+  expect(txWrites).toBe(3) // n=0 (step 1), n=5 (step 6), final done
+})
+
+test('AC1 + AC3 + AC6 (F1, F3, F6, F7, F8, F9, F11/R5-3, R5-7, R5-13): comprehensive loop fixes', async () => {
+  // 1. AC1: files_changed_scope, outside-write_root shell sets files_changed_complete: false, default cwd warning, unread_overwrite
+  const f1 = mk(() => ({ exitCode: 0, stdout: 'ok', stderr: '' }))
+  const mtimes = new Map<string, number>([['/work/unread.txt', 100], ['/work/read.txt', 100]])
+  f1.files.set('/work/unread.txt', 'old1')
+  f1.files.set('/work/read.txt', 'old2')
+  f1.deps.statFile = async (p): Promise<FsStat> => {
+    if (p === '/work') return { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/work' }
+    const txt = f1.files.get(p)
+    if (txt !== undefined) return { kind: 'file', size: txt.length, mtimeMs: mtimes.get(p) ?? 0, isLink: false, realPath: p }
+    throw new Error('ENOENT')
+  }
+  f1.deps.listDir = async (): Promise<FsDirEntry[]> =>
+    [...f1.files.keys()]
+      .filter(p => p.startsWith('/work/'))
+      .map(p => ({ name: p.slice('/work/'.length), kind: 'file' as const, size: f1.files.get(p)!.length, mtimeMs: mtimes.get(p) ?? 0, isLink: false }))
+  f1.deps.exec = async cmd => {
+    if (cmd.includes('echo mod')) {
+      f1.files.set('/work/unread.txt', 'new1')
+      mtimes.set('/work/unread.txt', 200)
+      f1.files.set('/work/read.txt', 'new2')
+      mtimes.set('/work/read.txt', 200)
+    }
+    return { exitCode: 0, stdout: 'ok', stderr: '' }
+  }
+  f1.replies.push(
+    toolReply([['read_file', { path: 'read.txt' }], ['shell', { command: 'echo mod && echo x > ../escape.txt' }]]),
+    reply({ content: 'done' }),
+  )
+  const r1 = parse(await runAgent({ prompt: 'modify' }, CFG, f1.deps))
+  expect(r1.files_changed_scope).toBe('write_root')
+  expect(r1.files_changed_complete).toBe(false)
+  expect(r1.warnings?.some((w: string) => w.includes('cwd was not specified'))).toBe(true)
+  expect(r1.files_changed).toEqual([
+    { path: '/work/unread.txt', change: 'modified', source: 'snapshot', unread_overwrite: true },
+    { path: '/work/read.txt', change: 'modified', source: 'snapshot' },
+  ])
+
+  // 2. AC3: verify missing marker returns exit_code: null + error (NEVER 0) and records [verify] in transcript
+  const f3 = mk()
+  f3.deps.execHostTool = async (name) => {
+    if (name === 'Bash') return { text: 'truncated output </persisted-output>', ok: true }
+    return { text: 'ok', ok: true }
+  }
+  f3.replies.push(reply({ content: 'finished' }))
+  const r3 = parse(await runAgent({ prompt: 'run verify', cwd: '/work', verify: 'seq 1 200000; exit 3' }, CFG, f3.deps))
+  expect(r3.verify).toMatchObject({
+    command: 'seq 1 200000; exit 3',
+    exit_code: null,
+  })
+  expect(r3.verify.error).toContain('marker missing')
+  const tx3 = JSON.parse(f3.files.get(`/data/conversations/${r3.mutualist_id}.transcript.json`)!) as { messages: Message[] }
+  expect(tx3.messages.some(m => m.role === 'system' && m.content?.includes('[verify]') && m.content.includes('seq 1 200000; exit 3'))).toBe(true)
+
+  // 3. F9 + R5-7: read_only prompt states direct text answers allowed; omits Grep when absent from hostTools
+  const f9 = mk()
+  f9.deps.execHostTool = async () => ({ text: 'ok', ok: true })
+  f9.deps.hostTools = ['Read']
+  f9.replies.push(reply({ content: '51' }))
+  await runAgent({ prompt: 'What is 17 * 3?', mode: 'read_only' }, CFG, f9.deps)
+  const sys9 = body(f9, 0).messages[0].content as string
+  expect(sys9).toContain('Direct text answers are always allowed in read_only mode')
+  expect(sys9).not.toContain('Grep')
+
+  // 4. F11 (R5-3): Agent path discovers /models contextTokens once via deps.discoverContextTokens, avoiding premature compaction
+  clearDiscoveredContextTokens()
+  const f11 = mk()
+  let discoveredCalls = 0
+  f11.deps.discoverContextTokens = async ep => {
+    discoveredCalls++
+    setDiscoveredContextTokens(ep.baseUrl, ep.model, 262144)
+    return 262144
+  }
+  f11.replies.push(
+    toolReply([['shell', { command: 'echo step1' }]]),
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'c2', type: 'function', function: { name: 'shell', arguments: '{"command":"echo step2"}' } }] } }],
+        usage: { prompt_tokens: 29_000, completion_tokens: 5, total_tokens: 29_005 },
+      }),
+    },
+    reply({ content: 'no premature compact' }),
+  )
+  const r11 = parse(await runAgent({ prompt: 'big model task', cwd: '/work' }, CFG, f11.deps))
+  expect(r11.compacted).toBeUndefined()
+  expect(discoveredCalls).toBe(1) // NOT called again on step 3 (cached)
+
+  // Single-turn long tool-chain Step 2 handoff preserves initial user task prompt verbatim
+  const f11Single = mk()
+  const compactCfg: Config = { ...CFG, contextTokens: 1000, compactAtPct: 85 }
+  f11Single.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 's1', type: 'function', function: { name: 'shell', arguments: '{"command":"echo 1"}' } }] } }],
+        usage: { prompt_tokens: 500, completion_tokens: 5, total_tokens: 505 },
+      }),
+    },
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({
+        choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 's2', type: 'function', function: { name: 'shell', arguments: '{"command":"echo 2"}' } }] } }],
+        usage: { prompt_tokens: 900, completion_tokens: 5, total_tokens: 905 },
+      }),
+    },
+    reply({ content: '# Handoff\n## Objective\nKeep going\n## Current state\nOK\n## Completed work\ns1\n## Files changed\nNone\n## Decisions & gotchas\nNone\n## Next actions\nFinish' }),
+    reply({ content: 'done single turn' }),
+  )
+  const rSingle = parse(await runAgent({ prompt: 'VERBATIM INITIAL TASK', cwd: '/work' }, compactCfg, f11Single.deps))
+  expect(rSingle.compacted).toBe(true)
+  const postCompactMsgs = body(f11Single, 3).messages as Message[]
+  expect(postCompactMsgs[1]).toEqual({ role: 'user', content: 'VERBATIM INITIAL TASK' })
+  expect(postCompactMsgs[2]!.content).toContain('# Handoff')
+  clearDiscoveredContextTokens()
+
+  // 5. R5-13: refused-stat sentinel on cwd falls back to listDir with warning, or fails with clear message if listDir also fails
+  const f13Ok = mk()
+  f13Ok.deps.statFile = async () => ({ kind: 'other', size: 0, mtimeMs: 0, isLink: true })
+  f13Ok.deps.listDir = async () => []
+  f13Ok.replies.push(reply({ content: 'cwd allowed via listDir' }))
+  const r13Ok = parse(await runAgent({ prompt: 'hi', cwd: '/other-worktree' }, CFG, f13Ok.deps))
+  expect(r13Ok.status).toBe('done')
+  expect(r13Ok.warnings?.some((w: string) => w.includes('stat was refused'))).toBe(true)
+
+  const f13Fail = mk()
+  f13Fail.deps.statFile = async () => ({ kind: 'other', size: 0, mtimeMs: 0, isLink: true })
+  f13Fail.deps.listDir = async () => { throw new Error('EACCES') }
+  const r13Fail = await runAgent({ prompt: 'hi', cwd: '/other-worktree' }, CFG, f13Fail.deps)
+  expect('deny' in r13Fail).toBe(true)
+  const err13 = JSON.parse((r13Fail as { deny: string }).deny) as { kind: string; message: string }
+  expect(err13.kind).toBe('validation')
+  expect(err13.message).toContain('cwd stat was refused by host permission rules')
+  expect(err13.message).not.toContain('not a directory')
 })

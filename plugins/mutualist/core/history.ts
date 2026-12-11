@@ -298,42 +298,69 @@ export async function applyStep1ContextReduction(
   return { removedBytes, modified }
 }
 
-// Partition active messages into [system], oldMessages (to summarize into Handoff), and recentMessages (to retain verbatim).
-// Never breaks an assistant(tool_calls) + tool response group.
+// Partition active messages into [system], [initialTask], oldMessages (to summarize into Handoff), and recentMessages (to retain verbatim).
+// Always preserves the first user task prompt (initialTaskMessage) verbatim and never breaks an assistant(tool_calls) + tool response group.
 export function partitionForHandoff(messages: Message[]): {
   systemMessage?: Message
+  initialTaskMessage?: Message
   oldMessages: Message[]
   recentMessages: Message[]
 } {
-  if (messages.length <= 3) return { systemMessage: messages[0], oldMessages: [], recentMessages: messages.slice(1) }
   const systemMessage = messages[0]?.role === 'system' ? messages[0] : undefined
   const bodyStart = systemMessage ? 1 : 0
+  let firstUserIdx = -1
+  for (let i = bodyStart; i < messages.length; i++) {
+    if (messages[i]?.role === 'user') {
+      firstUserIdx = i
+      break
+    }
+  }
+  const initialTaskMessage = firstUserIdx !== -1 ? messages[firstUserIdx] : undefined
+  const summarizeStart = firstUserIdx !== -1 ? firstUserIdx + 1 : bodyStart
 
-  // Prefer keeping from the latest user turn (or latest clean turn boundary so at least 2 messages go to oldMessages).
-  let splitIdx = messages.length - 1
-  for (let i = messages.length - 1; i >= bodyStart; i--) {
+  if (messages.length - summarizeStart < 2) {
+    return {
+      systemMessage,
+      initialTaskMessage,
+      oldMessages: [],
+      recentMessages: messages.slice(summarizeStart),
+    }
+  }
+
+  // Prefer keeping from the latest user turn after the initial task prompt.
+  let splitIdx = -1
+  for (let i = messages.length - 1; i >= summarizeStart; i--) {
     if (messages[i]?.role === 'user') {
       splitIdx = i
       break
     }
   }
-  // If splitIdx leaves fewer than 2 old messages (e.g. a very long single-turn tool chain), keep only the last assistant+tool step.
-  if (splitIdx - bodyStart < 2) {
-    splitIdx = Math.max(bodyStart + 2, messages.length - 2)
-    while (splitIdx > bodyStart && messages[splitIdx]?.role === 'tool') {
+  // Single-turn long tool chain (or only prior handoff summary at summarizeStart): keep the latest assistant+tool step verbatim.
+  if (splitIdx <= summarizeStart) {
+    const lastRole = messages.at(-1)?.role
+    splitIdx = lastRole === 'tool'
+      ? Math.max(summarizeStart, messages.length - 2)
+      : Math.max(summarizeStart, messages.length - 1)
+    while (splitIdx > summarizeStart && messages[splitIdx]?.role === 'tool') {
       splitIdx--
     }
   }
-  // Never start recentMessages on a tool message or in the middle of an assistant(tool_calls) group
+  // Never start recentMessages on a tool message or in the middle of an assistant(tool_calls) group.
   while (splitIdx < messages.length && messages[splitIdx]?.role === 'tool') {
     splitIdx++
   }
-  if (splitIdx - bodyStart < 2) {
-    return { systemMessage, oldMessages: [], recentMessages: messages.slice(bodyStart) }
+  if (splitIdx <= summarizeStart) {
+    return {
+      systemMessage,
+      initialTaskMessage,
+      oldMessages: [],
+      recentMessages: messages.slice(summarizeStart),
+    }
   }
   return {
     systemMessage,
-    oldMessages: messages.slice(bodyStart, splitIdx),
+    initialTaskMessage,
+    oldMessages: messages.slice(summarizeStart, splitIdx),
     recentMessages: messages.slice(splitIdx),
   }
 }

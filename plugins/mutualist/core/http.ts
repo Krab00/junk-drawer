@@ -75,62 +75,30 @@ function parseUsage(v: unknown): Usage | undefined {
   return out
 }
 
-const OPEN_THINK = '<think>'
+const OPEN_THINK_LEADING_RE = /^\s*<think>/i
 const CLOSE_THINK = '</think>'
 
+// Strip a leading <think>...</think> (or unclosed leading <think>...) block only; leave any mid-text tags untouched.
 export function extractThinkTags(raw: string): { content: string; thinking: string } {
-  const lower = raw.toLowerCase()
-  if (!lower.includes(OPEN_THINK) && !lower.includes(CLOSE_THINK)) {
+  const m = OPEN_THINK_LEADING_RE.exec(raw)
+  if (!m) {
     return { content: raw, thinking: '' }
   }
-  const thinkingParts: string[] = []
-  const visibleParts: string[] = []
-  let pos = 0
-
-  while (pos < raw.length) {
-    const openIdx = lower.indexOf(OPEN_THINK, pos)
-    const closeIdx = lower.indexOf(CLOSE_THINK, pos)
-
-    if (pos === 0 && closeIdx !== -1 && (openIdx === -1 || closeIdx < openIdx)) {
-      const thought = raw.slice(0, closeIdx).trim()
-      if (thought) thinkingParts.push(thought)
-      pos = closeIdx + CLOSE_THINK.length
-      continue
-    }
-
-    if (openIdx === -1) {
-      visibleParts.push(raw.slice(pos))
-      break
-    }
-
-    if (openIdx > pos) {
-      visibleParts.push(raw.slice(pos, openIdx))
-    }
-
-    const afterOpen = openIdx + OPEN_THINK.length
-    const matchClose = lower.indexOf(CLOSE_THINK, afterOpen)
-    if (matchClose === -1) {
-      const thought = raw.slice(afterOpen).trim()
-      if (thought) thinkingParts.push(thought)
-      pos = raw.length
-      break
-    }
-
-    const thought = raw.slice(afterOpen, matchClose).trim()
-    if (thought) thinkingParts.push(thought)
-    pos = matchClose + CLOSE_THINK.length
+  const afterOpen = m[0].length
+  const closeIdx = raw.toLowerCase().indexOf(CLOSE_THINK, afterOpen)
+  if (closeIdx === -1) {
+    return { content: '', thinking: raw.slice(afterOpen).trim() }
   }
-
-  return {
-    content: visibleParts.join('').trim(),
-    thinking: thinkingParts.join('\n'),
-  }
+  const thinking = raw.slice(afterOpen, closeIdx).trim()
+  const rest = raw.slice(closeIdx + CLOSE_THINK.length).replace(/^(?:\r?\n)+/, '')
+  return { content: rest, thinking }
 }
 
 function parseJsonCompletion(
   text: string,
   servedBy: string | undefined,
   snippet: (t: string) => string,
+  stripThinkTags: boolean,
   generationMs?: number,
 ): AttemptOutcome {
   let parsed: unknown
@@ -147,20 +115,24 @@ function parseJsonCompletion(
   }
   const m = message as { content?: unknown; tool_calls?: unknown; reasoning_content?: unknown; reasoning?: unknown }
   const hasToolCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0
-  let visibleContent: string | null = null
-  let extractedThinking = ''
-  if (typeof m.content === 'string') {
-    const ext = extractThinkTags(m.content)
-    extractedThinking = ext.thinking
-    visibleContent = hasToolCalls && ext.content === '' ? null : ext.content
-  }
-  const out: AssistantMessage = { role: 'assistant', content: visibleContent }
-  if (hasToolCalls) out.tool_calls = m.tool_calls as ToolCall[]
   const rc = typeof m.reasoning_content === 'string' && m.reasoning_content !== ''
     ? m.reasoning_content
     : typeof m.reasoning === 'string' && m.reasoning !== ''
       ? m.reasoning
       : ''
+  let visibleContent: string | null = null
+  let extractedThinking = ''
+  if (typeof m.content === 'string') {
+    if (stripThinkTags && rc === '') {
+      const ext = extractThinkTags(m.content)
+      extractedThinking = ext.thinking
+      visibleContent = hasToolCalls && ext.content.trim() === '' ? null : ext.content
+    } else {
+      visibleContent = hasToolCalls && m.content === '' ? null : m.content
+    }
+  }
+  const out: AssistantMessage = { role: 'assistant', content: visibleContent }
+  if (hasToolCalls) out.tool_calls = m.tool_calls as ToolCall[]
   const combinedRc = [rc, extractedThinking].filter(Boolean).join('\n')
   if (combinedRc !== '') out.reasoning_content = combinedRc
 
@@ -177,6 +149,7 @@ async function fetchAttempt(
   init: FetchInit,
   deps: Deps,
   snippet: (t: string) => string,
+  stripThinkTags: boolean,
 ): Promise<AttemptOutcome> {
   const now = deps.now ?? Date.now
   const t0 = now()
@@ -188,7 +161,7 @@ async function fetchAttempt(
   }
   const genMs = Math.max(0, now() - t0)
   if (!res.ok) return { httpError: { status: res.status, headers: res.headers, bodyText: res.text } }
-  return parseJsonCompletion(res.text, servedByFromHeaders(res.headers), snippet, genMs)
+  return parseJsonCompletion(res.text, servedByFromHeaders(res.headers), snippet, stripThinkTags, genMs)
 }
 
 async function streamAttempt(
@@ -196,6 +169,7 @@ async function streamAttempt(
   init: FetchInit,
   deps: Deps,
   snippet: (t: string) => string,
+  stripThinkTags: boolean,
 ): Promise<AttemptOutcome> {
   const now = deps.now ?? Date.now
   const reqStartMs = now()
@@ -323,7 +297,7 @@ async function streamAttempt(
   const bodyText = rawAccum || res.text
   if (!res.ok) return { httpError: { status: res.status, headers: res.headers, bodyText } }
   if (streamError !== undefined) return { parseError: 'model stream error: ' + snippet(streamError), midStream: sawFirstByte }
-  if (!sawSseData) return parseJsonCompletion(bodyText, servedBy, snippet, generationMs)
+  if (!sawSseData) return parseJsonCompletion(bodyText, servedBy, snippet, stripThinkTags, generationMs)
   if (!sawValidEvent) return { parseError: 'model reply stream had no completion events: ' + snippet(bodyText), midStream: sawFirstByte }
   if (finishReason === undefined && !sawDone) {
     return { parseError: 'model reply stream closed without finish_reason or [DONE]', midStream: sawFirstByte }
@@ -333,9 +307,13 @@ async function streamAttempt(
   let msgContent: string | null = null
   let extractedThinking = ''
   if (hasContent) {
-    const ext = extractThinkTags(content)
-    extractedThinking = ext.thinking
-    msgContent = toolCalls.length > 0 && ext.content === '' ? null : ext.content
+    if (stripThinkTags && reasoningContent === '') {
+      const ext = extractThinkTags(content)
+      extractedThinking = ext.thinking
+      msgContent = toolCalls.length > 0 && ext.content.trim() === '' ? null : ext.content
+    } else {
+      msgContent = toolCalls.length > 0 && content === '' ? null : content
+    }
   }
   const out: AssistantMessage = { role: 'assistant', content: msgContent }
   if (toolCalls.length > 0) out.tool_calls = toolCalls
@@ -374,14 +352,15 @@ export async function requestCompletion(
   const payload = deps.fetchStream ? { ...body, stream: true, stream_options: { include_usage: true } } : body
   const init: FetchInit = { method: 'POST', headers, body: JSON.stringify(payload), timeoutMs: REQUEST_TIMEOUT_MS }
   const budget = opts.budget ?? { remainingMs: MAX_INLINE_RETRY_AFTER_S * 1000 }
+  const stripThinkTags = config.stripThinkTags !== false
   let networkRetried = false
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     if (deps.signal?.aborted) return { error: 'interrupted: the call was aborted before the model request' }
     if (opts.stats) opts.stats.requests++
     const outcome = deps.fetchStream
-      ? await streamAttempt(url, init, deps, snippet)
-      : await fetchAttempt(url, init, deps, snippet)
+      ? await streamAttempt(url, init, deps, snippet, stripThinkTags)
+      : await fetchAttempt(url, init, deps, snippet, stripThinkTags)
 
     if ('done' in outcome) {
       if (opts.stats && outcome.generationMs !== undefined) {

@@ -8,8 +8,8 @@ import type {
 import {
   effectiveRunner,
   endpointHost,
-  extractModelContextTokens,
   loadEndpoints,
+  parseModelsList,
   redact,
   setDiscoveredContextTokens,
 } from './endpoints'
@@ -34,42 +34,6 @@ const PROBE_TIMEOUT_MS = 5000
 const MAX_SAMPLE_MODELS = 10
 const SNIPPET_CHARS = 200
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
-
-function parseModelsList(text: string): { ids: string[]; contexts: Map<string, number> } {
-  const contexts = new Map<string, number>()
-  try {
-    const data = JSON.parse(text) as unknown
-    const rawList = Array.isArray(data)
-      ? data
-      : data && typeof data === 'object'
-        ? (Array.isArray((data as { data?: unknown }).data)
-          ? (data as { data: unknown[] }).data
-          : Array.isArray((data as { models?: unknown }).models)
-            ? (data as { models: unknown[] }).models
-            : [])
-        : []
-    const ids: string[] = []
-    for (const item of rawList) {
-      if (typeof item === 'string' && item !== '') ids.push(item)
-      else if (item && typeof item === 'object') {
-        const rec = item as Record<string, unknown>
-        const id = typeof rec.id === 'string' && rec.id !== ''
-          ? rec.id
-          : typeof rec.name === 'string' && rec.name !== ''
-            ? rec.name
-            : undefined
-        if (id) {
-          ids.push(id)
-          const ctx = extractModelContextTokens(rec)
-          if (ctx !== undefined) contexts.set(id, ctx)
-        }
-      }
-    }
-    return { ids, contexts }
-  } catch {
-    return { ids: [], contexts }
-  }
-}
 
 export async function runDoctor(
   input: DoctorInput,
@@ -166,11 +130,27 @@ export async function runDoctor(
           }
           const t0 = now()
           try {
-            const res = await deps.execArgv([bin, '--version'], { cwd: deps.sessionCwd, timeoutMs: 3000 })
+            const allowUnsandboxed = ep.allowUnsandboxedRunners ?? settings.allowUnsandboxedRunners
+            const res = await deps.execArgv([bin, '--version'], {
+              cwd: deps.sessionCwd,
+              timeoutMs: 3000,
+              ...(allowUnsandboxed !== undefined ? { allowUnsandboxed } : {}),
+              runner,
+              mode: 'read_only',
+              conversationId: 'doctor',
+            })
             entry.latency_ms = Math.max(0, now() - t0)
-            entry.reachable = !res.spawnError && res.exitCode === 0
-            if (!entry.reachable) {
-              entry.error = scrub((res.stderr || res.stdout || `exit code ${res.exitCode}`).trim()).slice(0, SNIPPET_CHARS)
+            if (res.permissionDenied) {
+              entry.reachable = false
+              entry.error = scrub('permission_denied: ' + (res.stderr || res.stdout || 'denied')).slice(0, SNIPPET_CHARS)
+            } else {
+              entry.reachable = !res.spawnError && res.exitCode === 0
+              if (entry.reachable) {
+                const ver = res.stdout.trim().split(/\r?\n/)[0]?.trim()
+                if (ver) entry.runner_version = scrub(ver).slice(0, 120)
+              } else {
+                entry.error = scrub((res.stderr || res.stdout || `exit code ${res.exitCode}`).trim()).slice(0, SNIPPET_CHARS)
+              }
             }
           } catch (err) {
             entry.latency_ms = Math.max(0, now() - t0)

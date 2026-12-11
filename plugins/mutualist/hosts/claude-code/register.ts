@@ -11,7 +11,19 @@ import type {
   Settings,
 } from '../../core/contract'
 import { runDoctor } from '../../core/doctor'
-import { buildToolDescription, isReasoningOffMode, loadEndpoints, redact, validateBaseUrl } from '../../core/endpoints'
+import {
+  buildToolDescription,
+  effectiveRunner,
+  getDiscoveredContextTokens,
+  hasAttemptedContextDiscovery,
+  loadEndpoints,
+  markContextDiscoveryAttempted,
+  parseModelsList,
+  parseSnapshotIgnore,
+  redact,
+  setDiscoveredContextTokens,
+  validateBaseUrl,
+} from '../../core/endpoints'
 import type { PluginContext } from '../../core/endpoints'
 import { pruneExpiredData } from '../../core/history'
 import { runAgent } from '../../core/loop'
@@ -22,6 +34,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const ALL_HOST_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash'] as const
 const DOCTOR_BASH_SAMPLE_CMD = "python3 -c 'print(1)'"
 const isSpawnErrMsg = (msg: string) => /\b(ENOENT|EACCES|EPERM|EISDIR|ENOEXEC|ENOTDIR|spawn)\b|cannot start|not found/i.test(msg)
+const isSandboxUnavailableErrMsg = (msg: string) => /sandbox.*(off|not available|unavailable|disabled)|the sandbox is off/i.test(msg)
 
 function decodeBase64Utf8(b64: string): string {
   const bin = atob(b64)
@@ -147,7 +160,8 @@ function createCheckRunnerPermission(
           reason: `error: runner ${runner} refused: command exceeds safe approval preview length (${cmdDisplay.length} > ${MAX_ASK_PREVIEW_CHARS} chars)`,
         }
       }
-      const question = `Allow mutualist ${runner} runner (${opts.mode}, allow once only): ${cmdDisplay}?`
+      const unsandboxedTag = opts.unsandboxed ? ' [UNSANDBOXED]' : ''
+      const question = `Allow mutualist ${runner} runner (${opts.mode}, allow once only)${unsandboxedTag}: ${cmdDisplay}?`
       let choice: string
       try {
         // N6: CLI runners NEVER cache conversation approval — Allow once or Deny only.
@@ -171,6 +185,70 @@ function createCheckRunnerPermission(
   }
 }
 
+function createExecArgv(
+  $: EngineInterface,
+  config: Settings,
+  knownKeys: readonly string[],
+): NonNullable<Deps['execArgv']> {
+  const checkPerm = createCheckRunnerPermission($, knownKeys)
+  return async (argv, opts) => {
+    try {
+      const r = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, sandbox: true })
+      return {
+        exitCode: r.exitCode,
+        stdout: r.stdout,
+        stderr: r.stderr,
+        stdoutTruncated: r.isStdoutTruncated,
+        stderrTruncated: r.isStderrTruncated,
+      }
+    } catch (err) {
+      const msg = message(err)
+      if (!isSandboxUnavailableErrMsg(msg)) {
+        return { exitCode: -1, stdout: '', stderr: msg, spawnError: isSpawnErrMsg(msg) }
+      }
+      const allowUnsandboxed = opts.allowUnsandboxed ?? config.allowUnsandboxedRunners ?? false
+      if (!allowUnsandboxed) {
+        return {
+          exitCode: -1,
+          stdout: '',
+          stderr: `sandbox_unavailable: ${msg} (enable session sandbox or set allow_unsandboxed_runners: true)`,
+          spawnError: true,
+          sandboxUnavailable: true,
+        }
+      }
+      const runner = opts.runner ?? (argv[0]?.includes('pi') ? 'pi' : 'opencode')
+      const perm = await checkPerm(runner, argv, {
+        cwd: opts.cwd,
+        mode: opts.mode ?? 'read_only',
+        conversationId: opts.conversationId ?? '',
+        unsandboxed: true,
+      })
+      if (!perm.allowed) {
+        return {
+          exitCode: -1,
+          stdout: '',
+          stderr: perm.reason,
+          spawnError: true,
+          permissionDenied: true,
+        }
+      }
+      try {
+        const r2 = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs })
+        return {
+          exitCode: r2.exitCode,
+          stdout: r2.stdout,
+          stderr: r2.stderr,
+          stdoutTruncated: r2.isStdoutTruncated,
+          stderrTruncated: r2.isStderrTruncated,
+        }
+      } catch (err2) {
+        const msg2 = message(err2)
+        return { exitCode: -1, stdout: '', stderr: msg2, spawnError: isSpawnErrMsg(msg2) }
+      }
+    }
+  }
+}
+
 export const register: Register = (on, options) => {
   const str = (v: unknown) => (v ? String(v) : '')
   const numOpt = (v: unknown): number | undefined => {
@@ -189,14 +267,34 @@ export const register: Register = (on, options) => {
     }
     return undefined
   }
+  const rawOpts = options as Record<string, unknown>
   const runnerOpt = str(options.runner)
   const ctxTok = numOpt(options.context_tokens)
   const pctOpt = numOpt(options.compact_at_pct)
   const retOpt = numOpt(options.retention_days)
   const retentionDays = retOpt !== undefined && retOpt >= 0 ? retOpt : DEFAULT_RETENTION_DAYS
-  const sendKwargsOpt = boolOpt((options as Record<string, unknown>).send_chat_template_kwargs)
-  const offModeRaw = str((options as Record<string, unknown>).reasoning_off_mode)
-  const reasoningOffMode: ReasoningOffMode | undefined = isReasoningOffMode(offModeRaw) ? offModeRaw : undefined
+  const parseBoolSetting = (val: unknown): boolean | undefined => {
+    if (val === undefined) return undefined
+    const parsed = boolOpt(val)
+    return parsed !== undefined ? parsed : (val as boolean)
+  }
+  const sendKwargsOpt = parseBoolSetting(rawOpts.send_chat_template_kwargs)
+  const allowUnsandboxedOpt = parseBoolSetting(rawOpts.allow_unsandboxed_runners)
+  const stripThinkOpt = parseBoolSetting(rawOpts.strip_think_tags)
+  const offModeRaw = rawOpts.reasoning_off_mode
+  const reasoningOffMode = typeof offModeRaw === 'string'
+    ? (offModeRaw === '' ? undefined : offModeRaw as ReasoningOffMode)
+    : (offModeRaw !== undefined ? (offModeRaw as ReasoningOffMode) : undefined)
+  const snapIgnoreRaw = rawOpts.snapshot_ignore
+  const snapshotIgnoreOpt = typeof snapIgnoreRaw === 'string'
+    ? (snapIgnoreRaw.trim() === '' ? undefined : snapIgnoreRaw)
+    : (snapIgnoreRaw !== undefined ? (snapIgnoreRaw as string | string[]) : undefined)
+  const contextTokensOpt = options.context_tokens !== undefined && options.context_tokens !== ''
+    ? (ctxTok === 0 ? undefined : (ctxTok !== undefined ? ctxTok : (options.context_tokens as number)))
+    : undefined
+  const compactAtPctOpt = options.compact_at_pct !== undefined && options.compact_at_pct !== ''
+    ? (pctOpt !== undefined ? pctOpt : (options.compact_at_pct as number))
+    : undefined
   const config: Settings = {
     baseUrl: str(options.base_url),
     apiKey: str(options.api_key).trim(),
@@ -204,10 +302,13 @@ export const register: Register = (on, options) => {
     endpointsFile: str(options.endpoints_file),
     retentionDays,
     ...(runnerOpt ? { runner: runnerOpt as RunnerKind } : {}),
-    ...(ctxTok !== undefined && (ctxTok === -1 || ctxTok > 0) ? { contextTokens: ctxTok } : {}),
-    ...(pctOpt !== undefined && pctOpt > 0 && pctOpt <= 100 ? { compactAtPct: pctOpt } : {}),
+    ...(contextTokensOpt !== undefined ? { contextTokens: contextTokensOpt } : {}),
+    ...(compactAtPctOpt !== undefined ? { compactAtPct: compactAtPctOpt } : {}),
     ...(sendKwargsOpt !== undefined ? { sendChatTemplateKwargs: sendKwargsOpt } : {}),
     ...(reasoningOffMode !== undefined ? { reasoningOffMode } : {}),
+    ...(allowUnsandboxedOpt !== undefined ? { allowUnsandboxedRunners: allowUnsandboxedOpt } : {}),
+    ...(stripThinkOpt !== undefined ? { stripThinkTags: stripThinkOpt } : {}),
+    ...(snapshotIgnoreOpt !== undefined ? { snapshotIgnore: snapshotIgnoreOpt } : {}),
   }
 
   // Per-conversation in-memory approvals for 'ask' verdicts; never persisted or shared across conversations.
@@ -314,15 +415,7 @@ export const register: Register = (on, options) => {
       readFile: p => $.fs.read(p),
       writeFile: (p, t) => $.fs.write(p, t),
       exec: async () => ({ exitCode: 1, stdout: '', stderr: 'disabled' }),
-      execArgv: async (argv, opts) => {
-        try {
-          const r = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, sandbox: true })
-          return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr }
-        } catch (err) {
-          const msg = message(err)
-          return { exitCode: -1, stdout: '', stderr: msg, spawnError: isSpawnErrMsg(msg) }
-        }
-      },
+      execArgv: createExecArgv($, config, doctorKnownKeys),
       checkRunnerPermission: createCheckRunnerPermission($, doctorKnownKeys),
       newId: () => crypto.randomUUID(),
       dataDir,
@@ -487,9 +580,17 @@ export const register: Register = (on, options) => {
             }
           }
           const convId = opts?.conversationId ?? activeId
-          const targetRaw = name === 'Bash'
-            ? String(checkInput.command ?? '')
-            : String(resolved.file_path ?? resolved.path ?? toolCwd)
+          let targetRaw: string
+          if (name === 'Bash') {
+            targetRaw = String(checkInput.command ?? '')
+          } else if (name === 'Grep' || name === 'Glob') {
+            const searchPath = String(resolved.path ?? toolCwd)
+            const pat = String(resolved.pattern ?? '')
+            const glob = typeof resolved.glob === 'string' && resolved.glob !== '' ? resolved.glob : ''
+            targetRaw = `${searchPath} pattern=${pat}${glob ? ' glob=' + glob : ''}`
+          } else {
+            targetRaw = String(resolved.file_path ?? resolved.path ?? toolCwd)
+          }
           const safeTarget = redact(targetRaw, knownKeys)
           if (safeTarget.length > MAX_ASK_PREVIEW_CHARS) {
             return {
@@ -582,28 +683,40 @@ export const register: Register = (on, options) => {
         realPath,
         listDir: path => $.fs.list(path),
         removeFile: path => $.fs.remove(path),
+        snapshotIgnore: parseSnapshotIgnore(config.snapshotIgnore),
         exec: async () => {
           throw new Error('portable bash -c fallback is disabled on Claude Code')
         },
-        execArgv: async (argv, opts) => {
-          try {
-            const r = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, sandbox: true })
-            return {
-              exitCode: r.exitCode,
-              stdout: r.stdout,
-              stderr: r.stderr,
-              stdoutTruncated: r.isStdoutTruncated,
-              stderrTruncated: r.isStderrTruncated,
-            }
-          } catch (err) {
-            const msg = message(err)
-            return { exitCode: -1, stdout: '', stderr: msg, spawnError: isSpawnErrMsg(msg) }
-          }
-        },
+        execArgv: createExecArgv($, config, knownKeys),
         probeHostTools: tools => probeAvailableHostTools($, tools, effectiveCwd),
         execHostTool,
         callHostTool: async (name, input) => (await execHostTool(name, input)).text,
         checkRunnerPermission,
+        discoverContextTokens: async ep => {
+          if (effectiveRunner(ep) !== 'builtin' || !ep.baseUrl) return undefined
+          if (hasAttemptedContextDiscovery(ep.baseUrl, ep.model)) {
+            return getDiscoveredContextTokens(ep.baseUrl, ep.model)
+          }
+          markContextDiscoveryAttempted(ep.baseUrl, ep.model)
+          try {
+            const base = ep.baseUrl.replace(/\/+$/, '')
+            const headers: Record<string, string> = {}
+            if (ep.apiKey) headers.authorization = 'Bearer ' + ep.apiKey
+            const r = await $.http.fetch(base + '/models', {
+              method: 'GET',
+              headers,
+              timeoutMs: 2000,
+            })
+            if (!r.ok) return undefined
+            const { contexts } = parseModelsList(r.text)
+            for (const [mId, ctxTok] of contexts) {
+              setDiscoveredContextTokens(ep.baseUrl, mId, ctxTok)
+            }
+            return getDiscoveredContextTokens(ep.baseUrl, ep.model)
+          } catch {
+            return undefined
+          }
+        },
         envContext,
         onConversationUpdate: info => {
           if (!tuKey) return

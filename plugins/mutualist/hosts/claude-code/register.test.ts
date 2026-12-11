@@ -190,13 +190,63 @@ test('AC6 (P2.2 / P2.4 / N12 / N18): Doctor reports plugin_id, version (unknown 
   expect(doc.permission_sample.Edit).toEqual({ decision: 'allow', sample: '/work/.mutualist-probe' })
   expect(doc.permission_sample.Bash).toEqual({ decision: 'ask', reason: 'confirm shell', sample: "python3 -c 'print(1)'" })
 
-  // When manifest exists in plugin_root, Doctor reads 0.3.0 instead of 'unknown' fallback
+  // When manifest exists in plugin_root, Doctor reads 0.4.0 instead of 'unknown' fallback
   if (doc.plugin_root) {
-    w.files.set(String(doc.plugin_root).replace(/\/+$/, '') + '/.claude-plugin/plugin.json', JSON.stringify({ version: '0.3.0' }))
+    w.files.set(String(doc.plugin_root).replace(/\/+$/, '') + '/.claude-plugin/plugin.json', JSON.stringify({ version: '0.4.0' }))
     w.replies.push({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL }] }) })
     const doc2 = JSON.parse((await runDoctorTool($)).result!)
-    expect(doc2.version).toBe('0.3.0')
+    expect(doc2.version).toBe('0.4.0')
   }
+})
+
+test('AC6: invalid reasoning_off_mode in plugin options fails closed with config deny instead of silently dropping', {
+  options: { base_url: BASE, model: MODEL, reasoning_off_mode: 'bogus_mode' },
+}, async ($, on) => {
+  const w = world(on)
+  await start($)
+  const r = await run($, { prompt: 'hi' })
+  expect(r.deny).toBeDefined()
+  const err = JSON.parse(r.deny!) as { kind: string; message: string }
+  expect(err.kind).toBe('config')
+  expect(err.message).toContain('reasoning_off_mode')
+  expect(w.sent).toHaveLength(0)
+})
+
+test('AC2 (F2 / R5-1): Doctor handles sandbox_unavailable vs allow_unsandboxed_runners with [UNSANDBOXED] permission gate', {
+  options: { endpoints_file: '/home/u/doc-sb.json' },
+}, async ($, on) => {
+  const w = world(on)
+  w.files.set('/home/u/doc-sb.json', JSON.stringify({
+    endpoints: [
+      { name: 'oc_strict', runner: 'opencode', model: 'm1' },
+      { name: 'oc_optin', runner: 'opencode', model: 'm2', allow_unsandboxed_runners: true },
+    ],
+  }))
+  w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'ask', reason: 'confirm cli' } : { decision: 'allow' })
+  w.exec = () => new Error('the sandbox is off or not available in this session')
+  // Initial checkRunnerPermission allowed via askUser, then unsandboxed fallback also requires [UNSANDBOXED]
+  let calls = 0
+  w.askUser = () => {
+    calls++
+    return 'Allow once'
+  }
+  await start($)
+
+  // Make sandbox: true throw, and unsandboxed (no sandbox option) succeed
+  let runIdx = 0
+  const origExec = w.exec
+  w.exec = () => {
+    runIdx++
+    if (runIdx <= 2) return origExec(['opencode'])
+    return { exitCode: 0, stdout: 'opencode 1.18.15\n', stderr: '' }
+  }
+  const doc = JSON.parse((await runDoctorTool($)).result!)
+  expect(doc.endpoints[0]).toMatchObject({ name: 'oc_strict', reachable: false })
+  expect(doc.endpoints[0].error).toContain('sandbox_unavailable')
+  expect(doc.endpoints[1]).toMatchObject({ name: 'oc_optin', reachable: true, runner_version: 'opencode 1.18.15' })
+  expect(w.runs.some(r => r.sandbox === undefined)).toBe(true)
+  expect(w.askCalls.some(a => a.question.includes('[UNSANDBOXED]'))).toBe(true)
+  expect(calls).toBeGreaterThanOrEqual(2)
 })
 
 test('AC6 (N12): Doctor gates runner --version spawns via P0.3 permission check and uses sandbox: true when allowed', {

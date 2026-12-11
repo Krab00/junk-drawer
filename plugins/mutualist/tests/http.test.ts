@@ -368,19 +368,31 @@ test('AC2 (D9): mid-stream throw after first byte does NOT retry; pre-first-byte
   expect('message' in r2 && r2.message.content).toBe('recovered')
 })
 
-test('AC4 (P1-4): strips <think>...</think>, leading ...</think>, and unclosed <think>... into reasoning_content in JSON and streaming', async () => {
+test('AC5 (F5): strips ONLY leading <think>...</think> or unclosed leading <think> when stripThinkTags!=false and no reasoning_content is present', async () => {
   expect(extractThinkTags('<think>step 1</think>\n\nWarsaw')).toEqual({ content: 'Warsaw', thinking: 'step 1' })
-  expect(extractThinkTags('implicit thought</think>\nAnswer')).toEqual({ content: 'Answer', thinking: 'implicit thought' })
+  expect(extractThinkTags('  <think>plan</think>\n42')).toEqual({ content: '42', thinking: 'plan' })
   expect(extractThinkTags('<think>cut off before close')).toEqual({ content: '', thinking: 'cut off before close' })
-  expect(extractThinkTags('Prefix <think>cut off')).toEqual({ content: 'Prefix', thinking: 'cut off' })
   expect(extractThinkTags('plain answer')).toEqual({ content: 'plain answer', thinking: '' })
+
+  // Exact F5 cases: standalone </think> or mid-sentence <think> MUST remain 100% intact
+  const f5Strings = [
+    'The closing tag </think> ends a reasoning block.',
+    'Use <think> to open a reasoning block in the template.',
+    'Wrap text as <think>hidden</think> and then print VISIBLE.',
+  ]
+  for (const s of f5Strings) {
+    expect(extractThinkTags(s)).toEqual({ content: s, thinking: '' })
+  }
 
   // Non-streaming JSON completion
   const f = fakeDeps()
   f.replies.push(
     reply({ content: '<think>secret thought</think>\nFinal answer' }),
-    reply({ content: 'lead thought</think>Clean answer', reasoning_content: 'pre' }),
+    reply({ content: '<think>kept when reasoning_content present</think>\nClean answer', reasoning_content: 'pre' }),
     reply({ content: '<think>only thinking</think>' }),
+    reply({ content: f5Strings[0]! }),
+    reply({ content: f5Strings[1]! }),
+    reply({ content: f5Strings[2]! }),
   )
   const r1 = await requestCompletion(CFG, BODY, f.deps)
   expect('message' in r1 && r1.message).toEqual({
@@ -391,14 +403,27 @@ test('AC4 (P1-4): strips <think>...</think>, leading ...</think>, and unclosed <
   const r2 = await requestCompletion(CFG, BODY, f.deps)
   expect('message' in r2 && r2.message).toEqual({
     role: 'assistant',
-    content: 'Clean answer',
-    reasoning_content: 'pre\nlead thought',
+    content: '<think>kept when reasoning_content present</think>\nClean answer',
+    reasoning_content: 'pre',
   })
   const r3 = await requestCompletion(CFG, BODY, f.deps)
   expect('message' in r3 && r3.message).toEqual({
     role: 'assistant',
     content: '',
     reasoning_content: 'only thinking',
+  })
+  for (const expected of f5Strings) {
+    const rx = await requestCompletion(CFG, BODY, f.deps)
+    expect('message' in rx && rx.message).toEqual({ role: 'assistant', content: expected })
+  }
+
+  // stripThinkTags: false disables extraction even for leading <think>
+  const fNoStrip = fakeDeps()
+  fNoStrip.replies.push(reply({ content: '<think>plan</think>\n42' }))
+  const rNoStrip = await requestCompletion({ ...CFG, stripThinkTags: false }, BODY, fNoStrip.deps)
+  expect('message' in rNoStrip && rNoStrip.message).toEqual({
+    role: 'assistant',
+    content: '<think>plan</think>\n42',
   })
 
   // Streaming SSE completion split across tag boundaries

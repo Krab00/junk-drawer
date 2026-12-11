@@ -18,6 +18,7 @@ export const MAX_DESCRIPTION_CHARS = 4096
 export const MAX_ASK_PREVIEW_CHARS = 4000
 export const DEFAULT_CONTEXT_TOKENS = 32_768
 export const DEFAULT_SNAPSHOT_MAX_ENTRIES = 5000
+export const DEFAULT_SNAPSHOT_IGNORES = ['.git', 'node_modules', '.remember'] as const
 export const DEFAULT_COMPACT_AT_PCT = 85
 export const DEFAULT_RETENTION_DAYS = 30
 
@@ -86,6 +87,9 @@ export interface Config {
   compactAtPct?: number
   sendChatTemplateKwargs?: boolean
   reasoningOffMode?: ReasoningOffMode
+  allowUnsandboxedRunners?: boolean
+  stripThinkTags?: boolean
+  snapshotIgnore?: string[]
 }
 
 export const DEFAULT_ENDPOINT = 'default' // the name of the /config endpoint
@@ -95,10 +99,11 @@ export interface Endpoint extends Config {
 }
 
 // What the host hands over: the /config endpoint (fields '' when unset) and the endpoints file path ('' or absent = none).
-// The file holds { "endpoints": [ { "name", "model", "base_url"?, "api_key"?, "runner"?, "command"?, "args"?, "context_tokens"?, "compact_at_pct"? } ] } and is read through Deps.readFile.
-export interface Settings extends Config {
+// The file holds { "endpoints": [ { "name", "model", "base_url"?, "api_key"?, "runner"?, "command"?, "args"?, "context_tokens"?, "compact_at_pct"?, "send_chat_template_kwargs"?, "reasoning_off_mode"?, "allow_unsandboxed_runners"?, "strip_think_tags"?, "snapshot_ignore"? } ] } and is read through Deps.readFile.
+export interface Settings extends Omit<Config, 'snapshotIgnore'> {
   endpointsFile?: string
   retentionDays?: number
+  snapshotIgnore?: string | string[]
 }
 
 export interface HttpResponse {
@@ -124,11 +129,15 @@ export interface ExecResult {
   stdoutTruncated?: boolean
   stderrTruncated?: boolean
   spawnError?: boolean
+  sandboxUnavailable?: boolean
+  permissionDenied?: boolean
 }
 
 export interface FileChange {
   path: string
   change: 'created' | 'modified' | 'deleted'
+  source?: 'tool' | 'snapshot'
+  unread_overwrite?: boolean
 }
 
 export interface FsDirEntry {
@@ -165,8 +174,19 @@ export interface Deps {
   listDir?: (path: string) => Promise<FsDirEntry[]>
   removeFile?: (path: string) => Promise<void>
   snapshotMaxEntries?: number
+  snapshotIgnore?: readonly string[]
   exec(command: string, opts: { cwd: string; timeoutMs: number }): Promise<ExecResult> // bash -c; rejects on timeout
-  execArgv?: (argv: string[], opts: { cwd: string; timeoutMs: number }) => Promise<ExecResult>
+  execArgv?: (
+    argv: string[],
+    opts: {
+      cwd: string
+      timeoutMs: number
+      allowUnsandboxed?: boolean
+      runner?: 'opencode' | 'pi'
+      mode?: AgentMode
+      conversationId?: string
+    },
+  ) => Promise<ExecResult>
   callHostTool?: (name: string, input: Record<string, unknown>) => Promise<string>
   execHostTool?: (
     name: string,
@@ -176,8 +196,9 @@ export interface Deps {
   checkRunnerPermission?: (
     runner: 'opencode' | 'pi',
     argv: string[],
-    opts: { cwd: string; mode: AgentMode; conversationId: string },
+    opts: { cwd: string; mode: AgentMode; conversationId: string; unsandboxed?: boolean },
   ) => Promise<{ allowed: true } | { allowed: false; reason: string }>
+  discoverContextTokens?: (ep: Endpoint) => Promise<number | undefined>
   probeHostTools?: (tools: readonly string[]) => Promise<readonly string[]>
   hostTools?: readonly string[]
   envContext?: EnvContext
@@ -285,6 +306,7 @@ export interface VerifyResult {
   command: string
   exit_code: number | null
   denied?: boolean
+  error?: string
   output: string
 }
 
@@ -318,6 +340,7 @@ export interface StructuredError {
   endpoint?: string
   mutualist_id?: string
   files_changed?: FileChange[]
+  files_changed_scope?: 'write_root'
   files_changed_complete?: boolean
 }
 
@@ -328,7 +351,9 @@ export interface TurnMeta {
   mode: AgentMode
   mode_changed?: string
   files_changed: FileChange[]
+  files_changed_scope: 'write_root'
   files_changed_complete?: boolean
+  warnings?: string[]
   steps: number
   requests: number
   usage: Usage
@@ -368,6 +393,7 @@ export interface DoctorEndpointReport {
   context_tokens?: number
   probe_ok?: boolean
   latency_ms?: number
+  runner_version?: string
   error?: string
 }
 

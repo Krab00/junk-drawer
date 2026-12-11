@@ -324,3 +324,61 @@ test('AC3 + AC5: loadEndpoints validates context_tokens / compact_at_pct; endpoi
   expect(keysFingerprint(['b', 'a', ''])).toBe(keysFingerprint(['a', 'b']))
   expect(keysFingerprint(['a'])).not.toBe(keysFingerprint(['b']))
 })
+
+test('AC2 + AC5 + AC1: loadEndpoints validates allow_unsandboxed_runners, strip_think_tags, and snapshot_ignore', async () => {
+  const f = fakeDeps()
+  f.files.set(FILE, JSON.stringify({
+    snapshot_ignore: 'dist, *.tmp',
+    endpoints: [
+      {
+        name: 'oc',
+        runner: 'opencode',
+        model: 'oc-m',
+        allow_unsandboxed_runners: true,
+        snapshot_ignore: ['build', 'coverage/**'],
+      },
+      {
+        name: 'oa',
+        runner: 'builtin',
+        base_url: 'https://b.example.invalid/v1',
+        model: 'm',
+        strip_think_tags: false,
+      },
+    ],
+  }))
+  const ok = await loadEndpoints({
+    ...CFG,
+    allowUnsandboxedRunners: false,
+    stripThinkTags: true,
+    snapshotIgnore: '.cache, *.log',
+    endpointsFile: FILE,
+  }, f.deps)
+  expect('endpoints' in ok).toBe(true)
+  if ('endpoints' in ok) {
+    expect(ok.snapshotIgnore).toEqual(['dist', '*.tmp'])
+    expect(ok.endpoints[0]!.allowUnsandboxedRunners).toBe(false)
+    expect(ok.endpoints[0]!.stripThinkTags).toBe(true)
+    expect(ok.endpoints[0]!.snapshotIgnore).toEqual(['.cache', '*.log'])
+    expect(ok.endpoints[1]!.allowUnsandboxedRunners).toBe(true)
+    expect(ok.endpoints[1]!.snapshotIgnore).toEqual(['build', 'coverage/**'])
+    expect(ok.endpoints[2]!.stripThinkTags).toBe(false)
+  }
+
+  for (const badSettings of [
+    { ...CFG, allowUnsandboxedRunners: 'yes' as never },
+    { ...CFG, stripThinkTags: 'no' as never },
+    { ...CFG, snapshotIgnore: 123 as never },
+  ]) {
+    expect('deny' in (await loadEndpoints(badSettings, f.deps))).toBe(true)
+  }
+
+  for (const badEntry of [
+    { endpoints: [{ name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', allow_unsandboxed_runners: 'true' }] },
+    { endpoints: [{ name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', strip_think_tags: 0 }] },
+    { endpoints: [{ name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', snapshot_ignore: 42 }] },
+    { snapshot_ignore: [1, 2], endpoints: [{ name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm' }] },
+  ]) {
+    f.files.set(FILE, JSON.stringify(badEntry))
+    expect('deny' in (await loadEndpoints({ ...NONE, endpointsFile: FILE }, f.deps))).toBe(true)
+  }
+})

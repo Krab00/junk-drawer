@@ -296,12 +296,23 @@ export async function runCliRunner(
   const t0 = now()
   let res
   try {
-    res = await deps.execArgv(argv, { cwd: opts.cwd, timeoutMs: REQUEST_TIMEOUT_MS })
+    res = await deps.execArgv(argv, {
+      cwd: opts.cwd,
+      timeoutMs: REQUEST_TIMEOUT_MS,
+      ...(ep.allowUnsandboxedRunners !== undefined ? { allowUnsandboxed: ep.allowUnsandboxedRunners } : {}),
+      runner,
+      mode: opts.mode,
+      ...(opts.conversationId !== undefined ? { conversationId: opts.conversationId } : {}),
+    })
   } catch (err) {
     const msg = message(err)
     return { error: scrub(`${runner} failed: ${msg}`).slice(0, SNIPPET_CHARS), spawned: !isPreSpawnErrorText(msg) }
   }
   const generationMs = Math.max(0, now() - t0)
+  if (res.permissionDenied) {
+    const detail = scrub((res.stderr || res.stdout || 'permission denied').trim()).slice(0, SNIPPET_CHARS)
+    return { error: detail, spawned: false, permissionDenied: true }
+  }
   if (res.spawnError) {
     const detail = scrub((res.stderr || res.stdout || 'spawn failed').trim()).slice(0, SNIPPET_CHARS)
     return { error: `${runner} failed to start: ${detail}`, spawned: false }

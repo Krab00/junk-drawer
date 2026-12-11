@@ -3,6 +3,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { ID_PATTERN, MAX_ASK_PREVIEW_CHARS, REQUEST_TIMEOUT_MS, SHELL_DEFAULT_TIMEOUT_S } from '../../core/contract'
+import { clearDiscoveredContextTokens } from '../../core/endpoints'
 import { reply, status, toolReply } from '../../tests/fake-deps'
 import { register } from './register'
 import { BASE, DATA, KEY, MODEL, OPTS, SESSION_CWD, TOOL, URL_, args, drain, run, start, world } from './test-world'
@@ -63,7 +64,8 @@ test('AC5: tool_calls run, one role:tool message per call id, then a final reply
   expect(o.requests).toBe(2)
   expect(ID_PATTERN.test(o.mutualist_id as string)).toBe(true)
   expect(o.endpoint_info).toEqual({ name: 'default', base_url_host: 'api.example.invalid', model: MODEL })
-  expect(Object.keys(o).sort()).toEqual(['endpoint', 'endpoint_info', 'files_changed', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
+  expect(Object.keys(o).sort()).toEqual(['endpoint', 'endpoint_info', 'files_changed', 'files_changed_scope', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
+  expect(o.files_changed_scope).toBe('write_root')
 })
 
 test('AC2: Write, Edit, Read, Grep, Glob, Bash delegate via $.tool.check + $.tool.call respecting cwd and read_only', OPTS, async ($, on) => {
@@ -675,8 +677,8 @@ test('AC2 (P0.2): read-before-write blocks blind overwrite of test_intervals.py 
   const r1 = done(await run($, { prompt: 'fix intervals.py' })) as Record<string, unknown>
   expect(r1.status).toBe('needs_input')
   expect(r1.files_changed).toEqual([
-    { path: SESSION_CWD + '/intervals.py', change: 'modified' },
-    { path: SESSION_CWD + '/notes.md', change: 'created' },
+    { path: SESSION_CWD + '/intervals.py', change: 'modified', source: 'tool' },
+    { path: SESSION_CWD + '/notes.md', change: 'created', source: 'tool' },
   ])
   expect(w.files.get(SESSION_CWD + '/test_intervals.py')).toBe('assert True\n')
   expect(w.files.get(SESSION_CWD + '/intervals.py')).toBe('def merge(): return [1]\n')
@@ -914,7 +916,7 @@ test('AC6 (P0.6): read_only -> needs_input -> continuation without mode keeps re
   expect(r3.status).toBe('done')
   expect(r3.mode).toBe('write')
   expect(r3.mode_changed).toBe('read_only->write')
-  expect(r3.files_changed).toEqual([{ path: SESSION_CWD + '/x.txt', change: 'created' }])
+  expect(r3.files_changed).toEqual([{ path: SESSION_CWD + '/x.txt', change: 'created', source: 'tool' }])
   expect(w.files.get(SESSION_CWD + '/x.txt')).toBe('ok')
 })
 
@@ -1021,13 +1023,15 @@ test('AC4 (D3/D4/D17/D18): CLI runner is gated by P0.3 (ask/deny), rejects trunc
   expect(w.sent).toHaveLength(1)
 })
 
-test('AC3 + AC19: spilled >30k output, untouched transcript.json, 85% Handoff-compact with key redaction across all files', {
+test('AC3 + AC19: spilled >30k Bash output, Read >30k does NOT spill, untouched transcript.json, 85% Handoff-compact with key redaction across all files', {
   options: { base_url: BASE, api_key: KEY, model: MODEL, context_tokens: 1000, compact_at_pct: 85 },
 }, async ($, on) => {
   const w = world(on)
-  w.files.set(SESSION_CWD + '/big.txt', 'H'.repeat(16000) + 'KEY=' + KEY + 'M'.repeat(5000) + 'T'.repeat(16000))
+  const bigOut = 'H'.repeat(16000) + 'KEY=' + KEY + 'M'.repeat(5000) + 'T'.repeat(16000)
+  w.files.set(SESSION_CWD + '/big.txt', bigOut)
+  w.exec = () => ({ exitCode: 0, stdout: bigOut, stderr: '' })
   w.replies.push(
-    toolReply([['Read', { file_path: 'big.txt' }]]),
+    toolReply([['Read', { file_path: 'big.txt' }], ['Bash', { command: 'cat big.txt' }]]),
     {
       status: 200,
       ok: true,
@@ -1042,7 +1046,10 @@ test('AC3 + AC19: spilled >30k output, untouched transcript.json, 85% Handoff-co
   const r1 = done(await run($, { prompt: 'read big.txt' }))
   expect(r1.status).toBe('done')
   const spillFile = DATA + '/outputs/' + r1.mutualist_id + '/1.txt'
+  const secondSpillFile = DATA + '/outputs/' + r1.mutualist_id + '/2.txt'
+  // Only Bash creates spill 1.txt; Read > 30k NEVER creates a spill file
   expect(w.files.has(spillFile)).toBe(true)
+  expect(w.files.has(secondSpillFile)).toBe(false)
   expect(w.files.get(spillFile)).not.toContain(KEY)
   expect(w.files.get(spillFile)).toContain('[redacted]')
   expect(w.files.has(DATA + '/conversations/' + r1.mutualist_id + '.transcript.json')).toBe(true)
@@ -1063,7 +1070,7 @@ test('AC7: system prompt carries session.info platform and vcs.detect/status git
   w.replies.push(reply({ content: 'done 1' }))
   const r1 = done(await run($, { prompt: 'implement', verify: 'npm test' })) as Record<string, unknown>
   expect(r1.status).toBe('done')
-  expect(r1.verify).toEqual({ command: 'npm test', exit_code: 0, output: 'exit code: 0\nstdout:\ntests passed\nstderr:\n' })
+  expect(r1.verify).toEqual({ command: 'npm test', exit_code: 0, output: 'exit code: 0\nstdout:\ntests passed' })
   const sys1 = w.body(0).messages[0]!.content!
   expect(sys1).toContain('os=linux')
   expect(sys1).toContain('feat/x')
@@ -1114,8 +1121,12 @@ test('AC7: system prompt carries session.info platform and vcs.detect/status git
   expect(w.askCalls).toHaveLength(1)
   expect(w.toolChecks.filter(c => c.tool === 'Bash' && !c.tool_use_id).at(-1)!.input).toEqual({ command: 'npm test' })
   expect(w.toolCalls).toHaveLength(1)
-  expect(w.runs.at(-1)!.argv).toEqual(['bash', '-c', "(cd '/work/subproj' && npm test); printf '\\n__MUTUALIST_RC__=%d\\n' $?"])
-  expect(rAskAllow.verify).toEqual({ command: 'npm test', exit_code: 0, output: 'exit code: 0\nstdout:\ntests passed\nstderr:\n' })
+  expect(w.runs.at(-1)!.argv[0]).toBe('bash')
+  expect(w.runs.at(-1)!.argv[1]).toBe('-c')
+  expect(w.runs.at(-1)!.argv[2]).toContain("(cd '/work/subproj' && npm test)")
+  expect(w.runs.at(-1)!.argv[2]).toContain('tail -c 6000')
+  expect(w.runs.at(-1)!.argv[2]).toContain('__MUTUALIST_RC__=%d')
+  expect(rAskAllow.verify).toEqual({ command: 'npm test', exit_code: 0, output: 'exit code: 0\nstdout:\ntests passed' })
 })
 
 test('AC2 (P1-1 / N4 E2E): Bash touch/redirect/rm emit created/modified/deleted in files_changed and cap overflow sets files_changed_complete: false', OPTS, async ($, on) => {
@@ -1146,10 +1157,10 @@ test('AC2 (P1-1 / N4 E2E): Bash touch/redirect/rm emit created/modified/deleted 
   expect(res.status).toBe('done')
   expect(res.files_changed_complete).toBeUndefined()
   expect(res.files_changed).toEqual([
-    { path: SESSION_CWD + '/written_then_kept.txt', change: 'created' },
-    { path: SESSION_CWD + '/mod.txt', change: 'modified' },
-    { path: SESSION_CWD + '/new.txt', change: 'created' },
-    { path: SESSION_CWD + '/gone.txt', change: 'deleted' },
+    { path: SESSION_CWD + '/written_then_kept.txt', change: 'created', source: 'tool' },
+    { path: SESSION_CWD + '/mod.txt', change: 'modified', source: 'snapshot', unread_overwrite: true },
+    { path: SESSION_CWD + '/new.txt', change: 'created', source: 'snapshot' },
+    { path: SESSION_CWD + '/gone.txt', change: 'deleted', source: 'snapshot' },
   ])
 })
 
@@ -1278,7 +1289,7 @@ test('AC5 + AC7 + AC8 (P1-5, P2-3/N3, P2-5/N15, P3/N7 E2E): verify __MUTUALIST_R
   expect(tm[1]!.content).toContain('outside write_root')
   expect(tm[2]!.content).toContain('outside write_root')
   expect(toolMsgs(w.body(2)).at(-1)!.content).toContain('partial')
-  expect(r.verify).toEqual({ command: 'exit 3', exit_code: 3, output: 'exit code: 0\nstdout:\nfailing tests\n\nstderr:\n' })
+  expect(r.verify).toEqual({ command: 'exit 3', exit_code: 3, output: 'exit code: 0\nstdout:\nfailing tests' })
 
   // Stale Write & Edit guard when underlying file mtimeMs bumps externally after full Read
   w.replies.push(
@@ -1310,4 +1321,215 @@ test('AC5 + AC7 + AC8 (P1-5, P2-3/N3, P2-5/N15, P3/N7 E2E): verify __MUTUALIST_R
   const badCwdCont = await run($, { prompt: 'hi', cwd: '/does/not/exist', mutualist_id: 'spillconv' })
   expect(JSON.parse(badCwdCont.deny!)).toMatchObject({ kind: 'validation', mutualist_id: 'spillconv' })
   expect(w.sent).toHaveLength(sentBefore)
+})
+
+test('AC1 E2E (F1, F6, F7, F8): outside write_root Bash sets files_changed_complete: false, .remember ignored, __pycache__ kept, snapshot_ignore honored, unread_overwrite flagged', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL, snapshot_ignore: 'dist, *.tmp' },
+}, async ($, on) => {
+  const w = world(on)
+  w.files.set(SESSION_CWD + '/existing.txt', 'orig')
+  w.fileMtimes.set(SESSION_CWD + '/existing.txt', 100)
+  w.exec = argv => {
+    const cmd = argv[2] ?? ''
+    if (cmd.includes('touch __pycache__/m.pyc')) {
+      w.files.set(SESSION_CWD + '/__pycache__/m.pyc', 'pyc')
+      w.fileMtimes.set(SESSION_CWD + '/__pycache__/m.pyc', 200)
+      w.files.set(SESSION_CWD + '/.remember/tmp/hook.json', 'hook')
+      w.fileMtimes.set(SESSION_CWD + '/.remember/tmp/hook.json', 200)
+      w.files.set(SESSION_CWD + '/dist/out.js', 'dist')
+      w.fileMtimes.set(SESSION_CWD + '/dist/out.js', 200)
+      w.files.set(SESSION_CWD + '/scratch.tmp', 'tmp')
+      w.fileMtimes.set(SESSION_CWD + '/scratch.tmp', 200)
+      w.files.set(SESSION_CWD + '/existing.txt', 'overwritten')
+      w.fileMtimes.set(SESSION_CWD + '/existing.txt', 200)
+    }
+    return { exitCode: 0, stdout: 'ok', stderr: '' }
+  }
+  w.replies.push(
+    toolReply([['Bash', { command: 'touch __pycache__/m.pyc && echo x > ../file' }]]),
+    reply({ content: 'done ac1' }),
+  )
+  await start($)
+  const r = done(await run($, { prompt: 'run bash' })) as Record<string, unknown>
+  expect(r.files_changed_scope).toBe('write_root')
+  expect(r.files_changed_complete).toBe(false)
+  expect((r.warnings as string[])?.some(x => x.includes('cwd was not specified'))).toBe(true)
+  expect(r.files_changed).toEqual([
+    { path: SESSION_CWD + '/existing.txt', change: 'modified', source: 'snapshot', unread_overwrite: true },
+    { path: SESSION_CWD + '/__pycache__/m.pyc', change: 'created', source: 'snapshot' },
+  ])
+})
+
+test('AC2 E2E (F2 / R5-1): sandbox_unavailable fails over cleanly on new conv when opt-in off, and works via [UNSANDBOXED] gate when allow_unsandboxed_runners=true', {
+  options: { endpoints_file: '/home/u/ac2-ep.json', api_key: KEY },
+}, async ($, on) => {
+  const w = world(on)
+  w.files.set('/home/u/ac2-ep.json', JSON.stringify({
+    endpoints: [
+      { name: 'oc_sandboxed', runner: 'opencode', model: 'oc-m' },
+      { name: 'oa_backup', runner: 'builtin', base_url: BASE, model: MODEL, api_key: KEY },
+    ],
+  }))
+  w.exec = () => new Error('the sandbox is off or not available in this session')
+  w.replies.push(reply({ content: 'failover succeeded' }))
+  await start($)
+  const rFailover = done(await run($, { prompt: 'hello' })) as Record<string, unknown>
+  expect(rFailover.endpoint).toBe('oa_backup')
+  expect(rFailover.result).toBe('failover succeeded')
+  expect(w.runs).toHaveLength(1)
+  expect(w.runs[0]!.sandbox).toBe(true)
+
+  // Now opt in with allow_unsandboxed_runners: true; ask mode requires [UNSANDBOXED] consent
+  w.files.set('/home/u/ac2-ep.json', JSON.stringify({
+    endpoints: [
+      { name: 'oc_unsandboxed', runner: 'opencode', model: 'oc-m', allow_unsandboxed_runners: true },
+    ],
+  }))
+  w.checkTool = (t) => (t === 'Bash' ? { decision: 'ask', reason: 'confirm cli' } : { decision: 'allow' })
+  // Headless ask -> refused without running unsandboxed
+  w.askUser = undefined
+  const rHeadless = await run($, { prompt: 'run unsandboxed headless' })
+  expect(rHeadless.deny).toBeDefined()
+  expect(JSON.parse(rHeadless.deny!).kind).toBe('permission_denied')
+
+  // Interactive Allow once -> passes [UNSANDBOXED] gate and runs $.process.run without sandbox: true
+  w.askCalls.length = 0
+  w.runs.length = 0
+  w.askUser = () => 'Allow once'
+  w.exec = () => {
+    const callCount = w.runs.length
+    if (callCount === 1) return new Error('the sandbox is off or not available in this session')
+    return { exitCode: 0, stdout: JSON.stringify({ type: 'text', sessionID: 's_unsandboxed', part: { text: 'oc unsandboxed ok' } }), stderr: '' }
+  }
+  const rOpt = done(await run($, { prompt: 'run unsandboxed allowed' })) as Record<string, unknown>
+  expect(rOpt.status).toBe('done')
+  expect(rOpt.runner).toBe('opencode')
+  expect(rOpt.result).toBe('oc unsandboxed ok')
+  expect(rOpt.files_changed_complete).toBe(false) // CLI runner ran
+  expect(w.askCalls.some(a => a.question.includes('[UNSANDBOXED]'))).toBe(true)
+  expect(w.runs).toHaveLength(2)
+  expect(w.runs[0]!.sandbox).toBe(true)
+  expect(w.runs[1]!.sandbox).toBeUndefined()
+})
+
+test('AC3 E2E (F3 / R5-4): verify seq 1 200000; exit 3 preserves exit_code 3, missing marker returns exit_code: null + error, and transcript has [verify]', OPTS, async ($, on) => {
+  const w = world(on)
+  const hugeSeq = Array.from({ length: 20000 }, (_, i) => String(i + 1)).join('\n') // >100k chars
+  w.exec = () => ({ exitCode: 3, stdout: hugeSeq, stderr: '' })
+  w.replies.push(reply({ content: 'ran huge verify' }))
+  await start($)
+  const rHuge = done(await run($, { prompt: 'verify huge', cwd: SESSION_CWD, verify: 'seq 1 200000; exit 3' })) as Record<string, unknown>
+  const vHuge = rHuge.verify as { command: string; exit_code: number | null; output: string; error?: string }
+  expect(vHuge.exit_code).toBe(3)
+  expect(vHuge.error).toBeUndefined()
+  expect(vHuge.output).toContain('20000')
+  const txHuge = JSON.parse(w.files.get(`${DATA}/conversations/${rHuge.mutualist_id}.transcript.json`)!) as { messages: { role: string; content: string }[] }
+  expect(txHuge.messages.some(m => m.role === 'system' && m.content.includes('[verify]') && m.content.includes('"exit_code":3'))).toBe(true)
+
+  // Missing marker (e.g. host truncated output with </persisted-output>) NEVER falls back to 0
+  w.exec = () => ({ exitCode: 0, stdout: 'head only\n</persisted-output>', stderr: '', isStdoutTruncated: true })
+  w.replies.push(reply({ content: 'ran truncated verify' }))
+  const rMiss = done(await run($, { prompt: 'verify miss', cwd: SESSION_CWD, verify: 'npm test' })) as Record<string, unknown>
+  const vMiss = rMiss.verify as { command: string; exit_code: number | null; error?: string }
+  expect(vMiss.exit_code).toBeNull()
+  expect(vMiss.error).toContain('marker missing')
+})
+
+test('AC4 E2E (F4 / R5-2): full Read of file with token limit / showing lines / [truncated tool calls] succeeds and allows Write', OPTS, async ($, on) => {
+  const w = world(on)
+  w.files.set(SESSION_CWD + '/trunc.txt', 'the token limit is 5\nshowing lines here\n')
+  w.files.set(SESSION_CWD + '/sample.ts', 'const msg = "[truncated tool calls]"\n')
+  w.replies.push(
+    toolReply([['Read', { file_path: 'trunc.txt' }], ['Read', { file_path: 'sample.ts' }]]),
+    toolReply([
+      ['Write', { file_path: 'trunc.txt', content: 'updated trunc\n' }],
+      ['Write', { file_path: 'sample.ts', content: 'updated sample\n' }],
+    ]),
+    reply({ content: 'writes succeeded' }),
+  )
+  await start($)
+  const r = done(await run($, { prompt: 'read and rewrite', cwd: SESSION_CWD }))
+  expect(r.status).toBe('done')
+  expect(r.result).toBe('writes succeeded')
+  const readMsgs = toolMsgs(w.body(1))
+  expect(readMsgs[0]!.content).not.toContain('truncated by host')
+  expect(readMsgs[1]!.content).not.toContain('truncated by host')
+  expect(w.files.get(SESSION_CWD + '/trunc.txt')).toBe('updated trunc\n')
+  expect(w.files.get(SESSION_CWD + '/sample.ts')).toBe('updated sample\n')
+})
+
+test('AC5 E2E (F5 / R5-5): all 3 F5 strings stay intact while leading <think>plan</think>\\n42 strips unless strip_think_tags=false', OPTS, async ($, on) => {
+  const w = world(on)
+  const f5Strings = [
+    'The closing tag </think> ends a reasoning block.',
+    'Use <think> to open a reasoning block in the template.',
+    'Wrap text as <think>hidden</think> and then print VISIBLE.',
+  ]
+  for (const s of f5Strings) w.replies.push(reply({ content: s }))
+  w.replies.push(reply({ content: '<think>plan</think>\n42' }))
+  await start($)
+  for (const s of f5Strings) {
+    const rx = done(await run($, { prompt: 'echo', cwd: SESSION_CWD }))
+    expect(rx.result).toBe(s)
+  }
+  const rLead = done(await run($, { prompt: 'calc', cwd: SESSION_CWD }))
+  expect(rLead.result).toBe('42')
+
+  // With strip_think_tags: false
+  const x = load(new Map(), { base_url: BASE, api_key: KEY, model: MODEL, strip_think_tags: false as never })
+  x.replies.push(reply({ content: '<think>plan</think>\n42' }))
+  const rKeep = done(await x.call({ prompt: 'calc', cwd: SESSION_CWD }))
+  expect(rKeep.result).toBe('<think>plan</think>\n42')
+})
+
+test('AC6 E2E (F11/R5-3, R5-8, R5-6, R5-13): Agent /models discovery cached once, Grep/Glob ask includes pattern, spill Read capped, refused cwd stat handled', OPTS, async ($, on) => {
+  clearDiscoveredContextTokens()
+  const w = world(on)
+  const bigSpill = Array.from({ length: 600 }, (_, i) => `spill-${i + 1}-${'x'.repeat(60)}`).join('\n')
+  w.files.set(DATA + '/outputs/c_spill/1.txt', bigSpill)
+  w.files.set(SESSION_CWD + '/code.ts', 'export const foo = 1\n')
+  w.files.set(DATA + '/conversations/c_spill.json', JSON.stringify({
+    endpoint: 'default',
+    model: MODEL,
+    cwd: SESSION_CWD,
+    write_root: SESSION_CWD,
+    mode: 'write',
+    last_prompt_tokens: 29_000,
+    files_read: [],
+    files_created: [],
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'init' }],
+  }))
+  w.checkTool = (t) => (t === 'Grep' || t === 'Glob' ? { decision: 'ask', reason: 'confirm search' } : { decision: 'allow' })
+  w.askUser = () => 'Allow for this target in this conversation'
+
+  // Queue: /models discovery (262144), turn 1 toolReply (spill Read without limit + 2 Greps with different patterns), final reply
+  w.replies.push(
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL, context_length: 262144 }] }) },
+    toolReply([
+      ['Read', { file_path: DATA + '/outputs/c_spill/1.txt' }],
+      ['Grep', { pattern: 'foo', glob: '*.ts' }],
+      ['Grep', { pattern: 'foo', glob: '*.ts' }], // cached!
+      ['Grep', { pattern: 'bar' }], // different pattern -> asks again!
+    ]),
+    reply({ content: 'done all' }),
+  )
+  await start($)
+  const r = done(await run($, { prompt: 'check all', mutualist_id: 'c_spill', cwd: SESSION_CWD })) as Record<string, unknown>
+  expect(r.status).toBe('done')
+  expect(r.compacted).toBeUndefined() // discovered 262144 from /models -> no premature compaction at 29k!
+  expect(w.sent.filter(s => s.url.endsWith('/models'))).toHaveLength(1)
+  expect(w.files.has(DATA + '/outputs/c_spill/2.txt')).toBe(false) // spill Read never re-spills!
+  expect(w.askCalls).toHaveLength(2)
+  expect(w.askCalls[0]!.question).toContain('pattern=foo')
+  expect(w.askCalls[0]!.question).toContain('glob=*.ts')
+  expect(w.askCalls[1]!.question).toContain('pattern=bar')
+
+  // Refused stat sentinel on cwd when fs.list succeeds -> proceeds with warning
+  w.dirs.add('/refused-cwd')
+  w.symlinks.set('/refused-cwd', '/missing-target-sentinel')
+  w.replies.push(reply({ content: 'ok refused stat' }))
+  const rRef = done(await run($, { prompt: 'hi', cwd: '/refused-cwd' })) as Record<string, unknown>
+  expect(rRef.status).toBe('done')
+  expect((rRef.warnings as string[])?.some(x => x.includes('stat was refused'))).toBe(true)
+  clearDiscoveredContextTokens()
 })

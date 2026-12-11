@@ -9,6 +9,20 @@ export function isReasoningOffMode(v: unknown): v is ReasoningOffMode {
   return typeof v === 'string' && (REASONING_OFF_MODES as readonly string[]).includes(v)
 }
 
+export function isValidSnapshotIgnore(v: unknown): v is string | string[] {
+  return typeof v === 'string' || (Array.isArray(v) && v.every(x => typeof x === 'string'))
+}
+
+export function parseSnapshotIgnore(v: unknown): string[] {
+  if (typeof v === 'string') {
+    return v.split(',').map(s => s.trim()).filter(Boolean)
+  }
+  if (Array.isArray(v)) {
+    return v.filter((x): x is string => typeof x === 'string').map(s => s.trim()).filter(Boolean)
+  }
+  return []
+}
+
 export function effectiveRunner(ep: Pick<Endpoint, 'runner'>): RunnerKind {
   return ep.runner ?? 'builtin'
 }
@@ -37,7 +51,7 @@ export async function loadEndpoints(
   settings: Settings,
   deps: Deps,
   pluginContext?: PluginContext,
-): Promise<{ endpoints: Endpoint[] } | { deny: string }> {
+): Promise<{ endpoints: Endpoint[]; snapshotIgnore?: string[] } | { deny: string }> {
   if (settings.runner !== undefined && !isRunnerKind(settings.runner)) {
     return { deny: 'runner must be builtin, opencode, or pi' }
   }
@@ -55,6 +69,15 @@ export async function loadEndpoints(
   }
   if (settings.reasoningOffMode !== undefined && !isReasoningOffMode(settings.reasoningOffMode)) {
     return { deny: 'default: reasoning_off_mode must be chat_template_kwargs, reasoning_effort_none, map_to_low, or omit' }
+  }
+  if (settings.allowUnsandboxedRunners !== undefined && typeof settings.allowUnsandboxedRunners !== 'boolean') {
+    return { deny: 'default: allow_unsandboxed_runners must be a boolean' }
+  }
+  if (settings.stripThinkTags !== undefined && typeof settings.stripThinkTags !== 'boolean') {
+    return { deny: 'default: strip_think_tags must be a boolean' }
+  }
+  if (settings.snapshotIgnore !== undefined && !isValidSnapshotIgnore(settings.snapshotIgnore)) {
+    return { deny: 'default: snapshot_ignore must be a string or array of strings' }
   }
   const defaultRunner = settings.runner ?? 'builtin'
   const list: Endpoint[] = []
@@ -75,9 +98,14 @@ export async function loadEndpoints(
     if (settings.compactAtPct !== undefined) def.compactAtPct = settings.compactAtPct
     if (settings.sendChatTemplateKwargs !== undefined) def.sendChatTemplateKwargs = settings.sendChatTemplateKwargs
     if (settings.reasoningOffMode !== undefined) def.reasoningOffMode = settings.reasoningOffMode
+    if (settings.allowUnsandboxedRunners !== undefined) def.allowUnsandboxedRunners = settings.allowUnsandboxedRunners
+    if (settings.stripThinkTags !== undefined) def.stripThinkTags = settings.stripThinkTags
+    const parsedDefIgnore = parseSnapshotIgnore(settings.snapshotIgnore)
+    if (parsedDefIgnore.length > 0) def.snapshotIgnore = parsedDefIgnore
     list.push(def)
   }
   const path = settings.endpointsFile
+  let fileSnapshotIgnore: string[] | undefined
   if (path) {
     const where = 'endpoints_file ' + path
     if (!path.startsWith('/')) return { deny: where + ': the path must be absolute' }
@@ -96,6 +124,14 @@ export async function loadEndpoints(
     const entries = (data as { endpoints?: unknown } | null)?.endpoints
     if (typeof data !== 'object' || data === null || !Array.isArray(entries)) {
       return { deny: where + ': expected { "endpoints": [ ... ] }' }
+    }
+    const topSnapIgnore = (data as { snapshot_ignore?: unknown }).snapshot_ignore
+    if (topSnapIgnore !== undefined) {
+      if (!isValidSnapshotIgnore(topSnapIgnore)) {
+        return { deny: where + ': snapshot_ignore must be a string or array of strings' }
+      }
+      const parsed = parseSnapshotIgnore(topSnapIgnore)
+      if (parsed.length > 0) fileSnapshotIgnore = parsed
     }
     for (const [i, raw] of entries.entries()) {
       const at = where + ': entry ' + (i + 1)
@@ -133,6 +169,15 @@ export async function loadEndpoints(
       if (e.reasoning_off_mode !== undefined && !isReasoningOffMode(e.reasoning_off_mode)) {
         return { deny: at + ': reasoning_off_mode must be chat_template_kwargs, reasoning_effort_none, map_to_low, or omit' }
       }
+      if (e.allow_unsandboxed_runners !== undefined && typeof e.allow_unsandboxed_runners !== 'boolean') {
+        return { deny: at + ': allow_unsandboxed_runners must be a boolean' }
+      }
+      if (e.strip_think_tags !== undefined && typeof e.strip_think_tags !== 'boolean') {
+        return { deny: at + ': strip_think_tags must be a boolean' }
+      }
+      if (e.snapshot_ignore !== undefined && !isValidSnapshotIgnore(e.snapshot_ignore)) {
+        return { deny: at + ': snapshot_ignore must be a string or array of strings' }
+      }
       const ep: Endpoint = {
         name: e.name,
         baseUrl: typeof e.base_url === 'string' ? e.base_url : '',
@@ -146,6 +191,12 @@ export async function loadEndpoints(
       if (typeof e.compact_at_pct === 'number') ep.compactAtPct = e.compact_at_pct
       if (typeof e.send_chat_template_kwargs === 'boolean') ep.sendChatTemplateKwargs = e.send_chat_template_kwargs
       if (isReasoningOffMode(e.reasoning_off_mode)) ep.reasoningOffMode = e.reasoning_off_mode
+      if (typeof e.allow_unsandboxed_runners === 'boolean') ep.allowUnsandboxedRunners = e.allow_unsandboxed_runners
+      if (typeof e.strip_think_tags === 'boolean') ep.stripThinkTags = e.strip_think_tags
+      if (e.snapshot_ignore !== undefined) {
+        const parsedEpIgnore = parseSnapshotIgnore(e.snapshot_ignore)
+        if (parsedEpIgnore.length > 0) ep.snapshotIgnore = parsedEpIgnore
+      }
       list.push(ep)
     }
   }
@@ -163,7 +214,10 @@ export async function loadEndpoints(
   const names = list.map(e => e.name)
   const dup = names.find((n, i) => names.indexOf(n) !== i)
   if (dup !== undefined) return { deny: 'two endpoints are named ' + dup }
-  return { endpoints: list }
+  return {
+    endpoints: list,
+    ...(fileSnapshotIgnore !== undefined ? { snapshotIgnore: fileSnapshotIgnore } : {}),
+  }
 }
 
 export type HostToolsInfo = boolean | { usesHostTools: boolean; availableHostTools?: readonly string[] }
@@ -196,7 +250,7 @@ export function buildToolDescription(
     : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller (mode="read_only" allows only read_file, ask_caller).'
   const tail = [
     'Inputs: prompt (required; "" allowed with continue=true or incomplete mutualist_id), mutualist_id, continue, model, cwd, write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), max_output_tokens, max_steps (1..100), timeout_s (1..600), verify (shell check after done in write mode).',
-    'Returns JSON { status, mutualist_id, endpoint, endpoint_info, mode, files_changed, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s?, compacted?, verify? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
+    'Returns JSON { status, mutualist_id, endpoint, endpoint_info, mode, files_changed, files_changed_scope, files_changed_complete?, warnings?, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s?, compacted?, verify? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
   ].join(' ')
   const fixed = toolsLine + ' ' + tail
   const maxEp = Math.max(40, MAX_DESCRIPTION_CHARS - fixed.length - 1)
@@ -312,6 +366,7 @@ export function keysFingerprint(keys: string[]): string {
 }
 
 const discoveredContextCache = new Map<string, number>()
+const discoveredContextAttempted = new Set<string>()
 
 function ctxCacheKey(baseUrl: string, model: string): string {
   return `${baseUrl.replace(/\/+$/, '')}::${model}`
@@ -319,7 +374,9 @@ function ctxCacheKey(baseUrl: string, model: string): string {
 
 export function setDiscoveredContextTokens(baseUrl: string, model: string, contextTokens: number): void {
   if (!baseUrl || !model || !Number.isFinite(contextTokens) || contextTokens <= 0) return
-  discoveredContextCache.set(ctxCacheKey(baseUrl, model), Math.floor(contextTokens))
+  const key = ctxCacheKey(baseUrl, model)
+  discoveredContextCache.set(key, Math.floor(contextTokens))
+  discoveredContextAttempted.add(key)
 }
 
 export function getDiscoveredContextTokens(baseUrl: string, model: string): number | undefined {
@@ -327,8 +384,56 @@ export function getDiscoveredContextTokens(baseUrl: string, model: string): numb
   return discoveredContextCache.get(ctxCacheKey(baseUrl, model))
 }
 
+export function markContextDiscoveryAttempted(baseUrl: string, model: string): void {
+  if (!baseUrl || !model) return
+  discoveredContextAttempted.add(ctxCacheKey(baseUrl, model))
+}
+
+export function hasAttemptedContextDiscovery(baseUrl: string, model: string): boolean {
+  if (!baseUrl || !model) return false
+  const key = ctxCacheKey(baseUrl, model)
+  return discoveredContextCache.has(key) || discoveredContextAttempted.has(key)
+}
+
 export function clearDiscoveredContextTokens(): void {
   discoveredContextCache.clear()
+  discoveredContextAttempted.clear()
+}
+
+export function parseModelsList(text: string): { ids: string[]; contexts: Map<string, number> } {
+  const contexts = new Map<string, number>()
+  try {
+    const data = JSON.parse(text) as unknown
+    const rawList = Array.isArray(data)
+      ? data
+      : data && typeof data === 'object'
+        ? (Array.isArray((data as { data?: unknown }).data)
+          ? (data as { data: unknown[] }).data
+          : Array.isArray((data as { models?: unknown }).models)
+            ? (data as { models: unknown[] }).models
+            : [])
+        : []
+    const ids: string[] = []
+    for (const item of rawList) {
+      if (typeof item === 'string' && item !== '') ids.push(item)
+      else if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>
+        const id = typeof rec.id === 'string' && rec.id !== ''
+          ? rec.id
+          : typeof rec.name === 'string' && rec.name !== ''
+            ? rec.name
+            : undefined
+        if (id) {
+          ids.push(id)
+          const ctx = extractModelContextTokens(rec)
+          if (ctx !== undefined) contexts.set(id, ctx)
+        }
+      }
+    }
+    return { ids, contexts }
+  } catch {
+    return { ids: [], contexts }
+  }
 }
 
 export function extractModelContextTokens(rec: Record<string, unknown>): number | undefined {
