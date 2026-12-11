@@ -426,22 +426,63 @@ test('AC5 (F5): strips ONLY leading <think>...</think> or unclosed leading <thin
     content: '<think>plan</think>\n42',
   })
 
-  // Streaming SSE completion split across tag boundaries
-  const g = fakeDeps()
-  const sse = [
+  // Streaming SSE completion split across tag boundaries, separate reasoning_content, stripThinkTags=false, and F5 strings
+  const runSse = async (chunks: string[], cfg = CFG) => {
+    const g = fakeDeps()
+    g.deps.fetchStream = () => ({
+      async *[Symbol.asyncIterator]() {
+        for (const chunk of chunks) yield chunk
+      },
+      result: Promise.resolve({ status: 200, ok: true, headers: {}, text: '' }),
+    })
+    return requestCompletion(cfg, BODY, g.deps)
+  }
+
+  const rs = await runSse([[
     'data: {"choices":[{"index":0,"delta":{"content":"<thi"}}]}\n',
     'data: {"choices":[{"index":0,"delta":{"content":"nk>stream thought</th"}}]}\n',
     'data: {"choices":[{"index":0,"delta":{"content":"ink>Visible reply"},"finish_reason":"stop"}]}\n',
     'data: [DONE]\n',
-  ].join('')
-  g.deps.fetchStream = () => ({
-    async *[Symbol.asyncIterator]() { yield sse },
-    result: Promise.resolve({ status: 200, ok: true, headers: {}, text: '' }),
-  })
-  const rs = await requestCompletion(CFG, BODY, g.deps)
+  ].join('')])
   expect('message' in rs && rs.message).toEqual({
     role: 'assistant',
     content: 'Visible reply',
     reasoning_content: 'stream thought',
   })
+
+  // SSE with BOTH non-empty delta.reasoning_content AND leading <think>kept</think>\nVisible -> stays verbatim
+  const rsWithRc = await runSse([
+    'data: {"choices":[{"index":0,"delta":{"reasoning_content":"streamed "}}]}\n',
+    'data: {"choices":[{"index":0,"delta":{"reasoning_content":"reasoning","content":"<think>kept</think>\\nVisible"},"finish_reason":"stop"}]}\n',
+    'data: [DONE]\n',
+  ])
+  expect('message' in rsWithRc && rsWithRc.message).toEqual({
+    role: 'assistant',
+    content: '<think>kept</think>\nVisible',
+    reasoning_content: 'streamed reasoning',
+  })
+
+  // SSE with stripThinkTags: false -> leading <think>plan</think>\n42 stays verbatim
+  const rsNoStrip = await runSse([
+    'data: {"choices":[{"index":0,"delta":{"content":"<think>plan</think>\\n42"},"finish_reason":"stop"}]}\n',
+    'data: [DONE]\n',
+  ], { ...CFG, stripThinkTags: false })
+  expect('message' in rsNoStrip && rsNoStrip.message).toEqual({
+    role: 'assistant',
+    content: '<think>plan</think>\n42',
+  })
+
+  // All 3 exact F5 strings over SSE fetchStream stay 100% verbatim
+  for (const expected of f5Strings) {
+    const half = Math.ceil(expected.length / 2)
+    const rsF5 = await runSse([
+      `data: {"choices":[{"index":0,"delta":{"content":${JSON.stringify(expected.slice(0, half))}}}]}\n`,
+      `data: {"choices":[{"index":0,"delta":{"content":${JSON.stringify(expected.slice(half))}},"finish_reason":"stop"}]}\n`,
+      'data: [DONE]\n',
+    ])
+    expect('message' in rsF5 && rsF5.message).toEqual({
+      role: 'assistant',
+      content: expected,
+    })
+  }
 })

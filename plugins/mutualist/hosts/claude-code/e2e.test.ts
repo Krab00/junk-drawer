@@ -1392,6 +1392,23 @@ test('AC2 E2E (F2 / R5-1): sandbox_unavailable fails over cleanly on new conv wh
   expect(rHeadless.deny).toBeDefined()
   expect(JSON.parse(rHeadless.deny!).kind).toBe('permission_denied')
 
+  // Approve sandboxed ask, then Deny [UNSANDBOXED] fallback -> permission_denied without second spawn
+  w.askCalls.length = 0
+  w.runs.length = 0
+  let askStep = 0
+  w.askUser = () => {
+    askStep++
+    return askStep === 1 ? 'Allow once' : 'Deny'
+  }
+  w.exec = () => new Error('the sandbox is off or not available in this session')
+  const rUnsandboxedDenied = await run($, { prompt: 'deny unsandboxed fallback' })
+  expect(rUnsandboxedDenied.deny).toBeDefined()
+  expect(JSON.parse(rUnsandboxedDenied.deny!).kind).toBe('permission_denied')
+  expect(w.askCalls).toHaveLength(2)
+  expect(w.askCalls[1]!.question).toContain('[UNSANDBOXED]')
+  expect(w.runs).toHaveLength(1)
+  expect(w.runs[0]!.sandbox).toBe(true)
+
   // Interactive Allow once -> passes [UNSANDBOXED] gate and runs $.process.run without sandbox: true
   w.askCalls.length = 0
   w.runs.length = 0
