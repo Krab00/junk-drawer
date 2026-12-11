@@ -155,15 +155,6 @@ interface RunState {
   filesChanged: Map<string, FileChange['change']>
 }
 
-function isValidToolArgsJson(args: string): boolean {
-  try {
-    const v = JSON.parse(args)
-    return typeof v === 'object' && v !== null && !Array.isArray(v)
-  } catch {
-    return false
-  }
-}
-
 // One tool call: checks the input, loads or creates the history, runs the runner/tool loop, saves the history.
 // A new conversation tries the endpoints in order on its first request; a later turn stays on its recorded endpoint.
 export async function runAgent(

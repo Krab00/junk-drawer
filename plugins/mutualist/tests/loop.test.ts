@@ -875,3 +875,79 @@ test('AC7 (P4 core): system prompt includes env/git, max_steps, timeout_s, and v
   expect(rTo.result).toContain('timeout_s')
   expect(h.requests).toHaveLength(1)
 })
+
+test('AC5 / AC19: metadata (model, cwd, write_root, files_created, files_read) is redacted on save and key rotation re-scrubs history + transcript', async () => {
+  const KEY_A = 'secret-key-alpha-1111'
+  const KEY_B = 'secret-key-beta-2222'
+  const EP_FILE = '/cfg/ep.json'
+
+  // Part A: API key appearing in model, cwd, write_root, files_read, files_created must never reach disk
+  const f = mk()
+  f.files.set(EP_FILE, JSON.stringify({
+    endpoints: [{ name: 'ep1', base_url: 'https://api.example.invalid/v1', model: 'm-' + KEY_A, api_key: KEY_A }],
+  }))
+  f.files.set(`/work/sub-${KEY_A}/in.txt`, 'input content')
+  f.replies.push(
+    toolReply([
+      ['read_file', { path: 'in.txt' }],
+      ['write_file', { path: `out-${KEY_A}.txt`, content: 'created' }],
+    ]),
+    reply({ content: 'done ' + KEY_A }),
+  )
+  const rA = parse(await runAgent(
+    { prompt: 'work', model: 'm-' + KEY_A, cwd: `sub-${KEY_A}`, write_root: '.' },
+    { baseUrl: '', apiKey: '', model: '', endpointsFile: EP_FILE },
+    f.deps,
+  ))
+  expect(JSON.stringify(rA)).not.toContain(KEY_A)
+  const rawHistA = f.files.get(`/data/conversations/${rA.mutualist_id}.json`)!
+  const rawTxA = f.files.get(`/data/conversations/${rA.mutualist_id}.transcript.json`)!
+  expect(rawHistA).not.toContain(KEY_A)
+  expect(rawTxA).not.toContain(KEY_A)
+  const parsedHistA = JSON.parse(rawHistA) as History
+  expect(parsedHistA.files_read).toEqual(['/work/sub-[redacted]/in.txt'])
+  expect(parsedHistA.files_created).toEqual(['/work/sub-[redacted]/out-[redacted].txt'])
+
+  // Part B: Key rotation across turns re-scrubs older messages, metadata (files_created/files_read), and .transcript.json
+  const g = mk()
+  g.files.set(EP_FILE, JSON.stringify({
+    endpoints: [{ name: 'ep1', base_url: 'https://api.example.invalid/v1', model: 'm1', api_key: KEY_A }],
+  }))
+  g.files.set(`/work/read-${KEY_B}.txt`, 'existing file mentioning ' + KEY_B)
+  g.replies.push(
+    toolReply([
+      ['read_file', { path: `read-${KEY_B}.txt` }],
+      ['write_file', { path: `file-${KEY_B}.txt`, content: 'wrote ' + KEY_B }],
+    ]),
+    reply({ content: 'turn 1 noted ' + KEY_B }),
+  )
+  const t1 = parse(await runAgent(
+    { prompt: 'turn 1' },
+    { baseUrl: '', apiKey: '', model: '', endpointsFile: EP_FILE },
+    g.deps,
+  ))
+  // KEY_B was not yet configured in turn 1, so it existed on disk before rotation
+  expect(g.files.get(`/data/conversations/${t1.mutualist_id}.json`)!).toContain(KEY_B)
+  expect(g.files.get(`/data/conversations/${t1.mutualist_id}.transcript.json`)!).toContain(KEY_B)
+
+  // Now rotate / add KEY_B into endpoints_file and continue on turn 2
+  g.files.set(EP_FILE, JSON.stringify({
+    endpoints: [
+      { name: 'ep1', base_url: 'https://api.example.invalid/v1', model: 'm1', api_key: KEY_A },
+      { name: 'ep2', base_url: 'https://b.example.invalid/v1', model: 'm2', api_key: KEY_B },
+    ],
+  }))
+  g.replies.push(reply({ content: 'turn 2 ok' }))
+  const t2 = parse(await runAgent(
+    { prompt: 'turn 2', mutualist_id: t1.mutualist_id },
+    { baseUrl: '', apiKey: '', model: '', endpointsFile: EP_FILE },
+    g.deps,
+  ))
+  expect(t2.status).toBe('done')
+  const rawHistB = g.files.get(`/data/conversations/${t1.mutualist_id}.json`)!
+  const rawTxB = g.files.get(`/data/conversations/${t1.mutualist_id}.transcript.json`)!
+  expect(rawHistB).not.toContain(KEY_A)
+  expect(rawHistB).not.toContain(KEY_B)
+  expect(rawTxB).not.toContain(KEY_A)
+  expect(rawTxB).not.toContain(KEY_B)
+})

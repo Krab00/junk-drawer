@@ -6,6 +6,9 @@ import {
   loadTranscript,
   partitionForHandoff,
   pruneExpiredData,
+  redactHistoryMessages,
+  redactHistoryMetadata,
+  redactTranscriptMetadata,
   saveHistory,
   saveTranscript,
   spilledOutputPath,
@@ -14,7 +17,7 @@ import {
   trimToFit,
   truncateToolOutput,
 } from '../core/history'
-import type { ChatRequest, Deps, History, Message } from '../core/contract'
+import type { ChatRequest, Deps, History, Message, Transcript } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
 const H: History = { endpoint: 'default', model: 'test-model', cwd: '/work', messages: [{ role: 'system', content: 's' }, { role: 'user', content: 'hi' }] }
@@ -462,4 +465,45 @@ test('AC5 (D21): pruneExpiredData deletes expired conversation and output files 
   expect(removed).toContain('/data/outputs/old1')
   expect(f.files.has('/data/conversations/fresh.json')).toBe(true)
   expect(f.files.has('/data/outputs/fresh/1.txt')).toBe(true)
+})
+
+test('AC5 / AC19: saveHistory/saveTranscript({ alreadyRedacted: true }) and redactHistoryMessages scrub all metadata fields', async () => {
+  const f = fakeDeps()
+  const K = 'secret-meta-999'
+  const metaHist: History = {
+    endpoint: 'ep-' + K,
+    model: 'model-' + K,
+    cwd: '/dir/' + K,
+    write_root: '/wr/' + K,
+    files_read: ['/a/' + K],
+    files_created: ['/b/' + K],
+    pending_tool_call_id: 'call-' + K,
+    handoff_summary: '# Handoff ' + K,
+    runner_session_id: 'ses-' + K,
+    tool_output_refs: { ['tc-' + K]: { path: '/out/' + K + '/1.txt', lines: 3 } },
+    messages: [{ role: 'user', content: 'clean' }],
+  }
+  await saveHistory(f.deps, 'm1', metaHist, [K], { alreadyRedacted: true })
+  const savedHistText = f.files.get('/data/conversations/m1.json')!
+  expect(savedHistText).not.toContain(K)
+  expect(metaHist.model).toBe('model-' + K) // caller object not mutated by saveHistory
+
+  const tx: Transcript = {
+    id: 'm1',
+    endpoint: 'ep-' + K,
+    model: 'model-' + K,
+    cwd: '/dir/' + K,
+    messages: [{ role: 'user', content: 'clean' }],
+  }
+  await saveTranscript(f.deps, 'm1', tx, [K], { alreadyRedacted: true })
+  expect(f.files.get('/data/conversations/m1.transcript.json')!).not.toContain(K)
+
+  const rotated: History = {
+    ...metaHist,
+    messages: [{ role: 'assistant', content: 'msg-' + K }],
+  }
+  redactHistoryMessages(rotated, [K])
+  expect(JSON.stringify(rotated)).not.toContain(K)
+  expect(JSON.stringify(redactHistoryMetadata(metaHist, [K]))).not.toContain(K)
+  expect(JSON.stringify(redactTranscriptMetadata(tx, [K]))).not.toContain(K)
 })

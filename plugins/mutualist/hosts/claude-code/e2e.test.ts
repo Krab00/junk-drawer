@@ -1064,4 +1064,39 @@ test('AC7: system prompt carries session.info platform and vcs.detect/status git
   expect(w.toolCalls).toHaveLength(0)
   expect((r2.verify as { exit_code: number; output: string }).exit_code).toBe(-1)
   expect((r2.verify as { exit_code: number; output: string }).output).toContain('read_only')
+
+  // verify routed through P0.3 $.tool.check: deny refuses without $.tool.call
+  w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'deny', reason: 'policy blocks bash' } : { decision: 'allow' })
+  w.toolCalls.length = 0
+  w.replies.push(reply({ content: 'done 3' }))
+  const rDeny = done(await run($, { prompt: 'check deny', verify: 'npm test' })) as Record<string, unknown>
+  expect(w.toolCalls).toHaveLength(0)
+  expect((rDeny.verify as { exit_code: number; output: string })).toMatchObject({ exit_code: -1 })
+  expect((rDeny.verify as { exit_code: number; output: string }).output).toContain('policy blocks bash')
+
+  // verify under $.tool.check ask: headless denies after calling $.ui.ask; Allow once permits execution
+  w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'ask', reason: 'approve verify?' } : { decision: 'allow' })
+  w.askUser = undefined
+  w.askCalls.length = 0
+  w.toolCalls.length = 0
+  w.replies.push(reply({ content: 'done 4' }))
+  const rAskHeadless = done(await run($, { prompt: 'check ask headless', verify: 'npm test' })) as Record<string, unknown>
+  expect(w.askCalls).toHaveLength(1)
+  expect(w.toolCalls).toHaveLength(0)
+  expect((rAskHeadless.verify as { exit_code: number; output: string }).exit_code).toBe(-1)
+  expect((rAskHeadless.verify as { exit_code: number; output: string }).output).toContain('approve verify?')
+
+  // verify under ask + Allow once + custom cwd !== sessionCwd -> $.tool.check receives bare checkCommand while $.tool.call runs subshell
+  w.askUser = () => 'Allow once'
+  w.askCalls.length = 0
+  w.toolCalls.length = 0
+  w.toolChecks.length = 0
+  w.runs.length = 0
+  w.replies.push(reply({ content: 'done 5' }))
+  const rAskAllow = done(await run($, { prompt: 'check ask allow', cwd: '/work/subproj', verify: 'npm test' })) as Record<string, unknown>
+  expect(w.askCalls).toHaveLength(1)
+  expect(w.toolChecks.filter(c => c.tool === 'Bash' && !c.tool_use_id).at(-1)!.input).toEqual({ command: 'npm test' })
+  expect(w.toolCalls).toHaveLength(1)
+  expect(w.runs.at(-1)!.argv).toEqual(['bash', '-c', "(cd '/work/subproj' && npm test)"])
+  expect(rAskAllow.verify).toEqual({ command: 'npm test', exit_code: 0, output: 'exit code: 0\nstdout:\ntests passed\nstderr:\n' })
 })

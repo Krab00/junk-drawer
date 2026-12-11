@@ -83,7 +83,7 @@ export async function loadHistory(deps: Deps, id: string): Promise<{ history: Hi
   return { history: value }
 }
 
-// Writes the history; every non-empty secret is redacted before write unless the caller already performed incremental redaction.
+// Writes the history; scrubs metadata fields and relies on caller incremental message redaction when alreadyRedacted is true.
 export async function saveHistory(
   deps: Deps,
   id: string,
@@ -92,7 +92,8 @@ export async function saveHistory(
   opts?: { alreadyRedacted?: boolean },
 ): Promise<void> {
   if (!ID_PATTERN.test(id)) throw new Error('invalid mutualist_id')
-  const raw = JSON.stringify(history)
+  const safeMeta = opts?.alreadyRedacted ? redactHistoryMetadata(history, secrets) : history
+  const raw = JSON.stringify(safeMeta)
   const text = opts?.alreadyRedacted ? raw : redact(raw, secrets)
   await deps.writeFile(historyPath(deps.dataDir, id), text)
 }
@@ -117,7 +118,8 @@ export async function saveTranscript(
   opts?: { alreadyRedacted?: boolean },
 ): Promise<void> {
   if (!ID_PATTERN.test(id)) throw new Error('invalid mutualist_id')
-  const raw = JSON.stringify(transcript)
+  const safeMeta = opts?.alreadyRedacted ? redactTranscriptMetadata(transcript, secrets) : transcript
+  const raw = JSON.stringify(safeMeta)
   const text = opts?.alreadyRedacted ? raw : redact(raw, secrets)
   await deps.writeFile(transcriptPath(deps.dataDir, id), text)
 }
@@ -310,15 +312,49 @@ export function partitionForHandoff(messages: Message[]): {
   }
 }
 
+export function redactHistoryMetadata(history: History, keys: string[]): History {
+  const active = keys.filter(Boolean)
+  if (!active.length) return history
+  const scrub = (s: string) => redact(s, active)
+  const out: History = {
+    ...history,
+    endpoint: scrub(history.endpoint),
+    model: scrub(history.model),
+    cwd: scrub(history.cwd),
+  }
+  if (history.write_root !== undefined) out.write_root = scrub(history.write_root)
+  if (history.files_read !== undefined) out.files_read = history.files_read.map(scrub)
+  if (history.files_created !== undefined) out.files_created = history.files_created.map(scrub)
+  if (history.pending_tool_call_id !== undefined) out.pending_tool_call_id = scrub(history.pending_tool_call_id)
+  if (history.handoff_summary !== undefined) out.handoff_summary = scrub(history.handoff_summary)
+  if (history.runner_session_id !== undefined) out.runner_session_id = scrub(history.runner_session_id)
+  if (history.tool_output_refs !== undefined) {
+    const refs: Record<string, { path: string; lines: number }> = {}
+    for (const [k, v] of Object.entries(history.tool_output_refs)) {
+      refs[scrub(k)] = { ...v, path: scrub(v.path) }
+    }
+    out.tool_output_refs = refs
+  }
+  return out
+}
+
+export function redactTranscriptMetadata(transcript: Transcript, keys: string[]): Transcript {
+  const active = keys.filter(Boolean)
+  if (!active.length) return transcript
+  const scrub = (s: string) => redact(s, active)
+  return {
+    ...transcript,
+    id: scrub(transcript.id),
+    endpoint: scrub(transcript.endpoint),
+    model: scrub(transcript.model),
+    cwd: scrub(transcript.cwd),
+  }
+}
+
 export function redactHistoryMessages(history: History, keys: string[]): void {
   const active = keys.filter(Boolean)
   if (!active.length) return
-  history.endpoint = redact(history.endpoint, active)
-  history.model = redact(history.model, active)
-  history.cwd = redact(history.cwd, active)
-  if (history.write_root !== undefined) history.write_root = redact(history.write_root, active)
-  if (history.handoff_summary !== undefined) history.handoff_summary = redact(history.handoff_summary, active)
-  if (history.runner_session_id !== undefined) history.runner_session_id = redact(history.runner_session_id, active)
+  Object.assign(history, redactHistoryMetadata(history, active))
   history.messages = history.messages.map(m => redactMessage(m, active))
 }
 

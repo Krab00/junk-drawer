@@ -193,8 +193,10 @@ export function world(
     return { deny: 'ENOENT ' + norm }
   })
   on('session.info', () => ({ value: { transcriptPath: '', platform: w.platform, isHosted: false } }))
-  on('vcs.detect', () => {
+  on('vcs.detect', (_$, e) => {
     if (!w.gitInfo) return null
+    const p = resolvePath(SESSION_CWD, e.path)
+    if (p !== SESSION_CWD && !p.startsWith(SESSION_CWD + '/')) return null
     return { vcs: 'git', root: SESSION_CWD, mainRoot: SESSION_CWD, revision: 'abc1234', branch: w.gitInfo.branch, defaultBranch: 'main', remote: null }
   })
   on('vcs.status', () => {
