@@ -193,23 +193,32 @@ def classify_capacity_error(returncode: int, raw_err: str) -> Optional[str]:
     return None
 
 
-def write_progress(step: int, total: int, stage: str, detail: str = "", session: str = "", gpu: str = "", model: str = "") -> None:
+def write_progress(
+    step: int,
+    total: int,
+    stage: str,
+    detail: str = "",
+    session: str = "",
+    gpu: str = "",
+    model: str = "",
+    tunnel_pid: Optional[int] = None,
+) -> None:
+    payload: Dict[str, Any] = {
+        "active": True,
+        "pid": os.getpid(),
+        "step": step,
+        "total": total,
+        "stage": stage,
+        "detail": detail,
+        "session": session,
+        "gpu": gpu,
+        "model": model,
+        "updated_at": now_iso(),
+    }
+    if tunnel_pid:
+        payload["tunnel_pid"] = int(tunnel_pid)
     try:
-        atomic_write_json(
-            progress_path(),
-            {
-                "active": True,
-                "step": step,
-                "total": total,
-                "stage": stage,
-                "detail": detail,
-                "session": session,
-                "gpu": gpu,
-                "model": model,
-                "updated_at": now_iso(),
-            },
-            mode=0o600,
-        )
+        atomic_write_json(progress_path(), payload, mode=0o600)
     except OSError:
         pass
 
@@ -249,7 +258,7 @@ def tail_remote_log(colab_bin: Optional[str], session_name: str, lines: int = 6)
     r = run_cmd(
         [colab_bin, "ssh", "-s", session_name, "--", f"tail -n {int(lines) * 3} /tmp/colab-gpu-{shlex.quote(session_name)}.log 2>/dev/null || true"],
         check=False,
-        timeout=6,
+        timeout=12,
         env=colab_env(force_file_token=True),
     )
     if r.returncode != 0:
@@ -407,9 +416,80 @@ def pid_alive(pid: Optional[int]) -> bool:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    stat_path = pathlib.Path(f"/proc/{int(pid)}/stat")
+    if stat_path.exists():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                fields = raw[rparen + 2:].split()
+                if fields and fields[0] == "Z":
+                    return False
+        except OSError:
+            pass
+    return True
+
+
+def child_alive(pid: int) -> bool:
+    try:
+        wpid, _ = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            return False
+    except ChildProcessError:
+        pass
+    return pid_alive(pid)
+
+
+def terminate_process_group(pid: int, wait_s: float = 0.5) -> bool:
+    """Terminate pid (and its entire process group when pid is a distinct pgid leader)."""
+    if not pid or pid <= 0 or pid == os.getpid():
+        return False
+    if not pid_alive(pid):
+        return False
+    use_pg = False
+    try:
+        pgid = os.getpgid(pid)
+        if pgid == pid and pgid != os.getpgrp():
+            use_pg = True
+    except OSError:
+        use_pg = False
+
+    def _send(sig: int) -> None:
+        if use_pg:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+
+    try:
+        _send(signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            use_pg = False
+        except OSError:
+            return False
+
+    deadline = time.monotonic() + max(0.05, wait_s)
+    while time.monotonic() < deadline:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.05)
+
+    try:
+        _send(signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    time.sleep(0.05)
+    return not pid_alive(pid)
 
 
 def port_open(port: int, host: str = "127.0.0.1") -> bool:
@@ -779,30 +859,53 @@ def build_remote_script(
     return "\n".join(lines) + "\n"
 
 
+def resolve_colab_ssh_identity() -> Optional[str]:
+    """Match google-colab-cli's key order (~/.ssh/id_ed25519, ~/.ssh/id_ecdsa)."""
+    ssh_dir = pathlib.Path.home() / ".ssh"
+    for key_name in ("id_ed25519", "id_ecdsa"):
+        pub = ssh_dir / f"{key_name}.pub"
+        priv = ssh_dir / key_name
+        if pub.exists() and priv.exists():
+            return str(priv)
+    return None
+
+
 def start_ssh_tunnel(colab_bin: str, ssh_bin: str, session_name: str, local_port: int, remote_port: int) -> int:
     ensure_private_dir(logs_dir())
     tunnel_log = logs_dir() / f"{session_name}-tunnel.log"
-    proxy_prefix = "PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring " if colab_token_path().exists() else ""
-    proxy_cmd = f"{proxy_prefix}{shlex.quote(colab_bin)} ssh --proxy-mode -s {shlex.quote(session_name)}"
+    # OpenSSH runs `exec <ProxyCommand>`, so bare `VAR=val cmd` fails with `not found`.
+    # Always wrap with `env` so ProxyCommand sets PYTHON_KEYRING_BACKEND cleanly.
+    proxy_cmd = (
+        f"env PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring "
+        f"{shlex.quote(colab_bin)} ssh --proxy-mode -s {shlex.quote(session_name)}"
+    )
     argv = [
         ssh_bin,
         "-N",
+        "-o", "BatchMode=yes",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
         "-o", "ExitOnForwardFailure=yes",
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
         "-o", f"ProxyCommand={proxy_cmd}",
-        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
-        "colab",
     ]
-    log_fh = open(tunnel_log, "ab")
+    identity = resolve_colab_ssh_identity()
+    if identity:
+        argv += ["-i", identity, "-o", "IdentitiesOnly=yes"]
+    argv += [
+        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+        "root@colab-runtime",
+    ]
+    log_fh = open(tunnel_log, "wb")
     proc = subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,
         stdout=log_fh,
         stderr=subprocess.STDOUT,
-        env=colab_env(),
+        env=colab_env(force_file_token=True),
         start_new_session=True,
     )
     log_fh.close()
@@ -833,6 +936,43 @@ def strip_keyring_warnings(text: str) -> str:
     return "\n".join(kept).strip()
 
 
+_ACTIVE_CHILD_PGIDS: set[int] = set()
+
+
+class _DeployCancelled(BaseException):
+    pass
+
+
+def _kill_proc_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=0.5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def run_cmd(
     argv: List[str],
     input_text: Optional[str] = None,
@@ -841,28 +981,58 @@ def run_cmd(
     timeout: Optional[float] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess:
-    kwargs: Dict[str, Any] = {
-        "text": True,
-        "capture_output": capture,
-        "check": check,
-        "timeout": timeout,
-        "env": env,
-    }
-    if input_text is not None:
-        kwargs["input"] = input_text
-    else:
-        kwargs["stdin"] = subprocess.DEVNULL
-    try:
+    if timeout is None:
+        kwargs: Dict[str, Any] = {
+            "text": True,
+            "capture_output": capture,
+            "check": check,
+            "env": env,
+        }
+        if input_text is not None:
+            kwargs["input"] = input_text
+        else:
+            kwargs["stdin"] = subprocess.DEVNULL
         return subprocess.run(argv, **kwargs)
+
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    _ACTIVE_CHILD_PGIDS.add(proc.pid)
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
     except subprocess.TimeoutExpired as e:
+        _kill_proc_group(proc)
+        try:
+            rem_out, rem_err = proc.communicate(timeout=1.0)
+        except Exception:
+            rem_out, rem_err = "", ""
+        out_s = (e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")) + (rem_out or "")
+        err_s = (e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")) + (rem_err or "")
         if check:
-            raise
+            raise subprocess.TimeoutExpired(argv, timeout, output=out_s, stderr=err_s) from None
         return subprocess.CompletedProcess(
             argv,
             returncode=124,
-            stdout=(e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")),
-            stderr=(e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")) or f"timed out after {timeout}s",
+            stdout=out_s,
+            stderr=err_s or f"timed out after {timeout}s",
         )
+    except BaseException:
+        _kill_proc_group(proc)
+        raise
+    finally:
+        _ACTIVE_CHILD_PGIDS.discard(proc.pid)
+
+    stdout = stdout or ""
+    stderr = stderr or ""
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, argv, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(argv, returncode=proc.returncode, stdout=stdout, stderr=stderr)
 
 
 # --------------------------------------------------------------------------- core actions
@@ -979,7 +1149,17 @@ def deploy_up(
 
     total_steps = 4 if not resolved_drive else 5
     step_i = 1
+    tunnel_pid: Optional[int] = None
+    prev_sigterm = None
     try:
+        def _on_cancel_signal(_signum: int, _frame: Any) -> None:
+            raise _DeployCancelled()
+
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_cancel_signal)
+        except (ValueError, OSError):
+            prev_sigterm = None
+
         # 1. Provision Colab runtime (supports AUTO failover across recipe's recommended_gpus,
         # plus automatic retry without --high-mem for single-shape large GPUs H100/G4/A100).
         attempt_timeout = 35 if is_auto_gpu else 55
@@ -1101,23 +1281,48 @@ def deploy_up(
         step_i += 1
         write_progress(step_i, total_steps, f"Opening private SSH tunnel on 127.0.0.1:{resolved_lport}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model)
         tunnel_pid = start_ssh_tunnel(colab_bin, ssh_bin, resolved_session, resolved_lport, resolved_rport)
+        write_progress(step_i, total_steps, f"Opening private SSH tunnel on 127.0.0.1:{resolved_lport}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model, tunnel_pid=tunnel_pid)
+        time.sleep(0.5)
+        if not child_alive(tunnel_pid):
+            tlog = logs_dir() / f"{resolved_session}-tunnel.log"
+            err_tail = ""
+            if tlog.exists():
+                tlines = clean_log_lines(tlog.read_text(encoding="utf-8", errors="replace"), max_lines=6)
+                err_tail = " | ".join(tlines)
+            detail = f": {err_tail}" if err_tail else f" (check {tlog})"
+            raise RuntimeError(f"SSH tunnel exited immediately{detail}")
 
         # 5. Wait for healthcheck (if requested)
         ready = False
         last_probe = "starting (installing/loading model)"
         if wait_ready:
-            write_progress(total_steps, total_steps, f"Waiting for {resolved_model} to load & answer {health_path}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model)
+            write_progress(total_steps, total_steps, f"Waiting for {resolved_model} to load & answer {health_path}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model, tunnel_pid=tunnel_pid)
             deadline = time.monotonic() + max(1, timeout_s)
             while time.monotonic() < deadline:
-                if not pid_alive(tunnel_pid):
-                    raise RuntimeError(f"SSH tunnel exited prematurely. Check {logs_dir() / (resolved_session + '-tunnel.log')}")
+                if not child_alive(tunnel_pid):
+                    tlog = logs_dir() / f"{resolved_session}-tunnel.log"
+                    err_tail = ""
+                    if tlog.exists():
+                        tlines = clean_log_lines(tlog.read_text(encoding="utf-8", errors="replace"), max_lines=6)
+                        err_tail = " | ".join(tlines)
+                    detail = f": {err_tail}" if err_tail else f" (check {tlog})"
+                    raise RuntimeError(f"SSH tunnel exited prematurely{detail}")
                 ok, msg = probe_http_health(resolved_lport, health_path, resolved_key, timeout_s=2.0)
                 last_probe = msg
                 if ok:
                     ready = True
                     break
                 time.sleep(2.0)
+    except _DeployCancelled:
+        if tunnel_pid:
+            terminate_process_group(tunnel_pid, wait_s=0.3)
+        raise RuntimeError("Deploy cancelled.") from None
     finally:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
         clear_progress()
 
     # 6. Persist history, active state, and mutualist endpoints
@@ -1183,7 +1388,7 @@ def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> D
     if not targets and session_name:
         # Even if local state is missing, still attempt `colab stop -s <name>`
         if colab_bin:
-            r = run_cmd([colab_bin, "stop", "-s", session_name], check=False, timeout=20, env=colab_env())
+            r = run_cmd([colab_bin, "stop", "-s", session_name], check=False, timeout=20, env=colab_env(force_file_token=True))
             if r.returncode == 0:
                 stopped.append(session_name)
             else:
@@ -1196,14 +1401,11 @@ def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> D
         pid = rec.get("tunnel_pid")
         if pid_alive(pid):
             try:
-                os.kill(int(pid), signal.SIGTERM)
-                time.sleep(0.2)
-                if pid_alive(pid):
-                    os.kill(int(pid), signal.SIGKILL)
+                terminate_process_group(int(pid), wait_s=0.4)
             except OSError as e:
                 warnings.append(f"kill tunnel {pid}: {e}")
         if colab_bin:
-            r = run_cmd([colab_bin, "stop", "-s", sname], check=False, timeout=20, env=colab_env())
+            r = run_cmd([colab_bin, "stop", "-s", sname], check=False, timeout=20, env=colab_env(force_file_token=True))
             if r.returncode != 0:
                 warnings.append(f"colab stop {sname}: {(r.stderr or r.stdout).strip()}")
         delete_session_state(sname)
@@ -1212,6 +1414,56 @@ def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> D
 
     synced = sync_mutualist(cfg)
     return {"stopped": stopped, "warnings": warnings, "mutualist_files": synced}
+
+
+def cancel_deploy() -> Dict[str, Any]:
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    data = load_json_file(progress_path(), None)
+    if not isinstance(data, dict) or not data.get("active"):
+        clear_progress()
+        return {
+            "cancelled": False,
+            "pid": None,
+            "killed": False,
+            "session": "",
+            "session_stopped": False,
+            "warnings": [],
+        }
+
+    pid_raw = data.get("pid")
+    pid = int(pid_raw) if isinstance(pid_raw, int) or (isinstance(pid_raw, str) and pid_raw.isdigit()) else None
+    tunnel_pid_raw = data.get("tunnel_pid")
+    tunnel_pid = int(tunnel_pid_raw) if isinstance(tunnel_pid_raw, int) or (isinstance(tunnel_pid_raw, str) and tunnel_pid_raw.isdigit()) else None
+    session = str(data.get("session") or "").strip()
+    warnings: List[str] = []
+
+    killed = False
+    if pid and pid != os.getpid():
+        killed = terminate_process_group(pid, wait_s=0.5)
+    if tunnel_pid and tunnel_pid != os.getpid():
+        terminate_process_group(tunnel_pid, wait_s=0.3)
+
+    clear_progress()
+
+    session_stopped = False
+    if session and colab_bin:
+        r = run_cmd([colab_bin, "stop", "-s", session], check=False, timeout=20, env=colab_env(force_file_token=True))
+        if r.returncode == 0:
+            session_stopped = True
+        else:
+            err_txt = strip_keyring_warnings(r.stderr or r.stdout)
+            if err_txt and "not found" not in err_txt.lower():
+                warnings.append(f"colab stop {session}: {err_txt}")
+
+    return {
+        "cancelled": True,
+        "pid": pid,
+        "killed": killed,
+        "session": session,
+        "session_stopped": session_stopped,
+        "warnings": warnings,
+    }
 
 
 def collect_status(session_name: Optional[str] = None, local_only: bool = False) -> Dict[str, Any]:
@@ -1235,6 +1487,8 @@ def collect_status(session_name: Optional[str] = None, local_only: bool = False)
                 [colab_bin, "ssh", "-s", rec["session"], "--",
                  "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader"],
                 check=False,
+                timeout=12,
+                env=colab_env(force_file_token=True),
             )
             if r.returncode == 0:
                 gpu_info = r.stdout.strip()
@@ -1671,7 +1925,12 @@ def cmd_logs(args: argparse.Namespace) -> int:
     if not colab_bin:
         print("colab CLI not found.", file=sys.stderr)
         return 1
-    r = run_cmd([colab_bin, "ssh", "-s", sname, "--", f"tail -n {int(args.lines)} /tmp/colab-gpu-{shlex.quote(sname)}.log"], check=False)
+    r = run_cmd(
+        [colab_bin, "ssh", "-s", sname, "--", f"tail -n {int(args.lines)} /tmp/colab-gpu-{shlex.quote(sname)}.log"],
+        check=False,
+        timeout=15,
+        env=colab_env(force_file_token=True),
+    )
     if r.stdout:
         print(r.stdout.rstrip())
     if r.stderr:
@@ -1722,6 +1981,26 @@ def cmd_down(args: argparse.Namespace) -> int:
             print(f"Stopped: {', '.join(res['stopped'])}")
         else:
             print("No active deployments to stop.")
+        for w in res["warnings"]:
+            print(f"warning: {w}", file=sys.stderr)
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    res = cancel_deploy()
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        if res["cancelled"]:
+            parts = []
+            if res.get("pid"):
+                parts.append(f"pid={res['pid']}")
+            if res.get("session"):
+                parts.append(f"session={res['session']}")
+            suffix = f" ({', '.join(parts)})" if parts else ""
+            print(f"Cancelled deploy{suffix}.")
+        else:
+            print("No active deploy to cancel.")
         for w in res["warnings"]:
             print(f"warning: {w}", file=sys.stderr)
     return 0
@@ -2420,6 +2699,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--all", action="store_true")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_down)
+
+    sp = sub.add_parser("cancel", help="Cancel an in-flight deploy and clean up any created session")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_cancel)
 
     sp = sub.add_parser("history", help="Show past deployments")
     sp.add_argument("-n", "--limit", type=int, default=20)

@@ -71,11 +71,12 @@ test('state helpers: recipe selection, AUTO failover preservation, argv builder,
   expect(parsePresetsJson('{"presets":{"q4":{"recipe":"qwen4-fp8","gpu":"G4","model":"Qwen/Qwen4-35B-A3B-FP8","local_port":8000}}}')[0]?.name).toBe('q4')
 })
 
-function stubCli(on: On) {
+function stubCli(on: On, opts?: { holdUp?: boolean }) {
   mock.store(on)
   const calls: string[][] = []
   const opened: string[] = []
   let deployed = false
+  let releaseUp: ((v: { value: { exitCode: number; stdout: string; stderr: string; isStdoutTruncated: boolean; isStderrTruncated: boolean } }) => void) | null = null
   const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
 
   on('session.start', (_$, ev) => ({ cwd: (ev as { cwd?: string }).cwd ?? '/tmp' }))
@@ -132,8 +133,20 @@ function stubCli(on: On) {
       return ok(JSON.stringify({ active: activeNow, count: activeNow.length }))
     }
     if (sub === 'up') {
+      if (opts?.holdUp) {
+        return new Promise(resolve => {
+          releaseUp = resolve
+        })
+      }
       deployed = true
       return ok(JSON.stringify({ session: 'qwen4-fp8-g4', url: 'http://127.0.0.1:8000/v1' }))
+    }
+    if (sub === 'cancel') {
+      if (releaseUp) {
+        releaseUp({ value: { exitCode: 1, stdout: JSON.stringify({ error: 'Deploy cancelled.' }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+        releaseUp = null
+      }
+      return ok(JSON.stringify({ cancelled: true, pid: 4242, killed: true, session: 'qwen4-fp8-g4', session_stopped: true, warnings: [] }))
     }
     if (sub === 'down') {
       deployed = false
@@ -262,4 +275,37 @@ test('pane lifecycle: /colab-gpu opens pane, deploys Qwen4 on G4, reveals key, s
   await new Promise(r => setTimeout(r, 20))
   txt = await allText(ui)
   expect(txt).toContain('logged into Google Colab')
+})
+
+test('cancelDeploy: pressing [c] Cancel deploy during deploying calls cancel --json and resets banner', async ($, on) => {
+  const rec = stubCli(on, { holdUp: true })
+  await startSession($)
+
+  await runCmd($, 'colab-gpu')
+  const ui = await mountPane($)
+  await new Promise(r => setTimeout(r, 20))
+
+  // Start deploy (stays in-flight because holdUp is true)
+  await ui.press({ key: 'cg-deploy' })
+  await new Promise(r => setTimeout(r, 20))
+
+  let txt = await allText(ui)
+  expect(txt).toContain('[c] Cancel deploy')
+  expect(txt).toContain('Provisioning')
+
+  // Recipe hotkeys must be disabled while deploying (no hotkey collision with [c])
+  const ggufBtn = await ui.find({ key: 'rec-qwen4-gguf' })
+  expect(ggufBtn.text).not.toContain('[c]')
+
+  // Cancel deploy -> invokes `cancel --json`, clears progress banner, shows confirmation note
+  await ui.press({ key: 'cg-cancel-deploy' })
+  await new Promise(r => setTimeout(r, 30))
+
+  const cancelCall = rec.calls.find(argv => argv.includes('cancel'))
+  expect(cancelCall).toBeDefined()
+  expect(cancelCall).toContain('--json')
+
+  txt = await allText(ui)
+  expect(txt).toContain('cancelled deploy')
+  expect(txt).not.toContain('[c] Cancel deploy')
 })

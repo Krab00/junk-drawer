@@ -116,6 +116,7 @@ export type DeployDraft = {
 
 export type ProgressInfo = {
   active: boolean
+  pid?: number
   step: number
   total: number
   stage: string

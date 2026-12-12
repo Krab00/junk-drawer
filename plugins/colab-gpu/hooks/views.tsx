@@ -18,6 +18,7 @@ export type PaneActs = {
   toggleHighMem(): void
   toggleDriveCache(): void
   deploy(): void
+  cancelDeploy(): void
   selectActive(idx: number): void
   stopOne(session: string): void
   stopAll(): void
@@ -102,13 +103,21 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
     </Box>
   )
 
-  const progressBanner = S.deploying || S.progress ? (
+  const inDeploy = Boolean(S.deploying || S.progress)
+  const progressBanner = inDeploy ? (
     <Box key="cg-progress" flexDirection="column" borderStyle="single" borderColor={P.warn} paddingX={1} marginTop={1}>
-      <Text bold color={P.warn} wrap="wrap">
-        {S.progress
-          ? `${spin} [${S.progress.step}/${S.progress.total}] ${progressBar(S.progress.step, S.progress.total)}  ${S.progress.stage}${elapsedSec ? ` (${elapsedSec}s)` : ''}`
-          : `${spin} ${progressBar(1, 4)}  Provisioning ${S.draft.gpu} & launching ${S.draft.model}… (${elapsedSec}s)`}
-      </Text>
+      <Box flexDirection="row" justifyContent="space-between" columnGap={2}>
+        <Box flexGrow={1} flexShrink={1}>
+          <Text bold color={P.warn} wrap="wrap">
+            {S.progress
+              ? `${spin} [${S.progress.step}/${S.progress.total}] ${progressBar(S.progress.step, S.progress.total)}  ${S.progress.stage}${elapsedSec ? ` (${elapsedSec}s)` : ''}`
+              : `${spin} ${progressBar(1, 4)}  Provisioning ${S.draft.gpu} & launching ${S.draft.model}… (${elapsedSec}s)`}
+          </Text>
+        </Box>
+        <Box flexShrink={0}>
+          <Button key="cg-cancel-deploy" plain hotkey="c" label="[c] Cancel deploy" onPress={act.cancelDeploy} />
+        </Box>
+      </Box>
     </Box>
   ) : null
 
@@ -116,7 +125,9 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
   let keys: string[] = ['1-4 tabs', 'tab/click select', 'r refresh', 'q close']
 
   if (S.tab === 'deploy') {
-    keys = ['1-4 tabs', 'a-i recipe', '0/5-9 GPU', 'd deploy', 'h high-mem', 'm drive', 'o edit', 'q close']
+    keys = inDeploy
+      ? ['1-4 tabs', 'c cancel deploy', '0/5-9 GPU', 'h high-mem', 'm drive', 'o edit', 'q close']
+      : ['1-4 tabs', 'a-i recipe', '0/5-9 GPU', 'd deploy', 'h high-mem', 'm drive', 'o edit', 'q close']
     const modelW = Math.max(16, cols - 38)
     const autoOrder = recipeAutoGpus(S.recipes, S.draft.recipe).join('→')
     body = (
@@ -132,7 +143,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
         </Box>
         {S.recipes.map((r, i) => {
           const picked = r.name === S.draft.recipe
-          const hk = !S.showEditFields ? RECIPE_KEYS[i] : undefined
+          const hk = !S.showEditFields && !inDeploy ? RECIPE_KEYS[i] : undefined
           const btnKey = `rec-${r.name}`
           const cursor = S.focused === btnKey || (S.deployFocus === 'recipes' && i === S.selRecipe)
           const vram = r.min_vram_gb ? `~${r.min_vram_gb}GB` : ''

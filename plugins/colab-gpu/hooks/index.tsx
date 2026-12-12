@@ -53,6 +53,7 @@ const S: PaneState = initialState()
 let isOpen = false
 let pollTimer: { cancel(): void } | null = null
 let pollInFlight = false
+let deployCancelled = false
 
 const reason = (err: unknown) => (err as Error)?.message ?? String(err)
 
@@ -86,7 +87,7 @@ function stopPoll() {
 
 function syncPoll($: $) {
   if (needsPolling()) {
-    if (!pollTimer) pollTimer = $.clock.every(2_500, () => void pollProgress($))
+    if (!pollTimer) pollTimer = $.clock.every(6_000, () => void pollProgress($))
   } else {
     stopPoll()
   }
@@ -107,7 +108,7 @@ async function pollProgress($: $): Promise<void> {
     if (r?.exitCode === 0) {
       const p = safeJsonParse<ProgressPayload>(r.stdout)
       if (p) {
-        S.progress = p.progress ?? null
+        if (!deployCancelled) S.progress = p.progress ?? null
         if (Array.isArray(p.active)) {
           // Preserve revealed plaintext key for existing sessions
           const prevKeys = new Map(S.active.map(a => [a.session, a.api_key_plain]))
@@ -129,6 +130,7 @@ async function pollProgress($: $): Promise<void> {
 }
 
 async function refreshAll($: $): Promise<void> {
+  if (!S.deploying) deployCancelled = false
   S.busy = true
   void redraw($)
   try {
@@ -198,6 +200,7 @@ async function togglePane($: $, initialTab?: Tab): Promise<void> {
 }
 
 async function doDeploy($: $): Promise<void> {
+  deployCancelled = false
   S.busy = true
   S.deploying = true
   S.deployStartedAt = Date.now()
@@ -212,6 +215,7 @@ async function doDeploy($: $): Promise<void> {
   try {
     const argv = ['python3', ...buildDeployArgv(cliScript($), S.draft)]
     const r = await $.process.run(argv, { timeoutMs: 180_000 })
+    if (deployCancelled) return
     if (r.exitCode !== 0) {
       S.note = `✗ ${cliError(r, 'deploy failed')}`
     } else {
@@ -221,6 +225,7 @@ async function doDeploy($: $): Promise<void> {
       S.tab = 'active'
     }
   } catch (err) {
+    if (deployCancelled) return
     S.note = `✗ ${reason(err)}`
   } finally {
     S.deploying = false
@@ -228,8 +233,33 @@ async function doDeploy($: $): Promise<void> {
     S.progress = null
     S.busy = false
   }
+  if (deployCancelled) return
   await refreshAll($)
   if (S.active.some(a => !a.http_ready)) void pollProgress($)
+}
+
+async function doCancelDeploy($: $): Promise<void> {
+  deployCancelled = true
+  S.deploying = false
+  S.deployStartedAt = 0
+  S.progress = null
+  S.busy = false
+  stopPoll()
+  S.note = 'cancelling deploy…'
+  void redraw($)
+  try {
+    const r = await runCli($, ['cancel', '--json'], 25_000)
+    S.note = r.exitCode === 0 ? '✓ cancelled deploy' : `✗ ${cliError(r, 'cancel failed')}`
+  } catch (err) {
+    S.note = `✗ ${reason(err)}`
+  } finally {
+    S.deploying = false
+    S.deployStartedAt = 0
+    S.progress = null
+    S.busy = false
+    stopPoll()
+    void redraw($)
+  }
 }
 
 async function doStop($: $, session?: string, all = false): Promise<void> {
@@ -512,6 +542,7 @@ export const register: Register = (on, _options) => {
       toggleHighMem: () => { S.draft = { ...S.draft, highMem: !S.draft.highMem }; void redraw($) },
       toggleDriveCache: () => { S.draft = { ...S.draft, driveCache: !S.draft.driveCache }; void redraw($) },
       deploy: () => void doDeploy($),
+      cancelDeploy: () => void doCancelDeploy($),
       selectActive: idx => { S.selActive = clampIndex(idx, S.active.length); void redraw($) },
       stopOne: s => void doStop($, s, false),
       stopAll: () => void doStop($, undefined, true),

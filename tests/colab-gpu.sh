@@ -27,6 +27,11 @@ case "${1:-}" in
   usage) echo "Balance: 2000.00 CU (rate: 0.00 CU/h)" ;;
   sessions) echo "No active sessions" ;;
   new)
+    if [ -n "${STUB_SLOW_NEW:-}" ]; then
+      sleep 30 &
+      wait $!
+      exit 0
+    fi
     req_gpu=""
     prev=""
     for arg in "$@"; do
@@ -119,6 +124,13 @@ case "$key" in sk-colab-*) ;; *) fail "unexpected api_key: $key" ;; esac
 # Verify colab new --gpu G4 was called (without --high-mem for single-shape large GPUs)
 grep -q "new -s qwen4-fp8-g4 --gpu G4" "$tmp/stub.log" || fail "colab new args missing"
 
+# Verify start_ssh_tunnel uses `env PYTHON_KEYRING_BACKEND=...` (never bare `ProxyCommand=PYTHON_KEYRING_BACKEND=...`) and targets root@colab-runtime
+grep -q "ProxyCommand=env PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring " "$tmp/stub.log" || fail "SSH ProxyCommand must wrap env var with 'env': $(grep '^SSH ' "$tmp/stub.log")"
+if grep -q "ProxyCommand=PYTHON_KEYRING_BACKEND=" "$tmp/stub.log"; then
+    fail "SSH ProxyCommand must never use bare VAR=val without env"
+fi
+grep -q "root@colab-runtime" "$tmp/stub.log" || fail "SSH target must be root@colab-runtime"
+
 # Verify mutualist file has colab endpoint FIRST and preserves foreign endpoint SECOND
 [ "$(jq -r '.endpoints | length' "$USER_MUT")" = "2" ] || fail "expected 2 mutualist endpoints"
 [ "$(jq -r '.endpoints[0].name' "$USER_MUT")" = "colab-qwen4-fp8-g4" ] || fail "colab endpoint should be first"
@@ -197,6 +209,62 @@ run_cli up --recipe qwen4-fp8 --gpu G4 --port 18093 --no-wait --json >/dev/null
 snap_after=$(run_cli snapshot --json)
 [ "$(jq -r '.gpu_busy | has("G4")' <<<"$snap_after")" = "false" ] || fail "G4 should be cleared from gpu_busy after success: $snap_after"
 run_cli down --all --json >/dev/null
+
+# 10c. Immediate SSH tunnel failure surfaces tunnel log error cleanly
+cat > "$STUB/ssh-fail" <<'EOF'
+#!/usr/bin/env bash
+echo "Permission denied (publickey)." >&2
+exit 255
+EOF
+chmod +x "$STUB/ssh-fail"
+if fail_out=$(COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DIR="$STATE" COLAB_GPU_COLAB_BIN="$STUB/colab" COLAB_GPU_SSH_BIN="$STUB/ssh-fail" STUB_LOG="$tmp/stub.log" "$cli" up --recipe qwen4-fp8 --gpu G4 --port 18094 --no-wait --json 2>&1); then
+    fail "expected up to fail when SSH tunnel dies immediately, got: $fail_out"
+fi
+grep -q "Permission denied (publickey)" <<<"$fail_out" || fail "expected tunnel log error to be surfaced, got: $fail_out"
+
+# 10d. cancel --json when no deploy is active, and when a real in-flight deploy is running
+cancel_empty=$(run_cli cancel --json)
+[ "$(jq -r '.cancelled' <<<"$cancel_empty")" = "false" ] || fail "cancel when idle should return cancelled=false: $cancel_empty"
+
+STUB_SLOW_NEW=1 run_cli up --recipe qwen4-fp8 --gpu G4 --port 18095 --no-wait --json > "$tmp/slow-up.out" 2>&1 &
+SLOW_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if [ -f "$STATE/progress.json" ]; then break; fi
+    sleep 0.1
+done
+[ -f "$STATE/progress.json" ] || fail "progress.json was not written during slow deploy"
+prog_pid=$(jq -r '.pid' "$STATE/progress.json")
+[ -n "$prog_pid" ] && [ "$prog_pid" != "null" ] && [ "$prog_pid" -gt 0 ] || fail "progress.json missing active pid: $(cat "$STATE/progress.json")"
+[ "$(jq -r '.session' "$STATE/progress.json")" = "qwen4-fp8-g4" ] || fail "progress.json missing session: $(cat "$STATE/progress.json")"
+
+cancel_active=$(run_cli cancel --json)
+[ "$(jq -r '.cancelled' <<<"$cancel_active")" = "true" ] || fail "cancel when active should return cancelled=true: $cancel_active"
+[ "$(jq -r '.killed' <<<"$cancel_active")" = "true" ] || fail "cancel should report killed=true: $cancel_active"
+[ "$(jq -r '.session' <<<"$cancel_active")" = "qwen4-fp8-g4" ] || fail "cancel should report session: $cancel_active"
+[ "$(jq -r '.session_stopped' <<<"$cancel_active")" = "true" ] || fail "cancel should stop session via colab stop: $cancel_active"
+[ ! -e "$STATE/progress.json" ] || fail "progress.json should be cleared after cancel"
+wait "$SLOW_PID" 2>/dev/null || true
+if kill -0 "$prog_pid" 2>/dev/null; then
+    fail "deploy process $prog_pid is still alive after cancel"
+fi
+
+# 10e. run_cmd timeout kills the ENTIRE process group (no orphaned child processes)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$cli" "$tmp/orphan.pid" <<'PY'
+import importlib.machinery, importlib.util, os, pathlib, sys, time
+
+cli_path, pid_file = sys.argv[1], pathlib.Path(sys.argv[2])
+loader = importlib.machinery.SourceFileLoader("colab_gpu_mod", cli_path)
+spec = importlib.util.spec_from_loader("colab_gpu_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+cmd = ["bash", "-c", f"sleep 30 & echo $! > {pid_file}; wait"]
+res = mod.run_cmd(cmd, check=False, timeout=0.6)
+assert res.returncode == 124, f"expected returncode 124, got {res.returncode}"
+child_pid = int(pid_file.read_text().strip())
+time.sleep(0.1)
+assert not mod.pid_alive(child_pid), f"orphaned child pid {child_pid} survived run_cmd timeout"
+PY
 
 # 11. offline web panel: SSH hint, GET /api/state, and CSRF rejection on POST without token
 WEB_OUT="$tmp/web.out"
