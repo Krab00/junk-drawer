@@ -15,12 +15,23 @@ export interface RequestOptions {
   stats?: { requests: number; generationMs?: number }
 }
 
+export type ThinkStripKind = 'leading_block' | 'unclosed' | 'prefilled'
+
+// r10 C3: set when extractThinkTags cut text from content (removed = the exact raw text cut, tags included).
+// Never part of message, so it never goes back to the model.
+export interface ThinkStrip {
+  kind: ThinkStripKind
+  removed: string
+  blank: boolean // r10 F1: the cut text between the tags (prefilled: before the close tag) is whitespace-only
+}
+
 export interface CompletionResultBase {
   message: AssistantMessage
   finishReason?: string
   usage?: Usage
   firstTokenMs?: number
   servedBy?: string
+  thinkStrip?: ThinkStrip
 }
 
 export type CompletionResult =
@@ -129,6 +140,15 @@ function parseUsage(v: unknown): Usage | undefined {
 const OPEN_THINK_LEADING_RE = /^\s*<think>/i
 const CLOSE_THINK = '</think>'
 
+// Index of the first </think> (any case) at or after from, searched on raw itself: an index taken from
+// raw.toLowerCase() can be shifted by a character whose lower case is longer (e.g. "İ").
+function indexOfCloseThink(raw: string, from = 0): number {
+  const re = /<\/think>/gi
+  re.lastIndex = from
+  const m = re.exec(raw)
+  return m ? m.index : -1
+}
+
 // Strip a leading <think>...</think> (or unclosed leading <think>... on finishReason==='length', or prefilled ...</think>) block; leave mid-text tags untouched.
 export function extractThinkTags(
   raw: string,
@@ -137,7 +157,7 @@ export function extractThinkTags(
   const m = OPEN_THINK_LEADING_RE.exec(raw)
   if (m) {
     const afterOpen = m[0].length
-    const closeIdx = raw.toLowerCase().indexOf(CLOSE_THINK, afterOpen)
+    const closeIdx = indexOfCloseThink(raw, afterOpen)
     if (closeIdx !== -1) {
       const thinking = raw.slice(afterOpen, closeIdx).trim()
       const rest = raw.slice(closeIdx + CLOSE_THINK.length).replace(/^(?:\r?\n)+/, '')
@@ -149,7 +169,7 @@ export function extractThinkTags(
     return { content: raw, thinking: '' }
   }
   if (opts?.prefilledThinkTag === true) {
-    const closeIdx = raw.toLowerCase().indexOf(CLOSE_THINK)
+    const closeIdx = indexOfCloseThink(raw)
     if (closeIdx !== -1) {
       const thinking = raw.slice(0, closeIdx).trim()
       const rest = raw.slice(closeIdx + CLOSE_THINK.length).replace(/^(?:\r?\n)+/, '')
@@ -157,6 +177,17 @@ export function extractThinkTags(
     }
   }
   return { content: raw, thinking: '' }
+}
+
+// r10 C3: what extractThinkTags cut from raw, or undefined when it cut nothing (content is always a suffix of raw).
+function describeThinkStrip(raw: string, content: string, thinking: string): ThinkStrip | undefined {
+  if (content === raw) return undefined
+  const removed = raw.slice(0, raw.length - content.length)
+  const m = OPEN_THINK_LEADING_RE.exec(raw)
+  const kind: ThinkStripKind = m
+    ? (indexOfCloseThink(raw, m[0].length) !== -1 ? 'leading_block' : 'unclosed')
+    : 'prefilled'
+  return { kind, removed, blank: thinking.trim() === '' }
 }
 
 function parseJsonCompletion(
@@ -190,10 +221,12 @@ function parseJsonCompletion(
       : ''
   let visibleContent: string | null = null
   let extractedThinking = ''
+  let thinkStrip: ThinkStrip | undefined
   if (typeof m.content === 'string') {
     if (stripThinkTags && rc === '') {
       const ext = extractThinkTags(m.content, { finishReason, prefilledThinkTag })
       extractedThinking = ext.thinking
+      thinkStrip = describeThinkStrip(m.content, ext.content, ext.thinking)
       visibleContent = hasToolCalls && ext.content.trim() === '' ? null : ext.content
     } else {
       visibleContent = hasToolCalls && m.content === '' ? null : m.content
@@ -209,6 +242,7 @@ function parseJsonCompletion(
   const usage = parseUsage(obj?.usage)
   if (usage !== undefined) done.usage = usage
   if (servedBy !== undefined) done.servedBy = servedBy
+  if (thinkStrip !== undefined) done.thinkStrip = thinkStrip
   return { done, ...(generationMs !== undefined ? { generationMs } : {}) }
 }
 
@@ -376,10 +410,12 @@ async function streamAttempt(
   const toolCalls = [...toolCallsMap.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v)
   let msgContent: string | null = null
   let extractedThinking = ''
+  let thinkStrip: ThinkStrip | undefined
   if (hasContent) {
     if (stripThinkTags && reasoningContent.trim() === '') {
       const ext = extractThinkTags(content, { finishReason, prefilledThinkTag })
       extractedThinking = ext.thinking
+      thinkStrip = describeThinkStrip(content, ext.content, ext.thinking)
       msgContent = toolCalls.length > 0 && ext.content.trim() === '' ? null : ext.content
     } else {
       msgContent = toolCalls.length > 0 && content === '' ? null : content
@@ -395,6 +431,7 @@ async function streamAttempt(
   if (usage !== undefined) done.usage = usage
   if (firstTokenMs !== undefined) done.firstTokenMs = firstTokenMs
   if (servedBy !== undefined) done.servedBy = servedBy
+  if (thinkStrip !== undefined) done.thinkStrip = thinkStrip
   return { done, generationMs }
 }
 

@@ -619,3 +619,75 @@ test('F5 (r8 A3): a network error before the first byte carries network: true, w
   expect(r).toMatchObject({ network: true })
   expect('error' in r && r.error).toContain('fetch failed')
 })
+
+test('r10 C3: thinkStrip marks what extractThinkTags cut (JSON and SSE, three kinds), never in message, absent when nothing was cut', async () => {
+  const json = (content: string, finish?: string, extra: Record<string, unknown> = {}) => ({
+    status: 200, ok: true, headers: { 'content-type': 'application/json' },
+    text: JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content, ...extra }, ...(finish ? { finish_reason: finish } : {}) }] }),
+  })
+  const sse = (content: string, finish = 'stop', rc?: string) => {
+    const f = fakeDeps()
+    f.deps.fetchStream = () => {
+      const chunks = [
+        ...(rc !== undefined ? ['data: ' + JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: rc } }] }) + '\n'] : []),
+        'data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason: finish }] }) + '\n',
+        'data: [DONE]\n',
+      ]
+      return {
+        async *[Symbol.asyncIterator]() { for (const c of chunks) yield c },
+        result: Promise.resolve({ status: 200, ok: true, headers: {}, text: '' }),
+      }
+    }
+    return f
+  }
+  const cases: { raw: string; finish?: string; cfg?: Partial<Config>; kind: string; removed: string; content: string; blank: boolean }[] = [
+    { raw: '  <think>hidden</think>\n\n VISIBLE', kind: 'leading_block', removed: '  <think>hidden</think>\n\n', content: ' VISIBLE', blank: false },
+    { raw: '<think></think>x', kind: 'leading_block', removed: '<think></think>', content: 'x', blank: true },
+    { raw: '<think>\n\n</think>\n\nhi', kind: 'leading_block', removed: '<think>\n\n</think>\n\n', content: 'hi', blank: true },
+    { raw: '<think>cut off', finish: 'length', kind: 'unclosed', removed: '<think>cut off', content: '', blank: false },
+    { raw: 'plan...\n</think>\nWarsaw', cfg: { prefilledThinkTag: true }, kind: 'prefilled', removed: 'plan...\n</think>\n', content: 'Warsaw', blank: false },
+    { raw: ' \n</think>Warsaw', cfg: { prefilledThinkTag: true }, kind: 'prefilled', removed: ' \n</think>', content: 'Warsaw', blank: true },
+  ]
+  for (const c of cases) {
+    const f = fakeDeps()
+    f.replies.push(json(c.raw, c.finish))
+    const rj = await requestCompletion({ ...CFG, ...c.cfg }, BODY, f.deps)
+    expect('message' in rj && rj.thinkStrip).toEqual({ kind: c.kind, removed: c.removed, blank: c.blank })
+    expect('message' in rj && rj.message.content).toBe(c.content)
+    expect(JSON.stringify('message' in rj && rj.message)).not.toContain('thinkStrip')
+    const rs = await requestCompletion({ ...CFG, ...c.cfg }, BODY, sse(c.raw, c.finish ?? 'stop').deps)
+    expect('message' in rs && rs.thinkStrip).toEqual({ kind: c.kind, removed: c.removed, blank: c.blank })
+    expect('message' in rs && rs.message.content).toBe(c.content)
+  }
+  // nothing cut: plain text, mid-text tags, unclosed on stop, endpoint reasoning_content, strip_think_tags false, prefilled with reasoning off
+  const none: { raw: string; cfg?: Partial<Config>; rc?: string; body?: ChatRequest }[] = [
+    { raw: 'plain answer' },
+    { raw: 'Wrap text as <think>hidden</think> and then print VISIBLE.' },
+    { raw: '<think>cut off before close' },
+    { raw: '<think>a</think>b', rc: 'endpoint reasoning' },
+    { raw: '<think>a</think>b', cfg: { stripThinkTags: false } },
+    { raw: 'a</think>b', cfg: { prefilledThinkTag: true }, body: { ...BODY, chat_template_kwargs: { enable_thinking: false } } },
+  ]
+  for (const c of none) {
+    const f = fakeDeps()
+    f.replies.push(json(c.raw, 'stop', c.rc !== undefined ? { reasoning_content: c.rc } : {}))
+    const rj = await requestCompletion({ ...CFG, ...c.cfg }, c.body ?? BODY, f.deps)
+    expect('message' in rj && rj.thinkStrip).toBeUndefined()
+    expect('message' in rj && rj.message.content).toBe(c.raw)
+    const rs = await requestCompletion({ ...CFG, ...c.cfg }, c.body ?? BODY, sse(c.raw, 'stop', c.rc).deps)
+    expect('message' in rs && rs.thinkStrip).toBeUndefined()
+    expect('message' in rs && rs.message.content).toBe(c.raw)
+  }
+})
+
+test('r10 review note: extractThinkTags finds the close tag on raw itself, so a character with a longer lower case does not shift the cut', async () => {
+  expect(extractThinkTags('<think>İ</think>abc')).toEqual({ content: 'abc', thinking: 'İ' })
+  expect(extractThinkTags('<think>İİ</THINK>\nabc')).toEqual({ content: 'abc', thinking: 'İİ' })
+  expect(extractThinkTags('İ plan</think>abc', { prefilledThinkTag: true })).toEqual({ content: 'abc', thinking: 'İ plan' })
+  // the marker reports the true cut on the JSON path
+  const f = fakeDeps()
+  f.replies.push(reply({ content: '<think>İ</think>abc' }))
+  const r = await requestCompletion(CFG, BODY, f.deps)
+  expect('message' in r && r.message).toEqual({ role: 'assistant', content: 'abc', reasoning_content: 'İ' })
+  expect('message' in r && r.thinkStrip).toEqual({ kind: 'leading_block', removed: '<think>İ</think>', blank: false })
+})

@@ -275,6 +275,7 @@ export interface History {
   pending_tool_call_id?: string // set while an ask_caller question waits for the caller's answer
   allow_questions?: boolean // N11 + F2: stored when given explicitly (true or false); a continuation without allow_questions inherits it
   question_invited?: boolean // A-11: the latest non-empty caller prompt invited a question (true only)
+  prompt_think_tag?: boolean // r10 F4: a caller prompt sent in this conversation contained a think tag (true only, never cleared, never sent)
   runner?: RunnerKind
   runner_session_id?: string
   last_status?: 'done' | 'needs_input' | 'incomplete'

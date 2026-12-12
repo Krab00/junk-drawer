@@ -89,6 +89,7 @@ function isHistory(v: unknown): v is History {
     && (h.pending_tool_call_id === undefined || typeof h.pending_tool_call_id === 'string')
     && (h.allow_questions === undefined || typeof h.allow_questions === 'boolean')
     && (h.question_invited === undefined || typeof h.question_invited === 'boolean')
+    && (h.prompt_think_tag === undefined || typeof h.prompt_think_tag === 'boolean')
     && (h.runner === undefined || isRunnerKind(h.runner))
     && (h.runner_session_id === undefined || typeof h.runner_session_id === 'string')
     && (h.last_status === undefined || h.last_status === 'done' || h.last_status === 'needs_input' || h.last_status === 'incomplete')
