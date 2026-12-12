@@ -449,3 +449,27 @@ test('wait-gpu detached deploy: [w] spawns --wait-gpu --detach, polls last_deplo
   expect(rec.calls.some(argv => argv.includes('notify-test'))).toBe(true)
   expect(rec.toasts.some(t => t.includes('test notification sent'))).toBe(true)
 })
+
+test('PromptHint segment: renders ⚡ colab-gpu beside existing hint and opens pane on press', async ($, on) => {
+  const rec = stubCli(on)
+  on('ui.render', { component: 'PromptHint' }, (ctx, ev) => {
+    const { Text } = ctx.ui.resolve(ev)
+    return <Text key="engine-hint">engine-hint</Text>
+  })
+  await startSession($)
+
+  const hint = await $.ui.mount({
+    plugin: 'colab-gpu',
+    surface: 'terminal',
+    component: 'PromptHint',
+    props: {} as never,
+  })
+  const txt = await allText(hint)
+  expect(txt).toContain('engine-hint')
+  expect(txt).toContain('⚡')
+  expect(txt).toContain('colab-gpu')
+
+  await hint.press({ key: 'colab-gpu-hint' })
+  await new Promise(r => setTimeout(r, 20))
+  expect(rec.opened).toContain(PANE_ID)
+})

@@ -589,17 +589,21 @@ export const register: Register = (on, _options) => {
     return next(e)
   })
 
-  on('ui.render', { component: 'PromptHint' }, ($, e: RenderInput<'PromptHint'>, next) => {
-    const base = next(e)
+  on('ui.render', { component: 'PromptHint' }, async ($, e: RenderInput<'PromptHint'>, next) => {
     const { Box, Button, Text } = $.ui.resolve(e) as Els
+    const below = await next(e).catch(() => undefined)
     const first = S.active[0]
     const label = first ? `${first.gpu} · ${first.model.split('/').pop()}` : 'colab-gpu'
+    const btn = (
+      <Button key="colab-gpu-hint" plain label={label} onPress={() => void togglePane($, first ? 'active' : 'deploy')}>
+        <Text color={first ? 'success' : 'claude'}>⚡</Text> {label}
+      </Button>
+    )
+    const parts = [below, btn].filter(Boolean)
+    if (parts.length === 1) return parts[0]!
     return (
-      <Box flexDirection="row" columnGap={2}>
-        {base}
-        <Button key="colab-gpu-hint" plain label={label} onPress={() => void togglePane($, first ? 'active' : 'deploy')}>
-          <Text color={first ? 'success' : 'claude'}>⚡</Text> {label}
-        </Button>
+      <Box flexDirection="row" gap={2}>
+        {parts}
       </Box>
     )
   })
