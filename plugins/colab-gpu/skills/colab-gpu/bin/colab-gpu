@@ -522,9 +522,14 @@ def clean_log_lines(raw: str, max_lines: int = 8) -> List[str]:
 
 
 def ssh_control_socket(session_name: str) -> pathlib.Path:
-    base = pathlib.Path(tempfile.gettempdir()) / f"colab-gpu-ssh-{os.getuid()}"
-    digest = hashlib.sha256(f"{state_dir()}:{session_name}".encode("utf-8")).hexdigest()[:16]
-    return base / f"{digest}.sock"
+    # OpenSSH's muxserver_listen() appends a 17-byte ".XXXXXXXXXXXXXXX" suffix,
+    # so ControlPath must stay <= 86 bytes (macOS 104 - 1 - 17). Prefer /tmp directly.
+    tmp_root = pathlib.Path("/tmp")
+    if not (tmp_root.is_dir() and os.access(tmp_root, os.W_OK | os.X_OK)):
+        tmp_root = pathlib.Path(tempfile.gettempdir())
+    base = tmp_root / f"cg-ssh-{os.getuid()}"
+    digest = hashlib.sha256(f"{state_dir()}:{session_name}".encode("utf-8")).hexdigest()[:12]
+    return base / f"{digest}.s"
 
 
 def cleanup_ssh_control_socket(session_name: str) -> None:
@@ -582,13 +587,20 @@ def run_remote_shell(
 
     # Path 2: `colab exec` fallback when SSH tunnel is alive (avoids Colab HTTP 429)
     if _is_tunnel_alive_for_session(session_name, tunnel_pid=tunnel_pid) and colab_bin:
+        tok = secrets.token_hex(8)
+        start_marker = f"__CG_OUT_START_{tok}__"
+        end_marker = f"__CG_OUT_END_{tok}__"
         py_code = (
             "import subprocess, sys\n"
             f"r = subprocess.run(['bash', '-lc', {json.dumps(shell_cmd)}], capture_output=True, text=True)\n"
+            f"sys.stdout.write({json.dumps(chr(10) + start_marker + chr(10))})\n"
             "if r.stdout:\n"
             "    sys.stdout.write(r.stdout)\n"
+            f"sys.stdout.write({json.dumps(end_marker + chr(10))})\n"
+            "sys.stdout.flush()\n"
             "if r.stderr:\n"
             "    sys.stderr.write(r.stderr)\n"
+            "    sys.stderr.flush()\n"
             "if r.returncode != 0:\n"
             "    sys.exit(r.returncode)\n"
         )
@@ -600,10 +612,24 @@ def run_remote_shell(
             timeout=timeout,
             env=colab_env(force_file_token=True),
         )
+        raw_out = r.stdout or ""
+        start_tag = f"{start_marker}\n"
+        s_idx = raw_out.find(start_tag)
+        if s_idx != -1:
+            body_start = s_idx + len(start_tag)
+            e_idx = raw_out.find(end_marker, body_start)
+            clean_out = raw_out[body_start:e_idx] if e_idx != -1 else raw_out[body_start:]
+        else:
+            # Strip google-colab-cli auto-update/notice lines if markers were not echoed (e.g. non-exec stubs)
+            clean_out = "\n".join(
+                ln for ln in raw_out.splitlines() if not ln.lstrip().startswith("[colab]")
+            )
+            if raw_out.endswith("\n") and clean_out:
+                clean_out += "\n"
         return subprocess.CompletedProcess(
             r.args,
             r.returncode,
-            stdout=r.stdout,
+            stdout=clean_out,
             stderr=strip_keyring_warnings(r.stderr),
         )
 
@@ -1173,8 +1199,20 @@ def build_remote_script(
                     "for mod_req in sys.argv[2:]:",
                     "    if importlib.util.find_spec(mod_req) is None:",
                     "        sys.exit(1)",
+                    'spec = importlib.util.find_spec("vllm")',
+                    "if spec is None:",
+                    "    sys.exit(1)",
                     "if not name:",
                     "    sys.exit(0)",
+                    "if spec.submodule_search_locations:",
+                    "    root = pathlib.Path(list(spec.submodule_search_locations)[0])",
+                    '    for rel in ("tool_parsers", "entrypoints/openai/tool_parsers"):',
+                    "        d = root / rel",
+                    "        if d.is_dir():",
+                    '            for p in d.rglob("*.py"):',
+                    '                txt = p.read_text(encoding="utf-8", errors="ignore")',
+                    "                if name in p.stem or f'\"{name}\"' in txt or f\"'{name}'\" in txt:",
+                    "                    sys.exit(0)",
                     "for mod in (",
                     '    "vllm.tool_parsers",',
                     '    "vllm.entrypoints.openai.tool_parsers",',
@@ -1197,16 +1235,6 @@ def build_remote_script(
                     "                    pass",
                     "    except Exception:",
                     "        pass",
-                    'spec = importlib.util.find_spec("vllm")',
-                    "if spec and spec.submodule_search_locations:",
-                    "    root = pathlib.Path(list(spec.submodule_search_locations)[0])",
-                    '    for rel in ("tool_parsers", "entrypoints/openai/tool_parsers"):',
-                    "        d = root / rel",
-                    "        if d.is_dir():",
-                    '            for p in d.rglob("*.py"):',
-                    '                txt = p.read_text(encoding="utf-8", errors="ignore")',
-                    "                if name in p.stem or f'\"{name}\"' in txt or f\"'{name}'\" in txt:",
-                    "                    sys.exit(0)",
                     "sys.exit(1)",
                     "__VLLM_CHECK__",
                 ]
@@ -1243,7 +1271,7 @@ def build_remote_script(
                     "__VLLM_WHL__",
                     "    )",
                     '    if [ -n "$WHL_URL" ]; then',
-                    '      uv pip install --python "$VENV_DIR/bin/python" --force-reinstall --no-deps "$WHL_URL"',
+                    '      uv pip install --python "$VENV_DIR/bin/python" --pre --torch-backend=auto --force-reinstall "$WHL_URL"',
                     "    fi",
                     "  fi",
                 ]
@@ -1633,7 +1661,6 @@ def deploy_up(
         list(auto_gpu_candidates(recipe)) if is_auto_gpu else ([None] if resolved_tpu else [requested_gpu])
     )
     resolved_gpu: Optional[str] = requested_gpu
-    merged_extra = merge_recipe_extra_args(recipe, resolved_gpu, extra_args)
     preview_accel = (resolved_tpu or (candidates[0] if is_auto_gpu else requested_gpu) or "cpu").lower()
     resolved_session = sanitize_session_name(session_name or f"{recipe['name']}-{preview_accel}")
 
@@ -2055,8 +2082,8 @@ def deploy_up(
     except _DeployCancelled:
         if tunnel_pid:
             terminate_process_group(tunnel_pid, wait_s=0.3)
-        if resolved_session:
-            cleanup_ssh_control_socket(resolved_session)
+            if resolved_session:
+                cleanup_ssh_control_socket(resolved_session)
         if provisioned and resolved_session and colab_bin:
             try:
                 run_cmd([colab_bin, "stop", "-s", resolved_session], check=False, timeout=20, env=colab_env(force_file_token=True))
@@ -2073,8 +2100,8 @@ def deploy_up(
     except Exception as exc:
         if tunnel_pid:
             terminate_process_group(tunnel_pid, wait_s=0.3)
-        if resolved_session:
-            cleanup_ssh_control_socket(resolved_session)
+            if resolved_session:
+                cleanup_ssh_control_socket(resolved_session)
         if provisioned and resolved_session and colab_bin:
             try:
                 run_cmd([colab_bin, "stop", "-s", resolved_session], check=False, timeout=20, env=colab_env(force_file_token=True))
@@ -2241,8 +2268,8 @@ def cancel_deploy() -> Dict[str, Any]:
             warnings.append(f"refused to signal pid {pid}: not a colab-gpu process")
     if tunnel_pid and tunnel_pid != os.getpid():
         terminate_process_group(tunnel_pid, wait_s=0.3)
-    if session:
-        cleanup_ssh_control_socket(session)
+        if session:
+            cleanup_ssh_control_socket(session)
 
     clear_progress()
 

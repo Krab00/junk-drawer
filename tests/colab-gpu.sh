@@ -64,10 +64,20 @@ case "${1:-}" in
     ;;
   stop|drivemount) exit 0 ;;
   exec)
+    if [ -n "${STUB_EXEC_RUN_PY:-}" ]; then
+      echo "[colab] A new version of Colab CLI is available (0.9.0). Run: pip install -U google-colab-cli"
+      python3 -
+      rc=$?
+      echo "[colab] Update check complete."
+      exit "$rc"
+    fi
     if [ -n "${STUB_EXEC_STDIN_FILE:-}" ]; then
       cat > "$STUB_EXEC_STDIN_FILE"
     else
       cat >/dev/null
+    fi
+    if [ -n "${STUB_EXEC_BANNER:-}" ]; then
+      echo "[colab] A new version of Colab CLI is available (0.9.0). Run: pip install -U google-colab-cli"
     fi
     if [ -n "${STUB_EXEC_STDOUT_FILE:-}" ] && [ -f "$STUB_EXEC_STDOUT_FILE" ]; then
       cat "$STUB_EXEC_STDOUT_FILE"
@@ -152,7 +162,10 @@ for qrec in qwen4-fp8 qwen4-bf16; do
         grep -q "export VLLM_USE_RUST_FRONTEND=1" <<<"$rscript" || fail "$qrec/$qgpu missing VLLM_USE_RUST_FRONTEND=1"
         grep -q "export VLLM_ENGINE_READY_TIMEOUT_S=3600" <<<"$rscript" || fail "$qrec/$qgpu missing VLLM_ENGINE_READY_TIMEOUT_S=3600"
         grep -q "_has_vllm_ready" <<<"$rscript" || fail "$qrec/$qgpu missing _has_vllm_ready parser check"
-        grep -q -- "--force-reinstall --no-deps" <<<"$rscript" || fail "$qrec/$qgpu missing direct nightly wheel fallback"
+        grep -q -- "--pre --torch-backend=auto --force-reinstall" <<<"$rscript" || fail "$qrec/$qgpu missing direct nightly wheel fallback with deps"
+        if grep -q -- "--no-deps" <<<"$rscript"; then
+            fail "$qrec/$qgpu direct nightly wheel fallback must NOT pass --no-deps"
+        fi
         grep -q "flashinfer download-kernels" <<<"$rscript" || fail "$qrec/$qgpu missing flashinfer post-install cmd"
         grep -q -- "--disable-flashinfer-autotune" <<<"$rscript" || fail "$qrec/$qgpu missing --disable-flashinfer-autotune"
         grep -q -- "--tool-call-parser qwen4" <<<"$rscript" || fail "$qrec/$qgpu missing --tool-call-parser qwen4"
@@ -230,12 +243,18 @@ if grep -q -- "-o ControlMaster=no" <<<"$tunnel_ssh_line"; then
     fail "start_ssh_tunnel must NOT set ControlMaster=no: $tunnel_ssh_line"
 fi
 
-# Verify status (nvidia-smi) and logs route via colab exec (NOT colab ssh) while tunnel is alive without ControlMaster socket
+# Verify status (nvidia-smi) and logs route via colab exec (NOT colab ssh) while tunnel is alive without ControlMaster socket, and strip [colab] auto-update banners
 STATUS_LOG="$tmp/status-logs.log"
-st_live=$(STUB_LOG="$STATUS_LOG" STUB_EXEC_STDOUT="RTX PRO 6000, 1024 MiB, 98304 MiB, 5 %" COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DIR="$STATE" COLAB_GPU_COLAB_BIN="$STUB/colab" COLAB_GPU_SSH_BIN="$STUB/ssh" "$cli" status --json)
-[ "$(jq -r '.active[0].nvidia_smi' <<<"$st_live")" = "RTX PRO 6000, 1024 MiB, 98304 MiB, 5 %" ] || fail "status nvidia_smi mismatch: $st_live"
-logs_live=$(STUB_LOG="$STATUS_LOG" STUB_EXEC_STDOUT="[stage] vLLM ready" COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DIR="$STATE" COLAB_GPU_COLAB_BIN="$STUB/colab" COLAB_GPU_SSH_BIN="$STUB/ssh" "$cli" logs -n 10)
+st_live=$(STUB_LOG="$STATUS_LOG" STUB_EXEC_BANNER=1 STUB_EXEC_STDOUT="RTX PRO 6000, 1024 MiB, 98304 MiB, 5 %" COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DIR="$STATE" COLAB_GPU_COLAB_BIN="$STUB/colab" COLAB_GPU_SSH_BIN="$STUB/ssh" "$cli" status --json)
+[ "$(jq -r '.active[0].nvidia_smi' <<<"$st_live")" = "RTX PRO 6000, 1024 MiB, 98304 MiB, 5 %" ] || fail "status nvidia_smi mismatch (or leaked [colab] banner): $st_live"
+if grep -q "new version of Colab CLI" <<<"$st_live"; then
+    fail "status --json leaked [colab] auto-update banner: $st_live"
+fi
+logs_live=$(STUB_LOG="$STATUS_LOG" STUB_EXEC_BANNER=1 STUB_EXEC_STDOUT="[stage] vLLM ready" COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DIR="$STATE" COLAB_GPU_COLAB_BIN="$STUB/colab" COLAB_GPU_SSH_BIN="$STUB/ssh" "$cli" logs -n 10)
 grep -q "vLLM ready" <<<"$logs_live" || fail "logs output mismatch: $logs_live"
+if grep -q "new version of Colab CLI" <<<"$logs_live"; then
+    fail "logs leaked [colab] auto-update banner: $logs_live"
+fi
 grep -q "exec -s qwen4-fp8-g4" "$STATUS_LOG" || fail "status/logs should use colab exec when tunnel alive: $(cat "$STATUS_LOG")"
 if grep -q "^ssh -s qwen4-fp8-g4" "$STATUS_LOG"; then
     fail "status/logs must NOT call colab ssh while tunnel is alive (causes HTTP 429): $(cat "$STATUS_LOG")"
@@ -618,8 +637,30 @@ mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
 
 sess = "mux-test-session"
+# Verify ControlPath stays <= 86 bytes (OpenSSH 103 - 17-byte temp suffix) even with a 70-char TMPDIR
+orig_tmpdir = os.environ.get("TMPDIR")
+os.environ["TMPDIR"] = "/var/folders/ab/cdefghijklmnopqrstuvwxyz012345678901234567890123456/T"
+try:
+    import tempfile
+    tempfile.tempdir = None
+    sock_long_tmp = mod.ssh_control_socket(sess)
+    assert len(str(sock_long_tmp)) <= 86, f"control socket path > 86 bytes with long TMPDIR: {len(str(sock_long_tmp))} ({sock_long_tmp})"
+finally:
+    if orig_tmpdir is None:
+        os.environ.pop("TMPDIR", None)
+    else:
+        os.environ["TMPDIR"] = orig_tmpdir
+    tempfile.tempdir = None
+
 sock = mod.ssh_control_socket(sess)
-assert len(str(sock)) < 104, f"control socket path too long: {sock}"
+assert len(str(sock)) <= 86, f"control socket path > 86 bytes: {len(str(sock))} ({sock})"
+
+# Verify _has_vllm_ready scans package directories (find_spec/submodule_search_locations) BEFORE __import__
+plan_q4 = mod.deploy_up(recipe_name="qwen4-fp8", gpu="G4", dry_run=True)
+rs_q4 = plan_q4["remote_script"]
+idx_scan = rs_q4.index("submodule_search_locations")
+idx_imp = rs_q4.index('__import__(mod, fromlist=["ToolParserManager"])')
+assert idx_scan < idx_imp, "fast directory scan must run BEFORE __import__ fallback in _has_vllm_ready"
 
 # Path 1: control socket exists -> ssh -T -S <sock> -o ControlMaster=no -o ProxyCommand=/bin/false
 mod.ensure_private_dir(sock.parent)
@@ -638,7 +679,7 @@ finally:
     mod.cleanup_ssh_control_socket(sess)
     assert not sock.exists(), "cleanup_ssh_control_socket must remove socket"
 
-# Path 2: tunnel alive, no control socket -> colab exec via stdin (NEVER colab ssh)
+# Path 2: tunnel alive, no control socket -> colab exec via stdin (NEVER colab ssh), with sentinel extraction stripping [colab] banners + non-zero exit propagation
 sleeper = subprocess.Popen(["sleep", "20"])
 log_path.write_text("", encoding="utf-8")
 os.environ["STUB_EXEC_STDOUT"] = "PATH2_EXEC_OK"
@@ -657,9 +698,49 @@ try:
     py_stdin = exec_stdin_path.read_text(encoding="utf-8")
     compile(py_stdin, "colab_exec_stdin", "exec")
     assert "subprocess.run" in py_stdin and "echo hello 'world'" in py_stdin, py_stdin
+    assert "__CG_OUT_START_" in py_stdin and "__CG_OUT_END_" in py_stdin, py_stdin
+
+    # Real Python execution under [colab] banner pollution: sentinel extraction returns ONLY clean payload and propagates non-zero rc
+    os.environ["STUB_EXEC_RUN_PY"] = "1"
+    r2_real = mod.run_remote_shell(
+        os.environ["COLAB_GPU_COLAB_BIN"],
+        sess,
+        "printf 'CLEAN_LINE_1\\nCLEAN_LINE_2\\n'",
+        timeout=10.0,
+        tunnel_pid=sleeper.pid,
+    )
+    assert r2_real.returncode == 0, (r2_real.returncode, r2_real.stdout, r2_real.stderr)
+    assert r2_real.stdout == "CLEAN_LINE_1\nCLEAN_LINE_2\n", repr(r2_real.stdout)
+
+    r2_err = mod.run_remote_shell(
+        os.environ["COLAB_GPU_COLAB_BIN"],
+        sess,
+        "echo PARTIAL_OUT; exit 7",
+        timeout=10.0,
+        tunnel_pid=sleeper.pid,
+    )
+    assert r2_err.returncode == 7, (r2_err.returncode, r2_err.stdout, r2_err.stderr)
+    assert r2_err.stdout == "PARTIAL_OUT\n", repr(r2_err.stdout)
 finally:
+    os.environ.pop("STUB_EXEC_RUN_PY", None)
     sleeper.terminate()
     sleeper.wait()
+
+# Verify pre-tunnel deploy_up failure (HTTP 400) does NOT unlink an existing live session's control socket
+live_sock = mod.ssh_control_socket("preexisting-live")
+mod.ensure_private_dir(live_sock.parent)
+live_sock.write_text("alive", encoding="utf-8")
+os.environ["STUB_HTTP_400"] = "1"
+try:
+    try:
+        mod.deploy_up(recipe_name="qwen4-fp8", gpu="G4", session_name="preexisting-live", local_port=18105, wait_ready=False)
+        raise AssertionError("expected pre-tunnel HTTP 400 failure")
+    except RuntimeError as e:
+        assert "colab new" in str(e), str(e)
+    assert live_sock.exists(), "pre-tunnel failure must NOT unlink an existing session's control socket!"
+finally:
+    os.environ.pop("STUB_HTTP_400", None)
+    mod.cleanup_ssh_control_socket("preexisting-live")
 
 # Path 3: no tunnel alive, no control socket -> colab ssh fallback
 log_path.write_text("", encoding="utf-8")
