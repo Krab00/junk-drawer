@@ -8,13 +8,35 @@ import sqlite3
 import tempfile
 import time
 
-bin_dir = Path(__file__).resolve().parents[1] / "plugins/junkd/skills/ahandoff/bin"
+skills = Path(__file__).resolve().parents[1] / "plugins/junkd/skills"
+bin_dir = skills / "ahandoff/bin"
+default_model = "gpt-6.3-astra"
+configured_model = "fixture/alternate-model"
+
+
+def settings(env, *args, check=True):
+    return subprocess.run([skills / "junkd/bin/junkd-cfg", "--codex", *args],
+                          env=env, capture_output=True, text=True, timeout=10, check=check)
+
+
 old = "11111111-1111-4111-8111-111111111111"
 new = "22222222-2222-4222-8222-222222222222"
 last = "33333333-3333-4333-8333-333333333333"
 with tempfile.TemporaryDirectory() as tmp:
     project = Path(tmp)
     env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], CODEX_HOME=tmp + "/home")
+    assert json.loads(settings(env, "list", "--json").stdout)["factory_model"] == default_model
+    settings_file = Path(env["CODEX_HOME"]) / "junk-drawer/settings.json"
+    settings_file.parent.mkdir(parents=True)
+    settings_file.write_text('{"handoff_threshold": 300}')
+    assert settings(env, "get", "factory_model").stdout.strip() == default_model
+    settings(env, "set", "factory_model", configured_model)
+    invalid = settings(env, "set", "factory_model=", check=False)
+    assert invalid.returncode and "factory_model requires a non-empty value" in invalid.stderr
+    assert settings(env, "get", "factory_model").stdout.strip() == configured_model
+    settings(env, "reset", "factory_model")
+    assert settings(env, "get", "factory_model").stdout.strip() == default_model
+    settings(env, "set", f"factory_model={configured_model}")
     tasks = project / ".orch/tasks"
     tasks.mkdir(parents=True)
     (project / ".orch/config.md").write_text("---\nbackend: adhoc\ntasks_dir: .orch/tasks\n---\n")
@@ -156,7 +178,8 @@ with tempfile.TemporaryDirectory() as tmp:
 import fcntl, json, os, shutil, subprocess, sys, time
 from pathlib import Path
 prompt = sys.stdin.read()
-if sys.argv[1:] == ["exec", "--model", "gpt-6.2-astra", "resume", "OLD", "--json", "-"]:
+model = os.environ.get("EXPECTED_FACTORY_MODEL", "gpt-6.3-astra")
+if sys.argv[1:] == ["exec", "--model", model, "resume", "OLD", "--json", "-"]:
     if "Operator answer:" in prompt:
         assert prompt.endswith("Operator answer:\\nUse $(touch unwanted); keep literal")
         assert "A: line" in prompt
@@ -172,7 +195,7 @@ if sys.argv[1:] == ["exec", "--model", "gpt-6.2-astra", "resume", "OLD", "--json
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"T2: pending review of task/T2, resume fix round 2"}}), flush=True)
     print(json.dumps({"type":"turn.completed","usage":{"input_tokens":999999999}}), flush=True)
     sys.exit(0)
-assert sys.argv[1:] == ["exec", "--model", "gpt-6.2-astra", "--json", "-"]
+assert sys.argv[1:] == ["exec", "--model", model, "--json", "-"]
 assert os.environ["JUNKD_FACTORY_WORKER"] == "1" and os.environ["JUNK_DRAWER_RUNTIME"] == "codex"
 task = Path(".worktrees/orch/.orch/tasks/T2.md")
 third = task.with_name("T3.md")
@@ -285,6 +308,8 @@ time.sleep(30)
     assert "supervisor_alive" in json.loads(ctl("status", "--json", "--session", "agy-current").stdout)
     assert not (project / "started").exists()
 
+    settings(env, "set", f"factory_model={configured_model}")
+    env["EXPECTED_FACTORY_MODEL"] = configured_model
     ctl("start", "--base", "release")
     for _ in range(80):
         if (project / "started").exists() and state().get("used_tokens") == 20:
@@ -310,6 +335,7 @@ time.sleep(30)
 
     # A report is not sufficient to drain the queue. WAITING stays distinct even
     # with blocked tasks, and renderer/worker failures have their own outcome.
+    env.pop("EXPECTED_FACTORY_MODEL")
     task = checkout / ".orch/tasks/T2.md"
     (checkout / ".orch/tasks/T3.md").write_text("---\nstatus: done\n---\n")
     for outcome, task_status, expected in (
@@ -326,7 +352,10 @@ time.sleep(30)
         assert state()["phase"] == expected, state()
         if outcome == "WAITING":
             assert state()["worker_report"] == "BACKLOG: WAITING"
+            settings(env, "set", f"factory_model={configured_model}")
+            env["EXPECTED_FACTORY_MODEL"] = configured_model
             ctl("answer", "Use $(touch unwanted); keep literal", "--foreground")
+            env.pop("EXPECTED_FACTORY_MODEL")
             assert state()["phase"] == "DRAINED" and state()["thread_id"] == old
             assert not (project / "unwanted").exists()
         elif expected == "WAITING_HUMAN":

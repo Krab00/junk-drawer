@@ -946,7 +946,7 @@ def print_help() -> None:
         """Usage: ahandoff-ctl [--repo <dir>] <subcommand> [options]
 
 Subcommands:
-  start [--base <branch>] [--task <id>] [--foreground]  Start Codex Astra factory in a Codex session
+  start [--base <branch>] [--task <id>] [--foreground]  Start the factory in a Codex session
   status | pause | resume | answer "<text>"          Control the detected harness factory
   arm | disarm | interactive status                  Control Codex interactive checkpoint requests
   codex <action>                                     Explicit Codex action from another shell
