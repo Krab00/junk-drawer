@@ -19,12 +19,12 @@ test('AC3 + AC6: session.start registers Agent (not deferred) and Doctor (deferr
   expect(schema.type).toBe('object')
   expect(schema.required).toEqual(['prompt'])
   for (const k of ['prompt', 'mutualist_id', 'model', 'cwd', 'write_root', 'mode', 'reasoning', 'verify']) expect(schema.properties[k]!.type).toBe('string')
-  expect(schema.properties.continue!.type).toBe('boolean')
+  for (const k of ['continue', 'allow_questions']) expect(schema.properties[k]!.type).toBe('boolean')
   expect(schema.properties.max_output_tokens!.type).toBe('integer')
   expect(schema.properties.max_steps!.type).toBe('integer')
   expect(schema.properties.timeout_s!.type).toBe('number')
   expect(Object.keys(schema.properties).sort()).toEqual([
-    'continue', 'cwd', 'max_output_tokens', 'max_steps', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning', 'timeout_s', 'verify', 'write_root',
+    'allow_questions', 'continue', 'cwd', 'max_output_tokens', 'max_steps', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning', 'timeout_s', 'verify', 'write_root',
   ])
   expect(r.description as string).toContain('default (builtin, ' + MODEL + ')')
   expect(r.description as string).toContain('Read, Edit, Write, Grep, Glob, Bash, ask_caller')
@@ -190,12 +190,12 @@ test('AC6 (P2.2 / P2.4 / N12 / N18): Doctor reports plugin_id, version (unknown 
   expect(doc.permission_sample.Edit).toEqual({ decision: 'allow', sample: '/work/.mutualist-probe' })
   expect(doc.permission_sample.Bash).toEqual({ decision: 'ask', reason: 'confirm shell', sample: "python3 -c 'print(1)'" })
 
-  // When manifest exists in plugin_root, Doctor reads 0.4.0 instead of 'unknown' fallback
+  // When manifest exists in plugin_root, Doctor reads 0.5.0 instead of 'unknown' fallback
   if (doc.plugin_root) {
-    w.files.set(String(doc.plugin_root).replace(/\/+$/, '') + '/.claude-plugin/plugin.json', JSON.stringify({ version: '0.4.0' }))
-    w.replies.push({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL }] }) })
+    w.files.set(String(doc.plugin_root).replace(/\/+$/, '') + '/.claude-plugin/plugin.json', JSON.stringify({ version: '0.5.0' }))
+    w.replies.push({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL, context_length: 65536 }] }) })
     const doc2 = JSON.parse((await runDoctorTool($)).result!)
-    expect(doc2.version).toBe('0.4.0')
+    expect(doc2.version).toBe('0.5.0')
   }
 })
 
@@ -224,7 +224,7 @@ test('AC2 (F2 / R5-1): Doctor handles sandbox_unavailable vs allow_unsandboxed_r
   }))
   w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'ask', reason: 'confirm cli' } : { decision: 'allow' })
   w.exec = () => new Error('the sandbox is off or not available in this session')
-  // Initial checkRunnerPermission allowed via askUser, then unsandboxed fallback also requires [UNSANDBOXED]
+  // G5 (R6-2): 1 dialog for oc_strict, 1 [UNSANDBOXED] dialog for oc_optin; sandboxKnownOff skips doomed sandbox:true on oc_optin
   let calls = 0
   w.askUser = () => {
     calls++
@@ -232,21 +232,22 @@ test('AC2 (F2 / R5-1): Doctor handles sandbox_unavailable vs allow_unsandboxed_r
   }
   await start($)
 
-  // Make sandbox: true throw, and unsandboxed (no sandbox option) succeed
   let runIdx = 0
   const origExec = w.exec
   w.exec = () => {
     runIdx++
-    if (runIdx <= 2) return origExec(['opencode'])
+    if (runIdx === 1) return origExec(['opencode'])
     return { exitCode: 0, stdout: 'opencode 1.18.15\n', stderr: '' }
   }
   const doc = JSON.parse((await runDoctorTool($)).result!)
   expect(doc.endpoints[0]).toMatchObject({ name: 'oc_strict', reachable: false })
   expect(doc.endpoints[0].error).toContain('sandbox_unavailable')
   expect(doc.endpoints[1]).toMatchObject({ name: 'oc_optin', reachable: true, runner_version: 'opencode 1.18.15' })
+  expect(doc.endpoints[1].warnings?.some((x: string) => x.includes('without a sandbox'))).toBe(true)
   expect(w.runs.some(r => r.sandbox === undefined)).toBe(true)
-  expect(w.askCalls.some(a => a.question.includes('[UNSANDBOXED]'))).toBe(true)
-  expect(calls).toBeGreaterThanOrEqual(2)
+  expect(w.askCalls).toHaveLength(2)
+  expect(w.askCalls[1]!.question).toContain('[UNSANDBOXED]')
+  expect(calls).toBe(2)
 })
 
 test('AC6 (N12): Doctor gates runner --version spawns via P0.3 permission check and uses sandbox: true when allowed', {
@@ -293,4 +294,38 @@ test('AC5 (D21): session.start prunes expired conversations and spilled outputs 
   expect(w.files.has(DATA + '/outputs/old1/1.txt')).toBe(false)
   expect(w.files.has(DATA + '/conversations/keep1.json')).toBe(true)
   expect(w.files.has(DATA + '/outputs/keep1/1.txt')).toBe(true)
+})
+
+test('AC5 (G5 / R6-2): fresh session with allow_unsandboxed_runners=true under ask shows exactly ONE [UNSANDBOXED] dialog on Doctor and caches sandboxKnownOff', {
+  options: { runner: 'opencode', model: 'oc-m', allow_unsandboxed_runners: true },
+}, async ($, on) => {
+  const w = world(on)
+  w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'ask', reason: 'confirm' } : { decision: 'allow' })
+  w.askUser = () => 'Allow once'
+  let execCount = 0
+  w.exec = () => {
+    execCount++
+    if (execCount === 1) return new Error('the sandbox is off or not available in this session')
+    return { exitCode: 0, stdout: 'opencode 1.18.15\n', stderr: '' }
+  }
+  await start($)
+
+  const d1 = JSON.parse((await runDoctorTool($)).result!)
+  expect(w.askCalls).toHaveLength(1)
+  expect(w.askCalls[0]!.question).toContain('[UNSANDBOXED]')
+  expect(w.runs).toHaveLength(2) // sandbox: true rejected, then unsandboxed succeeded without 2nd dialog
+  expect(w.runs[0]!.sandbox).toBe(true)
+  expect(w.runs[1]!.sandbox).toBeUndefined()
+  expect(d1.endpoints[0].reachable).toBe(true)
+  expect(d1.endpoints[0].warnings?.some((x: string) => x.includes('without a sandbox'))).toBe(true)
+
+  // Second call in same session skips doomed sandbox: true and still shows 1 dialog
+  w.askCalls.length = 0
+  w.runs.length = 0
+  const d2 = JSON.parse((await runDoctorTool($)).result!)
+  expect(w.askCalls).toHaveLength(1)
+  expect(w.askCalls[0]!.question).toContain('[UNSANDBOXED]')
+  expect(w.runs).toHaveLength(1)
+  expect(w.runs[0]!.sandbox).toBeUndefined()
+  expect(d2.endpoints[0].reachable).toBe(true)
 })

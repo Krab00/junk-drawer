@@ -2,11 +2,16 @@ import { expect, test } from 'claude-code/testing'
 import {
   buildToolDescription,
   clearDiscoveredContextTokens,
+  DISCOVERY_RETRY_TTL_MS,
   endpointHost,
   extractModelContextTokens,
   getDiscoveredContextTokens,
+  hasAttemptedContextDiscovery,
   keysFingerprint,
   loadEndpoints,
+  markContextDiscoveryAttempted,
+  parseContextLimitFrom400,
+  parseSingleModelContext,
   redact,
   redactMessage,
   setDiscoveredContextTokens,
@@ -375,10 +380,97 @@ test('AC2 + AC5 + AC1: loadEndpoints validates allow_unsandboxed_runners, strip_
   for (const badEntry of [
     { endpoints: [{ name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', allow_unsandboxed_runners: 'true' }] },
     { endpoints: [{ name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', strip_think_tags: 0 }] },
+    { endpoints: [{ name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', prefilled_think_tag: 'yes' }] },
     { endpoints: [{ name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm', snapshot_ignore: 42 }] },
     { snapshot_ignore: [1, 2], endpoints: [{ name: 'x', base_url: 'https://b.example.invalid/v1', model: 'm' }] },
   ]) {
     f.files.set(FILE, JSON.stringify(badEntry))
     expect('deny' in (await loadEndpoints({ ...NONE, endpointsFile: FILE }, f.deps))).toBe(true)
   }
+
+  // G13 (R6-10): global settings inherit into endpoints_file entries unless overridden per endpoint
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'inherit', base_url: 'https://b.example.invalid/v1', model: 'm1' },
+      {
+        name: 'override',
+        base_url: 'https://c.example.invalid/v1',
+        model: 'm2',
+        strip_think_tags: true,
+        prefilled_think_tag: false,
+        send_chat_template_kwargs: true,
+        reasoning_off_mode: 'reasoning_effort_none',
+        allow_unsandboxed_runners: false,
+        snapshot_ignore: 'custom-only',
+      },
+    ],
+  }))
+  const inh = await loadEndpoints({
+    ...NONE,
+    endpointsFile: FILE,
+    stripThinkTags: false,
+    prefilledThinkTag: true,
+    sendChatTemplateKwargs: false,
+    reasoningOffMode: 'omit',
+    allowUnsandboxedRunners: true,
+    snapshotIgnore: 'global-ig',
+  }, f.deps)
+  expect('endpoints' in inh).toBe(true)
+  if ('endpoints' in inh) {
+    expect(inh.endpoints[0]).toMatchObject({
+      name: 'inherit',
+      stripThinkTags: false,
+      prefilledThinkTag: true,
+      sendChatTemplateKwargs: false,
+      reasoningOffMode: 'omit',
+      allowUnsandboxedRunners: true,
+      snapshotIgnore: ['global-ig'],
+    })
+    expect(inh.endpoints[1]).toMatchObject({
+      name: 'override',
+      stripThinkTags: true,
+      prefilledThinkTag: false,
+      sendChatTemplateKwargs: true,
+      reasoningOffMode: 'reasoning_effort_none',
+      allowUnsandboxedRunners: false,
+      snapshotIgnore: ['custom-only'],
+    })
+  }
+})
+
+test('AC4 (G4 / R6-4): extractModelContextTokens prefers active/slot fields over n_ctx_train, discovery TTL expires, and parseContextLimitFrom400 extracts limits', () => {
+  clearDiscoveredContextTokens()
+  // Active / slot context length wins over large n_ctx_train
+  expect(extractModelContextTokens({
+    id: 'm',
+    n_ctx: 8192,
+    meta: { n_ctx_train: 262144 },
+  })).toBe(8192)
+  expect(extractModelContextTokens({
+    id: 'm',
+    slot_context_length: 16384,
+    n_ctx_train: 262144,
+    max_model_len: 32768,
+  })).toBe(16384)
+  // n_ctx_train used only when no active/slot field is present
+  expect(extractModelContextTokens({
+    id: 'm',
+    meta: { n_ctx_train: 131072 },
+  })).toBe(131072)
+
+  expect(parseSingleModelContext(JSON.stringify({ id: 'm', effective_context_length: 65536, n_ctx_train: 262144 }))).toBe(65536)
+
+  // Discovery attempt TTL expires after DISCOVERY_RETRY_TTL_MS
+  const base = 'https://ttl.example.invalid/v1'
+  markContextDiscoveryAttempted(base, 'm1', 1_000)
+  expect(hasAttemptedContextDiscovery(base, 'm1', 1_000 + DISCOVERY_RETRY_TTL_MS - 1)).toBe(true)
+  expect(hasAttemptedContextDiscovery(base, 'm1', 1_000 + DISCOVERY_RETRY_TTL_MS)).toBe(false)
+
+  // parseContextLimitFrom400 patterns
+  expect(parseContextLimitFrom400('This model maximum context length is 4096 tokens')).toBe(4096)
+  expect(parseContextLimitFrom400('exceeds the available context size (8192 tokens)')).toBe(8192)
+  expect(parseContextLimitFrom400('request exceeds n_ctx=16384')).toBe(16384)
+  expect(parseContextLimitFrom400('prompt larger than context window of 2048')).toBe(2048)
+  expect(parseContextLimitFrom400('unrelated 400 error 42')).toBeUndefined()
+  clearDiscoveredContextTokens()
 })

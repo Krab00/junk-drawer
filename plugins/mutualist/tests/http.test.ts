@@ -368,10 +368,16 @@ test('AC2 (D9): mid-stream throw after first byte does NOT retry; pre-first-byte
   expect('message' in r2 && r2.message.content).toBe('recovered')
 })
 
-test('AC5 (F5): strips ONLY leading <think>...</think> or unclosed leading <think> when stripThinkTags!=false and no reasoning_content is present', async () => {
+test('AC5 (F5 / R6-1 / R6-5): strips leading <think>...</think>, handles finishReason on unclosed <think>, and prefilled_think_tag', async () => {
   expect(extractThinkTags('<think>step 1</think>\n\nWarsaw')).toEqual({ content: 'Warsaw', thinking: 'step 1' })
   expect(extractThinkTags('  <think>plan</think>\n42')).toEqual({ content: '42', thinking: 'plan' })
-  expect(extractThinkTags('<think>cut off before close')).toEqual({ content: '', thinking: 'cut off before close' })
+  // R6-5: unclosed leading <think> stays visible text on finish_reason: stop (or unknown); only length strips to thinking
+  expect(extractThinkTags('<think>cut off before close', { finishReason: 'stop' })).toEqual({ content: '<think>cut off before close', thinking: '' })
+  expect(extractThinkTags('<think>cut off before close')).toEqual({ content: '<think>cut off before close', thinking: '' })
+  expect(extractThinkTags('<think>cut off before close', { finishReason: 'length' })).toEqual({ content: '', thinking: 'cut off before close' })
+  // R6-1: prefilled_think_tag strips leading text up to first </think> only when opted in
+  expect(extractThinkTags('Let me check...\n</think>\n\nWarsaw')).toEqual({ content: 'Let me check...\n</think>\n\nWarsaw', thinking: '' })
+  expect(extractThinkTags('Let me check...\n</think>\n\nWarsaw', { prefilledThinkTag: true })).toEqual({ content: 'Warsaw', thinking: 'Let me check...' })
   expect(extractThinkTags('plain answer')).toEqual({ content: 'plain answer', thinking: '' })
 
   // Exact F5 cases: standalone </think> or mid-sentence <think> MUST remain 100% intact
@@ -484,5 +490,87 @@ test('AC5 (F5): strips ONLY leading <think>...</think> or unclosed leading <thin
       role: 'assistant',
       content: expected,
     })
+  }
+
+  // R6-1 + R6-5 over requestCompletion (JSON and SSE)
+  const fr6 = fakeDeps()
+  fr6.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: '<think>literal open think line' } }] }),
+    },
+    reply({ content: 'Let me check...\n</think>\n\nWarsaw' }),
+    reply({ content: 'Let me check...\n</think>\n\nWarsaw' }),
+  )
+  const r6Stop = await requestCompletion(CFG, BODY, fr6.deps)
+  expect('message' in r6Stop && r6Stop.message).toEqual({
+    role: 'assistant',
+    content: '<think>literal open think line',
+  })
+  const r6PreOff = await requestCompletion(CFG, BODY, fr6.deps)
+  expect('message' in r6PreOff && r6PreOff.message).toEqual({
+    role: 'assistant',
+    content: 'Let me check...\n</think>\n\nWarsaw',
+  })
+  const r6PreOn = await requestCompletion({ ...CFG, prefilledThinkTag: true }, BODY, fr6.deps)
+  expect('message' in r6PreOn && r6PreOn.message).toEqual({
+    role: 'assistant',
+    content: 'Warsaw',
+    reasoning_content: 'Let me check...',
+  })
+  const r6PreSse = await runSse([
+    'data: {"choices":[{"index":0,"delta":{"content":"Let me check...\\n</th"}}]}\n',
+    'data: {"choices":[{"index":0,"delta":{"content":"ink>\\n\\nWarsaw"},"finish_reason":"stop"}]}\n',
+    'data: [DONE]\n',
+  ], { ...CFG, prefilledThinkTag: true })
+  expect('message' in r6PreSse && r6PreSse.message).toEqual({
+    role: 'assistant',
+    content: 'Warsaw',
+    reasoning_content: 'Let me check...',
+  })
+  const r6PreDisabledStrip = await runSse([
+    'data: {"choices":[{"index":0,"delta":{"content":"Let me check...\\n</think>\\n\\nWarsaw"},"finish_reason":"stop"}]}\n',
+    'data: [DONE]\n',
+  ], { ...CFG, prefilledThinkTag: true, stripThinkTags: false })
+  expect('message' in r6PreDisabledStrip && r6PreDisabledStrip.message).toEqual({
+    role: 'assistant',
+    content: 'Let me check...\n</think>\n\nWarsaw',
+  })
+})
+
+test('AC3 (G3 / R6-LIVE-1): 503 with non-transient error.code fails immediately (1 request) with serverCode/serverMessage; transient overload codes still retry', async () => {
+  const f = fakeDeps()
+  const errBody = JSON.stringify({
+    error: {
+      code: 'node_unavailable',
+      message: 'Node "mac-studio" serving "qwen4-35b-a3b" is unavailable; send X-Allow-Fallback: true to allow a fallback model; api=' + CFG.apiKey,
+    },
+  })
+  f.replies.push(status(503, {}, errBody), reply({ content: 'must not retry' }))
+  const res = await requestCompletion(CFG, BODY, f.deps)
+  expect(f.requests).toHaveLength(1)
+  expect(f.sleeps).toHaveLength(0)
+  expect('error' in res).toBe(true)
+  if ('error' in res) {
+    expect(res.modelUnavailable).toBe(true)
+    expect(res.retryable).toBe(false)
+    expect(res.httpStatus).toBe(503)
+    expect(res.serverCode).toBe('node_unavailable')
+    expect(res.serverMessage).toContain('Node "mac-studio" serving "qwen4-35b-a3b" is unavailable')
+    expect(res.serverMessage).not.toContain(CFG.apiKey)
+    expect(res.error).not.toContain(CFG.apiKey)
+  }
+
+  for (const transientCode of ['overloaded', 'rate_limit', 'busy']) {
+    const g = fakeDeps()
+    g.replies.push(
+      status(503, { 'retry-after': '1' }, JSON.stringify({ error: { code: transientCode, message: 'try again' } })),
+      reply({ content: 'recovered ' + transientCode }),
+    )
+    const ok = await requestCompletion(CFG, BODY, g.deps)
+    expect(g.requests).toHaveLength(2)
+    expect('message' in ok && ok.message.content).toBe('recovered ' + transientCode)
   }
 })

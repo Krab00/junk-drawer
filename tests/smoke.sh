@@ -101,7 +101,7 @@ bash "$root/tests/ctx.sh" >/dev/null 2>&1 || { echo "tests/ctx.sh failed; run it
 bash "$root/tests/statusline.sh" >/dev/null 2>&1 || { echo "tests/statusline.sh failed; run it alone for the reason"; exit 1; }
 # Again with a TMPDIR that ends in `/`, as stock macOS sets it: no path a test derives may carry a `//`.
 mkdir -p "$tmp/slash"
-for t in ctx statusline doctor junkd-web; do
+for t in ctx statusline doctor junkd-web mutualist-verify; do
     TMPDIR="$tmp/slash/" bash "$root/tests/$t.sh" >/dev/null 2>&1 ||
         { echo "tests/$t.sh failed with TMPDIR ending in /; run it alone with TMPDIR=\$TMPDIR/ for the reason"; exit 1; }
 done
@@ -774,6 +774,7 @@ bash "$root/tests/junkd-web.sh" >/dev/null 2>&1 || { echo "tests/junkd-web.sh fa
 bash "$root/tests/ahandoff-codex.sh" || exit 1
 python3 "$root/tests/codex-factory.py" || exit 1
 bash "$root/tests/ahandoff-agy.sh" >/dev/null 2>&1 || { echo "tests/ahandoff-agy.sh failed; run it alone for the reason"; exit 1; }
+bash "$root/tests/mutualist-verify.sh" >/dev/null 2>&1 || { echo "tests/mutualist-verify.sh failed; run it alone for the reason"; exit 1; }
 
 # Ported behaviour is written in junk-drawer's own words: the name of the code it was ported from appears in no file
 # of the repo (tracked or new; .git, the local plans and the orchestrator's store aside). The name is spelled here by

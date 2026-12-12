@@ -1,5 +1,5 @@
 import { DEFAULT_SNAPSHOT_IGNORES, DEFAULT_SNAPSHOT_MAX_ENTRIES, ID_PATTERN, MAX_TOOL_OUTPUT_CHARS, SHELL_DEFAULT_TIMEOUT_S, SHELL_MAX_TIMEOUT_S } from './contract'
-import type { AgentMode, Deps, FileChange, FsDirEntry, FsStat, ToolCall, ToolSchema } from './contract'
+import type { AgentMode, Deps, FileChange, FsDirEntry, FsStat, SnapshotFileEntry, ToolCall, ToolSchema } from './contract'
 
 function schema(name: string, description: string, properties: Record<string, unknown>, required: string[]): ToolSchema {
   return { type: 'function', function: { name, description, parameters: { type: 'object', properties, required } } }
@@ -116,6 +116,7 @@ export interface ToolRunContext {
   writeRoot?: string
   conversationId?: string
   filesRead?: Set<string> | Map<string, FileReadState>
+  everReadPaths?: Set<string>
   filesCreated?: Set<string>
   createdMtimes?: Map<string, number>
   filesChanged?: Map<string, 'created' | 'modified' | 'deleted'>
@@ -124,6 +125,10 @@ export interface ToolRunContext {
   hostTools?: readonly string[]
   snapshotIgnore?: readonly string[]
   snapshotTaken?: boolean
+  snapshotCapExceeded?: boolean
+  possibleOutsideWrite?: boolean
+  outsideWriteCommands?: string[]
+  historyDirty?: boolean
 }
 
 export interface ToolRunDetailedResult {
@@ -156,19 +161,28 @@ const HOST_TOOL_NAMES = new Set(HOST_TOOL_PROPS.keys())
 const READ_ONLY_HOST_TOOLS = new Set(['Read', 'Grep', 'Glob', 'ask_caller'])
 const READ_ONLY_PORTABLE_TOOLS = new Set(['read_file', 'ask_caller'])
 
-export function toolSchemas(deps: Deps, mode: AgentMode = 'write', hostToolsOverride?: readonly string[]): ToolSchema[] {
+export function toolSchemas(
+  deps: Deps,
+  mode: AgentMode = 'write',
+  hostToolsOverride?: readonly string[],
+  allowQuestions: boolean = true,
+): ToolSchema[] {
   const activeHostTools = hostToolsOverride ?? deps.hostTools
   if (deps.execHostTool || deps.callHostTool) {
     return HOST_TOOL_SCHEMAS.filter(s => {
       const name = s.function.name
+      if (name === 'ask_caller' && !allowQuestions) return false
       if (mode === 'read_only' && !READ_ONLY_HOST_TOOLS.has(name)) return false
       if (name !== 'ask_caller' && activeHostTools !== undefined && !activeHostTools.includes(name)) return false
       return true
     })
   }
-  return mode === 'read_only'
-    ? TOOL_SCHEMAS.filter(s => READ_ONLY_PORTABLE_TOOLS.has(s.function.name))
-    : TOOL_SCHEMAS
+  return TOOL_SCHEMAS.filter(s => {
+    const name = s.function.name
+    if (name === 'ask_caller' && !allowQuestions) return false
+    if (mode === 'read_only' && !READ_ONLY_PORTABLE_TOOLS.has(name)) return false
+    return true
+  })
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -216,24 +230,254 @@ export function isRefusedStatSentinel(st: FsStat): boolean {
   return st.kind === 'other' && st.size === 0 && st.mtimeMs === 0 && st.isLink && !st.realPath
 }
 
-const HARMLESS_ABS_PATHS = new Set(['/dev/null'])
+const HARMLESS_ABS_PATHS = new Set(['/dev/null', '/dev/stderr', '/dev/stdout'])
+const MUTATING_COMMANDS = new Set([
+  'tee', 'cp', 'mv', 'rm', 'touch', 'mkdir', 'rmdir', 'ln', 'chmod', 'chown', 'install',
+  'dd', 'tar', 'unzip', 'curl', 'wget', 'rsync', 'truncate', 'mktemp',
+  'python', 'python3', 'node', 'ruby', 'sh', 'bash', 'dash', 'zsh', 'git',
+])
+const COMMAND_WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'time'])
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/
 
-// Heuristic check for whether a shell command may reference or modify paths outside writeRoot.
-export function commandMayAccessOutsideWriteRoot(cmd: string, cwd: string, writeRoot: string): boolean {
-  const stripped = cmd.replace(/https?:\/\/[^\s"'<>|;&)]+/g, ' ')
-  if (/\$(?:\{)?(?:HOME|TMPDIR)(?=[}/:\s"'|;&)]|$)/.test(stripped)) return true
-  if (/(?:^|[\s"'><;|&(:])~(?:[A-Za-z0-9._-]*(?=\/)|(?=\s|$|[;|&)]))|[=:]~[A-Za-z0-9._-]*\//.test(stripped)) {
-    return true
-  }
-  const tokens = stripped.split(/[\s"'|;&<>()=,:`]+/).filter(Boolean)
-  const hasCd = tokens.includes('cd')
-  for (const tok of tokens) {
-    if (tok.startsWith('/')) {
-      if (!HARMLESS_ABS_PATHS.has(tok) && !isWithinRoot(tok, writeRoot)) return true
+function stripShellComments(cmd: string): string {
+  let out = ''
+  let inSingle = false
+  let inDouble = false
+  let escaped = false
+  let atBoundary = true
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]!
+    if (escaped) {
+      out += ch
+      escaped = false
+      atBoundary = false
+      continue
     }
-    if (tok === '..' || tok.startsWith('../') || tok.endsWith('/..') || tok.includes('/../')) {
-      if (!isWithinRoot(resolvePath(cwd, tok), writeRoot)) return true
-      if (hasCd) return true
+    if (!inSingle && ch === '\\') {
+      out += ch
+      escaped = true
+      atBoundary = false
+      continue
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = !inSingle
+      out += ch
+      atBoundary = false
+      continue
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble
+      out += ch
+      atBoundary = false
+      continue
+    }
+    if (!inSingle && !inDouble && ch === '#' && atBoundary) {
+      while (i < cmd.length && cmd[i] !== '\n') i++
+      if (i < cmd.length) {
+        out += '\n'
+        atBoundary = true
+      }
+      continue
+    }
+    out += ch
+    atBoundary = /[\s;|&()<>]/.test(ch)
+  }
+  return out
+}
+
+function splitShellWords(seg: string): string[] {
+  const words: string[] = []
+  let cur = ''
+  let inSingle = false
+  let inDouble = false
+  let escaped = false
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i]!
+    if (escaped) {
+      cur += ch
+      escaped = false
+      continue
+    }
+    if (!inSingle && ch === '\\') {
+      escaped = true
+      cur += ch
+      continue
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = !inSingle
+      cur += ch
+      continue
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble
+      cur += ch
+      continue
+    }
+    if (!inSingle && !inDouble && /\s/.test(ch)) {
+      if (cur !== '') {
+        words.push(cur)
+        cur = ''
+      }
+      continue
+    }
+    cur += ch
+  }
+  if (cur !== '') words.push(cur)
+  return words
+}
+
+function splitShellSegments(s: string): string[] {
+  const segments: string[] = []
+  let cur = ''
+  let inSingle = false
+  let inDouble = false
+  let escaped = false
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!
+    if (escaped) {
+      cur += ch
+      escaped = false
+      continue
+    }
+    if (!inSingle && ch === '\\') {
+      cur += ch
+      escaped = true
+      continue
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = !inSingle
+      cur += ch
+      continue
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble
+      cur += ch
+      continue
+    }
+    if (!inSingle && !inDouble) {
+      const two = s.slice(i, i + 2)
+      if (two === '&&' || two === '||') {
+        segments.push(cur)
+        cur = ''
+        i++
+        continue
+      }
+      if (ch === ';' || ch === '|' || ch === '\n' || ch === '(' || ch === ')') {
+        segments.push(cur)
+        cur = ''
+        continue
+      }
+      if (ch === '&' && s[i - 1] !== '>' && s[i - 1] !== '<' && s[i + 1] !== '>') {
+        segments.push(cur)
+        cur = ''
+        continue
+      }
+    }
+    cur += ch
+  }
+  if (cur !== '') segments.push(cur)
+  return segments
+}
+
+const unquoteEdge = (t: string): string => t.replace(/^['"]+|['"]+$/g, '')
+
+function isMutatingSegment(words: string[]): { cmdBase: string; argStartIdx: number; mutating: boolean } {
+  let idx = 0
+  while (idx < words.length) {
+    const w = unquoteEdge(words[idx]!)
+    if (ENV_ASSIGN_RE.test(w)) {
+      idx++
+      continue
+    }
+    const base = w.split('/').pop() ?? w
+    if (COMMAND_WRAPPERS.has(base)) {
+      idx++
+      if (base === 'env') {
+        while (idx < words.length) {
+          const ew = unquoteEdge(words[idx]!)
+          if (ew === '-u' || ew === '-C' || ew === '-S') { idx += 2; continue }
+          if (ew.startsWith('-') || ENV_ASSIGN_RE.test(ew)) { idx++; continue }
+          break
+        }
+      }
+      continue
+    }
+    break
+  }
+  if (idx >= words.length) return { cmdBase: '', argStartIdx: words.length, mutating: false }
+  const cmdWord = unquoteEdge(words[idx]!)
+  const cmdBase = cmdWord.split('/').pop() ?? cmdWord
+  const args = words.slice(idx + 1)
+  let mutating = MUTATING_COMMANDS.has(cmdBase)
+  if (!mutating && (cmdBase === 'sed' || cmdBase === 'perl' || cmdBase === 'awk')) {
+    mutating = args.some(a => {
+      const ua = unquoteEdge(a)
+      return ua === '-i' || ua.startsWith('-i') || ua === '--in-place' || /^-[a-zA-Z]*i/.test(ua)
+    })
+  }
+  return { cmdBase, argStartIdx: idx + 1, mutating }
+}
+
+// Heuristic check for whether a shell command may write to paths outside writeRoot.
+export function commandMayWriteOutsideWriteRoot(cmd: string, cwd: string, writeRoot: string): boolean {
+  const uncommented = stripShellComments(cmd)
+  const stripped = uncommented.replace(/https?:\/\/[^\s"'<>|;&)]+/g, ' ')
+  const hasFileRedirect = /(?:^|[^-])>(?!&\d|&-)/.test(stripped)
+  const segments = splitShellSegments(stripped)
+  const parsedSegs = segments.map(seg => {
+    const words = splitShellWords(seg)
+    return { words, ...isMutatingSegment(words) }
+  })
+  const hasMutatingCmd = parsedSegs.some(s => s.mutating)
+  if (!hasFileRedirect && !hasMutatingCmd) return false
+
+  let hasCd = false
+  const inspectTokens: { raw: string; isRedirectTarget: boolean }[] = []
+  for (const seg of parsedSegs) {
+    if (seg.cmdBase === 'cd') hasCd = true
+    let nextIsRedirect = false
+    for (let i = 0; i < seg.words.length; i++) {
+      const w = seg.words[i]!
+      if (/^(?:\d+)?>>?$/.test(w) || w === '&>' || w === '&>>') {
+        nextIsRedirect = true
+        continue
+      }
+      const redirInline = /^(?:\d+)?>>?(.+)$/.exec(w) ?? /^&>>?(.+)$/.exec(w)
+      if (redirInline && !/^&\d+$/.test(redirInline[1]!) && redirInline[1] !== '-') {
+        inspectTokens.push({ raw: redirInline[1]!, isRedirectTarget: true })
+        nextIsRedirect = false
+        continue
+      }
+      if (nextIsRedirect) {
+        inspectTokens.push({ raw: w, isRedirectTarget: true })
+        nextIsRedirect = false
+        continue
+      }
+      if (i < seg.argStartIdx) {
+        if (ENV_ASSIGN_RE.test(unquoteEdge(w))) {
+          inspectTokens.push({ raw: w, isRedirectTarget: false })
+        }
+        continue
+      }
+      inspectTokens.push({ raw: w, isRedirectTarget: false })
+    }
+  }
+
+  for (const { raw, isRedirectTarget } of inspectTokens) {
+    const tok = unquoteEdge(raw)
+    if (!tok || HARMLESS_ABS_PATHS.has(tok)) continue
+    if (/(?:^|[=:])~(?:[A-Za-z0-9._-]*(?:\/|$))/.test(tok)) return true
+    if (isRedirectTarget && /(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\(|`)/.test(tok)) return true
+    if (/\$(?:\{[^}]*(?:PWD|OLDPWD|HOME|TMPDIR)[^}]*\}|(?:PWD|OLDPWD|HOME|TMPDIR)\b)|(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\(|`[^`]+`)\//.test(tok)) {
+      return true
+    }
+    const parts = tok.split(/[\s"'|;&<>()=,:`]+/).filter(Boolean)
+    for (const part of parts) {
+      if (HARMLESS_ABS_PATHS.has(part)) continue
+      if (part.startsWith('/') && !isWithinRoot(part, writeRoot)) return true
+      if (part === '..' || part.startsWith('../') || part.endsWith('/..') || part.includes('/../')) {
+        if (!isWithinRoot(resolvePath(cwd, part), writeRoot) || hasCd) return true
+      }
     }
   }
   return false
@@ -326,11 +570,14 @@ async function checkReadOutsideRoot(
 export interface SnapshotEntry {
   size: number
   mtimeMs: number
+  gitStatus?: SnapshotFileEntry['gitStatus']
 }
 
 export interface WriteRootSnapshot {
   complete: boolean
   files: Map<string, SnapshotEntry>
+  capExceeded?: boolean
+  isGitStatus?: boolean
 }
 
 function globToRegex(pattern: string): RegExp {
@@ -402,8 +649,12 @@ export async function snapshotWriteRoot(
   deps: Deps,
   maxEntries: number = deps.snapshotMaxEntries ?? DEFAULT_SNAPSHOT_MAX_ENTRIES,
   extraIgnore?: readonly string[],
+  ctx?: ToolRunContext,
 ): Promise<WriteRootSnapshot> {
   const files = new Map<string, SnapshotEntry>()
+  if (ctx?.snapshotCapExceeded) {
+    return { complete: false, files, capExceeded: true }
+  }
   if (!deps.listDir || !deps.statFile || maxEntries <= 0) {
     return { complete: false, files }
   }
@@ -442,7 +693,10 @@ export async function snapshotWriteRoot(
       const relPath = rel ? rel + '/' + ent.name : ent.name
       if (isIgnored(relPath, ent.name)) continue
       seenEntries++
-      if (seenEntries > maxEntries) return { complete: false, files }
+      if (seenEntries > maxEntries) {
+        if (ctx) ctx.snapshotCapExceeded = true
+        return { complete: false, files, capExceeded: true }
+      }
       const childPath = dir === '/' ? '/' + ent.name : dir + '/' + ent.name
       if (ent.kind === 'dir') {
         if (ent.isLink) continue
@@ -485,6 +739,57 @@ export async function snapshotWriteRoot(
   return { complete, files }
 }
 
+export async function takeWriteRootSnapshot(
+  root: string,
+  deps: Deps,
+  ctx?: ToolRunContext,
+  forceFullWalk?: boolean,
+): Promise<WriteRootSnapshot> {
+  if (ctx?.snapshotCapExceeded) {
+    return { complete: false, files: new Map(), capExceeded: true }
+  }
+  const normRoot = normalizePosix(root)
+  if (!forceFullWalk && deps.gitStatusSnapshot) {
+    try {
+      const gitMap = await deps.gitStatusSnapshot(normRoot)
+      if (gitMap !== null) {
+        const ignorePatterns = [
+          ...DEFAULT_SNAPSHOT_IGNORES,
+          ...(deps.snapshotIgnore ?? []),
+          ...(ctx?.snapshotIgnore ?? []),
+        ]
+        const isIgnored = buildSnapshotIgnoreMatcher(ignorePatterns)
+        const files = new Map<string, SnapshotEntry>()
+        const prefix = normRoot === '/' ? '/' : normRoot + '/'
+        for (const [absPath, entry] of Object.entries(gitMap)) {
+          const normPath = normalizePosix(absPath)
+          const relPath = normPath.startsWith(prefix) ? normPath.slice(prefix.length) : normPath
+          const parts = relPath.split('/').filter(Boolean)
+          let ignored = false
+          let partialRel = ''
+          for (const seg of parts) {
+            partialRel = partialRel ? partialRel + '/' + seg : seg
+            if (isIgnored(partialRel, seg)) {
+              ignored = true
+              break
+            }
+          }
+          if (ignored) continue
+          files.set(normPath, {
+            size: entry.size,
+            mtimeMs: entry.mtimeMs,
+            ...(entry.gitStatus ? { gitStatus: entry.gitStatus } : {}),
+          })
+        }
+        return { complete: true, files, isGitStatus: true }
+      }
+    } catch {
+      // Fall back to full directory snapshot if git status probe fails.
+    }
+  }
+  return snapshotWriteRoot(normRoot, deps, undefined, ctx?.snapshotIgnore, ctx)
+}
+
 export function applyFileChange(
   filesChanged: Map<string, FileChange['change']>,
   path: string,
@@ -510,10 +815,30 @@ export function applyFileChange(
   }
 }
 
-function wasTrackedBeforeSnapshot(path: string, ctx: ToolRunContext): boolean {
-  if (ctx.filesCreated?.has(path)) return true
+const isDerivedBuildArtifactPath = (path: string): boolean =>
+  /(?:^|\/)__pycache__(?:\/|$)/i.test(path) || /\.(?:pyc|pyo)$/i.test(path)
+
+function wasKnownBeforeSnapshot(path: string, ctx: ToolRunContext): boolean {
+  if (ctx.filesCreated?.has(path) || ctx.everReadPaths?.has(path)) return true
   if (!ctx.filesRead) return false
   return ctx.filesRead instanceof Set ? ctx.filesRead.has(path) : ctx.filesRead.has(path)
+}
+
+function invalidateFileReadOnSnapshotChange(path: string, postEntry: SnapshotEntry, preEntry: SnapshotEntry | undefined, ctx: ToolRunContext): void {
+  const sizeChanged = preEntry === undefined || postEntry.size !== preEntry.size
+  if (ctx.filesRead instanceof Map) {
+    const prevRead = ctx.filesRead.get(path)
+    if (prevRead && (sizeChanged || (prevRead.mtimeMs !== undefined && prevRead.mtimeMs !== postEntry.mtimeMs))) {
+      ctx.filesRead.delete(path)
+      ctx.historyDirty = true
+    }
+  }
+  if (ctx.createdMtimes) {
+    const prevCreatedMtime = ctx.createdMtimes.get(path)
+    if (prevCreatedMtime !== undefined && (sizeChanged || prevCreatedMtime !== postEntry.mtimeMs)) {
+      ctx.createdMtimes.delete(path)
+    }
+  }
 }
 
 export function recordSnapshotDiff(
@@ -526,49 +851,110 @@ export function recordSnapshotDiff(
     if (ctx) ctx.filesChangedComplete = false
   }
   if (!ctx?.filesChanged) return
+
+  if (pre.isGitStatus || post.isGitStatus) {
+    if (!pre.isGitStatus || !post.isGitStatus) {
+      ctx.filesChangedComplete = false
+      return
+    }
+    if (pre.complete) {
+      for (const [path, postEntry] of post.files) {
+        const preEntry = pre.files.get(path)
+        if (postEntry.gitStatus === 'deleted') {
+          if (!preEntry || preEntry.gitStatus !== 'deleted') {
+            applyFileChange(ctx.filesChanged, path, 'deleted', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+            ctx.historyDirty = true
+            if (ctx.filesChangedMeta) {
+              if (ctx.filesChanged.has(path)) ctx.filesChangedMeta.set(path, { source: 'snapshot' })
+              else ctx.filesChangedMeta.delete(path)
+            }
+          }
+          continue
+        }
+        if (!preEntry) {
+          const prevChange = ctx.filesChanged.get(path)
+          const wasTracked = wasKnownBeforeSnapshot(path, ctx)
+          const prevMeta = ctx.filesChangedMeta?.get(path)
+          const changeKind: FileChange['change'] =
+            postEntry.gitStatus === 'untracked' || postEntry.gitStatus === 'added' ? 'created' : 'modified'
+          applyFileChange(ctx.filesChanged, path, changeKind, ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+          ctx.historyDirty = true
+          const nowChange = ctx.filesChanged.get(path)
+          if (ctx.filesChangedMeta && nowChange) {
+            if (nowChange === 'created') {
+              ctx.filesChangedMeta.set(path, { source: prevMeta?.source ?? 'snapshot' })
+            } else if (changeKind === 'modified' || prevChange === 'deleted') {
+              const unread = !isDerivedBuildArtifactPath(path) && (!wasTracked || Boolean(prevMeta?.unread_overwrite))
+              ctx.filesChangedMeta.set(path, { source: 'snapshot', ...(unread ? { unread_overwrite: true } : {}) })
+            } else {
+              ctx.filesChangedMeta.set(path, { source: 'snapshot' })
+            }
+          }
+          if (changeKind === 'modified') invalidateFileReadOnSnapshotChange(path, postEntry, undefined, ctx)
+        } else if (preEntry.gitStatus === 'deleted' || postEntry.mtimeMs !== preEntry.mtimeMs || postEntry.size !== preEntry.size) {
+          const wasTracked = wasKnownBeforeSnapshot(path, ctx)
+          const prevMeta = ctx.filesChangedMeta?.get(path)
+          applyFileChange(ctx.filesChanged, path, 'modified', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+          ctx.historyDirty = true
+          const nowChange = ctx.filesChanged.get(path)
+          if (ctx.filesChangedMeta && nowChange) {
+            if (nowChange === 'created') {
+              ctx.filesChangedMeta.set(path, { source: prevMeta?.source ?? 'snapshot' })
+            } else {
+              const unread = !isDerivedBuildArtifactPath(path) && (!wasTracked || Boolean(prevMeta?.unread_overwrite))
+              ctx.filesChangedMeta.set(path, { source: 'snapshot', ...(unread ? { unread_overwrite: true } : {}) })
+            }
+          }
+          invalidateFileReadOnSnapshotChange(path, postEntry, preEntry, ctx)
+        }
+      }
+      for (const [path, preEntry] of pre.files) {
+        if (!post.files.has(path) && preEntry.gitStatus === 'untracked') {
+          applyFileChange(ctx.filesChanged, path, 'deleted', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+          ctx.historyDirty = true
+          if (ctx.filesChangedMeta) {
+            if (ctx.filesChanged.has(path)) ctx.filesChangedMeta.set(path, { source: 'snapshot' })
+            else ctx.filesChangedMeta.delete(path)
+          }
+        }
+      }
+    }
+    return
+  }
+
   if (pre.complete) {
     for (const [path, postEntry] of post.files) {
       const preEntry = pre.files.get(path)
       if (!preEntry) {
         const prevChange = ctx.filesChanged.get(path)
-        const wasTracked = wasTrackedBeforeSnapshot(path, ctx)
+        const wasTracked = wasKnownBeforeSnapshot(path, ctx)
         applyFileChange(ctx.filesChanged, path, 'created', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+        ctx.historyDirty = true
         const nowChange = ctx.filesChanged.get(path)
         if (ctx.filesChangedMeta && nowChange) {
           if (nowChange === 'modified' && prevChange === 'deleted') {
             const prevMeta = ctx.filesChangedMeta.get(path)
-            const unread = !wasTracked || Boolean(prevMeta?.unread_overwrite)
+            const unread = !isDerivedBuildArtifactPath(path) && (!wasTracked || Boolean(prevMeta?.unread_overwrite))
             ctx.filesChangedMeta.set(path, { source: 'snapshot', ...(unread ? { unread_overwrite: true } : {}) })
           } else {
             ctx.filesChangedMeta.set(path, { source: 'snapshot' })
           }
         }
       } else if (postEntry.mtimeMs !== preEntry.mtimeMs || postEntry.size !== preEntry.size) {
-        const wasTracked = wasTrackedBeforeSnapshot(path, ctx)
+        const wasTracked = wasKnownBeforeSnapshot(path, ctx)
         const prevMeta = ctx.filesChangedMeta?.get(path)
         applyFileChange(ctx.filesChanged, path, 'modified', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+        ctx.historyDirty = true
         const nowChange = ctx.filesChanged.get(path)
         if (ctx.filesChangedMeta && nowChange) {
           if (nowChange === 'created') {
             ctx.filesChangedMeta.set(path, { source: prevMeta?.source ?? 'snapshot' })
           } else {
-            const unread = !wasTracked || Boolean(prevMeta?.unread_overwrite)
+            const unread = !isDerivedBuildArtifactPath(path) && (!wasTracked || Boolean(prevMeta?.unread_overwrite))
             ctx.filesChangedMeta.set(path, { source: 'snapshot', ...(unread ? { unread_overwrite: true } : {}) })
           }
         }
-        const sizeChanged = postEntry.size !== preEntry.size
-        if (ctx.filesRead instanceof Map) {
-          const prevRead = ctx.filesRead.get(path)
-          if (prevRead && (sizeChanged || (prevRead.mtimeMs !== undefined && prevRead.mtimeMs !== postEntry.mtimeMs))) {
-            ctx.filesRead.delete(path)
-          }
-        }
-        if (ctx.createdMtimes) {
-          const prevCreatedMtime = ctx.createdMtimes.get(path)
-          if (prevCreatedMtime !== undefined && (sizeChanged || prevCreatedMtime !== postEntry.mtimeMs)) {
-            ctx.createdMtimes.delete(path)
-          }
-        }
+        invalidateFileReadOnSnapshotChange(path, postEntry, preEntry, ctx)
       }
     }
   }
@@ -576,6 +962,7 @@ export function recordSnapshotDiff(
     for (const path of pre.files.keys()) {
       if (!post.files.has(path)) {
         applyFileChange(ctx.filesChanged, path, 'deleted', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
+        ctx.historyDirty = true
         if (ctx.filesChangedMeta) {
           if (ctx.filesChanged.has(path)) ctx.filesChangedMeta.set(path, { source: 'snapshot' })
           else ctx.filesChangedMeta.delete(path)
@@ -634,6 +1021,11 @@ function recordRead(
   ctx?: ToolRunContext,
 ): void {
   setReadEntry(ctx?.filesRead, normPath, realTarget, { full, ...(mtimeMs !== undefined ? { mtimeMs } : {}) })
+  if (ctx) {
+    ctx.everReadPaths?.add(normPath)
+    if (realTarget !== undefined) ctx.everReadPaths?.add(realTarget)
+    ctx.historyDirty = true
+  }
 }
 
 async function refreshTrackedMtime(
@@ -667,7 +1059,11 @@ async function refreshTrackedMtime(
 }
 
 function recordChange(normPath: string, existedBefore: boolean, ctx?: ToolRunContext): void {
-  if (!existedBefore) ctx?.filesCreated?.add(normPath)
+  if (!existedBefore) {
+    ctx?.filesCreated?.add(normPath)
+    ctx?.everReadPaths?.add(normPath)
+  }
+  if (ctx) ctx.historyDirty = true
   if (!ctx?.filesChanged) return
   applyFileChange(ctx.filesChanged, normPath, existedBefore ? 'modified' : 'created')
   if (ctx.filesChangedMeta && ctx.filesChanged.has(normPath)) {
@@ -947,6 +1343,14 @@ async function runHost(
       hostTruncated = nonNumberedMatchesNotice
     } else if (sourceLines !== undefined && returnedContentLines > 0) {
       hostTruncated = (returnedContentLines < sourceLines) || nonNumberedMatchesNotice
+      if (!hostTruncated && usesNumbered && sourceSize !== undefined && sourceSize > 30_000 && returnedContentLines === sourceLines) {
+        const strippedContent = numberedLines.map(l => l.replace(NUMBERED_LINE_RE, '')).join('\n')
+        const contentBytes = utf8ByteLength(strippedContent)
+        const crCount = fullSource !== undefined ? (fullSource.match(/\r\n/g)?.length ?? 0) : 0
+        if (sourceSize - crCount - contentBytes > 4096) {
+          hostTruncated = true
+        }
+      }
     } else {
       const rBytes = utf8ByteLength(r.text)
       hostTruncated = nonNumberedMatchesNotice
@@ -1011,17 +1415,20 @@ async function runHost(
 
   if (name === 'Bash') {
     const root = ctx?.writeRoot ?? cwd
-    const pre = await snapshotWriteRoot(root, deps, undefined, ctx?.snapshotIgnore)
+    const pre = await takeWriteRootSnapshot(root, deps, ctx)
     const r = await invokeHostTool(name, resolved, deps, {
       conversationId: ctx?.conversationId,
       ...(checkCommand !== undefined ? { checkCommand } : {}),
       cwd,
     })
     if (!r.denied) {
-      const post = await snapshotWriteRoot(root, deps, undefined, ctx?.snapshotIgnore)
+      const post = await takeWriteRootSnapshot(root, deps, ctx, !pre.isGitStatus)
       recordSnapshotDiff(pre, post, ctx)
-      if (commandMayAccessOutsideWriteRoot(checkCommand ?? String(resolved.command ?? ''), cwd, root)) {
-        if (ctx) ctx.filesChangedComplete = false
+      const rawBashCmd = checkCommand ?? String(resolved.command ?? '')
+      if (commandMayWriteOutsideWriteRoot(rawBashCmd, cwd, root) && ctx) {
+        ctx.possibleOutsideWrite = true
+        ctx.outsideWriteCommands ??= []
+        ctx.outsideWriteCommands.push(rawBashCmd)
       }
     }
     return { text: r.text, executed: !r.denied, ok: r.ok, toolName: name }
@@ -1119,20 +1526,24 @@ async function runDetailed(
       }
       const root = ctx?.writeRoot ?? cwd
       const cmd = s('command')
-      const pre = await snapshotWriteRoot(root, deps, undefined, ctx?.snapshotIgnore)
+      const pre = await takeWriteRootSnapshot(root, deps, ctx)
       try {
         const r = await deps.exec(cmd, { cwd, timeoutMs: seconds * 1000 })
-        const post = await snapshotWriteRoot(root, deps, undefined, ctx?.snapshotIgnore)
+        const post = await takeWriteRootSnapshot(root, deps, ctx, !pre.isGitStatus)
         recordSnapshotDiff(pre, post, ctx)
-        if (commandMayAccessOutsideWriteRoot(cmd, cwd, root) && ctx) {
-          ctx.filesChangedComplete = false
+        if (commandMayWriteOutsideWriteRoot(cmd, cwd, root) && ctx) {
+          ctx.possibleOutsideWrite = true
+          ctx.outsideWriteCommands ??= []
+          ctx.outsideWriteCommands.push(cmd)
         }
         return { text: 'exit code: ' + r.exitCode + '\nstdout:\n' + r.stdout + '\nstderr:\n' + r.stderr, executed: true, ok: r.exitCode === 0, toolName: name }
       } catch (e) {
-        const post = await snapshotWriteRoot(root, deps, undefined, ctx?.snapshotIgnore)
+        const post = await takeWriteRootSnapshot(root, deps, ctx, !pre.isGitStatus)
         recordSnapshotDiff(pre, post, ctx)
-        if (commandMayAccessOutsideWriteRoot(cmd, cwd, root) && ctx) {
-          ctx.filesChangedComplete = false
+        if (commandMayWriteOutsideWriteRoot(cmd, cwd, root) && ctx) {
+          ctx.possibleOutsideWrite = true
+          ctx.outsideWriteCommands ??= []
+          ctx.outsideWriteCommands.push(cmd)
         }
         return { text: 'Error: the shell command failed: ' + message(e), executed: true, ok: false, toolName: name }
       }

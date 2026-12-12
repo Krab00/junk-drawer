@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import {
   applyFileChange,
-  commandMayAccessOutsideWriteRoot,
+  commandMayWriteOutsideWriteRoot,
   isWithinRoot,
   OPTIONAL_HOST_TOOLS,
   pickHostToolArgs,
@@ -11,6 +11,7 @@ import {
   runTool,
   runToolDetailed,
   snapshotWriteRoot,
+  takeWriteRootSnapshot,
   TOOL_SCHEMAS,
   toolSchemas,
   wrapBashCommand,
@@ -775,20 +776,26 @@ test('AC7 + AC8 (P2-3 / N3, P2-5 / N15, N7): spill reads work in-plugin, partial
   expect(plWrite.ok).toBe(true)
 })
 
-test('AC1: commandMayAccessOutsideWriteRoot detects .., ~, $HOME/$TMPDIR, and outside absolute paths while ignoring /dev/null and URLs', () => {
-  expect(commandMayAccessOutsideWriteRoot('echo x > ../file', '/work', '/work')).toBe(true)
-  expect(commandMayAccessOutsideWriteRoot('cat ../inside.txt', '/work/sub', '/work')).toBe(false)
-  expect(commandMayAccessOutsideWriteRoot('cat ../../escape.txt', '/work/sub', '/work')).toBe(true)
-  expect(commandMayAccessOutsideWriteRoot('cd .. && cat ../escape.txt', '/work/sub', '/work')).toBe(true)
-  expect(commandMayAccessOutsideWriteRoot('echo x > /tmp/seq.txt', '/work', '/work')).toBe(true)
-  expect(commandMayAccessOutsideWriteRoot('cat ~/secret', '/work', '/work')).toBe(true)
-  expect(commandMayAccessOutsideWriteRoot('echo $HOME/out', '/work', '/work')).toBe(true)
-  expect(commandMayAccessOutsideWriteRoot('echo ${TMPDIR}/out', '/work', '/work')).toBe(true)
-  expect(commandMayAccessOutsideWriteRoot('FOO=~/bar cmd', '/work', '/work')).toBe(true)
-  expect(commandMayAccessOutsideWriteRoot('echo x > /dev/null 2>&1', '/work', '/work')).toBe(false)
-  expect(commandMayAccessOutsideWriteRoot('cat /work/sub/a.txt', '/work', '/work')).toBe(false)
-  expect(commandMayAccessOutsideWriteRoot('git show HEAD~1 && git diff a..b', '/work', '/work')).toBe(false)
-  expect(commandMayAccessOutsideWriteRoot('curl -s https://api.example.invalid/v1/models', '/work', '/work')).toBe(false)
+test('AC6 (G8 / R6-6): commandMayWriteOutsideWriteRoot catches variable/relative/absolute writes while ignoring read-only commands and comments', () => {
+  expect(commandMayWriteOutsideWriteRoot('echo x > ../f.txt', '/work', '/work')).toBe(true)
+  expect(commandMayWriteOutsideWriteRoot('echo x > $PWD/../f1b.txt', '/work', '/work')).toBe(true)
+  expect(commandMayWriteOutsideWriteRoot('echo x > "$OLDPWD/f"', '/work', '/work')).toBe(true)
+  expect(commandMayWriteOutsideWriteRoot('touch ${PWD%/*}/f', '/work', '/work')).toBe(true)
+  expect(commandMayWriteOutsideWriteRoot('echo x > /tmp/seq.txt', '/work', '/work')).toBe(true)
+  expect(commandMayWriteOutsideWriteRoot('touch ~/secret', '/work', '/work')).toBe(true)
+  expect(commandMayWriteOutsideWriteRoot('FOO=~/bar tee out.txt', '/work', '/work')).toBe(true)
+  expect(commandMayWriteOutsideWriteRoot('cd .. && touch ../escape.txt', '/work/sub', '/work')).toBe(true)
+
+  // Read-only commands, inside paths, standard streams, leading wrappers, and comments -> false
+  expect(commandMayWriteOutsideWriteRoot('cat /etc/hostname', '/work', '/work')).toBe(false)
+  expect(commandMayWriteOutsideWriteRoot('cd /tmp && pwd', '/work', '/work')).toBe(false)
+  expect(commandMayWriteOutsideWriteRoot('/usr/bin/env python3 t.py', '/work', '/work')).toBe(false)
+  expect(commandMayWriteOutsideWriteRoot('pytest -q 2>/dev/stderr', '/work', '/work')).toBe(false)
+  expect(commandMayWriteOutsideWriteRoot('cp a.txt b.txt # /etc/outside', '/work', '/work')).toBe(false)
+  expect(commandMayWriteOutsideWriteRoot('echo x > /dev/null 2>&1', '/work', '/work')).toBe(false)
+  expect(commandMayWriteOutsideWriteRoot('cat /work/sub/a.txt', '/work', '/work')).toBe(false)
+  expect(commandMayWriteOutsideWriteRoot('git show HEAD~1 && git diff a..b', '/work', '/work')).toBe(false)
+  expect(commandMayWriteOutsideWriteRoot('curl -s https://api.example.invalid/v1/models', '/work', '/work')).toBe(false)
 })
 
 test('AC1: snapshotWriteRoot ignores .remember and snapshot_ignore, preserves __pycache__, aborts immediately at cap, and catches refused-stat sentinels', async () => {
@@ -952,4 +959,127 @@ test('AC6 (F10 + R5-6): checkWriteContainment includes cwd and write_root; readS
   expect(spillRes.text.length).toBeLessThan(30_000)
   expect(spillRes.text).toContain('spill file truncated to fit')
   expect(spillRes.text).toContain('offset/limit')
+})
+
+test('AC6 + AC7 (G9 / G10 / G15-R6-8): everReadPaths prevents repeat unread_overwrite, pycache excluded, gitStatusSnapshot + cap reuse, and numbered Read long-line byte safeguard', async () => {
+  // G9: repeated Bash appends after a Read keep unread_overwrite off, while Write staleness still invalidates filesRead; pycache excluded
+  const f = fakeDeps()
+  f.files.set('/work/a.txt', '0\n')
+  f.files.set('/work/unread.txt', 'u0\n')
+  f.files.set('/work/__pycache__/mod.cpython-312.pyc', 'pyc0')
+  const mtimes = new Map<string, number>([
+    ['/work/a.txt', 100],
+    ['/work/unread.txt', 100],
+    ['/work/__pycache__/mod.cpython-312.pyc', 100],
+  ])
+  const dirs = new Set(['/work', '/work/__pycache__'])
+  const d: Deps = {
+    ...f.deps,
+    fileExists: async p => f.files.has(p),
+    statFile: async (p): Promise<FsStat> => {
+      if (dirs.has(p)) return { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: p }
+      const txt = f.files.get(p)
+      if (txt !== undefined) return { kind: 'file', size: txt.length, mtimeMs: mtimes.get(p) ?? 0, isLink: false, realPath: p }
+      throw new Error('ENOENT')
+    },
+    realPath: async p => p,
+    listDir: async (dir): Promise<FsDirEntry[]> => {
+      const prefix = dir === '/' ? '/' : dir + '/'
+      const out = new Map<string, FsDirEntry>()
+      for (const [p, txt] of f.files) {
+        if (!p.startsWith(prefix)) continue
+        const rest = p.slice(prefix.length)
+        const slash = rest.indexOf('/')
+        if (slash === -1) out.set(rest, { name: rest, kind: 'file', size: txt.length, mtimeMs: mtimes.get(p) ?? 0, isLink: false })
+        else {
+          const sub = rest.slice(0, slash)
+          if (!out.has(sub)) out.set(sub, { name: sub, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })
+        }
+      }
+      return [...out.values()]
+    },
+    exec: async cmd => {
+      if (cmd.includes('echo 1')) {
+        f.files.set('/work/a.txt', '0\n1\n')
+        mtimes.set('/work/a.txt', 200)
+        f.files.set('/work/__pycache__/mod.cpython-312.pyc', 'pyc1')
+        mtimes.set('/work/__pycache__/mod.cpython-312.pyc', 200)
+      } else if (cmd.includes('echo 2')) {
+        f.files.set('/work/a.txt', '0\n1\n2\n')
+        mtimes.set('/work/a.txt', 300)
+      } else if (cmd.includes('echo bad')) {
+        f.files.set('/work/unread.txt', 'u1\n')
+        mtimes.set('/work/unread.txt', 400)
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '' }
+    },
+  }
+  const ctx: ToolRunContext = {
+    writeRoot: '/work',
+    filesRead: new Map(),
+    everReadPaths: new Set(),
+    filesCreated: new Set(),
+    createdMtimes: new Map(),
+    filesChanged: new Map(),
+    filesChangedMeta: new Map(),
+  }
+  await runToolDetailed(call('read_file', { path: 'a.txt' }), '/work', d, 'write', ctx)
+  await runToolDetailed(call('shell', { command: 'echo 1 >> a.txt' }), '/work', d, 'write', ctx)
+  await runToolDetailed(call('shell', { command: 'echo 2 >> a.txt' }), '/work', d, 'write', ctx)
+  await runToolDetailed(call('shell', { command: 'echo bad >> unread.txt' }), '/work', d, 'write', ctx)
+  expect(ctx.filesChangedMeta?.get('/work/a.txt')).toEqual({ source: 'snapshot' })
+  expect(ctx.filesChangedMeta?.get('/work/__pycache__/mod.cpython-312.pyc')).toEqual({ source: 'snapshot' })
+  expect(ctx.filesChangedMeta?.get('/work/unread.txt')).toEqual({ source: 'snapshot', unread_overwrite: true })
+  // Write staleness protection still active because filesRead entry was invalidated on Bash change!
+  const staleWrite = await runToolDetailed(call('write_file', { path: 'a.txt', content: 'overwrite' }), '/work', d, 'write', ctx)
+  expect(staleWrite.ok).toBe(false)
+  expect(staleWrite.text).toContain('Read it first')
+  await runToolDetailed(call('read_file', { path: 'a.txt' }), '/work', d, 'write', ctx)
+  const freshWrite = await runToolDetailed(call('write_file', { path: 'a.txt', content: 'overwrite' }), '/work', d, 'write', ctx)
+  expect(freshWrite.ok).toBe(true)
+
+  // G10: snapshotCapExceeded short-circuits subsequent takeWriteRootSnapshot calls in the same turn
+  let walks = 0
+  const capDeps: Deps = {
+    ...d,
+    listDir: async dir => { walks++; return d.listDir!(dir) },
+  }
+  const capCtx: ToolRunContext = { writeRoot: '/work' }
+  await snapshotWriteRoot('/work', capDeps, 1, undefined, capCtx)
+  expect(capCtx.snapshotCapExceeded).toBe(true)
+  expect(walks).toBe(1)
+  const skippedSnap = await takeWriteRootSnapshot('/work', capDeps, capCtx)
+  expect(skippedSnap.complete).toBe(false)
+  expect(walks).toBe(1) // did NOT walk again!
+
+  // G10: takeWriteRootSnapshot uses gitStatusSnapshot and filters ignore patterns
+  const gitCtx: ToolRunContext = { writeRoot: '/work', snapshotIgnore: ['ignored.log'] }
+  const gSnap = await takeWriteRootSnapshot('/work', {
+    ...d,
+    gitStatusSnapshot: async () => ({
+      '/work/dirty.ts': { size: 10, mtimeMs: 5, gitStatus: 'modified' },
+      '/work/ignored.log': { size: 20, mtimeMs: 5, gitStatus: 'untracked' },
+      '/work/.remember/x.json': { size: 5, mtimeMs: 5, gitStatus: 'untracked' },
+    }),
+  }, gitCtx)
+  expect(gSnap.isGitStatus).toBe(true)
+  expect([...gSnap.files.keys()]).toEqual(['/work/dirty.ts'])
+
+  // G15 (R6-8): numbered single-line Read >30k whose content is truncated inside the single line by host -> hostTruncated: true
+  const singleLine50k = 'Z'.repeat(50_000)
+  f.files.set('/work/one-line.txt', singleLine50k)
+  mtimes.set('/work/one-line.txt', 500)
+  const r8Deps: Deps = {
+    ...d,
+    execHostTool: async (name) => {
+      if (name === 'Read') return { text: '     1→' + 'Z'.repeat(2000), ok: true }
+      return { text: 'ok', ok: true }
+    },
+  }
+  const r8Ctx: ToolRunContext = { writeRoot: '/work', filesRead: new Map(), filesCreated: new Set(), createdMtimes: new Map(), filesChanged: new Map() }
+  const r8 = await runToolDetailed(call('Read', { file_path: 'one-line.txt' }), '/work', r8Deps, 'write', r8Ctx)
+  expect(r8.readMeta?.hostTruncated).toBe(true)
+  const w8 = await runToolDetailed(call('Write', { file_path: 'one-line.txt', content: 'short' }), '/work', r8Deps, 'write', r8Ctx)
+  expect(w8.ok).toBe(false)
+  expect(w8.text).toContain('truncated')
 })

@@ -15,20 +15,68 @@ export interface RequestOptions {
   stats?: { requests: number; generationMs?: number }
 }
 
+export interface CompletionResultBase {
+  message: AssistantMessage
+  finishReason?: string
+  usage?: Usage
+  firstTokenMs?: number
+  servedBy?: string
+}
+
 export type CompletionResult =
-  | {
-      message: AssistantMessage
-      finishReason?: string
-      usage?: Usage
-      firstTokenMs?: number
-      servedBy?: string
-    }
+  | CompletionResultBase
   | {
       error: string
       retryAfterS?: number
       httpStatus?: number
       midStream?: boolean
+      serverCode?: string
+      serverMessage?: string
+      modelUnavailable?: boolean
+      retryable?: boolean
     }
+
+export const TRANSIENT_503_CODES = new Set([
+  'rate_limit',
+  'rate_limited',
+  'overloaded',
+  'server_overloaded',
+  'busy',
+  'capacity_exceeded',
+  'too_many_requests',
+  'try_again',
+])
+
+export function parseErrorBody(body: string): { code?: string; message?: string } {
+  try {
+    const parsed = JSON.parse(body) as unknown
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
+    const rec = parsed as Record<string, unknown>
+    const errObj = typeof rec.error === 'object' && rec.error !== null && !Array.isArray(rec.error)
+      ? (rec.error as Record<string, unknown>)
+      : undefined
+    const rawCode = typeof errObj?.code === 'string'
+      ? errObj.code
+      : typeof rec.code === 'string'
+        ? rec.code
+        : undefined
+    const rawMsg = typeof errObj?.message === 'string'
+      ? errObj.message
+      : typeof rec.message === 'string'
+        ? rec.message
+        : typeof rec.error === 'string'
+          ? rec.error
+          : undefined
+    const code = rawCode?.trim() || undefined
+    const message = rawMsg?.trim() || undefined
+    return {
+      ...(code ? { code } : {}),
+      ...(message ? { message } : {}),
+    }
+  } catch {
+    return {}
+  }
+}
 
 type AttemptOutcome =
   | { done: Extract<CompletionResult, { message: AssistantMessage }>; generationMs?: number }
@@ -78,20 +126,34 @@ function parseUsage(v: unknown): Usage | undefined {
 const OPEN_THINK_LEADING_RE = /^\s*<think>/i
 const CLOSE_THINK = '</think>'
 
-// Strip a leading <think>...</think> (or unclosed leading <think>...) block only; leave any mid-text tags untouched.
-export function extractThinkTags(raw: string): { content: string; thinking: string } {
+// Strip a leading <think>...</think> (or unclosed leading <think>... on finishReason==='length', or prefilled ...</think>) block; leave mid-text tags untouched.
+export function extractThinkTags(
+  raw: string,
+  opts?: { finishReason?: string; prefilledThinkTag?: boolean },
+): { content: string; thinking: string } {
   const m = OPEN_THINK_LEADING_RE.exec(raw)
-  if (!m) {
+  if (m) {
+    const afterOpen = m[0].length
+    const closeIdx = raw.toLowerCase().indexOf(CLOSE_THINK, afterOpen)
+    if (closeIdx !== -1) {
+      const thinking = raw.slice(afterOpen, closeIdx).trim()
+      const rest = raw.slice(closeIdx + CLOSE_THINK.length).replace(/^(?:\r?\n)+/, '')
+      return { content: rest, thinking }
+    }
+    if (opts?.finishReason === 'length') {
+      return { content: '', thinking: raw.slice(afterOpen).trim() }
+    }
     return { content: raw, thinking: '' }
   }
-  const afterOpen = m[0].length
-  const closeIdx = raw.toLowerCase().indexOf(CLOSE_THINK, afterOpen)
-  if (closeIdx === -1) {
-    return { content: '', thinking: raw.slice(afterOpen).trim() }
+  if (opts?.prefilledThinkTag === true) {
+    const closeIdx = raw.toLowerCase().indexOf(CLOSE_THINK)
+    if (closeIdx !== -1) {
+      const thinking = raw.slice(0, closeIdx).trim()
+      const rest = raw.slice(closeIdx + CLOSE_THINK.length).replace(/^(?:\r?\n)+/, '')
+      return { content: rest, thinking }
+    }
   }
-  const thinking = raw.slice(afterOpen, closeIdx).trim()
-  const rest = raw.slice(closeIdx + CLOSE_THINK.length).replace(/^(?:\r?\n)+/, '')
-  return { content: rest, thinking }
+  return { content: raw, thinking: '' }
 }
 
 function parseJsonCompletion(
@@ -99,6 +161,7 @@ function parseJsonCompletion(
   servedBy: string | undefined,
   snippet: (t: string) => string,
   stripThinkTags: boolean,
+  prefilledThinkTag: boolean,
   generationMs?: number,
 ): AttemptOutcome {
   let parsed: unknown
@@ -114,6 +177,7 @@ function parseJsonCompletion(
     return { parseError: 'model reply has no choices[0].message: ' + snippet(text) }
   }
   const m = message as { content?: unknown; tool_calls?: unknown; reasoning_content?: unknown; reasoning?: unknown }
+  const finishReason = typeof c0?.finish_reason === 'string' && c0.finish_reason !== '' ? c0.finish_reason : undefined
   const hasToolCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0
   const rc = typeof m.reasoning_content === 'string' && m.reasoning_content !== ''
     ? m.reasoning_content
@@ -124,7 +188,7 @@ function parseJsonCompletion(
   let extractedThinking = ''
   if (typeof m.content === 'string') {
     if (stripThinkTags && rc === '') {
-      const ext = extractThinkTags(m.content)
+      const ext = extractThinkTags(m.content, { finishReason, prefilledThinkTag })
       extractedThinking = ext.thinking
       visibleContent = hasToolCalls && ext.content.trim() === '' ? null : ext.content
     } else {
@@ -137,7 +201,7 @@ function parseJsonCompletion(
   if (combinedRc !== '') out.reasoning_content = combinedRc
 
   const done: Extract<CompletionResult, { message: AssistantMessage }> = { message: out }
-  if (typeof c0?.finish_reason === 'string' && c0.finish_reason !== '') done.finishReason = c0.finish_reason
+  if (finishReason !== undefined) done.finishReason = finishReason
   const usage = parseUsage(obj?.usage)
   if (usage !== undefined) done.usage = usage
   if (servedBy !== undefined) done.servedBy = servedBy
@@ -150,6 +214,7 @@ async function fetchAttempt(
   deps: Deps,
   snippet: (t: string) => string,
   stripThinkTags: boolean,
+  prefilledThinkTag: boolean,
 ): Promise<AttemptOutcome> {
   const now = deps.now ?? Date.now
   const t0 = now()
@@ -161,7 +226,7 @@ async function fetchAttempt(
   }
   const genMs = Math.max(0, now() - t0)
   if (!res.ok) return { httpError: { status: res.status, headers: res.headers, bodyText: res.text } }
-  return parseJsonCompletion(res.text, servedByFromHeaders(res.headers), snippet, stripThinkTags, genMs)
+  return parseJsonCompletion(res.text, servedByFromHeaders(res.headers), snippet, stripThinkTags, prefilledThinkTag, genMs)
 }
 
 async function streamAttempt(
@@ -170,6 +235,7 @@ async function streamAttempt(
   deps: Deps,
   snippet: (t: string) => string,
   stripThinkTags: boolean,
+  prefilledThinkTag: boolean,
 ): Promise<AttemptOutcome> {
   const now = deps.now ?? Date.now
   const reqStartMs = now()
@@ -297,7 +363,7 @@ async function streamAttempt(
   const bodyText = rawAccum || res.text
   if (!res.ok) return { httpError: { status: res.status, headers: res.headers, bodyText } }
   if (streamError !== undefined) return { parseError: 'model stream error: ' + snippet(streamError), midStream: sawFirstByte }
-  if (!sawSseData) return parseJsonCompletion(bodyText, servedBy, snippet, stripThinkTags, generationMs)
+  if (!sawSseData) return parseJsonCompletion(bodyText, servedBy, snippet, stripThinkTags, prefilledThinkTag, generationMs)
   if (!sawValidEvent) return { parseError: 'model reply stream had no completion events: ' + snippet(bodyText), midStream: sawFirstByte }
   if (finishReason === undefined && !sawDone) {
     return { parseError: 'model reply stream closed without finish_reason or [DONE]', midStream: sawFirstByte }
@@ -308,7 +374,7 @@ async function streamAttempt(
   let extractedThinking = ''
   if (hasContent) {
     if (stripThinkTags && reasoningContent === '') {
-      const ext = extractThinkTags(content)
+      const ext = extractThinkTags(content, { finishReason, prefilledThinkTag })
       extractedThinking = ext.thinking
       msgContent = toolCalls.length > 0 && ext.content.trim() === '' ? null : ext.content
     } else {
@@ -353,14 +419,15 @@ export async function requestCompletion(
   const init: FetchInit = { method: 'POST', headers, body: JSON.stringify(payload), timeoutMs: REQUEST_TIMEOUT_MS }
   const budget = opts.budget ?? { remainingMs: MAX_INLINE_RETRY_AFTER_S * 1000 }
   const stripThinkTags = config.stripThinkTags !== false
+  const prefilledThinkTag = config.prefilledThinkTag === true
   let networkRetried = false
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     if (deps.signal?.aborted) return { error: 'interrupted: the call was aborted before the model request' }
     if (opts.stats) opts.stats.requests++
     const outcome = deps.fetchStream
-      ? await streamAttempt(url, init, deps, snippet, stripThinkTags)
-      : await fetchAttempt(url, init, deps, snippet, stripThinkTags)
+      ? await streamAttempt(url, init, deps, snippet, stripThinkTags, prefilledThinkTag)
+      : await fetchAttempt(url, init, deps, snippet, stripThinkTags, prefilledThinkTag)
 
     if ('done' in outcome) {
       if (opts.stats && outcome.generationMs !== undefined) {
@@ -391,11 +458,28 @@ export async function requestCompletion(
     }
 
     const { status, headers: resHeaders, bodyText } = outcome.httpError
+    const parsedErr = parseErrorBody(bodyText)
+    const safeCode = parsedErr.code ? scrub(parsedErr.code) : undefined
+    const safeMsg = parsedErr.message ? scrub(parsedErr.message).slice(0, 500) : undefined
+    const errMeta = {
+      ...(safeCode !== undefined ? { serverCode: safeCode } : {}),
+      ...(safeMsg !== undefined ? { serverMessage: safeMsg } : {}),
+    }
+    if (status === 503 && safeCode && !TRANSIENT_503_CODES.has(safeCode.toLowerCase())) {
+      const detail = safeMsg ?? snippet(bodyText)
+      return {
+        error: `model request failed: HTTP 503 ${safeCode}: ${detail}`,
+        httpStatus: 503,
+        ...errMeta,
+        modelUnavailable: true,
+        retryable: false,
+      }
+    }
     if (!RETRY_STATUSES.includes(status)) {
-      return { error: `model request failed: HTTP ${status}: ${snippet(bodyText)}`, httpStatus: status }
+      return { error: `model request failed: HTTP ${status}: ${snippet(bodyText)}`, httpStatus: status, ...errMeta }
     }
     if (attempt === MAX_ATTEMPTS - 1) {
-      return { error: `model request failed: HTTP ${status} after ${MAX_ATTEMPTS} attempts: ${snippet(bodyText)}`, httpStatus: status }
+      return { error: `model request failed: HTTP ${status} after ${MAX_ATTEMPTS} attempts: ${snippet(bodyText)}`, httpStatus: status, ...errMeta }
     }
     const waitMs = backoffMs(attempt, header(resHeaders, 'retry-after'))
     if (waitMs > budget.remainingMs) {
@@ -404,6 +488,7 @@ export async function requestCompletion(
         error: `model request failed: HTTP ${status}: retry wait ${retryAfterS}s exceeds inline limit: ${snippet(bodyText)}`,
         retryAfterS,
         httpStatus: status,
+        ...errMeta,
       }
     }
     budget.remainingMs -= waitMs

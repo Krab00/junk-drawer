@@ -9,6 +9,7 @@ import type {
   ReasoningOffMode,
   RunnerKind,
   Settings,
+  SnapshotFileEntry,
 } from '../../core/contract'
 import { runDoctor } from '../../core/doctor'
 import {
@@ -19,6 +20,7 @@ import {
   loadEndpoints,
   markContextDiscoveryAttempted,
   parseModelsList,
+  parseSingleModelContext,
   parseSnapshotIgnore,
   redact,
   setDiscoveredContextTokens,
@@ -185,13 +187,34 @@ function createCheckRunnerPermission(
   }
 }
 
+interface SandboxState {
+  isOff: () => boolean
+  markOff: () => void
+}
+
 function createExecArgv(
   $: EngineInterface,
   config: Settings,
-  knownKeys: readonly string[],
+  sandboxState: SandboxState,
 ): NonNullable<Deps['execArgv']> {
-  const checkPerm = createCheckRunnerPermission($, knownKeys)
   return async (argv, opts) => {
+    const allowUnsandboxed = opts.allowUnsandboxed ?? config.allowUnsandboxedRunners ?? false
+    if (sandboxState.isOff() && allowUnsandboxed) {
+      try {
+        const rDirect = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs })
+        return {
+          exitCode: rDirect.exitCode,
+          stdout: rDirect.stdout,
+          stderr: rDirect.stderr,
+          stdoutTruncated: rDirect.isStdoutTruncated,
+          stderrTruncated: rDirect.isStderrTruncated,
+          ranUnsandboxed: true,
+        }
+      } catch (errDirect) {
+        const msgDirect = message(errDirect)
+        return { exitCode: -1, stdout: '', stderr: msgDirect, spawnError: isSpawnErrMsg(msgDirect), ranUnsandboxed: true }
+      }
+    }
     try {
       const r = await $.process.run(argv, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, sandbox: true })
       return {
@@ -206,7 +229,7 @@ function createExecArgv(
       if (!isSandboxUnavailableErrMsg(msg)) {
         return { exitCode: -1, stdout: '', stderr: msg, spawnError: isSpawnErrMsg(msg) }
       }
-      const allowUnsandboxed = opts.allowUnsandboxed ?? config.allowUnsandboxedRunners ?? false
+      sandboxState.markOff()
       if (!allowUnsandboxed) {
         return {
           exitCode: -1,
@@ -214,22 +237,6 @@ function createExecArgv(
           stderr: `sandbox_unavailable: ${msg} (enable session sandbox or set allow_unsandboxed_runners: true)`,
           spawnError: true,
           sandboxUnavailable: true,
-        }
-      }
-      const runner = opts.runner ?? (argv[0]?.includes('pi') ? 'pi' : 'opencode')
-      const perm = await checkPerm(runner, argv, {
-        cwd: opts.cwd,
-        mode: opts.mode ?? 'read_only',
-        conversationId: opts.conversationId ?? '',
-        unsandboxed: true,
-      })
-      if (!perm.allowed) {
-        return {
-          exitCode: -1,
-          stdout: '',
-          stderr: perm.reason,
-          spawnError: true,
-          permissionDenied: true,
         }
       }
       try {
@@ -240,12 +247,117 @@ function createExecArgv(
           stderr: r2.stderr,
           stdoutTruncated: r2.isStdoutTruncated,
           stderrTruncated: r2.isStderrTruncated,
+          ranUnsandboxed: true,
         }
       } catch (err2) {
         const msg2 = message(err2)
-        return { exitCode: -1, stdout: '', stderr: msg2, spawnError: isSpawnErrMsg(msg2) }
+        return { exitCode: -1, stdout: '', stderr: msg2, spawnError: isSpawnErrMsg(msg2), ranUnsandboxed: true }
       }
     }
+  }
+}
+
+function unquotePorcelainPath(raw: string): string {
+  const s = raw.trim()
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try {
+      return JSON.parse(s) as string
+    } catch {
+      return s.slice(1, -1)
+    }
+  }
+  return s
+}
+
+function mapPorcelainKind(xy: string): NonNullable<SnapshotFileEntry['gitStatus']> {
+  if (xy === '??') return 'untracked'
+  if (xy[0] === 'A' || xy[1] === 'A') return 'added'
+  if (xy[0] === 'D' || xy[1] === 'D') return 'deleted'
+  return 'modified'
+}
+
+function createGitStatusSnapshot($: EngineInterface): NonNullable<Deps['gitStatusSnapshot']> {
+  return async writeRoot => {
+    const normRoot = writeRoot.length > 1 ? writeRoot.replace(/\/+$/, '') : writeRoot
+    let gitRoot: string | undefined
+    let cur = normRoot
+    while (cur.length > 1) {
+      if (await $.fs.exists(cur + '/.git').catch(() => false)) {
+        gitRoot = cur
+        break
+      }
+      const slash = cur.lastIndexOf('/')
+      cur = slash <= 0 ? '/' : cur.slice(0, slash)
+    }
+    if (!gitRoot) return null
+
+    const pathspecArgs = gitRoot === normRoot
+      ? []
+      : ['--', normRoot.slice(gitRoot === '/' ? 1 : gitRoot.length + 1)]
+    let res
+    try {
+      res = await $.process.run(
+        ['git', '-C', gitRoot, 'status', '--porcelain', '-z', '-uall', ...pathspecArgs],
+        { cwd: normRoot, timeoutMs: 2000 },
+      )
+    } catch {
+      return null
+    }
+    if (res.exitCode !== 0 || res.isStdoutTruncated) return null
+    if (res.stdout === '') return {}
+
+    const out: Record<string, SnapshotFileEntry> = {}
+    const prefix = normRoot === '/' ? '/' : normRoot + '/'
+    const recordEntry = async (relPath: string, kind: NonNullable<SnapshotFileEntry['gitStatus']>) => {
+      const cleanRel = relPath.replace(/^\.?\//, '')
+      const absPath = gitRoot === '/' ? '/' + cleanRel : gitRoot + '/' + cleanRel
+      if (absPath !== normRoot && !absPath.startsWith(prefix)) return
+      if (kind === 'deleted') {
+        out[absPath] = { size: 0, mtimeMs: 0, gitStatus: 'deleted' }
+        return
+      }
+      try {
+        const st = await $.fs.stat(absPath)
+        if (st.kind === 'file') {
+          out[absPath] = { size: st.size, mtimeMs: st.mtimeMs, gitStatus: kind }
+        }
+      } catch {
+        // Ignore directory / vanished / unreadable entries cleanly.
+      }
+    }
+
+    if (res.stdout.includes('\0')) {
+      const parts = res.stdout.split('\0')
+      for (let i = 0; i < parts.length; i++) {
+        const rec = parts[i]!
+        if (rec.length < 4) continue
+        const xy = rec.slice(0, 2)
+        const p1 = rec.slice(3)
+        if (xy[0] === 'R' || xy[0] === 'C') {
+          const p2 = parts[++i]
+          if (xy[0] === 'R' && p2) await recordEntry(p2, 'deleted')
+          await recordEntry(p1, 'added')
+        } else {
+          await recordEntry(p1, mapPorcelainKind(xy))
+        }
+      }
+    } else {
+      for (const line of res.stdout.split(/\r?\n/)) {
+        if (line.length < 4) continue
+        const xy = line.slice(0, 2)
+        const rest = line.slice(3)
+        if ((xy[0] === 'R' || xy[0] === 'C') && rest.includes(' -> ')) {
+          const arrow = rest.indexOf(' -> ')
+          const oldP = unquotePorcelainPath(rest.slice(0, arrow))
+          const newP = unquotePorcelainPath(rest.slice(arrow + 4))
+          if (xy[0] === 'R') await recordEntry(oldP, 'deleted')
+          await recordEntry(newP, 'added')
+        } else {
+          await recordEntry(unquotePorcelainPath(rest), mapPorcelainKind(xy))
+        }
+      }
+    }
+    return out
   }
 }
 
@@ -281,6 +393,7 @@ export const register: Register = (on, options) => {
   const sendKwargsOpt = parseBoolSetting(rawOpts.send_chat_template_kwargs)
   const allowUnsandboxedOpt = parseBoolSetting(rawOpts.allow_unsandboxed_runners)
   const stripThinkOpt = parseBoolSetting(rawOpts.strip_think_tags)
+  const prefilledThinkOpt = parseBoolSetting(rawOpts.prefilled_think_tag)
   const offModeRaw = rawOpts.reasoning_off_mode
   const reasoningOffMode = typeof offModeRaw === 'string'
     ? (offModeRaw === '' ? undefined : offModeRaw as ReasoningOffMode)
@@ -308,10 +421,16 @@ export const register: Register = (on, options) => {
     ...(reasoningOffMode !== undefined ? { reasoningOffMode } : {}),
     ...(allowUnsandboxedOpt !== undefined ? { allowUnsandboxedRunners: allowUnsandboxedOpt } : {}),
     ...(stripThinkOpt !== undefined ? { stripThinkTags: stripThinkOpt } : {}),
+    ...(prefilledThinkOpt !== undefined ? { prefilledThinkTag: prefilledThinkOpt } : {}),
     ...(snapshotIgnoreOpt !== undefined ? { snapshotIgnore: snapshotIgnoreOpt } : {}),
   }
 
-  // Per-conversation in-memory approvals for 'ask' verdicts; never persisted or shared across conversations.
+  // Per-conversation in-memory approvals for 'ask' verdicts and per-session sandbox state.
+  let sandboxKnownOff = false
+  const sandboxState: SandboxState = {
+    isOff: () => sandboxKnownOff,
+    markOff: () => { sandboxKnownOff = true },
+  }
   const conversationApprovals = new Set<string>()
   const activeCalls = new Map<string, { id: string; saved: boolean; filesChanged: FileChange[]; filesChangedComplete?: boolean }>()
 
@@ -415,7 +534,7 @@ export const register: Register = (on, options) => {
       readFile: p => $.fs.read(p),
       writeFile: (p, t) => $.fs.write(p, t),
       exec: async () => ({ exitCode: 1, stdout: '', stderr: 'disabled' }),
-      execArgv: createExecArgv($, config, doctorKnownKeys),
+      execArgv: createExecArgv($, config, sandboxState),
       checkRunnerPermission: createCheckRunnerPermission($, doctorKnownKeys),
       newId: () => crypto.randomUUID(),
       dataDir,
@@ -440,6 +559,7 @@ export const register: Register = (on, options) => {
       write_root?: unknown
       mode?: unknown
       reasoning?: unknown
+      allow_questions?: unknown
       max_output_tokens?: unknown
       max_steps?: unknown
       timeout_s?: unknown
@@ -473,6 +593,7 @@ export const register: Register = (on, options) => {
         write_root,
         mode,
         reasoning,
+        allow_questions,
         max_output_tokens,
         max_steps,
         timeout_s,
@@ -687,17 +808,18 @@ export const register: Register = (on, options) => {
         exec: async () => {
           throw new Error('portable bash -c fallback is disabled on Claude Code')
         },
-        execArgv: createExecArgv($, config, knownKeys),
+        execArgv: createExecArgv($, config, sandboxState),
+        gitStatusSnapshot: createGitStatusSnapshot($),
         probeHostTools: tools => probeAvailableHostTools($, tools, effectiveCwd),
         execHostTool,
         callHostTool: async (name, input) => (await execHostTool(name, input)).text,
         checkRunnerPermission,
         discoverContextTokens: async ep => {
           if (effectiveRunner(ep) !== 'builtin' || !ep.baseUrl) return undefined
-          if (hasAttemptedContextDiscovery(ep.baseUrl, ep.model)) {
+          const nowMs = await $.clock.now().catch(() => Date.now())
+          if (hasAttemptedContextDiscovery(ep.baseUrl, ep.model, nowMs)) {
             return getDiscoveredContextTokens(ep.baseUrl, ep.model)
           }
-          markContextDiscoveryAttempted(ep.baseUrl, ep.model)
           try {
             const base = ep.baseUrl.replace(/\/+$/, '')
             const headers: Record<string, string> = {}
@@ -707,14 +829,35 @@ export const register: Register = (on, options) => {
               headers,
               timeoutMs: 2000,
             })
-            if (!r.ok) return undefined
-            const { contexts } = parseModelsList(r.text)
-            for (const [mId, ctxTok] of contexts) {
-              setDiscoveredContextTokens(ep.baseUrl, mId, ctxTok)
+            if (r.ok) {
+              const { contexts } = parseModelsList(r.text)
+              const cacheMs = await $.clock.now().catch(() => Date.now())
+              for (const [mId, ctxTok] of contexts) {
+                setDiscoveredContextTokens(ep.baseUrl, mId, ctxTok, cacheMs)
+              }
+              if (getDiscoveredContextTokens(ep.baseUrl, ep.model) === undefined && ep.model) {
+                try {
+                  const sr = await $.http.fetch(`${base}/models/${encodeURIComponent(ep.model)}`, {
+                    method: 'GET',
+                    headers,
+                    timeoutMs: 2000,
+                  })
+                  if (sr.ok) {
+                    const singleCtx = parseSingleModelContext(sr.text)
+                    if (singleCtx !== undefined) {
+                      const singleCacheMs = await $.clock.now().catch(() => Date.now())
+                      setDiscoveredContextTokens(ep.baseUrl, ep.model, singleCtx, singleCacheMs)
+                    }
+                  }
+                } catch { /* silent catch on /models/<id> probe */ }
+              }
             }
             return getDiscoveredContextTokens(ep.baseUrl, ep.model)
           } catch {
             return undefined
+          } finally {
+            const finishMs = await $.clock.now().catch(() => Date.now())
+            markContextDiscoveryAttempted(ep.baseUrl, ep.model, finishMs)
           }
         },
         envContext,
@@ -742,6 +885,7 @@ export const register: Register = (on, options) => {
           write_root,
           mode,
           reasoning,
+          allow_questions,
           max_output_tokens,
           max_steps,
           timeout_s,

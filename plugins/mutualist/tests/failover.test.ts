@@ -280,7 +280,7 @@ test('AC19: a key with JSON-escapable characters is in no done result, needs_inp
   const id = parse(r).mutualist_id
   noForm(f.files.get('/data/conversations/' + id + '.json')!, EK)
   f.replies.push(toolReply([['ask_caller', { question: 'is it ' + EK + '?' }]]))
-  const q = await runAgent({ prompt: 'more', mutualist_id: id }, ES, f.deps)
+  const q = await runAgent({ prompt: 'ask the caller if more info needed', mutualist_id: id }, ES, f.deps)
   expect(parse(q).status).toBe('needs_input')
   noForm((q as { result: string }).result, EK)
   noForm(f.files.get('/data/conversations/' + id + '.json')!, EK)
@@ -456,4 +456,43 @@ test('AC4 (D4): post-start runner failure (non-zero exit or timeout) NEVER fails
   expect(err.kind).toBe('runner')
   expect(err.endpoint).toBe('oc')
   expect(err.message).toContain('exited with code 1')
+})
+
+test('AC3 (G3 / R6-LIVE-1): [dead, healthy] fails over immediately after 1 request on 503 node_unavailable, pins healthy, and never pins an endpoint that never answered', async () => {
+  const f = mk()
+  const err503 = status(503, {}, JSON.stringify({
+    error: {
+      code: 'node_unavailable',
+      message: 'Node "mac-studio" serving "qwen4-35b-a3b" is unavailable; send X-Allow-Fallback: true to allow a fallback model',
+    },
+  }))
+  f.replies.push(err503, reply({ content: 'answered by second' }), reply({ content: 'continued on second' }))
+  const r = parse(await runAgent({ prompt: 'p' }, S, f.deps))
+  expect(r.status).toBe('done')
+  expect(r.endpoint).toBe('second')
+  expect(r.result).toBe('answered by second')
+  expect(f.requests).toHaveLength(2) // 1 request on default + 1 on second (zero inline retry on node_unavailable)
+  expect(f.sleeps).toEqual([])
+  expect(hist(f, r.mutualist_id).endpoint).toBe('second')
+
+  const rCont = parse(await runAgent({ prompt: 'again', mutualist_id: r.mutualist_id }, S, f.deps))
+  expect(rCont.status).toBe('done')
+  expect(rCont.endpoint).toBe('second')
+  expect(rCont.result).toBe('continued on second')
+  expect(host(f.requests[2]!.url)).toBe('b.example.invalid')
+
+  // Multi-endpoint all-fail (503 Retry-After + 503 node_unavailable) NEVER pins any endpoint or saves history
+  const g = mk()
+  g.replies.push(
+    status(503, { 'retry-after': '12' }, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } })),
+    err503,
+    status(503, {}, JSON.stringify({ error: { code: 'upstream_unavailable', message: 'down too' } })),
+  )
+  const d = await runAgent({ prompt: 'p' }, S, g.deps)
+  expect('deny' in d).toBe(true)
+  const derr = JSON.parse((d as { deny: string }).deny) as { kind: string; http_status?: number; server_code?: string; message: string }
+  expect(derr.kind).toBe('model_unavailable')
+  expect(derr.http_status).toBe(503)
+  expect(derr.server_code).toBe('upstream_unavailable')
+  expect([...g.files.keys()].filter(p => p.startsWith('/data/'))).toEqual([])
 })

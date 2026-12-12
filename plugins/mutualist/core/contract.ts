@@ -43,6 +43,7 @@ export const INPUT_SCHEMA = {
     write_root: { type: 'string', description: 'Directory tree that Edit and Write are confined to (default: cwd)' },
     mode: { type: 'string', enum: ['read_only', 'write'], description: 'Tool access mode: read_only allows only read/search/ask_caller; write (default) allows edits and commands too (persisted across continuations)' },
     reasoning: { type: 'string', enum: ['off', 'low', 'medium', 'high'], description: 'Reasoning effort level passed to compatible endpoints (off | low | medium | high)' },
+    allow_questions: { type: 'boolean', description: 'Allow the agent to pause with ask_caller (default true; false omits ask_caller and forces direct answers)' },
     max_output_tokens: { type: 'integer', minimum: 1, description: 'Maximum output tokens per model response' },
     max_steps: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum model requests per call (1..100, default 50)' },
     timeout_s: { type: 'number', minimum: 1, maximum: 600, description: 'Whole-call soft deadline in seconds (1..600); returns incomplete if exceeded before a model request' },
@@ -69,6 +70,7 @@ export interface AgentInput {
   write_root?: string
   mode?: AgentMode
   reasoning?: ReasoningLevel
+  allow_questions?: boolean
   max_output_tokens?: number
   max_steps?: number
   timeout_s?: number
@@ -89,6 +91,7 @@ export interface Config {
   reasoningOffMode?: ReasoningOffMode
   allowUnsandboxedRunners?: boolean
   stripThinkTags?: boolean
+  prefilledThinkTag?: boolean
   snapshotIgnore?: string[]
 }
 
@@ -99,7 +102,7 @@ export interface Endpoint extends Config {
 }
 
 // What the host hands over: the /config endpoint (fields '' when unset) and the endpoints file path ('' or absent = none).
-// The file holds { "endpoints": [ { "name", "model", "base_url"?, "api_key"?, "runner"?, "command"?, "args"?, "context_tokens"?, "compact_at_pct"?, "send_chat_template_kwargs"?, "reasoning_off_mode"?, "allow_unsandboxed_runners"?, "strip_think_tags"?, "snapshot_ignore"? } ] } and is read through Deps.readFile.
+// The file holds { "endpoints": [ { "name", "model", "base_url"?, "api_key"?, "runner"?, "command"?, "args"?, "context_tokens"?, "compact_at_pct"?, "send_chat_template_kwargs"?, "reasoning_off_mode"?, "allow_unsandboxed_runners"?, "strip_think_tags"?, "prefilled_think_tag"?, "snapshot_ignore"? } ] } and is read through Deps.readFile.
 export interface Settings extends Omit<Config, 'snapshotIgnore'> {
   endpointsFile?: string
   retentionDays?: number
@@ -131,6 +134,13 @@ export interface ExecResult {
   spawnError?: boolean
   sandboxUnavailable?: boolean
   permissionDenied?: boolean
+  ranUnsandboxed?: boolean
+}
+
+export interface SnapshotFileEntry {
+  size: number
+  mtimeMs: number
+  gitStatus?: 'untracked' | 'modified' | 'added' | 'deleted'
 }
 
 export interface FileChange {
@@ -175,6 +185,7 @@ export interface Deps {
   removeFile?: (path: string) => Promise<void>
   snapshotMaxEntries?: number
   snapshotIgnore?: readonly string[]
+  gitStatusSnapshot?: (writeRoot: string) => Promise<Record<string, SnapshotFileEntry> | null>
   exec(command: string, opts: { cwd: string; timeoutMs: number }): Promise<ExecResult> // bash -c; rejects on timeout
   execArgv?: (
     argv: string[],
@@ -224,7 +235,13 @@ export interface AssistantMessage {
   tool_calls?: ToolCall[]
   reasoning_content?: string
 }
-export interface ToolMessage { role: 'tool'; tool_call_id: string; content: string }
+export interface ToolMessage {
+  role: 'tool'
+  tool_call_id: string
+  content: string
+  model_saw_truncated?: boolean
+  model_content_chars?: number
+}
 export type Message = SystemMessage | UserMessage | AssistantMessage | ToolMessage
 
 export interface ToolSchema {
@@ -254,10 +271,12 @@ export interface History {
   endpoint: string // the NAME of the endpoint that serves the conversation; never a URL or key
   model: string
   cwd: string
+  cwd_explicit?: boolean
   write_root?: string
   mode?: AgentMode
   reasoning?: ReasoningLevel
   files_read?: Array<string | FileReadEntry>
+  files_ever_read?: string[]
   files_created?: string[]
   messages: Message[]
   pending_tool_call_id?: string // set while an ask_caller question waits for the caller's answer
@@ -322,6 +341,7 @@ export type ErrorKind =
   | 'missing_tools'
   | 'permission_denied'
   | 'rate_limit'
+  | 'model_unavailable'
   | 'auth'
   | 'http'
   | 'network'
@@ -339,10 +359,17 @@ export interface StructuredError {
   message: string
   endpoint?: string
   mutualist_id?: string
+  http_status?: number
+  server_code?: string
   files_changed?: FileChange[]
   files_changed_scope?: 'write_root'
   files_changed_complete?: boolean
 }
+
+export type ErrorPayload = StructuredError
+
+export type ContextWindowSource = 'configured' | 'discovered' | 'default'
+export type DoctorContextTokensSource = ContextWindowSource | 'disabled'
 
 export interface TurnMeta {
   runner: RunnerKind
@@ -353,6 +380,8 @@ export interface TurnMeta {
   files_changed: FileChange[]
   files_changed_scope: 'write_root'
   files_changed_complete?: boolean
+  possible_outside_write?: true
+  context_window?: { tokens: number; source: ContextWindowSource }
   warnings?: string[]
   steps: number
   requests: number
@@ -388,12 +417,16 @@ export interface DoctorEndpointReport {
   model: string
   base_url_host?: string
   reachable: boolean
+  reachable_note?: string
+  model_probed?: boolean
   models_count?: number
   sample_models?: string[]
   context_tokens?: number
+  context_tokens_source?: DoctorContextTokensSource
   probe_ok?: boolean
   latency_ms?: number
   runner_version?: string
+  warnings?: string[]
   error?: string
 }
 

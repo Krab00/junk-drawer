@@ -64,7 +64,7 @@ test('AC5: tool_calls run, one role:tool message per call id, then a final reply
   expect(o.requests).toBe(2)
   expect(ID_PATTERN.test(o.mutualist_id as string)).toBe(true)
   expect(o.endpoint_info).toEqual({ name: 'default', base_url_host: 'api.example.invalid', model: MODEL })
-  expect(Object.keys(o).sort()).toEqual(['endpoint', 'endpoint_info', 'files_changed', 'files_changed_scope', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
+  expect(Object.keys(o).sort()).toEqual(['context_window', 'endpoint', 'endpoint_info', 'files_changed', 'files_changed_scope', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
   expect(o.files_changed_scope).toBe('write_root')
 })
 
@@ -190,7 +190,7 @@ test('AC8: ask_caller ends the turn with needs_input; the next call answers that
   const w = world(on)
   w.replies.push(toolReply([['ask_caller', { question: 'Which branch?' }]]))
   await start($)
-  const q = done(await run($, { prompt: 'deploy' }))
+  const q = done(await run($, { prompt: 'deploy and ask the caller which branch' }))
   expect(q).toMatchObject({ status: 'needs_input', mutualist_id: q.mutualist_id, endpoint: 'default', question: 'Which branch?' })
   w.replies.push(reply({ content: 'deployed main' }))
   const r = done(await run($, { prompt: 'main', mutualist_id: q.mutualist_id }))
@@ -897,7 +897,7 @@ test('AC6 (P0.6): read_only -> needs_input -> continuation without mode keeps re
   const w = world(on)
   w.replies.push(toolReply([['ask_caller', { question: 'write file x.txt?' }]]))
   await start($)
-  const r1 = done(await run($, { prompt: 'inspect first', mode: 'read_only' })) as Record<string, unknown>
+  const r1 = done(await run($, { prompt: 'inspect first and ask the caller before writing', mode: 'read_only' })) as Record<string, unknown>
   expect(r1.status).toBe('needs_input')
   expect(r1.mode).toBe('read_only')
 
@@ -1076,16 +1076,20 @@ test('AC7: system prompt carries session.info platform and vcs.detect/status git
   expect(sys1).toContain('feat/x')
   expect(sys1).toContain('dirty')
 
-  // Git state refreshes on continuation and verify in read_only is refused without calling Bash
+  // Git state refreshes on continuation; verify in read_only denies early with validation and 0 requests (G7 / R6-LIVE-3)
   w.gitInfo = { branch: 'feat/x', dirtyCount: 0 }
   w.toolCalls.length = 0
-  w.replies.push(reply({ content: 'reviewed' }))
-  const r2 = done(await run($, { prompt: 'review', mutualist_id: r1.mutualist_id, mode: 'read_only', verify: 'npm test' })) as Record<string, unknown>
-  expect(w.body(1).messages[0]!.content!).toContain('clean')
+  const sentBeforeG7 = w.sent.length
+  const dVerifyRo = await run($, { prompt: 'review', mutualist_id: r1.mutualist_id, mode: 'read_only', verify: 'npm test' })
+  expect(dVerifyRo.deny).toBeDefined()
+  expect(JSON.parse(dVerifyRo.deny!)).toMatchObject({ kind: 'validation' })
+  expect(dVerifyRo.deny).toContain('read_only')
+  expect(w.sent.length).toBe(sentBeforeG7)
   expect(w.toolCalls).toHaveLength(0)
-  expect((r2.verify as { exit_code: number | null; denied?: boolean; output: string }).exit_code).toBeNull()
-  expect((r2.verify as { denied?: boolean }).denied).toBe(true)
-  expect((r2.verify as { output: string }).output).toContain('read_only')
+  w.replies.push(reply({ content: 'reviewed' }))
+  const r2 = done(await run($, { prompt: 'review', mutualist_id: r1.mutualist_id, mode: 'read_only' })) as Record<string, unknown>
+  expect(r2.status).toBe('done')
+  expect(w.body(1).messages[0]!.content!).toContain('clean')
 
   // verify routed through P0.3 $.tool.check: deny refuses without $.tool.call
   w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'deny', reason: 'policy blocks bash' } : { decision: 'allow' })
@@ -1123,8 +1127,9 @@ test('AC7: system prompt carries session.info platform and vcs.detect/status git
   expect(w.toolCalls).toHaveLength(1)
   expect(w.runs.at(-1)!.argv[0]).toBe('bash')
   expect(w.runs.at(-1)!.argv[1]).toBe('-c')
-  expect(w.runs.at(-1)!.argv[2]).toContain("(cd '/work/subproj' && npm test)")
-  expect(w.runs.at(-1)!.argv[2]).toContain('tail -c 6000')
+  expect(w.runs.at(-1)!.argv[2]).toContain("(cd '/work/subproj' && bash -c 'npm test')")
+  expect(w.runs.at(-1)!.argv[2]).toContain('head -n 60')
+  expect(w.runs.at(-1)!.argv[2]).toContain('tail -n 60')
   expect(w.runs.at(-1)!.argv[2]).toContain('__MUTUALIST_RC__=%d')
   expect(rAskAllow.verify).toEqual({ command: 'npm test', exit_code: 0, output: 'exit code: 0\nstdout:\ntests passed' })
 })
@@ -1352,7 +1357,9 @@ test('AC1 E2E (F1, F6, F7, F8): outside write_root Bash sets files_changed_compl
   await start($)
   const r = done(await run($, { prompt: 'run bash' })) as Record<string, unknown>
   expect(r.files_changed_scope).toBe('write_root')
-  expect(r.files_changed_complete).toBe(false)
+  expect(r.files_changed_complete).toBeUndefined()
+  expect(r.possible_outside_write).toBe(true)
+  expect((r.warnings as string[])?.some(x => x.includes('Possible write outside write_root') && x.includes('../file'))).toBe(true)
   expect((r.warnings as string[])?.some(x => x.includes('cwd was not specified'))).toBe(true)
   expect(r.files_changed).toEqual([
     { path: SESSION_CWD + '/existing.txt', change: 'modified', source: 'snapshot', unread_overwrite: true },
@@ -1360,7 +1367,7 @@ test('AC1 E2E (F1, F6, F7, F8): outside write_root Bash sets files_changed_compl
   ])
 })
 
-test('AC2 E2E (F2 / R5-1): sandbox_unavailable fails over cleanly on new conv when opt-in off, and works via [UNSANDBOXED] gate when allow_unsandboxed_runners=true', {
+test('AC2 E2E (F2 / G5 / R6-2): sandbox_unavailable fails over cleanly on new conv when opt-in off, shows ONE [UNSANDBOXED] dialog under ask, and emits warnings', {
   options: { endpoints_file: '/home/u/ac2-ep.json', api_key: KEY },
 }, async ($, on) => {
   const w = world(on)
@@ -1379,7 +1386,7 @@ test('AC2 E2E (F2 / R5-1): sandbox_unavailable fails over cleanly on new conv wh
   expect(w.runs).toHaveLength(1)
   expect(w.runs[0]!.sandbox).toBe(true)
 
-  // Now opt in with allow_unsandboxed_runners: true; ask mode requires [UNSANDBOXED] consent
+  // Now opt in with allow_unsandboxed_runners: true; ask mode shows ONE [UNSANDBOXED] dialog upfront
   w.files.set('/home/u/ac2-ep.json', JSON.stringify({
     endpoints: [
       { name: 'oc_unsandboxed', runner: 'opencode', model: 'oc-m', allow_unsandboxed_runners: true },
@@ -1392,44 +1399,36 @@ test('AC2 E2E (F2 / R5-1): sandbox_unavailable fails over cleanly on new conv wh
   expect(rHeadless.deny).toBeDefined()
   expect(JSON.parse(rHeadless.deny!).kind).toBe('permission_denied')
 
-  // Approve sandboxed ask, then Deny [UNSANDBOXED] fallback -> permission_denied without second spawn
+  // Deny the single [UNSANDBOXED] dialog -> permission_denied with ZERO process spawns!
   w.askCalls.length = 0
   w.runs.length = 0
-  let askStep = 0
-  w.askUser = () => {
-    askStep++
-    return askStep === 1 ? 'Allow once' : 'Deny'
-  }
+  w.askUser = () => 'Deny'
   w.exec = () => new Error('the sandbox is off or not available in this session')
   const rUnsandboxedDenied = await run($, { prompt: 'deny unsandboxed fallback' })
   expect(rUnsandboxedDenied.deny).toBeDefined()
   expect(JSON.parse(rUnsandboxedDenied.deny!).kind).toBe('permission_denied')
-  expect(w.askCalls).toHaveLength(2)
-  expect(w.askCalls[1]!.question).toContain('[UNSANDBOXED]')
-  expect(w.runs).toHaveLength(1)
-  expect(w.runs[0]!.sandbox).toBe(true)
+  expect(w.askCalls).toHaveLength(1)
+  expect(w.askCalls[0]!.question).toContain('[UNSANDBOXED]')
+  expect(w.runs).toHaveLength(0)
 
-  // Interactive Allow once -> passes [UNSANDBOXED] gate and runs $.process.run without sandbox: true
+  // Interactive Allow once -> ONE [UNSANDBOXED] dialog; sandboxKnownOff was already cached -> skips doomed sandbox:true run, runs unsandboxed directly, and adds warning
   w.askCalls.length = 0
   w.runs.length = 0
   w.askUser = () => 'Allow once'
-  w.exec = () => {
-    const callCount = w.runs.length
-    if (callCount === 1) return new Error('the sandbox is off or not available in this session')
-    return { exitCode: 0, stdout: JSON.stringify({ type: 'text', sessionID: 's_unsandboxed', part: { text: 'oc unsandboxed ok' } }), stderr: '' }
-  }
+  w.exec = () => ({ exitCode: 0, stdout: JSON.stringify({ type: 'text', sessionID: 's_unsandboxed', part: { text: 'oc unsandboxed ok' } }), stderr: '' })
   const rOpt = done(await run($, { prompt: 'run unsandboxed allowed' })) as Record<string, unknown>
   expect(rOpt.status).toBe('done')
   expect(rOpt.runner).toBe('opencode')
   expect(rOpt.result).toBe('oc unsandboxed ok')
   expect(rOpt.files_changed_complete).toBe(false) // CLI runner ran
-  expect(w.askCalls.some(a => a.question.includes('[UNSANDBOXED]'))).toBe(true)
-  expect(w.runs).toHaveLength(2)
-  expect(w.runs[0]!.sandbox).toBe(true)
-  expect(w.runs[1]!.sandbox).toBeUndefined()
+  expect(w.askCalls).toHaveLength(1)
+  expect(w.askCalls[0]!.question).toContain('[UNSANDBOXED]')
+  expect(w.runs).toHaveLength(1)
+  expect(w.runs[0]!.sandbox).toBeUndefined()
+  expect((rOpt.warnings as string[])?.some(x => x.includes('without OS sandbox'))).toBe(true)
 })
 
-test('AC3 E2E (F3 / R5-4): verify seq 1 200000; exit 3 preserves exit_code 3, missing marker returns exit_code: null + error, and transcript has [verify]', OPTS, async ($, on) => {
+test('AC3 E2E (F3 / R5-4 / G11): verify seq 1 200000; exit 3 preserves head + tail + exit_code 3, missing marker returns exit_code: null + error, and transcript has [verify]', OPTS, async ($, on) => {
   const w = world(on)
   const hugeSeq = Array.from({ length: 20000 }, (_, i) => String(i + 1)).join('\n') // >100k chars
   w.exec = () => ({ exitCode: 3, stdout: hugeSeq, stderr: '' })
@@ -1439,6 +1438,8 @@ test('AC3 E2E (F3 / R5-4): verify seq 1 200000; exit 3 preserves exit_code 3, mi
   const vHuge = rHuge.verify as { command: string; exit_code: number | null; output: string; error?: string }
   expect(vHuge.exit_code).toBe(3)
   expect(vHuge.error).toBeUndefined()
+  expect(vHuge.output).toContain('1\n2\n')
+  expect(vHuge.output).toContain('[verify output truncated: 20000 lines]')
   expect(vHuge.output).toContain('20000')
   const txHuge = JSON.parse(w.files.get(`${DATA}/conversations/${rHuge.mutualist_id}.transcript.json`)!) as { messages: { role: string; content: string }[] }
   expect(txHuge.messages.some(m => m.role === 'system' && m.content.includes('[verify]') && m.content.includes('"exit_code":3'))).toBe(true)
@@ -1549,4 +1550,125 @@ test('AC6 E2E (F11/R5-3, R5-8, R5-6, R5-13): Agent /models discovery cached once
   expect(rRef.status).toBe('done')
   expect((rRef.warnings as string[])?.some(x => x.includes('stat was refused'))).toBe(true)
   clearDiscoveredContextTokens()
+})
+
+test('AC1-AC7 E2E (0.5.0): G1/G2/G3/G4 TTL & /models/<id> / G5 allow-mode warning / G10 gitStatusSnapshot', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL, prefilled_think_tag: true },
+}, async ($, on) => {
+  clearDiscoveredContextTokens()
+  const w = world(on)
+  const clock = mock.clock(on, { now: 10_000 })
+  await start($)
+
+  // G1 + G2: prefilled_think_tag strips leading ...</think>, suspect split retries once with reasoning off + warning, allow_questions=false omits ask_caller
+  w.replies.push(
+    reply({ content: 'Let me check...\n</think>\n\nWarsaw' }),
+    toolReply([['ask_caller', { question: 'needless?' }]]),
+    reply({ content: '{"a": 1, "b": 2}' }),
+    reply({ content: 'leak</think>bad', reasoning_content: 'r1' }),
+    reply({ content: 'clean line' }),
+  )
+  const rPre = done(await run($, { prompt: 'Capital of Poland?', mode: 'read_only' }))
+  expect(rPre.result).toBe('Warsaw')
+  const rGuard = done(await run($, { prompt: 'Return JSON', mode: 'read_only' }))
+  expect(rGuard.status).toBe('done')
+  expect(rGuard.result).toBe('{"a": 1, "b": 2}')
+  const rSplit = done(await run($, { prompt: 'Exact line', mode: 'read_only', reasoning: 'low' })) as Record<string, unknown>
+  expect(rSplit.result).toBe('clean line')
+  expect((rSplit.warnings as string[])?.some(x => x.includes('literal </think>'))).toBe(true)
+
+  // allow_questions: false via host Agent args omits ask_caller
+  w.replies.push(reply({ content: 'no questions needed' }))
+  await run($, { prompt: 'Answer', mode: 'read_only', allow_questions: false })
+  expect((w.body(w.sent.length - 1).tools as { function: { name: string } }[]).map(t => t.function.name)).not.toContain('ask_caller')
+
+  // G4: failed discovery retries after DISCOVERY_RETRY_TTL_MS (3 minutes) and probes GET /models/<id>
+  w.files.set(DATA + '/conversations/c_ttl.json', JSON.stringify({
+    endpoint: 'default',
+    model: MODEL,
+    cwd: SESSION_CWD,
+    write_root: SESSION_CWD,
+    mode: 'write',
+    last_prompt_tokens: 29_000,
+    files_read: [],
+    files_created: [],
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'init' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'follow' },
+      { role: 'assistant', content: 'a2' },
+    ],
+  }))
+  // Turn 1: GET /models fails (500), so discovery misses; Turn 2 within TTL skips GET /models; Turn 3 after +180s retries GET /models + GET /models/<id> (262144)
+  w.replies.push(
+    status(500, {}, 'models down'),
+    reply({ content: 'handoff summary' }),
+    reply({ content: 'step 1 default' }),
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'step 2 cached fail' } }], usage: { prompt_tokens: 29_000, completion_tokens: 5, total_tokens: 29_005 } }) },
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL }] }) },
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ id: MODEL, context_length: 262144 }) },
+    reply({ content: 'step 3 discovered' }),
+  )
+  const rt1 = done(await run($, { prompt: 'next1', mutualist_id: 'c_ttl', cwd: SESSION_CWD })) as Record<string, unknown>
+  expect(rt1.compacted).toBe(true)
+  expect(rt1.context_window).toEqual({ tokens: 32768, source: 'default' })
+  expect((rt1.warnings as string[])?.some(x => x.includes('context_tokens'))).toBe(true)
+
+  await clock.advance(60_000) // < 180s TTL -> does NOT re-fetch /models
+  const sentBeforeT2 = w.sent.length
+  const rt2 = done(await run($, { prompt: 'next2', mutualist_id: 'c_ttl', cwd: SESSION_CWD })) as Record<string, unknown>
+  expect(rt2.result).toBe('step 2 cached fail')
+  expect(w.sent.slice(sentBeforeT2).some(s => s.url.includes('/models'))).toBe(false)
+
+  await clock.advance(125_000) // >= 180s TTL -> retries /models + /models/<id>!
+  const rt3 = done(await run($, { prompt: 'next3', mutualist_id: 'c_ttl', cwd: SESSION_CWD })) as Record<string, unknown>
+  expect(rt3.result).toBe('step 3 discovered')
+  expect(rt3.context_window).toEqual({ tokens: 262144, source: 'discovered' })
+  clearDiscoveredContextTokens()
+
+  // G10: gitStatusSnapshot runs in a .git repo without walking directories, detects created & modified files, and keeps pre-existing dirty files out if unchanged
+  w.files.set(SESSION_CWD + '/.git/HEAD', 'ref: refs/heads/main\n')
+  w.files.set(SESSION_CWD + '/tracked.ts', 'v1')
+  w.fileMtimes.set(SESSION_CWD + '/tracked.ts', 100)
+  let statusCall = 0
+  w.exec = argv => {
+    if (argv[0] === 'git' && argv.includes('--porcelain')) {
+      statusCall++
+      return statusCall === 1
+        ? { exitCode: 0, stdout: ' M tracked.ts\0', stderr: '' }
+        : { exitCode: 0, stdout: ' M tracked.ts\0?? added.ts\0', stderr: '' }
+    }
+    w.files.set(SESSION_CWD + '/tracked.ts', 'v2-changed')
+    w.fileMtimes.set(SESSION_CWD + '/tracked.ts', 200)
+    w.files.set(SESSION_CWD + '/added.ts', 'new')
+    w.fileMtimes.set(SESSION_CWD + '/added.ts', 200)
+    return { exitCode: 0, stdout: 'ok', stderr: '' }
+  }
+  w.replies.push(toolReply([['Bash', { command: 'echo hi >> tracked.ts && touch added.ts' }]]), reply({ content: 'git fast snap ok' }))
+  const rGit = done(await run($, { prompt: 'git repo task', cwd: SESSION_CWD })) as Record<string, unknown>
+  expect(rGit.status).toBe('done')
+  expect(statusCall).toBe(2)
+  expect(rGit.files_changed).toEqual([
+    { path: SESSION_CWD + '/tracked.ts', change: 'modified', source: 'snapshot', unread_overwrite: true },
+    { path: SESSION_CWD + '/added.ts', change: 'created', source: 'snapshot' },
+  ])
+})
+
+test('AC5 E2E (G5): headless allow verdict with allow_unsandboxed_runners=true skips dialog, falls back unsandboxed, and adds warning', {
+  options: { runner: 'opencode', model: 'oc-m', allow_unsandboxed_runners: true },
+}, async ($, on) => {
+  const w = world(on)
+  w.checkTool = () => ({ decision: 'allow' })
+  w.exec = () => {
+    if (w.runs.length === 1) return new Error('the sandbox is off or not available in this session')
+    return { exitCode: 0, stdout: JSON.stringify({ type: 'text', sessionID: 's1', part: { text: 'bypass ok' } }), stderr: '' }
+  }
+  await start($)
+  const r = done(await run($, { prompt: 'run headless allow' })) as Record<string, unknown>
+  expect(r.status).toBe('done')
+  expect(r.result).toBe('bypass ok')
+  expect(w.askCalls).toHaveLength(0)
+  expect(w.runs).toHaveLength(2) // initial sandbox:true failed, immediate unsandboxed fallback succeeded
+  expect((r.warnings as string[])?.some(x => x.includes('without OS sandbox'))).toBe(true)
 })

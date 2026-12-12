@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
-import { runAgent, SYSTEM_PROMPT } from '../core/loop'
-import { clearDiscoveredContextTokens, setDiscoveredContextTokens } from '../core/endpoints'
+import { buildVerifyWrapperCommand, runAgent, SYSTEM_PROMPT } from '../core/loop'
+import { clearDiscoveredContextTokens, getDiscoveredContextTokens, setDiscoveredContextTokens } from '../core/endpoints'
 import type { Config, FsDirEntry, FsStat, History, Message } from '../core/contract'
 import { fakeDeps, reply, status, toolReply } from './fake-deps'
 
@@ -141,7 +141,7 @@ test('loop: ask_caller -> needs_input; the next call answers the pending id and 
 test('loop: a malformed or second ask_caller gets an error tool message', async () => {
   const f = mk()
   f.replies.push(toolReply([['ask_caller', '{bad'], ['ask_caller', { question: 'Q1' }], ['ask_caller', { question: 'Q2' }], ['ask_caller', {}]]))
-  const r = await runAgent({ prompt: 'p' }, CFG, f.deps)
+  const r = await runAgent({ prompt: 'ask the caller for missing details' }, CFG, f.deps)
   expect(parse(r)).toMatchObject({ status: 'needs_input', mutualist_id: f.tag + 1, endpoint: 'default', question: 'Q1' })
   const h = saved(f, f.tag + 1)
   expect(h.pending_tool_call_id).toBe('call2')
@@ -551,7 +551,7 @@ test('AC2 (P0.2): read-before-write refuses unread existing files; files_changed
 test('AC6 (P0.6): mode persists in History; continuation without mode keeps read_only; explicit write records mode_changed', async () => {
   const f = mk()
   f.replies.push(toolReply([['ask_caller', { question: 'proceed?' }]]))
-  const r1 = parse(await runAgent({ prompt: 'inspect', mode: 'read_only' }, CFG, f.deps))
+  const r1 = parse(await runAgent({ prompt: 'inspect and ask the caller before changes', mode: 'read_only' }, CFG, f.deps))
   expect(r1.status).toBe('needs_input')
   expect(r1.mode).toBe('read_only')
   expect(saved(f, r1.mutualist_id).mode).toBe('read_only')
@@ -856,13 +856,16 @@ test('AC7 (P4 core): system prompt includes env/git, max_steps, timeout_s, and v
   expect(rDone.status).toBe('done')
   expect(rDone.verify).toEqual({ command: 'npm test', exit_code: 0, output: 'verified: npm test' })
 
-  // verify is refused cleanly in read_only mode without executing
+  // verify is denied with validation before any request in read_only mode (G7 / R6-LIVE-3)
   const g = mk()
-  g.replies.push(reply({ content: 'read only review' }))
-  const rRo = parse(await runAgent({ prompt: 'review', mode: 'read_only', verify: 'rm -rf /' }, CFG, g.deps))
+  g.replies.push(reply({ content: 'should not be called' }))
+  const dRo = await runAgent({ prompt: 'review', mode: 'read_only', verify: 'rm -rf /' }, CFG, g.deps)
+  expect('deny' in dRo).toBe(true)
+  expect(g.requests).toHaveLength(0)
   expect(g.execs).toHaveLength(0)
-  expect(rRo.verify).toMatchObject({ command: 'rm -rf /', exit_code: null, denied: true })
-  expect(rRo.verify.output).toContain('read_only')
+  const errRo = JSON.parse((dRo as { deny: string }).deny) as { kind: string; message: string }
+  expect(errRo.kind).toBe('validation')
+  expect(errRo.message).toContain('read_only')
 
   // timeout_s soft deadline checked before each model request
   const h = mk()
@@ -1164,7 +1167,7 @@ test('AC8 (P2-6, P2-7, P3, N16, D14): 400 context overflow recovery, default 327
   expect(JSON.parse((dFileCwd as { deny: string }).deny)).toMatchObject({ kind: 'validation' })
   expect(fCwd.requests).toHaveLength(0)
 
-  // 5. R5-10 / D14: 7-step tool loop writes history.json every tool step (+ done) and checkpoints transcript on step 1, step 6, and done
+  // 5. G15 (R6-9): 7-step no-file tool loop checkpoints only on n=0, n=5, and done (3 history writes), while file mutations save immediately
   const fD14 = mk()
   let histWrites = 0
   let txWrites = 0
@@ -1178,12 +1181,28 @@ test('AC8 (P2-6, P2-7, P3, N16, D14): 400 context overflow recovery, default 327
   fD14.replies.push(reply({ content: 'all 7 done' }))
   const rD14 = parse(await runAgent({ prompt: '7 steps' }, CFG, fD14.deps))
   expect(rD14.steps).toBe(7)
-  expect(histWrites).toBe(8) // 7 tool steps + final done
+  expect(histWrites).toBe(3) // n=0 (initial save), n=5 (checkpoint), final done
   expect(txWrites).toBe(3) // n=0 (step 1), n=5 (step 6), final done
+
+  // When a step creates/modifies files, history.json IS saved immediately on that step (e.g. step n=1)
+  const fDirty = mk()
+  let dirtyHistWrites = 0
+  const origWriteDirty = fDirty.deps.writeFile
+  fDirty.deps.writeFile = async (p, t) => {
+    if (p.endsWith('.json') && !p.endsWith('.transcript.json')) dirtyHistWrites++
+    return origWriteDirty(p, t)
+  }
+  fDirty.replies.push(
+    toolReply([['shell', { command: 'echo 0' }]]),
+    toolReply([['write_file', { path: 'w.txt', content: 'hi' }]]),
+    reply({ content: 'done' }),
+  )
+  await runAgent({ prompt: 'dirty step' }, CFG, fDirty.deps)
+  expect(dirtyHistWrites).toBe(3) // n=0 initial save + n=1 dirty history save + final done
 })
 
 test('AC1 + AC3 + AC6 (F1, F3, F6, F7, F8, F9, F11/R5-3, R5-7, R5-13): comprehensive loop fixes', async () => {
-  // 1. AC1: files_changed_scope, outside-write_root shell sets files_changed_complete: false, default cwd warning, unread_overwrite
+  // 1. AC1: files_changed_scope, outside-write_root shell sets possible_outside_write + warning (without files_changed_complete: false), default cwd warning, unread_overwrite
   const f1 = mk(() => ({ exitCode: 0, stdout: 'ok', stderr: '' }))
   const mtimes = new Map<string, number>([['/work/unread.txt', 100], ['/work/read.txt', 100]])
   f1.files.set('/work/unread.txt', 'old1')
@@ -1213,7 +1232,9 @@ test('AC1 + AC3 + AC6 (F1, F3, F6, F7, F8, F9, F11/R5-3, R5-7, R5-13): comprehen
   )
   const r1 = parse(await runAgent({ prompt: 'modify' }, CFG, f1.deps))
   expect(r1.files_changed_scope).toBe('write_root')
-  expect(r1.files_changed_complete).toBe(false)
+  expect(r1.files_changed_complete).toBeUndefined()
+  expect(r1.possible_outside_write).toBe(true)
+  expect(r1.warnings?.some((w: string) => w.includes('Possible write outside write_root') && w.includes('echo x > ../escape.txt'))).toBe(true)
   expect(r1.warnings?.some((w: string) => w.includes('cwd was not specified'))).toBe(true)
   expect(r1.files_changed).toEqual([
     { path: '/work/unread.txt', change: 'modified', source: 'snapshot', unread_overwrite: true },
@@ -1322,4 +1343,233 @@ test('AC1 + AC3 + AC6 (F1, F3, F6, F7, F8, F9, F11/R5-3, R5-7, R5-13): comprehen
   expect(err13.kind).toBe('validation')
   expect(err13.message).toContain('cwd stat was refused by host permission rules')
   expect(err13.message).not.toContain('not a directory')
+})
+
+test('AC1 (G1): reworded read_only prompt, first-action ask_caller auto-answer, second ask_caller still needs_input, explicit color probe, and allow_questions=false', async () => {
+  // (a) spurious first ask_caller auto-answered once and model answers directly
+  const f1 = mk()
+  f1.replies.push(
+    toolReply([['ask_caller', { question: 'Return JSON: {"a": 1, "b": 2}?' }]]),
+    reply({ content: '{"a": 1, "b": 2}' }),
+  )
+  const r1 = parse(await runAgent({ prompt: 'Return a JSON object with keys a=1, b=2.', mode: 'read_only', reasoning: 'off' }, CFG, f1.deps))
+  expect(r1.status).toBe('done')
+  expect(r1.result).toBe('{"a": 1, "b": 2}')
+  const sys1 = body(f1, 0).messages[0].content as string
+  expect(sys1).toContain('Mode: read_only — direct plain-text answers')
+  expect(sys1).not.toContain('(read_only; do not modify files or run commands)')
+  const autoToolMsg = body(f1, 1).messages.find((m: Message) => m.role === 'tool') as { content: string }
+  expect(autoToolMsg.content).toBe('No more input is available. Answer the task directly with your best effort.')
+
+  // (b) second ask_caller in same turn still returns needs_input
+  const f2 = mk()
+  f2.replies.push(
+    toolReply([['ask_caller', { question: 'Unsure 1' }]]),
+    toolReply([['ask_caller', { question: 'Seriously, need input' }]]),
+  )
+  const r2 = parse(await runAgent({ prompt: 'Do work', mode: 'read_only' }, CFG, f2.deps))
+  expect(r2.status).toBe('needs_input')
+  expect(r2.question).toBe('Seriously, need input')
+
+  // (c) explicit ask_caller color probe -> needs_input immediately, then "blue" -> "BLUE"
+  const f3 = mk()
+  f3.replies.push(toolReply([['ask_caller', { question: 'Which color?' }]]), reply({ content: 'BLUE' }))
+  const r3a = parse(await runAgent({
+    prompt: 'Before you answer, use the ask_caller tool to ask the caller which color to use. After the caller answers, reply with that color in upper case and nothing else.',
+    mode: 'read_only',
+  }, CFG, f3.deps))
+  expect(r3a.status).toBe('needs_input')
+  expect(r3a.question).toBe('Which color?')
+  const r3b = parse(await runAgent({ prompt: 'blue', mutualist_id: r3a.mutualist_id }, CFG, f3.deps))
+  expect(r3b.status).toBe('done')
+  expect(r3b.result).toBe('BLUE')
+
+  // (d) allow_questions: false omits ask_caller from tools schema and refuses if called anyway
+  const f4 = mk()
+  f4.replies.push(toolReply([['ask_caller', { question: 'Forbidden?' }]]), reply({ content: 'answered directly' }))
+  const r4 = parse(await runAgent({ prompt: 'Ask the caller if allowed', allow_questions: false }, CFG, f4.deps))
+  expect(r4.status).toBe('done')
+  expect(r4.result).toBe('answered directly')
+  const toolNames = body(f4, 0).tools.map((t: { function: { name: string } }) => t.function.name)
+  expect(toolNames).not.toContain('ask_caller')
+  const errTool = body(f4, 1).messages.find((m: Message) => m.role === 'tool') as { content: string }
+  expect(errTool.content).toContain('disabled')
+})
+
+test('AC2 (G2): suspect </think> split retries once with reasoning off, preserves persisted reasoning, and never cuts text silently', async () => {
+  // Retry succeeds -> returns clean retry answer + warning, history keeps reasoning: 'low'
+  const f = mk()
+  f.replies.push(
+    reply({ content: ' ends a reasoning block. The closing tag </think> ends a reasoning block.', reasoning_content: 'thought cut early' }),
+    reply({ content: 'The closing tag </think> ends a reasoning block.' }),
+  )
+  const r = parse(await runAgent({ prompt: 'Reply with exact line', mode: 'read_only', reasoning: 'low' }, CFG, f.deps))
+  expect(r.status).toBe('done')
+  expect(r.result).toBe('The closing tag </think> ends a reasoning block.')
+  expect(r.warnings?.some((w: string) => w.includes('literal </think>'))).toBe(true)
+  expect(body(f, 1).chat_template_kwargs).toEqual({ enable_thinking: false })
+  expect(saved(f, r.mutualist_id).reasoning).toBe('low')
+
+  // Retry fails -> returns original response intact + warning (never cut silently)
+  const g = mk()
+  g.replies.push(
+    reply({ content: 'first raw </think> answer', reasoning_content: 'r' }),
+    status(500, {}, 'retry boom'),
+  )
+  const rg = parse(await runAgent({ prompt: 'Reply', mode: 'read_only', reasoning: 'low' }, CFG, g.deps))
+  expect(rg.status).toBe('done')
+  expect(rg.result).toBe('first raw </think> answer')
+  expect(rg.warnings?.some((w: string) => w.includes('literal </think>'))).toBe(true)
+})
+
+test('AC3 + AC4 + AC6 + AC7 (G3, G4/R6-3, G6, G7, G10, G11, G13): 503 node_unavailable, default compaction warning, 400 lowering, R6-3 loop guard, write_root validation, verify wrapper, transcript truncation flag', async () => {
+  clearDiscoveredContextTokens()
+
+  // G3: single endpoint 503 node_unavailable -> deny kind=model_unavailable after 1 request with http_status & server_code
+  const f3 = mk()
+  f3.replies.push(
+    status(503, {}, JSON.stringify({
+      error: {
+        code: 'node_unavailable',
+        message: 'Node "mac-studio" serving "qwen4-35b-a3b" is unavailable; key=' + KEY,
+      },
+    })),
+    reply({ content: 'never called' }),
+  )
+  const d3 = await runAgent({ prompt: 'hi' }, CFG, f3.deps)
+  expect(f3.requests).toHaveLength(1)
+  expect('deny' in d3).toBe(true)
+  const err3 = JSON.parse((d3 as { deny: string }).deny) as { kind: string; http_status?: number; server_code?: string; message: string }
+  expect(err3.kind).toBe('model_unavailable')
+  expect(err3.http_status).toBe(503)
+  expect(err3.server_code).toBe('node_unavailable')
+  expect(err3.message).toContain('Node "mac-studio" serving "qwen4-35b-a3b" is unavailable')
+  expect(err3.message).not.toContain(KEY)
+
+  // G6 (R6-LIVE-2): write_root missing or file returns validation deny with 0 requests
+  const f6 = mk()
+  f6.files.set('/work/afile.txt', 'hi')
+  f6.deps.statFile = async (p): Promise<FsStat> => {
+    if (p === '/work') return { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/work' }
+    if (p === '/work/afile.txt') return { kind: 'file', size: 2, mtimeMs: 0, isLink: false, realPath: p }
+    throw new Error('ENOENT')
+  }
+  f6.replies.push(reply({ content: 'never' }))
+  const d6Missing = JSON.parse(((await runAgent({ prompt: 'p', cwd: '/work', write_root: 'no-such-root' }, CFG, f6.deps)) as { deny: string }).deny)
+  expect(d6Missing).toMatchObject({ kind: 'validation' })
+  expect(d6Missing.message).toContain('write_root does not exist')
+  const d6File = JSON.parse(((await runAgent({ prompt: 'p', cwd: '/work', write_root: 'afile.txt' }, CFG, f6.deps)) as { deny: string }).deny)
+  expect(d6File).toMatchObject({ kind: 'validation' })
+  expect(d6File.message).toContain('write_root is not a directory')
+  expect(f6.requests).toHaveLength(0)
+
+  // G4 default compaction warning + context_window metadata
+  const fDefWarn = mk()
+  fDefWarn.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 't1' } }], usage: { prompt_tokens: 1000, completion_tokens: 5, total_tokens: 1005 } }),
+    },
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 't2' } }], usage: { prompt_tokens: 28000, completion_tokens: 5, total_tokens: 28005 } }),
+    },
+    reply({ content: '# Handoff\n## Objective\nG\n## Current state\nOK\n## Completed work\nT1-T2\n## Files changed\nNone\n## Decisions & gotchas\nNone\n## Next actions\nGo' }),
+    reply({ content: 't3' }),
+  )
+  const rDw1 = parse(await runAgent({ prompt: 'one ' + 'A'.repeat(400) }, CFG, fDefWarn.deps))
+  expect(rDw1.context_window).toEqual({ tokens: 32768, source: 'default' })
+  await runAgent({ prompt: 'two', mutualist_id: rDw1.mutualist_id }, CFG, fDefWarn.deps)
+  const rDw3 = parse(await runAgent({ prompt: 'three', mutualist_id: rDw1.mutualist_id }, CFG, fDefWarn.deps))
+  expect(rDw3.compacted).toBe(true)
+  expect(rDw3.warnings?.some((w: string) => w.includes('context_tokens'))).toBe(true)
+
+  // G4 HTTP 400 limit lowering before compact+retry
+  const fLower = mk()
+  fLower.replies.push(
+    reply({ content: 'first ' + 'A'.repeat(200) }),
+    status(400, {}, 'prompt exceeds maximum context length is 4096 tokens'),
+    reply({ content: '# Handoff\n## Objective\nG\n## Current state\nOK\n## Completed work\nT1\n## Files changed\nNone\n## Decisions & gotchas\nNone\n## Next actions\nGo' }),
+    reply({ content: 'lowered ok' }),
+  )
+  const rl1 = parse(await runAgent({ prompt: 'one ' + 'B'.repeat(200) }, CFG, fLower.deps))
+  const rl2 = parse(await runAgent({ prompt: 'two', mutualist_id: rl1.mutualist_id }, CFG, fLower.deps))
+  expect(rl2.status).toBe('done')
+  expect(rl2.result).toBe('lowered ok')
+  expect(rl2.context_window).toEqual({ tokens: 4096, source: 'discovered' })
+  expect(getDiscoveredContextTokens(CFG.baseUrl, CFG.model)).toBe(4096)
+  clearDiscoveredContextTokens()
+
+  // R6-3: oversized initial task prompt keeps prompt >= threshold after Step 2 -> Step 2 fires only ONCE in the turn, not on every step!
+  const fR63 = mk()
+  const tinyCfg: Config = { ...CFG, contextTokens: 1000, compactAtPct: 50 } // threshold = 500 tokens (~2000 bytes)
+  const hugeInitial = 'TASK '.repeat(500) // ~2500 bytes -> >= 500 tokens even alone
+  fR63.replies.push(
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'a1', type: 'function', function: { name: 'shell', arguments: '{"command":"echo 1"}' } }] } }], usage: { prompt_tokens: 900, completion_tokens: 5, total_tokens: 905 } }),
+    },
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'a2', type: 'function', function: { name: 'shell', arguments: '{"command":"echo 2"}' } }] } }], usage: { prompt_tokens: 920, completion_tokens: 5, total_tokens: 925 } }),
+    },
+    // Step 2 handoff runs BEFORE step 1 (a2), producing compacted prompt still >= threshold:
+    reply({ content: '# Handoff\n## Objective\nBig task' }),
+    {
+      status: 200,
+      ok: true,
+      headers: {},
+      text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'a3', type: 'function', function: { name: 'shell', arguments: '{"command":"echo 3"}' } }] } }], usage: { prompt_tokens: 950, completion_tokens: 5, total_tokens: 955 } }),
+    },
+    // On step 2 (a3), Step 2 handoff MUST NOT fire again!
+    reply({ content: 'finished without compact loop' }),
+  )
+  const rr63 = parse(await runAgent({ prompt: hugeInitial, cwd: '/work' }, tinyCfg, fR63.deps))
+  expect(rr63.status).toBe('done')
+  expect(rr63.result).toBe('finished without compact loop')
+  expect(rr63.requests).toBe(5) // 4 main calls + 1 Step 2 handoff (NOT 2 handoffs!)
+  expect(rr63.warnings?.some((w: string) => w.includes('suppressing further Step 2 retries'))).toBe(true)
+
+  // G10: cwd_explicit persists on continuation without cwd -> no false warning
+  const fCwdExp = mk()
+  fCwdExp.deps.statFile = async () => ({ kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/work' })
+  fCwdExp.deps.listDir = async () => []
+  fCwdExp.replies.push(reply({ content: 'step 1' }), toolReply([['shell', { command: 'echo ok' }]]), reply({ content: 'step 2' }))
+  const rc1 = parse(await runAgent({ prompt: 'p1', cwd: '/work' }, CFG, fCwdExp.deps))
+  const rc2 = parse(await runAgent({ prompt: 'p2', mutualist_id: rc1.mutualist_id }, CFG, fCwdExp.deps))
+  expect(rc2.warnings).toBeUndefined()
+
+  // G11: buildVerifyWrapperCommand + wrapper noise suppression when marker missing
+  const wCmd = buildVerifyWrapperCommand('echo "hi" && if then broken', '/work/sub', '/work')
+  expect(wCmd).toContain("bash -c 'echo \"hi\" && if then broken'")
+  expect(wCmd).toContain("head -n 60")
+  expect(wCmd).toContain("tail -n 60")
+  expect(wCmd).toContain("__MUTUALIST_RC__=%d")
+  const fVn = mk()
+  fVn.deps.execHostTool = async () => ({ text: '_mf=$(mktemp 2>/dev/null) syntax error', ok: false })
+  fVn.replies.push(reply({ content: 'done' }))
+  const rVn = parse(await runAgent({ prompt: 'v', cwd: '/work', verify: 'if then' }, CFG, fVn.deps))
+  expect(rVn.verify.exit_code).toBeNull()
+  expect(rVn.verify.output).not.toContain('mktemp')
+
+  // G13: truncated tool output sets model_saw_truncated + model_content_chars in .transcript.json
+  const fTx = mk()
+  fTx.deps.exec = async () => ({ exitCode: 0, stdout: 'Q'.repeat(35_000), stderr: '' })
+  fTx.replies.push(toolReply([['shell', { command: 'cat big' }]]), reply({ content: 'done' }))
+  const rTx = parse(await runAgent({ prompt: 'big tool' }, CFG, fTx.deps))
+  const txObj = JSON.parse(fTx.files.get(`/data/conversations/${rTx.mutualist_id}.transcript.json`)!) as {
+    messages: { role: string; content: string; model_saw_truncated?: boolean; model_content_chars?: number }[]
+  }
+  const tEntry = txObj.messages.find(m => m.role === 'tool')!
+  expect(tEntry.content.length).toBeGreaterThan(35_000)
+  expect(tEntry.model_saw_truncated).toBe(true)
+  expect(tEntry.model_content_chars).toBeLessThanOrEqual(30_500)
 })

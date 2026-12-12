@@ -3,7 +3,7 @@ name: mutualist
 description: When and how to call mcp__mutualist__Agent (delegate self-contained coding, verification, or review subtasks to a non-Anthropic model or opencode/pi CLI runner) and mcp__mutualist__Doctor (inspect endpoint/tool/permission health). Use when the user asks to delegate work to mutualist or another model, or diagnose mutualist configuration.
 ---
 
-# mutualist (0.4.0)
+# mutualist (0.5.0)
 
 `mcp__mutualist__Agent` delegates a subtask to the configured endpoint (`builtin` OpenAI-compatible loop, `opencode`, or
 `pi`). `mcp__mutualist__Doctor` (deferred; contacts endpoints and permission-gates `<runner> --version`) inspects plugin
@@ -24,9 +24,10 @@ Permission & containment gates:
   `${mutualist_id}:Bash:${cwd}:${bareCommand}` (`Allow this exact command for this conversation`) and runs in a subshell
   `( ... )` (note: an unbalanced `)` in the command can exit the wrapper early). Previews show full redacted commands/targets
   up to `4000` chars (fail-closed above).
-- External CLI runners (`opencode`, `pi`) prompt `["Allow once", "Deny"]` only (never cached) and try
-  `$.process.run(..., { sandbox: true })` first; when the session sandbox is off/unavailable, they fail closed with
-  `sandbox_unavailable` unless `allow_unsandboxed_runners: true` opts in (requiring an `[UNSANDBOXED]` permission prompt).
+- External CLI runners (`opencode`, `pi`) prompt `["Allow once", "Deny"]` at most once per call under `ask` (never cached),
+  carrying `[UNSANDBOXED]` when `allow_unsandboxed_runners: true` (under `allow`, `allow_unsandboxed_runners: true` is the sole gate).
+  They try `$.process.run(..., { sandbox: true })` first (skipping once sandbox is known off), fail closed with `sandbox_unavailable`
+  unless `allow_unsandboxed_runners: true` opts in, and emit a `warnings` entry whenever running without a sandbox.
 
 ## What leaves the machine
 
@@ -43,14 +44,14 @@ Permission & containment gates:
   `ask_caller`; `opencode` passes `--agent plan` and `pi` passes `--tools read,grep,find,ls` after `ep.args` (actual
   inner restrictions depend on those external CLIs' built-in agent/tool definitions), rejecting conflicting mode flags in
   `ep.args`. `mode` persists in history; switching `read_only` <-> `write` requires passing `mode` explicitly.
-- Pass `cwd` (must exist as a directory) and `write_root` to confine `Edit`/`Write` (default: `cwd`; `Bash` is gated by
+- Pass `cwd` (must exist as a directory) and `write_root` (in `write` mode, also verified as an existing directory before any request) to confine `Edit`/`Write` (default: `cwd`; `Bash` is gated by
   permission checks, not `write_root`). Existing files require a read before `Edit`, a full non-truncated read before
   `Write`, and a matching on-disk `mtimeMs` (stale reads are refused).
-- Optional controls: `reasoning` (`"off" | "low" | "medium" | "high"`, persisted across continuations; strict OpenAI
+- Optional controls: `allow_questions` (`boolean`, default `true`; set `false` to disable `ask_caller`), `reasoning` (`"off" | "low" | "medium" | "high"`, persisted across continuations; strict OpenAI
   endpoints can set `send_chat_template_kwargs: false` / `reasoning_off_mode`), `max_output_tokens`, `max_steps` (`1..100`,
   default `50`), `timeout_s` (`1..600` whole-call soft deadline), `continue` (`true` to resume an `incomplete`
-  conversation without a user turn; rejected on `done`), and `verify` (subshell shell check run after `done` with
-  `__MUTUALIST_RC__` exit-code capture in `write` mode; `denied: true, exit_code: null` if refused). Pass `model` only to override.
+  conversation without a user turn; rejected on `done`), and `verify` (shell check via `bash -c` run after `done` with
+  head+tail `__MUTUALIST_RC__` capture in `write` mode; `read_only` denies early with `validation`). Pass `model` only to override.
 
 ## Writing a good brief
 
@@ -71,10 +72,10 @@ The mutualist agent sees **zero context** from this session — include every ne
   "endpoint_info": { "name": "<name>", "base_url_host": "<host>", "model": "<model>", "served_by": "<node>" },
   "mode": "write | read_only",
   "mode_changed": "<optional, e.g. read_only->write>",
-  "files_changed": [{ "path": "<abs path>", "change": "created | modified | deleted", "source": "tool | snapshot", "unread_overwrite": false }],
+  "files_changed": [{ "path": "<abs path>", "change": "created | modified | deleted", "source": "tool | snapshot" }],
   "files_changed_scope": "write_root",
-  "files_changed_complete": true,
-  "warnings": ["<optional warnings>"],
+  "context_window": { "tokens": 32768, "source": "configured | discovered | default" },
+  "warnings": ["<present only when non-empty>"],
   "result": "<final answer or stop reason>",
   "question": "<present when needs_input>",
   "runner": "builtin | opencode | pi",
@@ -92,13 +93,12 @@ The mutualist agent sees **zero context** from this session — include every ne
 }
 ```
 
-- `files_changed` combines `Edit`/`Write` tracking (`source: "tool"`) with pre/post `write_root` snapshots around `Bash`, CLI runners, and
-  `verify` (`source: "snapshot"`, `"created" | "modified" | "deleted"`, setting `unread_overwrite: true` for snapshot modifications of
-  existing files not in `files_read`/`files_created`); always sets `files_changed_scope: "write_root"`. `files_changed_complete: false`
-  indicates snapshot failure, cap overflow (`> 5000`), refused-stat sentinel on a subdirectory, missing `statFile`/`listDir`, a CLI
-  runner execution, or a `Bash`/`verify` command that may reference paths outside `write_root` (`..` escaping `write_root`, `~`, `$HOME`,
-  `$TMPDIR`, or absolute paths outside `write_root` except `/dev/null`). Snapshot ignores default to `.git`, `node_modules`, `.remember`
-  (preserving `__pycache__`) plus `snapshot_ignore`.
+- `files_changed` combines `Edit`/`Write` tracking (`source: "tool"`) with pre/post `write_root` snapshots (fast `git status --porcelain -z -uall`
+  in git repos, else directory walk up to `5000` entries) around `Bash`, CLI runners, and `verify` (`source: "snapshot"`, `"created" | "modified" | "deleted"`,
+  setting `unread_overwrite: true` only for snapshot modifications of files not read earlier in the conversation and excluding `__pycache__` / `*.pyc` / `*.pyo`);
+  always sets `files_changed_scope: "write_root"`. `files_changed_complete: false` indicates incomplete snapshot coverage only, whereas
+  `possible_outside_write: true` + a quoted warning flags mutating `Bash`/`verify` commands referencing outside/variable paths.
+  Snapshot ignores default to `.git`, `node_modules`, `.remember` (preserving `__pycache__`) plus `snapshot_ignore`.
 - `steps` counts executed inner tool calls (excluding `ask_caller` and refused/blocked calls); `requests` counts model/runner requests.
   `timing.tokens_per_s` divides `completion_tokens` by `timing.generation_ms` only (excluding tool execution time).
 - `needs_input`: `ask_caller` paused with `question`. Reply with `mutualist_id` and `prompt` containing the answer.
@@ -111,10 +111,10 @@ The mutualist agent sees **zero context** from this session — include every ne
   - **Spill-to-file (`> 30,000` chars)**: large non-`Read` tool outputs save to `<CLAUDE_PLUGIN_DATA>/outputs/<mutualist_id>/<n>.txt`
     and can be sliced in-plugin with `Read` (`offset`/`limit`, capped to stay under 30k without re-spilling); large/truncated workspace
     `Read` outputs never create a spill file and direct the model to slice the source file (plus `Grep` only when enabled).
-  - **Context window (`1 MB` body trim & `85%` Handoff-compact)**: uses `context_tokens` (default `32768` fallback / automatic `/models`
-    discovery once per endpoint per session in `Agent` and `Doctor`; `-1` disables) plus automatic 1x compaction & retry on HTTP `400`
-    context-length errors; Step 1 never stubs current-turn tool outputs, Step 2 always keeps the initial user task prompt verbatim,
-    and `conversations/<id>.transcript.json` stays verbatim on disk (including `[verify]` entries).
+  - **Context window (`1 MB` body trim & `85%` Handoff-compact)**: uses `context_tokens` (default `32768` fallback with warning / automatic
+    `/models` and `/models/<id>` discovery favoring active/slot fields over `n_ctx_train` with 3-minute retry TTL; `-1` disables) plus automatic
+    HTTP `400` limit lowering and 1x compaction & retry; at most one compaction per step (suppressing Step 2 loops when retained turns exceed threshold);
+    and `.transcript.json` marks truncated tool outputs (`model_saw_truncated`, `model_content_chars`).
   - **Retention**: `retention_days` (default `30`, `0` disables) prunes expired conversations and outputs on `session.start`.
-  - **Structured errors (`deny`)**: JSON `{ kind, retryable, endpoint?, mutualist_id?, files_changed?, files_changed_complete?, message }`
-    (carrying `mutualist_id` whenever a valid input id was given) — report instead of retrying in a loop.
+  - **Structured errors (`deny`)**: JSON `{ kind, retryable, endpoint?, mutualist_id?, http_status?, server_code?, files_changed?, files_changed_complete?, message }`
+    (carrying `mutualist_id` whenever a valid input id was given; `model_unavailable` fast-fails on non-overload HTTP 503 like `node_unavailable`) — report instead of retrying in a loop.

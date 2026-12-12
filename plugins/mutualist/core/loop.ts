@@ -13,8 +13,10 @@ import {
 import type {
   AgentInput,
   AgentMode,
+  AssistantMessage,
   ChatRequest,
   CompactionMeta,
+  ContextWindowSource,
   Deps,
   Endpoint,
   EndpointInfo,
@@ -37,11 +39,14 @@ import {
   effectiveRunner,
   endpointHost,
   getDiscoveredContextTokens,
+  getLoweredContextTokens,
   keysFingerprint,
   loadEndpoints,
+  parseContextLimitFrom400,
   parseSnapshotIgnore,
   redact,
   redactMessage,
+  setDiscoveredContextTokens,
 } from './endpoints'
 import type { PluginContext } from './endpoints'
 import {
@@ -60,18 +65,18 @@ import {
   truncateToolOutput,
   utf8Bytes,
 } from './history'
-import { requestCompletion } from './http'
+import { requestCompletion, TRANSIENT_503_CODES } from './http'
 import type { CompletionResult } from './http'
 import { runCliRunner } from './runners'
 import {
   ALL_HOST_TOOLS,
-  commandMayAccessOutsideWriteRoot,
+  commandMayWriteOutsideWriteRoot,
   isRefusedStatSentinel,
   recordSnapshotDiff,
   requiredHostTools,
   resolvePath,
   runToolDetailed,
-  snapshotWriteRoot,
+  takeWriteRootSnapshot,
   toolSchemas,
 } from './tools'
 import type { FileChangeMeta, FileReadState, ToolRunContext } from './tools'
@@ -103,6 +108,7 @@ function systemPrompt(
   cwd: string,
   writeRoot: string,
   hostToolsOverride?: readonly string[],
+  allowQuestions: boolean = true,
 ): string {
   const usesHost = Boolean(deps.execHostTool || deps.callHostTool)
   const activeTools = hostToolsOverride ?? deps.hostTools
@@ -122,16 +128,24 @@ function systemPrompt(
     'Read a file before editing; Read in full before overwriting; never rewrite an unread file.',
     largeFileRule,
     ...(mode === 'read_only'
-      ? ['Direct text answers are always allowed in read_only mode. Use ask_caller ONLY when required input data is genuinely missing; never ask for confirmation before answering.']
+      ? ['Direct text answers are always allowed in read_only mode.']
       : []),
-    'Use ask_caller only when blocked.',
+    ...(allowQuestions
+      ? [
+          ...(mode === 'read_only'
+            ? ['Use ask_caller ONLY when required input data is genuinely missing; never ask for confirmation before answering.']
+            : ['Use ask_caller only when blocked.']),
+        ]
+      : ['Questions are disabled (allow_questions=false); answer directly with your best effort.']),
     formatRule,
   ]
 
   if (!usesHost) {
+    const roTools = allowQuestions ? 'read_file, ask_caller' : 'read_file'
+    const wrTools = allowQuestions ? 'read_file, write_file, edit_file, shell, ask_caller' : 'read_file, write_file, edit_file, shell'
     const modeLine = mode === 'read_only'
-      ? 'Tools: read_file, ask_caller (read_only).'
-      : `Tools: read_file, write_file, edit_file, shell, ask_caller. Write root: ${writeRoot}. Always invoke file tools rather than self-refusing paths; the host enforces write_root.`
+      ? `Mode: read_only — direct plain-text answers and read tools are allowed. Tools: ${roTools}. File edits and shell commands are disabled in read_only mode.`
+      : `Tools: ${wrTools}. Write root: ${writeRoot}. Always invoke file tools rather than self-refusing paths; the host enforces write_root.`
     const lines = [
       'Coding agent for a calling agent.',
       modeLine,
@@ -144,9 +158,9 @@ function systemPrompt(
     return lines.join('\n')
   }
 
-  const names = toolSchemas(deps, mode, hostToolsOverride).map(t => t.function.name).join(', ')
+  const names = toolSchemas(deps, mode, hostToolsOverride, allowQuestions).map(t => t.function.name).join(', ')
   const modeLine = mode === 'read_only'
-    ? `Tools: ${names} (read_only; do not modify files or run commands).`
+    ? `Mode: read_only — direct plain-text answers and read/search tools are allowed. Tools: ${names}. File edits and shell commands are disabled in read_only mode.`
     : `Tools: ${names}. Write root: ${writeRoot} (Edit/Write confined here). Always invoke file tools rather than self-refusing paths; the host enforces write_root.`
   const lines = [
     'Coding agent for a calling agent.',
@@ -171,7 +185,14 @@ function makeDeny(
   kind: ErrorKind,
   retryable: boolean,
   message: string,
-  extra?: { endpoint?: string; mutualist_id?: string; files_changed?: FileChange[]; files_changed_complete?: boolean },
+  extra?: {
+    endpoint?: string
+    mutualist_id?: string
+    http_status?: number
+    server_code?: string
+    files_changed?: FileChange[]
+    files_changed_complete?: boolean
+  },
 ): ToolOutcome {
   return {
     deny: JSON.stringify({
@@ -179,6 +200,8 @@ function makeDeny(
       retryable,
       ...(extra?.endpoint ? { endpoint: extra.endpoint } : {}),
       ...(extra?.mutualist_id ? { mutualist_id: extra.mutualist_id } : {}),
+      ...(extra?.http_status !== undefined ? { http_status: extra.http_status } : {}),
+      ...(extra?.server_code ? { server_code: extra.server_code } : {}),
       ...(extra?.files_changed && extra.files_changed.length > 0
         ? { files_changed: extra.files_changed, files_changed_scope: 'write_root' as const }
         : {}),
@@ -189,6 +212,9 @@ function makeDeny(
 }
 
 function classifyHttpError(r: Extract<CompletionResult, { error: string }>): { kind: ErrorKind; retryable: boolean } {
+  if (r.modelUnavailable || (r.httpStatus === 503 && r.serverCode && !TRANSIENT_503_CODES.has(r.serverCode.toLowerCase()))) {
+    return { kind: 'model_unavailable', retryable: false }
+  }
   if (r.httpStatus === 401 || r.httpStatus === 403) return { kind: 'auth', retryable: false }
   if (r.httpStatus === 429 || r.httpStatus === 503 || r.httpStatus === 529) return { kind: 'rate_limit', retryable: true }
   if (r.httpStatus === 504) return { kind: 'timeout', retryable: false }
@@ -204,6 +230,8 @@ interface RunState {
   filesChangedMeta: Map<string, FileChangeMeta>
   filesChangedComplete: boolean
   snapshotTaken: boolean
+  possibleOutsideWrite: boolean
+  outsideWriteCommands: string[]
   warnings: string[]
 }
 
@@ -261,6 +289,9 @@ export async function runAgent(
   if (i.reasoning !== undefined && (typeof i.reasoning !== 'string' || !(REASONING_LEVELS as readonly string[]).includes(i.reasoning))) {
     return makeDeny('validation', false, 'reasoning must be off, low, medium, or high', idExtra)
   }
+  if (i.allow_questions !== undefined && typeof i.allow_questions !== 'boolean') {
+    return makeDeny('validation', false, 'allow_questions must be a boolean', idExtra)
+  }
   if (
     i.max_output_tokens !== undefined &&
     (typeof i.max_output_tokens !== 'number' || !Number.isInteger(i.max_output_tokens) || i.max_output_tokens < 1)
@@ -300,6 +331,8 @@ export async function runAgent(
     filesChangedMeta: new Map(),
     filesChangedComplete: true,
     snapshotTaken: false,
+    possibleOutsideWrite: false,
+    outsideWriteCommands: [],
     warnings: [],
   }
   const formatSuffix = () => {
@@ -339,6 +372,24 @@ export async function runAgent(
 
 const normDir = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p)
 const shellQuote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'"
+const VERIFY_WRAPPER_NOISE_RE = /_mf=\$\(mktemp|__MUTUALIST_RC__=|\.mutualist-verify-|_lines=\$\(wc -l/
+
+export function buildVerifyWrapperCommand(command: string, cwd: string, sessionCwd: string): string {
+  const bashCmd = `bash -c ${shellQuote(command)}`
+  const inner = normDir(cwd) === normDir(sessionCwd)
+    ? bashCmd
+    : `(cd ${shellQuote(normDir(cwd))} && ${bashCmd})`
+  return [
+    '_td="${TMPDIR:-/tmp}"; _mf=$(mktemp 2>/dev/null || printf \'%s/.mutualist-verify-%s\\n\' "${_td%/}" "$$")',
+    `${inner} >"$_mf" 2>&1`,
+    '_rc=$?',
+    '_lines=$(wc -l < "$_mf" | tr -d \' \')',
+    '_bytes=$(wc -c < "$_mf" | tr -d \' \')',
+    'if [ "$_lines" -le 120 ] && [ "$_bytes" -le 7000 ]; then cat "$_mf"; else _hb=$(head -n 60 "$_mf" | wc -c | tr -d \' \'); if [ "$_hb" -le 12000 ]; then head -n 60 "$_mf"; else IFS= read -r -n 3500 _h < "$_mf" || true; printf \'%s\\n\' "$_h"; fi; printf \'\\n... [verify output truncated: %s lines] ...\\n\' "$_lines"; _tb=$(tail -n 60 "$_mf" | wc -c | tr -d \' \'); if [ "$_tb" -le 12000 ]; then tail -n 60 "$_mf"; else tail -c 3500 "$_mf"; fi; fi',
+    'rm -f "$_mf"',
+    'printf \'\\n__MUTUALIST_RC__=%d\\n\' "$_rc"',
+  ].join('; ')
+}
 
 async function runVerifyCommand(
   command: string,
@@ -354,13 +405,8 @@ async function runVerifyCommand(
   }
   const snapRoot = toolCtx.writeRoot ?? cwd
   if (deps.execHostTool || deps.callHostTool) {
-    const needsNewline = command.includes('\n') || command.includes('#')
-    const end = needsNewline ? '\n)' : ')'
-    const inner = normDir(cwd) === normDir(deps.sessionCwd)
-      ? '( ' + command + end
-      : '(cd ' + shellQuote(normDir(cwd)) + ' && ' + command + end
-    const wrapped = `_mf=$(mktemp 2>/dev/null); if [ -n "$_mf" ]; then ${inner} >"$_mf" 2>&1; _rc=$?; tail -c 6000 "$_mf" 2>/dev/null; rm -f "$_mf"; printf '\\n__MUTUALIST_RC__=%d\\n' "$_rc"; else ${inner}; printf '\\n__MUTUALIST_RC__=%d\\n' $?; fi`
-    const pre = await snapshotWriteRoot(snapRoot, deps, undefined, toolCtx.snapshotIgnore)
+    const wrapped = buildVerifyWrapperCommand(command, cwd, deps.sessionCwd)
+    const pre = await takeWriteRootSnapshot(snapRoot, deps, toolCtx)
     const r = deps.execHostTool
       ? await deps.execHostTool('Bash', { command: wrapped }, { checkCommand: command, conversationId: id, cwd })
       : await (async () => {
@@ -371,25 +417,32 @@ async function runVerifyCommand(
     if (r.denied) {
       return { command, exit_code: null, denied: true, output: truncateToolOutput(redact(r.text, keys), 8000) }
     }
-    const post = await snapshotWriteRoot(snapRoot, deps, undefined, toolCtx.snapshotIgnore)
+    const post = await takeWriteRootSnapshot(snapRoot, deps, toolCtx, !pre.isGitStatus)
     recordSnapshotDiff(pre, post, toolCtx)
-    if (commandMayAccessOutsideWriteRoot(command, cwd, snapRoot)) {
-      toolCtx.filesChangedComplete = false
+    if (commandMayWriteOutsideWriteRoot(command, cwd, snapRoot)) {
+      toolCtx.possibleOutsideWrite = true
+      toolCtx.outsideWriteCommands ??= []
+      toolCtx.outsideWriteCommands.push(command)
     }
 
     const cleanRaw = redact(r.text, keys)
     const m = /\r?\n?__MUTUALIST_RC__=(-?\d+)\s*$/.exec(cleanRaw)
     if (!m) {
+      const hasWrapperNoise = VERIFY_WRAPPER_NOISE_RE.test(cleanRaw)
       return {
         command,
         exit_code: null,
-        error: 'verify exit code marker missing (output truncated or shell aborted)',
-        output: truncateToolOutput(cleanRaw, 8000),
+        error: hasWrapperNoise
+          ? 'verify exit code marker missing (verify command failed or output was truncated before exit code marker)'
+          : 'verify exit code marker missing (output truncated or shell aborted)',
+        output: hasWrapperNoise
+          ? 'error: verify command failed or output was truncated before exit code marker'
+          : truncateToolOutput(cleanRaw, 8000),
       }
     }
     const parsedRc = Number(m[1])
     const exitCode = Number.isFinite(parsedRc) ? parsedRc : null
-    const stripped = cleanRaw.slice(0, m.index)
+    const stripped = cleanRaw.slice(0, m.index).replace(/(\.\.\. \[verify output truncated: [^\]]+\] \.\.\.\n)\uFFFD+/, '$1')
     return {
       command,
       exit_code: exitCode,
@@ -397,22 +450,26 @@ async function runVerifyCommand(
       output: truncateToolOutput(stripped, 8000),
     }
   }
-  const pre = await snapshotWriteRoot(snapRoot, deps, undefined, toolCtx.snapshotIgnore)
+  const pre = await takeWriteRootSnapshot(snapRoot, deps, toolCtx)
   try {
     const r = await deps.exec(command, { cwd, timeoutMs: SHELL_DEFAULT_TIMEOUT_S * 1000 })
-    const post = await snapshotWriteRoot(snapRoot, deps, undefined, toolCtx.snapshotIgnore)
+    const post = await takeWriteRootSnapshot(snapRoot, deps, toolCtx, !pre.isGitStatus)
     recordSnapshotDiff(pre, post, toolCtx)
-    if (commandMayAccessOutsideWriteRoot(command, cwd, snapRoot)) {
-      toolCtx.filesChangedComplete = false
+    if (commandMayWriteOutsideWriteRoot(command, cwd, snapRoot)) {
+      toolCtx.possibleOutsideWrite = true
+      toolCtx.outsideWriteCommands ??= []
+      toolCtx.outsideWriteCommands.push(command)
     }
     const raw = `exit code: ${r.exitCode}\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`
     const combined = r.stderr ? raw : (r.stdout || raw)
     return { command, exit_code: r.exitCode, output: truncateToolOutput(redact(combined, keys), 8000) }
   } catch (err) {
-    const post = await snapshotWriteRoot(snapRoot, deps, undefined, toolCtx.snapshotIgnore)
+    const post = await takeWriteRootSnapshot(snapRoot, deps, toolCtx, !pre.isGitStatus)
     recordSnapshotDiff(pre, post, toolCtx)
-    if (commandMayAccessOutsideWriteRoot(command, cwd, snapRoot)) {
-      toolCtx.filesChangedComplete = false
+    if (commandMayWriteOutsideWriteRoot(command, cwd, snapRoot)) {
+      toolCtx.possibleOutsideWrite = true
+      toolCtx.outsideWriteCommands ??= []
+      toolCtx.outsideWriteCommands.push(command)
     }
     const errText = redact(String(err), keys)
     return { command, exit_code: null, error: errText, output: 'error: ' + errText }
@@ -448,6 +505,8 @@ async function turn(
   const keyFp = keysFingerprint(keys)
   const maxSteps = input.max_steps ?? MAX_REQUESTS
   const promptText = input.prompt ?? ''
+  const allowQuestions = input.allow_questions !== false
+  const currentUserPrompt = promptText
   const idExtra = hasValidInputId ? { mutualist_id: id } : undefined
 
   let history: History
@@ -498,7 +557,10 @@ async function turn(
       )
     }
     if (input.model !== undefined) history.model = input.model
-    if (input.cwd !== undefined) history.cwd = resolvePath(deps.sessionCwd, input.cwd)
+    if (input.cwd !== undefined) {
+      history.cwd = resolvePath(deps.sessionCwd, input.cwd)
+      history.cwd_explicit = true
+    }
     history.cwd ??= deps.sessionCwd
     if (input.write_root !== undefined) history.write_root = resolvePath(history.cwd, input.write_root)
     writeRoot = history.write_root ?? history.cwd
@@ -560,21 +622,28 @@ async function turn(
     effectiveReasoning = input.reasoning
     const effectiveCwd = input.cwd !== undefined ? resolvePath(deps.sessionCwd, input.cwd) : deps.sessionCwd
     writeRoot = input.write_root !== undefined ? resolvePath(effectiveCwd, input.write_root) : effectiveCwd
-    const sysMsg = redactMessage({ role: 'system', content: systemPrompt(deps, effectiveMode, effectiveCwd, writeRoot) }, keys)
+    const sysMsg = redactMessage({ role: 'system', content: systemPrompt(deps, effectiveMode, effectiveCwd, writeRoot, undefined, allowQuestions) }, keys)
     const userMsg = redactMessage({ role: 'user', content: promptText }, keys)
     history = {
       endpoint: '',
       model: input.model ?? '',
       cwd: effectiveCwd,
+      cwd_explicit: input.cwd !== undefined,
       write_root: writeRoot,
       mode: effectiveMode,
       ...(effectiveReasoning !== undefined ? { reasoning: effectiveReasoning } : {}),
       files_read: [],
+      files_ever_read: [],
       files_created: [],
       messages: [sysMsg, userMsg],
       redacted_fp: keyFp,
     }
     transcriptMessages = [sysMsg, userMsg]
+  }
+
+  // G7 (R6-LIVE-3): Refuse verify in read_only mode before any filesystem probe or model request.
+  if (input.verify !== undefined && effectiveMode === 'read_only') {
+    return makeDeny('validation', false, 'verify is not allowed in read_only mode (requires mode: "write")', idExtra)
   }
 
   // P3 + R5-13: Validate cwd exists and is a directory before first LLM / CLI runner request
@@ -598,10 +667,38 @@ async function turn(
     } catch {
       return makeDeny('validation', false, `cwd does not exist or is not accessible: ${history.cwd}`, idExtra)
     }
+
+    // G6 (R6-LIVE-2): In write mode, validate write_root exists and is a directory before first request.
+    if (effectiveMode === 'write' && normDir(writeRoot) !== normDir(history.cwd)) {
+      try {
+        const wrSt = await deps.statFile(writeRoot, { resolve: true })
+        if (isRefusedStatSentinel(wrSt)) {
+          if (deps.listDir) {
+            try {
+              await deps.listDir(writeRoot)
+              state.warnings.push(`write_root stat was refused by host permission rules (${writeRoot}); verified via directory listing`)
+            } catch {
+              return makeDeny('validation', false, `write_root stat was refused by host permission rules: ${writeRoot}`, idExtra)
+            }
+          } else {
+            return makeDeny('validation', false, `write_root stat was refused by host permission rules: ${writeRoot}`, idExtra)
+          }
+        } else if (wrSt.kind !== 'dir') {
+          return makeDeny('validation', false, `write_root is not a directory: ${writeRoot}`, idExtra)
+        }
+      } catch {
+        return makeDeny('validation', false, `write_root does not exist: ${writeRoot}`, idExtra)
+      }
+    }
   }
 
   const filesReadMap: Map<string, FileReadState> = normalizeFilesRead(history.files_read)
   const filesCreatedSet = new Set<string>(history.files_created ?? [])
+  const everReadPaths = new Set<string>([
+    ...filesReadMap.keys(),
+    ...filesCreatedSet,
+    ...(history.files_ever_read ?? []),
+  ])
   const createdMtimes = new Map<string, number>()
   const filesChangedList = (): FileChange[] => buildFilesChanged(state)
 
@@ -615,6 +712,30 @@ async function turn(
   let compactionError: string | undefined
   const compactionInfo: CompactionMeta = {}
   let dirty = false
+  let warnedDefaultCompaction = false
+  let step2StillOverThreshold = false
+  let retriedSuspectThinkSplit = false
+  let hadNonAskToolThisTurn = false
+  let autoAnsweredAskThisTurn = false
+
+  const resolveContextWindowSync = (
+    epObj?: Endpoint,
+    model?: string,
+  ): { tokens: number; source: ContextWindowSource } | undefined => {
+    if (!epObj || !model) return undefined
+    const explicitLimit = epObj.contextTokens ?? settings.contextTokens
+    if (explicitLimit === -1) return undefined
+    const lowered = getLoweredContextTokens(epObj.baseUrl, model)
+    if (explicitLimit !== undefined && explicitLimit > 0) {
+      if (lowered !== undefined && lowered < explicitLimit) {
+        return { tokens: lowered, source: 'discovered' }
+      }
+      return { tokens: explicitLimit, source: 'configured' }
+    }
+    const discovered = getDiscoveredContextTokens(epObj.baseUrl, model)
+    if (discovered !== undefined) return { tokens: discovered, source: 'discovered' }
+    return { tokens: DEFAULT_CONTEXT_TOKENS, source: 'default' }
+  }
 
   const addUsage = (u: Usage | undefined) => {
     if (!u) return
@@ -654,12 +775,19 @@ async function turn(
       || compactionInfo.error !== undefined
     const warningsOut = state.warnings.slice()
     if (
-      !input.cwd
+      !history.cwd_explicit
+      && !input.cwd
       && normDir(history.cwd) === normDir(deps.sessionCwd)
       && (state.snapshotTaken || !state.filesChangedComplete)
     ) {
       warningsOut.push('cwd was not specified; defaulted to session directory for write_root and snapshots')
     }
+    if (state.possibleOutsideWrite) {
+      for (const cmd of state.outsideWriteCommands) {
+        warningsOut.push(`Possible write outside write_root (not tracked by files_changed): ${redact(cmd, keys).slice(0, 200)}`)
+      }
+    }
+    const contextWindow = runner === 'builtin' ? resolveContextWindowSync(epObj, model) : undefined
     const out: TurnMeta = {
       runner,
       model,
@@ -669,6 +797,8 @@ async function turn(
       files_changed: filesChangedList(),
       files_changed_scope: 'write_root',
       ...(!state.filesChangedComplete ? { files_changed_complete: false } : {}),
+      ...(state.possibleOutsideWrite ? { possible_outside_write: true } : {}),
+      ...(contextWindow ? { context_window: contextWindow } : {}),
       ...(warningsOut.length > 0 ? { warnings: warningsOut } : {}),
       steps,
       requests: stats.requests,
@@ -687,9 +817,11 @@ async function turn(
   const saveHistoryOnly = async () => {
     history.files_read = serializeFilesRead(filesReadMap)
     history.files_created = [...filesCreatedSet]
+    history.files_ever_read = [...everReadPaths]
     history.redacted_fp = keyFp
     await saveHistory(deps, id, history, keys, { alreadyRedacted: true })
     state.saved = true
+    toolCtx.historyDirty = false
     deps.onConversationUpdate?.({ id, saved: true, filesChanged: filesChangedList(), filesChangedComplete: state.filesChangedComplete })
   }
 
@@ -716,7 +848,13 @@ async function turn(
     )
   }
 
-  const fail = (kind: ErrorKind, retryable: boolean, text: string, epName?: string): ToolOutcome => {
+  const fail = (
+    kind: ErrorKind,
+    retryable: boolean,
+    text: string,
+    epName?: string,
+    errMeta?: { httpStatus?: number; serverCode?: string },
+  ): ToolOutcome => {
     const fc = filesChangedList()
     const hasId = state.saved || hasValidInputId
     const parts: string[] = []
@@ -726,6 +864,8 @@ async function turn(
     return makeDeny(kind, retryable, msg, {
       ...(epName ? { endpoint: epName } : endpoint ? { endpoint: endpoint.name } : {}),
       ...(hasId ? { mutualist_id: id } : {}),
+      ...(errMeta?.httpStatus !== undefined ? { http_status: errMeta.httpStatus } : {}),
+      ...(errMeta?.serverCode ? { server_code: errMeta.serverCode } : {}),
       ...(fc.length > 0 ? { files_changed: fc } : {}),
       ...(!state.filesChangedComplete ? { files_changed_complete: false } : {}),
     })
@@ -759,28 +899,29 @@ async function turn(
       }
     }
     if (history.messages[0]?.role === 'system') {
-      const refreshedSys = redactMessage({ role: 'system', content: systemPrompt(deps, effectiveMode, history.cwd, writeRoot, resolvedHostTools) }, keys)
+      const refreshedSys = redactMessage({ role: 'system', content: systemPrompt(deps, effectiveMode, history.cwd, writeRoot, resolvedHostTools, allowQuestions) }, keys)
       history.messages[0] = refreshedSys
       if (transcriptMessages[0]?.role === 'system') transcriptMessages[0] = refreshedSys
     }
     return undefined
   }
 
-  // Refresh system prompt on continuation (cwd/write_root/mode/envContext/git)
+  // Refresh system prompt on continuation (cwd/write_root/mode/allow_questions/envContext/git)
   if (history.messages[0]?.role === 'system' && (input.mutualist_id !== undefined || modeChanged || input.write_root !== undefined)) {
-    const refreshedSys = redactMessage({ role: 'system', content: systemPrompt(deps, effectiveMode, history.cwd, writeRoot, resolvedHostTools) }, keys)
+    const refreshedSys = redactMessage({ role: 'system', content: systemPrompt(deps, effectiveMode, history.cwd, writeRoot, resolvedHostTools, allowQuestions) }, keys)
     history.messages[0] = refreshedSys
     if (transcriptMessages[0]?.role === 'system') transcriptMessages[0] = refreshedSys
   }
 
-  const buildReq = (model: string, ep?: Endpoint): ChatRequest | null => {
-    const schemas = toolSchemas(deps, effectiveMode, resolvedHostTools)
+  const buildReq = (model: string, ep?: Endpoint, reasoningOverride?: ReasoningLevel): ChatRequest | null => {
+    const schemas = toolSchemas(deps, effectiveMode, resolvedHostTools, allowQuestions)
     const base: ChatRequest = { model, messages: history.messages, tools: schemas }
     if (input.max_output_tokens !== undefined) base.max_tokens = input.max_output_tokens
-    if (effectiveReasoning !== undefined) {
+    const reqReasoning = reasoningOverride ?? effectiveReasoning
+    if (reqReasoning !== undefined) {
       const sendKwargs = ep?.sendChatTemplateKwargs !== false
       const offMode = ep?.reasoningOffMode ?? 'chat_template_kwargs'
-      if (effectiveReasoning === 'off') {
+      if (reqReasoning === 'off') {
         switch (offMode) {
           case 'chat_template_kwargs':
             if (sendKwargs) base.chat_template_kwargs = { enable_thinking: false }
@@ -796,7 +937,7 @@ async function turn(
             break
         }
       } else {
-        base.reasoning_effort = effectiveReasoning
+        base.reasoning_effort = reqReasoning
         if (sendKwargs) base.chat_template_kwargs = { enable_thinking: true }
       }
     }
@@ -804,22 +945,59 @@ async function turn(
     return trimToFit(base)
   }
 
+  const lowerContextFrom400 = (ep: Endpoint, model: string, errMsg: string) => {
+    const parsedLimit = parseContextLimitFrom400(errMsg)
+    if (parsedLimit === undefined) return
+    const explicitLimit = ep.contextTokens ?? settings.contextTokens
+    if (explicitLimit === -1) return
+    const curWin = getDiscoveredContextTokens(ep.baseUrl, model)
+      ?? (explicitLimit !== undefined && explicitLimit > 0 ? explicitLimit : DEFAULT_CONTEXT_TOKENS)
+    if (parsedLimit < curWin || (explicitLimit === undefined && getDiscoveredContextTokens(ep.baseUrl, model) === undefined)) {
+      setDiscoveredContextTokens(ep.baseUrl, model, parsedLimit, now(), { lowered: true })
+    }
+  }
+
+  let compactedThisStep = false
+
   const runCompaction = async (ep: Endpoint, model: string, force: boolean): Promise<boolean> => {
-    let threshold = 0
-    if (!force) {
-      const explicitLimit = ep.contextTokens ?? settings.contextTokens
-      if (explicitLimit === -1) return false
-      if (history.last_prompt_tokens === undefined) return false
-      let ctxLimit = explicitLimit !== undefined && explicitLimit > 0
-        ? explicitLimit
-        : getDiscoveredContextTokens(ep.baseUrl, model)
+    if (!force && compactedThisStep) return false
+    const explicitLimit = ep.contextTokens ?? settings.contextTokens
+    if (!force && explicitLimit === -1) return false
+    if (!force && history.last_prompt_tokens === undefined) return false
+
+    let ctxLimit: number | undefined
+    let ctxSource: ContextWindowSource = 'default'
+    const lowered = getLoweredContextTokens(ep.baseUrl, model)
+    if (explicitLimit !== undefined && explicitLimit > 0) {
+      if (lowered !== undefined && lowered < explicitLimit) {
+        ctxLimit = lowered
+        ctxSource = 'discovered'
+      } else {
+        ctxLimit = explicitLimit
+        ctxSource = 'configured'
+      }
+    } else if (explicitLimit !== -1) {
+      ctxLimit = getDiscoveredContextTokens(ep.baseUrl, model)
       if (ctxLimit === undefined && deps.discoverContextTokens) {
         ctxLimit = await deps.discoverContextTokens({ ...ep, model })
       }
-      ctxLimit ??= DEFAULT_CONTEXT_TOKENS
-      const pct = ep.compactAtPct ?? settings.compactAtPct ?? DEFAULT_COMPACT_AT_PCT
-      threshold = Math.floor(ctxLimit * (pct / 100))
-      if (history.last_prompt_tokens < threshold) return false
+      if (ctxLimit !== undefined) ctxSource = 'discovered'
+      else {
+        ctxLimit = DEFAULT_CONTEXT_TOKENS
+        ctxSource = 'default'
+      }
+    }
+
+    const pct = ep.compactAtPct ?? settings.compactAtPct ?? DEFAULT_COMPACT_AT_PCT
+    const threshold = ctxLimit !== undefined ? Math.floor(ctxLimit * (pct / 100)) : 0
+    if (!force && (history.last_prompt_tokens === undefined || history.last_prompt_tokens < threshold)) {
+      return false
+    }
+
+    compactedThisStep = true
+    if (ctxSource === 'default' && !warnedDefaultCompaction) {
+      warnedDefaultCompaction = true
+      state.warnings.push(`compaction ran using default context_tokens (${DEFAULT_CONTEXT_TOKENS}); configure context_tokens for endpoint ${ep.name} to avoid premature compaction`)
     }
 
     // Step 1: lossless reasoning strip + spill large older tool outputs to disk (never current turn)
@@ -834,6 +1012,11 @@ async function turn(
         history.last_prompt_tokens = estAfterStep1
         return step1.modified
       }
+    }
+
+    // R6-3: if Step 2 already proved the kept task prompt remains >= threshold, do not loop Step 2 summary requests on every step.
+    if (!force && step2StillOverThreshold) {
+      return step1.modified
     }
 
     // Step 2: Handoff-compact via local model using junkd:handoff structure (preserving initial task prompt verbatim)
@@ -888,11 +1071,19 @@ async function turn(
       handoffMsg,
       ...part.recentMessages,
     ]
-    history.last_prompt_tokens = Math.ceil(utf8Bytes(JSON.stringify(history.messages)) / 4)
+    const estAfterStep2 = Math.ceil(utf8Bytes(JSON.stringify(history.messages)) / 4)
+    history.last_prompt_tokens = estAfterStep2
     compacted = true
     compactionInfo.step2_handoff = true
     compactionError = undefined
     delete compactionInfo.error
+    if (!force && threshold > 0 && estAfterStep2 >= threshold) {
+      step2StillOverThreshold = true
+      const msg = `context remains at/above compaction threshold (~${estAfterStep2} >= ${threshold} tokens) after handoff compaction; suppressing further Step 2 retries in this turn`
+      compactionError = msg
+      compactionInfo.error = msg
+      state.warnings.push(msg)
+    }
     return true
   }
 
@@ -907,6 +1098,7 @@ async function turn(
     conversationId: id,
     filesRead: filesReadMap,
     filesCreated: filesCreatedSet,
+    everReadPaths,
     createdMtimes,
     filesChanged: state.filesChanged,
     filesChangedMeta: state.filesChangedMeta,
@@ -914,6 +1106,11 @@ async function turn(
     set filesChangedComplete(v: boolean) { state.filesChangedComplete = v },
     get snapshotTaken() { return state.snapshotTaken },
     set snapshotTaken(v: boolean) { state.snapshotTaken = v },
+    get possibleOutsideWrite() { return state.possibleOutsideWrite },
+    set possibleOutsideWrite(v: boolean) { state.possibleOutsideWrite = v },
+    get outsideWriteCommands() { return state.outsideWriteCommands },
+    set outsideWriteCommands(v: string[]) { state.outsideWriteCommands = v },
+    historyDirty: false,
     get hostTools() { return resolvedHostTools },
     get snapshotIgnore() { return snapshotIgnoreFor(endpoint) },
   }
@@ -933,7 +1130,7 @@ async function turn(
   if (endpoint && effectiveRunner(endpoint) !== 'builtin') {
     const runner = effectiveRunner(endpoint) as 'opencode' | 'pi'
     stats.requests++
-    const preSnap = await snapshotWriteRoot(writeRoot, deps, undefined, snapshotIgnoreFor(endpoint))
+    const preSnap = await takeWriteRootSnapshot(writeRoot, deps, toolCtx)
     const cli = await runCliRunner(
       runner,
       endpoint,
@@ -943,13 +1140,19 @@ async function turn(
     )
     if (!('error' in cli) || cli.spawned) {
       state.filesChangedComplete = false
-      const postSnap = await snapshotWriteRoot(writeRoot, deps, undefined, snapshotIgnoreFor(endpoint))
+      const postSnap = await takeWriteRootSnapshot(writeRoot, deps, toolCtx, !preSnap.isGitStatus)
       recordSnapshotDiff(preSnap, postSnap, toolCtx)
       deps.onConversationUpdate?.({ id, saved: state.saved, filesChanged: filesChangedList(), filesChangedComplete: state.filesChangedComplete })
     }
     if ('error' in cli) {
+      if (cli.ranUnsandboxed) {
+        state.warnings.push(`runner ${runner} executed without OS sandbox (allow_unsandboxed_runners=true)`)
+      }
       if (deps.signal?.aborted) return fail('aborted', false, cli.error, endpoint.name)
       return fail(cli.permissionDenied ? 'permission_denied' : 'runner', false, pinnedFailText(endpoint.name, cli.error), endpoint.name)
+    }
+    if (cli.ranUnsandboxed) {
+      state.warnings.push(`runner ${runner} executed without OS sandbox (allow_unsandboxed_runners=true)`)
     }
     stats.generationMs += cli.generationMs
     history.runner = runner
@@ -989,6 +1192,7 @@ async function turn(
     }
 
     let overflowRetried = false
+    compactedThisStep = false
     let r: CompletionResult
     if (endpoint) {
       const missingErr = await ensureBuiltinTools()
@@ -1003,6 +1207,7 @@ async function turn(
       r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys, { budget, stats })
       if ('error' in r && r.httpStatus === 400 && CONTEXT_OVERFLOW_RE.test(r.error) && !overflowRetried) {
         overflowRetried = true
+        lowerContextFrom400(endpoint, history.model, r.error)
         const didCompact = await runCompaction(endpoint, history.model, true)
         if (didCompact) {
           body = buildReq(history.model, endpoint)
@@ -1021,30 +1226,37 @@ async function turn(
         }
         if (r.retryAfterS !== undefined) {
           await save('incomplete', 'rate_limit')
+          const detailParts = [
+            r.httpStatus !== undefined ? `HTTP ${r.httpStatus}` : undefined,
+            r.serverCode ? `(${r.serverCode})` : undefined,
+            r.serverMessage ? `: ${r.serverMessage}` : undefined,
+          ].filter(Boolean).join(' ')
+          const detailSuffix = detailParts ? ` [${detailParts}]` : ''
           return done({
             status: 'incomplete',
             mutualist_id: id,
             endpoint: history.endpoint,
-            result: `rate limited / busy on ${endpoint.name}; retry after ${r.retryAfterS}s with this mutualist_id`,
+            result: `rate limited / busy on ${endpoint.name}; retry after ${r.retryAfterS}s with this mutualist_id${detailSuffix}`,
             ...meta('builtin', history.model, history.endpoint, endpoint, r.retryAfterS),
           })
         }
         if (dirty) await save('incomplete', 'other')
         const cls = classifyHttpError(r)
-        return fail(cls.kind, cls.retryable, pinnedFailText(endpoint.name, r.error), endpoint.name)
+        return fail(cls.kind, cls.retryable, pinnedFailText(endpoint.name, r.error), endpoint.name, { httpStatus: r.httpStatus, serverCode: r.serverCode })
       }
     } else {
       // A new conversation: the first endpoint that answers serves it; the model input replaces each one's model.
       const failures: string[] = []
-      let retryFallback: { endpoint: Endpoint; model: string; retryAfterS: number } | undefined
+      let retryFallback: { endpoint: Endpoint; model: string; retryAfterS: number; httpStatus?: number; serverCode?: string; serverMessage?: string } | undefined
       let lastErrCls: { kind: ErrorKind; retryable: boolean } = { kind: 'http', retryable: false }
+      let lastErrMeta: { httpStatus?: number; serverCode?: string } | undefined
       r = { error: '' }
       for (const e of endpoints) {
         const epRunner = effectiveRunner(e)
         const model = input.model ?? e.model
         if (epRunner !== 'builtin') {
           stats.requests++
-          const preSnap = await snapshotWriteRoot(writeRoot, deps, undefined, snapshotIgnoreFor(e))
+          const preSnap = await takeWriteRootSnapshot(writeRoot, deps, toolCtx)
           const cli = await runCliRunner(
             epRunner,
             e,
@@ -1054,11 +1266,14 @@ async function turn(
           )
           if (!('error' in cli) || cli.spawned) {
             state.filesChangedComplete = false
-            const postSnap = await snapshotWriteRoot(writeRoot, deps, undefined, snapshotIgnoreFor(e))
+            const postSnap = await takeWriteRootSnapshot(writeRoot, deps, toolCtx, !preSnap.isGitStatus)
             recordSnapshotDiff(preSnap, postSnap, toolCtx)
             deps.onConversationUpdate?.({ id, saved: state.saved, filesChanged: filesChangedList(), filesChangedComplete: state.filesChangedComplete })
           }
           if (!('error' in cli)) {
+            if (cli.ranUnsandboxed) {
+              state.warnings.push(`runner ${epRunner} executed without OS sandbox (allow_unsandboxed_runners=true)`)
+            }
             endpoint = e
             stats.generationMs += cli.generationMs
             history.endpoint = e.name
@@ -1080,6 +1295,9 @@ async function turn(
               ...meta(epRunner, history.model, history.endpoint, e, undefined, verifyRes),
             })
           }
+          if (cli.ranUnsandboxed) {
+            state.warnings.push(`runner ${epRunner} executed without OS sandbox (allow_unsandboxed_runners=true)`)
+          }
           if (deps.signal?.aborted) return fail('aborted', false, cli.error, e.name)
           if (cli.permissionDenied) return fail('permission_denied', false, cli.error, e.name)
           // D4: NEVER fail over after a CLI runner process started!
@@ -1087,6 +1305,7 @@ async function turn(
             return fail('runner', false, `endpoint ${e.name} failed after starting: ${cli.error}; not failing over to avoid duplicate side effects`, e.name)
           }
           lastErrCls = { kind: 'runner', retryable: false }
+          lastErrMeta = undefined
           failures.push(e.name + ': ' + cli.error)
           continue
         }
@@ -1096,14 +1315,17 @@ async function turn(
         if (!body) return fail('context_too_large', false, 'the conversation is too large to send to the model', e.name)
         history.messages = body.messages
         r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
-        if ('error' in r && r.httpStatus === 400 && CONTEXT_OVERFLOW_RE.test(r.error) && !overflowRetried && history.messages.length >= 4) {
-          overflowRetried = true
-          const didCompact = await runCompaction(e, model, true)
-          if (didCompact) {
-            body = buildReq(model, e)
-            if (body) {
-              history.messages = body.messages
-              r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
+        if ('error' in r && r.httpStatus === 400 && CONTEXT_OVERFLOW_RE.test(r.error) && !overflowRetried) {
+          lowerContextFrom400(e, model, r.error)
+          if (history.messages.length >= 4) {
+            overflowRetried = true
+            const didCompact = await runCompaction(e, model, true)
+            if (didCompact) {
+              body = buildReq(model, e)
+              if (body) {
+                history.messages = body.messages
+                r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
+              }
             }
           }
         }
@@ -1116,22 +1338,39 @@ async function turn(
         }
         if (deps.signal?.aborted) return fail('aborted', false, r.error, e.name)
         if (r.retryAfterS !== undefined && !retryFallback) {
-          retryFallback = { endpoint: e, model, retryAfterS: r.retryAfterS }
+          retryFallback = {
+            endpoint: e,
+            model,
+            retryAfterS: r.retryAfterS,
+            httpStatus: r.httpStatus,
+            serverCode: r.serverCode,
+            serverMessage: r.serverMessage,
+          }
         }
         lastErrCls = classifyHttpError(r)
+        lastErrMeta = {
+          ...(r.httpStatus !== undefined ? { httpStatus: r.httpStatus } : {}),
+          ...(r.serverCode ? { serverCode: r.serverCode } : {}),
+        }
         failures.push(e.name + ': ' + r.error)
       }
       if ('error' in r) {
-        if (retryFallback) {
+        if (retryFallback && endpoints.length === 1) {
           history.endpoint = retryFallback.endpoint.name
           history.model = retryFallback.model
           history.runner = effectiveRunner(retryFallback.endpoint)
           await save('incomplete', 'rate_limit')
+          const detailParts = [
+            retryFallback.httpStatus !== undefined ? `HTTP ${retryFallback.httpStatus}` : undefined,
+            retryFallback.serverCode ? `(${retryFallback.serverCode})` : undefined,
+            retryFallback.serverMessage ? `: ${retryFallback.serverMessage}` : undefined,
+          ].filter(Boolean).join(' ')
+          const detailSuffix = detailParts ? ` [${detailParts}]` : ''
           return done({
             status: 'incomplete',
             mutualist_id: id,
             endpoint: history.endpoint,
-            result: `rate limited / busy on ${history.endpoint}; retry after ${retryFallback.retryAfterS}s with this mutualist_id`,
+            result: `rate limited / busy on ${history.endpoint}; retry after ${retryFallback.retryAfterS}s with this mutualist_id${detailSuffix}`,
             ...meta(history.runner, history.model, history.endpoint, retryFallback.endpoint, retryFallback.retryAfterS),
           })
         }
@@ -1140,15 +1379,40 @@ async function turn(
           lastErrCls.retryable,
           'every endpoint failed: ' + failures.join('; '),
           endpoints.length === 1 ? endpoints[0]!.name : undefined,
+          lastErrMeta,
         )
       }
     }
 
     dirty = true
-    addUsage(r.usage)
-    if (r.usage?.prompt_tokens !== undefined) history.last_prompt_tokens = r.usage.prompt_tokens
-    if (firstTokenMs === undefined && r.firstTokenMs !== undefined) firstTokenMs = r.firstTokenMs
-    if (r.servedBy !== undefined) servedBy = r.servedBy
+    const addStepMetrics = (comp: Extract<CompletionResult, { message: AssistantMessage }>) => {
+      addUsage(comp.usage)
+      if (comp.usage?.prompt_tokens !== undefined) history.last_prompt_tokens = comp.usage.prompt_tokens
+      if (firstTokenMs === undefined && comp.firstTokenMs !== undefined) firstTokenMs = comp.firstTokenMs
+      if (comp.servedBy !== undefined) servedBy = comp.servedBy
+    }
+    const hasSuspectThinkSplit = (msg: AssistantMessage): boolean =>
+      Boolean(msg.reasoning_content?.trim())
+      && typeof msg.content === 'string'
+      && /<\/think>/i.test(msg.content)
+
+    addStepMetrics(r)
+
+    if (endpoint && !retriedSuspectThinkSplit && hasSuspectThinkSplit(r.message) && !deps.signal?.aborted) {
+      retriedSuspectThinkSplit = true
+      state.warnings.push('Endpoint closed reasoning block at literal </think>; retried once with reasoning off')
+      const retryBody = buildReq(history.model, endpoint, 'off')
+      if (retryBody) {
+        const r2 = await requestCompletion(endpoint, { ...retryBody, model: history.model }, deps, keys, { budget, stats })
+        if (!('error' in r2)) {
+          addStepMetrics(r2)
+          const r2Visible = (r2.message.content ?? '').trim() !== '' || Boolean(r2.message.tool_calls?.length)
+          if (r2Visible && !hasSuspectThinkSplit(r2.message)) {
+            r = r2
+          }
+        }
+      }
+    }
 
     const safeMsg = redactMessage(r.message, keys)
     if (r.finishReason === 'length') {
@@ -1251,27 +1515,43 @@ async function turn(
 
     history.messages.push(safeMsg)
     let question: string | undefined
+    let askHandledInReply = false
     for (const call of safeMsg.tool_calls) {
       let content: string
       let readMeta: { filePath: string; sourceLines?: number; sourceSize?: number; isSpill?: boolean } | undefined
       let toolName: string | undefined
       if (call.function?.name === 'ask_caller') {
-        const q = askedQuestion(call.function.arguments)
-        if (q !== undefined && question === undefined) {
-          question = q
-          history.pending_tool_call_id = call.id
-          continue
+        if (!allowQuestions) {
+          content = 'error: ask_caller is disabled (allow_questions=false); answer directly with your best effort'
+        } else {
+          const q = askedQuestion(call.function.arguments)
+          const explicitAskPrompt = /\bask_caller\b|\bask(?:\s+the)?\s+caller\b/i.test(currentUserPrompt)
+          if (q !== undefined && question === undefined && !askHandledInReply) {
+            askHandledInReply = true
+            if (!hadNonAskToolThisTurn && !autoAnsweredAskThisTurn && !explicitAskPrompt && !deps.signal?.aborted) {
+              autoAnsweredAskThisTurn = true
+              content = 'No more input is available. Answer the task directly with your best effort.'
+            } else {
+              question = q
+              history.pending_tool_call_id = call.id
+              continue
+            }
+          } else {
+            content = q === undefined
+              ? 'error: ask_caller needs the arguments {"question": "<text>"}'
+              : 'error: only one ask_caller per reply; ask it again after this answer'
+          }
         }
-        content = q === undefined
-          ? 'error: ask_caller needs the arguments {"question": "<text>"}'
-          : 'error: only one ask_caller per reply; ask it again after this answer'
       } else if (deps.signal?.aborted) {
         content = 'error: not run, the call was aborted'
       } else {
         try {
           const res = await runToolDetailed(call, history.cwd, deps, effectiveMode, toolCtx)
           content = res.text
-          if (res.executed) steps++
+          if (res.executed) {
+            steps++
+            hadNonAskToolThisTurn = true
+          }
           readMeta = res.readMeta
           toolName = res.toolName
           deps.onConversationUpdate?.({ id, saved: state.saved, filesChanged: filesChangedList(), filesChangedComplete: state.filesChangedComplete })
@@ -1288,12 +1568,11 @@ async function turn(
           const tail = MAX_TOOL_OUTPUT_CHARS - head
           const hasGrep = usesHostTools && (resolvedHostTools === undefined || resolvedHostTools.includes('Grep'))
           const grepHint = hasGrep ? ' or search with Grep' : ''
-          const sourceInfo = readMeta.sourceLines !== undefined
-            ? ` (${readMeta.sourceLines} lines in source file)`
-            : readMeta.sourceSize !== undefined
-              ? ` (${readMeta.sourceSize} bytes in source file)`
-              : ''
-          const marker = `\n[output truncated: ${clean.length} characters, first ${head} and last ${tail} kept${sourceInfo}; full source file was NOT saved to spill — use Read with offset/limit on ${readMeta.filePath}${grepHint}]\n`
+          const sourceParts: string[] = []
+          if (readMeta.sourceLines !== undefined) sourceParts.push(`${readMeta.sourceLines} lines`)
+          if (readMeta.sourceSize !== undefined) sourceParts.push(`${readMeta.sourceSize} bytes`)
+          const sourceInfo = sourceParts.length ? `; source file: ${sourceParts.join(', ')}` : ''
+          const marker = `\n[tool output truncated: returned ${clean.length} chars of output${sourceInfo}; kept first ${head} and last ${tail} chars — full source file was NOT written to spill; use Read with offset/limit on ${readMeta.filePath}${grepHint}]\n`
           activeToolText = clean.slice(0, head) + marker + (tail > 0 ? clean.slice(clean.length - tail) : '')
         } else if (readMeta?.isSpill) {
           activeToolText = truncateToolOutput(clean, MAX_TOOL_OUTPUT_CHARS)
@@ -1305,11 +1584,18 @@ async function turn(
           await deps.writeFile(spillPath, clean)
           history.tool_output_refs ??= {}
           history.tool_output_refs[call.id] = { path: spillPath, lines }
+          toolCtx.historyDirty = true
           activeToolText = truncateToolOutput(clean, MAX_TOOL_OUTPUT_CHARS, { path: spillPath, lines })
         }
       }
+      const sawTruncated = activeToolText !== clean
       history.messages.push({ role: 'tool', tool_call_id: call.id, content: activeToolText })
-      transcriptMessages.push({ role: 'tool', tool_call_id: call.id, content: clean })
+      transcriptMessages.push({
+        role: 'tool',
+        tool_call_id: call.id,
+        content: clean,
+        ...(sawTruncated ? { model_saw_truncated: true, model_content_chars: activeToolText.length } : {}),
+      })
     }
     if (question !== undefined) {
       await save('needs_input')
@@ -1321,10 +1607,10 @@ async function turn(
         ...meta('builtin', history.model, history.endpoint, endpoint),
       })
     }
-    // R5-10 / D14: save history.json after every tool step; checkpoint transcript on step 1, every 5th request, and completion/error/abort
+    // G15 (R6-9): save history.json immediately when file/spill state changed; otherwise checkpoint every 5th request and on terminal/error/abort.
     if (!state.saved || n % 5 === 0) {
       await save()
-    } else {
+    } else if (toolCtx.historyDirty) {
       await saveHistoryOnly()
     }
   }

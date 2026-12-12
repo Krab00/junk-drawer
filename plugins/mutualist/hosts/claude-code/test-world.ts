@@ -312,9 +312,17 @@ export function world(
           let body = r.stdout
           if (!body.includes('__MUTUALIST_RC__=')) {
             const combined = r.stderr ? (body ? body + (body.endsWith('\n') ? '' : '\n') + r.stderr : r.stderr) : body
+            const lines = combined.split('\n')
             const bytes = new TextEncoder().encode(combined)
-            const tail = bytes.length > 6000 ? new TextDecoder().decode(bytes.slice(bytes.length - 6000)) : combined
-            body = tail + (tail && !tail.endsWith('\n') ? '\n' : '') + `__MUTUALIST_RC__=${r.exitCode}\n`
+            let formatted = combined
+            if (lines.length > 120 || bytes.length > 7000) {
+              const head = lines.slice(0, 60).join('\n')
+              const tail = lines.slice(-60).join('\n')
+              const headCut = head.length > 3500 ? head.slice(0, 3500) : head
+              const tailCut = tail.length > 3500 ? tail.slice(tail.length - 3500) : tail
+              formatted = `${headCut}\n... [verify output truncated: ${lines.length} lines] ...\n${tailCut}`
+            }
+            body = formatted + (formatted && !formatted.endsWith('\n') ? '\n' : '') + `__MUTUALIST_RC__=${r.exitCode}\n`
           }
           const out = `exit code: 0\nstdout:\n${body}`
           return { result: { ...r, exitCode: 0, stdout: body }, text: out } as never

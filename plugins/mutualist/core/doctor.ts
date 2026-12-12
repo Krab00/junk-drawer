@@ -1,3 +1,4 @@
+import { DEFAULT_CONTEXT_TOKENS } from './contract'
 import type {
   Deps,
   DoctorEndpointReport,
@@ -8,8 +9,11 @@ import type {
 import {
   effectiveRunner,
   endpointHost,
+  getDiscoveredContextTokens,
+  getLoweredContextTokens,
   loadEndpoints,
   parseModelsList,
+  parseSingleModelContext,
   redact,
   setDiscoveredContextTokens,
 } from './endpoints'
@@ -64,6 +68,33 @@ export async function runDoctor(
         const base = ep.baseUrl.replace(/\/+$/, '')
         const headers: Record<string, string> = {}
         if (ep.apiKey) headers.authorization = 'Bearer ' + ep.apiKey
+        const explicit = ep.contextTokens ?? settings.contextTokens
+        const applyDoctorContextWindow = (discovered?: number) => {
+          const lowered = ep.baseUrl ? getLoweredContextTokens(ep.baseUrl, ep.model) : undefined
+          if (explicit === -1) {
+            entry.context_tokens_source = 'disabled'
+            delete entry.context_tokens
+          } else if (explicit !== undefined && explicit > 0) {
+            if (lowered !== undefined && lowered < explicit) {
+              entry.context_tokens = lowered
+              entry.context_tokens_source = 'discovered'
+            } else {
+              entry.context_tokens = explicit
+              entry.context_tokens_source = 'configured'
+            }
+          } else {
+            const disc = discovered ?? getDiscoveredContextTokens(ep.baseUrl, ep.model)
+            if (disc !== undefined) {
+              entry.context_tokens = disc
+              entry.context_tokens_source = 'discovered'
+            } else {
+              entry.context_tokens = DEFAULT_CONTEXT_TOKENS
+              entry.context_tokens_source = 'default'
+            }
+          }
+        }
+        entry.model_probed = false
+        entry.reachable_note = 'reachable reflects GET /models only; the model itself was not probed (pass probe_model: true to test completion)'
         const t0 = now()
         try {
           const res = await deps.fetch(base + '/models', { method: 'GET', headers, body: '', timeoutMs: PROBE_TIMEOUT_MS })
@@ -73,12 +104,32 @@ export async function runDoctor(
             const { ids, contexts } = parseModelsList(res.text)
             entry.models_count = ids.length
             entry.sample_models = ids.slice(0, MAX_SAMPLE_MODELS)
+            const nowMs = now()
             for (const [mId, ctxTok] of contexts) {
-              setDiscoveredContextTokens(ep.baseUrl, mId, ctxTok)
+              setDiscoveredContextTokens(ep.baseUrl, mId, ctxTok, nowMs)
             }
-            const epCtx = contexts.get(ep.model)
-            if (epCtx !== undefined) entry.context_tokens = epCtx
+            let epCtx = contexts.get(ep.model)
+            if (epCtx === undefined) {
+              try {
+                const singleRes = await deps.fetch(`${base}/models/${encodeURIComponent(ep.model)}`, {
+                  method: 'GET',
+                  headers,
+                  body: '',
+                  timeoutMs: 2000,
+                })
+                if (singleRes.ok) {
+                  const singleCtx = parseSingleModelContext(singleRes.text)
+                  if (singleCtx !== undefined) {
+                    epCtx = singleCtx
+                    setDiscoveredContextTokens(ep.baseUrl, ep.model, singleCtx, now())
+                  }
+                }
+              } catch { /* silent catch for /models/<id> probe */ }
+            }
+            applyDoctorContextWindow(epCtx)
             if (input.probe_model) {
+              entry.model_probed = true
+              entry.reachable_note = 'reachable reflects GET /models and a 1-token POST /chat/completions model probe'
               const postHeaders: Record<string, string> = { 'content-type': 'application/json', ...headers }
               try {
                 const probeRes = await deps.fetch(base + '/chat/completions', {
@@ -102,24 +153,30 @@ export async function runDoctor(
               }
             }
           } else {
+            applyDoctorContextWindow(undefined)
             entry.error = scrub(`HTTP ${res.status}: ${res.text}`).slice(0, SNIPPET_CHARS)
           }
         } catch (err) {
           entry.latency_ms = Math.max(0, now() - t0)
           entry.reachable = false
+          applyDoctorContextWindow(undefined)
           entry.error = scrub(message(err)).slice(0, SNIPPET_CHARS)
         }
       } else {
         const bin = ep.command || runner
+        entry.model_probed = false
+        entry.reachable_note = `reachable reflects gated ${runner} --version check only; the model itself was not probed`
         if (!deps.execArgv) {
           entry.reachable = false
           entry.error = 'execArgv unavailable'
         } else {
+          const allowUnsandboxed = ep.allowUnsandboxedRunners ?? settings.allowUnsandboxedRunners
           if (deps.checkRunnerPermission) {
             const perm = await deps.checkRunnerPermission(runner, [bin, '--version'], {
               cwd: deps.sessionCwd,
               mode: 'read_only',
               conversationId: 'doctor',
+              ...(allowUnsandboxed ? { unsandboxed: true } : {}),
             })
             if (!perm.allowed) {
               entry.reachable = false
@@ -130,7 +187,6 @@ export async function runDoctor(
           }
           const t0 = now()
           try {
-            const allowUnsandboxed = ep.allowUnsandboxedRunners ?? settings.allowUnsandboxedRunners
             const res = await deps.execArgv([bin, '--version'], {
               cwd: deps.sessionCwd,
               timeoutMs: 3000,
@@ -140,6 +196,9 @@ export async function runDoctor(
               conversationId: 'doctor',
             })
             entry.latency_ms = Math.max(0, now() - t0)
+            if (res.ranUnsandboxed) {
+              (entry.warnings ??= []).push(`Runner ${runner} executed without a sandbox (session sandbox unavailable; allow_unsandboxed_runners: true)`)
+            }
             if (res.permissionDenied) {
               entry.reachable = false
               entry.error = scrub('permission_denied: ' + (res.stderr || res.stdout || 'denied')).slice(0, SNIPPET_CHARS)

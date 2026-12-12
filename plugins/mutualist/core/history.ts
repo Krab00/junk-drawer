@@ -77,10 +77,12 @@ function isHistory(v: unknown): v is History {
   return typeof h.endpoint === 'string' && h.endpoint !== ''
     && typeof h.model === 'string'
     && typeof h.cwd === 'string'
+    && (h.cwd_explicit === undefined || typeof h.cwd_explicit === 'boolean')
     && (h.write_root === undefined || typeof h.write_root === 'string')
     && (h.mode === undefined || (typeof h.mode === 'string' && (AGENT_MODES as readonly string[]).includes(h.mode)))
     && (h.reasoning === undefined || (typeof h.reasoning === 'string' && (REASONING_LEVELS as readonly string[]).includes(h.reasoning)))
     && (h.files_read === undefined || (Array.isArray(h.files_read) && h.files_read.every(isValidFileReadEntry)))
+    && (h.files_ever_read === undefined || (Array.isArray(h.files_ever_read) && h.files_ever_read.every(x => typeof x === 'string')))
     && (h.files_created === undefined || (Array.isArray(h.files_created) && h.files_created.every(x => typeof x === 'string')))
     && Array.isArray(h.messages)
     && h.messages.every(m => typeof m === 'object' && m !== null && ROLES.includes((m as { role: unknown }).role as string))
@@ -379,6 +381,7 @@ export function redactHistoryMetadata(history: History, keys: string[]): History
   if (history.files_read !== undefined) {
     out.files_read = history.files_read.map(e => (typeof e === 'string' ? scrub(e) : { ...e, path: scrub(e.path) }))
   }
+  if (history.files_ever_read !== undefined) out.files_ever_read = history.files_ever_read.map(scrub)
   if (history.files_created !== undefined) out.files_created = history.files_created.map(scrub)
   if (history.pending_tool_call_id !== undefined) out.pending_tool_call_id = scrub(history.pending_tool_call_id)
   if (history.handoff_summary !== undefined) out.handoff_summary = scrub(history.handoff_summary)

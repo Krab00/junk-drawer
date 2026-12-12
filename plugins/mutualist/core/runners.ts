@@ -22,8 +22,8 @@ export interface ParsedRunnerOutput {
 }
 
 export type CliRunnerOutcome =
-  | { text: string; sessionId?: string; usage?: Usage; steps: number; generationMs: number }
-  | { error: string; spawned: boolean; permissionDenied?: boolean }
+  | { text: string; sessionId?: string; usage?: Usage; steps: number; generationMs: number; ranUnsandboxed?: boolean }
+  | { error: string; spawned: boolean; permissionDenied?: boolean; ranUnsandboxed?: boolean }
 
 const SNIPPET_CHARS = 400
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -287,6 +287,7 @@ export async function runCliRunner(
       cwd: opts.cwd,
       mode: opts.mode,
       conversationId: opts.conversationId ?? '',
+      ...(ep.allowUnsandboxedRunners ? { unsandboxed: true } : {}),
     })
     if (!perm.allowed) {
       return { error: scrub(perm.reason).slice(0, SNIPPET_CHARS), spawned: false, permissionDenied: true }
@@ -309,6 +310,7 @@ export async function runCliRunner(
     return { error: scrub(`${runner} failed: ${msg}`).slice(0, SNIPPET_CHARS), spawned: !isPreSpawnErrorText(msg) }
   }
   const generationMs = Math.max(0, now() - t0)
+  const ranUnsandboxed = res.ranUnsandboxed ? { ranUnsandboxed: true as const } : {}
   if (res.permissionDenied) {
     const detail = scrub((res.stderr || res.stdout || 'permission denied').trim()).slice(0, SNIPPET_CHARS)
     return { error: detail, spawned: false, permissionDenied: true }
@@ -318,23 +320,23 @@ export async function runCliRunner(
     return { error: `${runner} failed to start: ${detail}`, spawned: false }
   }
   if (res.stdoutTruncated) {
-    return { error: `${runner} output was truncated (>4 MiB); refusing incomplete output`, spawned: true }
+    return { error: `${runner} output was truncated (>4 MiB); refusing incomplete output`, spawned: true, ...ranUnsandboxed }
   }
   if (res.exitCode !== 0) {
     const detail = scrub((res.stderr || res.stdout || '').trim()).slice(0, SNIPPET_CHARS)
-    return { error: `${runner} exited with code ${res.exitCode}${detail ? ': ' + detail : ''}`, spawned: true }
+    return { error: `${runner} exited with code ${res.exitCode}${detail ? ': ' + detail : ''}`, spawned: true, ...ranUnsandboxed }
   }
   if (res.stdout.trim() === '') {
-    return { error: `${runner} returned empty output`, spawned: true }
+    return { error: `${runner} returned empty output`, spawned: true, ...ranUnsandboxed }
   }
   const parsed = parseRunnerOutput(runner, res.stdout)
   if (parsed.error) {
-    return { error: `${runner} error: ${scrub(parsed.error).slice(0, SNIPPET_CHARS)}`, spawned: true }
+    return { error: `${runner} error: ${scrub(parsed.error).slice(0, SNIPPET_CHARS)}`, spawned: true, ...ranUnsandboxed }
   }
   if (parsed.text.trim() === '') {
-    return { error: `${runner} returned empty response`, spawned: true }
+    return { error: `${runner} returned empty response`, spawned: true, ...ranUnsandboxed }
   }
-  const out: CliRunnerOutcome = { text: scrub(parsed.text), steps: parsed.steps, generationMs }
+  const out: CliRunnerOutcome = { text: scrub(parsed.text), steps: parsed.steps, generationMs, ...ranUnsandboxed }
   if (parsed.sessionId !== undefined) out.sessionId = scrub(parsed.sessionId)
   if (parsed.usage !== undefined) out.usage = parsed.usage
   return out

@@ -76,10 +76,14 @@ export async function loadEndpoints(
   if (settings.stripThinkTags !== undefined && typeof settings.stripThinkTags !== 'boolean') {
     return { deny: 'default: strip_think_tags must be a boolean' }
   }
+  if (settings.prefilledThinkTag !== undefined && typeof settings.prefilledThinkTag !== 'boolean') {
+    return { deny: 'default: prefilled_think_tag must be a boolean' }
+  }
   if (settings.snapshotIgnore !== undefined && !isValidSnapshotIgnore(settings.snapshotIgnore)) {
     return { deny: 'default: snapshot_ignore must be a string or array of strings' }
   }
   const defaultRunner = settings.runner ?? 'builtin'
+  const parsedDefIgnore = parseSnapshotIgnore(settings.snapshotIgnore)
   const list: Endpoint[] = []
   const hasDefault = defaultRunner === 'builtin'
     ? Boolean(settings.baseUrl && settings.model)
@@ -100,7 +104,7 @@ export async function loadEndpoints(
     if (settings.reasoningOffMode !== undefined) def.reasoningOffMode = settings.reasoningOffMode
     if (settings.allowUnsandboxedRunners !== undefined) def.allowUnsandboxedRunners = settings.allowUnsandboxedRunners
     if (settings.stripThinkTags !== undefined) def.stripThinkTags = settings.stripThinkTags
-    const parsedDefIgnore = parseSnapshotIgnore(settings.snapshotIgnore)
+    if (settings.prefilledThinkTag !== undefined) def.prefilledThinkTag = settings.prefilledThinkTag
     if (parsedDefIgnore.length > 0) def.snapshotIgnore = parsedDefIgnore
     list.push(def)
   }
@@ -175,6 +179,9 @@ export async function loadEndpoints(
       if (e.strip_think_tags !== undefined && typeof e.strip_think_tags !== 'boolean') {
         return { deny: at + ': strip_think_tags must be a boolean' }
       }
+      if (e.prefilled_think_tag !== undefined && typeof e.prefilled_think_tag !== 'boolean') {
+        return { deny: at + ': prefilled_think_tag must be a boolean' }
+      }
       if (e.snapshot_ignore !== undefined && !isValidSnapshotIgnore(e.snapshot_ignore)) {
         return { deny: at + ': snapshot_ignore must be a string or array of strings' }
       }
@@ -190,12 +197,20 @@ export async function loadEndpoints(
       if (typeof e.context_tokens === 'number' && (e.context_tokens === -1 || e.context_tokens > 0)) ep.contextTokens = e.context_tokens
       if (typeof e.compact_at_pct === 'number') ep.compactAtPct = e.compact_at_pct
       if (typeof e.send_chat_template_kwargs === 'boolean') ep.sendChatTemplateKwargs = e.send_chat_template_kwargs
+      else if (settings.sendChatTemplateKwargs !== undefined) ep.sendChatTemplateKwargs = settings.sendChatTemplateKwargs
       if (isReasoningOffMode(e.reasoning_off_mode)) ep.reasoningOffMode = e.reasoning_off_mode
+      else if (settings.reasoningOffMode !== undefined) ep.reasoningOffMode = settings.reasoningOffMode
       if (typeof e.allow_unsandboxed_runners === 'boolean') ep.allowUnsandboxedRunners = e.allow_unsandboxed_runners
+      else if (settings.allowUnsandboxedRunners !== undefined) ep.allowUnsandboxedRunners = settings.allowUnsandboxedRunners
       if (typeof e.strip_think_tags === 'boolean') ep.stripThinkTags = e.strip_think_tags
+      else if (settings.stripThinkTags !== undefined) ep.stripThinkTags = settings.stripThinkTags
+      if (typeof e.prefilled_think_tag === 'boolean') ep.prefilledThinkTag = e.prefilled_think_tag
+      else if (settings.prefilledThinkTag !== undefined) ep.prefilledThinkTag = settings.prefilledThinkTag
       if (e.snapshot_ignore !== undefined) {
         const parsedEpIgnore = parseSnapshotIgnore(e.snapshot_ignore)
         if (parsedEpIgnore.length > 0) ep.snapshotIgnore = parsedEpIgnore
+      } else if (parsedDefIgnore.length > 0) {
+        ep.snapshotIgnore = parsedDefIgnore
       }
       list.push(ep)
     }
@@ -249,8 +264,8 @@ export function buildToolDescription(
       : `Builtin runner tools available: ${[...presentHost, 'ask_caller'].join(', ')} (mode="read_only": ${[...readOnlyHost, 'ask_caller'].join(', ')}; unavailable for write: ${missingWrite.join(', ')}). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).`
     : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller (mode="read_only" allows only read_file, ask_caller).'
   const tail = [
-    'Inputs: prompt (required; "" allowed with continue=true or incomplete mutualist_id), mutualist_id, continue, model, cwd, write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), max_output_tokens, max_steps (1..100), timeout_s (1..600), verify (shell check after done in write mode).',
-    'Returns JSON { status, mutualist_id, endpoint, endpoint_info, mode, files_changed, files_changed_scope, files_changed_complete?, warnings?, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s?, compacted?, verify? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
+    'Inputs: prompt (required; "" allowed with continue=true or incomplete mutualist_id), mutualist_id, continue, model, cwd, write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), allow_questions (boolean, default true), max_output_tokens, max_steps (1..100), timeout_s (1..600), verify (shell check after done in write mode).',
+    'Returns JSON { status, mutualist_id, endpoint, endpoint_info, mode, files_changed, files_changed_scope, files_changed_complete?, possible_outside_write?, context_window?, warnings?, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s?, compacted?, verify? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
   ].join(' ')
   const fixed = toolsLine + ' ' + tail
   const maxEp = Math.max(40, MAX_DESCRIPTION_CHARS - fixed.length - 1)
@@ -365,18 +380,32 @@ export function keysFingerprint(keys: string[]): string {
   return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0')
 }
 
+export const DISCOVERY_RETRY_TTL_MS = 180_000
+
 const discoveredContextCache = new Map<string, number>()
-const discoveredContextAttempted = new Set<string>()
+const loweredContextCache = new Map<string, number>()
+const discoveredContextAttemptedAt = new Map<string, number>()
 
 function ctxCacheKey(baseUrl: string, model: string): string {
   return `${baseUrl.replace(/\/+$/, '')}::${model}`
 }
 
-export function setDiscoveredContextTokens(baseUrl: string, model: string, contextTokens: number): void {
+export function setDiscoveredContextTokens(
+  baseUrl: string,
+  model: string,
+  contextTokens: number,
+  nowMs: number = Date.now(),
+  opts?: { lowered?: boolean },
+): void {
   if (!baseUrl || !model || !Number.isFinite(contextTokens) || contextTokens <= 0) return
   const key = ctxCacheKey(baseUrl, model)
-  discoveredContextCache.set(key, Math.floor(contextTokens))
-  discoveredContextAttempted.add(key)
+  const val = Math.floor(contextTokens)
+  discoveredContextCache.set(key, val)
+  discoveredContextAttemptedAt.set(key, nowMs)
+  if (opts?.lowered) {
+    const prev = loweredContextCache.get(key)
+    loweredContextCache.set(key, prev !== undefined ? Math.min(prev, val) : val)
+  }
 }
 
 export function getDiscoveredContextTokens(baseUrl: string, model: string): number | undefined {
@@ -384,20 +413,66 @@ export function getDiscoveredContextTokens(baseUrl: string, model: string): numb
   return discoveredContextCache.get(ctxCacheKey(baseUrl, model))
 }
 
-export function markContextDiscoveryAttempted(baseUrl: string, model: string): void {
-  if (!baseUrl || !model) return
-  discoveredContextAttempted.add(ctxCacheKey(baseUrl, model))
+export function getLoweredContextTokens(baseUrl: string, model: string): number | undefined {
+  if (!baseUrl || !model) return undefined
+  return loweredContextCache.get(ctxCacheKey(baseUrl, model))
 }
 
-export function hasAttemptedContextDiscovery(baseUrl: string, model: string): boolean {
+export function markContextDiscoveryAttempted(baseUrl: string, model: string, nowMs: number = Date.now()): void {
+  if (!baseUrl || !model) return
+  discoveredContextAttemptedAt.set(ctxCacheKey(baseUrl, model), nowMs)
+}
+
+export function hasAttemptedContextDiscovery(baseUrl: string, model: string, nowMs: number = Date.now()): boolean {
   if (!baseUrl || !model) return false
   const key = ctxCacheKey(baseUrl, model)
-  return discoveredContextCache.has(key) || discoveredContextAttempted.has(key)
+  if (discoveredContextCache.has(key)) return true
+  const ts = discoveredContextAttemptedAt.get(key)
+  if (ts === undefined) return false
+  return nowMs - ts < DISCOVERY_RETRY_TTL_MS
 }
 
 export function clearDiscoveredContextTokens(): void {
   discoveredContextCache.clear()
-  discoveredContextAttempted.clear()
+  loweredContextCache.clear()
+  discoveredContextAttemptedAt.clear()
+}
+
+export function parseSingleModelContext(text: string): number | undefined {
+  try {
+    const data = JSON.parse(text) as unknown
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) return undefined
+    const rec = data as Record<string, unknown>
+    const direct = extractModelContextTokens(rec)
+    if (direct !== undefined) return direct
+    if (typeof rec.model === 'object' && rec.model !== null && !Array.isArray(rec.model)) {
+      const m = extractModelContextTokens(rec.model as Record<string, unknown>)
+      if (m !== undefined) return m
+    }
+    if (typeof rec.data === 'object' && rec.data !== null && !Array.isArray(rec.data)) {
+      return extractModelContextTokens(rec.data as Record<string, unknown>)
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function parseContextLimitFrom400(msg: string): number | undefined {
+  const patterns = [
+    /maximum context length is (\d+)/i,
+    /available context size \((\d+)(?:\s*tokens?)?\)/i,
+    /n_ctx[=:\s]+(\d+)/i,
+    /context (?:window|limit)(?: of| is)? (\d+)/i,
+  ]
+  for (const re of patterns) {
+    const m = re.exec(msg)
+    if (m?.[1]) {
+      const n = Number(m[1])
+      if (Number.isFinite(n) && n > 0) return Math.floor(n)
+    }
+  }
+  return undefined
 }
 
 export function parseModelsList(text: string): { ids: string[]; contexts: Map<string, number> } {
@@ -440,13 +515,24 @@ export function extractModelContextTokens(rec: Record<string, unknown>): number 
   const meta = typeof rec.meta === 'object' && rec.meta !== null && !Array.isArray(rec.meta)
     ? (rec.meta as Record<string, unknown>)
     : undefined
-  const candidates = [
-    rec.context_length,
-    rec.max_model_len,
-    rec.context_window,
-    rec.n_ctx_train,
-    meta?.n_ctx_train,
-  ]
+  const activeFieldNames = [
+    'slot_context_length',
+    'n_ctx_slot',
+    'n_ctx',
+    'effective_context_length',
+    'context_length',
+    'max_model_len',
+    'context_window',
+    'max_context_length',
+    'max_input_tokens',
+    'max_position_embeddings',
+  ] as const
+  const candidates: unknown[] = []
+  for (const field of activeFieldNames) candidates.push(rec[field])
+  if (meta) {
+    for (const field of activeFieldNames) candidates.push(meta[field])
+  }
+  candidates.push(meta?.n_ctx_train, rec.n_ctx_train)
   for (const c of candidates) {
     if (typeof c === 'number' && Number.isFinite(c) && c > 0) return Math.floor(c)
   }
