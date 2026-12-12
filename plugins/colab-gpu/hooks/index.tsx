@@ -19,6 +19,7 @@ import {
   type GpuBusyMap,
   type GpuId,
   type HistoryEntry,
+  type LastDeployInfo,
   type PaneState,
   type PresetEntry,
   type ProgressInfo,
@@ -32,6 +33,7 @@ type $ = any
 
 type SnapshotPayload = {
   progress?: ProgressInfo | null
+  last_deploy?: LastDeployInfo | null
   active?: ActiveSession[]
   history?: HistoryEntry[]
   presets?: Record<string, Partial<PresetEntry>>
@@ -44,6 +46,7 @@ type SnapshotPayload = {
 
 type ProgressPayload = {
   progress?: ProgressInfo | null
+  last_deploy?: LastDeployInfo | null
   active?: ActiveSession[]
   logs?: Record<string, string[]>
   gpu_busy?: GpuBusyMap
@@ -108,6 +111,7 @@ async function pollProgress($: $): Promise<void> {
     if (r?.exitCode === 0) {
       const p = safeJsonParse<ProgressPayload>(r.stdout)
       if (p) {
+        const trackingDetached = S.deploying && S.deployWorkerPid !== null
         if (!deployCancelled) S.progress = p.progress ?? null
         if (Array.isArray(p.active)) {
           // Preserve revealed plaintext key for existing sessions
@@ -119,6 +123,32 @@ async function pollProgress($: $): Promise<void> {
         }
         if (p.gpu_busy && typeof p.gpu_busy === 'object') {
           S.gpuBusy = p.gpu_busy
+        }
+        if (trackingDetached && !p.progress) {
+          const workerPid = S.deployWorkerPid
+          S.deploying = false
+          S.deployStartedAt = 0
+          S.deployWorkerPid = null
+          S.progress = null
+          const ld = p.last_deploy
+          const prevTs = S.lastDeployTs
+          if (ld?.ts) S.lastDeployTs = ld.ts
+          if (!deployCancelled && ld && (!workerPid || !ld.worker_pid || ld.worker_pid === workerPid || ld.ts !== prevTs)) {
+            if (ld.status === 'ok') {
+              const gpuTag = ld.gpu ? ` on ${ld.gpu}` : ''
+              const sessName = ld.session ?? S.draft.recipe
+              S.note = `✓ VM & tunnel up (${sessName}${gpuTag}) — streaming model startup logs below…`
+              $.ui.toast(`colab-gpu: GPU assigned (${sessName}${gpuTag}) -> ${ld.url ?? `http://127.0.0.1:${S.draft.port}/v1`}`)
+              S.tab = 'active'
+              void refreshAll($)
+            } else if (ld.status === 'error') {
+              const msg = ld.error || 'deploy failed'
+              S.note = `✗ ${msg}`
+              $.ui.toast(`colab-gpu: deploy failed — ${msg}`)
+            } else if (ld.status === 'cancelled') {
+              S.note = '✓ cancelled deploy'
+            }
+          }
         }
       }
     }
@@ -149,6 +179,12 @@ async function refreshAll($: $): Promise<void> {
       return
     }
     S.progress = snap.progress ?? null
+    if (snap.last_deploy?.ts && !S.lastDeployTs) S.lastDeployTs = snap.last_deploy.ts
+    if (snap.progress?.active && snap.progress.pid && !S.deploying && !deployCancelled) {
+      S.deploying = true
+      S.deployWorkerPid = snap.progress.pid
+      if (!S.deployStartedAt) S.deployStartedAt = Date.now()
+    }
     if (Array.isArray(snap.active)) S.active = snap.active
     if (Array.isArray(snap.history)) S.history = snap.history
     if (snap.presets && typeof snap.presets === 'object') {
@@ -200,10 +236,12 @@ async function togglePane($: $, initialTab?: Tab): Promise<void> {
 }
 
 async function doDeploy($: $): Promise<void> {
+  if (S.deploying) return
   deployCancelled = false
   const waitGpu = S.draft.waitGpu
   S.busy = true
   S.deploying = true
+  S.deployWorkerPid = null
   S.deployStartedAt = Date.now()
   const firstCand = recipeAutoGpus(S.recipes, S.draft.recipe)[0] ?? 'G4'
   const initStage = waitGpu
@@ -217,10 +255,39 @@ async function doDeploy($: $): Promise<void> {
     : `deploying ${S.draft.model} on ${S.draft.gpu}…`
   syncPoll($)
   void redraw($)
+  const argv = ['python3', ...buildDeployArgv(cliScript($), S.draft)]
+  if (waitGpu) {
+    try {
+      const r = await $.process.run(argv, { timeoutMs: 15_000 })
+      if (deployCancelled) return
+      if (r.exitCode !== 0) {
+        S.note = `✗ ${cliError(r, 'deploy failed')}`
+        S.deploying = false
+        S.deployStartedAt = 0
+        S.deployWorkerPid = null
+        S.progress = null
+      } else {
+        const d = safeJsonParse<{ detached?: boolean; pid?: number; session?: string; gpu?: string; url?: string }>(r.stdout)
+        S.deployWorkerPid = typeof d?.pid === 'number' ? d.pid : 0
+        S.progress = { active: true, pid: d?.pid, step: 1, total: 4, stage: initStage }
+        S.note = `waiting in background for free GPU (${d?.gpu ?? S.draft.gpu}) — press [c] anytime to cancel`
+      }
+    } catch (err) {
+      if (deployCancelled) return
+      S.note = `✗ ${reason(err)}`
+      S.deploying = false
+      S.deployStartedAt = 0
+      S.deployWorkerPid = null
+      S.progress = null
+    } finally {
+      S.busy = false
+      syncPoll($)
+      void redraw($)
+    }
+    return
+  }
   try {
-    const argv = ['python3', ...buildDeployArgv(cliScript($), S.draft)]
-    const timeoutMs = waitGpu ? 600_000 : 120_000
-    const r = await $.process.run(argv, { timeoutMs })
+    const r = await $.process.run(argv, { timeoutMs: 180_000 })
     if (deployCancelled) return
     if (r.exitCode !== 0) {
       S.note = `✗ ${cliError(r, 'deploy failed')}`
@@ -229,17 +296,16 @@ async function doDeploy($: $): Promise<void> {
       const gpuTag = d?.gpu ? ` on ${d.gpu}` : ''
       const sessName = d?.session ?? S.draft.recipe
       S.note = `✓ VM & tunnel up (${sessName}${gpuTag}) — streaming model startup logs below…`
-      if (waitGpu) {
-        $.ui.toast(`colab-gpu: GPU assigned (${sessName}${gpuTag}) -> ${d?.url ?? `http://127.0.0.1:${S.draft.port}/v1`}`)
-      }
       S.tab = 'active'
     }
   } catch (err) {
     if (deployCancelled) return
     S.note = `✗ ${reason(err)}`
+    void runCli($, ['cancel', '--json'], 10_000).catch(() => undefined)
   } finally {
     S.deploying = false
     S.deployStartedAt = 0
+    S.deployWorkerPid = null
     S.progress = null
     S.busy = false
   }
@@ -252,6 +318,7 @@ async function doCancelDeploy($: $): Promise<void> {
   deployCancelled = true
   S.deploying = false
   S.deployStartedAt = 0
+  S.deployWorkerPid = null
   S.progress = null
   S.busy = false
   stopPoll()
@@ -265,6 +332,7 @@ async function doCancelDeploy($: $): Promise<void> {
   } finally {
     S.deploying = false
     S.deployStartedAt = 0
+    S.deployWorkerPid = null
     S.progress = null
     S.busy = false
     stopPoll()

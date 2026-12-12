@@ -64,6 +64,7 @@ test('state helpers: recipe selection, AUTO failover preservation, argv builder,
 
   const waitArgv = buildDeployArgv('/p/bin/colab-gpu', { ...s.draft, waitGpu: true })
   expect(waitArgv).toContain('--wait-gpu')
+  expect(waitArgv).toContain('--detach')
 
   expect(maskSecret('')).toBe('(unset)')
   expect(maskSecret('sk-colab-1234567890abcdef')).toBe('sk-colab-...cdef')
@@ -76,11 +77,14 @@ test('state helpers: recipe selection, AUTO failover preservation, argv builder,
 
 function stubCli(on: On, opts?: { holdUp?: boolean }) {
   mock.store(on)
+  const clock = mock.clock(on)
   const calls: string[][] = []
   const timeouts: number[] = []
   const opened: string[] = []
   const toasts: string[] = []
   let deployed = false
+  let detachedProgress: Record<string, unknown> | null = null
+  let lastDeploy: Record<string, unknown> | null = null
   let releaseUp: ((v: { value: { exitCode: number; stdout: string; stderr: string; isStdoutTruncated: boolean; isStderrTruncated: boolean } }) => void) | null = null
   const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
 
@@ -101,7 +105,6 @@ function stubCli(on: On, opts?: { holdUp?: boolean }) {
     toasts.push(String((ev as { text?: string }).text ?? ''))
     return { value: undefined }
   })
-  on('clock.every', () => ({ value: { cancel() {} } }))
 
   on('process.run', (_$, ev) => {
     const argv = ev.argv as string[]
@@ -122,19 +125,22 @@ function stubCli(on: On, opts?: { holdUp?: boolean }) {
     }] : []
     if (sub === 'snapshot') {
       return ok(JSON.stringify({
+        progress: detachedProgress,
+        last_deploy: lastDeploy,
         active: activeNow,
         history: [{ id: 1, ts: '2026-12-10T23:00:00Z', session: 'qwen4-fp8-g4', recipe: 'qwen4-fp8', model: 'Qwen/Qwen4-35B-A3B-FP8', gpu: 'G4', local_port: 8000, status: 'ready' }],
         presets: {},
         doctor: { ok: true, checks: [{ name: 'google-colab-cli', status: 'PASS', detail: '0.8.1' }] },
         recipes: FALLBACK_RECIPES,
-        config: { default_gpu: 'G4', default_recipe: 'qwen4-fp8', default_port: 8000, api_key_mode: 'fixed', api_key: 'sk-colab-...beef', hf_token: '(unset)', drive_cache: false, mutualist_endpoints_file: '', notify_webhook: 'https://ntfy.sh/test-topic', wait_interval_s: 60, wait_max_min: 30 },
+        config: { default_gpu: 'G4', default_recipe: 'qwen4-fp8', default_port: 8000, api_key_mode: 'fixed', api_key: 'sk-colab-...beef', hf_token: '(unset)', drive_cache: false, mutualist_endpoints_file: '', notify_webhook: 'https://ntfy.sh/...opic', wait_interval_s: 60, wait_max_min: 30 },
         mutualist_path: '/tmp/mutualist-endpoints.json',
         gpu_busy: { G4: { ts: '2026-12-11T23:45:00Z', epoch: Math.floor(Date.now() / 1000), reason: '503' } },
       }))
     }
     if (sub === 'progress') {
       return ok(JSON.stringify({
-        progress: null,
+        progress: detachedProgress,
+        last_deploy: lastDeploy,
         active: activeNow,
         logs: deployed ? { 'qwen4-fp8-g4': ['[stage] GPU check: RTX PRO 6000', 'Fetching 12 files: 50%'] } : {},
         gpu_busy: { G4: { ts: '2026-12-11T23:45:00Z', epoch: Math.floor(Date.now() / 1000), reason: '503' } },
@@ -144,6 +150,21 @@ function stubCli(on: On, opts?: { holdUp?: boolean }) {
       return ok(JSON.stringify({ active: activeNow, count: activeNow.length }))
     }
     if (sub === 'up') {
+      if (argv.includes('--detach')) {
+        detachedProgress = {
+          active: true,
+          state: 'running',
+          pid: 7777,
+          step: 1,
+          total: 4,
+          round: 2,
+          stage: 'All GPUs busy (round 2) — retrying in 58s (27m left)…',
+          session: 'qwen4-fp8-g4',
+          gpu: 'AUTO',
+          model: 'Qwen/Qwen4-35B-A3B-FP8',
+        }
+        return ok(JSON.stringify({ detached: true, pid: 7777, session: 'qwen4-fp8-g4', gpu: 'AUTO', model: 'Qwen/Qwen4-35B-A3B-FP8', url: 'http://127.0.0.1:8000/v1', wait_gpu: true }))
+      }
       if (opts?.holdUp) {
         return new Promise(resolve => {
           releaseUp = resolve
@@ -153,11 +174,12 @@ function stubCli(on: On, opts?: { holdUp?: boolean }) {
       return ok(JSON.stringify({ session: 'qwen4-fp8-g4', url: 'http://127.0.0.1:8000/v1' }))
     }
     if (sub === 'cancel') {
+      detachedProgress = null
       if (releaseUp) {
         releaseUp({ value: { exitCode: 1, stdout: JSON.stringify({ error: 'Deploy cancelled.' }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
         releaseUp = null
       }
-      return ok(JSON.stringify({ cancelled: true, pid: 4242, killed: true, session: 'qwen4-fp8-g4', session_stopped: true, warnings: [] }))
+      return ok(JSON.stringify({ cancelled: true, pid: 4242, killed: true, session: 'qwen4-fp8-g4', session_stopped: false, warnings: [] }))
     }
     if (sub === 'down') {
       deployed = false
@@ -204,7 +226,40 @@ function stubCli(on: On, opts?: { holdUp?: boolean }) {
     return ok('')
   })
 
-  return { calls, timeouts, opened, toasts }
+  return {
+    clock,
+    calls,
+    timeouts,
+    opened,
+    toasts,
+    finishDetached(status: 'ok' | 'error' = 'ok') {
+      detachedProgress = null
+      if (status === 'ok') {
+        deployed = true
+        lastDeploy = {
+          status: 'ok',
+          session: 'qwen4-fp8-g4',
+          gpu: 'G4',
+          model: 'Qwen/Qwen4-35B-A3B-FP8',
+          url: 'http://127.0.0.1:8000/v1',
+          error: '',
+          ts: '2026-12-12T07:05:00Z',
+          worker_pid: 7777,
+        }
+      } else {
+        lastDeploy = {
+          status: 'error',
+          session: 'qwen4-fp8-g4',
+          gpu: 'G4',
+          model: 'Qwen/Qwen4-35B-A3B-FP8',
+          url: '',
+          error: 'Timed out waiting for a free GPU',
+          ts: '2026-12-12T07:05:01Z',
+          worker_pid: 7777,
+        }
+      }
+    },
+  }
 }
 
 test('pane lifecycle: /colab-gpu opens pane, deploys Qwen4 on G4, reveals key, stops cleanly', async ($, on) => {
@@ -243,12 +298,13 @@ test('pane lifecycle: /colab-gpu opens pane, deploys Qwen4 on G4, reveals key, s
   txt = await allText(ui)
   expect(txt).toContain('Deploy qwen4-fp8 on AUTO')
 
-  // Press Deploy button -> calls bin/colab-gpu up --gpu AUTO and switches to Active tab
+  // Press Deploy button -> calls bin/colab-gpu up --gpu AUTO (with timeoutMs >= 180_000) and switches to Active tab
   await ui.press({ key: 'cg-deploy' })
   await new Promise(r => setTimeout(r, 20))
-  const upCall = rec.calls.find(argv => argv.includes('up'))
-  expect(upCall).toBeDefined()
-  expect(upCall).toContain('AUTO')
+  const upIdx = rec.calls.findIndex(argv => argv.includes('up'))
+  expect(upIdx).toBeGreaterThanOrEqual(0)
+  expect(rec.calls[upIdx]).toContain('AUTO')
+  expect(rec.timeouts[upIdx]!).toBeGreaterThanOrEqual(180_000)
   txt = await allText(ui)
   expect(txt).toContain('http://127.0.0.1:8000/v1')
   expect(txt).toContain('Qwen/Qwen4-35B-A3B-FP8')
@@ -311,6 +367,13 @@ test('cancelDeploy: pressing [c] Cancel deploy during deploying calls cancel --j
   const ggufBtn = await ui.find({ key: 'rec-qwen4-gguf' })
   expect(ggufBtn.text).not.toContain('[c]')
 
+  // Double-deploy guard: pressing cg-deploy again while in-flight must NOT trigger a second `up` call
+  const deployBtn = await ui.find({ key: 'cg-deploy' })
+  expect(deployBtn.text).toContain('Deploying')
+  await ui.press({ key: 'cg-deploy' })
+  await new Promise(r => setTimeout(r, 15))
+  expect(rec.calls.filter(argv => argv.includes('up'))).toHaveLength(1)
+
   // Cancel deploy -> invokes `cancel --json`, clears progress banner, shows confirmation note
   await ui.press({ key: 'cg-cancel-deploy' })
   await new Promise(r => setTimeout(r, 30))
@@ -324,7 +387,7 @@ test('cancelDeploy: pressing [c] Cancel deploy during deploying calls cancel --j
   expect(txt).not.toContain('[c] Cancel deploy')
 })
 
-test('wait-gpu toggle: [w] adds --wait-gpu, extends timeout, deploys, triggers toast, and [b] tests notifications', async ($, on) => {
+test('wait-gpu detached deploy: [w] spawns --wait-gpu --detach, polls last_deploy, fires toast, and [b] tests notifications', async ($, on) => {
   const rec = stubCli(on)
   await startSession($)
 
@@ -341,14 +404,35 @@ test('wait-gpu toggle: [w] adds --wait-gpu, extends timeout, deploys, triggers t
   txt = await allText(ui)
   expect(txt).toContain('[w] wait-gpu:ON')
 
-  // Deploy with wait-gpu enabled -> passes --wait-gpu, extends timeout, triggers $.ui.toast
+  // Deploy with wait-gpu enabled -> spawns detached worker (--wait-gpu --detach) with short spawn timeout
   await ui.press({ key: 'cg-deploy' })
   await new Promise(r => setTimeout(r, 25))
   const upIdx = rec.calls.findIndex(argv => argv.includes('up'))
   expect(upIdx).toBeGreaterThanOrEqual(0)
   expect(rec.calls[upIdx]).toContain('--wait-gpu')
-  expect(rec.timeouts[upIdx]!).toBeGreaterThanOrEqual(600_000)
+  expect(rec.calls[upIdx]).toContain('--detach')
+  expect(rec.timeouts[upIdx]!).toBeLessThanOrEqual(30_000)
+
+  // While waiting in background, progress banner shows [c] Cancel deploy and double-deploy is blocked
+  txt = await allText(ui)
+  expect(txt).toContain('[c] Cancel deploy')
+  await ui.press({ key: 'cg-deploy' })
+  expect(rec.calls.filter(argv => argv.includes('up'))).toHaveLength(1)
+
+  // First poll tick shows live round 2 retry countdown from progress.json
+  await rec.clock.advance(6_000)
+  await new Promise(r => setTimeout(r, 25))
+  txt = await allText(ui)
+  expect(txt).toContain('round 2')
+
+  // Worker completes -> next poll observes last_deploy=ok, fires $.ui.toast, switches to Active tab
+  rec.finishDetached('ok')
+  await rec.clock.advance(6_000)
+  await new Promise(r => setTimeout(r, 30))
   expect(rec.toasts.some(t => t.includes('GPU assigned'))).toBe(true)
+  txt = await allText(ui)
+  expect(txt).toContain('http://127.0.0.1:8000/v1')
+  expect(txt).not.toContain('[c] Cancel deploy')
 
   // Toggle wait-gpu back OFF so module-level state is clean
   await ui.press({ key: 'tab-deploy' })

@@ -68,6 +68,11 @@ case "${1:-}" in
       sleep 60
       exit 0
     fi
+    if [ -n "${STUB_SLOW_SSH:-}" ]; then
+      sleep 30 &
+      wait $!
+      exit 0
+    fi
     cat >/dev/null
     echo "STARTED_PID=99999"
     ;;
@@ -255,12 +260,25 @@ cancel_active=$(run_cli cancel --json)
 [ "$(jq -r '.cancelled' <<<"$cancel_active")" = "true" ] || fail "cancel when active should return cancelled=true: $cancel_active"
 [ "$(jq -r '.killed' <<<"$cancel_active")" = "true" ] || fail "cancel should report killed=true: $cancel_active"
 [ "$(jq -r '.session' <<<"$cancel_active")" = "qwen4-fp8-g4" ] || fail "cancel should report session: $cancel_active"
-[ "$(jq -r '.session_stopped' <<<"$cancel_active")" = "true" ] || fail "cancel should stop session via colab stop: $cancel_active"
+[ "$(jq -r '.session_stopped' <<<"$cancel_active")" = "false" ] || fail "cancel before colab new succeeds must NOT stop unrelated session: $cancel_active"
 [ ! -e "$STATE/progress.json" ] || fail "progress.json should be cleared after cancel"
 wait "$SLOW_PID" 2>/dev/null || true
 if kill -0 "$prog_pid" 2>/dev/null; then
     fail "deploy process $prog_pid is still alive after cancel"
 fi
+
+# Cancel AFTER colab new succeeds (provisioned=true during slow ssh bootstrap) DOES stop session
+STUB_SLOW_SSH=1 run_cli up --recipe qwen4-fp8 --gpu G4 --port 18095 --no-wait --json > "$tmp/slow-ssh.out" 2>&1 &
+SLOW_SSH_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if [ -f "$STATE/progress.json" ] && grep -q '"provisioned": true' "$STATE/progress.json"; then break; fi
+    sleep 0.1
+done
+[ -f "$STATE/progress.json" ] && grep -q '"provisioned": true' "$STATE/progress.json" || fail "progress.json should set provisioned=true after colab new: $(cat "$STATE/progress.json" 2>/dev/null || true)"
+cancel_prov=$(run_cli cancel --json)
+[ "$(jq -r '.cancelled' <<<"$cancel_prov")" = "true" ] || fail "cancel after provisioned should return cancelled=true: $cancel_prov"
+[ "$(jq -r '.session_stopped' <<<"$cancel_prov")" = "true" ] || fail "cancel after provisioned should stop session via colab stop: $cancel_prov"
+wait "$SLOW_SSH_PID" 2>/dev/null || true
 
 # 10e. run_cmd timeout kills the ENTIRE process group (no orphaned child processes)
 PYTHONDONTWRITEBYTECODE=1 python3 - "$cli" "$tmp/orphan.pid" <<'PY'
@@ -280,10 +298,38 @@ time.sleep(0.1)
 assert not mod.pid_alive(child_pid), f"orphaned child pid {child_pid} survived run_cmd timeout"
 PY
 
-# 10f. config validation for notify_webhook, wait_interval_s, wait_max_min + `wait` alias dry-run
-if run_cli config set notify_webhook=ftp://bad.example.com >/dev/null 2>&1; then
-    fail "config set notify_webhook should reject non-http(s) URL"
+# 10f. config validation + masking for notify_webhook, wait_interval_s, wait_max_min + `wait` alias dry-run
+for bad_wh in "ftp://bad.example.com" "https://" "http://169.254.169.254/latest" "https://example.com/a b"; do
+    if run_cli config set "notify_webhook=$bad_wh" >/dev/null 2>&1; then
+        fail "config set notify_webhook should reject invalid/blocked URL: $bad_wh"
+    fi
+done
+
+SECRET_WH="https://discord.com/api/webhooks/123456789/SuperSecretWebhookToken9999"
+set_wh_out=$(run_cli config set "notify_webhook=$SECRET_WH")
+if grep -q "SuperSecretWebhookToken" <<<"$set_wh_out"; then
+    fail "config set notify_webhook leaked raw secret token: $set_wh_out"
 fi
+list_wh_out=$(run_cli config list)
+if grep -q "SuperSecretWebhookToken" <<<"$list_wh_out"; then
+    fail "config list leaked raw webhook token: $list_wh_out"
+fi
+list_wh_json=$(run_cli config list --json)
+if grep -q "SuperSecretWebhookToken" <<<"$list_wh_json"; then
+    fail "config list --json leaked raw webhook token: $list_wh_json"
+fi
+[ "$(jq -r '.notify_webhook' <<<"$list_wh_json")" = "https://discord.com/...9999" ] || fail "expected masked webhook https://discord.com/...9999, got: $(jq -r '.notify_webhook' <<<"$list_wh_json")"
+if grep -q "SuperSecretWebhookToken" <<<"$(run_cli config get notify_webhook)"; then
+    fail "config get notify_webhook leaked raw webhook token"
+fi
+[ "$(run_cli config get notify_webhook --reveal)" = "$SECRET_WH" ] || fail "config get notify_webhook --reveal should return full URL"
+snap_wh=$(run_cli snapshot --json)
+if grep -q "SuperSecretWebhookToken" <<<"$snap_wh"; then
+    fail "snapshot --json leaked raw webhook token"
+fi
+run_cli config set "notify_webhook=" >/dev/null
+[ "$(run_cli config list --json | jq -r '.notify_webhook')" = "" ] || fail "empty notify_webhook should remain empty string"
+
 run_cli config set wait_interval_s=5 >/dev/null
 [ "$(run_cli config get wait_interval_s)" = "10" ] || fail "wait_interval_s should clamp min to 10"
 run_cli config set wait_interval_s=9999 >/dev/null
@@ -295,6 +341,11 @@ run_cli config set wait_max_min=30 >/dev/null
 
 wait_dry=$(run_cli wait --recipe qwen4-fp8 --gpu G4 --dry-run --json)
 [ "$(jq -r '.wait_gpu' <<<"$wait_dry")" = "true" ] || fail "wait alias should set wait_gpu=true: $wait_dry"
+
+# notify-test --json works cleanly when webhook is unset
+nt_unset=$(run_cli notify-test --json)
+[ "$(jq -r '.ok' <<<"$nt_unset")" = "true" ] || fail "notify-test --json failed: $nt_unset"
+[ "$(jq -r '.webhook_configured' <<<"$nt_unset")" = "false" ] || fail "notify-test should report webhook_configured=false: $nt_unset"
 
 # 10g. --wait-gpu retries 503 twice, succeeds on 3rd attempt, fires local HTTP webhook with NO api_key/hf_token
 HOOK_OUT="$tmp/webhook.json"
@@ -377,13 +428,97 @@ t_cancel_end=$(date +%s)
 [ ! -e "$STATE/progress.json" ] || fail "progress.json should be cleared after cancel mid-wait"
 [ $((t_cancel_end - t_cancel_start)) -le 3 ] || fail "cancel mid-wait took too long ($((t_cancel_end - t_cancel_start))s)"
 
-# 11. offline web panel: SSH hint, GET /api/state, and CSRF rejection on POST without token
+# 10j. Python unit checks: ntfy.sh formatting, redirect blocking, stale progress.json auto-prune, and wait_max_min timeout exhaustion
+PYTHONDONTWRITEBYTECODE=1 \
+COLAB_GPU_CONFIG_DIR="$CFG" \
+COLAB_GPU_STATE_DIR="$STATE" \
+COLAB_GPU_COLAB_BIN="$STUB/colab" \
+COLAB_GPU_SSH_BIN="$STUB/ssh" \
+STUB_LOG="$tmp/stub.log" \
+STUB_BUSY_GPUS="G4" \
+python3 - "$cli" <<'PY'
+import importlib.machinery, importlib.util, json, os, pathlib, subprocess, sys, urllib.request
+
+cli_path = sys.argv[1]
+loader = importlib.machinery.SourceFileLoader("colab_gpu_mod2", cli_path)
+spec = importlib.util.spec_from_loader("colab_gpu_mod2", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+# (a) ntfy.sh request formatting (plain text + Title + Tags, no network call)
+captured = {}
+class DummyResp:
+    status = 200
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+class DummyOpener:
+    def open(self, req, timeout=5):
+        captured["url"] = req.full_url
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        captured["body"] = req.data.decode("utf-8")
+        return DummyResp()
+
+orig_build = urllib.request.build_opener
+urllib.request.build_opener = lambda *a, **kw: DummyOpener()
+try:
+    res = mod.send_notification("GPU Ready", "Session qwen4 on G4", {"notify_webhook": "https://ntfy.sh/my-secret-topic"})
+    assert res["webhook"] is True, res
+    assert captured["headers"].get("title") == "GPU Ready", captured
+    assert captured["headers"].get("tags") == "rocket", captured
+    assert "text/plain" in captured["headers"].get("content-type", ""), captured
+    assert captured["body"] == "Session qwen4 on G4", captured
+finally:
+    urllib.request.build_opener = orig_build
+
+# (b) classify_capacity_error: rc=124 takes precedence, word-boundary 400 check
+assert mod.classify_capacity_error(124, "port 4000 timed out") == "timeout"
+assert mod.classify_capacity_error(1, "HTTP 400 Bad Request") is None
+assert mod.classify_capacity_error(1, "port 4000 returned 503") == "503"
+
+# (c) stale progress.json auto-prune (dead PID and non-colab-gpu PID)
+mod.atomic_write_json(mod.progress_path(), {"active": True, "pid": 9999999, "step": 1, "total": 4, "stage": "stale"}, mode=0o600)
+assert mod.read_progress() is None, "dead PID progress.json should be auto-pruned"
+assert not mod.progress_path().exists(), "stale progress.json file should be unlinked"
+
+sleeper = subprocess.Popen(["sleep", "5"])
+try:
+    mod.atomic_write_json(mod.progress_path(), {"active": True, "pid": sleeper.pid, "step": 1, "total": 4, "stage": "wrong-proc"}, mode=0o600)
+    assert mod.read_progress() is None, "non-colab-gpu PID progress.json should be auto-pruned"
+    assert not mod.progress_path().exists()
+finally:
+    sleeper.terminate()
+    sleeper.wait()
+
+# (d) wait_max_min timeout exhaustion raises cleanly, clears progress.json, and writes last-deploy error
+orig_mono = mod.time.monotonic
+clock = {"t": 1000.0}
+def fake_mono():
+    clock["t"] += 40.0
+    return clock["t"]
+mod.time.monotonic = fake_mono
+try:
+    try:
+        mod.deploy_up(recipe_name="qwen4-fp8", gpu="G4", local_port=18099, wait_ready=False, wait_gpu=True, wait_interval_s=0.1, wait_max_min=1)
+        raise AssertionError("expected wait_max_min timeout error")
+    except RuntimeError as e:
+        assert "Timed out waiting for a free GPU" in str(e), str(e)
+    assert not mod.progress_path().exists(), "progress.json must be cleared on wait timeout"
+    ld = mod.read_last_deploy()
+    assert ld and ld.get("status") == "error" and "Timed out" in ld.get("error", ""), ld
+finally:
+    mod.time.monotonic = orig_mono
+PY
+
+# 11. offline web panel: SSH hint, GET /api/state (masked webhook), CSRF rejection, and detached POST /api/up + POST /api/cancel
+run_cli config set "notify_webhook=https://discord.com/api/webhooks/111/WebSecretToken7777" >/dev/null
 WEB_OUT="$tmp/web.out"
 SSH_CONNECTION="1.2.3.4 1234 5.6.7.8 22" \
 COLAB_GPU_CONFIG_DIR="$CFG" \
 COLAB_GPU_STATE_DIR="$STATE" \
 COLAB_GPU_COLAB_BIN="$STUB/colab" \
 COLAB_GPU_SSH_BIN="$STUB/ssh" \
+STUB_LOG="$tmp/stub.log" \
+STUB_BUSY_GPUS="G4" \
 "$web" --no-open --tab active > "$WEB_OUT" 2>&1 &
 WEB_PID=$!
 trap 'kill "$WEB_PID" 2>/dev/null || true; rm -rf "$tmp"' EXIT
@@ -399,11 +534,18 @@ WEB_BASE="${WEB_BASE%/}"
 
 state_resp=$(curl -fsS "$WEB_BASE/api/state")
 [ "$(jq -r '.recipes[0].name' <<<"$state_resp")" = "qwen4-fp8" ] || fail "web /api/state missing recipes"
-jq -e 'has("gpu_busy")' <<<"$state_resp" >/dev/null || fail "web /api/state missing gpu_busy"
+jq -e 'has("gpu_busy") and has("last_deploy")' <<<"$state_resp" >/dev/null || fail "web /api/state missing gpu_busy or last_deploy"
+if grep -q "WebSecretToken" <<<"$state_resp"; then
+    fail "web /api/state leaked raw notify_webhook secret!"
+fi
+[ "$(jq -r '.config.notify_webhook' <<<"$state_resp")" = "https://discord.com/...7777" ] || fail "web /api/state expected masked webhook: $(jq -r '.config.notify_webhook' <<<"$state_resp")"
+run_cli config set "notify_webhook=" >/dev/null
+
 html_resp=$(curl -fsS "$WEB_BASE/")
 grep -q "AUTO — first free (recommended order)" <<<"$html_resp" || fail "web HTML missing AUTO option"
 grep -q "d-waitgpu" <<<"$html_resp" || fail "web HTML missing Wait until GPU free checkbox"
 grep -q "c-webhook" <<<"$html_resp" || fail "web HTML missing Notification Webhook URL field"
+grep -q "c-clear-webhook" <<<"$html_resp" || fail "web HTML missing Clear webhook checkbox"
 grep -q "c-wait-interval" <<<"$html_resp" || fail "web HTML missing Wait interval field"
 grep -q "c-wait-max" <<<"$html_resp" || fail "web HTML missing Max wait field"
 grep -q "btn-cancel-deploy" <<<"$html_resp" || fail "web HTML missing Cancel Deploy button"
@@ -411,6 +553,35 @@ grep -q "btn-cancel-deploy" <<<"$html_resp" || fail "web HTML missing Cancel Dep
 # POST without CSRF token must return 403
 http_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$WEB_BASE/api/rotate-key")
 [ "$http_code" = "403" ] || fail "web POST without CSRF returned $http_code, expected 403"
+
+# Detached POST /api/up with wait_gpu=true returns immediately (202) with worker pid != WEB_PID, and POST /api/cancel stops worker without killing web server
+WEB_CSRF=$(sed -n 's/^const CSRF = "\([^"]*\)";$/\1/p' <<<"$html_resp" | head -1)
+[ -n "$WEB_CSRF" ] || fail "could not extract CSRF token from web HTML"
+up_web_out="$tmp/web-up.json"
+up_web_code=$(curl -s -o "$up_web_out" -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' \
+    -H "X-CSRF-Token: $WEB_CSRF" \
+    -d '{"recipe":"qwen4-fp8","gpu":"G4","local_port":18100,"wait_gpu":true,"wait_interval":10,"wait_max_min":1,"no_wait":true}' \
+    "$WEB_BASE/api/up")
+[ "$up_web_code" = "202" ] || fail "web POST /api/up expected 202, got $up_web_code: $(cat "$up_web_out")"
+[ "$(jq -r '.detached' "$up_web_out")" = "true" ] || fail "web POST /api/up expected detached=true: $(cat "$up_web_out")"
+worker_pid=$(jq -r '.pid' "$up_web_out")
+[ -n "$worker_pid" ] && [ "$worker_pid" != "$WEB_PID" ] || fail "detached worker pid ($worker_pid) must differ from WEB_PID ($WEB_PID)"
+
+# Wait briefly for progress.json to be visible, then POST /api/cancel
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -f "$STATE/progress.json" ]; then break; fi
+    sleep 0.1
+done
+cancel_web_resp=$(curl -fsS -X POST -H 'Content-Type: application/json' -H "X-CSRF-Token: $WEB_CSRF" -d '{}' "$WEB_BASE/api/cancel")
+[ "$(jq -r '.cancelled' <<<"$cancel_web_resp")" = "true" ] || fail "web POST /api/cancel failed: $cancel_web_resp"
+sleep 0.2
+kill -0 "$WEB_PID" 2>/dev/null || fail "web server died after POST /api/cancel!"
+if kill -0 "$worker_pid" 2>/dev/null; then
+    fail "detached worker pid $worker_pid survived POST /api/cancel!"
+fi
+# Verify web server still serves /api/state cleanly after cancel
+curl -fsS "$WEB_BASE/api/state" >/dev/null || fail "web server failed to serve /api/state after cancel"
 
 kill "$WEB_PID" 2>/dev/null || true
 wait "$WEB_PID" 2>/dev/null || true

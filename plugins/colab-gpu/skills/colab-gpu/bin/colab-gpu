@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import getpass
+import ipaddress
 import json
 import os
 import pathlib
@@ -118,6 +119,10 @@ def progress_path() -> pathlib.Path:
     return state_dir() / "progress.json"
 
 
+def last_deploy_path() -> pathlib.Path:
+    return state_dir() / "last-deploy.json"
+
+
 def gpu_busy_path() -> pathlib.Path:
     return state_dir() / "gpu-busy.json"
 
@@ -191,26 +196,77 @@ def auto_gpu_candidates(recipe: Dict[str, Any]) -> List[str]:
 
 
 def classify_capacity_error(returncode: int, raw_err: str) -> Optional[str]:
+    if returncode == 124:
+        return "timeout"
     raw = raw_err or ""
     low = raw.lower()
-    if "400" in raw or "bad request" in low or "invalid" in low or "401" in raw or "403" in raw or "unauthorized" in low:
+    if re.search(r"\b(?:400|401|403)\b", raw) or "bad request" in low or "invalid" in low or "unauthorized" in low:
         return None
-    if "503" in raw or "service unavailable" in low:
+    if re.search(r"\b503\b", raw) or "service unavailable" in low:
         return "503"
-    if returncode == 124 or "timed out" in low:
+    if "timed out" in low:
         return "timeout"
     if "no free" in low or "out of capacity" in low or "busy" in low or "cannot connect to gpu backend" in low:
         return "busy"
     return None
 
 
+_BLOCKED_WEBHOOK_HOSTS = {
+    "169.254.169.254",
+    "fd00:ec2::254",
+    "metadata.google.internal",
+    "metadata.goog",
+}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+
 def validate_webhook_url(url: str) -> str:
-    cleaned = (url or "").strip()
+    raw = url or ""
+    cleaned = raw.strip()
     if not cleaned:
         return ""
-    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+    if any(ord(c) < 32 or c.isspace() for c in cleaned):
+        raise ValueError("notify_webhook must not contain whitespace or control characters")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https"):
         raise ValueError("notify_webhook must start with http:// or https://")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("notify_webhook must include a valid hostname")
+    if host in _BLOCKED_WEBHOOK_HOSTS:
+        raise ValueError(f"notify_webhook host '{host}' is not allowed")
+    try:
+        ip = ipaddress.ip_address(host)
+        if getattr(ip, "ipv4_mapped", None) is not None:
+            ip = ip.ipv4_mapped
+        if str(ip) in _BLOCKED_WEBHOOK_HOSTS:
+            raise ValueError(f"notify_webhook host '{host}' is not allowed")
+    except ValueError as e:
+        if "is not allowed" in str(e):
+            raise
     return cleaned
+
+
+def mask_webhook(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        scheme = parsed.scheme or "https"
+        host = parsed.netloc or parsed.hostname or ""
+        if "@" in host:
+            host = host.rsplit("@", 1)[-1]
+        if not host:
+            return mask_secret(raw)
+        tail = raw[-4:] if len(raw) >= 4 else "****"
+        return f"{scheme}://{host}/...{tail}"
+    except Exception:
+        return mask_secret(raw)
 
 
 def clamp_wait_interval_cfg(val: Any) -> int:
@@ -253,9 +309,11 @@ def send_notification(
         if sys.platform == "darwin":
             osascript = shutil.which("osascript")
             if osascript:
-                esc_t = title.replace("\\", "\\\\").replace('"', '\\"')
-                esc_m = message.replace("\\", "\\\\").replace('"', '\\"')
-                subprocess.run(
+                clean_t = re.sub(r"[\r\n]+", " ", title)
+                clean_m = re.sub(r"[\r\n]+", " ", message)
+                esc_t = clean_t.replace("\\", "\\\\").replace('"', '\\"')
+                esc_m = clean_m.replace("\\", "\\\\").replace('"', '\\"')
+                r_desk = subprocess.run(
                     [osascript, "-e", f'display notification "{esc_m}" with title "{esc_t}"'],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
@@ -263,35 +321,36 @@ def send_notification(
                     timeout=3,
                     check=False,
                 )
-                desktop_sent = True
+                desktop_sent = (r_desk.returncode == 0)
         elif sys.platform.startswith("linux"):
             notify_send = shutil.which("notify-send")
             if notify_send and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-                subprocess.run(
-                    [notify_send, "--app-name=colab-gpu", title, message],
+                r_desk = subprocess.run(
+                    [notify_send, "--app-name=colab-gpu", "--", title, message],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=3,
                     check=False,
                 )
-                desktop_sent = True
+                desktop_sent = (r_desk.returncode == 0)
     except Exception:
         pass
 
     webhook_sent = False
     webhook_error = ""
     raw_url = str((cfg or {}).get("notify_webhook") or "").strip()
-    if raw_url.startswith("http://") or raw_url.startswith("https://"):
+    if raw_url:
         try:
-            parsed = urllib.parse.urlparse(raw_url)
+            safe_url = validate_webhook_url(raw_url)
+            parsed = urllib.parse.urlparse(safe_url)
             host = (parsed.hostname or "").lower()
             is_ntfy = host == "ntfy.sh" or host.endswith(".ntfy.sh")
             if is_ntfy:
                 body_bytes = message.encode("utf-8")
-                req = urllib.request.Request(raw_url, data=body_bytes, method="POST")
+                req = urllib.request.Request(safe_url, data=body_bytes, method="POST")
                 req.add_header("Content-Type", "text/plain; charset=utf-8")
-                req.add_header("Title", title)
+                req.add_header("Title", re.sub(r"[\r\n]+", " ", title))
                 req.add_header("Tags", "rocket")
             else:
                 full_text = f"{title}: {message}" if title else message
@@ -307,10 +366,11 @@ def send_notification(
                         if v is not None and v != "":
                             payload_obj[k] = v
                 body_bytes = json.dumps(payload_obj).encode("utf-8")
-                req = urllib.request.Request(raw_url, data=body_bytes, method="POST")
+                req = urllib.request.Request(safe_url, data=body_bytes, method="POST")
                 req.add_header("Content-Type", "application/json; charset=utf-8")
                 req.add_header("User-Agent", f"colab-gpu/{VERSION}")
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            opener = urllib.request.build_opener(_NoRedirectHandler)
+            with opener.open(req, timeout=5) as resp:
                 webhook_sent = 200 <= resp.status < 300
         except Exception as e:
             webhook_error = str(e)
@@ -335,10 +395,14 @@ def write_progress(
     tunnel_pid: Optional[int] = None,
     round_num: Optional[int] = None,
     next_retry_at: Optional[str] = None,
+    provisioned: bool = False,
+    pid: Optional[int] = None,
+    state: str = "running",
 ) -> None:
     payload: Dict[str, Any] = {
         "active": True,
-        "pid": os.getpid(),
+        "state": state,
+        "pid": int(pid) if pid else os.getpid(),
         "step": step,
         "total": total,
         "stage": stage,
@@ -346,6 +410,7 @@ def write_progress(
         "session": session,
         "gpu": gpu,
         "model": model,
+        "provisioned": bool(provisioned),
         "updated_at": now_iso(),
     }
     if tunnel_pid:
@@ -368,9 +433,74 @@ def clear_progress() -> None:
         pass
 
 
+def write_last_deploy(
+    status: str,
+    session: str = "",
+    gpu: str = "",
+    model: str = "",
+    url: str = "",
+    error: str = "",
+    worker_pid: Optional[int] = None,
+) -> None:
+    payload: Dict[str, Any] = {
+        "status": status,
+        "session": session,
+        "gpu": gpu,
+        "model": model,
+        "url": url,
+        "error": error,
+        "ts": now_iso(),
+        "worker_pid": int(worker_pid) if worker_pid else os.getpid(),
+    }
+    try:
+        atomic_write_json(last_deploy_path(), payload, mode=0o600)
+    except OSError:
+        pass
+
+
+def read_last_deploy() -> Optional[Dict[str, Any]]:
+    data = load_json_file(last_deploy_path(), None)
+    return data if isinstance(data, dict) and data.get("status") else None
+
+
+def is_colab_gpu_pid(pid: Optional[int]) -> bool:
+    if not pid or not pid_alive(pid):
+        return False
+    cmdline_path = pathlib.Path(f"/proc/{int(pid)}/cmdline")
+    if cmdline_path.exists():
+        try:
+            raw = cmdline_path.read_bytes().decode("utf-8", errors="replace")
+            args = [a for a in raw.split("\x00") if a]
+            return any(pathlib.Path(a).name == "colab-gpu" for a in args)
+        except OSError:
+            return False
+    try:
+        r = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "command="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if r.returncode != 0:
+            return False
+        cmd = (r.stdout or "").strip()
+        return bool(re.search(r"(?:^|[\s/])colab-gpu(?:\s|$)", cmd))
+    except Exception:
+        return False
+
+
 def read_progress() -> Optional[Dict[str, Any]]:
     data = load_json_file(progress_path(), None)
-    return data if isinstance(data, dict) and data.get("active") else None
+    if not isinstance(data, dict) or not data.get("active"):
+        return None
+    pid_raw = data.get("pid")
+    pid = int(pid_raw) if isinstance(pid_raw, int) or (isinstance(pid_raw, str) and pid_raw.isdigit()) else None
+    if not pid or not is_colab_gpu_pid(pid):
+        clear_progress()
+        return None
+    return data
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -476,7 +606,10 @@ def load_config() -> Dict[str, Any]:
     except ValueError:
         cfg["wait_max_min"] = 30
     raw_wh = str(cfg.get("notify_webhook") or "").strip()
-    cfg["notify_webhook"] = raw_wh if (raw_wh.startswith("http://") or raw_wh.startswith("https://")) else ""
+    try:
+        cfg["notify_webhook"] = validate_webhook_url(raw_wh)
+    except ValueError:
+        cfg["notify_webhook"] = ""
     if not cfg.get("api_key") and cfg["api_key_mode"] == "fixed":
         cfg["api_key"] = generate_api_key()
         try:
@@ -1519,23 +1652,23 @@ def deploy_up(
         # 2. Optional Google Drive mount
         if resolved_drive:
             step_i += 1
-            write_progress(step_i, total_steps, "Mounting Google Drive HF cache…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model)
+            write_progress(step_i, total_steps, "Mounting Google Drive HF cache…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model, provisioned=True)
             r_drv = run_cmd([colab_bin, "drivemount", "-s", resolved_session], check=False, timeout=60, env=colab_env(force_file_token=True))
             if r_drv.returncode != 0:
                 sys.stderr.write(f"warning: colab drivemount failed: {(r_drv.stderr or r_drv.stdout).strip()}\n")
 
         # 3. Bootstrap & start detached model installer/server remotely (returns immediately!)
         step_i += 1
-        write_progress(step_i, total_steps, f"Launching {recipe.get('backend', 'vllm')} bootstrap on VM…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model)
+        write_progress(step_i, total_steps, f"Launching {recipe.get('backend', 'vllm')} bootstrap on VM…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model, provisioned=True)
         r_boot = run_cmd([colab_bin, "ssh", "-s", resolved_session, "--", "bash", "-s"], input_text=remote_script, check=False, timeout=60, env=colab_env(force_file_token=True))
         if r_boot.returncode != 0:
             raise RuntimeError(f"Remote launch failed ({r_boot.returncode}): {strip_keyring_warnings(r_boot.stderr or r_boot.stdout)}")
 
         # 4. Establish local SSH tunnel
         step_i += 1
-        write_progress(step_i, total_steps, f"Opening private SSH tunnel on 127.0.0.1:{resolved_lport}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model)
+        write_progress(step_i, total_steps, f"Opening private SSH tunnel on 127.0.0.1:{resolved_lport}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model, provisioned=True)
         tunnel_pid = start_ssh_tunnel(colab_bin, ssh_bin, resolved_session, resolved_lport, resolved_rport)
-        write_progress(step_i, total_steps, f"Opening private SSH tunnel on 127.0.0.1:{resolved_lport}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model, tunnel_pid=tunnel_pid)
+        write_progress(step_i, total_steps, f"Opening private SSH tunnel on 127.0.0.1:{resolved_lport}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model, tunnel_pid=tunnel_pid, provisioned=True)
         time.sleep(0.5)
         if not child_alive(tunnel_pid):
             tlog = logs_dir() / f"{resolved_session}-tunnel.log"
@@ -1564,7 +1697,7 @@ def deploy_up(
                     meta=safe_meta,
                 )
                 notified_assigned = True
-            write_progress(total_steps, total_steps, f"Waiting for {resolved_model} to load & answer {health_path}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model, tunnel_pid=tunnel_pid)
+            write_progress(total_steps, total_steps, f"Waiting for {resolved_model} to load & answer {health_path}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model, tunnel_pid=tunnel_pid, provisioned=True)
             deadline = time.monotonic() + max(1, timeout_s)
             while time.monotonic() < deadline:
                 if _CANCEL_EVENT.is_set():
@@ -1593,7 +1726,28 @@ def deploy_up(
     except _DeployCancelled:
         if tunnel_pid:
             terminate_process_group(tunnel_pid, wait_s=0.3)
+        if provisioned and resolved_session and colab_bin:
+            try:
+                run_cmd([colab_bin, "stop", "-s", resolved_session], check=False, timeout=20, env=colab_env(force_file_token=True))
+            except Exception:
+                pass
+        write_last_deploy(
+            status="cancelled",
+            session=resolved_session,
+            gpu=str(resolved_gpu or resolved_tpu or ""),
+            model=resolved_served,
+            error="Deploy cancelled.",
+        )
         raise RuntimeError("Deploy cancelled.") from None
+    except Exception as exc:
+        write_last_deploy(
+            status="error",
+            session=resolved_session,
+            gpu=str(resolved_gpu or resolved_tpu or ""),
+            model=resolved_served,
+            error=str(exc),
+        )
+        raise
     finally:
         if prev_sigterm is not None:
             try:
@@ -1647,6 +1801,13 @@ def deploy_up(
     save_session_state(rec)
     synced = sync_mutualist(cfg)
     rec["mutualist_files"] = synced
+    write_last_deploy(
+        status="ok",
+        session=resolved_session,
+        gpu=str(resolved_gpu or resolved_tpu or ""),
+        model=resolved_served,
+        url=base_url,
+    )
     if not notified_ready and not notified_assigned and (wait_gpu or bool(cfg.get("notify_webhook"))):
         send_notification(
             title=f"colab-gpu: {safe_meta['gpu']} deployed",
@@ -1722,6 +1883,7 @@ def cancel_deploy() -> Dict[str, Any]:
     tunnel_pid_raw = data.get("tunnel_pid")
     tunnel_pid = int(tunnel_pid_raw) if isinstance(tunnel_pid_raw, int) or (isinstance(tunnel_pid_raw, str) and tunnel_pid_raw.isdigit()) else None
     session = str(data.get("session") or "").strip()
+    provisioned = bool(data.get("provisioned", False))
     warnings: List[str] = []
 
     killed = False
@@ -1731,14 +1893,29 @@ def cancel_deploy() -> Dict[str, Any]:
             terminate_process_group(cpgid, wait_s=0.3)
         killed = True
     elif pid and pid != os.getpid():
-        killed = terminate_process_group(pid, wait_s=0.5)
+        if is_colab_gpu_pid(pid):
+            killed = terminate_process_group(pid, wait_s=2.0)
+        elif pid_alive(pid):
+            warnings.append(f"refused to signal pid {pid}: not a colab-gpu process")
     if tunnel_pid and tunnel_pid != os.getpid():
         terminate_process_group(tunnel_pid, wait_s=0.3)
 
     clear_progress()
 
+    # Ensure last-deploy reflects cancellation if worker was killed before writing it
+    existing_ld = read_last_deploy()
+    if not existing_ld or (pid and existing_ld.get("worker_pid") != pid):
+        write_last_deploy(
+            status="cancelled",
+            session=session,
+            gpu=str(data.get("gpu") or ""),
+            model=str(data.get("model") or ""),
+            error="Deploy cancelled.",
+            worker_pid=pid or os.getpid(),
+        )
+
     session_stopped = False
-    if session and colab_bin:
+    if provisioned and session and colab_bin:
         r = run_cmd([colab_bin, "stop", "-s", session], check=False, timeout=20, env=colab_env(force_file_token=True))
         if r.returncode == 0:
             session_stopped = True
@@ -1880,6 +2057,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
             log_lines[row["session"]] = tail_remote_log(colab_bin, row["session"], lines=args.lines)
     payload = {
         "progress": read_progress(),
+        "last_deploy": read_last_deploy(),
         "active": st["active"],
         "logs": log_lines,
         "gpu_busy": read_gpu_busy(),
@@ -1904,8 +2082,10 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     masked_cfg = dict(cfg)
     masked_cfg["api_key"] = mask_secret(str(cfg.get("api_key", "")))
     masked_cfg["hf_token"] = mask_secret(str(cfg.get("hf_token", "")))
+    masked_cfg["notify_webhook"] = mask_webhook(str(cfg.get("notify_webhook", "")))
     payload = {
         "progress": read_progress(),
+        "last_deploy": read_last_deploy(),
         "active": collect_status(local_only=True)["active"],
         "history": list(reversed(read_history()[-20:])),
         "presets": load_presets(),
@@ -2138,6 +2318,119 @@ def cmd_logout(_args: argparse.Namespace) -> int:
     return 0
 
 
+def spawn_detached_deploy(args: argparse.Namespace, high_mem: Optional[bool], drive_cache: Optional[bool]) -> Dict[str, Any]:
+    # Validate inputs synchronously via dry_run before spawning the background worker
+    plan = deploy_up(
+        recipe_name=args.recipe,
+        gpu=args.gpu,
+        tpu=args.tpu,
+        model=args.model,
+        served_name=args.served_name,
+        session_name=args.session,
+        local_port=args.port,
+        remote_port=args.remote_port,
+        high_mem=high_mem,
+        drive_cache=drive_cache,
+        api_key_override=args.api_key,
+        extra_args=args.extra_arg or [],
+        custom_cmd=args.cmd or "",
+        wait_ready=not args.no_wait,
+        timeout_s=args.timeout,
+        wait_gpu=bool(getattr(args, "wait_gpu", False)),
+        wait_interval_s=getattr(args, "wait_interval", None),
+        wait_max_min=getattr(args, "wait_max_min", None),
+        dry_run=True,
+    )
+
+    child_argv: List[str] = [sys.executable, str(SCRIPT_PATH), "up", "--recipe", args.recipe]
+    if args.gpu:
+        child_argv += ["--gpu", args.gpu]
+    if args.tpu:
+        child_argv += ["--tpu", args.tpu]
+    if args.model:
+        child_argv += ["--model", args.model]
+    if args.served_name:
+        child_argv += ["--served-name", args.served_name]
+    if args.session:
+        child_argv += ["--session", args.session]
+    if args.port is not None:
+        child_argv += ["--port", str(args.port)]
+    if args.remote_port is not None:
+        child_argv += ["--remote-port", str(args.remote_port)]
+    if high_mem is True:
+        child_argv.append("--high-mem")
+    elif high_mem is False:
+        child_argv.append("--no-high-mem")
+    if drive_cache is True:
+        child_argv.append("--drive-cache")
+    elif drive_cache is False:
+        child_argv.append("--no-drive-cache")
+    if args.api_key is not None:
+        child_argv += ["--api-key", args.api_key]
+    for ea in (args.extra_arg or []):
+        child_argv += ["--extra-arg", ea]
+    if args.cmd:
+        child_argv += ["--cmd", args.cmd]
+    child_argv += ["--timeout", str(args.timeout)]
+    if args.no_wait:
+        child_argv.append("--no-wait")
+    if getattr(args, "wait_gpu", False):
+        child_argv.append("--wait-gpu")
+    if getattr(args, "wait_interval", None) is not None:
+        child_argv += ["--wait-interval", str(args.wait_interval)]
+    if getattr(args, "wait_max_min", None) is not None:
+        child_argv += ["--wait-max-min", str(args.wait_max_min)]
+
+    ensure_private_dir(logs_dir())
+    worker_log = logs_dir() / "deploy-worker.log"
+    fd = os.open(str(worker_log), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.chmod(worker_log, 0o600)
+    except OSError:
+        pass
+    child_env = dict(os.environ)
+    child_env["COLAB_GPU_DETACHED_WORKER"] = "1"
+    with os.fdopen(fd, "ab") as log_fh:
+        proc = subprocess.Popen(
+            child_argv,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            env=child_env,
+            start_new_session=True,
+        )
+
+    accel_label = str(plan.get("gpu") or plan.get("tpu") or "AUTO")
+    total_steps = 5 if plan.get("drive_cache") else 4
+    stage_msg = (
+        f"Provisioning {accel_label} (wait-gpu enabled)…"
+        if getattr(args, "wait_gpu", False)
+        else f"Provisioning {accel_label} VM on Google Colab…"
+    )
+    if proc.poll() is None and not progress_path().exists():
+        write_progress(
+            1,
+            total_steps,
+            stage_msg,
+            session=str(plan.get("session") or ""),
+            gpu=accel_label,
+            model=str(plan.get("model") or ""),
+            provisioned=False,
+            pid=proc.pid,
+            state="running",
+        )
+    return {
+        "detached": True,
+        "pid": proc.pid,
+        "session": plan["session"],
+        "gpu": plan.get("gpu") or plan.get("tpu"),
+        "model": plan["model"],
+        "url": plan["url"],
+        "wait_gpu": bool(getattr(args, "wait_gpu", False)),
+        "log_file": str(worker_log),
+    }
+
+
 def cmd_up(args: argparse.Namespace) -> int:
     high_mem: Optional[bool] = None
     if args.high_mem:
@@ -2150,6 +2443,14 @@ def cmd_up(args: argparse.Namespace) -> int:
         drive_cache = True
     elif args.no_drive_cache:
         drive_cache = False
+
+    if getattr(args, "detach", False) and not args.dry_run:
+        info = spawn_detached_deploy(args, high_mem, drive_cache)
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"Detached deploy started (pid={info['pid']}, session={info['session']}, gpu={info['gpu']}).")
+        return 0
 
     rec = deploy_up(
         recipe_name=args.recipe,
@@ -2172,14 +2473,18 @@ def cmd_up(args: argparse.Namespace) -> int:
         wait_max_min=getattr(args, "wait_max_min", None),
         dry_run=args.dry_run,
     )
+    is_detached_worker = os.environ.get("COLAB_GPU_DETACHED_WORKER") == "1"
     if args.json:
-        print(json.dumps(rec, indent=2))
+        out_rec = dict(rec)
+        if is_detached_worker and "api_key" in out_rec:
+            out_rec["api_key"] = mask_secret(str(out_rec["api_key"]))
+        print(json.dumps(out_rec, indent=2))
     elif args.dry_run:
         print(f"[dry-run] session={rec['session']} recipe={rec['recipe']} gpu={rec['gpu'] or rec['tpu']} model={rec['model']} url={rec['url']}")
         print("--- remote bootstrap script ---")
         print(rec["remote_script"])
     else:
-        print_connection_summary(rec, reveal=True)
+        print_connection_summary(rec, reveal=not is_detached_worker)
     return 0
 
 
@@ -2497,6 +2802,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         if not args.reveal:
             shown["api_key"] = mask_secret(str(shown.get("api_key", "")))
             shown["hf_token"] = mask_secret(str(shown.get("hf_token", "")))
+            shown["notify_webhook"] = mask_webhook(str(shown.get("notify_webhook", "")))
         if args.json:
             print(json.dumps(shown, indent=2))
         else:
@@ -2510,6 +2816,8 @@ def cmd_config(args: argparse.Namespace) -> int:
         val = cfg.get(args.key)
         if args.key in ("api_key", "hf_token") and not args.reveal:
             val = mask_secret(str(val or ""))
+        elif args.key == "notify_webhook" and not args.reveal:
+            val = mask_webhook(str(val or ""))
         print(val)
         return 0
     if act == "set":
@@ -2562,7 +2870,12 @@ def cmd_config(args: argparse.Namespace) -> int:
         save_config(cfg)
         if k == "mutualist_endpoints_file":
             sync_mutualist(cfg)
-        shown_v = mask_secret(str(cfg[k])) if k in ("api_key", "hf_token") else cfg[k]
+        if k in ("api_key", "hf_token"):
+            shown_v: Any = mask_secret(str(cfg[k]))
+        elif k == "notify_webhook":
+            shown_v = mask_webhook(str(cfg[k]))
+        else:
+            shown_v = cfg[k]
         print(f"{k} = {shown_v}")
         return 0
     if act == "rotate-key":
@@ -3013,6 +3326,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp_up.add_argument("--wait-gpu", action="store_true", help="Retry until a candidate GPU frees up (503/timeout/busy)")
         sp_up.add_argument("--wait-interval", type=float, default=None, help="Seconds between GPU retry rounds")
         sp_up.add_argument("--wait-max-min", type=float, default=None, help="Max minutes to wait for a free GPU (1-240)")
+        sp_up.add_argument("--detach", action="store_true", help="Spawn deploy in a detached background worker and return immediately")
         sp_up.add_argument("--dry-run", action="store_true")
         sp_up.add_argument("--json", action="store_true")
 

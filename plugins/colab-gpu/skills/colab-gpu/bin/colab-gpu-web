@@ -222,8 +222,8 @@ HTML_TEMPLATE = """<!doctype html>
         <label>HF_TOKEN (leave blank to keep current)
           <input id="c-hf" type="password" placeholder="hf_..." />
         </label>
-        <label>Notification Webhook URL (optional: ntfy.sh / Discord / Slack / JSON)
-          <input id="c-webhook" type="text" placeholder="https://ntfy.sh/my-colab-gpu" />
+        <label>Notification Webhook URL (leave blank to keep current)
+          <input id="c-webhook" type="password" placeholder="https://ntfy.sh/my-colab-gpu" />
         </label>
         <label>Wait interval (s) [10–600]
           <input id="c-wait-interval" type="number" min="10" max="600" value="60" />
@@ -231,6 +231,9 @@ HTML_TEMPLATE = """<!doctype html>
         <label>Max wait (min) [1–240]
           <input id="c-wait-max" type="number" min="1" max="240" value="30" />
         </label>
+      </div>
+      <div class="row">
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input id="c-clear-webhook" type="checkbox" /> Clear saved webhook</label>
       </div>
       <div class="row">
         <button class="primary" id="btn-save-cfg">Save Config</button>
@@ -246,6 +249,9 @@ const CSRF = "__CSRF_TOKEN__";
 const INITIAL_TAB = "__INITIAL_TAB__";
 let STATE = null;
 let DEPLOYING = false;
+let DEPLOY_WORKER_PID = null;
+let USER_CANCELLED = false;
+let LAST_SEEN_DEPLOY_TS = "";
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -377,8 +383,11 @@ function renderHistory() {
 function renderProgress() {
   const banner = document.getElementById("progress-banner");
   const textEl = document.getElementById("progress-text");
+  const deployBtn = document.getElementById("btn-deploy");
   const pr = STATE && STATE.progress && STATE.progress.active ? STATE.progress : null;
-  if (!pr && !DEPLOYING) {
+  const activeDeploy = Boolean(pr || DEPLOYING);
+  if (deployBtn) deployBtn.disabled = activeDeploy;
+  if (!activeDeploy) {
     banner.classList.add("hidden");
     return;
   }
@@ -397,13 +406,23 @@ function renderAuth() {
   document.getElementById("c-keymode").value = STATE.config.api_key_mode || "fixed";
   document.getElementById("c-port").value = STATE.config.default_port || 8000;
   document.getElementById("c-mutualist").value = STATE.config.mutualist_endpoints_file || "";
-  document.getElementById("c-webhook").value = STATE.config.notify_webhook || "";
+  const whInput = document.getElementById("c-webhook");
+  whInput.placeholder = STATE.config.notify_webhook
+    ? "Configured (" + STATE.config.notify_webhook + ") — leave blank to keep"
+    : "https://ntfy.sh/my-colab-gpu";
   document.getElementById("c-wait-interval").value = STATE.config.wait_interval_s ?? 60;
   document.getElementById("c-wait-max").value = STATE.config.wait_max_min ?? 30;
 }
 
 async function refresh(initSelects = false) {
   STATE = await api("/api/state");
+  if (STATE.last_deploy && STATE.last_deploy.ts && !LAST_SEEN_DEPLOY_TS) {
+    LAST_SEEN_DEPLOY_TS = STATE.last_deploy.ts;
+  }
+  if (STATE.progress && STATE.progress.active) {
+    DEPLOYING = true;
+    DEPLOY_WORKER_PID = STATE.progress.pid || DEPLOY_WORKER_PID;
+  }
   if (initSelects) populateSelects();
   else {
     syncGpuSelectLabels();
@@ -462,26 +481,38 @@ function gatherDeploy(dryRun) {
   };
 }
 document.getElementById("btn-deploy").onclick = async () => {
+  if (DEPLOYING) return;
+  USER_CANCELLED = false;
   DEPLOYING = true;
   renderProgress();
   try {
     const res = await api("/api/up", gatherDeploy(false));
-    toast("Started " + res.session + " -> " + res.url);
-    setTab("active");
-    await refresh();
+    if (res.detached) {
+      DEPLOY_WORKER_PID = res.pid || null;
+      toast(res.wait_gpu ? "Waiting in background for free GPU (" + res.gpu + ")…" : "Deploy started in background (" + res.gpu + ")…");
+      renderProgress();
+    } else {
+      DEPLOYING = false;
+      DEPLOY_WORKER_PID = null;
+      toast("Started " + res.session + " -> " + res.url);
+      setTab("active");
+      await refresh();
+    }
   } catch (e) {
-    toast("Deploy failed: " + e.message);
-  } finally {
     DEPLOYING = false;
+    DEPLOY_WORKER_PID = null;
+    if (!USER_CANCELLED) toast("Deploy failed: " + e.message);
     renderProgress();
   }
 };
 document.getElementById("btn-cancel-deploy").onclick = async () => {
+  USER_CANCELLED = true;
+  DEPLOYING = false;
+  DEPLOY_WORKER_PID = null;
+  if (STATE) STATE.progress = null;
+  renderProgress();
   try {
     await api("/api/cancel", {});
-    DEPLOYING = false;
-    if (STATE) STATE.progress = null;
-    renderProgress();
     toast("Cancelled deploy");
     await refresh();
   } catch (e) { toast("Cancel failed: " + e.message); }
@@ -546,17 +577,22 @@ document.getElementById("btn-usage").onclick = async () => {
 };
 document.getElementById("btn-save-cfg").onclick = async () => {
   try {
+    const clearWh = document.getElementById("c-clear-webhook").checked;
+    const rawWh = document.getElementById("c-webhook").value.trim();
     await api("/api/config", {
       default_gpu: document.getElementById("c-gpu").value,
       api_key_mode: document.getElementById("c-keymode").value,
       default_port: parseInt(document.getElementById("c-port").value, 10) || 8000,
       mutualist_endpoints_file: document.getElementById("c-mutualist").value.trim(),
       hf_token: document.getElementById("c-hf").value.trim() || undefined,
-      notify_webhook: document.getElementById("c-webhook").value.trim(),
+      notify_webhook: rawWh || undefined,
+      clear_webhook: clearWh,
       wait_interval_s: parseInt(document.getElementById("c-wait-interval").value, 10) || 60,
       wait_max_min: parseInt(document.getElementById("c-wait-max").value, 10) || 30,
     });
     document.getElementById("c-hf").value = "";
+    document.getElementById("c-webhook").value = "";
+    document.getElementById("c-clear-webhook").checked = false;
     toast("Configuration saved (chmod 600)");
     await refresh();
   } catch (e) { toast("Save failed: " + e.message); }
@@ -582,7 +618,9 @@ setInterval(async () => {
   if (!starting && !STATE.progress && !DEPLOYING) return;
   try {
     const p = await api("/api/progress");
+    const wasDeploying = DEPLOYING;
     STATE.progress = p.progress;
+    STATE.last_deploy = p.last_deploy;
     STATE.active = p.active || STATE.active;
     STATE.remote_logs = p.logs || {};
     if (p.gpu_busy) {
@@ -590,10 +628,30 @@ setInterval(async () => {
       syncGpuSelectLabels();
       renderGpuTable();
     }
+    if (wasDeploying && !p.progress) {
+      DEPLOYING = false;
+      const ld = p.last_deploy;
+      const matched = ld && ((!DEPLOY_WORKER_PID || ld.worker_pid === DEPLOY_WORKER_PID) || (ld.ts && ld.ts !== LAST_SEEN_DEPLOY_TS));
+      DEPLOY_WORKER_PID = null;
+      if (ld && ld.ts) LAST_SEEN_DEPLOY_TS = ld.ts;
+      if (USER_CANCELLED) {
+        USER_CANCELLED = false;
+      } else if (matched && ld.status === "ok") {
+        toast("Started " + ld.session + " [" + ld.gpu + "] -> " + ld.url);
+        setTab("active");
+        await refresh();
+      } else if (matched && ld.status === "error") {
+        toast("Deploy failed: " + (ld.error || "unknown error"));
+        await refresh();
+      } else if (matched && ld.status === "cancelled") {
+        toast("Cancelled deploy");
+        await refresh();
+      }
+    }
     renderProgress();
     renderActive();
   } catch (_e) {}
-}, 3000);
+}, 2000);
 </script>
 </body>
 </html>
@@ -655,6 +713,7 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                 masked_cfg = dict(cfg)
                 masked_cfg["api_key"] = CLI.mask_secret(str(cfg.get("api_key", "")))
                 masked_cfg["hf_token"] = CLI.mask_secret(str(cfg.get("hf_token", "")))
+                masked_cfg["notify_webhook"] = CLI.mask_webhook(str(cfg.get("notify_webhook", "")))
                 m_path = pathlib.Path(cfg.get("mutualist_endpoints_file") or CLI.default_mutualist_path()).expanduser()
                 m_json = CLI.load_json_file(m_path, {"endpoints": []})
                 # Redact api_key in initial state view (explicit Copy calls /api/secret)
@@ -672,6 +731,7 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                     "gpus": CLI.GPUS,
                     "gpu_busy": CLI.read_gpu_busy(),
                     "progress": CLI.read_progress(),
+                    "last_deploy": CLI.read_last_deploy(),
                     "active": CLI.collect_status(local_only=True)["active"],
                     "history": list(reversed(CLI.read_history()[-30:])),
                     "presets": CLI.load_presets(),
@@ -688,7 +748,13 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                 for row in st["active"]:
                     if not row.get("http_ready"):
                         logs[row["session"]] = CLI.tail_remote_log(cb, row["session"], lines=8)
-                self._send_json(200, {"progress": CLI.read_progress(), "active": st["active"], "logs": logs, "gpu_busy": CLI.read_gpu_busy()})
+                self._send_json(200, {
+                    "progress": CLI.read_progress(),
+                    "last_deploy": CLI.read_last_deploy(),
+                    "active": st["active"],
+                    "logs": logs,
+                    "gpu_busy": CLI.read_gpu_busy(),
+                })
                 return
             if path == "/api/usage":
                 cfg = CLI.load_config()
@@ -710,23 +776,63 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
             try:
                 body = self._read_json()
                 if path == "/api/up":
-                    res = CLI.deploy_up(
-                        recipe_name=body.get("recipe", "qwen4-fp8"),
-                        gpu=body.get("gpu"),
-                        model=body.get("model") or None,
-                        session_name=body.get("session") or None,
-                        local_port=body.get("local_port"),
-                        high_mem=body.get("high_mem"),
-                        drive_cache=body.get("drive_cache"),
-                        extra_args=body.get("extra_args") or [],
-                        wait_ready=not bool(body.get("no_wait", True)),
-                        wait_gpu=bool(body.get("wait_gpu", False)),
-                        dry_run=bool(body.get("dry_run", False)),
-                    )
-                    safe = dict(res)
-                    if "api_key" in safe:
-                        safe["api_key"] = CLI.mask_secret(str(safe["api_key"]))
-                    self._send_json(200, safe)
+                    if bool(body.get("dry_run", False)):
+                        res = CLI.deploy_up(
+                            recipe_name=body.get("recipe", "qwen4-fp8"),
+                            gpu=body.get("gpu"),
+                            model=body.get("model") or None,
+                            session_name=body.get("session") or None,
+                            local_port=body.get("local_port"),
+                            high_mem=body.get("high_mem"),
+                            drive_cache=body.get("drive_cache"),
+                            extra_args=body.get("extra_args") or [],
+                            wait_ready=not bool(body.get("no_wait", True)),
+                            wait_gpu=bool(body.get("wait_gpu", False)),
+                            dry_run=True,
+                        )
+                        safe = dict(res)
+                        if "api_key" in safe:
+                            safe["api_key"] = CLI.mask_secret(str(safe["api_key"]))
+                        self._send_json(200, safe)
+                        return
+
+                    argv = [sys.executable, str(CLI_PATH), "up", "--detach", "--json", "--recipe", str(body.get("recipe") or "qwen4-fp8")]
+                    if body.get("gpu"):
+                        argv += ["--gpu", str(body["gpu"])]
+                    if body.get("model"):
+                        argv += ["--model", str(body["model"])]
+                    if body.get("session"):
+                        argv += ["--session", str(body["session"])]
+                    if body.get("local_port"):
+                        argv += ["--port", str(int(body["local_port"]))]
+                    if body.get("high_mem") is True:
+                        argv.append("--high-mem")
+                    elif body.get("high_mem") is False:
+                        argv.append("--no-high-mem")
+                    if body.get("drive_cache") is True:
+                        argv.append("--drive-cache")
+                    elif body.get("drive_cache") is False:
+                        argv.append("--no-drive-cache")
+                    for ea in (body.get("extra_args") or []):
+                        argv += ["--extra-arg", str(ea)]
+                    if bool(body.get("no_wait", True)):
+                        argv.append("--no-wait")
+                    if bool(body.get("wait_gpu", False)):
+                        argv.append("--wait-gpu")
+                    if body.get("wait_interval") is not None:
+                        argv += ["--wait-interval", str(body["wait_interval"])]
+                    if body.get("wait_max_min") is not None:
+                        argv += ["--wait-max-min", str(body["wait_max_min"])]
+
+                    r_det = CLI.run_cmd(argv, check=False, timeout=15)
+                    parsed = {}
+                    try:
+                        parsed = json.loads(r_det.stdout or "{}")
+                    except Exception:
+                        parsed = {}
+                    if r_det.returncode != 0 or not parsed.get("detached"):
+                        raise RuntimeError(parsed.get("error") or (r_det.stderr or r_det.stdout or "failed to start deploy").strip())
+                    self._send_json(202, parsed)
                     return
                 if path == "/api/cancel":
                     res = CLI.cancel_deploy()
@@ -821,7 +927,9 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                         cfg["mutualist_endpoints_file"] = str(body["mutualist_endpoints_file"] or "").strip()
                     if body.get("hf_token"):
                         cfg["hf_token"] = str(body["hf_token"]).strip()
-                    if "notify_webhook" in body:
+                    if bool(body.get("clear_webhook", False)):
+                        cfg["notify_webhook"] = ""
+                    elif body.get("notify_webhook"):
                         cfg["notify_webhook"] = CLI.validate_webhook_url(str(body.get("notify_webhook") or ""))
                     if "wait_interval_s" in body and body.get("wait_interval_s") is not None:
                         cfg["wait_interval_s"] = CLI.clamp_wait_interval_cfg(body["wait_interval_s"])

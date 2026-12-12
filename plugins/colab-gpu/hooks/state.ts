@@ -121,6 +121,7 @@ export type DeployDraft = {
 
 export type ProgressInfo = {
   active: boolean
+  state?: string
   pid?: number
   step: number
   total: number
@@ -129,9 +130,21 @@ export type ProgressInfo = {
   session?: string
   gpu?: string
   model?: string
+  provisioned?: boolean
   round?: number
   next_retry_at?: string
   updated_at?: string
+}
+
+export type LastDeployInfo = {
+  status: 'ok' | 'error' | 'cancelled'
+  session?: string
+  gpu?: string
+  model?: string
+  url?: string
+  error?: string
+  ts?: string
+  worker_pid?: number
 }
 
 export const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const
@@ -148,6 +161,8 @@ export type PaneState = {
   busy: boolean
   deploying: boolean
   deployStartedAt: number
+  deployWorkerPid: number | null
+  lastDeployTs: string
   spinTick: number
   note: string
   focused?: string
@@ -200,6 +215,8 @@ export function initialState(): PaneState {
     busy: false,
     deploying: false,
     deployStartedAt: 0,
+    deployWorkerPid: null,
+    lastDeployTs: '',
     spinTick: 0,
     note: '',
     focused: undefined,
@@ -342,7 +359,7 @@ export function buildDeployArgv(bin: string, draft: DeployDraft): string[] {
     draft.highMem ? '--high-mem' : '--no-high-mem',
     draft.driveCache ? '--drive-cache' : '--no-drive-cache',
   ]
-  if (draft.waitGpu) argv.push('--wait-gpu')
+  if (draft.waitGpu) argv.push('--wait-gpu', '--detach')
   argv.push('--no-wait', '--json')
   return argv
 }

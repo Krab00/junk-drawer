@@ -196,7 +196,13 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
         })}
 
         <Box flexDirection="row" columnGap={2} marginTop={1}>
-          <Button key="cg-deploy" variant="primary" hotkey={S.showEditFields ? undefined : 'd'} label={`[d] Deploy ${S.draft.recipe} on ${S.draft.gpu}`} onPress={act.deploy} />
+          <Button
+            key="cg-deploy"
+            variant="primary"
+            hotkey={S.showEditFields || inDeploy ? undefined : 'd'}
+            label={inDeploy ? 'Deploying… (press [c] to cancel)' : `[d] Deploy ${S.draft.recipe} on ${S.draft.gpu}`}
+            onPress={act.deploy}
+          />
           <Button key="cg-waitgpu" plain hotkey={S.showEditFields ? undefined : 'w'} label={`[w] wait-gpu:${S.draft.waitGpu ? 'ON' : 'off'}`} onPress={act.toggleWaitGpu} />
         </Box>
         <Box flexDirection="row" columnGap={2}>
