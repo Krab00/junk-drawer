@@ -150,10 +150,12 @@ export type LastDeployInfo = {
 export const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const
 
 export function progressBar(step: number, total: number, width = 12): string {
-  const safeTotal = Math.max(1, total)
-  const clamped = Math.max(0, Math.min(step, safeTotal))
-  const filled = Math.round((clamped / safeTotal) * width)
-  return `${'█'.repeat(filled)}${'░'.repeat(Math.max(0, width - filled))}`
+  const safeW = Number.isFinite(width) && width > 0 ? Math.floor(width) : 12
+  const safeTotal = Number.isFinite(total) && total > 0 ? total : 1
+  const safeStep = Number.isFinite(step) ? step : 0
+  const clamped = Math.max(0, Math.min(safeStep, safeTotal))
+  const filled = Math.round((clamped / safeTotal) * safeW)
+  return `${'█'.repeat(filled)}${'░'.repeat(Math.max(0, safeW - filled))}`
 }
 
 export type PaneState = {
@@ -268,21 +270,26 @@ export function initialState(): PaneState {
   }
 }
 
-export function fit(text: string, width: number): string {
-  if (width <= 0) return ''
-  if (text.length <= width) return text
-  if (width === 1) return '…'
-  return `${text.slice(0, width - 1)}…`
+export function fit(text: unknown, width: number): string {
+  const safeW = Number.isFinite(width) ? Math.floor(width) : 0
+  if (safeW <= 0) return ''
+  const s = String(text ?? '')
+  if (s.length <= safeW) return s
+  if (safeW === 1) return '…'
+  return `${s.slice(0, safeW - 1)}…`
 }
 
-export function pad(text: string, width: number): string {
-  return fit(text, width).padEnd(width)
+export function pad(text: unknown, width: number): string {
+  const safeW = Number.isFinite(width) ? Math.floor(width) : 0
+  if (safeW <= 0) return ''
+  return fit(text, safeW).padEnd(safeW)
 }
 
-export function maskSecret(value: string): string {
-  if (!value) return '(unset)'
-  if (value.length <= 10) return '*'.repeat(value.length)
-  return `${value.slice(0, 9)}...${value.slice(-4)}`
+export function maskSecret(value: unknown): string {
+  const s = String(value ?? '')
+  if (!s) return '(unset)'
+  if (s.length <= 10) return '*'.repeat(s.length)
+  return `${s.slice(0, 9)}...${s.slice(-4)}`
 }
 
 export function safeJsonParse<T>(raw: string): T | undefined {
@@ -308,38 +315,122 @@ export function applyRecipeToDraft(draft: DeployDraft, recipeName: string, recip
   }
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === 'object' && !Array.isArray(v))
+
+const toOptionalNum = (v: unknown): number | undefined => {
+  if (v === null || v === undefined || v === '') return undefined
+  const n = Number(v)
+  return Number.isFinite(n) ? n : undefined
+}
+
+const toPort = (v: unknown, fallback = 8000): number => {
+  const n = toOptionalNum(v)
+  return n !== undefined && n > 0 ? Math.floor(n) : fallback
+}
+
+export function sanitizeActive(items: unknown): ActiveSession[] {
+  if (!Array.isArray(items)) return []
+  return items.filter(isRecord).map((a, idx) => ({
+    session: String(a.session ?? `session-${idx + 1}`),
+    recipe: String(a.recipe ?? ''),
+    model: String(a.model ?? ''),
+    gpu: String(a.gpu ?? ''),
+    url: String(a.url ?? ''),
+    api_key_masked: String(a.api_key_masked ?? '(unset)'),
+    api_key_plain: typeof a.api_key_plain === 'string' ? a.api_key_plain : undefined,
+    tunnel_alive: Boolean(a.tunnel_alive),
+    http_ready: Boolean(a.http_ready),
+    http_status: String(a.http_status ?? ''),
+    nvidia_smi: typeof a.nvidia_smi === 'string' ? a.nvidia_smi : undefined,
+    started_at: typeof a.started_at === 'string' ? a.started_at : undefined,
+    history_id: toOptionalNum(a.history_id),
+  }))
+}
+
+export function sanitizeHistory(items: unknown): HistoryEntry[] {
+  if (!Array.isArray(items)) return []
+  return items.filter(isRecord).map((entry, idx) => ({
+    id: toOptionalNum(entry.id) ?? idx + 1,
+    ts: String(entry.ts ?? ''),
+    session: String(entry.session ?? ''),
+    recipe: String(entry.recipe ?? ''),
+    model: String(entry.model ?? ''),
+    gpu: String(entry.gpu ?? ''),
+    local_port: toPort(entry.local_port, 8000),
+    status: String(entry.status ?? 'unknown'),
+  }))
+}
+
+export function sanitizePresets(raw: unknown): PresetEntry[] {
+  if (!isRecord(raw)) return []
+  return Object.entries(raw)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, p]) => {
+      const rec = isRecord(p) ? p : {}
+      return {
+        name: String(name ?? ''),
+        recipe: String(rec.recipe ?? 'qwen4-fp8'),
+        gpu: String(rec.gpu ?? 'G4'),
+        model: String(rec.model ?? ''),
+        local_port: toPort(rec.local_port, 8000),
+      }
+    })
+}
+
+export function sanitizeChecks(items: unknown): DoctorCheck[] {
+  if (!Array.isArray(items)) return []
+  const valid = new Set(['PASS', 'WARN', 'FAIL', 'INFO'])
+  return items.filter(isRecord).map(c => {
+    const st = String(c.status ?? 'INFO')
+    return {
+      name: String(c.name ?? 'check'),
+      status: (valid.has(st) ? st : 'INFO') as DoctorCheck['status'],
+      detail: String(c.detail ?? ''),
+    }
+  })
+}
+
+export function sanitizeRecipes(items: unknown): RecipeInfo[] {
+  if (!Array.isArray(items)) return [...FALLBACK_RECIPES]
+  const out = items
+    .filter(isRecord)
+    .filter(r => typeof r.name === 'string' && r.name.length > 0)
+    .map(r => ({
+      name: String(r.name),
+      title: String(r.title ?? r.name),
+      backend: String(r.backend ?? ''),
+      default_model: String(r.default_model ?? ''),
+      default_gpu: String(r.default_gpu ?? 'G4'),
+      recommended_gpus: Array.isArray(r.recommended_gpus) ? r.recommended_gpus.map(g => String(g ?? '')).filter(Boolean) : undefined,
+      default_high_mem: Boolean(r.default_high_mem),
+      min_vram_gb: toOptionalNum(r.min_vram_gb),
+    }))
+  return out.length > 0 ? out : [...FALLBACK_RECIPES]
+}
+
 export function parseStatusJson(raw: string): ActiveSession[] {
-  const parsed = safeJsonParse<{ active?: ActiveSession[] }>(raw)
-  return Array.isArray(parsed?.active) ? parsed.active : []
+  const parsed = safeJsonParse<{ active?: unknown }>(raw)
+  return sanitizeActive(parsed?.active)
 }
 
 export function parseHistoryJson(raw: string): HistoryEntry[] {
-  const parsed = safeJsonParse<{ history?: HistoryEntry[] }>(raw)
-  return Array.isArray(parsed?.history) ? parsed.history : []
+  const parsed = safeJsonParse<{ history?: unknown }>(raw)
+  return sanitizeHistory(parsed?.history)
 }
 
 export function parsePresetsJson(raw: string): PresetEntry[] {
-  const parsed = safeJsonParse<{ presets?: Record<string, Partial<PresetEntry>> }>(raw)
-  if (!parsed?.presets || typeof parsed.presets !== 'object') return []
-  return Object.entries(parsed.presets)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([name, p]) => ({
-      name,
-      recipe: String(p?.recipe ?? 'qwen4-fp8'),
-      gpu: String(p?.gpu ?? 'G4'),
-      model: String(p?.model ?? ''),
-      local_port: Number(p?.local_port ?? 8000),
-    }))
+  const parsed = safeJsonParse<{ presets?: unknown }>(raw)
+  return sanitizePresets(parsed?.presets)
 }
 
 export function parseDoctorJson(raw: string): DoctorCheck[] {
-  const parsed = safeJsonParse<{ checks?: DoctorCheck[] }>(raw)
-  return Array.isArray(parsed?.checks) ? parsed.checks : []
+  const parsed = safeJsonParse<{ checks?: unknown }>(raw)
+  return sanitizeChecks(parsed?.checks)
 }
 
 export function parseRecipesJson(raw: string): RecipeInfo[] {
-  const parsed = safeJsonParse<{ recipes?: RecipeInfo[] }>(raw)
-  return Array.isArray(parsed?.recipes) && parsed.recipes.length > 0 ? parsed.recipes : [...FALLBACK_RECIPES]
+  const parsed = safeJsonParse<{ recipes?: unknown }>(raw)
+  return sanitizeRecipes(parsed?.recipes)
 }
 
 export function clampIndex(idx: number, len: number): number {

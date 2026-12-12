@@ -7,8 +7,10 @@ import {
   PANE_ID,
   applyRecipeToDraft,
   buildDeployArgv,
+  fit,
   initialState,
   maskSecret,
+  pad,
   parseHistoryJson,
   parsePresetsJson,
   parseStatusJson,
@@ -67,15 +69,29 @@ test('state helpers: recipe selection, AUTO failover preservation, argv builder,
   expect(waitArgv).toContain('--detach')
 
   expect(maskSecret('')).toBe('(unset)')
+  expect(maskSecret(null)).toBe('(unset)')
   expect(maskSecret('sk-colab-1234567890abcdef')).toBe('sk-colab-...cdef')
   expect(progressBar(2, 4, 8)).toBe('████░░░░')
+  expect(fit(null, 8)).toBe('')
+  expect(fit(undefined, 8)).toBe('')
+  expect(pad(null, 4)).toBe('    ')
+  expect(fit('abcdef', 4)).toBe('abc…')
 
   expect(parseStatusJson('{"active":[{"session":"q","recipe":"qwen4-fp8","model":"Qwen/Qwen4-35B-A3B-FP8","gpu":"G4","url":"http://127.0.0.1:8000/v1","api_key_masked":"sk-colab-...1111","tunnel_alive":true,"http_ready":true,"http_status":"HTTP 200"}]}')).toHaveLength(1)
   expect(parseHistoryJson('{"history":[{"id":2,"ts":"2026-12-10T00:00:00Z","session":"q","recipe":"qwen4-fp8","model":"Qwen/Qwen4-35B-A3B-FP8","gpu":"G4","local_port":8000,"status":"ready"}]}')[0]?.id).toBe(2)
+  const sanitizedHis = parseHistoryJson('{"history":[{"id":null,"recipe":null,"model":null,"gpu":null,"status":null}]}')
+  expect(sanitizedHis[0]).toEqual({ id: 1, ts: '', session: '', recipe: '', model: '', gpu: '', local_port: 8000, status: 'unknown' })
   expect(parsePresetsJson('{"presets":{"q4":{"recipe":"qwen4-fp8","gpu":"G4","model":"Qwen/Qwen4-35B-A3B-FP8","local_port":8000}}}')[0]?.name).toBe('q4')
 })
 
-function stubCli(on: On, opts?: { holdUp?: boolean }) {
+function stubCli(
+  on: On,
+  opts?: {
+    holdUp?: boolean
+    history?: unknown[]
+    presets?: Record<string, unknown>
+  },
+) {
   mock.store(on)
   const clock = mock.clock(on)
   const calls: string[][] = []
@@ -85,6 +101,10 @@ function stubCli(on: On, opts?: { holdUp?: boolean }) {
   let deployed = false
   let detachedProgress: Record<string, unknown> | null = null
   let lastDeploy: Record<string, unknown> | null = null
+  const presetsState: Record<string, unknown> = { ...(opts?.presets ?? {}) }
+  const historyState: unknown[] = opts?.history ?? [
+    { id: 1, ts: '2026-12-10T23:00:00Z', session: 'qwen4-fp8-g4', recipe: 'qwen4-fp8', model: 'Qwen/Qwen4-35B-A3B-FP8', gpu: 'G4', local_port: 8000, status: 'ready' },
+  ]
   let releaseUp: ((v: { value: { exitCode: number; stdout: string; stderr: string; isStdoutTruncated: boolean; isStderrTruncated: boolean } }) => void) | null = null
   const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
 
@@ -128,8 +148,8 @@ function stubCli(on: On, opts?: { holdUp?: boolean }) {
         progress: detachedProgress,
         last_deploy: lastDeploy,
         active: activeNow,
-        history: [{ id: 1, ts: '2026-12-10T23:00:00Z', session: 'qwen4-fp8-g4', recipe: 'qwen4-fp8', model: 'Qwen/Qwen4-35B-A3B-FP8', gpu: 'G4', local_port: 8000, status: 'ready' }],
-        presets: {},
+        history: historyState,
+        presets: presetsState,
         doctor: { ok: true, checks: [{ name: 'google-colab-cli', status: 'PASS', detail: '0.8.1' }] },
         recipes: FALLBACK_RECIPES,
         config: { default_gpu: 'G4', default_recipe: 'qwen4-fp8', default_port: 8000, api_key_mode: 'fixed', api_key: 'sk-colab-...beef', hf_token: '(unset)', drive_cache: false, mutualist_endpoints_file: '', notify_webhook: 'https://ntfy.sh/...opic', wait_interval_s: 60, wait_max_min: 30 },
@@ -189,12 +209,28 @@ function stubCli(on: On, opts?: { holdUp?: boolean }) {
       return ok(JSON.stringify({ url: 'http://127.0.0.1:8000/v1', model: 'Qwen/Qwen4-35B-A3B-FP8', api_key: 'sk-colab-000011112222beef' }))
     }
     if (sub === 'history') {
-      return ok(JSON.stringify({
-        history: [{ id: 1, ts: '2026-12-10T23:00:00Z', session: 'qwen4-fp8-g4', recipe: 'qwen4-fp8', model: 'Qwen/Qwen4-35B-A3B-FP8', gpu: 'G4', local_port: 8000, status: 'ready' }],
-      }))
+      return ok(JSON.stringify({ history: historyState }))
+    }
+    if (sub === 'replay') {
+      deployed = true
+      return ok(JSON.stringify({ session: 'qwen4-fp8-g4', url: 'http://127.0.0.1:8000/v1' }))
     }
     if (sub === 'preset') {
-      return ok(JSON.stringify({ presets: {} }))
+      const action = argv[0] === 'python3' ? argv[3] : argv[2]
+      const name = argv[0] === 'python3' ? argv[4] : argv[3]
+      if (action === 'save' && name) {
+        presetsState[name] = { recipe: 'qwen4-fp8', gpu: 'G4', model: 'Qwen/Qwen4-35B-A3B-FP8', local_port: 8000 }
+        return ok(JSON.stringify({ saved: name }))
+      }
+      if (action === 'rm' && name) {
+        delete presetsState[name]
+        return ok(JSON.stringify({ removed: name }))
+      }
+      if (action === 'run' && name) {
+        deployed = true
+        return ok(JSON.stringify({ session: 'qwen4-fp8-g4', url: 'http://127.0.0.1:8000/v1' }))
+      }
+      return ok(JSON.stringify({ presets: presetsState }))
     }
     if (sub === 'doctor') {
       return ok(JSON.stringify({ ok: true, checks: [{ name: 'google-colab-cli', status: 'PASS', detail: '0.8.1' }] }))
@@ -472,4 +508,71 @@ test('PromptHint segment: renders ⚡ colab-gpu beside existing hint and opens p
   await hint.press({ key: 'colab-gpu-hint' })
   await new Promise(r => setTimeout(r, 20))
   expect(rec.opened).toContain(PANE_ID)
+})
+
+test('history tab: renders realistic and edge-case history & presets, navigates j/k, toggles t, saves preset s, and replays p', async ($, on) => {
+  const rec = stubCli(on, {
+    history: [
+      { id: 2, ts: '2026-12-12T12:37:27Z', session: 'qwen4-fp8-g4', recipe: 'qwen4-fp8', model: 'Qwen/Qwen4-35B-A3B-FP8', gpu: 'G4', local_port: 8000, status: 'starting' },
+      { id: 1, ts: '2026-12-12T05:40:34Z', session: 'llamacpp-l4', recipe: 'llamacpp', model: 'unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M', gpu: null, local_port: 8000 },
+      { id: 1, ts: '2026-12-12T04:00:00Z', session: 'custom-row', recipe: null, model: undefined, gpu: undefined, status: null },
+    ],
+    presets: {
+      fast: { recipe: 'qwen4-fp8', gpu: 'G4', model: 'Qwen/Qwen4-35B-A3B-FP8', local_port: 8000 },
+      sparse: { recipe: null, gpu: null, model: undefined },
+    },
+  })
+  await startSession($)
+  await runCmd($, 'colab-gpu')
+  const ui = await mountPane($)
+  await new Promise(r => setTimeout(r, 20))
+
+  // Enter 3:history tab — must render without throwing (regression: `h` shadowed JSX factory `h`)
+  await ui.press({ key: 'tab-history' })
+  await new Promise(r => setTimeout(r, 20))
+
+  let txt = await allText(ui)
+  expect(txt).toContain('Saved Presets (2)')
+  expect(txt).toContain('Recent History (3)')
+  expect(txt).toContain('qwen4-fp8')
+  expect(txt).toContain('llamacpp')
+  expect(txt).toContain('starting')
+  expect(txt).toContain('[p] replay selected')
+  expect(txt).toContain('[s] save as preset')
+
+  // Move selection down and back up (j / k)
+  await ui.press({ key: 'cg-h-down' })
+  await new Promise(r => setTimeout(r, 10))
+  await ui.press({ key: 'cg-h-up' })
+  await new Promise(r => setTimeout(r, 10))
+
+  // Save selected history entry (#2) as a preset (s)
+  await ui.press({ key: 'cg-savep' })
+  await new Promise(r => setTimeout(r, 25))
+  expect(rec.calls.some(argv => argv.includes('preset') && argv.includes('save') && argv.includes('2'))).toBe(true)
+  txt = await allText(ui)
+  expect(txt).toContain('saved preset qwen4-fp8-g4')
+  expect(txt).toContain('Saved Presets (3)')
+
+  // Toggle focus to presets (t), move selection (j), then toggle back to history (t)
+  await ui.press({ key: 'cg-h-toggle' })
+  await new Promise(r => setTimeout(r, 15))
+  txt = await allText(ui)
+  expect(txt).toContain('[p] run selected')
+  expect(txt).toContain('[x] delete')
+  await ui.press({ key: 'cg-h-down' })
+  await new Promise(r => setTimeout(r, 10))
+
+  await ui.press({ key: 'cg-h-toggle' })
+  await new Promise(r => setTimeout(r, 15))
+  txt = await allText(ui)
+  expect(txt).toContain('[p] replay selected')
+
+  // Replay selected history entry (p) -> calls `replay 2` and switches to Active tab
+  await ui.press({ key: 'cg-replay' })
+  await new Promise(r => setTimeout(r, 25))
+  expect(rec.calls.some(argv => argv.includes('replay') && argv.includes('2'))).toBe(true)
+  txt = await allText(ui)
+  expect(txt).toContain('replayed #2')
+  expect(txt).toContain('http://127.0.0.1:8000/v1')
 })

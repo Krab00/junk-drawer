@@ -1,5 +1,7 @@
 // Pure list-driven TSX views for the colab-gpu Claude Code pane ($-free).
 // Every row uses flexDirection="row", explicit unique hotkeys, click support, and Tab/focus highlighting.
+// Note: Claude Code compiles TSX with classic jsxFactory `h` and jsxFragmentFactory `Fragment`;
+// never name a local variable/parameter `h` or `Fragment` inside functions containing JSX.
 import type { ElementTable, RenderInput } from 'claude-code'
 import { GPU_SPECS, SPINNER, TABS, fit, pad, progressBar, recipeAutoGpus, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
 
@@ -238,7 +240,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
   } else if (S.tab === 'active') {
     keys = ['1-4 tabs', 'j/k select', 'l logs', 'v reveal key', 'm sync mutualist', 'x stop', 'a stop all', 'q close']
     const sel = S.active[S.selActive]
-    const selLogs = sel ? (S.remoteLogs[sel.session] ?? []) : []
+    const selLogs = sel && Array.isArray(S.remoteLogs[sel.session]) ? S.remoteLogs[sel.session]! : []
     const showLogBox = Boolean(sel && (!sel.http_ready || S.showLogs))
     body = (
       <Box key="body-active" flexDirection="column" rowGap={1}>
@@ -247,13 +249,13 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
         {S.active.length === 0 ? (
           <Text dimColor>No active Colab deployments. Pick a model &amp; GPU in [1:deploy] or replay in [3:history].</Text>
         ) : (
-          <>
-            {S.active.map((a, idx) => {
-              const btnKey = `act-btn:${a.session}`
+          [
+            ...S.active.map((a, idx) => {
+              const btnKey = `act-btn:${idx}:${a.session}`
               const on = S.focused === btnKey || idx === S.selActive
-              const badge = a.http_ready ? 'READY' : `${spin} STARTING (${a.http_status})`
+              const badge = a.http_ready ? 'READY' : `${spin} STARTING (${a.http_status || 'pending'})`
               return (
-                <Box key={`act-${a.session}`} flexDirection="column" backgroundColor={on ? P.bg : undefined}>
+                <Box key={`act-row:${idx}`} flexDirection="column" backgroundColor={on ? P.bg : undefined}>
                   <Box flexDirection="row" height={1} overflow="hidden">
                     <Box width={2} flexShrink={0}>
                       <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
@@ -262,7 +264,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
                       <Button
                         key={btnKey}
                         plain
-                        label={`${a.session} [${a.gpu}] · ${badge}`}
+                        label={`${a.session || 'session'} [${a.gpu || '-'}] · ${badge}`}
                         onPress={() => act.selectActive(idx)}
                       />
                     </Box>
@@ -274,8 +276,8 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
                   </Text>
                 </Box>
               )
-            })}
-            {showLogBox ? (
+            }),
+            showLogBox ? (
               <Box key="cg-log-box" flexDirection="column" borderStyle="single" borderColor={sel?.http_ready ? P.dim : P.warn} paddingX={1}>
                 <Text bold color={sel?.http_ready ? P.secondary : P.warn}>
                   {sel?.http_ready ? `Server Log · ${sel.session}` : `${spin} Live Server Progress · ${sel?.session} (auto-refreshing)`}
@@ -288,15 +290,15 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
                   ))
                 )}
               </Box>
-            ) : null}
-            <Box flexDirection="row" columnGap={2}>
+            ) : null,
+            <Box key="cg-active-actions" flexDirection="row" columnGap={2}>
               <Button key="cg-logs" plain hotkey="l" label={S.showLogs ? '[l] hide logs' : '[l] logs'} onPress={act.toggleLogs} />
               <Button key="cg-reveal" plain hotkey="v" label={S.revealKey ? '[v] hide key' : '[v] reveal key'} onPress={act.toggleReveal} />
               <Button key="cg-sync" plain hotkey="m" label="[m] sync mutualist" onPress={act.syncMutualist} />
               {sel ? <Button key="cg-stop1" plain hotkey="x" label={`[x] stop ${sel.session}`} onPress={() => act.stopOne(sel.session)} /> : null}
               <Button key="cg-stopall" plain hotkey="a" label="[a] stop all" onPress={act.stopAll} />
-            </Box>
-          </>
+            </Box>,
+          ]
         )}
         <Text color={P.secondary} wrap="truncate-end">{`mutualist endpoints_file: ${S.config.mutualist_endpoints_file || S.mutualistPath}`}</Text>
       </Box>
@@ -313,27 +315,25 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
             {`${S.historyFocus === 'presets' ? '▸ ' : '  '}Saved Presets (${S.presets.length})`}
           </Text>
           <Button key="cg-h-sw" plain dimColor label="[t] switch list" onPress={act.toggleHistoryFocus} />
-          {S.historyFocus === 'presets' ? (
-            <>
-              <Button key="cg-runp" plain hotkey="p" label="[p] run selected" onPress={() => act.runPreset(S.selPreset)} />
-              <Button key="cg-rmp" plain hotkey="x" label="[x] delete" onPress={act.removeSelectedPreset} />
-            </>
-          ) : (
-            <>
-              <Button key="cg-replay" plain hotkey="p" label="[p] replay selected" onPress={() => act.replayHistory(S.selHistory)} />
-              <Button key="cg-savep" plain hotkey="s" label="[s] save as preset" onPress={act.savePresetFromSelected} />
-            </>
-          )}
+          {S.historyFocus === 'presets'
+            ? [
+                <Button key="cg-runp" plain hotkey="p" label="[p] run selected" onPress={() => act.runPreset(S.selPreset)} />,
+                <Button key="cg-rmp" plain hotkey="x" label="[x] delete" onPress={act.removeSelectedPreset} />,
+              ]
+            : [
+                <Button key="cg-replay" plain hotkey="p" label="[p] replay selected" onPress={() => act.replayHistory(S.selHistory)} />,
+                <Button key="cg-savep" plain hotkey="s" label="[s] save as preset" onPress={act.savePresetFromSelected} />,
+              ]}
         </Box>
         {S.presets.length === 0 ? (
           <Text dimColor>  (none yet — select a history row below and press s)</Text>
         ) : (
           S.presets.slice(0, 6).map((p, idx) => {
-            const btnKey = `pre-btn:${p.name}`
+            const btnKey = `pre-btn:${idx}`
             const on = S.focused === btnKey || (S.historyFocus === 'presets' && idx === S.selPreset)
-            const row = `${pad(p.name, 14)} [${pad(p.gpu, 4)}] ${pad(p.recipe, 10)} ${fit(p.model, Math.max(12, cols - 38))}`
+            const row = `${pad(p.name || '-', 14)} [${pad(p.gpu || '-', 4)}] ${pad(p.recipe || '-', 10)} ${fit(p.model || '-', Math.max(12, cols - 38))}`
             return (
-              <Box key={`pre-${p.name}`} flexDirection="row" height={1} overflow="hidden" backgroundColor={on ? P.bg : undefined}>
+              <Box key={`pre-row:${idx}`} flexDirection="row" height={1} overflow="hidden" backgroundColor={on ? P.bg : undefined}>
                 <Box width={2} flexShrink={0}>
                   <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
                 </Box>
@@ -353,12 +353,12 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
         {S.history.length === 0 ? (
           <Text dimColor>  (no past deployments yet)</Text>
         ) : (
-          S.history.slice(0, 10).map((h, idx) => {
-            const btnKey = `his-btn:${h.id}`
+          S.history.slice(0, 10).map((entry, idx) => {
+            const btnKey = `his-btn:${idx}`
             const on = S.focused === btnKey || (S.historyFocus === 'history' && idx === S.selHistory)
-            const row = `#${pad(String(h.id), 3)} [${pad(h.gpu || '-', 4)}] ${pad(h.recipe, 10)} ${fit(h.model, Math.max(12, cols - 36))} (${h.status})`
+            const row = `#${pad(String(entry.id), 3)} [${pad(entry.gpu || '-', 4)}] ${pad(entry.recipe || '-', 10)} ${fit(entry.model || '-', Math.max(12, cols - 36))} (${entry.status || 'unknown'})`
             return (
-              <Box key={`his-${h.id}`} flexDirection="row" height={1} overflow="hidden" backgroundColor={on ? P.bg : undefined}>
+              <Box key={`his-row:${idx}`} flexDirection="row" height={1} overflow="hidden" backgroundColor={on ? P.bg : undefined}>
                 <Box width={2} flexShrink={0}>
                   <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
                 </Box>
@@ -395,8 +395,8 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
         {S.checks.length === 0 ? (
           <Text dimColor>  loading checks…</Text>
         ) : (
-          S.checks.map(c => (
-            <Box key={`chk-row:${c.name}`} flexDirection="row" height={1} overflow="hidden">
+          S.checks.map((c, idx) => (
+            <Box key={`chk-row:${idx}`} flexDirection="row" height={1} overflow="hidden">
               <Text bold color={c.status === 'PASS' ? P.ok : c.status === 'FAIL' ? P.bad : P.warn}>{`  [${c.status}] `}</Text>
               <Text bold>{`${c.name}: `}</Text>
               <Text color={P.secondary} wrap="truncate-end">{c.detail}</Text>
@@ -425,11 +425,11 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
             </Box>
           </Box>
         ) : (
-          <>
-            <Box marginTop={1} flexDirection="row">
+          [
+            <Box key="cg-auth-hdr" marginTop={1} flexDirection="row">
               <Text bold color={P.accent}>▸ Actions (click or press [key])</Text>
-            </Box>
-            {authRows.map((row, idx) => {
+            </Box>,
+            ...authRows.map((row, idx) => {
               const btnKey = `auth-${row.id}`
               const on = S.focused === btnKey || idx === S.selAuth
               return (
@@ -448,8 +448,8 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
                   </Box>
                 </Box>
               )
-            })}
-          </>
+            }),
+          ]
         )}
 
         {S.usageText ? (
@@ -461,12 +461,13 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
     )
   }
 
-  const sign = /^[✓✗]/.exec(S.note)?.[0]
-  const noteEl = S.note ? (
+  const noteStr = String(S.note ?? '')
+  const sign = /^[✓✗]/.exec(noteStr)?.[0]
+  const noteEl = noteStr ? (
     <Box key="cg-note" flexDirection="column">
       <Text color={P.secondary} wrap="wrap">
         {sign ? <Text color={sign === '✓' ? P.ok : P.bad}>{sign}</Text> : null}
-        {sign ? S.note.slice(1) : S.note}
+        {sign ? noteStr.slice(1) : noteStr}
       </Text>
     </Box>
   ) : null

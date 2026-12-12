@@ -12,6 +12,11 @@ import {
   parseStatusJson,
   recipeAutoGpus,
   safeJsonParse,
+  sanitizeActive,
+  sanitizeChecks,
+  sanitizeHistory,
+  sanitizePresets,
+  sanitizeRecipes,
   type ActiveSession,
   type AuthActionId,
   type ConfigSnapshot,
@@ -116,10 +121,14 @@ async function pollProgress($: $): Promise<void> {
         if (Array.isArray(p.active)) {
           // Preserve revealed plaintext key for existing sessions
           const prevKeys = new Map(S.active.map(a => [a.session, a.api_key_plain]))
-          S.active = p.active.map(a => ({ ...a, api_key_plain: prevKeys.get(a.session) }))
+          S.active = sanitizeActive(p.active).map(a => ({ ...a, api_key_plain: prevKeys.get(a.session) }))
         }
         if (p.logs && typeof p.logs === 'object') {
-          S.remoteLogs = { ...S.remoteLogs, ...p.logs }
+          const cleanLogs: Record<string, string[]> = {}
+          for (const [k, v] of Object.entries(p.logs)) {
+            if (Array.isArray(v)) cleanLogs[k] = v.map(line => String(line ?? ''))
+          }
+          S.remoteLogs = { ...S.remoteLogs, ...cleanLogs }
         }
         if (p.gpu_busy && typeof p.gpu_busy === 'object') {
           S.gpuBusy = p.gpu_busy
@@ -185,21 +194,16 @@ async function refreshAll($: $): Promise<void> {
       S.deployWorkerPid = snap.progress.pid
       if (!S.deployStartedAt) S.deployStartedAt = Date.now()
     }
-    if (Array.isArray(snap.active)) S.active = snap.active
-    if (Array.isArray(snap.history)) S.history = snap.history
-    if (snap.presets && typeof snap.presets === 'object') {
-      S.presets = Object.entries(snap.presets)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([name, p]) => ({
-          name,
-          recipe: String(p?.recipe ?? 'qwen4-fp8'),
-          gpu: String(p?.gpu ?? 'G4'),
-          model: String(p?.model ?? ''),
-          local_port: Number(p?.local_port ?? 8000),
-        }))
+    if (Array.isArray(snap.active)) {
+      const prevKeys = new Map(S.active.map(a => [a.session, a.api_key_plain]))
+      S.active = sanitizeActive(snap.active).map(a => ({ ...a, api_key_plain: prevKeys.get(a.session) }))
     }
-    if (Array.isArray(snap.doctor?.checks)) S.checks = snap.doctor.checks
-    if (Array.isArray(snap.recipes) && snap.recipes.length > 0) S.recipes = snap.recipes
+    if (Array.isArray(snap.history)) S.history = sanitizeHistory(snap.history)
+    if (snap.presets && typeof snap.presets === 'object') {
+      S.presets = sanitizePresets(snap.presets)
+    }
+    if (Array.isArray(snap.doctor?.checks)) S.checks = sanitizeChecks(snap.doctor.checks)
+    if (Array.isArray(snap.recipes) && snap.recipes.length > 0) S.recipes = sanitizeRecipes(snap.recipes)
     if (snap.config) S.config = { ...S.config, ...snap.config }
     if (snap.mutualist_path) S.mutualistPath = snap.mutualist_path
     if (snap.gpu_busy && typeof snap.gpu_busy === 'object') S.gpuBusy = snap.gpu_busy
@@ -408,7 +412,7 @@ async function doReplayAt($: $, idx: number): Promise<void> {
 async function doSavePreset($: $): Promise<void> {
   const item = S.history[S.selHistory]
   if (!item) return
-  const name = `${item.recipe}-${(item.gpu || 'gpu').toLowerCase()}`
+  const name = `${item.recipe || 'preset'}-${(item.gpu || 'gpu').toLowerCase()}`
   try {
     const r = await runCli($, ['preset', 'save', name, String(item.id), '--json'])
     S.note = r.exitCode === 0 ? `✓ saved preset ${name}` : `✗ ${(r.stderr || r.stdout).trim()}`
@@ -593,7 +597,8 @@ export const register: Register = (on, _options) => {
     const { Box, Button, Text } = $.ui.resolve(e) as Els
     const below = await next(e).catch(() => undefined)
     const first = S.active[0]
-    const label = first ? `${first.gpu} · ${first.model.split('/').pop()}` : 'colab-gpu'
+    const modelShort = String(first?.model ?? '').split('/').pop() || first?.recipe || 'model'
+    const label = first ? `${first.gpu || 'GPU'} · ${modelShort}` : 'colab-gpu'
     const btn = (
       <Button key="colab-gpu-hint" plain label={label} onPress={() => void togglePane($, first ? 'active' : 'deploy')}>
         <Text color={first ? 'success' : 'claude'}>⚡</Text> {label}
@@ -612,7 +617,15 @@ export const register: Register = (on, _options) => {
     if (e.surface === 'mobile') return next(e)
     return colabView($.ui.resolve(e) as Els, e.props, S, {
       close: () => void togglePane($),
-      setTab: t => { S.tab = t; S.note = ''; S.oauthUrl = ''; void redraw($) },
+      setTab: t => {
+        S.tab = t
+        S.note = ''
+        S.oauthUrl = ''
+        S.selActive = clampIndex(S.selActive, S.active.length)
+        S.selHistory = clampIndex(S.selHistory, S.history.length)
+        S.selPreset = clampIndex(S.selPreset, S.presets.length)
+        void redraw($)
+      },
       refresh: () => void refreshAll($),
       toggleDeployFocus: () => { S.deployFocus = S.deployFocus === 'recipes' ? 'gpus' : 'recipes'; void redraw($) },
       pickRecipe: (name, idx) => {
