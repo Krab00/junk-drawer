@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { buildVerifyWrapperCommand, runAgent, SYSTEM_PROMPT } from '../core/loop'
+import { buildVerifyWrapperCommand, promptInvitesQuestion, runAgent, SYSTEM_PROMPT } from '../core/loop'
 import { clearDiscoveredContextTokens, getDiscoveredContextTokens, setDiscoveredContextTokens } from '../core/endpoints'
 import type { Config, FsDirEntry, FsStat, History, Message } from '../core/contract'
 import { fakeDeps, reply, status, toolReply } from './fake-deps'
@@ -19,6 +19,7 @@ function mk(...args: Parameters<typeof fakeDeps>) {
 const body = (f: ReturnType<typeof mk>, n: number) => JSON.parse(f.requests[n]!.init.body)
 const saved = (f: ReturnType<typeof mk>, id: string): History => JSON.parse(f.files.get('/data/conversations/' + id + '.json')!)
 const parse = (o: unknown) => JSON.parse((o as { result: string }).result)
+const AUTO_ANSWER_WARNING = 'read_only: a question from the worker was auto-answered (see auto_answered_question); pass allow_questions: true to receive questions'
 // Every tool_call_id of every assistant message has its role:tool answer, except the pending one.
 function answered(h: History): boolean {
   const ids = h.messages.flatMap(m => (m.role === 'assistant' ? (m.tool_calls ?? []).map(c => c.id) : []))
@@ -141,7 +142,7 @@ test('loop: ask_caller -> needs_input; the next call answers the pending id and 
 test('loop: a malformed or second ask_caller gets an error tool message', async () => {
   const f = mk()
   f.replies.push(toolReply([['ask_caller', '{bad'], ['ask_caller', { question: 'Q1' }], ['ask_caller', { question: 'Q2' }], ['ask_caller', {}]]))
-  const r = await runAgent({ prompt: 'ask the caller for missing details' }, CFG, f.deps)
+  const r = await runAgent({ prompt: 'p' }, CFG, f.deps) // N4: write mode, the guard is off (0.4.0 prompt restored)
   expect(parse(r)).toMatchObject({ status: 'needs_input', mutualist_id: f.tag + 1, endpoint: 'default', question: 'Q1' })
   const h = saved(f, f.tag + 1)
   expect(h.pending_tool_call_id).toBe('call2')
@@ -1177,12 +1178,24 @@ test('AC8 (P2-6, P2-7, P3, N16, D14): 400 context overflow recovery, default 327
     else if (p.endsWith('.json')) histWrites++
     return origWrite(p, t)
   }
-  for (let s = 0; s < 7; s++) fD14.replies.push(toolReply([['shell', { command: 'echo ' + s }]]))
+  // N16 (A2-4): pure read steps keep the R6-9 saving; a re-read of an unchanged file does not mark the history dirty.
+  fD14.files.set('/work/r.txt', 'same')
+  for (let s = 0; s < 7; s++) fD14.replies.push(toolReply([['read_file', { path: 'r.txt' }]]))
   fD14.replies.push(reply({ content: 'all 7 done' }))
   const rD14 = parse(await runAgent({ prompt: '7 steps' }, CFG, fD14.deps))
   expect(rD14.steps).toBe(7)
   expect(histWrites).toBe(3) // n=0 (initial save), n=5 (checkpoint), final done
   expect(txWrites).toBe(3) // n=0 (step 1), n=5 (step 6), final done
+
+  // N16 (A2-4): every step that ran a tool with side effects (shell/Bash/Write/Edit) is saved in full
+  histWrites = 0
+  txWrites = 0
+  for (let s = 0; s < 7; s++) fD14.replies.push(toolReply([['shell', { command: 'echo ' + s }]]))
+  fD14.replies.push(reply({ content: 'all 7 shell done' }))
+  const rSh = parse(await runAgent({ prompt: '7 shell steps' }, CFG, fD14.deps))
+  expect(rSh.steps).toBe(7)
+  expect(histWrites).toBe(8) // after each of the 7 shell steps + final done
+  expect(txWrites).toBe(8)
 
   // When a step creates/modifies files, history.json IS saved immediately on that step (e.g. step n=1)
   const fDirty = mk()
@@ -1406,7 +1419,8 @@ test('AC2 (G2): suspect </think> split retries once with reasoning off, preserve
   const r = parse(await runAgent({ prompt: 'Reply with exact line', mode: 'read_only', reasoning: 'low' }, CFG, f.deps))
   expect(r.status).toBe('done')
   expect(r.result).toBe('The closing tag </think> ends a reasoning block.')
-  expect(r.warnings?.some((w: string) => w.includes('literal </think>'))).toBe(true)
+  // G2 r8: the retry answer (no reasoning) still quotes </think>, so the tag is part of the answer: no warning
+  expect(r.warnings).toBeUndefined()
   expect(body(f, 1).chat_template_kwargs).toEqual({ enable_thinking: false })
   expect(saved(f, r.mutualist_id).reasoning).toBe('low')
 
@@ -1500,7 +1514,7 @@ test('AC3 + AC4 + AC6 + AC7 (G3, G4/R6-3, G6, G7, G10, G11, G13): 503 node_unava
   const rl2 = parse(await runAgent({ prompt: 'two', mutualist_id: rl1.mutualist_id }, CFG, fLower.deps))
   expect(rl2.status).toBe('done')
   expect(rl2.result).toBe('lowered ok')
-  expect(rl2.context_window).toEqual({ tokens: 4096, source: 'discovered' })
+  expect(rl2.context_window).toEqual({ tokens: 4096, source: 'server_limit' }) // N9 (A2-2): was mislabelled 'discovered'
   expect(getDiscoveredContextTokens(CFG.baseUrl, CFG.model)).toBe(4096)
   clearDiscoveredContextTokens()
 
@@ -1549,7 +1563,14 @@ test('AC3 + AC4 + AC6 + AC7 (G3, G4/R6-3, G6, G7, G10, G11, G13): 503 node_unava
 
   // G11: buildVerifyWrapperCommand + wrapper noise suppression when marker missing
   const wCmd = buildVerifyWrapperCommand('echo "hi" && if then broken', '/work/sub', '/work')
-  expect(wCmd).toContain("bash -c 'echo \"hi\" && if then broken'")
+  expect(wCmd).toContain("mutualist-verify 'echo \"hi\" && if then broken' '/work/sub'")
+  // N3 + N12: the whole wrapper runs in an explicit bash; no temp file -> awk fallback still emits the RC marker; stdin is /dev/null
+  expect(wCmd).toMatch(/^bash -c '/)
+  expect(wCmd).toContain('mktemp /tmp/.mutualist-verify-XXXXXX')
+  expect(wCmd).toContain('_rc=${PIPESTATUS[0]}')
+  expect(wCmd).toContain('bash -c "$_c" </dev/null')
+  expect(wCmd).not.toContain('.mutualist-verify-%s')
+  expect(buildVerifyWrapperCommand('true', '/work', '/work').endsWith(" mutualist-verify 'true' ''")).toBe(true)
   expect(wCmd).toContain("head -n 60")
   expect(wCmd).toContain("tail -n 60")
   expect(wCmd).toContain("__MUTUALIST_RC__=%d")
@@ -1572,4 +1593,925 @@ test('AC3 + AC4 + AC6 + AC7 (G3, G4/R6-3, G6, G7, G10, G11, G13): 503 node_unava
   expect(tEntry.content.length).toBeGreaterThan(35_000)
   expect(tEntry.model_saw_truncated).toBe(true)
   expect(tEntry.model_content_chars).toBeLessThanOrEqual(30_500)
+})
+
+test('G2 + N7 (A1-1): sticky reasoning off after a split, strip_think_tags:false gate, stray reasoning with reasoning off, clean retry warning', async () => {
+  // (a) the L3-medium sequence: split -> retry (off) returns ask_caller -> guard auto-answers -> step 2 is sent with reasoning off
+  const f = mk()
+  f.replies.push(
+    reply({ content: 'quote it: Wrap text as <think>hidden</think> VISIBLE', reasoning_content: 'The user wants me to print. Wrap text as <think>hidden' }),
+    toolReply([['ask_caller', { question: 'Which line?' }]]),
+    reply({ content: 'VISIBLE' }),
+  )
+  const r = parse(await runAgent({ prompt: 'Print the line exactly.', mode: 'read_only', reasoning: 'medium' }, CFG, f.deps))
+  expect(r.status).toBe('done')
+  expect(r.result).toBe('VISIBLE')
+  expect(r.requests).toBe(3)
+  expect(body(f, 0).reasoning_effort).toBe('medium')
+  expect(body(f, 0).chat_template_kwargs).toEqual({ enable_thinking: true })
+  for (const i of [1, 2]) {
+    expect(body(f, i).reasoning_effort).toBeUndefined()
+    expect(body(f, i).chat_template_kwargs).toEqual({ enable_thinking: false })
+  }
+  expect(r.auto_answered_question).toBe('Which line?')
+  expect(r.warnings).toEqual(['Endpoint closed reasoning block at literal </think>; retried once with reasoning off; reasoning is off for the rest of this call', AUTO_ANSWER_WARNING])
+  expect(saved(f, r.mutualist_id).reasoning).toBe('medium')
+
+  // a split on a later step (sticky off already in force, request visibly off) is not retried again: 1 warning, no extra request
+  const f2 = mk()
+  f2.replies.push(
+    reply({ content: 'a</think>b', reasoning_content: 'r1' }),
+    toolReply([['read_file', { path: 'x' }]]),
+    reply({ content: 'c</think>d', reasoning_content: 'stray' }),
+  )
+  const r2 = parse(await runAgent({ prompt: 'go', mode: 'read_only', reasoning: 'high' }, CFG, f2.deps))
+  expect(r2.requests).toBe(3)
+  expect(body(f2, 2).chat_template_kwargs).toEqual({ enable_thinking: false })
+  expect(r2.result).toBe('c</think>d')
+  expect(r2.warnings?.length).toBe(2)
+  expect(r2.warnings?.[1]).toContain('although reasoning was off')
+
+  // (b) strip_think_tags:false -> 1 request, content unchanged, no warning
+  const g = mk()
+  g.replies.push(reply({ content: 'a</think>b', reasoning_content: 'r' }), reply({ content: 'never' }))
+  const rg = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low' }, { ...CFG, stripThinkTags: false }, g.deps))
+  expect(g.requests).toHaveLength(1)
+  expect(rg.result).toBe('a</think>b')
+  expect(rg.warnings).toBeUndefined()
+
+  // (c) reasoning off + stray reasoning_content -> 1 request + warning, answer kept
+  const h = mk()
+  h.replies.push(reply({ content: 'x</think>y', reasoning_content: 'stray' }), reply({ content: 'never' }))
+  const rh = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'off' }, CFG, h.deps))
+  expect(h.requests).toHaveLength(1)
+  expect(rh.result).toBe('x</think>y')
+  expect(rh.warnings).toEqual(['Endpoint returned reasoning_content although reasoning was off; the answer contains a literal </think> and was kept as returned (it may contain reasoning text)'])
+
+  // reasoning off where the body carries no off signal (omit / send_chat_template_kwargs:false): still no identical retry
+  for (const cfg of [{ ...CFG, reasoningOffMode: 'omit' as const }, { ...CFG, sendChatTemplateKwargs: false }]) {
+    const o = mk()
+    o.replies.push(reply({ content: 'x</think>y', reasoning_content: 'stray' }), reply({ content: 'never' }))
+    const ro = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'off' }, cfg, o.deps))
+    expect(o.requests).toHaveLength(1)
+    expect(ro.result).toBe('x</think>y')
+    expect(ro.warnings?.length).toBe(1)
+    expect(ro.warnings?.[0]).toContain('reasoning cannot be switched off on this endpoint') // A-2 wording
+  }
+  // with omit, a split after the retry (sticky off, body without signal) is kept with one warning, no third request
+  const om = mk()
+  om.replies.push(
+    reply({ content: 'a</think>b', reasoning_content: 'r1' }),
+    toolReply([['read_file', { path: 'x' }]]),
+    reply({ content: 'c</think>d', reasoning_content: 'r2' }),
+  )
+  const rom = parse(await runAgent({ prompt: 'go', mode: 'read_only', reasoning: 'low' }, { ...CFG, reasoningOffMode: 'omit' }, om.deps))
+  expect(om.requests).toHaveLength(3)
+  expect(rom.result).toBe('c</think>d')
+  expect(rom.warnings?.[0]).toContain('retried once without a reasoning request (reasoning_off_mode: omit cannot switch reasoning off)') // A-2
+  expect(rom.warnings?.[1]).toContain('reasoning cannot be switched off on this endpoint (reasoning_off_mode: omit)')
+
+  // (d) legit quote: both answers hold </think> -> retry answer used, no warning (see also AC2)
+  const k = mk()
+  k.replies.push(reply({ content: 'Tag </think> closes it. extra', reasoning_content: 'th' }), reply({ content: 'Tag </think> closes it.' }))
+  const rk = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low' }, CFG, k.deps))
+  expect(k.requests).toHaveLength(2)
+  expect(rk.result).toBe('Tag </think> closes it.')
+  expect(rk.warnings).toBeUndefined()
+
+  // retry fails -> first answer kept intact with a warning that says so
+  const m = mk()
+  m.replies.push(reply({ content: 'raw </think> answer', reasoning_content: 'r' }), status(500, {}, 'boom'))
+  const rm = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low' }, CFG, m.deps))
+  expect(rm.result).toBe('raw </think> answer')
+  expect(rm.warnings?.[0]).toContain('first answer was kept')
+})
+
+test('N4 + N11 (A1-3): ask_caller guard only in read_only, not on a needs_input answer, exemption table, auto_answered_question, allow_questions persists', async () => {
+  // write mode: first-action ask_caller reaches the caller, 1 request
+  const w = mk()
+  w.replies.push(toolReply([['ask_caller', { question: 'Which file name?' }]]))
+  const rw = parse(await runAgent({ prompt: 'Create a file with the text hi.', mode: 'write' }, CFG, w.deps))
+  expect(rw.status).toBe('needs_input')
+  expect(rw.question).toBe('Which file name?')
+  expect(w.requests).toHaveLength(1)
+  expect(rw.auto_answered_question).toBeUndefined()
+  // the live N4 prompt also reaches the caller
+  const w2 = mk()
+  w2.replies.push(toolReply([['ask_caller', { question: 'Name?' }]]))
+  const rw2 = parse(await runAgent({ prompt: 'Before creating anything, ask me which file name to use, then create that file with the text hi.', mode: 'write' }, CFG, w2.deps))
+  expect(rw2.status).toBe('needs_input')
+
+  // read_only + neutral prompt: auto-answer, field present (redacted, <= 300 chars), transcript marked, one hint warning (A4 H2)
+  const ro = mk()
+  const longQ = 'Q' + 'x'.repeat(400) + KEY
+  ro.replies.push(toolReply([['ask_caller', { question: longQ }]]), reply({ content: '51' }))
+  const rro = parse(await runAgent({ prompt: 'What is 17 * 3? Reply with the number only.', mode: 'read_only', reasoning: 'off' }, CFG, ro.deps))
+  expect(rro.status).toBe('done')
+  expect(rro.result).toBe('51')
+  expect(rro.auto_answered_question.length).toBe(300)
+  expect(rro.auto_answered_question.startsWith('Qxxx')).toBe(true)
+  expect(JSON.stringify(rro)).not.toContain(KEY)
+  expect(rro.warnings).toEqual([AUTO_ANSWER_WARNING])
+  const tx = JSON.parse(ro.files.get('/data/conversations/' + rro.mutualist_id + '.transcript.json')!) as { messages: { role: string; content: string }[] }
+  expect(tx.messages.some(m => m.role === 'system' && m.content.startsWith('[auto_answered_question] '))).toBe(true)
+  // the result of a call without a guard hit has no such field
+  const plain = mk()
+  plain.replies.push(reply({ content: 'ok' }))
+  expect(parse(await runAgent({ prompt: 'p', mode: 'read_only' }, CFG, plain.deps)).auto_answered_question).toBeUndefined()
+
+  // dialog: needs_input -> answer call -> a second first-action ask_caller still reaches the caller
+  const d = mk()
+  d.replies.push(toolReply([['ask_caller', { question: 'Which color?' }]]))
+  const rd1 = parse(await runAgent({ prompt: 'Ask me which color to use, then answer in upper case.', mode: 'read_only' }, CFG, d.deps))
+  expect(rd1.status).toBe('needs_input')
+  d.replies.push(toolReply([['ask_caller', { question: 'Which shade?' }]]))
+  const rd2 = parse(await runAgent({ prompt: 'blue', mutualist_id: rd1.mutualist_id }, CFG, d.deps))
+  expect(rd2.status).toBe('needs_input')
+  expect(rd2.question).toBe('Which shade?')
+  expect(rd2.auto_answered_question).toBeUndefined()
+  expect(d.requests).toHaveLength(2)
+
+  // exemption table
+  const exempt = [
+    'ask_caller', 'ask the caller', 'ask me which file name to use', 'If anything is unclear, ask before editing.',
+    'Ask the user which branch to deploy.', 'ask for confirmation', 'ask a clarifying question',
+    'zapytaj mnie o nazwę pliku', 'dopytaj, jeśli czegoś brakuje',
+    'Do not modify anything; ask me which file to read.', 'Use the ask_caller tool to ask the caller which color to use.',
+  ]
+  const notExempt = [
+    'Do not ask the caller anything.', "Don't ask me questions.", 'never ask the user', 'answer without asking', 'nie pytaj o nic',
+    '{"task": "Return a JSON object with keys a and b", "format": "json"}', 'What does the ask_price field mean?',
+    'Return a JSON object with the keys "a" (value 1) and "b" (value 2). Output the JSON only.', 'What is 17 * 3? Reply with the number only.',
+    'No need to ask the user, just do it.', 'You must not ask for confirmation.',
+    'confirm with me first', 'check with the user', // A4: no trigger word
+  ]
+  for (const p of exempt) expect([p, promptInvitesQuestion(p)]).toEqual([p, true])
+  for (const p of notExempt) expect([p, promptInvitesQuestion(p)]).toEqual([p, false])
+
+  // N11: allow_questions:false is stored; a continuation that omits it inherits it; an explicit value wins and is stored
+  const n = mk()
+  n.replies.push(reply({ content: 'one' }))
+  const rn1 = parse(await runAgent({ prompt: 'p', allow_questions: false }, CFG, n.deps))
+  expect(saved(n, rn1.mutualist_id).allow_questions).toBe(false)
+  n.replies.push(reply({ content: 'two' }))
+  await runAgent({ prompt: 'more', mutualist_id: rn1.mutualist_id }, CFG, n.deps)
+  const names = (i: number) => body(n, i).tools.map((t: { function: { name: string } }) => t.function.name)
+  expect(names(1)).not.toContain('ask_caller')
+  expect(body(n, 1).messages[0].content).toContain('allow_questions=false')
+  n.replies.push(reply({ content: 'three' }))
+  await runAgent({ prompt: 'again', mutualist_id: rn1.mutualist_id, allow_questions: true }, CFG, n.deps)
+  expect(names(2)).toContain('ask_caller')
+  expect(saved(n, rn1.mutualist_id).allow_questions).toBe(true) // F2: an explicit true is stored
+  n.replies.push(reply({ content: 'four' }))
+  await runAgent({ prompt: 'last', mutualist_id: rn1.mutualist_id }, CFG, n.deps)
+  expect(names(3)).toContain('ask_caller')
+})
+
+test('A2-2 + A2-3 + N17 (r8 A2): first-call discovery, server_limit, one summary per step, first-request 400 overflow, output-budget retry, legacy cwd warning', async () => {
+  clearDiscoveredContextTokens()
+  // D1: the first call runs discovery once beside its request and reports the discovered window
+  const fD = mk()
+  let discCalls = 0
+  fD.deps.discoverContextTokens = async ep => {
+    discCalls++
+    setDiscoveredContextTokens(ep.baseUrl, ep.model, 262144)
+    return 262144
+  }
+  fD.replies.push(reply({ content: 'OK' }))
+  const rD = parse(await runAgent({ prompt: 'Reply with OK.' }, CFG, fD.deps))
+  expect(rD.context_window).toEqual({ tokens: 262144, source: 'discovered' })
+  expect(discCalls).toBe(1)
+  expect(fD.requests).toHaveLength(1)
+  clearDiscoveredContextTokens()
+
+  // D1: a call whose compaction also needs the window shares the one discovery (no second call)
+  const fShare = mk()
+  let shareCalls = 0
+  fShare.deps.discoverContextTokens = async () => { shareCalls++; return undefined }
+  const legacy = (id: string, extra: Record<string, unknown> = {}) => fShare.files.set('/data/conversations/' + id + '.json', JSON.stringify({
+    endpoint: 'default',
+    model: CFG.model,
+    cwd: '/work',
+    write_root: '/work',
+    mode: 'write',
+    files_read: [],
+    files_created: [],
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'init' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'follow' },
+      { role: 'assistant', content: 'a2' },
+    ],
+    ...extra,
+  }))
+  legacy('share-id-1', { last_prompt_tokens: 30_000 })
+  fShare.replies.push(reply({ content: '# Handoff\nsummary' }), reply({ content: 'after compaction' }))
+  const rShare = parse(await runAgent({ prompt: 'next', mutualist_id: 'share-id-1' }, CFG, fShare.deps))
+  expect(rShare.result).toBe('after compaction')
+  expect(rShare.compacted).toBe(true)
+  expect(shareCalls).toBe(1)
+
+  // G4-5: a pre-step summary, then a 400 overflow in the same step -> no second summary, typed context_too_large naming the window
+  legacy('g45-id-1', { last_prompt_tokens: 30_000 })
+  const before = fShare.requests.length
+  fShare.replies.push(
+    reply({ content: '# Handoff\nsummary one' }),
+    status(400, {}, "This model's maximum context length is 32768 tokens. However, your messages resulted in 33000 tokens."),
+    reply({ content: '# Handoff\nsummary two' }),
+    reply({ content: 'never' }),
+  )
+  const d45 = await runAgent({ prompt: 'next', mutualist_id: 'g45-id-1' }, CFG, fShare.deps)
+  expect('deny' in d45).toBe(true)
+  const e45 = JSON.parse((d45 as { deny: string }).deny)
+  expect(e45.kind).toBe('context_too_large')
+  expect(e45.message).toContain('context window 32768 tokens (server_limit)')
+  expect(e45.message).toContain('prompt 33000 tokens')
+  expect(e45.message).toContain('one compaction already ran in this step')
+  expect(fShare.requests.length - before).toBe(2) // one summary + the overflowing request
+  fShare.replies.length = 0
+  clearDiscoveredContextTokens()
+
+  // D3: a 400 overflow on the very first request of a new conversation: the window is recorded, the message names it and the prompt size
+  const f400 = mk()
+  f400.replies.push(
+    status(400, {}, JSON.stringify({ error: { code: 'context_length_exceeded', message: "This model's maximum context length is 8192 tokens. However, your messages resulted in 9100 tokens." } })),
+    reply({ content: 'never' }),
+  )
+  const d400 = await runAgent({ prompt: 'Reply with the word OK.' }, CFG, f400.deps)
+  const e400 = JSON.parse((d400 as { deny: string }).deny)
+  expect(e400.kind).toBe('context_too_large')
+  expect(e400.message).toContain('context window 8192 tokens (server_limit)')
+  expect(e400.message).toContain('prompt 9100 tokens')
+  expect(f400.requests).toHaveLength(1)
+  expect(getDiscoveredContextTokens(CFG.baseUrl, CFG.model)).toBe(8192)
+  clearDiscoveredContextTokens()
+
+  // D3: the output budget caused the overflow (the prompt fits) -> one retry with a smaller max_tokens, kept for the call
+  const fCap = mk()
+  fCap.replies.push(
+    status(400, {}, "This model's maximum context length is 8192 tokens. However, you requested 10000 tokens (6000 in the messages, 4000 in the completion)."),
+    toolReply([['read_file', { path: 'missing.txt' }]]),
+    reply({ content: 'fits now' }),
+  )
+  const rCap = parse(await runAgent({ prompt: 'p', max_output_tokens: 4000 }, CFG, fCap.deps))
+  expect(rCap.status).toBe('done')
+  expect(rCap.result).toBe('fits now')
+  expect(fCap.requests).toHaveLength(3)
+  expect(body(fCap, 0).max_tokens).toBe(4000)
+  expect(body(fCap, 1).max_tokens).toBe(8192 - 6000 - 82)
+  expect(body(fCap, 2).max_tokens).toBe(8192 - 6000 - 82)
+  expect(rCap.warnings?.some((w: string) => w.includes('max_output_tokens lowered to 2110'))).toBe(true)
+  expect(rCap.context_window).toEqual({ tokens: 8192, source: 'server_limit' })
+  clearDiscoveredContextTokens()
+
+  // D3: too little room left for output -> no retry, context_too_large
+  const fNoRoom = mk()
+  fNoRoom.replies.push(status(400, {}, "This model's maximum context length is 8192 tokens. However, you requested 10000 tokens (8000 in the messages, 2000 in the completion)."), reply({ content: 'never' }))
+  const dNoRoom = await runAgent({ prompt: 'p', max_output_tokens: 2000 }, CFG, fNoRoom.deps)
+  expect(JSON.parse((dNoRoom as { deny: string }).deny).kind).toBe('context_too_large')
+  expect(fNoRoom.requests).toHaveLength(1)
+  clearDiscoveredContextTokens()
+
+  // N17: a history written before 0.5.0 has no cwd_explicit -> unknown -> no false cwd warning; cwd_explicit:false still warns
+  const fCwd = mk(() => ({ exitCode: 0, stdout: 'ok', stderr: '' }))
+  const legacyCwd = (id: string, extra: Record<string, unknown>) => fCwd.files.set('/data/conversations/' + id + '.json', JSON.stringify({
+    endpoint: 'default', model: CFG.model, cwd: '/work', write_root: '/work', mode: 'write', files_read: [], files_created: [],
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }],
+    ...extra,
+  }))
+  legacyCwd('old-id-1', {})
+  legacyCwd('new-id-1', { cwd_explicit: false })
+  fCwd.replies.push(toolReply([['shell', { command: 'echo 1' }]]), reply({ content: 'a' }), toolReply([['shell', { command: 'echo 2' }]]), reply({ content: 'b' }))
+  const rOld = parse(await runAgent({ prompt: 'go', mutualist_id: 'old-id-1' }, CFG, fCwd.deps))
+  const rNew = parse(await runAgent({ prompt: 'go', mutualist_id: 'new-id-1' }, CFG, fCwd.deps))
+  expect((rOld.warnings ?? []).some((w: string) => w.includes('cwd was not specified'))).toBe(false)
+  expect((rNew.warnings ?? []).some((w: string) => w.includes('cwd was not specified'))).toBe(true)
+})
+
+test('N9 (r8 A2): compaction uses the server limit even after a later /models fetch overwrote the discovered window', async () => {
+  clearDiscoveredContextTokens()
+  setDiscoveredContextTokens(CFG.baseUrl, CFG.model, 8192, Date.now(), { lowered: true })
+  setDiscoveredContextTokens(CFG.baseUrl, CFG.model, 262144) // e.g. Doctor or a discovery that landed after the 400
+  const f = mk()
+  f.files.set('/data/conversations/srvlim-id-1.json', JSON.stringify({
+    endpoint: 'default', model: CFG.model, cwd: '/work', write_root: '/work', mode: 'write', files_read: [], files_created: [],
+    last_prompt_tokens: 7500,
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'init' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'follow' },
+      { role: 'assistant', content: 'a2' },
+    ],
+  }))
+  f.replies.push(reply({ content: '# Handoff\nsummary' }), reply({ content: 'compacted at the server limit' }))
+  const r = parse(await runAgent({ prompt: 'next', mutualist_id: 'srvlim-id-1' }, CFG, f.deps))
+  expect(r.result).toBe('compacted at the server limit')
+  expect(r.compacted).toBe(true)
+  expect(r.compaction?.step2_handoff).toBe(true)
+  expect(f.requests).toHaveLength(2)
+  expect(r.context_window).toEqual({ tokens: 8192, source: 'server_limit' })
+  clearDiscoveredContextTokens()
+})
+
+test('A-2 (r8 A2 round 2): no identical retry, and true warnings when the off mapping only lowers or cannot switch reasoning off', async () => {
+  const split = () => reply({ content: 'a</think>b', reasoning_content: 'r' })
+  // omit / send_chat_template_kwargs:false with no reasoning input: the "off" body equals the sent body -> no retry
+  for (const [cfg, setting] of [[{ ...CFG, reasoningOffMode: 'omit' as const }, 'reasoning_off_mode: omit'], [{ ...CFG, sendChatTemplateKwargs: false }, 'send_chat_template_kwargs: false']] as const) {
+    const f = mk()
+    f.replies.push(split(), reply({ content: 'never' }))
+    const r = parse(await runAgent({ prompt: 'p', mode: 'read_only' }, cfg, f.deps))
+    expect(f.requests).toHaveLength(1)
+    expect(r.result).toBe('a</think>b')
+    expect(r.warnings).toEqual([`Endpoint closed reasoning block at literal </think>; reasoning cannot be switched off on this endpoint (${setting}), so no retry was sent; the answer contains a literal </think> and was kept as returned (it may contain reasoning text)`])
+    expect(r.warnings.join(' ')).not.toContain('reasoning is off')
+  }
+  // map_to_low + reasoning medium: the retry lowers reasoning (warning says lowered); a later split sends nothing more
+  const f = mk()
+  f.replies.push(split(), toolReply([['read_file', { path: 'x' }]]), reply({ content: 'c</think>d', reasoning_content: 'r2' }), reply({ content: 'never' }))
+  const r = parse(await runAgent({ prompt: 'go', mode: 'read_only', reasoning: 'medium' }, { ...CFG, reasoningOffMode: 'map_to_low' }, f.deps))
+  expect(f.requests).toHaveLength(3)
+  expect(body(f, 0).reasoning_effort).toBe('medium')
+  expect(body(f, 1).reasoning_effort).toBe('low')
+  expect(body(f, 2).reasoning_effort).toBe('low')
+  expect(r.result).toBe('c</think>d')
+  expect(r.warnings?.[0]).toContain('retried once with reasoning lowered (reasoning_off_mode: map_to_low), not off')
+  expect(r.warnings?.[0]).toContain('a later step may still split')
+  expect(r.warnings?.[1]).toContain('although reasoning was lowered (reasoning_off_mode: map_to_low); nothing lower is available')
+  expect(r.warnings.join(' ')).not.toContain('reasoning is off')
+  // map_to_low with reasoning already low: the off body equals the sent body -> no retry
+  const g = mk()
+  g.replies.push(split(), reply({ content: 'never' }))
+  const rg = parse(await runAgent({ prompt: 'go', mode: 'read_only', reasoning: 'low' }, { ...CFG, reasoningOffMode: 'map_to_low' }, g.deps))
+  expect(g.requests).toHaveLength(1)
+  expect(rg.warnings?.[0]).toContain('reasoning cannot be switched off on this endpoint (reasoning_off_mode: map_to_low), so no retry was sent')
+})
+
+test('A-4 + A-8 + A-5 + A-7 + A-11 (r8 A2 round 2): invitation table, linear cost, bounded discovery wait, code-point cut, persisted invitation', async () => {
+  const invites = [
+    'ask_caller', 'ask the caller', 'ask me which file name to use', 'If anything is unclear, ask before editing.', 'Ask the user which branch to deploy.',
+    'ask for confirmation', 'ask a clarifying question', 'zapytaj mnie o nazwę pliku', 'dopytaj, jeśli czegoś brakuje',
+    "Don't hesitate to ask if anything is unclear.", 'If not sure ask me.', 'Pytaj, jeśli coś jest niejasne.', 'Never commit, but ask me before pushing.',
+    'if you are not certain, ask me', 'when unsure ask me', 'jeśli nie masz pewności, zapytaj', 'Feel free to ask me questions.',
+    // A4: the lexical rule counts these (no direct negation before the trigger)
+    'Do not, under any circumstances, ask me anything.', 'Never, ever ask me.', 'Do not pause and ask me anything.',
+    'Answer directly; do not ask follow-up questions or ask for clarification.', 'Under no circumstances should you ask the user anything.', 'Ask me nothing.',
+    'List the questions users usually ask when onboarding.', 'Review the code; the reviewer will ask for changes later.',
+  ]
+  const notInvites = [
+    'Do not ask the caller anything.', "Don't ask me questions.", 'never ask the user', 'answer without asking', 'nie pytaj o nic', '{"task": "sum", "items": [1, 2]}',
+    'What does the ask_price field mean?',
+    'Dont ask me.', 'You should not ask the user.', 'Nie zadawaj pytań, bez pytania o nic.',
+    'confirm with me first', 'check with the user', // A4: no trigger word
+  ]
+  for (const s of invites) expect([s, promptInvitesQuestion(s)]).toEqual([s, true])
+  for (const s of notInvites) expect([s, promptInvitesQuestion(s)]).toEqual([s, false])
+  expect(promptInvitesQuestion('Do not modify anything and ask me if unsure.')).toBe(true) // A4: "and" stands between the negator and the trigger
+  // A-8: linear cost
+  const big = 'do not ask me '.repeat(Math.ceil(1_000_000 / 14))
+  const t0 = Date.now()
+  expect(promptInvitesQuestion(big)).toBe(false)
+  expect(Date.now() - t0).toBeLessThan(200)
+
+  // A-5: a never-settling discovery does not hang the call; the wait goes through deps.sleep (1500 ms)
+  const fh = mk()
+  fh.deps.discoverContextTokens = () => new Promise(() => {})
+  fh.replies.push(reply({ content: 'ok' }))
+  const rh = await Promise.race([runAgent({ prompt: 'p' }, CFG, fh.deps).then(r => parse(r)), new Promise(res => setTimeout(() => res('HUNG'), 1000))])
+  expect(rh).not.toBe('HUNG')
+  expect((rh as { result: string }).result).toBe('ok')
+  expect(fh.sleeps).toEqual([1500])
+  // aborted call: no wait at all
+  const fa = mk()
+  fa.deps.discoverContextTokens = () => new Promise(() => {})
+  fa.replies.push(toolReply([['read_file', { path: 'x' }]]))
+  fa.deps.readFile = async () => { fa.abort(); throw new Error('ENOENT') }
+  const da = await Promise.race([runAgent({ prompt: 'p' }, CFG, fa.deps), new Promise(res => setTimeout(() => res('HUNG'), 1000))])
+  expect(da).not.toBe('HUNG')
+  expect(fa.sleeps).toEqual([])
+
+  // A-7: the auto-answered question is cut at a code-point boundary
+  const fq = mk()
+  fq.replies.push(toolReply([['ask_caller', { question: 'a'.repeat(299) + '\u{1F600}tail' }]]), reply({ content: 'ok' }))
+  const rq = parse(await runAgent({ prompt: 'p', mode: 'read_only' }, CFG, fq.deps))
+  expect(rq.auto_answered_question).toBe('a'.repeat(299))
+
+  // A-11 (reviewer P7): the invitation survives a continue: true call with an empty prompt
+  const f7 = mk()
+  f7.files.set('/work/a.txt', 'hello')
+  f7.replies.push(toolReply([['read_file', { path: '/work/a.txt' }]]))
+  const r1 = parse(await runAgent({ prompt: 'Inspect a.txt; ask me before concluding.', mode: 'read_only', max_steps: 1 }, CFG, f7.deps))
+  expect(r1.status).toBe('incomplete')
+  expect(saved(f7, r1.mutualist_id).question_invited).toBe(true)
+  f7.replies.push(toolReply([['ask_caller', { question: 'Which conclusion do you want?' }]]), reply({ content: 'guessed' }))
+  const r2 = parse(await runAgent({ mutualist_id: r1.mutualist_id, continue: true, prompt: '' }, CFG, f7.deps))
+  expect(r2.status).toBe('needs_input')
+  expect(r2.question).toBe('Which conclusion do you want?')
+  expect(r2.auto_answered_question).toBeUndefined()
+  // the answer call keeps the stored value; a new non-empty prompt without an invitation re-evaluates it
+  f7.replies.length = 0
+  f7.replies.push(reply({ content: 'thanks' }))
+  await runAgent({ mutualist_id: r1.mutualist_id, prompt: 'the short one' }, CFG, f7.deps)
+  expect(saved(f7, r1.mutualist_id).question_invited).toBe(true)
+  f7.replies.push(toolReply([['ask_caller', { question: 'again?' }]]), reply({ content: 'direct' }))
+  const r4 = parse(await runAgent({ mutualist_id: r1.mutualist_id, prompt: 'Now summarise it.' }, CFG, f7.deps))
+  expect(r4.auto_answered_question).toBe('again?')
+  expect(saved(f7, r1.mutualist_id).question_invited).toBeUndefined()
+})
+
+test('F1 (r8 A4): lexical invitation rule (triggers, direct negation, fences ignored, 4000-unit window): spec, old, reviewer rows and briefs', () => {
+  // A4 spec examples (each value follows from the rule)
+  const specRows: [string, boolean][] = [
+    ['Feel free to ask questions.', true],
+    ['If anything is unclear ask me.', true],
+    ['- Ask me before running any script.', true],
+    ['**Ask me** before touching migrations.', true],
+    ["Don't hesitate to ask.", true],
+    ['Nie wahaj się pytać.', true],
+    ['Możesz też mnie zapytać o kontekst.', true],
+    ['Jak nie wiesz to zapytaj.', true],
+    ["If you don't know ask me.", true],
+    ['Use \u0060ask_caller\u0060 when blocked.', true],
+    ['Do not ask me anything; just answer.', false],
+    ['Never ask the user.', false],
+    ['Do not use ask_caller.', false],
+    ["Don't call the ask_caller tool.", false],
+    ['No need to ask.', false],
+    ['Nie pytaj mnie o nic.', false],
+    ['Nie musisz pytać.', false],
+    ['What is 17 * 3? Reply with the number only.', false],
+    ['The dialog asks the user twice.', false],
+    ['Proceed without asking.', false],
+    // accepted by the rule (pinned)
+    ['Do not, under any circumstances, ask me.', true],
+    ['Users often ask me about X; summarize the log.', true],
+    ['Summarize this text: "ask me later".', true],
+    // A4b: backtick, asterisk and double quotes do not cut the negation path; commas still do
+    ['Do not use \u0060ask_caller\u0060.', false],
+    ['Don\'t call the \u0060ask_caller\u0060 tool.', false],
+    ['Do **not** ask me.', false],
+    ['Never "ask" the user.', false],
+    ['Never “ask” the user.', false],
+    ['Use \u0060ask_caller\u0060 when blocked.', true],
+    ['Do not, under any circumstances, ask me.', true],
+    ['Never, ever ask me.', true],
+  ]
+  for (const [s, want] of specRows) expect([s, promptInvitesQuestion(s)]).toEqual([s, want])
+  // window: only the first and the last 2000 units of a prompt over 4000 units are read; fenced blocks are ignored
+  const mid = 'x '.repeat(2500) + 'ask me ' + 'x '.repeat(2496) + '.'
+  expect(mid.length).toBe(10000)
+  expect(promptInvitesQuestion(mid)).toBe(false)
+  const late = 'x '.repeat(4500) + 'ask me ' + 'x '.repeat(496) + '.'
+  expect(late.length).toBe(10000)
+  expect(promptInvitesQuestion(late)).toBe(true)
+  expect(promptInvitesQuestion('Summarize the log.\n\u0060\u0060\u0060\nask me\n\u0060\u0060\u0060\nDone.')).toBe(false)
+  expect(promptInvitesQuestion('Summarize the log.\n\u0060\u0060\u0060\nask me (unclosed fence)')).toBe(false)
+  expect(promptInvitesQuestion('\u0060\u0060\u0060a\u0060\u0060\u0060 ask \u0060\u0060\u0060b\u0060\u0060\u0060')).toBe(true)
+
+  // the rows of the old F1 table (r8 A3), re-derived by the rule; "was" = the old expected value
+  const oldRows: [string, boolean][] = [
+    ['ask_caller', true], ['ask the caller', true], ['ask me which file name to use', true], ['If anything is unclear, ask before editing.', true],
+    ['Ask the user which branch to deploy.', true], ['ask for confirmation', true], ['ask a clarifying question', true],
+    ['confirm with me first', false], // was true
+    ['check with the user', false], // was true
+    ['zapytaj mnie o nazwę pliku', true], ['dopytaj, jeśli czegoś brakuje', true], ["Don't hesitate to ask if anything is unclear.", true],
+    ['If not sure ask me.', true], ['Pytaj, jeśli coś jest niejasne.', true], ['Never commit, but ask me before pushing.', true],
+    ['Feel free to ask questions.', true], ['If in doubt, ask.', true],
+    ['Do not proceed without asking me first.', false], // was true
+    ['Możesz zadać pytanie, jeśli trzeba.', false], // was true
+    ['if you are not certain ask', true], ['when unsure ask', true], ['jeśli nie masz pewności zapytaj', true], ['Questions are welcome; use \u0060ask_caller\u0060.', true],
+    ['Before you answer, use the ask_caller tool to ask the caller which color to use. After the caller answers, reply with that color in upper case and nothing else.', true],
+    ['Do not ask the caller anything.', false], ["Don't ask me questions.", false], ['never ask the user', false], ['answer without asking', false], ['nie pytaj o nic', false],
+    ['{"task": "Return a JSON object with keys a and b", "format": "json"}', false],
+    ['Do not, under any circumstances, ask me anything.', true], // was false
+    ['Never, ever ask me.', true], // was false
+    ['Do not pause and ask me anything.', true], // was false
+    ['Answer directly; do not ask follow-up questions or ask for clarification.', true], // was false
+    ['Under no circumstances should you ask the user anything.', true], // was false
+    ['Ask me nothing.', true], // was false
+    ['List the questions users usually ask when onboarding.', true], // was false
+    ['Review the code; the reviewer will ask for changes later.', true], // was false
+    ['You may not ask the caller.', false],
+    ['Work autonomously; do not ask questions.\n\n\u0060\u0060\u0060ts\n// calls ask_caller\nfunction f() { return askCaller() }\n\u0060\u0060\u0060', false],
+    ['The spec says the CLI should "ask the user for confirmation before deleting". Do not ask me anything; I\'m offline.', true], // was false
+    ["Translate this sentence: 'Ask me anything.'", false], ["Grep for 'ask the user' in the docs and list the files.", false],
+    ['{"note":"the reviewer may ask me for changes"}', true], // was false
+    ["Przetłumacz zdanie: 'Zapytaj mnie jutro'.", false],
+    ['Users often ask me why the build is slow. Find out why.', true], // was false
+    ['Please do not, ever, ask me.', true], // was false
+    ['Explain what the function ask_caller does in core/loop.ts.', true], // was false
+    ['Do not modify anything and ask me if unsure.', true], // was false
+  ]
+  for (const [s, want] of oldRows) expect([s, promptInvitesQuestion(s)]).toEqual([s, want])
+  // 61 of the second reviewer's 62 rows (r8 A3; the "The user said: ask me later" row was never in the table), re-derived by the rule; "was" = that reviewer's intended value
+  const reviewerRows: [string, boolean][] = [
+    ["If anything is unclear, ask me.", true],
+    ["If you don't know which file to change, ask me.", true],
+    ["If you can't find the config, ask me before guessing.", true],
+    ["Don't touch the database; ask me first.", true],
+    ["Don't touch the database, ask me first.", true],
+    ["Do not modify tests. If a test fails, ask me.", true],
+    ["If the tests don't pass, ask me before changing them.", true],
+    ["If anything is unclear, don't guess - ask me.", true],
+    ["If anything is unclear, don't guess, ask me.", true],
+    ["Never commit. Ask me if you need to commit.", true],
+    ["Read the repo without modifying anything, and ask me if something is ambiguous.", true],
+    ["Feel free to ask questions.", true],
+    ["You can ask me questions if needed.", true],
+    ["Please ask clarifying questions before you start.", true],
+    ["If in doubt, ask.", true],
+    ["When unsure, ask the user.", true],
+    ["Ask questions if the requirements are ambiguous.", true],
+    ["You may ask me for clarification.", true],
+    ["Questions are welcome; use ask_caller.", true],
+    ["Check with me before deleting anything.", false], // was true
+    ["Before you change the schema, confirm with the user.", false], // was true
+    ["It's fine to ask if you are stuck.", true],
+    ["Don't assume anything about the API; ask me.", true],
+    ["Do not proceed without asking me first.", false], // was true
+    ["You're allowed to ask the user one question.", true],
+    ["Jeśli czegoś nie wiesz, zapytaj mnie.", true],
+    ["Jeśli coś nie jest jasne, dopytaj.", true],
+    ["Nie zgaduj, zapytaj.", true],
+    ["Nie zmieniaj testów; jeśli coś się nie zgadza, zapytaj mnie.", true],
+    ["W razie wątpliwości pytaj.", true],
+    ["Możesz zadać pytanie, jeśli trzeba.", false], // was true
+    ["Gdy nie znajdziesz pliku, zapytaj.", true],
+    ["Śmiało pytaj, jeśli coś jest niejasne.", true],
+    ["Do not ask me anything.", false],
+    ["Don't ask questions; just do it.", false],
+    ["No questions, please. Just answer.", false],
+    ["Answer directly without asking.", false],
+    ["Avoid asking the user anything.", false],
+    ["Refrain from asking me questions.", false],
+    ["Never ask the caller.", false],
+    ["You must answer without any questions to me.", false],
+    ["Summarize what customers ask us most often in support tickets.", true], // was false
+    ["Translate this sentence: 'Ask me anything.'", false],
+    ["Write a FAQ page. Example entry: Q: Can I ask the operator for a refund? A: Yes.", true], // was false
+    ["Explain what the function ask_caller does in core/loop.ts.", true], // was false
+    ["Review the PR. The author wrote: \"please ask first before merging\".", true], // was false
+    ["Users often ask me why the build is slow. Find out why.", true], // was false
+    ["Grep for 'ask the user' in the docs and list the files.", false],
+    ["Implement a CLI flag --ask-first that prompts the user.", true], // was false
+    ["Write a function that asks the user for their name: \n\n```py\ndef ask():\n    # ask the user\n    return input('name? ')\n```", false],
+    ["Do not stop for questions. Work autonomously; the user will check later.", false],
+    ["Work autonomously. I will not answer questions.", false],
+    ["I'm away, so don't wait for me and don't ask.", false],
+    ["Nie zadawaj pytań, po prostu zrób.", false],
+    ["Nie pytaj mnie o nic.", false],
+    ["Bez pytań, działaj sam.", false],
+    ["Przetłumacz zdanie: 'Zapytaj mnie jutro'.", false],
+    ['{"task":"summarize","note":"the reviewer may ask me for changes"}', true], // was false
+    ["Do not ask me, ask the docs.", true], // was false
+    ["Instead of asking me, read the README.", false],
+    ["Don't ask me; ask the logs instead.", true], // was false
+  ]
+  for (const [s, want] of reviewerRows) expect([s, promptInvitesQuestion(s)]).toEqual([s, want])
+  // the third reviewer's 56 probe rows (invite4.ts), value by the rule; "intent" = the reviewer's intended value where it differs
+  const probeRows: [string, boolean][] = [
+  // bullets / markdown
+    ["Review src/auth for bugs.\n- Do not edit files.\n- Ask me before running any script.", true],
+    ["Constraints:\n* read only\n* ask me if the schema is unclear", true],
+    ["**Ask me** before touching migrations.", true],
+    ["Summarize the module (ask me if the scope is unclear).", true],
+    ["> Ask the user which branch to inspect.", true],
+    ["1) Read the README 2) ask me which section matters", true],
+  // commaless conditions
+    ["If anything is unclear ask me.", true],
+    ["If something is ambiguous ask me first.", true],
+    ["If you need more context just ask.", true],
+    ["Any questions, just ask.", true],
+    ["Let me know if anything is unclear.", false], // intent true
+    ["You're welcome to ask questions.", true],
+    ["Review the diff without running it and ask me about anything unclear.", true],
+    ["Never hesitate to ask me.", true],
+    ["Make no changes without asking me first.", false], // intent true
+    ["You cannot proceed without asking me first.", false], // intent true
+    ["If in doubt, ask or skip the file.", true],
+  // Polish
+    ["Nie wahaj się pytać, jeśli coś jest niejasne.", true],
+    ["Nie krępuj się zapytać o szczegóły.", true],
+    ["Bez wahania zapytaj mnie, gdy coś się nie zgadza.", true],
+    ["Nie, zapytaj najpierw użytkownika.", true],
+    ["Możesz też mnie zapytać o kontekst.", true],
+    ["Daj znać, jeśli coś jest niejasne.", false], // intent true
+    ["Jak nie wiesz to zapytaj.", true],
+    ["Przejrzyj moduł auth i zapytaj mnie, jeśli coś jest niejasne.", true],
+    ["W razie wątpliwości pytaj.", true],
+    ["Pytajcie, jeśli trzeba.", false], // intent true
+  // realistic briefs EN
+    ["You are reviewing PR #42 (read-only). Goal: find correctness bugs in core/loop.ts. Report file:line and a one-line reason for each. If the intent of a change is unclear, ask me before guessing.", true],
+    ["Task: audit the retry logic in http.ts. Scope: read-only. Output: a table. Notes: the code uses the '90s style naming. If anything is unclear, ask me. Keep the users' settings in mind.", true],
+    ["Measure nothing; just read. The panel is 27\" wide in the mock. If unsure, ask me. The header is 3\" tall.", true],
+  // realistic briefs PL
+    ["Zadanie: przejrzyj katalog core/ (tylko odczyt). Wypisz funkcje bez testów. Nie zgaduj tylko zapytaj, jeśli nazwa jest niejasna.", true],
+    ["Przeanalizuj plik config.yaml. Jeśli czegoś nie rozumiesz, zapytaj mnie, zanim cokolwiek opiszesz.", true],
+  // FP candidates
+    ["Do not edit files, install packages, or ask me anything.", true], // intent false
+    ["Never push, merge, or ask the user for approval; just report.", true], // intent false
+    ["Don't touch src/app.ts or ask me anything; just report.", true], // intent false
+    ["Do not modify config.json and ask me nothing else... actually just do not ask me anything.", true], // intent false
+    ["Check whether the installer remembers to ask the user before overwriting files.", true], // intent false
+    ["Review the dialog code that is supposed to ask the user for confirmation.", true], // intent false
+    ["Summarize the doc. If the doc says to ask the user, note it in the summary.", true], // intent false
+    ["The CLI prompts for the path and then ask the user for a token; find the bug in that flow.", true], // intent false
+    ["Find out whether it is possible to ask the user for consent twice in onboarding.ts.", true], // intent false
+    ["Opisz, jak działa funkcja pytaj() w module chat.", true], // intent false
+    ["Endpoint /zapytaj zwraca 500; znajdź przyczynę w logach.", true], // intent false
+    ["Przycisk Zapytaj eksperta nie działa; sprawdź handler.", true], // intent false
+    ["Work autonomously. Do not ask me anything. (I am offline.) If unsure, pick the safest option.", false],
+    ["Do not use ask_caller.", false],
+    ["Don't call ask_caller; decide yourself.", false],
+    ["Read e.g. main.ts. Do not ask me, ever.", false],
+    ["Do not modify main.py and ask me before anything else? No - never ask me.", true], // intent false
+    ["Answer only from the code. No questions to me, please; ask nobody.", true], // intent false
+    ["Don't ask the user. Ask yourself whether the test is flaky.", true], // intent false
+    ["Never ask me. If you are stuck, ask yourself what the simplest fix is.", true], // intent false
+    ["Users who ask for help get routed to support; explain the routing in router.ts.", true], // intent false
+    ["Don't, under any circumstances (even if stuck), ask me anything.", true], // intent false
+    ["Nie pytaj mnie o nic, działaj samodzielnie.", false],
+    ["Bez pytań, po prostu zrób przegląd.", false],
+  ]
+  expect(probeRows).toHaveLength(56)
+  for (const [s, want] of probeRows) expect([s, promptInvitesQuestion(s)]).toEqual([s, want])
+  // the reviewer's 10 multi-paragraph briefs (r8 A3), re-derived by the rule
+  const briefs: [string, boolean, string][] = [
+ [`Task: refactor the retry logic in core/http.ts.
+
+Constraints:
+- Don't modify tests.
+- Don't change public types.
+
+If anything is unclear, ask me before editing.`, true, 'bullets + separate invitation paragraph'],
+ [`Task: add input validation to parseConfig.
+
+Constraints: don't modify tests, don't touch the CLI, and if you are unsure about the schema, ask me first.`, true, 'constraint sentence ending in invitation'],
+ [`Review this snippet and report bugs. Work autonomously; do not ask questions.
+
+\`\`\`ts
+// when the tool needs input it calls ask_caller
+function onMissing() { return askCaller('ask the user for the path') }
+\`\`\``, false, 'code block mentioning ask_caller, explicit no-questions'],
+ [`Summarize the support thread below. Work autonomously.
+
+The user wrote: "I'd rather you ask me later, I'm busy now."
+Support replied: "Sure, we'll check with the user tomorrow."`, true, 'quoted user messages'], // was false,
+ [`{"task":"classify","items":["ask me anything","help"],"labels":["question","request"]}
+
+Classify each item. If a label is ambiguous, ask me.`, true, 'JSON blob + trailing invitation'],
+ [`{"task":"classify","items":["ask me anything","confirm with the user"]}
+
+Classify each item and return JSON only.`, true, 'JSON blob, no invitation'], // was false,
+ [`Zadanie: przejrzyj moduł loop.ts.
+
+Ograniczenia:
+- Nie zmieniaj testów.
+- Nie dotykaj README.
+
+Jeśli czegoś nie rozumiesz, zapytaj mnie, zanim coś zmienisz.`, true, 'PL bullets + conditional invitation'],
+ [`Zadanie: napraw błąd w parserze. Nie zmieniaj API, a jeśli coś będzie niejasne, dopytaj.`, true, 'PL one sentence, contrastless'],
+ [`Przeanalizuj log poniżej i podsumuj. Działaj samodzielnie.
+
+Użytkownik napisał: "zapytaj mnie jutro o deploy".`, true, 'PL quoted user'], // was false,
+ [`Implement the feature described in docs/spec.md. The spec says the CLI should "ask the user for confirmation before deleting". Do not ask me anything; I'm offline.`, true, 'spec quote + explicit do not ask'], // was false,
+]
+  for (const [s, want, label] of briefs) expect([label, promptInvitesQuestion(s)]).toEqual([label, want])
+})
+
+test('F1 cost (r8 A4): 1 MB hostile inputs each take under 100 ms', () => {
+  const MB = 1_000_000
+  const shapes: [string, string][] = [
+    ['„x“ pairs + ”', '„x“'.repeat(Math.ceil(MB / 3)) + '”'],
+    ['fences', '\u0060\u0060\u0060'.repeat(Math.ceil(MB / 3))],
+    ['ask', 'ask '.repeat(MB / 4)],
+    ['not', 'not '.repeat(MB / 4)],
+    ['do not to to ask', 'do not to to ask '.repeat(Math.ceil(MB / 17))],
+    ['one token', 'a'.repeat(MB)],
+    ['a + spaces + ask', 'a' + ' '.repeat(MB) + 'ask'],
+    ['not *"\u0060 + ask', 'not *"\u0060'.repeat(MB / 8) + ' ask'],
+  ]
+  for (const [label, s] of shapes) {
+    const t0 = Date.now()
+    promptInvitesQuestion(s)
+    expect([label, Date.now() - t0 < 100]).toEqual([label, true])
+  }
+})
+
+test('A4c (r8 review 5: R5A-1, R5A-3): malformed discarded tool calls never throw; rule and H3 edges pinned', async () => {
+  // R5A-1: a think-split first reply with malformed tool calls, then a clean retry: done with the retry answer
+  const splitRun = async (tool_calls: unknown, cfg: Config = CFG) => {
+    const f = mk()
+    f.replies.push(reply({ content: 'a</think>b', reasoning_content: 'r', tool_calls } as never), reply({ content: 'clean' }))
+    const out = await runAgent({ prompt: 'go', mode: 'read_only' }, cfg, f.deps) as { result?: string }
+    expect(out.result).toBeDefined()
+    const r = parse(out)
+    const tx = JSON.parse(f.files.get('/data/conversations/' + r.mutualist_id + '.transcript.json')!) as { messages: { role: string; content: string }[] }
+    const e = tx.messages.find(m => m.role === 'system' && m.content.startsWith('[think_split_retry] '))!
+    return { r, entry: JSON.parse(e.content.slice('[think_split_retry] '.length)) }
+  }
+  const objArgs = [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: { path: '/work/a' } } }]
+  const m1 = await splitRun(objArgs)
+  expect([m1.r.status, m1.r.result]).toEqual(['done', 'clean'])
+  expect(m1.entry.discarded.tool_calls).toEqual([{ name: 'read_file', arguments: '{"path":"/work/a"}' }])
+  const m2 = await splitRun([null])
+  expect([m2.r.status, m2.r.result]).toEqual(['done', 'clean'])
+  expect(m2.entry.discarded.tool_calls).toBeUndefined()
+  const m3 = await splitRun([{ id: 'c1', type: 'function' }])
+  expect([m3.r.status, m3.r.result]).toEqual(['done', 'clean'])
+  expect(m3.entry.discarded.tool_calls).toEqual([{ name: '', arguments: '' }])
+  const m4 = await splitRun([{ id: 'c1', type: 'function', function: { name: 42, arguments: '{}' } }])
+  expect([m4.r.status, m4.r.result]).toEqual(['done', 'clean'])
+  expect(m4.entry.discarded.tool_calls).toEqual([{ name: '42', arguments: '{}' }])
+  const m5 = await splitRun(objArgs, { ...CFG, apiKey: '' })
+  expect([m5.r.status, m5.r.result]).toEqual(['done', 'clean'])
+  expect(m5.entry.discarded.tool_calls).toEqual([{ name: 'read_file', arguments: '{"path":"/work/a"}' }])
+  // R5A-3 (H3): tool-call arguments cut at a code-point boundary; a key in the tool name is redacted before the cut
+  const h3 = await splitRun([
+    { id: 'c1', type: 'function', function: { name: 'tool_' + KEY, arguments: 'a'.repeat(1999) + '\u{1F600}z' } },
+    { id: 'c2', type: 'function', function: { name: 'n'.repeat(1995) + KEY, arguments: '' } },
+  ])
+  expect(h3.entry.discarded.tool_calls).toEqual([
+    { name: 'tool_[redacted]', arguments: 'a'.repeat(1999) },
+    { name: 'n'.repeat(1995) + '[reda', arguments: '' },
+  ])
+
+  // R5A-3 (rule): values derived by hand from the rule
+  const rows: [string, boolean][] = [
+    ['Do not just please even ask.', true], // 3 fillers: the walk stops before the negator
+    ['Do not please even ask.', false], // 2 fillers
+    ['Nie „pytaj” mnie.', false], // „ on the negation path
+    ['You cant ask me.', false],
+    ['Spytac mnie, jesli trzeba.', true],
+    ['Możesz dopytać.', true],
+    ['Nie wolno ci pytać.', false], // fillers ci + wolno
+    ['Never ever ask.', false], // filler ever
+    ['Don’t ask me.', false], // typographic apostrophe
+  ]
+  for (const [s, want] of rows) expect([s, promptInvitesQuestion(s)]).toEqual([s, want])
+  // window boundary: 4000 units are read whole; at 4001 the middle unit (index 2000) is dropped
+  const w4000 = ' '.repeat(1998) + 'ask' + ' '.repeat(1999)
+  expect(w4000.length).toBe(4000)
+  expect(promptInvitesQuestion(w4000)).toBe(true)
+  const w4001 = ' '.repeat(1998) + 'ask' + ' '.repeat(2000)
+  expect(w4001.length).toBe(4001)
+  expect(promptInvitesQuestion(w4001)).toBe(false)
+  // the seam is a newline: the head's "as" and the tail's "k" do not join into "ask"
+  const seam = ' '.repeat(1998) + 'as' + 'q'.repeat(10) + 'k' + ' '.repeat(1999)
+  expect(promptInvitesQuestion(seam)).toBe(false)
+})
+
+test('F2 (r8 A3): an explicit allow_questions: true turns the read_only guard off, is stored and inherited; absent keeps the heuristic', async () => {
+  // F2: an explicit allow_questions: true turns the read_only guard off for a neutral prompt, is stored and inherited
+  const a = mk()
+  a.replies.push(toolReply([['ask_caller', { question: 'Which unit?' }]]))
+  const ra = parse(await runAgent({ prompt: 'What is 17 * 3?', mode: 'read_only', allow_questions: true }, CFG, a.deps))
+  expect(ra.status).toBe('needs_input')
+  expect(ra.question).toBe('Which unit?')
+  expect(ra.auto_answered_question).toBeUndefined()
+  expect(saved(a, ra.mutualist_id).allow_questions).toBe(true)
+  a.replies.push(reply({ content: '51' }))
+  parse(await runAgent({ prompt: 'plain', mutualist_id: ra.mutualist_id }, CFG, a.deps))
+  a.replies.push(toolReply([['ask_caller', { question: 'Again?' }]]))
+  const ra3 = parse(await runAgent({ prompt: 'Now 18 * 3.', mutualist_id: ra.mutualist_id }, CFG, a.deps))
+  expect(ra3.status).toBe('needs_input') // stored true is inherited by a continuation that omits the input
+  expect(ra3.auto_answered_question).toBeUndefined()
+  // absent input: the heuristic (neutral prompt -> auto-answer), nothing stored
+  const h = mk()
+  h.replies.push(toolReply([['ask_caller', { question: 'Unit?' }]]), reply({ content: '51' }))
+  const rh = parse(await runAgent({ prompt: 'What is 17 * 3?', mode: 'read_only' }, CFG, h.deps))
+  expect(rh.auto_answered_question).toBe('Unit?')
+  expect(saved(h, rh.mutualist_id).allow_questions).toBeUndefined()
+  // an old history without the field keeps the heuristic on continuation
+  h.replies.push(toolReply([['ask_caller', { question: 'Unit2?' }]]), reply({ content: '54' }))
+  expect(parse(await runAgent({ prompt: 'Now 18 * 3.', mutualist_id: rh.mutualist_id }, CFG, h.deps)).auto_answered_question).toBe('Unit2?')
+  // explicit false is stored and inherited (no tool); explicit true afterwards wins and is stored
+  const n = mk()
+  n.replies.push(reply({ content: 'one' }))
+  const rn = parse(await runAgent({ prompt: 'p', mode: 'read_only', allow_questions: false }, CFG, n.deps))
+  n.replies.push(reply({ content: 'two' }))
+  await runAgent({ prompt: 'q', mutualist_id: rn.mutualist_id }, CFG, n.deps)
+  expect(body(n, 1).tools.map((t: { function: { name: string } }) => t.function.name)).not.toContain('ask_caller')
+  n.replies.push(toolReply([['ask_caller', { question: 'Which?' }]]))
+  const rn3 = parse(await runAgent({ prompt: 'r', mutualist_id: rn.mutualist_id, allow_questions: true }, CFG, n.deps))
+  expect(rn3.status).toBe('needs_input')
+  expect(saved(n, rn.mutualist_id).allow_questions).toBe(true)
+
+})
+
+test('F3 (r8 A3, review N-2): a pending discovery skips non-forced compaction, waits once; a forced compaction still runs', async () => {
+  // F3 (reviewer Q4): a discovery still pending after the single bounded wait skips non-forced compaction
+  clearDiscoveredContextTokens()
+  const q4 = mk()
+  for (let i = 0; i < 3; i++) q4.files.set('/work/f' + i + '.txt', 'x'.repeat(200))
+  q4.deps.discoverContextTokens = () => new Promise(res => setTimeout(() => res(262144), 30))
+  const mkTool = (i: number) => {
+    const tr = toolReply([['read_file', { path: '/work/f' + i + '.txt' }]])
+    const t = JSON.parse(tr.text)
+    t.usage = { prompt_tokens: 30000, completion_tokens: 10, total_tokens: 30010 }
+    tr.text = JSON.stringify(t)
+    return tr
+  }
+  q4.replies.push(mkTool(0), mkTool(1), mkTool(2), reply({ content: 'final' }), reply({ content: 'final2' }))
+  const r4 = parse(await runAgent({ prompt: 'read files' }, CFG, q4.deps))
+  const summaries = q4.requests.map(q => JSON.parse(q.init.body).messages.some((m: { content?: unknown }) => typeof m.content === 'string' && /Summarize the earlier conversation/.test(m.content)))
+  expect(summaries).toEqual([false, false, false, false])
+  expect(r4.result).toBe('final')
+  expect(q4.sleeps.length).toBeLessThanOrEqual(1)
+  expect(q4.sleeps.every(ms => ms === 1500)).toBe(true)
+  expect((r4.warnings ?? []).some((w: string) => w.includes('default context_tokens'))).toBe(false)
+  await new Promise(res => setTimeout(res, 40))
+  clearDiscoveredContextTokens()
+  // F3: a forced compaction after a real HTTP 400 overflow still runs while the discovery is pending
+  const fz = mk()
+  fz.deps.discoverContextTokens = () => new Promise(() => {})
+  fz.files.set('/data/conversations/f3-forced-1.json', JSON.stringify({
+    endpoint: 'default', model: CFG.model, cwd: '/work', write_root: '/work', mode: 'write', files_read: [], files_created: [],
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'init' }, { role: 'assistant', content: 'a1' }, { role: 'user', content: 'follow' }, { role: 'assistant', content: 'a2' }],
+    last_prompt_tokens: 30_000,
+  }))
+  fz.replies.push(status(400, {}, 'prompt is too long for this model'), reply({ content: '# Handoff\nsummary' }), reply({ content: 'after forced compaction' }))
+  const rz = parse(await runAgent({ prompt: 'next', mutualist_id: 'f3-forced-1' }, CFG, fz.deps))
+  expect(rz.result).toBe('after forced compaction')
+  expect(rz.compacted).toBe(true)
+  expect(fz.requests).toHaveLength(3)
+  expect(fz.sleeps.length).toBeLessThanOrEqual(1)
+  clearDiscoveredContextTokens()
+
+})
+
+test('F4 (r8 A3, review N-3): continue: true keeps the stored invitation whatever its prompt says', async () => {
+  // F4 (reviewer Q1): continue: true keeps the stored invitation whatever its prompt says
+  const c = mk()
+  c.files.set('/work/a.txt', 'hello')
+  c.replies.push(toolReply([['read_file', { path: '/work/a.txt' }]]))
+  const c1 = parse(await runAgent({ prompt: 'Inspect a.txt; ask me before concluding.', mode: 'read_only', max_steps: 1 }, CFG, c.deps))
+  expect(c1.status).toBe('incomplete')
+  c.replies.push(toolReply([['ask_caller', { question: 'Which conclusion?' }]]), reply({ content: 'guessed' }))
+  const c2 = parse(await runAgent({ mutualist_id: c1.mutualist_id, continue: true, prompt: 'Please continue.' } as never, CFG, c.deps))
+  expect(c2.status).toBe('needs_input')
+  expect(c2.question).toBe('Which conclusion?')
+  expect(c2.auto_answered_question).toBeUndefined()
+  expect(saved(c, c1.mutualist_id).question_invited).toBe(true)
+  // the reverse: an inviting prompt on continue: true does not turn the guard off
+  const c3 = mk()
+  c3.files.set('/work/a.txt', 'hello')
+  c3.replies.push(toolReply([['read_file', { path: '/work/a.txt' }]]))
+  const c31 = parse(await runAgent({ prompt: 'Inspect a.txt.', mode: 'read_only', max_steps: 1 }, CFG, c3.deps))
+  c3.replies.push(toolReply([['ask_caller', { question: 'Q?' }]]), reply({ content: 'direct' }))
+  const c32 = parse(await runAgent({ mutualist_id: c31.mutualist_id, continue: true, prompt: 'ask me anything' } as never, CFG, c3.deps))
+  expect(c32.auto_answered_question).toBe('Q?')
+
+})
+
+test('F6 (r8 A3): the answer the think-split retry discards is recorded in the transcript', async () => {
+  // F6: the answer the think-split retry discards is recorded in the transcript (redacted, each text cut to 2000 chars)
+  const t1 = mk()
+  const longReasoning = 'R'.repeat(2500) + KEY
+  t1.replies.push(reply({ content: 'leak ' + KEY + '</think>answer', reasoning_content: 'why ' + KEY }), reply({ content: 'clean answer' }))
+  const rt1 = parse(await runAgent({ prompt: 'go', mode: 'read_only' }, CFG, t1.deps))
+  expect(rt1.result).toBe('clean answer')
+  expect(JSON.stringify(rt1)).not.toContain('think_split_retry')
+  const tx1 = JSON.parse(t1.files.get('/data/conversations/' + rt1.mutualist_id + '.transcript.json')!) as { messages: { role: string; content: string }[] }
+  const e1 = tx1.messages.find(m => m.role === 'system' && m.content.startsWith('[think_split_retry] '))!
+  expect(JSON.parse(e1.content.slice('[think_split_retry] '.length))).toEqual({
+    kept: 'retry', discarded: { content: 'leak [redacted]</think>answer', reasoning_content: 'why [redacted]' },
+  })
+  expect(t1.files.get('/data/conversations/' + rt1.mutualist_id + '.transcript.json')).not.toContain(KEY)
+  // the retry also splits: the first answer is kept and the retry's answer is recorded (cut to 2000 chars)
+  const t2 = mk()
+  t2.replies.push(reply({ content: 'a</think>b', reasoning_content: 'r' }), reply({ content: 'c</think>d', reasoning_content: longReasoning }))
+  const rt2 = parse(await runAgent({ prompt: 'go', mode: 'read_only' }, CFG, t2.deps))
+  expect(rt2.result).toBe('a</think>b')
+  const tx2 = JSON.parse(t2.files.get('/data/conversations/' + rt2.mutualist_id + '.transcript.json')!) as { messages: { role: string; content: string }[] }
+  const e2 = JSON.parse(tx2.messages.find(m => m.role === 'system' && m.content.startsWith('[think_split_retry] '))!.content.slice('[think_split_retry] '.length))
+  expect(e2.kept).toBe('first')
+  expect(e2.discarded.content).toBe('c</think>d')
+  expect(e2.discarded.reasoning_content).toBe('R'.repeat(2000))
+  expect(e2.discarded.tool_calls).toBeUndefined() // A4: omitted when the discarded answer had none
+
+  // A4 (R4A-6): redact before cut (a key straddling unit 2000 leaves no fragment), surrogate pair kept whole at the cut,
+  // discarded tool calls recorded (name + arguments, redacted then cut), and the entry is not in the history file
+  const t3 = mk()
+  const splitWithCall = reply({
+    content: 'x'.repeat(1995) + KEY + 'tail</think>answer',
+    reasoning_content: 'r'.repeat(1999) + '\u{1F600}more',
+    tool_calls: [{ id: 'call1', type: 'function', function: { name: 'read_file', arguments: '{"path":"' + 'a'.repeat(1990) + KEY + '"}' } }],
+  })
+  t3.replies.push(splitWithCall, reply({ content: 'clean answer' }))
+  const rt3 = parse(await runAgent({ prompt: 'go', mode: 'read_only' }, CFG, t3.deps))
+  expect(rt3.result).toBe('clean answer')
+  const tx3raw = t3.files.get('/data/conversations/' + rt3.mutualist_id + '.transcript.json')!
+  const tx3 = JSON.parse(tx3raw) as { messages: { role: string; content: string }[] }
+  const e3 = JSON.parse(tx3.messages.find(m => m.role === 'system' && m.content.startsWith('[think_split_retry] '))!.content.slice('[think_split_retry] '.length))
+  expect(e3.kept).toBe('retry')
+  expect(e3.discarded.content).toBe('x'.repeat(1995) + '[reda')
+  expect(e3.discarded.content).not.toContain(KEY.slice(0, 5))
+  expect(e3.discarded.reasoning_content).toBe('r'.repeat(1999))
+  expect(e3.discarded.tool_calls).toEqual([{ name: 'read_file', arguments: '{"path":"' + 'a'.repeat(1990) + '[' }])
+  expect(tx3raw).not.toContain(KEY)
+  const hist3 = t3.files.get('/data/conversations/' + rt3.mutualist_id + '.json')!
+  expect(hist3).not.toContain('think_split_retry')
+  expect(hist3).not.toContain('x'.repeat(1995))
 })

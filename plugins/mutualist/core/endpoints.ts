@@ -264,7 +264,7 @@ export function buildToolDescription(
       : `Builtin runner tools available: ${[...presentHost, 'ask_caller'].join(', ')} (mode="read_only": ${[...readOnlyHost, 'ask_caller'].join(', ')}; unavailable for write: ${missingWrite.join(', ')}). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).`
     : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller (mode="read_only" allows only read_file, ask_caller).'
   const tail = [
-    'Inputs: prompt (required; "" allowed with continue=true or incomplete mutualist_id), mutualist_id, continue, model, cwd, write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), allow_questions (boolean, default true), max_output_tokens, max_steps (1..100), timeout_s (1..600), verify (shell check after done in write mode).',
+    'Inputs: prompt (required; "" allowed with continue=true or incomplete mutualist_id), mutualist_id, continue, model, cwd, write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), allow_questions (boolean; omitted = allowed with the read_only first-question guard, true = always deliver questions, false = no ask_caller), max_output_tokens, max_steps (1..100), timeout_s (1..600), verify (shell check after done in write mode).',
     'Returns JSON { status, mutualist_id, endpoint, endpoint_info, mode, files_changed, files_changed_scope, files_changed_complete?, possible_outside_write?, context_window?, warnings?, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s?, compacted?, verify? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
   ].join(' ')
   const fixed = toolsLine + ' ' + tail
@@ -464,6 +464,25 @@ export function parseContextLimitFrom400(msg: string): number | undefined {
     /available context size \((\d+)(?:\s*tokens?)?\)/i,
     /n_ctx[=:\s]+(\d+)/i,
     /context (?:window|limit)(?: of| is)? (\d+)/i,
+  ]
+  for (const re of patterns) {
+    const m = re.exec(msg)
+    if (m?.[1]) {
+      const n = Number(m[1])
+      if (Number.isFinite(n) && n > 0) return Math.floor(n)
+    }
+  }
+  return undefined
+}
+
+// D3: the prompt size an overflow error names (OpenAI, vLLM and llama.cpp wordings); undefined when it names none.
+export function parsePromptTokensFrom400(msg: string): number | undefined {
+  const patterns = [
+    /your messages resulted in (\d+) tokens/i,
+    /\((\d+) in the messages/i,
+    /prompt contains at least (\d+) input tokens/i,
+    /request \((\d+) tokens\) exceeds/i,
+    /prompt (?:has|is|contains) (\d+) tokens/i,
   ]
   for (const re of patterns) {
     const m = re.exec(msg)

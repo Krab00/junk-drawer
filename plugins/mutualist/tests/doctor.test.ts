@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { runDoctor } from '../core/doctor'
-import { clearDiscoveredContextTokens, getDiscoveredContextTokens } from '../core/endpoints'
+import { clearDiscoveredContextTokens, getDiscoveredContextTokens, setDiscoveredContextTokens } from '../core/endpoints'
 import type { Settings } from '../core/contract'
 import { fakeDeps } from './fake-deps'
 
@@ -270,4 +270,36 @@ test('AC4 + G12: Doctor probes GET /models/<id> when list lacks context field, e
   expect(f.requests[1]!.url).toBe('https://one.example.invalid/v1/models/vendor%2Fm-one')
   expect(getDiscoveredContextTokens('https://one.example.invalid/v1', 'vendor/m-one')).toBe(8192)
   clearDiscoveredContextTokens()
+})
+
+test('N9 (r8 A2): a window lowered from an HTTP 400 is reported as server_limit, below both a discovered and a configured window', async () => {
+  clearDiscoveredContextTokens()
+  const f = fakeDeps()
+  const settings: Settings = { baseUrl: 'https://a.example.invalid/v1', apiKey: KEY_A, model: 'model-a' }
+  setDiscoveredContextTokens(settings.baseUrl, 'model-a', 8192, Date.now(), { lowered: true })
+  f.replies.push({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: 'model-a', context_length: 262144 }] }) })
+  const report = await runDoctor({}, settings, f.deps, { pluginId: 'p', pluginRoot: '/p' }, { version: 'x', availableTools: [], permissionSample: {} })
+  expect(report.endpoints[0]).toMatchObject({ context_tokens: 8192, context_tokens_source: 'server_limit' })
+  f.replies.push({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: 'model-a' }] }) }, { status: 404, ok: false, headers: {}, text: '' })
+  const rep2 = await runDoctor({}, { ...settings, contextTokens: 65536 }, f.deps, { pluginId: 'p', pluginRoot: '/p' }, { version: 'x', availableTools: [], permissionSample: {} })
+  expect(rep2.endpoints[0]).toMatchObject({ context_tokens: 8192, context_tokens_source: 'server_limit' })
+  clearDiscoveredContextTokens()
+})
+
+test('F7 (r8 A3): probe_model: true on an unreachable endpoint says the probe was skipped, not "pass probe_model"', async () => {
+  for (const r of [{ status: 401, ok: false, headers: {}, text: 'unauthorized' }, new Error('connect ECONNREFUSED')]) {
+    const f = fakeDeps()
+    f.replies.push(r)
+    const report = await runDoctor({ probe_model: true }, { baseUrl: 'https://a.example.invalid/v1', apiKey: KEY_A, model: 'model-a' }, f.deps,
+      { pluginId: 'mutualist@mutualist-local', pluginRoot: '/plugins/mutualist' }, { version: '0.6.0', availableTools: ['Read'], permissionSample: {} })
+    expect(report.endpoints[0]).toMatchObject({ reachable: false, model_probed: false })
+    expect(report.endpoints[0]!.reachable_note).toBe('reachable reflects GET /models only; the model probe (probe_model: true) was skipped because GET /models failed')
+    expect(f.requests).toHaveLength(1)
+  }
+  // without probe_model the old hint stays
+  const g = fakeDeps()
+  g.replies.push({ status: 401, ok: false, headers: {}, text: 'unauthorized' })
+  const rg = await runDoctor({}, { baseUrl: 'https://a.example.invalid/v1', apiKey: KEY_A, model: 'model-a' }, g.deps,
+    { pluginId: 'mutualist@mutualist-local', pluginRoot: '/plugins/mutualist' }, { version: '0.6.0', availableTools: ['Read'], permissionSample: {} })
+  expect(rg.endpoints[0]!.reachable_note).toContain('pass probe_model: true')
 })

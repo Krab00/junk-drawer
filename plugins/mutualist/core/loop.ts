@@ -43,6 +43,7 @@ import {
   keysFingerprint,
   loadEndpoints,
   parseContextLimitFrom400,
+  parsePromptTokensFrom400,
   parseSnapshotIgnore,
   redact,
   redactMessage,
@@ -65,7 +66,7 @@ import {
   truncateToolOutput,
   utf8Bytes,
 } from './history'
-import { requestCompletion, TRANSIENT_503_CODES } from './http'
+import { requestCompletion, requestHasReasoningOff, TRANSIENT_503_CODES } from './http'
 import type { CompletionResult } from './http'
 import { runCliRunner } from './runners'
 import {
@@ -179,6 +180,15 @@ const busy = new Set<string>()
 
 const done = (r: TurnResult): ToolOutcome => ({ result: JSON.stringify(r) })
 
+// D3: a max_tokens retry is worth it only when at least this many output tokens remain.
+const MIN_OUTPUT_TOKENS_AFTER_CAP = 256
+
+// A-5: the longest wait for a context-window discovery before a result or a compaction decision.
+const DISCOVERY_WAIT_MS = 1500
+
+// N16: tools whose step is always checkpointed (host tools and the portable built-in ones).
+const SIDE_EFFECT_TOOLS = new Set(['Bash', 'Write', 'Edit', 'shell', 'write_file', 'edit_file'])
+
 const CONTEXT_OVERFLOW_RE = /context.?length|maximum context|too many tokens|exceed_context|n_ctx|prompt is too long/i
 
 function makeDeny(
@@ -220,7 +230,7 @@ function classifyHttpError(r: Extract<CompletionResult, { error: string }>): { k
   if (r.httpStatus === 504) return { kind: 'timeout', retryable: false }
   if (r.httpStatus === 400 && CONTEXT_OVERFLOW_RE.test(r.error)) return { kind: 'context_too_large', retryable: false }
   if (r.httpStatus !== undefined) return { kind: 'http', retryable: r.httpStatus >= 500 }
-  if (r.midStream || /network|socket|connect|reset|ECONN|ETIMEDOUT|stream/i.test(r.error)) return { kind: 'network', retryable: true }
+  if (r.network || r.midStream || /network|socket|connect|reset|ECONN|ETIMEDOUT|stream/i.test(r.error)) return { kind: 'network', retryable: true }
   return { kind: 'http', retryable: false }
 }
 
@@ -374,21 +384,32 @@ const normDir = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p)
 const shellQuote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'"
 const VERIFY_WRAPPER_NOISE_RE = /_mf=\$\(mktemp|__MUTUALIST_RC__=|\.mutualist-verify-|_lines=\$\(wc -l/
 
+// verify runs in a fresh non-interactive bash, whatever shell receives the string: the host shell only parses one
+// single-quoted script plus two single-quoted arguments (POSIX, so bash, dash and zsh agree). The user command runs
+// exactly once in its own child bash with stdin from /dev/null; the RC marker is always its exit code. When no temp
+// file can be created, its output goes through a bounded awk head+tail instead (N3).
+const VERIFY_WRAPPER_SCRIPT = [
+  '_c=$1; _d=$2',
+  'if [ -n "$_d" ]; then cd -- "$_d" || { printf \'\\n__MUTUALIST_RC__=%d\\n\' 1; exit 0; }; fi',
+  '_mf=$(mktemp 2>/dev/null) || _mf=$(mktemp /tmp/.mutualist-verify-XXXXXX 2>/dev/null) || _mf=',
+  'if [ -n "$_mf" ] && ! { : >"$_mf"; } 2>/dev/null; then rm -f "$_mf" 2>/dev/null; _mf=; fi',
+  'if [ -n "$_mf" ]; then',
+  // A-10: the braces send the wrapper's own job-status line ("mutualist-verify: line N: ... Killed") to /dev/null.
+  '{ bash -c "$_c" </dev/null >"$_mf" 2>&1; } 2>/dev/null',
+  '_rc=$?',
+  '_lines=$(wc -l < "$_mf" | tr -d \' \')',
+  '_bytes=$(wc -c < "$_mf" | tr -d \' \')',
+  'if [ "$_lines" -le 120 ] && [ "$_bytes" -le 7000 ]; then cat "$_mf"; else _hb=$(head -n 60 "$_mf" | wc -c | tr -d \' \'); if [ "$_hb" -le 12000 ]; then head -n 60 "$_mf"; else IFS= read -r -n 3500 _h < "$_mf" || true; printf \'%s\\n\' "$_h"; fi; printf \'\\n... [verify output truncated: %s lines] ...\\n\' "$_lines"; _tb=$(tail -n 60 "$_mf" | wc -c | tr -d \' \'); if [ "$_tb" -le 12000 ]; then tail -n 60 "$_mf"; else tail -c 3500 "$_mf"; fi; fi',
+  'rm -f "$_mf"',
+  'else',
+  '{ bash -c "$_c" </dev/null 2>&1 | LC_ALL=C awk \'function c(l){return length(l)>400?substr(l,1,200) " ... " substr(l,length(l)-199):l} NR<=60{print c($0);next} {t[NR%60]=$0} END{if(NR>60){s=NR-59;if(s<61)s=61;if(NR>120)printf "\\n... [verify output truncated: %d lines] ...\\n",NR;for(i=s;i<=NR;i++)print c(t[i%60])}}\'; _rc=${PIPESTATUS[0]}; } 2>/dev/null',
+  'fi',
+  'printf \'\\n__MUTUALIST_RC__=%d\\n\' "$_rc"',
+].join('\n')
+
 export function buildVerifyWrapperCommand(command: string, cwd: string, sessionCwd: string): string {
-  const bashCmd = `bash -c ${shellQuote(command)}`
-  const inner = normDir(cwd) === normDir(sessionCwd)
-    ? bashCmd
-    : `(cd ${shellQuote(normDir(cwd))} && ${bashCmd})`
-  return [
-    '_td="${TMPDIR:-/tmp}"; _mf=$(mktemp 2>/dev/null || printf \'%s/.mutualist-verify-%s\\n\' "${_td%/}" "$$")',
-    `${inner} >"$_mf" 2>&1`,
-    '_rc=$?',
-    '_lines=$(wc -l < "$_mf" | tr -d \' \')',
-    '_bytes=$(wc -c < "$_mf" | tr -d \' \')',
-    'if [ "$_lines" -le 120 ] && [ "$_bytes" -le 7000 ]; then cat "$_mf"; else _hb=$(head -n 60 "$_mf" | wc -c | tr -d \' \'); if [ "$_hb" -le 12000 ]; then head -n 60 "$_mf"; else IFS= read -r -n 3500 _h < "$_mf" || true; printf \'%s\\n\' "$_h"; fi; printf \'\\n... [verify output truncated: %s lines] ...\\n\' "$_lines"; _tb=$(tail -n 60 "$_mf" | wc -c | tr -d \' \'); if [ "$_tb" -le 12000 ]; then tail -n 60 "$_mf"; else tail -c 3500 "$_mf"; fi; fi',
-    'rm -f "$_mf"',
-    'printf \'\\n__MUTUALIST_RC__=%d\\n\' "$_rc"',
-  ].join('; ')
+  const dir = normDir(cwd) === normDir(sessionCwd) ? '' : normDir(cwd)
+  return `bash -c ${shellQuote(VERIFY_WRAPPER_SCRIPT)} mutualist-verify ${shellQuote(command)} ${shellQuote(dir)}`
 }
 
 async function runVerifyCommand(
@@ -417,9 +438,9 @@ async function runVerifyCommand(
     if (r.denied) {
       return { command, exit_code: null, denied: true, output: truncateToolOutput(redact(r.text, keys), 8000) }
     }
-    const post = await takeWriteRootSnapshot(snapRoot, deps, toolCtx, !pre.isGitStatus)
+    const post = await takeWriteRootSnapshot(snapRoot, deps, toolCtx)
     recordSnapshotDiff(pre, post, toolCtx)
-    if (commandMayWriteOutsideWriteRoot(command, cwd, snapRoot)) {
+    if (commandMayWriteOutsideWriteRoot(command, cwd, snapRoot, toolCtx)) {
       toolCtx.possibleOutsideWrite = true
       toolCtx.outsideWriteCommands ??= []
       toolCtx.outsideWriteCommands.push(command)
@@ -453,9 +474,9 @@ async function runVerifyCommand(
   const pre = await takeWriteRootSnapshot(snapRoot, deps, toolCtx)
   try {
     const r = await deps.exec(command, { cwd, timeoutMs: SHELL_DEFAULT_TIMEOUT_S * 1000 })
-    const post = await takeWriteRootSnapshot(snapRoot, deps, toolCtx, !pre.isGitStatus)
+    const post = await takeWriteRootSnapshot(snapRoot, deps, toolCtx)
     recordSnapshotDiff(pre, post, toolCtx)
-    if (commandMayWriteOutsideWriteRoot(command, cwd, snapRoot)) {
+    if (commandMayWriteOutsideWriteRoot(command, cwd, snapRoot, toolCtx)) {
       toolCtx.possibleOutsideWrite = true
       toolCtx.outsideWriteCommands ??= []
       toolCtx.outsideWriteCommands.push(command)
@@ -464,9 +485,9 @@ async function runVerifyCommand(
     const combined = r.stderr ? raw : (r.stdout || raw)
     return { command, exit_code: r.exitCode, output: truncateToolOutput(redact(combined, keys), 8000) }
   } catch (err) {
-    const post = await takeWriteRootSnapshot(snapRoot, deps, toolCtx, !pre.isGitStatus)
+    const post = await takeWriteRootSnapshot(snapRoot, deps, toolCtx)
     recordSnapshotDiff(pre, post, toolCtx)
-    if (commandMayWriteOutsideWriteRoot(command, cwd, snapRoot)) {
+    if (commandMayWriteOutsideWriteRoot(command, cwd, snapRoot, toolCtx)) {
       toolCtx.possibleOutsideWrite = true
       toolCtx.outsideWriteCommands ??= []
       toolCtx.outsideWriteCommands.push(command)
@@ -505,7 +526,10 @@ async function turn(
   const keyFp = keysFingerprint(keys)
   const maxSteps = input.max_steps ?? MAX_REQUESTS
   const promptText = input.prompt ?? ''
-  const allowQuestions = input.allow_questions !== false
+  // N11: a continuation that omits allow_questions inherits the stored value (set after the history loads).
+  let allowQuestions = input.allow_questions !== false
+  // F2: allow_questions: true given explicitly (or stored from an explicit true) delivers the worker's questions.
+  let questionsAllowedExplicitly = input.allow_questions === true
   const currentUserPrompt = promptText
   const idExtra = hasValidInputId ? { mutualist_id: id } : undefined
 
@@ -516,11 +540,18 @@ async function turn(
   let modeChanged: string | undefined
   let writeRoot: string
   let endpoint: Endpoint | undefined
+  let answersPendingQuestion = false
 
   if (input.mutualist_id !== undefined) {
     const r = await loadHistory(deps, id)
     if ('deny' in r) return makeDeny('unknown_id', false, r.deny, idExtra)
     history = r.history
+    if (input.allow_questions === undefined) {
+      if (history.allow_questions === false) allowQuestions = false
+      else if (history.allow_questions === true) questionsAllowedExplicitly = true
+    } else {
+      history.allow_questions = input.allow_questions
+    }
     state.saved = true
     deps.onConversationUpdate?.({ id, saved: true, filesChanged: [], filesChangedComplete: state.filesChangedComplete })
     transcriptMessages = await loadTranscript(deps, id, history.messages)
@@ -580,6 +611,7 @@ async function turn(
       if (promptText === '') {
         return makeDeny('validation', false, 'prompt must be a non-empty answer to the pending ask_caller question', { mutualist_id: id })
       }
+      answersPendingQuestion = true
       const toolAnswer = redactMessage({ role: 'tool', tool_call_id: history.pending_tool_call_id, content: promptText }, keys)
       history.messages.push(toolAnswer)
       transcriptMessages.push(toolAnswer)
@@ -632,6 +664,7 @@ async function turn(
       write_root: writeRoot,
       mode: effectiveMode,
       ...(effectiveReasoning !== undefined ? { reasoning: effectiveReasoning } : {}),
+      ...(input.allow_questions !== undefined ? { allow_questions: input.allow_questions } : {}),
       files_read: [],
       files_ever_read: [],
       files_created: [],
@@ -715,8 +748,64 @@ async function turn(
   let warnedDefaultCompaction = false
   let step2StillOverThreshold = false
   let retriedSuspectThinkSplit = false
+  let stickyReasoningOff = false
+  let warnedStrayReasoning = false
   let hadNonAskToolThisTurn = false
   let autoAnsweredAskThisTurn = false
+  let autoAnsweredQuestion: string | undefined
+  // D3: once an output budget caused a 400 overflow, max_tokens stays capped for the rest of the call.
+  let maxTokensCap: number | undefined
+  let outputCapRetried = false
+  // D1: at most one context-window discovery per endpoint and model in a call, shared by the result and compaction.
+  const discoveryByEp = new Map<string, Promise<number | undefined>>()
+  const discoveryKey = (ep: Endpoint, model: string) => ep.name + '\u0000' + model
+  // A-5: the wait for a discovery is bounded (DISCOVERY_WAIT_MS, through deps.sleep, which the host cuts short on
+  // abort) and skipped once the call is aborted; a hung discoverContextTokens never hangs the call.
+  // F3: the bounded wait happens at most once per call (result or compaction); later checks only look whether the
+  // discovery has settled.
+  let discoveryWaited = false
+  const peekDiscovery = async (p: Promise<number | undefined>): Promise<{ value: number | undefined } | undefined> => {
+    let settled = false
+    let value: number | undefined
+    void p.then(v => { settled = true; value = v })
+    await Promise.resolve()
+    await Promise.resolve()
+    return settled ? { value } : undefined
+  }
+  const awaitDiscovery = async (p: Promise<number | undefined>): Promise<{ value: number | undefined } | undefined> => {
+    const now = await peekDiscovery(p)
+    if (now || discoveryWaited || deps.signal?.aborted) return now
+    discoveryWaited = true
+    // a host without a timer (sleep rejects) waits for the discovery itself, which the host bounds with fetch timeouts
+    await Promise.race([p, deps.sleep(DISCOVERY_WAIT_MS).then(() => undefined, () => p)])
+    return peekDiscovery(p)
+  }
+  const startDiscovery = (ep: Endpoint, model: string): Promise<number | undefined> | undefined => {
+    if (!deps.discoverContextTokens || effectiveRunner(ep) !== 'builtin') return undefined
+    const explicit = ep.contextTokens ?? settings.contextTokens
+    if (explicit === -1 || (explicit !== undefined && explicit > 0)) return undefined
+    const cached = getDiscoveredContextTokens(ep.baseUrl, model)
+    if (cached !== undefined) return Promise.resolve(cached)
+    const key = discoveryKey(ep, model)
+    let p = discoveryByEp.get(key)
+    if (!p) {
+      p = deps.discoverContextTokens({ ...ep, model }).catch(() => undefined)
+      discoveryByEp.set(key, p)
+    }
+    return p
+  }
+  // N4: the auto-answer guard runs only in read_only, never on the call that answers a needs_input question,
+  // and not when the prompt invites a question.
+  // A-11: the invitation is persisted: a non-empty caller prompt (re)decides it, an empty one and the call that
+  // answers a pending question keep the stored value. F4: so does continue: true, whose prompt is never sent.
+  // F2: an explicit (or stored) allow_questions: true turns the guard off whatever the prompt says.
+  let questionInvited = history.question_invited === true
+  if (!answersPendingQuestion && input.continue !== true && currentUserPrompt.trim() !== '') {
+    questionInvited = promptInvitesQuestion(currentUserPrompt)
+    if (questionInvited) history.question_invited = true
+    else delete history.question_invited
+  }
+  const askGuardOn = effectiveMode === 'read_only' && !answersPendingQuestion && !questionInvited && !questionsAllowedExplicitly
 
   const resolveContextWindowSync = (
     epObj?: Endpoint,
@@ -728,11 +817,13 @@ async function turn(
     const lowered = getLoweredContextTokens(epObj.baseUrl, model)
     if (explicitLimit !== undefined && explicitLimit > 0) {
       if (lowered !== undefined && lowered < explicitLimit) {
-        return { tokens: lowered, source: 'discovered' }
+        return { tokens: lowered, source: 'server_limit' }
       }
       return { tokens: explicitLimit, source: 'configured' }
     }
     const discovered = getDiscoveredContextTokens(epObj.baseUrl, model)
+    // N9: a window lowered from an HTTP 400 error text is the server's limit, not a discovered value.
+    if (lowered !== undefined && (discovered === undefined || lowered <= discovered)) return { tokens: lowered, source: 'server_limit' }
     if (discovered !== undefined) return { tokens: discovered, source: 'discovered' }
     return { tokens: DEFAULT_CONTEXT_TOKENS, source: 'default' }
   }
@@ -774,8 +865,9 @@ async function turn(
       || compactionInfo.step2_handoff !== undefined
       || compactionInfo.error !== undefined
     const warningsOut = state.warnings.slice()
+    for (const w of toolCtx.snapshotWarnings ?? []) if (!warningsOut.includes(w)) warningsOut.push(w)
     if (
-      !history.cwd_explicit
+      history.cwd_explicit === false // N17: histories from before 0.5.0 lack the field (unknown -> no warning)
       && !input.cwd
       && normDir(history.cwd) === normDir(deps.sessionCwd)
       && (state.snapshotTaken || !state.filesChangedComplete)
@@ -798,6 +890,7 @@ async function turn(
       files_changed_scope: 'write_root',
       ...(!state.filesChangedComplete ? { files_changed_complete: false } : {}),
       ...(state.possibleOutsideWrite ? { possible_outside_write: true } : {}),
+      ...(autoAnsweredQuestion !== undefined ? { auto_answered_question: autoAnsweredQuestion } : {}),
       ...(contextWindow ? { context_window: contextWindow } : {}),
       ...(warningsOut.length > 0 ? { warnings: warningsOut } : {}),
       steps,
@@ -830,6 +923,9 @@ async function turn(
     incompleteReason?: History['last_incomplete_reason'],
   ) => {
     if (finalStatus !== undefined) {
+      // D1: the result's context_window shows the discovered window; discovery is bounded by its own fetch timeouts.
+      const disc = endpoint && history.model ? discoveryByEp.get(discoveryKey(endpoint, history.model)) : undefined
+      if (disc) await awaitDiscovery(disc)
       history.last_status = finalStatus
       if (finalStatus === 'incomplete') {
         if (incompleteReason !== undefined) history.last_incomplete_reason = incompleteReason
@@ -916,8 +1012,10 @@ async function turn(
   const buildReq = (model: string, ep?: Endpoint, reasoningOverride?: ReasoningLevel): ChatRequest | null => {
     const schemas = toolSchemas(deps, effectiveMode, resolvedHostTools, allowQuestions)
     const base: ChatRequest = { model, messages: history.messages, tools: schemas }
-    if (input.max_output_tokens !== undefined) base.max_tokens = input.max_output_tokens
-    const reqReasoning = reasoningOverride ?? effectiveReasoning
+    if (input.max_output_tokens !== undefined) {
+      base.max_tokens = maxTokensCap !== undefined ? Math.min(input.max_output_tokens, maxTokensCap) : input.max_output_tokens
+    }
+    const reqReasoning = reasoningOverride ?? (stickyReasoningOff ? 'off' : effectiveReasoning)
     if (reqReasoning !== undefined) {
       const sendKwargs = ep?.sendChatTemplateKwargs !== false
       const offMode = ep?.reasoningOffMode ?? 'chat_template_kwargs'
@@ -957,7 +1055,36 @@ async function turn(
     }
   }
 
+  // D3: a 400 overflow caused by the output budget (prompt fits, prompt + max_tokens does not) -> one retry with a
+  // smaller max_tokens, kept for the rest of the call. Needs the prompt size in the error text and a max_tokens in the body.
+  const tryOutputBudgetRetry = (errMsg: string, body: ChatRequest | null): boolean => {
+    if (outputCapRetried || !body || body.max_tokens === undefined) return false
+    const limit = parseContextLimitFrom400(errMsg)
+    const prompt = parsePromptTokensFrom400(errMsg)
+    if (limit === undefined || prompt === undefined || prompt + body.max_tokens <= limit) return false
+    const cap = limit - prompt - Math.ceil(limit / 100)
+    if (cap < MIN_OUTPUT_TOKENS_AFTER_CAP) return false
+    outputCapRetried = true
+    maxTokensCap = cap
+    state.warnings.push(`max_output_tokens lowered to ${cap} for this call: prompt (${prompt} tokens) + max_tokens (${body.max_tokens}) exceeded the server's context window (${limit} tokens)`)
+    return true
+  }
+  // D3 + G4-5: name the window and the prompt size in a context_too_large message.
+  const overflowNote = (ep: Endpoint, model: string, errMsg: string): string => {
+    const parts: string[] = []
+    const win = resolveContextWindowSync(ep, model)
+    const limit = parseContextLimitFrom400(errMsg)
+    if (win) parts.push(`context window ${win.tokens} tokens (${win.source})`)
+    else if (limit !== undefined) parts.push(`server context limit ${limit} tokens`)
+    const prompt = parsePromptTokensFrom400(errMsg)
+    if (prompt !== undefined) parts.push(`prompt ${prompt} tokens`)
+    if (summaryThisStep) parts.push('one compaction already ran in this step')
+    return parts.length > 0 ? ' [' + parts.join('; ') + ']' : ''
+  }
+
   let compactedThisStep = false
+  // G4-5: at most one summary (Step 2) request per step, also on the forced overflow path.
+  let summaryThisStep = false
 
   const runCompaction = async (ep: Endpoint, model: string, force: boolean): Promise<boolean> => {
     if (!force && compactedThisStep) return false
@@ -971,20 +1098,31 @@ async function turn(
     if (explicitLimit !== undefined && explicitLimit > 0) {
       if (lowered !== undefined && lowered < explicitLimit) {
         ctxLimit = lowered
-        ctxSource = 'discovered'
+        ctxSource = 'server_limit'
       } else {
         ctxLimit = explicitLimit
         ctxSource = 'configured'
       }
     } else if (explicitLimit !== -1) {
       ctxLimit = getDiscoveredContextTokens(ep.baseUrl, model)
-      if (ctxLimit === undefined && deps.discoverContextTokens) {
-        ctxLimit = await deps.discoverContextTokens({ ...ep, model })
+      if (ctxLimit === undefined) {
+        const dp = startDiscovery(ep, model)
+        if (dp) {
+          const got = await awaitDiscovery(dp)
+          // F3: a discovery still pending after the (single) bounded wait: no non-forced compaction against the default
+          if (!got && !force) return false
+          ctxLimit = got?.value
+        }
       }
       if (ctxLimit !== undefined) ctxSource = 'discovered'
       else {
         ctxLimit = DEFAULT_CONTEXT_TOKENS
         ctxSource = 'default'
+      }
+      // N9: a later /models fetch may overwrite the discovered value; the server's 400 limit still applies.
+      if (lowered !== undefined && lowered < ctxLimit) {
+        ctxLimit = lowered
+        ctxSource = 'server_limit'
       }
     }
 
@@ -1048,6 +1186,8 @@ async function turn(
       compactionInfo.error = compactionError
       return step1.modified
     }
+    if (summaryThisStep) return step1.modified
+    summaryThisStep = true
     const cRes = await requestCompletion(ep, compactReq, deps, keys, { budget, stats })
     if ('error' in cRes) {
       compactionError = redact(cRes.error, keys)
@@ -1140,7 +1280,7 @@ async function turn(
     )
     if (!('error' in cli) || cli.spawned) {
       state.filesChangedComplete = false
-      const postSnap = await takeWriteRootSnapshot(writeRoot, deps, toolCtx, !preSnap.isGitStatus)
+      const postSnap = await takeWriteRootSnapshot(writeRoot, deps, toolCtx)
       recordSnapshotDiff(preSnap, postSnap, toolCtx)
       deps.onConversationUpdate?.({ id, saved: state.saved, filesChanged: filesChangedList(), filesChangedComplete: state.filesChangedComplete })
     }
@@ -1174,6 +1314,7 @@ async function turn(
   }
 
   let lengthToolRetried = false
+  if (endpoint && history.model) void startDiscovery(endpoint, history.model) // D1: runs beside the first request
 
   for (let n = 0; n < maxSteps; n++) {
     if (deps.signal?.aborted) {
@@ -1193,7 +1334,9 @@ async function turn(
 
     let overflowRetried = false
     compactedThisStep = false
+    summaryThisStep = false
     let r: CompletionResult
+    let sentBody: ChatRequest | null = null
     if (endpoint) {
       const missingErr = await ensureBuiltinTools()
       if (missingErr) return missingErr
@@ -1204,11 +1347,13 @@ async function turn(
         return fail('context_too_large', false, 'the conversation is too large to send to the model', endpoint.name)
       }
       history.messages = body.messages
+      sentBody = body
       r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys, { budget, stats })
       if ('error' in r && r.httpStatus === 400 && CONTEXT_OVERFLOW_RE.test(r.error) && !overflowRetried) {
         overflowRetried = true
         lowerContextFrom400(endpoint, history.model, r.error)
-        const didCompact = await runCompaction(endpoint, history.model, true)
+        const capRetry = tryOutputBudgetRetry(r.error, sentBody)
+        const didCompact = capRetry || await runCompaction(endpoint, history.model, true)
         if (didCompact) {
           body = buildReq(history.model, endpoint)
           if (!body) {
@@ -1216,6 +1361,7 @@ async function turn(
             return fail('context_too_large', false, 'the conversation is too large to send to the model', endpoint.name)
           }
           history.messages = body.messages
+          sentBody = body
           r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys, { budget, stats })
         }
       }
@@ -1229,8 +1375,7 @@ async function turn(
           const detailParts = [
             r.httpStatus !== undefined ? `HTTP ${r.httpStatus}` : undefined,
             r.serverCode ? `(${r.serverCode})` : undefined,
-            r.serverMessage ? `: ${r.serverMessage}` : undefined,
-          ].filter(Boolean).join(' ')
+          ].filter(Boolean).join(' ') + (r.serverMessage ? `: ${r.serverMessage}` : '')
           const detailSuffix = detailParts ? ` [${detailParts}]` : ''
           return done({
             status: 'incomplete',
@@ -1242,7 +1387,8 @@ async function turn(
         }
         if (dirty) await save('incomplete', 'other')
         const cls = classifyHttpError(r)
-        return fail(cls.kind, cls.retryable, pinnedFailText(endpoint.name, r.error), endpoint.name, { httpStatus: r.httpStatus, serverCode: r.serverCode })
+        const note = cls.kind === 'context_too_large' ? overflowNote(endpoint, history.model, r.error) : ''
+        return fail(cls.kind, cls.retryable, pinnedFailText(endpoint.name, r.error) + note, endpoint.name, { httpStatus: r.httpStatus, serverCode: r.serverCode })
       }
     } else {
       // A new conversation: the first endpoint that answers serves it; the model input replaces each one's model.
@@ -1250,6 +1396,9 @@ async function turn(
       let retryFallback: { endpoint: Endpoint; model: string; retryAfterS: number; httpStatus?: number; serverCode?: string; serverMessage?: string } | undefined
       let lastErrCls: { kind: ErrorKind; retryable: boolean } = { kind: 'http', retryable: false }
       let lastErrMeta: { httpStatus?: number; serverCode?: string } | undefined
+      let overflowFailNote = ''
+      // A-3: the non-busy failures of the other endpoints, named in a warning when the call still ends incomplete (busy).
+      const otherFailures: string[] = []
       r = { error: '' }
       for (const e of endpoints) {
         const epRunner = effectiveRunner(e)
@@ -1266,7 +1415,7 @@ async function turn(
           )
           if (!('error' in cli) || cli.spawned) {
             state.filesChangedComplete = false
-            const postSnap = await takeWriteRootSnapshot(writeRoot, deps, toolCtx, !preSnap.isGitStatus)
+            const postSnap = await takeWriteRootSnapshot(writeRoot, deps, toolCtx)
             recordSnapshotDiff(preSnap, postSnap, toolCtx)
             deps.onConversationUpdate?.({ id, saved: state.saved, filesChanged: filesChangedList(), filesChangedComplete: state.filesChangedComplete })
           }
@@ -1305,6 +1454,7 @@ async function turn(
             return fail('runner', false, `endpoint ${e.name} failed after starting: ${cli.error}; not failing over to avoid duplicate side effects`, e.name)
           }
           lastErrCls = { kind: 'runner', retryable: false }
+          otherFailures.push(e.name + ': runner')
           lastErrMeta = undefined
           failures.push(e.name + ': ' + cli.error)
           continue
@@ -1314,16 +1464,27 @@ async function turn(
         let body = buildReq(model, e)
         if (!body) return fail('context_too_large', false, 'the conversation is too large to send to the model', e.name)
         history.messages = body.messages
+        sentBody = body
+        void startDiscovery(e, model) // D1: runs beside the first request
         r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
         if ('error' in r && r.httpStatus === 400 && CONTEXT_OVERFLOW_RE.test(r.error) && !overflowRetried) {
           lowerContextFrom400(e, model, r.error)
-          if (history.messages.length >= 4) {
+          if (tryOutputBudgetRetry(r.error, sentBody)) {
+            overflowRetried = true
+            body = buildReq(model, e)
+            if (body) {
+              history.messages = body.messages
+              sentBody = body
+              r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
+            }
+          } else if (history.messages.length >= 4) {
             overflowRetried = true
             const didCompact = await runCompaction(e, model, true)
             if (didCompact) {
               body = buildReq(model, e)
               if (body) {
                 history.messages = body.messages
+                sentBody = body
                 r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
               }
             }
@@ -1337,7 +1498,11 @@ async function turn(
           break
         }
         if (deps.signal?.aborted) return fail('aborted', false, r.error, e.name)
-        if (r.retryAfterS !== undefined && !retryFallback) {
+        // N8 + A-1: only HTTP 429, 529 or a transient 503 makes an endpoint busy; a network error (refused, DNS, timeout
+        // before the first byte) never does, even when its retry wait exceeded the inline budget. Smallest wait wins.
+        const busyNow = r.retryAfterS !== undefined
+          && (r.httpStatus === 429 || r.httpStatus === 529 || (r.httpStatus === 503 && !r.modelUnavailable))
+        if (busyNow && r.retryAfterS !== undefined && (!retryFallback || r.retryAfterS < retryFallback.retryAfterS)) {
           retryFallback = {
             endpoint: e,
             model,
@@ -1348,6 +1513,8 @@ async function turn(
           }
         }
         lastErrCls = classifyHttpError(r)
+        if (!busyNow) otherFailures.push(e.name + ': ' + lastErrCls.kind + (r.httpStatus !== undefined ? ' HTTP ' + r.httpStatus : ''))
+        if (lastErrCls.kind === 'context_too_large') overflowFailNote = overflowNote(e, model, r.error)
         lastErrMeta = {
           ...(r.httpStatus !== undefined ? { httpStatus: r.httpStatus } : {}),
           ...(r.serverCode ? { serverCode: r.serverCode } : {}),
@@ -1355,7 +1522,13 @@ async function turn(
         failures.push(e.name + ': ' + r.error)
       }
       if ('error' in r) {
-        if (retryFallback && endpoints.length === 1) {
+        // N8: any busy endpoint (429/529, transient 503, wait above the inline budget) -> incomplete with the saved id and
+        // the smallest retry_after_s, also when other endpoints are dead (model_unavailable) or failed otherwise (A-3: named
+        // in one warning).
+        if (retryFallback) {
+          if (otherFailures.length > 0) {
+            state.warnings.push(redact('Other endpoints failed (not busy): ' + otherFailures.join('; '), keys).slice(0, 300))
+          }
           history.endpoint = retryFallback.endpoint.name
           history.model = retryFallback.model
           history.runner = effectiveRunner(retryFallback.endpoint)
@@ -1363,8 +1536,7 @@ async function turn(
           const detailParts = [
             retryFallback.httpStatus !== undefined ? `HTTP ${retryFallback.httpStatus}` : undefined,
             retryFallback.serverCode ? `(${retryFallback.serverCode})` : undefined,
-            retryFallback.serverMessage ? `: ${retryFallback.serverMessage}` : undefined,
-          ].filter(Boolean).join(' ')
+          ].filter(Boolean).join(' ') + (retryFallback.serverMessage ? `: ${retryFallback.serverMessage}` : '')
           const detailSuffix = detailParts ? ` [${detailParts}]` : ''
           return done({
             status: 'incomplete',
@@ -1377,7 +1549,7 @@ async function turn(
         return fail(
           lastErrCls.kind,
           lastErrCls.retryable,
-          'every endpoint failed: ' + failures.join('; '),
+          'every endpoint failed: ' + failures.join('; ') + (lastErrCls.kind === 'context_too_large' ? overflowFailNote : ''),
           endpoints.length === 1 ? endpoints[0]!.name : undefined,
           lastErrMeta,
         )
@@ -1398,18 +1570,91 @@ async function turn(
 
     addStepMetrics(r)
 
-    if (endpoint && !retriedSuspectThinkSplit && hasSuspectThinkSplit(r.message) && !deps.signal?.aborted) {
-      retriedSuspectThinkSplit = true
-      state.warnings.push('Endpoint closed reasoning block at literal </think>; retried once with reasoning off')
-      const retryBody = buildReq(history.model, endpoint, 'off')
-      if (retryBody) {
-        const r2 = await requestCompletion(endpoint, { ...retryBody, model: history.model }, deps, keys, { budget, stats })
+    // G2 + N7: no retry and no change with strip_think_tags:false. One retry per call with reasoning off; after it,
+    // the off mapping stays for every later request of the call (sticky). A-2: no retry when it would repeat the sent
+    // body, and warnings say "lowered" or "cannot be switched off" when the endpoint's off mapping is not off.
+    if (endpoint && endpoint.stripThinkTags !== false && hasSuspectThinkSplit(r.message) && !deps.signal?.aborted) {
+      // A-2: what "off" means on this endpoint: really off, only lowered (map_to_low), or nothing (omit, or
+      // chat_template_kwargs with send_chat_template_kwargs:false).
+      const offMode = endpoint.reasoningOffMode ?? 'chat_template_kwargs'
+      const offKind: 'off' | 'lowered' | 'none' = offMode === 'map_to_low'
+        ? 'lowered'
+        : offMode === 'omit' || (offMode === 'chat_template_kwargs' && endpoint.sendChatTemplateKwargs === false)
+          ? 'none'
+          : 'off'
+      const offSetting = offMode === 'chat_template_kwargs' ? 'send_chat_template_kwargs: false' : 'reasoning_off_mode: ' + offMode
+      const keptNote = 'the answer contains a literal </think> and was kept as returned (it may contain reasoning text)'
+      let doRetry = false
+      let retryBodyOff: ChatRequest | null = null
+      // Decided by the level the request was built with: a retry with reasoning off would repeat the same request.
+      if (stickyReasoningOff || effectiveReasoning === 'off' || retriedSuspectThinkSplit) {
+        if (!warnedStrayReasoning) {
+          warnedStrayReasoning = true
+          state.warnings.push(sentBody && requestHasReasoningOff(sentBody)
+            ? 'Endpoint returned reasoning_content although reasoning was off; ' + keptNote
+            : offKind === 'lowered'
+              ? `Endpoint closed reasoning block at literal </think> although reasoning was lowered (${offSetting}); nothing lower is available on this endpoint, so no further request was sent; ${keptNote}`
+              : `Endpoint returned reasoning_content; reasoning cannot be switched off on this endpoint (${offSetting}), so no further request was sent; ${keptNote}`)
+        }
+      } else {
+        retriedSuspectThinkSplit = true
+        retryBodyOff = buildReq(history.model, endpoint, 'off')
+        if (!retryBodyOff || (sentBody && JSON.stringify(retryBodyOff) === JSON.stringify(sentBody))) {
+          // A-2: the retry would repeat the identical request: keep the answer, no retry.
+          warnedStrayReasoning = true
+          state.warnings.push(`Endpoint closed reasoning block at literal </think>; reasoning cannot be switched off on this endpoint (${offSetting}), so no retry was sent; ${keptNote}`)
+        } else {
+          doRetry = true
+        }
+      }
+      if (doRetry) {
+        stickyReasoningOff = true
+        const how = offKind === 'off'
+          ? 'retried once with reasoning off; reasoning is off for the rest of this call'
+          : offKind === 'lowered'
+            ? `retried once with reasoning lowered (${offSetting}), not off; reasoning stays lowered for the rest of this call, so a later step may still split`
+            : `retried once without a reasoning request (${offSetting} cannot switch reasoning off); a later step may still split`
+        let usedRetry = false
+        let retryQuotesTag = false
+        const firstMsg = r.message
+        const r2 = await requestCompletion(endpoint, { ...retryBodyOff!, model: history.model }, deps, keys, { budget, stats })
         if (!('error' in r2)) {
           addStepMetrics(r2)
           const r2Visible = (r2.message.content ?? '').trim() !== '' || Boolean(r2.message.tool_calls?.length)
           if (r2Visible && !hasSuspectThinkSplit(r2.message)) {
             r = r2
+            usedRetry = true
+            retryQuotesTag = /<\/think>/i.test(r2.message.content ?? '')
           }
+          // F6: the discarded answer stays in the transcript (redacted, each text cut to 2000 chars); not in the result.
+          // A4 (R4A-6): its tool calls too (name and arguments, redacted first, then cut).
+          const dropped = usedRetry ? firstMsg : r2.message
+          const cut = (t: string | null | undefined) => cutAtCodePoint(redact(t ?? '', keys), 2000)
+          // A4c (R5A-1): a raw non-stream reply may hold malformed calls: skip non-objects, stringify non-string fields.
+          const str = (v: unknown): string => typeof v === 'string' ? v : v == null ? '' : (JSON.stringify(v) ?? '')
+          const droppedCalls = (Array.isArray(dropped.tool_calls) ? dropped.tool_calls as unknown[] : [])
+            .filter((c): c is Record<string, unknown> => typeof c === 'object' && c !== null)
+            .map(c => {
+              const fn = (typeof c.function === 'object' && c.function !== null ? c.function : {}) as Record<string, unknown>
+              return { name: cut(str(fn.name)), arguments: cut(str(fn.arguments)) }
+            })
+          transcriptMessages.push(redactMessage({
+            role: 'system',
+            content: '[think_split_retry] ' + JSON.stringify({
+              kept: usedRetry ? 'retry' : 'first',
+              discarded: {
+                content: cut(dropped.content),
+                reasoning_content: cut(dropped.reasoning_content),
+                ...(droppedCalls.length > 0 ? { tool_calls: droppedCalls } : {}),
+              },
+            }),
+          }, keys))
+        }
+        // A retry answer sent with reasoning off that still holds </think>: the tag is part of the answer, no warning.
+        if (usedRetry && !(retryQuotesTag && offKind === 'off')) {
+          state.warnings.push('Endpoint closed reasoning block at literal </think>; ' + how)
+        } else if (!usedRetry) {
+          state.warnings.push(`Endpoint closed reasoning block at literal </think>; ${how}, but the retry gave no usable answer, so the first answer was kept (it may contain reasoning text)`)
         }
       }
     }
@@ -1516,20 +1761,24 @@ async function turn(
     history.messages.push(safeMsg)
     let question: string | undefined
     let askHandledInReply = false
+    let sideEffectThisStep = false
     for (const call of safeMsg.tool_calls) {
       let content: string
       let readMeta: { filePath: string; sourceLines?: number; sourceSize?: number; isSpill?: boolean } | undefined
       let toolName: string | undefined
+      let autoAnswerMark: string | undefined
       if (call.function?.name === 'ask_caller') {
         if (!allowQuestions) {
           content = 'error: ask_caller is disabled (allow_questions=false); answer directly with your best effort'
         } else {
           const q = askedQuestion(call.function.arguments)
-          const explicitAskPrompt = /\bask_caller\b|\bask(?:\s+the)?\s+caller\b/i.test(currentUserPrompt)
           if (q !== undefined && question === undefined && !askHandledInReply) {
             askHandledInReply = true
-            if (!hadNonAskToolThisTurn && !autoAnsweredAskThisTurn && !explicitAskPrompt && !deps.signal?.aborted) {
+            if (askGuardOn && !hadNonAskToolThisTurn && !autoAnsweredAskThisTurn && !deps.signal?.aborted) {
               autoAnsweredAskThisTurn = true
+              autoAnsweredQuestion = cutAtCodePoint(redact(q, keys), 300)
+              autoAnswerMark = autoAnsweredQuestion
+              if (!state.warnings.includes(AUTO_ANSWER_WARNING)) state.warnings.push(AUTO_ANSWER_WARNING)
               content = 'No more input is available. Answer the task directly with your best effort.'
             } else {
               question = q
@@ -1551,6 +1800,7 @@ async function turn(
           if (res.executed) {
             steps++
             hadNonAskToolThisTurn = true
+            if (res.toolName !== undefined && SIDE_EFFECT_TOOLS.has(res.toolName)) sideEffectThisStep = true
           }
           readMeta = res.readMeta
           toolName = res.toolName
@@ -1596,6 +1846,9 @@ async function turn(
         content: clean,
         ...(sawTruncated ? { model_saw_truncated: true, model_content_chars: activeToolText.length } : {}),
       })
+      if (autoAnswerMark !== undefined) {
+        transcriptMessages.push(redactMessage({ role: 'system', content: '[auto_answered_question] ' + JSON.stringify({ question: autoAnswerMark }) }, keys))
+      }
     }
     if (question !== undefined) {
       await save('needs_input')
@@ -1608,7 +1861,8 @@ async function turn(
       })
     }
     // G15 (R6-9): save history.json immediately when file/spill state changed; otherwise checkpoint every 5th request and on terminal/error/abort.
-    if (!state.saved || n % 5 === 0) {
+    // N16: a step that ran a tool with side effects is always saved in full (history and transcript).
+    if (!state.saved || n % 5 === 0 || sideEffectThisStep) {
       await save()
     } else if (toolCtx.historyDirty) {
       await saveHistoryOnly()
@@ -1622,6 +1876,75 @@ async function turn(
     result: 'stopped after ' + maxSteps + ' model requests without a final reply; call again with this mutualist_id to continue',
     ...meta('builtin', history.model, history.endpoint, endpoint),
   })
+}
+
+// N4 + A4 (r8): does the prompt invite a question? A small lexical rule of bounded cost (best effort; an explicit
+// allow_questions: true is the reliable way to receive questions). Fenced blocks are ignored; a long prompt is reduced to
+// its first and last 2000 UTF-16 units. A trigger word (ask, ask_caller, pytaj, zapytaj, ...) invites unless a negator
+// stands directly before it, with at most 2 filler words between them and only whitespace on that path (A4b: plus the
+// markup characters ` * " “ ” „, so "Do **not** ask" and "Do not use `ask_caller`" stay negated).
+// H2 (r8 A4): one warning per call when the guard auto-answered a question.
+const AUTO_ANSWER_WARNING = 'read_only: a question from the worker was auto-answered (see auto_answered_question); pass allow_questions: true to receive questions'
+// A4 rule sets
+const INVITE_TRIGGERS = new Set(['ask', 'ask_caller', 'pytaj', 'zapytaj', 'dopytaj', 'spytaj', 'pytać', 'zapytać', 'dopytać', 'spytać', 'pytac', 'zapytac', 'dopytac', 'spytac'])
+const INVITE_NEGATORS = new Set(['not', "don't", 'don’t', 'dont', 'never', 'cannot', "can't", 'can’t', 'cant', 'no', 'nie'])
+const INVITE_FILLERS = new Set(['to', 'ever', 'just', 'even', 'please', 'use', 'call', 'the', 'need', 'have', 'się', 'mnie', 'musisz', 'trzeba', 'wolno', 'ci'])
+const INVITE_TOKEN_RE = /[\p{L}\p{N}_'’]+/gu
+const INVITE_WINDOW = 4000
+const ONLY_SPACE_RE = /^[\s\u0060*"“”„]+$/u
+
+export function promptInvitesQuestion(prompt: string): boolean {
+  // fenced blocks: from ``` to the next ``` (an unclosed fence runs to the end) become one space
+  const parts: string[] = []
+  let from = 0
+  for (;;) {
+    const open = prompt.indexOf('\u0060\u0060\u0060', from)
+    if (open < 0) { parts.push(prompt.slice(from)); break }
+    parts.push(prompt.slice(from, open), ' ')
+    const close = prompt.indexOf('\u0060\u0060\u0060', open + 3)
+    if (close < 0) break
+    from = close + 3
+  }
+  let s = parts.join('')
+  if (s.length > INVITE_WINDOW) {
+    const half = INVITE_WINDOW / 2
+    const hi = s.charCodeAt(half - 1)
+    const head = hi >= 0xd800 && hi <= 0xdbff ? half - 1 : half
+    const lo = s.charCodeAt(s.length - half)
+    const tail = lo >= 0xdc00 && lo <= 0xdfff ? s.length - half + 1 : s.length - half
+    s = s.slice(0, head) + '\n' + s.slice(tail)
+  }
+  const toks: string[] = []
+  const seps: string[] = [] // seps[i]: the text between token i-1 and token i
+  let end = 0
+  INVITE_TOKEN_RE.lastIndex = 0
+  for (const m of s.matchAll(INVITE_TOKEN_RE)) {
+    seps.push(s.slice(end, m.index))
+    toks.push(m[0].toLowerCase())
+    end = m.index + m[0].length
+  }
+  for (let i = 0; i < toks.length; i++) {
+    if (!INVITE_TRIGGERS.has(toks[i]!)) continue
+    let negated = false
+    let k = i
+    let fillers = 0
+    while (k > 0 && ONLY_SPACE_RE.test(seps[k]!)) {
+      const t = toks[k - 1]!
+      if (INVITE_NEGATORS.has(t)) { negated = true; break }
+      if (!INVITE_FILLERS.has(t) || fillers === 2) break
+      fillers++
+      k--
+    }
+    if (!negated) return true
+  }
+  return false
+}
+
+// A-7: at most max UTF-16 units, never ending in the high half of a surrogate pair.
+function cutAtCodePoint(s: string, max: number): string {
+  if (s.length <= max) return s
+  const c = s.charCodeAt(max - 1)
+  return s.slice(0, c >= 0xd800 && c <= 0xdbff ? max - 1 : max)
 }
 
 function askedQuestion(args: string): string | undefined {

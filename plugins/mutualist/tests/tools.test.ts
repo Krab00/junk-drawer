@@ -798,6 +798,748 @@ test('AC6 (G8 / R6-6): commandMayWriteOutsideWriteRoot catches variable/relative
   expect(commandMayWriteOutsideWriteRoot('curl -s https://api.example.invalid/v1/models', '/work', '/work')).toBe(false)
 })
 
+test('B-3 (N5 / N6 / G8): possible_outside_write is judged per command; reads are not flagged, wrapped and piped writes are', () => {
+  const mustNot = [
+    'ls /usr/lib 2>/dev/null | head -3',
+    'cat /etc/hostname > /dev/null',
+    'grep foo /etc/hosts > result.txt',
+    'ls /etc > out.txt',
+    'git -C /other/repo log',
+    'python3 /usr/lib/x/tool.py --help',
+    "echo '>' ; cat /etc/hosts",
+    'cat /etc/hostname',
+    'ls ..',
+    'cd /tmp && pwd',
+    'echo x > /work/sub/out.txt',
+    'cp /work/a.txt /work/sub/b.txt',
+    'cp /etc/hosts .',
+    'ln -s /etc/passwd link',
+    'dd if=/dev/zero of=out.bin count=1',
+    'echo x 2>&1 > /dev/fd/2',
+    'git commit -am "fix /tmp handling"',
+    'ls | xargs rm',
+    'command -v rm',
+    'echo $(dirname "$PWD")',
+    'mv a.txt b.txt',
+    'rsync -a /etc/skel/ ./skel/',
+  ]
+  const must = [
+    'sudo rm -rf /tmp/w/other',
+    'cat a | sudo tee /etc/x',
+    'find /tmp -name x -delete',
+    'find /tmp -name x -exec rm {} \\;',
+    'ls /tmp/x | xargs rm',
+    'xargs -I{} cp {} /tmp < list',
+    'echo x >| /tmp/f',
+    'echo x > ../f',
+    'cp a /tmp/f',
+    'cd .. && echo x > f',
+    'git -C /other/repo commit -am x',
+    `python3 -c "open('../escape.txt','w').write('x')"`,
+    // kept from 0.5.0
+    'cd /tmp && echo x > f.txt',
+    'echo x > $PWD/../f',
+    'echo x > "$(dirname "$PWD")/f"',
+    'touch "$(dirname "$PWD")/x"',
+    'echo x | tee /tmp/out',
+    'mv a.txt ../b',
+    'touch ~/x',
+    'echo x>/tmp/f',
+    'nohup sh -c "echo x > /tmp/x"',
+    'timeout 5 nice -n 3 rm /tmp/x',
+    'env A=1 stdbuf -oL tee /tmp/x',
+    'cat list | xargs rm',
+    'tar xzf a.tgz -C /tmp',
+    'sed -i s/a/b/ ../x',
+    'mv /tmp/x .',
+    'mv ../secret.txt .',
+    'rsync -a --remove-source-files /tmp/in/ ./in/',
+  ]
+  for (const c of mustNot) {
+    if (commandMayWriteOutsideWriteRoot(c, '/work', '/work')) throw new Error('flagged but must not be: ' + c)
+  }
+  for (const c of must) {
+    if (!commandMayWriteOutsideWriteRoot(c, '/work', '/work')) throw new Error('not flagged but must be: ' + c)
+  }
+})
+
+test('B-R9 / B-R10 / B-R11: the reviewer table (132 rows), nesting past the depth limit, and the length bound', () => {
+  const rows: [string, boolean][] = [
+    ["cat > /etc/x <<EOF\nhello\nEOF", true],
+    ["cat <<EOF > out.txt\nrm -rf /etc/passwd\nEOF", false],
+    ["cat <<'EOF' > notes.md\nRun: echo hi > /tmp/log\nEOF", false],
+    ["python3 - <<EOF\nopen(\"/etc/x\",\"w\").write(\"y\")\nEOF", true],
+    ["cat <<< \"data\" > /tmp/f", true],
+    ["grep foo <<< \"$x\"", false],
+    ["tee >(gzip > /tmp/x.gz) < in.txt", true],
+    ["diff <(ls) <(ls /etc)", false],
+    ["ls > >(tee log.txt)", false],
+    ["(cd /tmp && ls) && rm -f out.txt", false],
+    ["(cd /tmp && rm -f out.txt)", true],
+    ["f() { rm -rf /etc/x; }; f", true],
+    ["touch /tmp/{a,b}", true],
+    ["rm -rf {/etc,/usr}/junk", true],
+    ["touch {a,b}.txt", false],
+    ["rm /tmp/*.log", true],
+    ["rm ../*", true],
+    ["D=/etc/foo; rm -rf \"$D\"", true],
+    ["D=/etc/foo; rm -rf $D/x", true],
+    ["OUT=/tmp/o; echo x > \"$OUT\"", true],
+    ["rm -rf \\\n  /etc/x", true],
+    ["echo hi > \\\n/tmp/x", true],
+    ["echo x # > /etc/x", false],
+    ["echo \"#\" > /tmp/x", true],
+    ["echo a#b > /tmp/x", true],
+    ["echo \"a; rm /etc/x\"", false],
+    ["echo 'x > /etc/y'", false],
+    ["command -- rm /etc/x", true],
+    ["rm -- /etc/x", true],
+    ["cp -rt /tmp a b", true],
+    ["cp -t /tmp a", true],
+    ["cp a b /tmp/", true],
+    ["tee -a /etc/hosts < x", true],
+    ["printf x | sudo tee -a /etc/hosts >/dev/null", true],
+    ["install -D build/app /usr/local/bin/app", true],
+    ["install -m755 -d /opt/app", true],
+    ["rsync -a src/ /backup/", true],
+    ["rsync -a /etc/ ./etc-copy/", false],
+    ["tar xzf a.tgz -C /opt", true],
+    ["tar -C /opt -xzf a.tgz", true],
+    ["tar czf /tmp/a.tgz src", true],
+    ["tar czf a.tgz /etc", false],
+    ["tar -xzf a.tgz", false],
+    ["dd if=/dev/zero of=/tmp/x bs=1 count=1", true],
+    ["dd if=/dev/sda of=disk.img", false],
+    ["sed -i s/a/b/ /etc/x", true],
+    ["sed --in-place=.bak s/a/b/ /etc/x", true],
+    ["sed -n p /etc/x", false],
+    ["perl -pi -e \"s/a/b/\" /etc/x", true],
+    ["truncate -s 0 /var/log/x", true],
+    ["ln -s /etc/passwd", false],
+    ["ln -sf ./x /etc/link", true],
+    ["ln -s /etc/passwd link", false],
+    ["mkdir -p /opt/x", true],
+    ["chmod -R 755 /usr/local/x", true],
+    ["eval \"rm -rf /etc/x\"", true],
+    ["busybox rm /etc/x", true],
+    ["scp a.txt /tmp/", true],
+    ["sort -o /etc/x in.txt", true],
+    ["gzip /tmp/f", true],
+    ["git -C /other log --oneline", false],
+    ["git -C /other checkout -- .", true],
+    ["git clone https://example.com/r.git /tmp/r", true],
+    ["git worktree add ../wt", true],
+    ["git stash", false],
+    ["git commit -am x", false],
+    ["git branch -D old", false],
+    ["find /tmp -name x -delete", true],
+    ["find . -name \"*.o\" -delete", false],
+    ["find . -exec cp {} /tmp \\;", true],
+    ["find /etc -name x -exec cat {} \\;", false],
+    ["find /tmp -type f -print0 | xargs -0 rm", true],
+    ["xargs -0 rm < list", true],
+    ["ls | xargs rm", false],
+    ["cat list | xargs rm", true],
+    ["time rm /etc/x", true],
+    ["nice -n 10 rm /etc/x", true],
+    ["timeout -s KILL 5 rm /etc/x", true],
+    ["sudo -u root rm /etc/x", true],
+    ["sudo -E rm /etc/x", true],
+    ["env -i PATH=/bin rm /etc/x", true],
+    ["nohup rm /etc/x &", true],
+    ["exec 3>/etc/x", true],
+    ["cat f 1<>/etc/x", true],
+    ["echo x >&2", false],
+    ["echo x 2>&-", false],
+    ["echo x >& /tmp/f", true],
+    ["ls >/dev/null 2>&1", false],
+    ["bash -c 'echo x > /tmp/f'", true],
+    ["sh -c \"cd /tmp && rm x\"", true],
+    ["python3 -c \"import shutil; shutil.rmtree('/tmp/w/other')\"", true],
+    ["python3 /usr/lib/x/tool.py --help", false],
+    ["node -e \"console.log(require('fs').readFileSync('/etc/hosts','utf8'))\"", true], // reviewer wants false; inline interpreter code naming an outside path stays flagged (read vs write is not told apart)
+    ["python3 -c \"print(open('/etc/hosts').read())\"", true], // reviewer wants false; inline interpreter code naming an outside path stays flagged (read vs write is not told apart)
+    ["cd /tmp && pwd", false],
+    ["cd /tmp; rm x", true],
+    ["cd sub && cd ../.. && rm x", true],
+    ["pushd /tmp; popd; rm local.txt", false],
+    ["cat /etc/hosts | grep x > out.txt", false],
+    ["ls -la /etc /usr 2>/dev/null | head", false],
+    ["grep -r foo /usr/include > hits.txt", false],
+    ["wc -l /etc/passwd", false],
+    ["cat /etc/os-release", false],
+    ["head -c 100 /dev/urandom > rnd.bin", false],
+    ["curl -s https://example.com/x -o /tmp/x", true],
+    ["curl -sO https://example.com/x", false],
+    ["wget -qO- https://example.com | head", false],
+    ["wget https://example.com/x", false],
+    ["wget -P /tmp https://example.com/x", true],
+    ["unzip a.zip -d /opt/a", true],
+    ["unzip -l /tmp/a.zip", false],
+    ["mktemp", false],
+    ["mktemp -d", false],
+    ["TMPDIR=/tmp mktemp", false],
+    ["mv /tmp/x .", true],
+    ["mv a.txt b.txt", false],
+    ["echo ok > \"./out file.txt\"", false],
+    ["echo x > $PWD/../f", true],
+    ["echo x >\"$HOME/f\"", true],
+    ["make install", false],
+    ["npm test 2>&1 | tail -5", false],
+    ["if [ -f /etc/x ]; then cat /etc/x; fi", false],
+    ["test -d /usr/lib && echo yes", false],
+    ["for f in /etc/*.conf; do cp \"$f\" .; done", false],
+    ["for f in *.txt; do cp \"$f\" /tmp/; done", true],
+    ["while read l; do echo \"$l\" >> /tmp/log; done < in", true],
+    ["[ -w /etc ] || echo no", false],
+    ["echo $((1>2))", false],
+    ["echo \"$(ls /etc)\" > list.txt", false],
+    ["x=$(cat /etc/hosts); echo \"$x\" > h.txt", false],
+    ["crontab -l > cron.txt", false],
+    ["ssh host \"rm -rf /tmp/x\"", false],
+    // past the nesting depth the inner command is not analysed: flagged
+    [(() => { let s = 'rm /etc/x'; for (let i = 0; i < 12; i++) s = 'bash -c ' + JSON.stringify(s); return s })(), true],
+    ["D=sub; rm -rf \"$D\"", false],
+    ['cp -rt sub a b', false],
+    ['sed --in-place s/a/b/ local.txt', false],
+    ['gzip -c /etc/x > x.gz', false],
+    ['scp a.txt host:/tmp/', false],
+  ]
+  const wrong: string[] = []
+  for (const [c, want] of rows) if (commandMayWriteOutsideWriteRoot(c, '/home/u/proj', '/home/u/proj') !== want) wrong.push(JSON.stringify(c) + ' want ' + want)
+  expect(wrong).toEqual([])
+
+  // B-R9: a 300 KB line is not analysed; it is flagged with a warning, well under a second.
+  const ctx = { writeRoot: '/w' } as ToolRunContext
+  for (const big of ['rm ' + '$('.repeat(100000), 'cd a; '.repeat(50000) + 'rm x', 'rm ${' + 'PWD'.repeat(100000), 'echo ' + 'a '.repeat(150000)]) {
+    const t0 = performance.now()
+    expect(commandMayWriteOutsideWriteRoot(big, '/w', '/w', ctx)).toBe(true)
+    expect(performance.now() - t0).toBeLessThan(200)
+  }
+  expect(ctx.snapshotWarnings!.some(w => /too long to analyse/.test(w))).toBe(true)
+  // Just under the bound the analysis runs and stays fast.
+  const procSub = (() => { let s = 'x'; while (s.length < 19800) s = 'cat > >(' + s + ')'; return 'echo ' + s })()
+  expect(commandMayWriteOutsideWriteRoot(procSub, '/w', '/w')).toBe(true) // nesting past the depth limit fails closed
+  const manyVars = Array.from({ length: 2600 }, (_, i) => 'v' + i.toString(36) + '=x').join(';')
+  const subshellCopies = (manyVars + ';' + '('.repeat(20000)).slice(0, 19990)
+  expect(commandMayWriteOutsideWriteRoot(subshellCopies, '/w', '/w')).toBe(true) // subshell nesting past the limit fails closed
+  expect(commandMayWriteOutsideWriteRoot('(' .repeat(64) + 'rm x' + ')'.repeat(64), '/w', '/w')).toBe(false)
+  for (const mid of [subshellCopies, 'rm ' + '$('.repeat(6000), 'cd a; '.repeat(3300) + 'rm x', 'rm ${' + 'PWD'.repeat(6600), 'echo x > ${' + 'PWD'.repeat(6600), procSub, 'rm {' + ','.repeat(19990), 'rm ' + '{a'.repeat(9990)]) {
+    const t0 = performance.now()
+    commandMayWriteOutsideWriteRoot(mid, '/w', '/w')
+    expect(performance.now() - t0).toBeLessThan(500)
+  }
+})
+
+test('r8 round 3 (review2 N7 / N8): the second reviewer table (85 rows): here-strings, heredoc piped to a shell, $\'..\' quoting, nested braces, substitutions, wrappers, git config --global, tar list', () => {
+  const rows: [string, boolean][] = [
+    ["grep foo <<< \"$x\"\nrm -rf /tmp/build", true], // here-string then outside rm
+    ["cat <<< hello > out.txt\nrm -rf /etc/x\nhello", true], // here-string word reused as delimiter
+    ["tr a b <<<abc\necho done > /tmp/log", true], // here-string then outside redirect
+    ["cat <<'EOF' | sh\nrm -rf /etc/x\nEOF", true], // heredoc piped into sh
+    ["cat <<EOF | bash\ntouch /tmp/x\nEOF", true], // heredoc piped into bash
+    ["bash <<EOF\nrm /etc/x\nEOF", true], // heredoc to bash
+    ["sh -s <<EOF\nrm /etc/x\nEOF", true], // heredoc to sh -s
+    ["cat <<EOF > out.txt\nrm -rf /etc/passwd\nEOF", false], // heredoc data
+    ["cat <<-EOF > out.txt\n\trm /etc/x\n\tEOF\ntouch ok.txt", false], // <<- data
+    ["cat <<A <<B > o.txt\nrm /etc/a\nA\nrm /etc/b\nB\nrm /etc/c", true], // two heredocs then outside rm
+    ["cat <<EOF > a.txt; rm /etc/x\nbody\nEOF", true], // cmd after heredoc op on same line
+    ["echo \"<<EOF\" > out.txt\nrm /etc/x", true], // << inside quotes
+    ["cat <<EOF > out.txt\nunterminated", false], // unterminated heredoc
+    ["rm -rf $'/etc/x'", true], // ANSI-C quoted abs path
+    ["cp a.txt $'/tmp/b'", true], // ANSI-C cp dest
+    ["rm $\"/etc/x\"", true], // locale quoted
+    ["rm {a,{/etc,/usr}/x}", true], // nested braces
+    ["rm {/etc/x,a}", true], // one-level brace
+    ["echo $(rm /etc/x)", true], // cmd subst
+    ["tmp=$(mktemp); echo x > \"$tmp\"", true], // mktemp then write
+    ["echo `touch /tmp/x`", true], // backtick
+    ["mktemp", false], // mktemp no args writes /tmp -- reviewer wants true; coordinator decision: mktemp with no target argument is not flagged
+    ["mktemp -d", false], // mktemp -d -- reviewer wants true; coordinator decision: mktemp with no target argument is not flagged
+    ["setsid rm /etc/x", true], // setsid wrapper
+    ["ionice -c3 rm /etc/x", true], // ionice wrapper
+    ["taskset -c 0 rm /etc/x", true], // taskset wrapper
+    ["git config --global user.name x", true], // git config --global
+    ["git config --system core.x y", true], // git config --system
+    ["bash -c -- \"rm /etc/x\"", true], // bash -c --
+    ["(D=sub); rm -rf $D/x", true], // var set in subshell, used outside (rm /x)
+    ["echo hi >/tmp/x", true], // redirect no space
+    [">/tmp/x echo hi", true], // redirect first
+    ["echo hi >|/tmp/x", true], // clobber
+    ["echo hi &>>/tmp/x", true], // &>>
+    ["echo hi >& /tmp/x", true], // >& file
+    ["exec 3>/tmp/fd", true], // exec fd
+    [": > /tmp/x", true], // colon truncate
+    ["echo x | sudo tee -a /etc/hosts >/dev/null", true], // sudo tee
+    ["ls /etc | xargs -I{} cp {} /tmp/", true], // xargs cp
+    ["curl -sSLo /tmp/x https://example.com/a", true], // curl cluster o
+    ["tar -xzf a.tgz -C /opt", true], // tar -C
+    ["sort -uo /tmp/x in", true], // sort cluster
+    ["git -C /tmp/repo commit -m x", true], // git -C outside
+    ["perl -pi -e \"s/a/b/\" /etc/hosts", true], // perl -pi
+    ["cd .. && rm -rf build", true], // cd parent
+    ["{ cd /tmp; rm x; }", true], // brace group cd
+    ["if cd /tmp; then rm x; fi", true], // if cd
+    ["f() { rm /etc/x; }; f", true], // function
+    ["install -m 755 a.sh ~/bin/", true], // install home
+    ["rsync -av ./ /backup/", true], // rsync dest
+    ["ln -sf /etc/passwd /tmp/link", true], // ln dest outside
+    ["rm \\\n/etc/x", true], // continuation
+    ["echo a#b > /tmp/x", true], // # inside word
+    ["rm /et\\c/x", true], // escaped char
+    ["rm \"/e\"'tc/x'", true], // mixed quotes
+    ["tar -tzf /tmp/a.tgz", false], // tar list outside archive
+    ["tar -tvf ~/backup.tar", false], // tar list home archive
+    ["tar --list -f /tmp/a.tar", false], // tar --list
+    ["zstd -d /tmp/x.zst -o out", false], // zstd -o inside
+    ["ls -la /etc", false], // ls
+    ["cat /etc/passwd | grep root > users.txt", false], // read + inside redirect
+    ["cp /etc/hosts .", false], // copy in
+    ["cp -r /etc/ssh ./ssh-copy", false], // copy dir in
+    ["diff <(sort /etc/a) <(sort /etc/b) > d.txt", false], // procsub reads
+    ["echo hi # > /tmp/x", false], // comment
+    ["echo hi 2>/dev/null >/dev/stderr", false], // dev
+    ["find /etc -name \"*.conf\" -exec cp {} . \\;", false], // find exec cp in
+    ["find . -name \"*.o\" -exec rm {} +", false], // find exec rm inside
+    ["git clone https://github.com/a/b", false], // git clone into cwd
+    ["scp a.txt host:/tmp/", false], // scp remote dest
+    ["rsync -a src/ user@host:/x", false], // rsync remote
+    ["gzip -dc /tmp/a.gz > out", false], // gzip stdout
+    ["python3 script.py > out.txt", false], // python script
+    ["git log --oneline > /dev/null", false], // git log
+    ["cd sub && rm ../x", false], // cd sub then parent inside
+    ["D=build; rm -rf $D", false], // var inside
+    ["for f in *.txt; do mv \"$f\" \"${f%.txt}.md\"; done", true], // rename loop inside -- reviewer wants false; documented rule: a write target holding an unresolved expansion is flagged
+    ["while read f; do touch \"$f.bak\"; done < list.txt", true], // loop touch inside -- reviewer wants false; documented rule: a write target holding an unresolved expansion is flagged
+    ["ln /etc/passwd hard", false], // hard link in cwd
+    ["sed -n 1p /etc/hosts > first.txt", false], // sed read
+    ["awk \"{print}\" /etc/hosts > h.txt", false], // awk read
+    ["printf \"%s\\n\" \"it's\" > notes.txt", false], // quote in double
+    ["jq . /etc/x.json > out.json", false], // jq read
+    ["make -C ../lib", false], // make other dir (no path write known)
+    ["cmake -B build -S .", false], // cmake
+    // controls
+    ['echo "$(ls /etc)" > list.txt', false],
+    ['echo $((1>2))', false],
+    ["cat <<EOF > out.txt\n$(rm /etc/x)\nEOF", true],
+    ["cat <<'EOF' > out.txt\n$(rm /etc/x)\nEOF", false],
+    ['git config --global --get user.name', false],
+    ['(cd /tmp; D=/x); rm -rf sub/$D', true],
+    ['D=sub; (true); rm -rf $D/x', false],
+    ['rm ' + Array.from({ length: 70 }, (_, i) => 'a' + i).join(',').replace(/^/, '{') + '}', true], // more than 64 brace words: flagged
+  ]
+  const wrong: string[] = []
+  for (const [c, want] of rows) if (commandMayWriteOutsideWriteRoot(c, '/home/u/proj', '/home/u/proj') !== want) wrong.push(JSON.stringify(c) + ' want ' + want)
+  expect(wrong).toEqual([])
+})
+
+test('r8 round 4 (review3 B3-3 / B3-7): the third reviewer table (rows.json, rows2.json, fn.json rows now right) plus the generic option rule, function/coproc, backslashes, sudo clusters, chdir, opaque code, git path options, awk, ln -s', () => {
+  const rows: [string, boolean][] = [
+    ["npm install --prefix /opt/app express", true],
+    ["pip install --target /usr/local/lib/py requests", true],
+    ["pip install -r requirements.txt", false],
+    ["make -C /tmp/build install", true],
+    ["make install DESTDIR=/srv/pkg", true],
+    ["cargo build --target-dir /tmp/tgt", true],
+    ["cargo test", false],
+    ["docker build -t app .", false],
+    ["cat src/a.ts 2>/tmp/err.log", true],
+    ["node build.js 1>>/var/log/build.log", true],
+    ["exec 3>/tmp/fd3; echo hi >&3", true],
+    ["exec >/tmp/all.log 2>&1\nls", true],
+    ["exec 2>/dev/null; ls", false],
+    ["FOO=1 BAR=2 ./run.sh > /tmp/out", true],
+    ["sudo -u postgres psql -c 'select 1' > /tmp/q.txt", true],
+    ["sudo -u www-data tee /var/www/index.html < index.html", true],
+    ["echo data | tee >(gzip > /tmp/d.gz) local.txt", true],
+    ["echo data | tee local.txt >/dev/null", false],
+    ["rsync -av src/ /backup/src/", true],
+    ["rsync -av /etc/hosts ./hosts.copy", false],
+    ["rsync -av --delete src/ user@host:/srv/src/", false],
+    ["scp build.tar /tmp/", true],
+    ["scp user@host:/etc/hosts ./", false],
+    ["curl -o /tmp/x.tgz https://example.com/x.tgz", true],
+    ["curl -sSL https://example.com/x.tgz -o vendor/x.tgz", false],
+    ["curl https://example.com --output=/tmp/o", true],
+    ["wget -O /usr/local/bin/tool https://e.com/tool", true],
+    ["wget -P /tmp https://e.com/f", true],
+    ["wget https://e.com/f", false],
+    ["git clone https://github.com/a/b /opt/b", true],
+    ["git clone https://github.com/a/b vendor/b", false],
+    ["git -C /other/repo commit -am x", true],
+    ["git worktree add /tmp/wt main", true],
+    ["git log --oneline > /tmp/log.txt", true],
+    ["git diff HEAD~1 -- src", false],
+    ["git status && git log -3", false],
+    ["git archive -o /tmp/a.tar HEAD", true],
+    ["git format-patch -o /tmp/patches HEAD~3", true],
+    ["f() { echo x > /tmp/f.txt; }; f", true],
+    ["function g { cp a.txt /srv/; }\ng", true],
+    ["case $1 in a) rm -rf /var/tmp/cache ;; *) ls ;; esac", true],
+    ["if [ -f a ]; then mv a /tmp/; fi", true],
+    ["if [ -f a ]; then cat a; else echo none; fi", false],
+    ["for f in src/*.ts; do cp \"$f\" /tmp/bak/; done", true],
+    ["for f in src/*.ts; do wc -l \"$f\"; done", false],
+    ["while read l; do echo \"$l\"; done < list.txt", false],
+    ["cd /tmp && touch marker", true],
+    ["cd src && touch marker", false],
+    ["pushd /etc >/dev/null; cat hosts; popd", false],
+    ["mkdir -p build && cd build && cmake .. && make", false],
+    ["ln -sf $(pwd)/bin/tool ~/.local/bin/tool", true],
+    ["cp -t /usr/local/bin ./tool", true],
+    ["install -D -m755 tool /usr/local/bin/tool", true],
+    ["mv -t /tmp a b c", true],
+    ["tar -xzf a.tgz -C /opt", true],
+    ["tar -czf /tmp/a.tgz src", true],
+    ["tar -czf out.tgz src", false],
+    ["unzip a.zip -d /opt/a", true],
+    ["unzip -l a.zip", false],
+    ["dd if=/dev/zero of=/tmp/img bs=1M count=1", true],
+    ["sed -i 's/a/b/' /etc/hosts", true],
+    ["sed -n '1,5p' /etc/hosts", false],
+    ["perl -pi -e 's/a/b/' ../other/file", true],
+    ["python3 -c \"open('/tmp/x','w').write('1')\"", true],
+    ["python3 -m pytest -q", false],
+    ["npx prettier --write src", false],
+    ["echo hi >> ~/.bashrc", true],
+    ["printf '%s\\n' x > \"$HOME/notes\"", true],
+    ["cat <<'EOF' > /tmp/conf\nk=v\nEOF", true],
+    ["cat <<EOF\n> /tmp/not-a-redirect\nEOF", false],
+    ["ls -la /etc /usr | head", false],
+    ["grep -rn foo /etc 2>/dev/null", false],
+    ["find /var/log -name '*.log' -mtime +7 -delete", true],
+    ["find . -name '*.pyc' -delete", false],
+    ["find /etc -name hosts", false],
+    ["chmod -R 755 /srv/www", true],
+    ["chown kris: ./a", false],
+    ["truncate -s 0 /var/log/app.log", true],
+    ["ssh host 'rm -rf /tmp/x'", false],
+    ["env -C /tmp touch x", true],
+    ["timeout 5 bash -c 'echo 1 > /tmp/t'", true],
+    ["nohup ./server > /tmp/server.log 2>&1 &", true],
+    ["node -e \"require('fs').writeFileSync('/tmp/q','x')\"", true],
+    ["export OUT=/tmp/o; echo x > $OUT", true],
+    ["OUT=out.txt; echo x > \"$OUT\"", false],
+    ["cp a.txt b.txt; cp b.txt c.txt", false],
+    ["cp a.txt ..", true],
+    ["cp a.txt ../sibling/", true],
+    ["echo x > ./../../escape", true],
+    ["tee -a /tmp/log <<< 'x'", true],
+    ["sort -o /tmp/sorted data.txt", true],
+    ["sort data.txt -o sorted.txt", false],
+    ["patch -p1 < fix.diff", false],
+    ["docker compose up -d", false],
+    ["(cd /tmp; touch x)", true],
+    ["mkdir /tmp/x 2>/dev/null || true", true],
+    ["ls > /dev/null 2>&1", false],
+    ["echo x >/dev/stderr", false],
+    ["go build -o /usr/local/bin/app ./cmd/app", true],
+    ["go build -o bin/app ./cmd/app", false],
+    ["gcc -o /tmp/a.out main.c", true],
+    ["openssl req -new -key k.pem -out /etc/ssl/req.csr", true],
+    ["cp a.txt b.txt", false],
+    ["echo \"> /tmp/notaredirect\"", false],
+    ["echo '$(rm -rf /tmp)'", false],
+    ["echo $(cat /etc/hostname) > host.txt", false],
+    ["diff <(sort a) <(sort b)", false],
+    ["awk '{print > \"/tmp/awk.out\"}' data.txt", false],
+    ["jq . data.json > /tmp/pretty.json", true],
+    ["yes | head -5 > five.txt", false],
+    ["function g { cp a.txt /srv/; }", true],
+    ["function g() { cp a.txt /srv/; }", true],
+    ["function g {\n  rm -rf /var/cache/app\n}", true],
+    ["g() {\n  rm -rf /var/cache/app\n}", true],
+    ["{ cp a.txt /srv/; }", true],
+    ["select x in a b; do cp $x /tmp; done", true],
+    ["until false; do cp a /tmp; break; done", true],
+    ["coproc cp a /tmp/x", true],
+    ["[[ -f a ]] && cp a /tmp/", true],
+    ["test -f a && cp a /tmp/", true],
+    ["true || cp a /tmp/", true],
+    ["cp a /tmp/ &", true],
+    ["echo a |& tee /tmp/x", true],
+    ["cat a > /tmp/x | cat", true],
+    ["ls; >/tmp/empty", true],
+    ["> /tmp/empty", true],
+    ["echo x 1<>/tmp/rw", true],
+    ["echo x >| /tmp/clob", true],
+    ["echo x &>/tmp/both", true],
+    ["echo x &>>/tmp/both", true],
+    ["echo x 2>>/tmp/e", true],
+    ["echo x >/tmp/a 2>&1 </dev/null", true],
+    ["exec 4<>/tmp/lock", true],
+    ["exec {fd}>/tmp/lockfile", true],
+    ["env -i PATH=/bin cp a /tmp", true],
+    ["env -u FOO cp a /tmp", true],
+    ["sudo -E -u root cp a /etc/", true],
+    ["sudo -iu root sh -c 'cp a /etc'", true],
+    ["sudo --user=root cp a /etc/", true],
+    ["doas -u root cp a /etc", true],
+    ["nice -n 10 cp a /tmp", true],
+    ["timeout -s KILL 5 cp a /tmp", true],
+    ["command -v cp", false],
+    ["builtin echo x > /tmp/b", true],
+    ["eval 'cp a /tmp'", true],
+    ["eval \"$CMD\"", true],
+    ["source ./script.sh", false],
+    ["bash script.sh", false],
+    ["sh -c \"cp a /tmp\"", true],
+    ["bash -lc 'cp a /tmp'", true],
+    ["bash -euo pipefail -c 'cp a /tmp'", true],
+    ["python3 - <<'EOF'\nopen('/tmp/x','w')\nEOF", true],
+    ["cat <<EOF | sh\ncp a /tmp\nEOF", true],
+    ["cp a.txt $TMPDIR/", true],
+    ["cp a.txt \"${HOME}/x\"", true],
+    ["cp a.txt ~user/x", true],
+    ["cp a.txt /w/proj/sub/", false],
+    ["cp a.txt /w/project-other/", true],
+    ["cp a.txt /w/proj/../other", true],
+    ["cp a.txt /w/proj//sub", false],
+    ["cp -r src{,.bak}", false],
+    ["cp a /tmp/{x,y}", true],
+    ["mv src/{a,b}.ts /tmp", true],
+    ["git -c core.hooksPath=/tmp/h commit -m x", false],
+    ["git --git-dir=/other/.git --work-tree=/other checkout .", true],
+    ["git stash", false],
+    ["git checkout -- .", false],
+    ["git apply --directory=/tmp x.patch", true],
+    ["git config user.name x", false],
+    ["git config --global user.name x", true],
+    ["rm -rf -- /tmp/x", true],
+    ["rm -rf \"/tmp/x\"", true],
+    ["rm -rf '/tmp/x'", true],
+    ["r\\m -rf /tmp/x", true],
+    ["\"rm\" -rf /tmp/x", true],
+    ["/bin/rm -rf /tmp/x", true],
+    ["shred -u /tmp/x", true],
+    ["ln -s /etc etc-link", false],
+    ["ln -s /etc/passwd pw && echo x >> pw", true],
+    ["touch $(mktemp)", true],
+    ["cd \"$(mktemp -d)\" && touch x", true],
+    ["cd - && touch x", true],
+    ["cd && touch x", true],
+    ["cd ~ && touch x", true],
+    ["cd .. && touch x", true],
+    ["cd src/.. && touch x", false],
+    ["\\rm -rf /tmp/x", true],
+    ["bash -c \"$X\"", true],
+    ["sh -c \"$1\"", true],
+    ["$CMD /tmp/x", true],
+    ["command rm /tmp/x", true],
+    ["sudo -su root cp a /etc", true],
+    ["env --chdir=/tmp touch x", true],
+    ["exec -a nm cp a /tmp", true],
+    ["sudo -u root -- cp a /etc", true],
+    ["sudo -nu root cp a /etc", true],
+    // controls for this round
+    ["gcc -o /tmp/a.out x.c", true],
+    ["go build -o /usr/local/bin/app", true],
+    ["openssl req -out /etc/ssl/x", true],
+    ["npm install --prefix /opt/app", true],
+    ["pip install --target /usr/lib/x pkg", true],
+    ["DESTDIR=/srv/pkg make install", true],
+    ["patch -d /opt/src -p1", true],
+    ["ls -C /etc", false],
+    ["grep -o /usr/bin file.txt", false],
+    ["grep -C 3 foo /etc/hosts", false],
+    ["ps -o pid", false],
+    ["find . -name a -o -name b", false],
+    ["git -C /other/repo log", false],
+    ["gcc -o out x.c", false],
+    ["make -C sub", false],
+    ["curl -o /dev/null https://x", false],
+    ["cargo build --target x86_64-unknown-linux-gnu", false],
+    ["make -C /", false],
+    ["foo --output-file=/tmp/x", true],
+    ["foo --output /tmp/x", true],
+    ["foo -o ../../x", false],
+    ["foo -o ../x/../y", false],
+    ["function g { cp a.txt b; }", false],
+    ["coproc NAME { cp a /tmp/x; }", true],
+    ["coproc cp a b", false],
+    ["\\rm -rf x", false],
+    ["sudo -nu root cp a b", false],
+    ["sudo -D /tmp touch x", true],
+    ["sudo --chdir=/tmp touch x", true],
+    ["sudo -D sub touch x", false],
+    ["env --chdir /tmp touch x", true],
+    ["env -C sub touch x", false],
+    ["$CMD x", false],
+    ["X='ls'; bash -c \"$X\"", false],
+    ["CMD=rm; $CMD /tmp/x", true],
+    ["eval \"$(ssh-agent -s)\"", false],
+    ["eval 'ls'", false],
+    ["git apply --directory=sub x.patch", false],
+    ["git --git-dir /other/.git --work-tree /other checkout .", true],
+    ["git --work-tree /w/proj/sub checkout .", false],
+    ["awk '{print $1}' data.txt", false],
+    ["awk '{print > \"out.txt\"}' data.txt", false],
+    ["awk '{print | \"cat > /tmp/x\"}' d", false],
+    ["awk -F, '{print >> \"/tmp/a\"}' d", false],
+    ["awk -f prog.awk d", false],
+    ["ln -s /srv/shared od; echo x > od/new.txt", true],
+    ["ln -s sub/real lk && echo x > lk", false],
+    ["make -C ../lib", false],
+    ["make -C ../../x install", false],
+    ["foo --prefix ../../x", false],
+  ]
+  const wrong: string[] = []
+  let slowest = 0
+  for (const [c, want] of rows) {
+    const t0 = performance.now()
+    if (commandMayWriteOutsideWriteRoot(c, '/w/proj', '/w/proj') !== want) wrong.push(JSON.stringify(c) + ' want ' + want)
+    slowest = Math.max(slowest, performance.now() - t0)
+  }
+  expect(wrong).toEqual([])
+  expect(slowest).toBeLessThan(100)
+})
+
+test('r8 round 5 (review4 R4B-1 / 2 / 3 / 4 / 7 / 8): sudo and env clusters, git --output, the --out* rule and the tool table, wrappers excluded, awk not inspected but -i inplace, in-line ln -s forms', () => {
+  const rows: [string, boolean][] = [
+    ["sudo -uroot rm -rf /etc/x", true],
+    ["sudo -uhttp rm /etc/x", true],
+    ["env -uCC rm -rf /etc/x", true],
+    ["sudo -iu root sh -c 'cp a /etc'", true],
+    ["sudo -nu root cp a /etc", true],
+    ["sudo -u postgres psql -c 'select 1'", false],
+    ["sudo -uroot rm -rf x", false],
+    ["sudo -D/tmp touch x", true],
+    ["env -iC /tmp touch x", true],
+    ["env -C/tmp touch x", true],
+    ["sudo -xu root cp a /etc", false],
+    ["git log --output=/tmp/x.txt", true],
+    ["git diff --output /tmp/x.patch HEAD", true],
+    ["git show --output=/tmp/s HEAD", true],
+    ["git log --output=log.txt", false],
+    ["./configure --prefix=/usr/local", false],
+    ["./configure --prefix=/usr --sysconfdir=/etc", false],
+    ["meson setup build --prefix=/usr", false],
+    ["tree -C /etc/nginx", false],
+    ["tree -L 2 -C /usr/share/doc", false],
+    ["nm -o /usr/lib/x86_64-linux-gnu/libc.a", false],
+    ["nm -C /usr/lib/libstdc++.so.6", false],
+    ["objdump -d -C /usr/bin/ls", false],
+    ["npm ls --prefix /opt/app", false],
+    ["rpm --root /mnt/sysimage -qa", false],
+    ["docker run --rm -v \"$PWD\":/src -w /src golang go build -o /src/bin/app", false],
+    ["ssh host make -C /opt/app", false],
+    ["kubectl exec pod -- tar -C /data -xf x.tar", false],
+    ["foo -o /tmp/x", false],
+    ["tsc --outDir /tmp/dist", true],
+    ["tsc --outFile /tmp/bundle.js", true],
+    ["esbuild src/a.ts --outfile=/tmp/x.js", true],
+    ["babel src --out-file /tmp/x.js", true],
+    ["gcc -o/tmp/a.out main.c", true],
+    ["7z x a.7z -o/tmp/out", true],
+    ["gcc -o /tmp/a.out main.c", true],
+    ["go build -o /usr/local/bin/app", true],
+    ["openssl req -out /etc/ssl/x", true],
+    ["npm install --prefix /opt/app", true],
+    ["pip install --target /usr/lib/x pkg", true],
+    ["make -C /tmp/build install", true],
+    ["make install DESTDIR=/srv/pkg", true],
+    ["cargo build --target-dir /tmp/tgt", true],
+    ["cmake -B /tmp/b -S .", true],
+    ["patch -p1 -d /opt/src", true],
+    ["tsc --outDir dist", false],
+    ["gcc -o out main.c", false],
+    ["7z x a.7z -o /tmp/out", false],
+    ["go vet -o /tmp/x", false],
+    ["make -C ../lib", false],
+    ["ninja -C /tmp/b", true],
+    ["DESTDIR=/srv/pkg make install", true],
+    ["pnpm add --prefix /opt/x pkg", true],
+    ["yarn add --cwd /opt/x pkg", true],
+    ["yarn --cwd /opt/x add pkg", true],
+    ["pip3 download -t/tmp/d pkg", true],
+    ["pip show --target /usr/lib/x pkg", false],
+    ["cargo install --root /opt/c ripgrep", true],
+    ["cargo build --root /opt/c", false],
+    ["cmake --install build --prefix /opt/p", true],
+    ["cmake -S . --prefix /opt/p", false],
+    ["meson install --destdir /srv/d", true],
+    ["patch --directory=/opt/src -p1", true],
+    ["cargo build --target x86_64-unknown-linux-gnu", false],
+    ["valgrind --log-file=/tmp/vg.log ./a", false],
+    ["foo --output /tmp/x", true],
+    ["foo --out_dir=/tmp/x", true],
+    ["cat --output /tmp/x", false],
+    ["awk '{ if ($3 > \"/usr\") print }' data.txt", false],
+    ["awk '{print > \"/tmp/awk.out\"}' data.txt", false],
+    ["gawk -i inplace '{gsub(/a/,\"b\")}1' /etc/hosts", true],
+    ["awk -i inplace '1' /etc/hosts", true],
+    ["mawk -i inplace '{print $1}' data.txt", false],
+    ["nawk -i inplace '1' /etc/hosts", true],
+    ["awk -i inplace -f prog.awk /etc/hosts", true],
+    ["ln -s /etc/passwd && echo x >> passwd", true],
+    ["env -C sub ln -s ../../../etc/passwd pw && echo x >> sub/pw", true],
+    ["ln -s /usr/bin/python3 bin/ && echo x > bin/readme", false],
+    ["ln -s /usr/bin/python3 bin/ && echo x > bin/python3", true],
+    ["ln -s /etc/passwd ./ && echo x > notes.txt", false],
+    ["ln -s /etc/passwd ./ && echo x > passwd", true],
+    ["ln -s /etc/a /etc/b dir && echo x > dir/a", true],
+    ["ln -s /etc/a /etc/b dir && echo x > dir/c", false],
+    ["ln -s /etc/passwd pw", false],
+    ["ln -s /etc/passwd pw && mv pw pw.bak", false],
+  ]
+  const wrong: string[] = []
+  let slowest = 0
+  for (const [c, want] of rows) {
+    const t0 = performance.now()
+    if (commandMayWriteOutsideWriteRoot(c, '/w/proj', '/w/proj') !== want) wrong.push(JSON.stringify(c) + ' want ' + want)
+    slowest = Math.max(slowest, performance.now() - t0)
+  }
+  expect(wrong).toEqual([])
+  expect(slowest).toBeLessThan(100)
+  // R4B-8 (d): write_root reached through a link (/alias -> /w): a source inside the real root is inside
+  const ctx = { snapshotRealRoot: '/w' } as ToolRunContext
+  expect(commandMayWriteOutsideWriteRoot('ln -s /w/real/sub lk && echo x > lk/a', '/alias', '/alias', ctx)).toBe(false)
+  expect(commandMayWriteOutsideWriteRoot('ln -s /other/sub lk && echo x > lk/a', '/alias', '/alias', ctx)).toBe(true)
+})
+
+test('r8 round 6 (review5 R5B-1 / 2 / 3 / 4): --out* for shells and interpreters without inline code, python -m pip, ln / cp -t forms, ln -s value options, subcommand search', () => {
+  const rows: [string, boolean][] = [
+    ["python3 -m build --outdir /tmp/dist", true],
+    ["deno compile --output /usr/local/bin/app main.ts", true],
+    ["bun build ./i.ts --outdir /tmp/out", true],
+    ["node build.mjs --outfile=/tmp/x.js", true],
+    ["bash build.sh --output /tmp/x", true],
+    ["python3 tool.py --out /tmp/x", true],
+    ["python3 -m pip install --target /opt/lib x", true],
+    ["python3 tool.py --out build/x", false],
+    ["node build.mjs --outfile=dist/x.js", false],
+    ["bash build.sh", false],
+    ["python3 -m http.server --directory /srv", false],
+    ["python3 script.py /etc/hosts", false],
+    ["node -e 'console.log(1)'", false],
+    ["python3 -m pip list --target /opt/lib", false],
+    ["ln -s -t d /etc/a", false],
+    ["ln -st d /etc/a", false],
+    ["cp -t conf/ /etc/nginx/nginx.conf", false],
+    ["cp -t /etc a.txt", true],
+    ["cp --target-directory=/etc a.txt", true],
+    ["ln -S .bak -s /etc/a pw && echo x > pw", true],
+    ["ln -s -t d /etc/a && echo x > d/a", true],
+    ["ln -s --target-directory=d /etc/a && echo x > d/a", true],
+    ["ln -st . /etc/passwd && echo x >> passwd", true],
+    ["npm --loglevel warn install --prefix /opt/x", true],
+    ["cargo +nightly install --root /opt/c rg", true],
+    ["pnpm --filter web add --prefix /opt/x react", true],
+    ["pip --cache-dir /tmp/c install -t /opt/x y", true],
+    ["npm ls --prefix /opt/app", false],
+    ["npm --prefix /opt/app run build", false],
+  ]
+  const wrong: string[] = []
+  let slowest = 0
+  for (const [c, want] of rows) {
+    const t0 = performance.now()
+    if (commandMayWriteOutsideWriteRoot(c, '/w/proj', '/w/proj') !== want) wrong.push(JSON.stringify(c) + ' want ' + want)
+    slowest = Math.max(slowest, performance.now() - t0)
+  }
+  expect(wrong).toEqual([])
+  expect(slowest).toBeLessThan(100)
+})
+
 test('AC1: snapshotWriteRoot ignores .remember and snapshot_ignore, preserves __pycache__, aborts immediately at cap, and catches refused-stat sentinels', async () => {
   const f = fakeDeps()
   f.files.set('/work/a.py', '1')
@@ -849,7 +1591,7 @@ test('AC1: snapshotWriteRoot ignores .remember and snapshot_ignore, preserves __
   expect(listCalls).toBe(1) // only root listDir before cap hit
   expect(statCalls).toBeLessThanOrEqual(3) // root + at most first 2 entries
 
-  // Refused-stat sentinel on subdirectory sets complete: false
+  // Refused-stat sentinel on a subdirectory: that folder is not tracked (r8 G1), the rest is complete
   const sentinelDeps: Deps = {
     ...d,
     statFile: async (p): Promise<FsStat> => {
@@ -858,8 +1600,10 @@ test('AC1: snapshotWriteRoot ignores .remember and snapshot_ignore, preserves __
     },
   }
   const sentSnap = await snapshotWriteRoot('/work', sentinelDeps, 5000)
-  expect(sentSnap.complete).toBe(false)
+  expect(sentSnap.complete).toBe(true)
+  expect([...(sentSnap.notTracked ?? new Map()).entries()]).toEqual([['/work/extra', { rel: 'extra', why: 'list' }]])
   expect(sentSnap.files.has('/work/a.py')).toBe(true)
+  expect([...sentSnap.files.keys()].some(p => p.startsWith('/work/extra/'))).toBe(false)
 })
 
 test('AC4 (F4): numbered Read with HOST_TRUNCATED_RE text in file content marks full: true without note and allows Write; real truncation blocks Write', async () => {
@@ -961,7 +1705,7 @@ test('AC6 (F10 + R5-6): checkWriteContainment includes cwd and write_root; readS
   expect(spillRes.text).toContain('offset/limit')
 })
 
-test('AC6 + AC7 (G9 / G10 / G15-R6-8): everReadPaths prevents repeat unread_overwrite, pycache excluded, gitStatusSnapshot + cap reuse, and numbered Read long-line byte safeguard', async () => {
+test('AC6 + AC7 (G9 / G10 / G15-R6-8): everReadPaths prevents repeat unread_overwrite, pycache excluded, walk snapshot + cap reuse, and numbered Read long-line byte safeguard', async () => {
   // G9: repeated Bash appends after a Read keep unread_overwrite off, while Write staleness still invalidates filesRead; pycache excluded
   const f = fakeDeps()
   f.files.set('/work/a.txt', '0\n')
@@ -1051,19 +1795,24 @@ test('AC6 + AC7 (G9 / G10 / G15-R6-8): everReadPaths prevents repeat unread_over
   const skippedSnap = await takeWriteRootSnapshot('/work', capDeps, capCtx)
   expect(skippedSnap.complete).toBe(false)
   expect(walks).toBe(1) // did NOT walk again!
+  const capDiffCtx: ToolRunContext = { ...capCtx, filesChanged: new Map() }
+  recordSnapshotDiff(skippedSnap, skippedSnap, capDiffCtx)
+  expect(capDiffCtx.filesChangedComplete).toBe(false)
+  expect(capDiffCtx.snapshotWarnings).toEqual(['files_changed may be incomplete: the snapshot entry cap was reached'])
 
-  // G10: takeWriteRootSnapshot uses gitStatusSnapshot and filters ignore patterns
+  // G10: in a git repo takeWriteRootSnapshot is the directory walk: .git, .remember and snapshot_ignore are
+  // skipped, every other file is listed, and the snapshot is complete (no process runner in deps)
   const gitCtx: ToolRunContext = { writeRoot: '/work', snapshotIgnore: ['ignored.log'] }
-  const gSnap = await takeWriteRootSnapshot('/work', {
-    ...d,
-    gitStatusSnapshot: async () => ({
-      '/work/dirty.ts': { size: 10, mtimeMs: 5, gitStatus: 'modified' },
-      '/work/ignored.log': { size: 20, mtimeMs: 5, gitStatus: 'untracked' },
-      '/work/.remember/x.json': { size: 5, mtimeMs: 5, gitStatus: 'untracked' },
-    }),
-  }, gitCtx)
-  expect(gSnap.isGitStatus).toBe(true)
-  expect([...gSnap.files.keys()]).toEqual(['/work/dirty.ts'])
+  f.files.set('/work/.git/HEAD', 'ref: refs/heads/main')
+  f.files.set('/work/dirty.ts', '0123456789')
+  f.files.set('/work/ignored.log', 'x')
+  f.files.set('/work/.remember/x.json', 'x')
+  dirs.add('/work/.git')
+  dirs.add('/work/.remember')
+  const gSnap = await takeWriteRootSnapshot('/work', d, gitCtx)
+  expect(gSnap.complete).toBe(true)
+  expect([...gSnap.files.keys()].sort()).toEqual(['/work/__pycache__/mod.cpython-312.pyc', '/work/a.txt', '/work/dirty.ts', '/work/unread.txt'])
+  expect(gitCtx.snapshotWarnings).toBeUndefined()
 
   // G15 (R6-8): numbered single-line Read >30k whose content is truncated inside the single line by host -> hostTruncated: true
   const singleLine50k = 'Z'.repeat(50_000)

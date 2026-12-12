@@ -190,7 +190,7 @@ test('AC8: ask_caller ends the turn with needs_input; the next call answers that
   const w = world(on)
   w.replies.push(toolReply([['ask_caller', { question: 'Which branch?' }]]))
   await start($)
-  const q = done(await run($, { prompt: 'deploy and ask the caller which branch' }))
+  const q = done(await run($, { prompt: 'deploy' })) // N4: write mode, guard off (0.4.0 prompt restored)
   expect(q).toMatchObject({ status: 'needs_input', mutualist_id: q.mutualist_id, endpoint: 'default', question: 'Which branch?' })
   w.replies.push(reply({ content: 'deployed main' }))
   const r = done(await run($, { prompt: 'main', mutualist_id: q.mutualist_id }))
@@ -1127,7 +1127,8 @@ test('AC7: system prompt carries session.info platform and vcs.detect/status git
   expect(w.toolCalls).toHaveLength(1)
   expect(w.runs.at(-1)!.argv[0]).toBe('bash')
   expect(w.runs.at(-1)!.argv[1]).toBe('-c')
-  expect(w.runs.at(-1)!.argv[2]).toContain("(cd '/work/subproj' && bash -c 'npm test')")
+  expect(w.runs.at(-1)!.argv[2]).toMatch(/^bash -c '/)
+  expect(w.runs.at(-1)!.argv[2]).toContain("mutualist-verify 'npm test' '/work/subproj'")
   expect(w.runs.at(-1)!.argv[2]).toContain('head -n 60')
   expect(w.runs.at(-1)!.argv[2]).toContain('tail -n 60')
   expect(w.runs.at(-1)!.argv[2]).toContain('__MUTUALIST_RC__=%d')
@@ -1521,8 +1522,8 @@ test('AC6 E2E (F11/R5-3, R5-8, R5-6, R5-13): Agent /models discovery cached once
   w.askUser = () => 'Allow for this target in this conversation'
 
   // Queue: /models discovery (262144), turn 1 toolReply (spill Read without limit + 2 Greps with different patterns), final reply
+  w.modelsReplies.push({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL, context_length: 262144 }] }) })
   w.replies.push(
-    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL, context_length: 262144 }] }) },
     toolReply([
       ['Read', { file_path: DATA + '/outputs/c_spill/1.txt' }],
       ['Grep', { pattern: 'foo', glob: '*.ts' }],
@@ -1552,7 +1553,7 @@ test('AC6 E2E (F11/R5-3, R5-8, R5-6, R5-13): Agent /models discovery cached once
   clearDiscoveredContextTokens()
 })
 
-test('AC1-AC7 E2E (0.5.0): G1/G2/G3/G4 TTL & /models/<id> / G5 allow-mode warning / G10 gitStatusSnapshot', {
+test('AC1-AC7 E2E (0.5.0): G1/G2/G3/G4 TTL & /models/<id> / G5 allow-mode warning / G10 walk snapshot', {
   options: { base_url: BASE, api_key: KEY, model: MODEL, prefilled_think_tag: true },
 }, async ($, on) => {
   clearDiscoveredContextTokens()
@@ -1573,6 +1574,8 @@ test('AC1-AC7 E2E (0.5.0): G1/G2/G3/G4 TTL & /models/<id> / G5 allow-mode warnin
   const rGuard = done(await run($, { prompt: 'Return JSON', mode: 'read_only' }))
   expect(rGuard.status).toBe('done')
   expect(rGuard.result).toBe('{"a": 1, "b": 2}')
+  expect(rGuard.auto_answered_question).toBe('needless?')
+  expect(rPre.auto_answered_question).toBeUndefined()
   const rSplit = done(await run($, { prompt: 'Exact line', mode: 'read_only', reasoning: 'low' })) as Record<string, unknown>
   expect(rSplit.result).toBe('clean line')
   expect((rSplit.warnings as string[])?.some(x => x.includes('literal </think>'))).toBe(true)
@@ -1600,14 +1603,18 @@ test('AC1-AC7 E2E (0.5.0): G1/G2/G3/G4 TTL & /models/<id> / G5 allow-mode warnin
       { role: 'assistant', content: 'a2' },
     ],
   }))
-  // Turn 1: GET /models fails (500), so discovery misses; Turn 2 within TTL skips GET /models; Turn 3 after +180s retries GET /models + GET /models/<id> (262144)
+  // D1: the first calls above already tried discovery at this clock (GET /models -> 404), so Turn 1 and Turn 2 within the
+  // TTL skip GET /models; Turn 3 after +180s retries GET /models + GET /models/<id> (262144)
+  expect(w.modelGets.length).toBeGreaterThan(0)
+  const modelGetsBeforeT1 = w.modelGets.length
+  w.modelsReplies.push(
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL }] }) },
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ id: MODEL, context_length: 262144 }) },
+  )
   w.replies.push(
-    status(500, {}, 'models down'),
     reply({ content: 'handoff summary' }),
     reply({ content: 'step 1 default' }),
     { status: 200, ok: true, headers: {}, text: JSON.stringify({ choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'step 2 cached fail' } }], usage: { prompt_tokens: 29_000, completion_tokens: 5, total_tokens: 29_005 } }) },
-    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL }] }) },
-    { status: 200, ok: true, headers: {}, text: JSON.stringify({ id: MODEL, context_length: 262144 }) },
     reply({ content: 'step 3 discovered' }),
   )
   const rt1 = done(await run($, { prompt: 'next1', mutualist_id: 'c_ttl', cwd: SESSION_CWD })) as Record<string, unknown>
@@ -1620,6 +1627,7 @@ test('AC1-AC7 E2E (0.5.0): G1/G2/G3/G4 TTL & /models/<id> / G5 allow-mode warnin
   const rt2 = done(await run($, { prompt: 'next2', mutualist_id: 'c_ttl', cwd: SESSION_CWD })) as Record<string, unknown>
   expect(rt2.result).toBe('step 2 cached fail')
   expect(w.sent.slice(sentBeforeT2).some(s => s.url.includes('/models'))).toBe(false)
+  expect(w.modelGets.length).toBe(modelGetsBeforeT1)
 
   await clock.advance(125_000) // >= 180s TTL -> retries /models + /models/<id>!
   const rt3 = done(await run($, { prompt: 'next3', mutualist_id: 'c_ttl', cwd: SESSION_CWD })) as Record<string, unknown>
@@ -1627,17 +1635,16 @@ test('AC1-AC7 E2E (0.5.0): G1/G2/G3/G4 TTL & /models/<id> / G5 allow-mode warnin
   expect(rt3.context_window).toEqual({ tokens: 262144, source: 'discovered' })
   clearDiscoveredContextTokens()
 
-  // G10: gitStatusSnapshot runs in a .git repo without walking directories, detects created & modified files, and keeps pre-existing dirty files out if unchanged
+  // G10: in a .git repo the snapshot is the directory walk (.git skipped); it runs no git process,
+  // lists the created and the modified file, and the run stays complete with no snapshot warning
   w.files.set(SESSION_CWD + '/.git/HEAD', 'ref: refs/heads/main\n')
   w.files.set(SESSION_CWD + '/tracked.ts', 'v1')
   w.fileMtimes.set(SESSION_CWD + '/tracked.ts', 100)
-  let statusCall = 0
+  let gitCalls = 0
   w.exec = argv => {
-    if (argv[0] === 'git' && argv.includes('--porcelain')) {
-      statusCall++
-      return statusCall === 1
-        ? { exitCode: 0, stdout: ' M tracked.ts\0', stderr: '' }
-        : { exitCode: 0, stdout: ' M tracked.ts\0?? added.ts\0', stderr: '' }
+    if (argv[0] === 'git') {
+      gitCalls++
+      return { exitCode: 1, stdout: '', stderr: '' }
     }
     w.files.set(SESSION_CWD + '/tracked.ts', 'v2-changed')
     w.fileMtimes.set(SESSION_CWD + '/tracked.ts', 200)
@@ -1648,7 +1655,9 @@ test('AC1-AC7 E2E (0.5.0): G1/G2/G3/G4 TTL & /models/<id> / G5 allow-mode warnin
   w.replies.push(toolReply([['Bash', { command: 'echo hi >> tracked.ts && touch added.ts' }]]), reply({ content: 'git fast snap ok' }))
   const rGit = done(await run($, { prompt: 'git repo task', cwd: SESSION_CWD })) as Record<string, unknown>
   expect(rGit.status).toBe('done')
-  expect(statusCall).toBe(2)
+  expect(gitCalls).toBe(0)
+  expect(rGit.files_changed_complete).toBeUndefined()
+  expect(JSON.stringify(rGit.warnings ?? [])).not.toContain('files_changed may be incomplete')
   expect(rGit.files_changed).toEqual([
     { path: SESSION_CWD + '/tracked.ts', change: 'modified', source: 'snapshot', unread_overwrite: true },
     { path: SESSION_CWD + '/added.ts', change: 'created', source: 'snapshot' },
@@ -1671,4 +1680,37 @@ test('AC5 E2E (G5): headless allow verdict with allow_unsandboxed_runners=true s
   expect(w.askCalls).toHaveLength(0)
   expect(w.runs).toHaveLength(2) // initial sandbox:true failed, immediate unsandboxed fallback succeeded
   expect((r.warnings as string[])?.some(x => x.includes('without OS sandbox'))).toBe(true)
+})
+
+test('D1 (A2-2): a first call discovers the window beside its request: context_window {262144, discovered}, exactly one GET /models', OPTS, async ($, on) => {
+  clearDiscoveredContextTokens()
+  const w = world(on)
+  w.modelsReplies.push({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL, context_length: 262144 }] }) })
+  w.replies.push(reply({ content: 'OK' }))
+  await start($)
+  const r = done(await run($, { prompt: 'Reply with the word OK.', mode: 'read_only' })) as Record<string, unknown>
+  expect(r.status).toBe('done')
+  expect(r.context_window).toEqual({ tokens: 262144, source: 'discovered' })
+  expect(w.modelGets).toEqual([BASE + '/models'])
+  expect(w.sent.filter(s => s.init.method === 'POST')).toHaveLength(1)
+  // a second call within the TTL uses the cache: no further GET
+  w.replies.push(reply({ content: 'OK2' }))
+  const r2 = done(await run($, { prompt: 'again', mode: 'read_only' })) as Record<string, unknown>
+  expect(r2.context_window).toEqual({ tokens: 262144, source: 'discovered' })
+  expect(w.modelGets).toHaveLength(1)
+  clearDiscoveredContextTokens()
+})
+
+test('D1 (A2-2): /models without a window -> GET /models + GET /models/<id>, then default; one attempt per TTL', OPTS, async ($, on) => {
+  clearDiscoveredContextTokens()
+  const w = world(on)
+  w.modelsReplies.push({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL }] }) })
+  w.replies.push(reply({ content: 'OK' }), reply({ content: 'OK2' }))
+  await start($)
+  const r = done(await run($, { prompt: 'hi', mode: 'read_only' })) as Record<string, unknown>
+  expect(r.context_window).toEqual({ tokens: 32768, source: 'default' })
+  expect(w.modelGets).toEqual([BASE + '/models', BASE + '/models/' + MODEL])
+  await run($, { prompt: 'hi again', mode: 'read_only' })
+  expect(w.modelGets).toHaveLength(2)
+  clearDiscoveredContextTokens()
 })

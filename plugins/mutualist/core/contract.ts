@@ -43,7 +43,7 @@ export const INPUT_SCHEMA = {
     write_root: { type: 'string', description: 'Directory tree that Edit and Write are confined to (default: cwd)' },
     mode: { type: 'string', enum: ['read_only', 'write'], description: 'Tool access mode: read_only allows only read/search/ask_caller; write (default) allows edits and commands too (persisted across continuations)' },
     reasoning: { type: 'string', enum: ['off', 'low', 'medium', 'high'], description: 'Reasoning effort level passed to compatible endpoints (off | low | medium | high)' },
-    allow_questions: { type: 'boolean', description: 'Allow the agent to pause with ask_caller (default true; false omits ask_caller and forces direct answers)' },
+    allow_questions: { type: 'boolean', description: 'Allow the agent to pause with ask_caller. Omitted: questions allowed, but in read_only a first-action question is auto-answered unless the prompt invites questions. true: every ask_caller question reaches the caller (no auto-answer). false: omits ask_caller and forces direct answers. A continuation without it keeps the stored value.' },
     max_output_tokens: { type: 'integer', minimum: 1, description: 'Maximum output tokens per model response' },
     max_steps: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum model requests per call (1..100, default 50)' },
     timeout_s: { type: 'number', minimum: 1, maximum: 600, description: 'Whole-call soft deadline in seconds (1..600); returns incomplete if exceeded before a model request' },
@@ -137,12 +137,6 @@ export interface ExecResult {
   ranUnsandboxed?: boolean
 }
 
-export interface SnapshotFileEntry {
-  size: number
-  mtimeMs: number
-  gitStatus?: 'untracked' | 'modified' | 'added' | 'deleted'
-}
-
 export interface FileChange {
   path: string
   change: 'created' | 'modified' | 'deleted'
@@ -185,7 +179,6 @@ export interface Deps {
   removeFile?: (path: string) => Promise<void>
   snapshotMaxEntries?: number
   snapshotIgnore?: readonly string[]
-  gitStatusSnapshot?: (writeRoot: string) => Promise<Record<string, SnapshotFileEntry> | null>
   exec(command: string, opts: { cwd: string; timeoutMs: number }): Promise<ExecResult> // bash -c; rejects on timeout
   execArgv?: (
     argv: string[],
@@ -280,6 +273,8 @@ export interface History {
   files_created?: string[]
   messages: Message[]
   pending_tool_call_id?: string // set while an ask_caller question waits for the caller's answer
+  allow_questions?: boolean // N11 + F2: stored when given explicitly (true or false); a continuation without allow_questions inherits it
+  question_invited?: boolean // A-11: the latest non-empty caller prompt invited a question (true only)
   runner?: RunnerKind
   runner_session_id?: string
   last_status?: 'done' | 'needs_input' | 'incomplete'
@@ -368,7 +363,8 @@ export interface StructuredError {
 
 export type ErrorPayload = StructuredError
 
-export type ContextWindowSource = 'configured' | 'discovered' | 'default'
+// server_limit: lowered from the window an HTTP 400 context-overflow error named (N9).
+export type ContextWindowSource = 'configured' | 'discovered' | 'server_limit' | 'default'
 export type DoctorContextTokensSource = ContextWindowSource | 'disabled'
 
 export interface TurnMeta {
@@ -381,6 +377,7 @@ export interface TurnMeta {
   files_changed_scope: 'write_root'
   files_changed_complete?: boolean
   possible_outside_write?: true
+  auto_answered_question?: string // read_only guard answered the model's first ask_caller itself (redacted, <= 300 chars)
   context_window?: { tokens: number; source: ContextWindowSource }
   warnings?: string[]
   steps: number

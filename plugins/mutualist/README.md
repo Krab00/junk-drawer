@@ -1,4 +1,4 @@
-# mutualist (0.5.0)
+# mutualist (0.6.0)
 
 A Claude Code mod that registers two model-callable tools: `mcp__mutualist__Agent` (eager) and `mcp__mutualist__Doctor`
 (deferred; contacts configured endpoints and permission-gates `<runner> --version` spawns). `Agent` delegates
@@ -40,7 +40,8 @@ optional `Grep` and `Glob` when enabled), gated by `$.tool.check` + `$.ui.ask` (
     synthetic `Bash` call carrying the formatted `argv`:
     - `decision === "ask"` prompts with **at most one** `$.ui.ask` dialog per call (`["Allow once", "Deny"]` — CLI runner
       approvals are **never** cached across turns). When `allow_unsandboxed_runners: true` is set, that single dialog is labeled
-      `[UNSANDBOXED]`.
+      `[UNSANDBOXED]`. The tag means the run may be unsandboxed: it is shown whenever the opt-in is set, also when the session
+      sandbox works.
     - `decision === "allow"` (for example bypass/allow rules) runs automatically without a dialog; in that mode,
       `allow_unsandboxed_runners: true` is the sole gate for unsandboxed fallback.
     - Execution tries `$.process.run(argv, { cwd, timeoutMs, sandbox: true })` first (skipping that doomed attempt on later
@@ -103,14 +104,14 @@ Set when you enable the plugin (`/plugin` or `/config`):
 | `model` | string | `""` | Model id of the `default` endpoint (a call can override it with `model`) |
 | `runner` | string (`builtin \| opencode \| pi`) | `"builtin"` | Runner for the `default` endpoint |
 | `endpoints_file` | file | `""` | Absolute path of a JSON file with endpoints in preference order (top-level `snapshot_ignore` supported; global plugin settings below inherit into entries unless overridden per endpoint) |
-| `context_tokens` | number | `0` | Context window size in tokens (`0`/unset discovers from `/models` and `/models/<id>` prioritizing active/slot fields over `n_ctx_train` with a 3-minute retry TTL on failure, or uses `32768` fallback; `-1` disables token-based compaction) |
+| `context_tokens` | number | `0` | Context window size in tokens (`0`/unset discovers from `/models` and `/models/<id>` prioritizing active/slot fields over `n_ctx_train` with a 3-minute retry TTL on failure, or uses `32768` fallback; `-1` disables token-based compaction). Discovery also runs on the first call of a session, beside the first request, not only when compaction is due |
 | `compact_at_pct` | number (`1..100`) | `85` | Percentage of `context_tokens` at which mutualist trims older outputs and runs `# Handoff` compaction |
 | `retention_days` | number (`>= 0`) | `30` | Days to retain `conversations/` and `outputs/` files before pruning on `session.start` (`0` disables pruning) |
 | `send_chat_template_kwargs` | boolean | `true` | Send `chat_template_kwargs.enable_thinking` on compatible endpoints (`false` omits it on normal and compaction requests; inherits into `endpoints_file`) |
 | `reasoning_off_mode` | string | `"chat_template_kwargs"` | How `reasoning: "off"` is serialized (`chat_template_kwargs \| reasoning_effort_none \| map_to_low \| omit`; inherits into `endpoints_file`) |
-| `allow_unsandboxed_runners` | boolean | `false` | Allow `opencode`/`pi` (and `Doctor`) to fall back to unsandboxed execution when session sandbox is off (adds `[UNSANDBOXED]` tag under `ask`; sole gate under `allow`; emits a `warnings` entry; inherits into `endpoints_file`) |
+| `allow_unsandboxed_runners` | boolean | `false` | Allow `opencode`/`pi` (and `Doctor`) to fall back to unsandboxed execution when session sandbox is off (adds `[UNSANDBOXED]` tag under `ask` whenever the opt-in is set, also when the sandbox works; sole gate under `allow`; emits a `warnings` entry; inherits into `endpoints_file`) |
 | `strip_think_tags` | boolean | `true` | Strip a leading `<think>...</think>` block into `reasoning_content` when separate `reasoning_content` is absent (unclosed leading `<think>` is treated as reasoning only on `finish_reason: "length"`; inherits into `endpoints_file`) |
-| `prefilled_think_tag` | boolean | `false` | For endpoints whose chat template pre-fills `<think>` without returning `reasoning_content`: move leading text up to the first `</think>` into `reasoning_content` (unless `strip_think_tags: false`; inherits into `endpoints_file`) |
+| `prefilled_think_tag` | boolean | `false` | For endpoints whose chat template pre-fills `<think>` without returning `reasoning_content`: move leading text up to the first `</think>` into `reasoning_content` (unless `strip_think_tags: false`; not applied to requests sent with reasoning off, where the template pre-fills nothing; inherits into `endpoints_file`) |
 | `snapshot_ignore` | string | `""` | Comma-separated extra directory/file names or relative globs to ignore in `write_root` snapshots (added to `.git`, `node_modules`, `.remember`; inherits into `endpoints_file`) |
 
 Setting `mutualist.base_url` via `/config` rejects non-empty URLs lacking `http://` or `https://` immediately.
@@ -146,9 +147,9 @@ when `runner` is `builtin` (default). Optional entry fields:
 - `compact_at_pct`: `1..100`
 - `send_chat_template_kwargs`: boolean (default `true`; inherits global plugin setting unless overridden)
 - `reasoning_off_mode`: `"chat_template_kwargs" | "reasoning_effort_none" | "map_to_low" | "omit"` (default `"chat_template_kwargs"`; inherits global plugin setting unless overridden)
-- `allow_unsandboxed_runners`: boolean (default `false`; opt in globally or per endpoint to allow unsandboxed fallback with `[UNSANDBOXED]` dialog under `ask` or warning under `allow`; inherits global plugin setting)
+- `allow_unsandboxed_runners`: boolean (default `false`; opt in globally or per endpoint to allow unsandboxed fallback with `[UNSANDBOXED]` dialog under `ask` (shown whenever the opt-in is set) or warning under `allow`; inherits global plugin setting)
 - `strip_think_tags`: boolean (default `true`; inherits global plugin setting unless overridden)
-- `prefilled_think_tag`: boolean (default `false`; move leading `...</think>` into reasoning for endpoints that pre-fill `<think>`; inherits global plugin setting unless overridden)
+- `prefilled_think_tag`: boolean (default `false`; move leading `...</think>` into reasoning for endpoints that pre-fill `<think>`; not applied to requests sent with reasoning off; inherits global plugin setting unless overridden)
 - `snapshot_ignore`: string or string array of extra snapshot ignore names/globs (also supported at top level of `endpoints_file`; inherits global plugin setting unless overridden)
 
 Names are unique (`default` is taken by the `/config` endpoint). The file is read on `session.start` (for the dynamic tool
@@ -209,20 +210,27 @@ Input:
 | `write_root` | no | Directory tree that `Edit` and `Write` are confined to and where `Read`/`Grep`/`Glob` allow `ask` refusal (default: `cwd`) |
 | `mode` | no | `"write"` (default on new conversation) or `"read_only"` (`Read` + optional `Grep`/`Glob` + `ask_caller` for `builtin`; `--agent plan` for `opencode`; `--tools read,grep,find,ls` for `pi`). Persisted in history |
 | `reasoning` | no | `"off"` \| `"low"` \| `"medium"` \| `"high"`. Persisted in history across continuations; `"off"` respects endpoint `reasoning_off_mode` and `send_chat_template_kwargs` |
-| `allow_questions` | no | Boolean (default `true`); set `false` to omit `ask_caller` from model tools and force direct answers |
+| `allow_questions` | no | Boolean. `true` given explicitly delivers every `ask_caller` question to the caller, also in `read_only` whatever the prompt says (no auto-answer). Omitted: `ask_caller` is available, but in `read_only` the auto-answer guard and its invitation check apply. `false`: no `ask_caller` tool, direct answers only. An explicit value (`true` or `false`) is stored; a continuation that omits it inherits it |
 | `max_output_tokens` | no | Positive integer `max_tokens` per model response |
 | `max_steps` | no | Integer `1..100` (default `50`) model requests per call |
 | `timeout_s` | no | Number `1..600`; whole-call soft deadline checked before each model request (`incomplete` if exceeded) |
-| `verify` | no | Shell command executed by the plugin via `bash -c` after `done` (P0.3 permission-gated, 60-line head+tail `__MUTUALIST_RC__` wrapper; `write` mode only — refused with `validation` in `read_only`) |
+| `verify` | no | Shell command run once by the plugin after `done`, in a fresh non-interactive `bash` (P0.3 permission-gated, 60-line head+tail `__MUTUALIST_RC__` wrapper; aliases and shell functions of the caller's shell are not available; `write` mode only — refused with `validation` in `read_only`) |
 
 The concise system prompt sent to the `builtin` model includes `cwd`, `write_root` (in write mode, with an explicit rule
 to try file tools rather than self-refusing), OS/date (`$.session.info()`), short Git branch and dirty file count
 (`$.vcs.detect` / `$.vcs.status`, refreshed on continuation), read-before-edit and large-file rules (suggesting `Grep` only
 when enabled, otherwise ranged `Read`), and `timeout_s`/`max_steps`. In `write` mode, it includes a brief report footer
 guideline (`Done`, `Files changed`, `Commands & exit codes`, `Not verified`); in `read_only` mode, allowed capabilities
-(direct plain-text answers and read tools) are stated first, the fixed footer is omitted, and a first-action `ask_caller`
-auto-answer guard prevents spurious pauses unless another tool ran first, `ask_caller` is called a second time in the same turn,
-or the caller prompt explicitly asks to invoke `ask_caller`. In both modes caller-requested format and language take precedence.
+(direct plain-text answers and read tools) are stated first, the fixed footer is omitted, and, in `read_only` mode only, a first-action
+`ask_caller` auto-answer guard prevents spurious pauses. The guard does not fire when another tool ran first, when `ask_caller` is
+called a second time in the same turn, on the call that answers an earlier `needs_input` question, when `allow_questions: true` is given explicitly
+(whatever the prompt says), or when the prompt invites a question. That check is a small lexical rule (best effort: for a guarantee pass `allow_questions: true`). The prompt invites a question when it contains one of the trigger words `ask`, `ask_caller`, `pytaj`, `zapytaj`, `dopytaj`, `spytaj`, `pytać`, `zapytać`, `dopytać`, `spytać` (also written without the final `ć`: `pytac`, `zapytac`, `dopytac`, `spytac`) as a whole word, in any letter case. A word is a run of letters, digits, `_` and apostrophes, so `asks`, `asking`, `pytajcie` and `'ask'` (between apostrophes) do not count.
+A trigger does not count when a negator stands directly before it: `not`, `don't`, `don’t`, `dont`, `never`, `cannot`, `can't`, `can’t`, `cant`, `no`, `nie`. At most 2 filler words may stand between them (`to`, `ever`, `just`, `even`, `please`, `use`, `call`, `the`, `need`, `have`, `się`, `mnie`, `musisz`, `trzeba`, `wolno`, `ci`). Between those words there may be only whitespace and the markup characters backtick (`` ` ``), asterisk (`*`), straight double quote (`"`) and typographic double quotes (`“` `”` `„`). Any other character (comma, period, semicolon, colon, dash, parenthesis) breaks the negation. Examples that do not invite: `Do not ask me`, `Do **not** ask me`, `` Do not use `ask_caller` ``, `No need to ask`, `Nie musisz pytać`. Examples that do invite: `Do not, under any circumstances, ask me`, `Never, ever ask me`, `Feel free to ask`, `Users often ask me ...`. Only fenced code blocks are left out: each one (three backticks to the next three backticks; an unclosed fence runs to the end) is replaced by one space before the check. Quotes and inline code are read like any other text. A prompt that is longer than 4000 characters (UTF-16 units) after that replacement is checked only in its first 2000 and last 2000 characters. The invitation is stored with the
+conversation: a `continue: true` call keeps it whatever its prompt says (that prompt is not sent to the model), the call that answers a `needs_input` question keeps it too,
+and a new non-empty follow-up prompt decides it again. When the guard fires,
+the result carries `auto_answered_question` (the model's question, redacted, at most 300 characters, cut at a code-point boundary), one `warnings` entry (`read_only: a question from the worker was auto-answered (see auto_answered_question); pass allow_questions: true to receive questions`) and the transcript gets an
+`[auto_answered_question]` entry. In `write` mode every `ask_caller` reaches the caller as `needs_input`. In both modes
+caller-requested format and language take precedence.
 
 #### `reasoning: "off"` caveats
 
@@ -241,7 +249,16 @@ or the caller prompt explicitly asks to invoke `ask_caller`. In both modes calle
   (leaving unclosed `<think>` visible on `finish_reason: "stop"`, moving it to reasoning only on `"length"`, and leaving mid-text
   `<think>` / standalone `</think>` untouched), or leading `...</think>` when `prefilled_think_tag: true`. When an endpoint returns
   both non-empty `reasoning_content` and a literal `</think>` inside `content` (an endpoint-side reasoning split), mutualist retries
-  once with reasoning `"off"` (keeping persisted `history.reasoning` unchanged) and adds a `warnings` entry instead of silently cutting text.
+  once with reasoning `"off"` and keeps reasoning off for every later request of the same call (persisted `history.reasoning` is
+  unchanged). The retry answer is used when it is visible and not split again. A `warnings` entry is added when the retry answer is
+  clean, or when the retry fails and the first answer is kept; no warning is added when the retry answer (without reasoning) still
+  contains `</think>`, because the tag is then part of the answer. With `strip_think_tags: false` there is no retry and content passes
+  through unchanged. When the request already ran with reasoning off, there is no retry: the answer is kept with a warning that the
+  endpoint returned reasoning although reasoning was off. The retry is also skipped when it would repeat the identical request
+  (`reasoning_off_mode: "omit"`, or `send_chat_template_kwargs: false`, without a reasoning level): the answer is kept with a warning that
+  reasoning cannot be switched off on this endpoint, naming the setting. With `reasoning_off_mode: "map_to_low"` the retry and every later
+  request of the call send reasoning `low`; the warning says reasoning was lowered, not off, and a later split is kept with a warning and
+  no further request. Whitespace-only `reasoning_content` counts as absent. When the retry returned a message, the answer that was discarded (the first or the retry answer) is kept in the transcript as a system entry `[think_split_retry] {"kept":"retry"|"first","discarded":{"content":...,"reasoning_content":...,"tool_calls":[{"name":...,"arguments":...}]}}`, redacted and each text cut to 2000 characters (`tool_calls` is left out when the discarded answer had none; a malformed call is recorded with its name and arguments converted to text, a non-object entry is skipped); the result does not carry it.
   Empty visible `stop` replies convert into `incomplete` rather than silent `done`.
 
 Result (JSON text):
@@ -275,33 +292,99 @@ Result (JSON text):
   output after `<think>...</think>` stripping, or retry wait exceeding the remaining 3 s inline call budget). Continuing
   after `finish_reason: "length"` nudges the model to resume directly from the exact cutoff point without restarting.
 - `endpoint` & `endpoint_info`: `endpoint` remains the string name of the serving endpoint; `endpoint_info` provides `{ name, base_url_host?, model, served_by? }`.
-- `context_window`: `{ tokens, source }` where `source` is `"configured"`, `"discovered"`, or `"default"` (`omitted` when `-1` disables compaction or on CLI runners).
+- `auto_answered_question`: present only when the `read_only` guard answered the model's first `ask_caller` itself (the model's question, redacted, at most 300 characters).
+- `retry_after_s`: seconds to wait before continuing, on an `incomplete` result caused by a busy endpoint (see Limits & retries).
+- `context_window`: `{ tokens, source }` where `source` is `"configured"` (`context_tokens`), `"discovered"` (`GET /models` / `/models/<id>`),
+  `"server_limit"` (lowered from an HTTP `400` context-overflow error in this process; used when it is below the configured or discovered
+  window), or `"default"` (`32768`). Omitted when `-1` disables compaction and on CLI runners. When no window is configured or cached, the
+  first call runs the discovery beside its first model request (at most once per endpoint per 3-minute TTL). The result and compaction wait for it at most once per call,
+  for 1.5 s (not at all once the call is aborted). While it is still pending, a step does not compact against the `32768` default; a compaction forced by an HTTP `400` context overflow still runs.
+  The result may then report `context_window.source: "default"`; the window is cached when the discovery finishes.
 - `steps` vs `requests`: `steps` counts **executed inner tool calls** (calls that ran after passing validation, mode, path,
   read-before-write, and permission gates; **excluding** `ask_caller` and refused/blocked calls); `requests` counts model
   completions/runner invocations attempted.
 - `timing.generation_ms` & `tokens_per_s`: `generation_ms` sums model request duration only (excluding inner tool execution
   time and inline retry sleep); `tokens_per_s` divides `completion_tokens` by `generation_ms` only.
 - `files_changed`, `files_changed_scope`, `files_changed_complete`, `possible_outside_write`, & `warnings`: tracks `Edit`/`Write`
-  changes (`source: "tool"`) **plus** pre/post `write_root` snapshots (using fast `git status --porcelain -z -uall` when in a
-  git repository, otherwise bounded directory walks up to `5000` entries caching cap hits per call; skipping `.git`, `node_modules`,
-  `.remember`, and `snapshot_ignore`) around every `Bash` execution, CLI runner invocation, and `verify` command (`source: "snapshot"`,
+  changes (`source: "tool"`) **plus** pre/post `write_root` snapshots (a bounded directory walk comparing size and mtime, up to `5000` entries,
+  hidden folders queued last (see below); skipping `.git`, `node_modules`, `.remember`, and `snapshot_ignore`; symbolic links are never followed
+  or walked and are recorded as links) around every `Bash` execution, CLI runner invocation, and `verify` command (`source: "snapshot"`,
   emitting `"created" | "modified" | "deleted"`). Any file read earlier in the conversation stays recorded in `files_ever_read` so repeated
   `Bash` modifications keep `unread_overwrite` off while `Edit`/`Write` staleness checks remain enforced, and `__pycache__` / `*.pyc` / `*.pyo`
   never emit `unread_overwrite: true`. Always reports `files_changed_scope: "write_root"`.
-  - `files_changed_complete: false` is set ONLY when snapshot coverage is incomplete (snapshot error, entry cap exceeded, refused-stat
-    sentinel, missing `statFile`/`listDir`, or a CLI runner execution).
-  - `possible_outside_write: true` + a `warnings` entry quoting the redacted command is set when `commandMayWriteOutsideWriteRoot`
-    detects a mutating shell command or redirection targeting `..` escaping `write_root`, variable/expansion-built write paths
-    (`$PWD`, `$OLDPWD`, `$HOME`, `$TMPDIR`, `${...}`, `$(...)`, `~`), or outside absolute paths (read-only commands like `cat /etc/hostname`
-    or `cd /tmp && pwd`, comments, and `/dev/null` are ignored). *Heuristic limitation:* runtime-computed paths inside child scripts or
-    obfuscated shell strings cannot be statically inspected.
-  - When `cwd` was omitted on a new conversation (not explicit `cwd_explicit`) and a snapshot ran or truncated, `warnings` notes it;
-    default-window compaction and unsandboxed CLI runner execution also append entries to `warnings` (omitted when empty).
+  - `files_changed_complete: false` is set ONLY when snapshot coverage is incomplete (snapshot error, a refused stat of a file, missing
+    `statFile`/`listDir`, a folder that is not tracked, the `write_root` listing itself passing the entry cap, or a CLI runner execution). Except for a CLI runner
+    execution, each case adds a `warnings` entry starting with `files_changed may be incomplete:` that names the reason.
+  - The `write_root` walk is breadth-first and counts at most `5000` entries per snapshot (the files, folders and links of the listings read so far). Within each listing,
+    folders whose name starts with `.` are visited after the others, so hidden trees (`.venv`, `.cache`, ...) are queued last (see the limit below). When the listing of a folder would
+    pass the cap, that folder and every folder not yet visited are *not tracked* for the rest of the call, and the entries of the folder that crossed the cap are not
+    recorded. A folder that cannot be listed (refused, unreadable or vanished during the walk) is not tracked too. Nothing below a folder that is not tracked is reported
+    as created, modified or deleted, and `files_changed_complete` is `false`; everything else is compared fully. A later snapshot of the same call skips those folders
+    without listing them, unless a link or a file has replaced the folder. Each step gives at most one `warnings` entry per reason (an identical entry is not repeated in the call):
+    `files_changed may be incomplete: N folder(s) not tracked (snapshot entry cap reached): a/, b/, c/, d/, e/ and K more; add large folders to snapshot_ignore` or
+    `... (could not be listed): ...`. At most 5 names are shown, shortest path first. Only a `write_root` whose own listing passes the cap, or cannot be listed, makes the
+    whole snapshot incomplete (`the snapshot entry cap was reached`); the cap result is kept for the rest of the call. The walk is breadth-first, so a big tree at a shallow level (a hidden one too) can still be walked before deeper project folders and leave them not tracked: the warning names them,
+    and `snapshot_ignore` is the remedy. In a `write_root` that passes the cap, every `Bash` step still costs two walks of up to `5000` entries each (measured through the host: about 2 to 3 s per step in a large home directory); give `cwd` or `snapshot_ignore` to avoid it.
+  - The snapshot runs no process at all, git included (it only lists directories and stats files), so ignore rules, git config, the index
+    and HEAD can neither run code nor hide a change: gitignored files, files that turn clean again (`git checkout --`, `git stash`,
+    `git reset --hard`) and files changed by a commit or branch switch are all listed by their stat. Index-only commands
+    (`git reset --soft`, a mixed reset, `git rm --cached`) leave the files' stats alone and list nothing. A mode-only change (`chmod`) and a
+    same-size rewrite that keeps the mtime are not listed either. A symbolic link is listed when it is created, removed or retargeted, compared by its
+    fully resolved target (the host has no readlink: retargeting `B` in `A -> B -> t` also lists `A`; a retarget between two dangling links is not seen). An entry is never marked `unread_overwrite` when the entry it replaced was a link; it is marked when an unread regular file is replaced by a link. A write through a link to a target outside the walk is not listed as a file change (`possible_outside_write`
+    covers it, see below). Still blind: `.git`, `node_modules`, `.remember` and `snapshot_ignore` paths.
+  - `possible_outside_write: true` + a `warnings` entry quoting the redacted command is set when a command of the shell line (split on
+    `;`, `&&`, `||`, `|`, `&` and newlines) has an output redirect (`>`, `>>`, `>|`, `&>`, `n>`) whose target leaves `write_root`, or runs a
+    writing command (after unwrapping `sudo`, `env`, `nohup`, `timeout`, `xargs`, `find -exec`/`-delete`, ...) on a target outside
+    `write_root`. Targets include `..` escapes, outside absolute paths, `~` and expansion-built paths (`$PWD`, `$HOME`, `${...}`,
+    `$(...)`; a write target with an expansion that cannot be resolved on the same line is flagged), with `cd` followed across the line and
+    scoped per `( ... )` subshell. Command substitutions (`$(...)`, backticks, `<(...)`) and `bash -c [--] "..."` are analysed as commands; a here-document
+    piped into a shell is analysed as commands (into an interpreter, as code); here-strings, `$'...'` quoting and nested braces are handled; further
+    wrappers (`setsid`, `ionice`, `taskset`, `busybox`) are unwrapped. `git config --global/--system` counts as a write; `tar` list mode and `mktemp` with no
+    argument do not. For `cp`/`ln`/`install`/`rsync` only the destination counts; for `mv` every argument
+    counts (it removes its sources). git counts only with a writing subcommand. An interpreter's script path is not a target, but
+    inline `-c`/`-e` code naming an outside path is, even when it only reads (known false positive). A command longer than 20 000 characters
+    is not analysed: it is flagged, with a warning that it was too long to analyse; so is a line that exceeds the nesting depth or size bounds of the analysis (it fails closed). Reading commands (`ls /usr/lib 2>/dev/null`, `grep foo /etc/hosts > out.txt`,
+    `git -C /other log`), comments, and `/dev/null`, `/dev/std*`, `/dev/fd/*` as redirect targets are ignored.
+    Links: a new or retargeted symbolic link to outside `write_root` does not set `possible_outside_write` by itself. It gives one informational `warnings` entry per step, `N symbolic link(s) to outside write_root created or retargeted: <path> -> <target>, ... and K more; a later write through them is flagged` (3 shown). A write target
+    (a redirect, or an argument of a writing command) that is, or lies below, a link to outside `write_root` is flagged. Those links are the ones seen in any snapshot of the call (they are kept, also when the same step
+    removes the link), plus any `ln -s <outside> ...` earlier on the same line (the one-operand form, a destination folder given as `dir/`, `.` or `./`, and the form with 3 or more operands are understood, from the directory a wrapper's `-C`/`-D` gives). With `-t DIR` / `--target-directory=DIR`, `ln`, `cp` and `install` write only into DIR and every operand is a source (not `rsync`, whose `-t` means preserve times; `mv` already treated DIR as its destination, and its sources are checked as before). In-line `ln -s` tracking understands `-t DIR` (it tracks `DIR/<name>`) and skips the value of `-S` / `--suffix`.
+    Operations on the link itself are not writes through it: `rm` and `unlink` of the link, the source of `mv` (with `-t`, every operand), and the destination of `ln` acting on the link path. A path below the link still counts, and so does a
+    path written with a trailing `/`. A write through a DANGLING link to a path outside (its target cannot be resolved) is not flagged: `possible_outside_write` stays `false`, unless the same line created the link with `ln -s`.
+    Option rules: for a command that is not handled specifically, not a known reader (`ls`, `cat`, `grep`, `rg`, `head`, `tail`, `wc`, `stat`, `file`, `du`, `df`, `diff`, `cmp`,
+    `less`, `more`, `sort`, `uniq`, `cut`, `tr`, `ps`, `echo`, `printf`, `test`, `[`, `which`, `type`, `date`, `id`, `uname`, `pwd`, `true`, `false`, `basename`, `dirname`, `realpath`,
+    `readlink`, `sha1sum`, `sha256sum`, `md5sum`, `jq`, `column`, `nl`, `od`, `xxd`, `strings`) and not a remote or container wrapper (`ssh`, `docker`, `podman`, `nerdctl`, `kubectl`, `oc`, `docker-compose`, `vagrant`; their options are not analysed), an outside path
+    given as the value of a `--out*` long option (`--out`, `--outdir`, `--outDir`, `--out-file`, `--outfile`, `--output`, `--output-dir`, ...; as `=value` or the next word) is a write target. Here an outside path is absolute (not `/`, not under `/dev/`), starts with `~`,
+    escapes with `..`, or lies under a link to outside (also when relative). The same rule applies to shells (`sh`, `bash`, `dash`, `zsh`) and interpreters (`python`, `python2`, `python3`, `node`, `ruby`, `perl`, `deno`, `bun`) run without inline code (`-c` / `-e`): `python3 -m build --outdir /tmp/dist`, `node build.mjs --outfile=/tmp/x.js`, `bash build.sh --output /tmp/x`; `python -m pip ...` (also `python2`, `python3`) is judged like `pip ...`. Also counted, for these tools only (the subcommand is the first word that is not an option or an option's value for `go build` / `go test`; `npm`, `pnpm`, `yarn`, `pip`, `pip3`, `cargo` and `meson` count their option when any non-option word before `--` is one of the listed subcommands, words starting with `-` or `+` being skipped, for example `npm --loglevel warn install --prefix /opt/x` and `cargo +nightly install --root /opt/c`):
+    - `-o` (also attached, `-o/abs`) for `gcc`, `g++`, `cc`, `c++`, `clang`, `clang++`, `ld`, `ld.lld`, `ld.gold`, `rustc`, `as`, `pandoc`, `dot`, and `go build` / `go test`; `-o` attached only (`-o/abs`) for `7z`, `7za`, `7zr`;
+    - `-out` for `openssl`;
+    - `-C` (also attached) and `--directory`, absolute values only, and `DESTDIR=` (as an argument or a leading assignment) for `make` / `gmake`; `-C` (absolute only) for `ninja`;
+    - `--prefix` for `npm` / `pnpm`, and `--cwd` for `yarn`, with a write subcommand (`install`, `i`, `ci`, `add`, `remove`, `rm`, `uninstall`, `update`, `up`, `upgrade`, `link`, `rebuild`, `dedupe`, `prune`);
+    - `--prefix`, `--target`, `-t` and `--root` for `pip` / `pip3` with `install`, `download` or `wheel`;
+    - `--target-dir` for `cargo`, and `--root` with `cargo install`;
+    - `-B` for `cmake`, and `--prefix` when `--install` is given;
+    - `--destdir` for `meson install`;
+    - `-d` / `--directory` for `patch`.
+    Nothing else is flagged by option (for example `./configure --prefix`, `tree -C`, `nm -o`, `strace -o`, `terraform -out=`).
+    Examples: `gcc -o /tmp/a.out`, `go build -o /usr/local/bin/app`, `openssl ... -out /etc/ssl/x`, `npm install --prefix /opt/app`, `make -C /tmp/build install`,
+    `make install DESTDIR=/srv/pkg`, `cargo build --target-dir /tmp/tgt`. Also analysed: one-line `function NAME { ... }` and `coproc`, backslashed command words (`\rm`),
+    `sudo` and `env` short-option clusters (`-iu root`, `-uroot`: only the no-value flags `AbBEeHiKklNnPSsVv` for `sudo` and `i0v` for `env` may stand before the letter that takes a value, otherwise the word is an unknown option without a value), `sudo -D` / `env -C` (attached or separate) and `--chdir` changing the directory, `eval "$X"` / `sh -c "$X"` whose code is a single unresolvable variable (flagged), `$CMD /outside/path`
+    (flagged), `git ... --output=FILE` (or `--output FILE`) on any subcommand, read-only ones included, and git path options (`--directory=`, `--work-tree`, `--git-dir`, `--output`, `--output-directory`, `--separate-git-dir`).
+    awk, gawk, mawk and nawk programs are not inspected (a `print > "/file"`, `system()` or a pipe in the program is not seen); `-i inplace` (also `-iinplace`, `--include inplace`, `--include=inplace`) makes the file operands write targets (with `-f`, every operand), and without it awk is not a writer.
+    *Heuristic limitation:* writes done by child scripts, build tools (an `install` target that writes outside by itself), containers or remote shells cannot be inspected
+    statically. Not caught: awk program text; options outside the `--out*` rule and the tool table (`strace -o`, `perf -o`, `iconv -o`, `terraform -out=`, `valgrind --log-file`, `npx prettier --write ../x`, `rimraf`); container and remote commands;
+    `eval "$X $Y"` (only a single expansion is treated as opaque); a dangling link to outside; `ln -s /outside existing_dir` written without a trailing `/` (the folder itself is taken as the link name); `ln -s x od` where `od` is a link to a folder, without `-n`
+    (it writes into that folder, and is taken as an operation on the link); `eval "$(...)"` output.
+  - When `cwd` was omitted on a new conversation (not explicit `cwd_explicit`) and a snapshot ran or truncated, `warnings` notes it (not given on continuations of conversations created before 0.5.0, where it is
+    unknown whether `cwd` was explicit); default-window compaction, unsandboxed CLI runner execution and a reduced `max_tokens` (see
+    HTTP 400 recovery) also append entries to `warnings` (omitted when empty).
 - `compacted`, `compaction`, `compaction_error`: `compacted: true` is set whenever Step 1 lossless pruning or Step 2 `# Handoff`
-  runs; `compaction` reports `{ step1_pruned_bytes?, step2_handoff?, error? }`, at most one compaction runs per step, and if
+  runs; `compaction` reports `{ step1_pruned_bytes?, step2_handoff?, error? }`, at most one `# Handoff` summary request runs per step (also when an HTTP `400` overflow follows a compaction in the same step), and if
   the retained prompt stays at/above threshold after Step 2, further Step 2 summary loops in that turn are suppressed with a warning/`compaction_error`.
-- `verify`: `{ command, exit_code: number | null, denied?: boolean, error?: string, output }` — executes `bash -c <quotedCommand>`
-  into a temp file (`mktemp` with `${TMPDIR:-/tmp}` fallback), preserves BOTH the first 60 lines and last 60 lines when long
+- `verify`: `{ command, exit_code: number | null, denied?: true, error?: string, output }` (`denied` only when the command was refused, then
+  `exit_code` is `null`) — runs the command once in a fresh non-interactive `bash` (whatever the host shell is; aliases and shell functions
+  of the caller's shell are not available) with stdin from `/dev/null`, capturing output in a temp file (`mktemp`, then `/tmp`; when no temp
+  file can be created the output goes through a bounded head+tail filter instead, and verify then waits until every background process the
+  command started has closed its output, for example `server &`); `exit_code` is always the command's own exit code. It preserves BOTH the first 60 lines and last 60 lines when long
   (never keeping only tail, suppressing internal wrapper text if aborted/truncated before `__MUTUALIST_RC__`), and appends `[verify]`
   to `.transcript.json`.
 - `mode` / `mode_changed`: active mode on every turn result (`mode_changed: "read_only->write"` when explicitly escalated).
@@ -316,8 +399,8 @@ runs permission-gated `--version` probes). Accepts `{ probe_model?: boolean }` a
 - `plugin_id`, `version` (manifest version or `"unknown"` if unreadable), `plugin_root`, `data_dir`, `config_error?`
 - `endpoints`: each endpoint's `name`, `runner`, `model`, `base_url_host?`, `reachable` (`GET /models` for `builtin` or
   permission-gated `--version` for CLI runners), `model_probed` (`true` only when `probe_model: true` actually sent `POST /chat/completions`),
-  `reachable_note` (one-line explanation of what `reachable` measured), `models_count?`, `context_tokens?`, `context_tokens_source`
-  (`configured | discovered | default | disabled`), `sample_models?` (up to 10), `runner_version?`, `warnings?` (when unsandboxed),
+  `reachable_note` (one-line explanation of what `reachable` measured; with `probe_model: true`, an endpoint whose `GET /models` fails is not probed and the note says "the model probe (probe_model: true) was skipped because GET /models failed"), `models_count?`, `context_tokens?`, `context_tokens_source`
+  (`configured | discovered | server_limit | default | disabled`), `sample_models?` (up to 10), `runner_version?`, `warnings?` (when unsandboxed),
   `latency_ms?`, optional `probe_ok?`, and redacted `error?`
 - `available_tools`, `missing_required_tools: { read_only, write }`, `missing_optional_tools`
 - `permission_sample`: `{ Read, Edit, Bash }` verdicts in `cwd` including `{ decision, reason?, sample }` (`Bash` probes `"python3 -c 'print(1)'"`)
@@ -326,9 +409,10 @@ runs permission-gated `--version` probes). Accepts `{ probe_model?: boolean }` a
 
 - **Active window vs verbatim transcript:** Active model window lives in `<CLAUDE_PLUGIN_DATA>/conversations/<mutualist_id>.json`;
   a separate verbatim transcript lives in `<CLAUDE_PLUGIN_DATA>/conversations/<mutualist_id>.transcript.json` and is never
-  overwritten by trimming or `# Handoff` compaction. Inside the tool loop, `history.json` is written immediately when file/spill state
-  changes (`files_read`, `files_created`, `files_changed`, `files_ever_read`, or spill refs), while `.transcript.json` and non-mutating
-  history steps checkpoint on step 1, every 5th model request, and on completion, error, or abort. When a tool output sent to the model
+  overwritten by trimming or `# Handoff` compaction. Inside the tool loop, every step that ran a tool with side effects (`Bash`, `Write`, `Edit`,
+  `shell`, `write_file`, `edit_file`) saves both `history.json` and `.transcript.json`. `history.json` is also written when file or spill
+  state changes (`files_read` and `files_ever_read` only when a read actually changes them, `files_created`, `files_changed`, spill refs).
+  Pure read steps checkpoint both files on step 1, every 5th model request, and on completion, error, or abort; every return saves. When a tool output sent to the model
   was truncated, `.transcript.json` keeps the full output in `content` and marks `model_saw_truncated: true` + `model_content_chars`.
 - **Spill-to-file (> 30,000 chars) & in-plugin spill reads:**
   - Non-`Read` tool outputs (e.g. `Bash`, `Grep`, `Glob`) longer than 30,000 characters are redacted, written in full to
@@ -348,11 +432,17 @@ runs permission-gated `--version` probes). Accepts `{ probe_model?: boolean }` a
   1. **Step 1 (lossless):** strips older `reasoning_content` and spills/replaces older turns' large `tool` outputs (`< lastUserIdx`,
      never stubbing current-turn tool outputs).
   2. **Step 2 (`# Handoff`):** if still at/above threshold (and Step 2 did not already prove retained turns remain `>= threshold`),
-     runs one summary pass (at most one compaction per step, with `enable_thinking: false` unless `send_chat_template_kwargs: false`)
+     runs one summary pass (at most one summary request per step, with `enable_thinking: false` unless `send_chat_template_kwargs: false`)
      using `# Handoff` sections while **always preserving the initial user task prompt verbatim**, keeps `.transcript.json` intact,
      and sets `compacted: true`.
-  - Additionally, if a model returns HTTP `400` matching a context-length overflow message, mutualist extracts any numeric limit from the
-    error to lower the session window, runs forced compaction, and **retries once** automatically.
+  - Additionally, if a model returns HTTP `400` matching a context-length overflow message, mutualist records the limit named in the error
+    (`context_window.source: "server_limit"` for later calls and Doctor in this process). Then:
+    - When the error names the prompt size and the output budget was the cause (prompt + `max_output_tokens` above the limit, with at
+      least 256 tokens left), it retries once with a smaller `max_tokens` for the rest of the call and adds a `warnings` entry starting
+      with `max_output_tokens lowered to`.
+    - Otherwise it runs one forced compaction (unless a summary request already ran in this step) and **retries once**.
+    - When nothing helps (including a first request of a new conversation), the call returns `context_too_large` naming the window,
+      its source and the prompt size.
 - **Incremental redaction:** New messages and tool outputs are scrubbed immediately on insertion; a non-secret key-set
   fingerprint (`redacted_fp`) re-scrubs stored histories/transcripts whenever configured keys change.
 - **File permissions & retention (D21):** `$.fs.write` in the Claude Code plugin API accepts only `{ ifVersion }`
@@ -372,12 +462,17 @@ runs permission-gated `--version` probes). Accepts `{ probe_model?: boolean }` a
   - Pre-first-byte network errors retry once; mid-stream errors (after `sawFirstByte === true`) return immediately without re-running generation.
   - Truncated `tool_calls` on `finish_reason: "length"` are stripped before pushing so broken JSON never corrupts history; `content_filter` or unknown `finish_reason` returns `incomplete` naming the reason.
   - Completed turns strip `reasoning_content` before starting new turns; `trimToFit` (1 MB cap) strips remaining `reasoning_content` first before trimming oldest `tool` outputs.
-- HTTP `429`, `529`, and `503` with empty body or transient overload codes (`rate_limit`, `overloaded`, `busy`, etc.) retry up to
+- HTTP `429`, `529`, and `503` with empty body or transient overload codes (`rate_limit`, `overloaded`, `busy`, `service_unavailable`, `model_loading`, etc.) retry up to
   5 attempts; HTTP `503` with non-transient codes (e.g. `node_unavailable`, `upstream_unavailable`, `model_not_loaded`) fails fast after
   **1 request** with `kind: "model_unavailable"` (failing over to healthy endpoints on a new conversation without ever pinning an
   endpoint that never answered, and surfacing `http_status`, `server_code`, and redacted server message); `504` fails immediately.
   Total inline retry sleep per call is capped at **3 s** (`MAX_INLINE_RETRY_AFTER_S = 3`, shared across endpoints) — any wait exceeding
-  the *remaining* inline budget returns `incomplete` with `retry_after_s` immediately (or fails over on multi-endpoint new conversations).
+  the *remaining* inline budget returns `incomplete` with `retry_after_s` immediately. On a new conversation with several endpoints the next
+  endpoint is tried first. When no endpoint answers and at least one was busy, the result is `incomplete` with
+  the saved `mutualist_id`, pinned to the busy endpoint with the smallest wait, and `retry_after_s` set to that wait. Only an HTTP 429, 529 or
+  a transient 503 counts as busy; a network error (connection refused, DNS, timeout before the first byte) never does. Such a result carries one
+  `warnings` entry, `Other endpoints failed (not busy): <endpoint>: <kind>[ HTTP <status>]; ...`, for the endpoints that failed for other reasons
+  (for example an auth error or a dead node). When no endpoint is busy, the call is an error (for example `network` or `model_unavailable`). A network error before the first byte (connection refused, DNS, fetch failed, timeout) is a `network` error with `retryable: true`, whatever the error text. On a continuation pinned to one endpoint, a network error whose retry backoff exceeds the remaining inline wait budget (for example after an earlier busy wait in the same call) returns `incomplete` with `retry_after_s` instead.
 - 600 s timeout per HTTP request or CLI runner invocation.
 
 ## Tests & live baseline
@@ -386,9 +481,13 @@ runs permission-gated `--version` probes). Accepts `{ probe_model?: boolean }` a
 claude plugin validate plugins/mutualist
 claude plugin test plugins/mutualist
 bash tests/smoke.sh
+bash tests/real/run-all.sh
 ```
 
-All automated tests mock HTTP, host tools, and child processes. For opt-in testing against a real endpoint:
+`tests/real/run-all.sh` runs the checks that use a real shell and real git (verify wrapper under bash/dash/zsh, the `write_root` snapshot walk on a real file system, with git run only by the test steps); it
+needs `deno` and `git` and skips a check when one is missing.
+
+The `claude plugin test` suite mocks HTTP, host tools, and child processes; `tests/real/` is the only part that runs a real shell and real git (git only as a test step, never through the plugin). For opt-in testing against a real endpoint:
 
 ```bash
 MUTUALIST_LIVE=1 MUTUALIST_BASE_URL=http://localhost:4000/v1 MUTUALIST_MODEL=<model> node plugins/mutualist/skills/mutualist/scripts/live-baseline.mjs

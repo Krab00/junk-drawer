@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import {
   buildToolDescription,
   clearDiscoveredContextTokens,
+  parsePromptTokensFrom400,
   DISCOVERY_RETRY_TTL_MS,
   endpointHost,
   extractModelContextTokens,
@@ -473,4 +474,12 @@ test('AC4 (G4 / R6-4): extractModelContextTokens prefers active/slot fields over
   expect(parseContextLimitFrom400('prompt larger than context window of 2048')).toBe(2048)
   expect(parseContextLimitFrom400('unrelated 400 error 42')).toBeUndefined()
   clearDiscoveredContextTokens()
+})
+
+test('D3 (r8 A2): parsePromptTokensFrom400 reads the prompt size of OpenAI, vLLM and llama.cpp overflow texts', () => {
+  expect(parsePromptTokensFrom400("This model's maximum context length is 8192 tokens. However, your messages resulted in 9100 tokens.")).toBe(9100)
+  expect(parsePromptTokensFrom400('maximum context length is 8192 tokens. However, you requested 10000 tokens (6000 in the messages, 4000 in the completion).')).toBe(6000)
+  expect(parsePromptTokensFrom400('you requested 2000 output tokens and your prompt contains at least 7000 input tokens, for a total of at least 9000 tokens')).toBe(7000)
+  expect(parsePromptTokensFrom400('request (9100 tokens) exceeds the available context size (8192 tokens), try increasing it')).toBe(9100)
+  expect(parsePromptTokensFrom400('This model maximum context length is 4096 tokens')).toBeUndefined()
 })

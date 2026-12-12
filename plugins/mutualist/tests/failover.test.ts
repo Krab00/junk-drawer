@@ -280,7 +280,7 @@ test('AC19: a key with JSON-escapable characters is in no done result, needs_inp
   const id = parse(r).mutualist_id
   noForm(f.files.get('/data/conversations/' + id + '.json')!, EK)
   f.replies.push(toolReply([['ask_caller', { question: 'is it ' + EK + '?' }]]))
-  const q = await runAgent({ prompt: 'ask the caller if more info needed', mutualist_id: id }, ES, f.deps)
+  const q = await runAgent({ prompt: 'more', mutualist_id: id }, ES, f.deps)
   expect(parse(q).status).toBe('needs_input')
   noForm((q as { result: string }).result, EK)
   noForm(f.files.get('/data/conversations/' + id + '.json')!, EK)
@@ -481,18 +481,140 @@ test('AC3 (G3 / R6-LIVE-1): [dead, healthy] fails over immediately after 1 reque
   expect(rCont.result).toBe('continued on second')
   expect(host(f.requests[2]!.url)).toBe('b.example.invalid')
 
-  // Multi-endpoint all-fail (503 Retry-After + 503 node_unavailable) NEVER pins any endpoint or saves history
+  // N8 (A2-1): [busy (503 Retry-After 12 above the inline budget), dead, dead] -> incomplete pinned to the busy endpoint,
+  // with its retry_after_s and the saved id (0.5.0 gave a model_unavailable deny without id here)
   const g = mk()
   g.replies.push(
     status(503, { 'retry-after': '12' }, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } })),
     err503,
     status(503, {}, JSON.stringify({ error: { code: 'upstream_unavailable', message: 'down too' } })),
   )
-  const d = await runAgent({ prompt: 'p' }, S, g.deps)
-  expect('deny' in d).toBe(true)
-  const derr = JSON.parse((d as { deny: string }).deny) as { kind: string; http_status?: number; server_code?: string; message: string }
+  const d = parse(await runAgent({ prompt: 'p' }, S, g.deps))
+  expect(d.status).toBe('incomplete')
+  expect(d.endpoint).toBe('default')
+  expect(d.retry_after_s).toBe(12)
+  expect(hist(g, d.mutualist_id).endpoint).toBe('default')
+
+  // only dead endpoints -> still fails fast as model_unavailable, nothing saved
+  const g2 = mk()
+  g2.replies.push(err503, err503, status(503, {}, JSON.stringify({ error: { code: 'upstream_unavailable', message: 'down too' } })))
+  const d2 = await runAgent({ prompt: 'p' }, S, g2.deps)
+  expect('deny' in d2).toBe(true)
+  const derr = JSON.parse((d2 as { deny: string }).deny) as { kind: string; http_status?: number; server_code?: string; message: string }
   expect(derr.kind).toBe('model_unavailable')
   expect(derr.http_status).toBe(503)
   expect(derr.server_code).toBe('upstream_unavailable')
-  expect([...g.files.keys()].filter(p => p.startsWith('/data/'))).toEqual([])
+  expect(g2.requests).toHaveLength(3)
+  expect([...g2.files.keys()].filter(p => p.startsWith('/data/'))).toEqual([])
+})
+
+test('N8 (A2-1): every endpoint busy -> incomplete with the saved id and the smallest retry_after_s; mixed [dead, busy]; new transient 503 codes; no stray space in the detail', async () => {
+  // [429 Retry-After: 30, 429 Retry-After: 30, 429 Retry-After: 20]
+  const f = mk()
+  f.replies.push(
+    status(429, { 'retry-after': '30' }, JSON.stringify({ error: { code: 'rate_limited', message: 'slow down' } })),
+    status(429, { 'retry-after': '30' }, JSON.stringify({ error: { code: 'rate_limited', message: 'slow down' } })),
+    status(429, { 'retry-after': '20' }, JSON.stringify({ error: { code: 'rate_limited', message: 'slow down' } })),
+  )
+  const r = parse(await runAgent({ prompt: 'p' }, S, f.deps))
+  expect(r.status).toBe('incomplete')
+  expect(r.retry_after_s).toBe(20)
+  expect(r.endpoint).toBe('third')
+  expect(typeof r.mutualist_id).toBe('string')
+  expect(r.result).toContain('[HTTP 429 (rate_limited): slow down]')
+  expect(f.requests).toHaveLength(3)
+  expect(f.sleeps).toEqual([])
+  const h = hist(f, r.mutualist_id)
+  expect(h.endpoint).toBe('third')
+  expect(h.last_status).toBe('incomplete')
+  // the continuation goes to the pinned busy endpoint
+  f.replies.push(reply({ content: 'later' }))
+  const c = parse(await runAgent({ prompt: 'again', mutualist_id: r.mutualist_id }, S, f.deps))
+  expect(c.result).toBe('later')
+  expect(host(f.requests[3]!.url)).toBe('c.example.invalid')
+
+  // mixed [dead, busy, other failure] -> incomplete with the busy one's wait
+  const m = mk()
+  m.replies.push(
+    status(503, {}, JSON.stringify({ error: { code: 'node_unavailable', message: 'gone' } })),
+    status(529, { 'retry-after': '45' }, 'overloaded'),
+    status(401, {}, 'no'),
+  )
+  const rm = parse(await runAgent({ prompt: 'p' }, S, m.deps))
+  expect(rm.status).toBe('incomplete')
+  expect(rm.retry_after_s).toBe(45)
+  expect(rm.endpoint).toBe('second')
+  expect(m.requests).toHaveLength(3)
+
+  // service_unavailable and model_loading are transient: retried inline, not model_unavailable
+  for (const code of ['service_unavailable', 'model_loading']) {
+    const t = mk()
+    t.files.set(FILE, JSON.stringify({ endpoints: [] }))
+    t.replies.push(
+      status(503, { 'retry-after': '60' }, JSON.stringify({ error: { code, message: 'warming up' } })),
+    )
+    const rt = parse(await runAgent({ prompt: 'p' }, { ...S, endpointsFile: undefined }, t.deps))
+    expect(rt.status).toBe('incomplete')
+    expect(rt.retry_after_s).toBe(60)
+  }
+})
+
+test('A-1 + A-3 (r8 A2 round 2): a network error is never busy and never wins the pin; non-busy failures are named in one warning', async () => {
+  // P5a: [503 overloaded without Retry-After (uses up the inline budget), ECONNREFUSED, ECONNREFUSED]
+  const ov = () => status(503, {}, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } }))
+  const f = mk()
+  f.replies.push(ov(), ov(), ov(), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'))
+  const r = parse(await runAgent({ prompt: 'p' }, S, f.deps))
+  expect(r.status).toBe('incomplete')
+  expect(r.endpoint).toBe('default')
+  expect(r.retry_after_s).toBeGreaterThan(1)
+  expect(hist(f, r.mutualist_id).endpoint).toBe('default')
+  expect(r.warnings).toHaveLength(1)
+  expect(r.warnings[0]).toMatch(/^Other endpoints failed \(not busy\): second: network; third: network/)
+
+  // 2 endpoints: llama-server "Loading model" 503 without Retry-After, then an offline node -> pinned to the loading one
+  const g = mk()
+  g.files.set(FILE, JSON.stringify({ endpoints: [ENDPOINTS.endpoints[0]] }))
+  const loading = () => status(503, {}, JSON.stringify({ error: { code: 503, message: 'Loading model', type: 'unavailable_error' } }))
+  g.replies.push(loading(), loading(), loading(), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'))
+  const rg = parse(await runAgent({ prompt: 'p' }, S, g.deps))
+  expect(rg.status).toBe('incomplete')
+  expect(rg.endpoint).toBe('default')
+  expect(rg.warnings).toEqual(['Other endpoints failed (not busy): second: network'])
+
+  // only network errors (wait above the budget too) -> a deny, nothing pinned or saved
+  const n = mk()
+  n.files.set(FILE, JSON.stringify({ endpoints: [] }))
+  n.replies.push(new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'))
+  const dn = await runAgent({ prompt: 'p' }, S, n.deps)
+  expect('deny' in dn).toBe(true)
+  expect(JSON.parse((dn as { deny: string }).deny).kind).toBe('network')
+  expect([...n.files.keys()].filter(p => p.startsWith('/data/'))).toEqual([])
+
+  // P5b: [401, 429 Retry-After 30, 403] -> incomplete on second; the 401 and the 403 are in the warning, redacted
+  const h = mk()
+  h.replies.push(status(401, {}, JSON.stringify({ error: { code: 'invalid_api_key', message: 'bad key test-key-a' } })), status(429, { 'retry-after': '30' }, '{}'), status(403, {}, 'forbidden'))
+  const rh = parse(await runAgent({ prompt: 'p' }, S, h.deps))
+  expect(rh.status).toBe('incomplete')
+  expect(rh.endpoint).toBe('second')
+  expect(rh.retry_after_s).toBe(30)
+  expect(rh.warnings).toEqual(['Other endpoints failed (not busy): default: auth HTTP 401; third: auth HTTP 403'])
+  noKey(h, rh)
+})
+
+test('F5 (r8 A3, review N-4): a pre-first-byte network error is kind network, retryable, whatever its text', async () => {
+  for (const text of ['fetch failed', 'TimeoutError: The operation timed out', 'connect ECONNREFUSED 127.0.0.1:8080']) {
+    // single endpoint: a busy wait first, then the network error whose retry no longer fits the budget
+    const f = fakeDeps()
+    f.replies.push(status(503, { 'retry-after': '2' }, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } })), new Error(text), new Error(text))
+    const d = await runAgent({ prompt: 'hello' }, { baseUrl: 'https://a.example.invalid/v1', apiKey: 'test-key-a', model: 'model-a' }, f.deps)
+    expect('deny' in d).toBe(true)
+    const e = JSON.parse((d as { deny: string }).deny)
+    expect([text, e.kind, e.retryable]).toEqual([text, 'network', true])
+    // the plain case: two network errors within the budget
+    const g = fakeDeps()
+    g.replies.push(new Error(text), new Error(text))
+    const eg = JSON.parse((await runAgent({ prompt: 'hello' }, { baseUrl: 'https://a.example.invalid/v1', apiKey: 'test-key-a', model: 'model-a' }, g.deps) as { deny: string }).deny)
+    expect([text, eg.kind, eg.retryable]).toEqual([text, 'network', true])
+  }
 })

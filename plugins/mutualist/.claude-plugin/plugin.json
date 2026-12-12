@@ -1,7 +1,7 @@
 {
   "name": "mutualist",
   "description": "Agent tool (mcp__mutualist__Agent) that runs its own agent loop on a non-Anthropic model through an OpenAI-format chat/completions endpoint. The mutualist agent can read and write files and run shell commands; prompts and file content go to the configured endpoint.",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "author": {
     "name": "Krab00"
   },
@@ -37,7 +37,7 @@
     "context_tokens": {
       "type": "number",
       "title": "Context window (tokens)",
-      "description": "Optional context window size in tokens for the default endpoint (0 or unset uses /models discovery or 32768 default; -1 disables token-based compaction). Triggers Handoff-compact at compact_at_pct%",
+      "description": "Optional context window size in tokens for the default endpoint (0 or unset uses /models discovery, also on the first call, or 32768 default; -1 disables token-based compaction). Triggers Handoff-compact at compact_at_pct%",
       "default": 0
     },
     "compact_at_pct": {
@@ -67,19 +67,19 @@
     "allow_unsandboxed_runners": {
       "type": "boolean",
       "title": "Allow unsandboxed CLI runners",
-      "description": "Allow opencode/pi CLI runners (and Doctor --version checks) to run without a sandbox when the session sandbox is off or unavailable. Under ask, a single [UNSANDBOXED] approval dialog is shown; under allow (or bypass mode), this setting is the sole gate and emits a warning (default false; inherited by endpoints_file entries unless overridden)",
+      "description": "Allow opencode/pi CLI runners (and Doctor --version checks) to run without a sandbox when the session sandbox is off or unavailable. Under ask, a single [UNSANDBOXED] approval dialog is shown; the tag means the run may be unsandboxed and is shown whenever the opt-in is set, also when the sandbox works; under allow (or bypass mode), this setting is the sole gate and emits a warning (default false; inherited by endpoints_file entries unless overridden)",
       "default": false
     },
     "strip_think_tags": {
       "type": "boolean",
       "title": "Strip leading <think> tags",
-      "description": "Strip a leading <think>...</think> block into reasoning_content when the endpoint does not return separate reasoning_content (default true; inherited by endpoints_file entries unless overridden)",
+      "description": "Strip a leading <think>...</think> block into reasoning_content when the endpoint does not return separate reasoning_content; false also disables the retry at a literal </think> in the answer (default true; inherited by endpoints_file entries unless overridden)",
       "default": true
     },
     "prefilled_think_tag": {
       "type": "boolean",
       "title": "Pre-filled <think> tag",
-      "description": "Treat text up to the first </think> as reasoning when an endpoint template pre-fills <think> without returning separate reasoning_content (requires strip_think_tags enabled; default false; inherited by endpoints_file entries unless overridden)",
+      "description": "Treat text up to the first </think> as reasoning when an endpoint template pre-fills <think> without returning separate reasoning_content (requires strip_think_tags enabled; not applied to requests sent with reasoning off; default false; inherited by endpoints_file entries unless overridden)",
       "default": false
     },
     "snapshot_ignore": {

@@ -25,6 +25,8 @@ export interface World {
   fsCalls: string[]
   sent: Sent[]
   replies: HttpResponse[]
+  modelsReplies: HttpResponse[] // answers for GET /models and GET /models/<id>
+  modelGets: string[] // every GET /models URL, answered or not
   runs: Run[]
   registered: Record<string, unknown>[]
   toolChecks: { tool: string; input: unknown; tool_use_id?: string | null }[]
@@ -37,6 +39,15 @@ export interface World {
   gitInfo: { branch: string | null; dirtyCount?: number } | null
   platform: 'linux' | 'macos' | 'windows' | 'wsl' | 'unknown'
   body(i: number): { model: string; messages: { role: string; content: string | null; tool_call_id?: string; reasoning_content?: string }[]; tools: unknown[]; stream?: boolean; stream_options?: { include_usage: boolean }; max_tokens?: number; reasoning_effort?: string; chat_template_kwargs?: { enable_thinking: boolean } }
+}
+
+function isModelsAnswer(r: HttpResponse): boolean {
+  try {
+    const j = JSON.parse(r.text) as Record<string, unknown>
+    return typeof j === 'object' && j !== null && !('choices' in j) && (Array.isArray(j.data) || 'context_length' in j)
+  } catch {
+    return false
+  }
 }
 
 const DEFAULT_HOST_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash']
@@ -53,6 +64,8 @@ export function world(
     fsCalls: [],
     sent: [],
     replies: [],
+    modelsReplies: [],
+    modelGets: [],
     runs: [],
     registered: [],
     toolChecks: [],
@@ -335,6 +348,17 @@ export function world(
     }
   })
   on('http.fetch', (_$, e) => {
+    // D1: GET /models and GET /models/<id> (context discovery) are answered from w.modelsReplies, else from the head of
+    // w.replies only when that head is a models answer (Doctor tests), else 404; an unanswered GET is not put in w.sent.
+    const ev = e as unknown as Sent
+    if ((ev.init?.method ?? 'GET').toUpperCase() === 'GET' && /\/models(?:\/[^/]+)?$/.test(ev.url)) {
+      w.modelGets.push(ev.url)
+      const head = w.replies[0]
+      const r = w.modelsReplies.shift() ?? (head && isModelsAnswer(head) ? w.replies.shift() : undefined)
+      if (!r) return { value: { status: 404, ok: false, headers: {}, text: '{}' } as HttpResponse }
+      w.sent.push(e as never)
+      return { value: r }
+    }
     w.sent.push(e as never)
     const r = w.replies.shift()
     return r ? { value: r } : { deny: 'test: no reply queued' }

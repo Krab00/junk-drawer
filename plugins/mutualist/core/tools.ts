@@ -1,5 +1,5 @@
 import { DEFAULT_SNAPSHOT_IGNORES, DEFAULT_SNAPSHOT_MAX_ENTRIES, ID_PATTERN, MAX_TOOL_OUTPUT_CHARS, SHELL_DEFAULT_TIMEOUT_S, SHELL_MAX_TIMEOUT_S } from './contract'
-import type { AgentMode, Deps, FileChange, FsDirEntry, FsStat, SnapshotFileEntry, ToolCall, ToolSchema } from './contract'
+import type { AgentMode, Deps, FileChange, FsDirEntry, FsStat, ToolCall, ToolSchema } from './contract'
 
 function schema(name: string, description: string, properties: Record<string, unknown>, required: string[]): ToolSchema {
   return { type: 'function', function: { name, description, parameters: { type: 'object', properties, required } } }
@@ -129,6 +129,11 @@ export interface ToolRunContext {
   possibleOutsideWrite?: boolean
   outsideWriteCommands?: string[]
   historyDirty?: boolean
+  snapshotWarnings?: string[] // why files_changed may be incomplete (shown as result warnings)
+  snapshotNotTracked?: Map<string, NotTrackedFolder> // folders not tracked for the rest of the call (absolute path)
+  outsideLinks?: Map<string, string> // links whose target lies outside write_root, seen in any snapshot of the call: path -> target
+  snapshotRealRoot?: string // write_root with every link resolved (from the last walk)
+  deletedLinkPaths?: Set<string> // links reported deleted in this call (a re-created entry there gets no unread mark)
 }
 
 export interface ToolRunDetailedResult {
@@ -230,15 +235,6 @@ export function isRefusedStatSentinel(st: FsStat): boolean {
   return st.kind === 'other' && st.size === 0 && st.mtimeMs === 0 && st.isLink && !st.realPath
 }
 
-const HARMLESS_ABS_PATHS = new Set(['/dev/null', '/dev/stderr', '/dev/stdout'])
-const MUTATING_COMMANDS = new Set([
-  'tee', 'cp', 'mv', 'rm', 'touch', 'mkdir', 'rmdir', 'ln', 'chmod', 'chown', 'install',
-  'dd', 'tar', 'unzip', 'curl', 'wget', 'rsync', 'truncate', 'mktemp',
-  'python', 'python3', 'node', 'ruby', 'sh', 'bash', 'dash', 'zsh', 'git',
-])
-const COMMAND_WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'time'])
-const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/
-
 function stripShellComments(cmd: string): string {
   let out = ''
   let inSingle = false
@@ -285,202 +281,905 @@ function stripShellComments(cmd: string): string {
   return out
 }
 
-function splitShellWords(seg: string): string[] {
-  const words: string[] = []
-  let cur = ''
-  let inSingle = false
-  let inDouble = false
-  let escaped = false
-  for (let i = 0; i < seg.length; i++) {
-    const ch = seg[i]!
-    if (escaped) {
-      cur += ch
-      escaped = false
-      continue
-    }
-    if (!inSingle && ch === '\\') {
-      escaped = true
-      cur += ch
-      continue
-    }
-    if (!inDouble && ch === "'") {
-      inSingle = !inSingle
-      cur += ch
-      continue
-    }
-    if (!inSingle && ch === '"') {
-      inDouble = !inDouble
-      cur += ch
-      continue
-    }
-    if (!inSingle && !inDouble && /\s/.test(ch)) {
-      if (cur !== '') {
-        words.push(cur)
-        cur = ''
-      }
-      continue
-    }
-    cur += ch
+const HARMLESS_DEV_RE = /^\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)$/
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/
+// Commands whose every non-option argument is a write target.
+// mv also removes its sources, so all its arguments count.
+const PATH_WRITERS = new Set(['tee', 'rm', 'touch', 'mkdir', 'rmdir', 'chmod', 'chown', 'chgrp', 'truncate', 'shred', 'unlink', 'mktemp', 'mv'])
+// Commands whose destination (last argument or -t DIR) is the write target; the sources are only read.
+const DEST_WRITERS = new Set(['cp', 'ln', 'install', 'rsync'])
+const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh'])
+const INTERPRETERS = new Set(['python', 'python2', 'python3', 'node', 'ruby', 'perl', 'deno', 'bun'])
+const READONLY_GIT = new Set([
+  'log', 'status', 'diff', 'show', 'rev-parse', 'ls-files', 'ls-tree', 'blame', 'grep', 'shortlog', 'describe',
+  'cat-file', 'rev-list', 'for-each-ref', 'show-ref', 'name-rev', 'merge-base', 'var', 'count-objects',
+  'check-ignore', 'check-attr', 'whatchanged', 'version', 'help', 'annotate', 'diff-tree', 'diff-files', 'diff-index',
+])
+// Producers whose output names paths we can see in the pipeline itself (for xargs).
+const KNOWN_LISTERS = new Set(['ls', 'find', 'echo', 'printf', 'git', 'grep', 'rg', 'fd'])
+const SHELL_KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done'])
+
+type ShellToken = { t: 'w'; v: string } | { t: 'op'; v: string } | { t: 'r'; op: string; target: string; body?: string }
+
+// Commands that compress or decompress their file arguments in place (unless writing to stdout).
+const INPLACE_CODECS = new Set(['gzip', 'gunzip', 'bzip2', 'bunzip2', 'xz', 'unxz', 'lzma', 'unlzma', 'zstd', 'unzstd', 'compress', 'uncompress'])
+// Above this length the line is not analysed: it is flagged unchecked (the analysis must stay cheap).
+export const MAX_OUTSIDE_WRITE_ANALYSIS_CHARS = 20000
+
+// Copy a balanced $( ... ), <( ... ), >( ... ), dollar-brace or backtick span starting at i; returns the end index (inclusive).
+function scanSubst(s: string, i: number): number {
+  if (s[i] === '\x60') {
+    let j = i + 1
+    while (j < s.length && s[j] !== '\x60') j += s[j] === '\\' ? 2 : 1
+    return Math.min(j, s.length - 1)
   }
-  if (cur !== '') words.push(cur)
-  return words
+  const close = s[i + 1] === '(' ? ')' : '}'
+  const open = s[i + 1]!
+  let depth = 0
+  let inS = false
+  let inD = false
+  for (let j = i + 1; j < s.length; j++) {
+    const ch = s[j]!
+    if (ch === '\\' && !inS) { j++; continue }
+    if (ch === "'" && !inD) inS = !inS
+    else if (ch === '"' && !inS) inD = !inD
+    else if (!inS && !inD) {
+      if (ch === open) depth++
+      else if (ch === close && --depth === 0) return j
+    }
+  }
+  return s.length - 1
 }
 
-function splitShellSegments(s: string): string[] {
-  const segments: string[] = []
+// Quote-aware lexer: words, control operators and redirects (with their target word). A here-document
+// body is taken out of the command stream and attached to its << redirect.
+function lexShell(s: string): ShellToken[] {
+  const toks: ShellToken[] = []
   let cur = ''
+  let hasWord = false
   let inSingle = false
   let inDouble = false
-  let escaped = false
+  let pendingRedir: string | undefined
+  const heredocs: { tok: Extract<ShellToken, { t: 'r' }>; strip: boolean }[] = []
+  const endWord = () => {
+    if (!hasWord) return
+    if (pendingRedir !== undefined) {
+      const tok: Extract<ShellToken, { t: 'r' }> = { t: 'r', op: pendingRedir, target: cur }
+      toks.push(tok)
+      if (isHeredocOp(pendingRedir)) heredocs.push({ tok, strip: pendingRedir.endsWith('-') })
+      pendingRedir = undefined
+    } else {
+      toks.push({ t: 'w', v: cur })
+    }
+    cur = ''
+    hasWord = false
+  }
+  const pushOp = (op: string) => {
+    endWord()
+    if (pendingRedir !== undefined) {
+      toks.push({ t: 'r', op: pendingRedir, target: '' })
+      pendingRedir = undefined
+    }
+    toks.push({ t: 'op', v: op })
+  }
   for (let i = 0; i < s.length; i++) {
     const ch = s[i]!
-    if (escaped) {
+    if (inSingle) {
       cur += ch
-      escaped = false
+      if (ch === "'") inSingle = false
       continue
     }
-    if (!inSingle && ch === '\\') {
-      cur += ch
-      escaped = true
+    if (ch === '\\') {
+      if (s[i + 1] === '\n') { i++; continue } // line continuation
+      cur += ch + (s[i + 1] ?? '')
+      hasWord = true
+      i++
       continue
     }
-    if (!inDouble && ch === "'") {
-      inSingle = !inSingle
-      cur += ch
+    if (ch === '\x60' || (ch === '$' && (s[i + 1] === '(' || s[i + 1] === '{'))
+      || (!inDouble && !hasWord && (ch === '<' || ch === '>') && s[i + 1] === '(')) {
+      const end = scanSubst(s, i)
+      cur += s.slice(i, end + 1)
+      hasWord = true
+      i = end
       continue
     }
-    if (!inSingle && ch === '"') {
-      inDouble = !inDouble
+    if (inDouble) {
       cur += ch
+      if (ch === '"') inDouble = false
       continue
     }
-    if (!inSingle && !inDouble) {
-      const two = s.slice(i, i + 2)
-      if (two === '&&' || two === '||') {
-        segments.push(cur)
+    if (ch === "'" || ch === '"') {
+      if (ch === "'") inSingle = true
+      else inDouble = true
+      cur += ch
+      hasWord = true
+      continue
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      endWord()
+      continue
+    }
+    if (ch === '>' || ch === '<' || (ch === '&' && s[i + 1] === '>')) {
+      let op = ''
+      if (/^\d+$/.test(cur) && hasWord && pendingRedir === undefined) {
+        op = cur
         cur = ''
+        hasWord = false
+      } else {
+        endWord()
+      }
+      if (ch === '&') { op += '&>'; i++ } else op += ch
+      if (ch === '<' && s.slice(i + 1, i + 3) === '<<') { op += '<<'; i += 2 } else if (ch === '<' && s[i + 1] === '<') {
+        op += '<'
         i++
-        continue
+        if (s[i + 1] === '-') { op += '-'; i++ }
+      } else if (s[i + 1] === '>' || s[i + 1] === '|' || s[i + 1] === '&') {
+        op += s[i + 1]
+        i++
       }
-      if (ch === ';' || ch === '|' || ch === '\n' || ch === '(' || ch === ')') {
-        segments.push(cur)
-        cur = ''
-        continue
+      pendingRedir = op
+      continue
+    }
+    if (ch === '\n' && (heredocs.length > 0 || (hasWord && pendingRedir !== undefined && isHeredocOp(pendingRedir)))) {
+      pushOp('\n')
+      // Here-document bodies follow this newline, one per pending << in order.
+      let pos = i + 1
+      while (heredocs.length > 0) {
+        const h = heredocs.shift()!
+        const delim = unquoteAll(h.tok.target)
+        const lines: string[] = []
+        let found = false
+        while (pos <= s.length) {
+          let nl = s.indexOf('\n', pos)
+          if (nl < 0) nl = s.length
+          const line = s.slice(pos, nl)
+          pos = nl + 1
+          if ((h.strip ? line.replace(/^\t+/, '') : line) === delim) { found = true; break }
+          lines.push(line)
+          if (nl >= s.length) break
+        }
+        h.tok.body = lines.join('\n')
+        if (!found) pos = s.length
       }
-      if (ch === '&' && s[i - 1] !== '>' && s[i - 1] !== '<' && s[i + 1] !== '>') {
-        segments.push(cur)
-        cur = ''
-        continue
-      }
+      i = pos - 1
+      continue
+    }
+    const two = s.slice(i, i + 2)
+    if (two === '&&' || two === '||' || two === '|&' || two === ';;') {
+      pushOp(two === '|&' ? '|' : two)
+      i++
+      continue
+    }
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '\n' || ch === '(' || ch === ')') {
+      pushOp(ch)
+      continue
     }
     cur += ch
+    hasWord = true
   }
-  if (cur !== '') segments.push(cur)
-  return segments
+  endWord()
+  if (pendingRedir !== undefined) toks.push({ t: 'r', op: pendingRedir, target: '' })
+  return toks
 }
 
 const unquoteEdge = (t: string): string => t.replace(/^['"]+|['"]+$/g, '')
+// $'...' (ANSI-C) and $"..." (locale) quoting count as plain quotes.
+const unquoteAll = (t: string): string => t.replace(/\$(?=['"])/g, '').replace(/\\(.)/g, '$1').replace(/["']/g, '')
+// << and <<- start a here-document; <<< is a here-string (one word, no body).
+const isHeredocOp = (op: string): boolean => /<<-?$/.test(op) && !op.endsWith('<<<')
+const baseName = (w: string): string => {
+  const u = unquoteAll(w) // \rm, r\m and "rm" all name rm
+  return u.split('/').pop() ?? u
+}
+// Strip one level of outer quotes from a code string (sh -c '...', eval "...").
+const unquoteCode = (code: string): string => {
+  if (/^'.*'$/s.test(code)) return code.slice(1, -1)
+  if (/^".*"$/s.test(code)) return code.slice(1, -1).replace(/\\(["\\$\x60])/g, '$1')
+  return code
+}
+const VAR_REF_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g
 
-function isMutatingSegment(words: string[]): { cmdBase: string; argStartIdx: number; mutating: boolean } {
-  let idx = 0
-  while (idx < words.length) {
-    const w = unquoteEdge(words[idx]!)
-    if (ENV_ASSIGN_RE.test(w)) {
-      idx++
-      continue
-    }
-    const base = w.split('/').pop() ?? w
-    if (COMMAND_WRAPPERS.has(base)) {
-      idx++
-      if (base === 'env') {
-        while (idx < words.length) {
-          const ew = unquoteEdge(words[idx]!)
-          if (ew === '-u' || ew === '-C' || ew === '-S') { idx += 2; continue }
-          if (ew.startsWith('-') || ENV_ASSIGN_RE.test(ew)) { idx++; continue }
-          break
-        }
-      }
-      continue
-    }
-    break
-  }
-  if (idx >= words.length) return { cmdBase: '', argStartIdx: words.length, mutating: false }
-  const cmdWord = unquoteEdge(words[idx]!)
-  const cmdBase = cmdWord.split('/').pop() ?? cmdWord
-  const args = words.slice(idx + 1)
-  let mutating = MUTATING_COMMANDS.has(cmdBase)
-  if (!mutating && (cmdBase === 'sed' || cmdBase === 'perl' || cmdBase === 'awk')) {
-    mutating = args.some(a => {
-      const ua = unquoteEdge(a)
-      return ua === '-i' || ua.startsWith('-i') || ua === '--in-place' || /^-[a-zA-Z]*i/.test(ua)
-    })
-  }
-  return { cmdBase, argStartIdx: idx + 1, mutating }
+interface ShellCommand {
+  words: string[]
+  redirs: { op: string; target: string; body?: string }[]
+  sepBefore: string
 }
 
-// Heuristic check for whether a shell command may write to paths outside writeRoot.
-export function commandMayWriteOutsideWriteRoot(cmd: string, cwd: string, writeRoot: string): boolean {
-  const uncommented = stripShellComments(cmd)
-  const stripped = uncommented.replace(/https?:\/\/[^\s"'<>|;&)]+/g, ' ')
-  const hasFileRedirect = /(?:^|[^-])>(?!&\d|&-)/.test(stripped)
-  const segments = splitShellSegments(stripped)
-  const parsedSegs = segments.map(seg => {
-    const words = splitShellWords(seg)
-    return { words, ...isMutatingSegment(words) }
-  })
-  const hasMutatingCmd = parsedSegs.some(s => s.mutating)
-  if (!hasFileRedirect && !hasMutatingCmd) return false
+type ShellVars = Map<string, string>
 
-  let hasCd = false
-  const inspectTokens: { raw: string; isRedirectTarget: boolean }[] = []
-  for (const seg of parsedSegs) {
-    if (seg.cmdBase === 'cd') hasCd = true
-    let nextIsRedirect = false
-    for (let i = 0; i < seg.words.length; i++) {
-      const w = seg.words[i]!
-      if (/^(?:\d+)?>>?$/.test(w) || w === '&>' || w === '&>>') {
-        nextIsRedirect = true
-        continue
-      }
-      const redirInline = /^(?:\d+)?>>?(.+)$/.exec(w) ?? /^&>>?(.+)$/.exec(w)
-      if (redirInline && !/^&\d+$/.test(redirInline[1]!) && redirInline[1] !== '-') {
-        inspectTokens.push({ raw: redirInline[1]!, isRedirectTarget: true })
-        nextIsRedirect = false
-        continue
-      }
-      if (nextIsRedirect) {
-        inspectTokens.push({ raw: w, isRedirectTarget: true })
-        nextIsRedirect = false
-        continue
-      }
-      if (i < seg.argStartIdx) {
-        if (ENV_ASSIGN_RE.test(unquoteEdge(w))) {
-          inspectTokens.push({ raw: w, isRedirectTarget: false })
-        }
-        continue
-      }
-      inspectTokens.push({ raw: w, isRedirectTarget: false })
+// Expand one level of brace alternatives (pre{a,b}post), bounded.
+function expandOneBrace(tok: string): string[] {
+  // Linear scan for the first innermost {...} with a comma.
+  let open = -1
+  for (let i = 0; i < tok.length; i++) {
+    if (tok[i] === '{') open = i
+    else if (tok[i] === '}' && open >= 0) {
+      const inner = tok.slice(open + 1, i)
+      if (inner.includes(',')) return inner.split(',').map(a => tok.slice(0, open) + a + tok.slice(i + 1))
+      open = -1
     }
   }
-
-  for (const { raw, isRedirectTarget } of inspectTokens) {
-    const tok = unquoteEdge(raw)
-    if (!tok || HARMLESS_ABS_PATHS.has(tok)) continue
-    if (/(?:^|[=:])~(?:[A-Za-z0-9._-]*(?:\/|$))/.test(tok)) return true
-    if (isRedirectTarget && /(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\(|`)/.test(tok)) return true
-    if (/\$(?:\{[^}]*(?:PWD|OLDPWD|HOME|TMPDIR)[^}]*\}|(?:PWD|OLDPWD|HOME|TMPDIR)\b)|(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\(|`[^`]+`)\//.test(tok)) {
-      return true
+  return [tok]
+}
+const MAX_BRACE_WORDS = 64
+// Brace expansion, nested groups included (innermost first). null: more than MAX_BRACE_WORDS words (flagged).
+function expandBraces(tok: string): string[] | null {
+  let cur = [tok]
+  for (let round = 0; round < 8; round++) {
+    const next: string[] = []
+    for (const t of cur) {
+      next.push(...expandOneBrace(t))
+      if (next.length > MAX_BRACE_WORDS) return null
     }
-    const parts = tok.split(/[\s"'|;&<>()=,:`]+/).filter(Boolean)
-    for (const part of parts) {
-      if (HARMLESS_ABS_PATHS.has(part)) continue
-      if (part.startsWith('/') && !isWithinRoot(part, writeRoot)) return true
-      if (part === '..' || part.startsWith('../') || part.endsWith('/..') || part.includes('/../')) {
-        if (!isWithinRoot(resolvePath(cwd, part), writeRoot) || hasCd) return true
+    if (next.length === cur.length) return cur
+    cur = next
+  }
+  return null
+}
+
+// Bodies of command substitutions in a word: $( ... ) (not arithmetic $(( ))), backticks, <( ... ), >( ... ).
+// quotes=false for here-document text, where quotes are literal.
+function substitutionBodies(w: string, quotes = true): string[] {
+  const out: string[] = []
+  if (quotes && /^[<>]\(/.test(w)) out.push(w.slice(2, w.endsWith(')') ? -1 : undefined))
+  let inS = false
+  let inD = false
+  for (let i = 0; i < w.length; i++) {
+    const ch = w[i]!
+    if (inS) {
+      if (ch === "'") inS = false
+      continue
+    }
+    if (ch === '\\') { i++; continue }
+    if (quotes && ch === '"') { inD = !inD; continue }
+    if (quotes && ch === "'" && !inD) { inS = true; continue }
+    if (ch === '$' && w[i + 1] === '(' && w[i + 2] !== '(') {
+      const end = scanSubst(w, i)
+      out.push(w.slice(i + 2, end))
+      i = end
+    } else if (ch === '\x60') {
+      const end = scanSubst(w, i)
+      out.push(w.slice(i + 1, end))
+      i = end
+    }
+  }
+  return out
+}
+
+// Links (absolute paths) that lead outside write_root: the call's last snapshot plus `ln -s` seen on the line
+// (G2b). Set by commandMayWriteOutsideWriteRoot for the synchronous duration of one analysis.
+let activeOutsideLinks = new Set<string>()
+let activeRealRoot: string | undefined // write_root with links resolved (from the call's last walk)
+// selfOp: an operation on the link itself (rm, unlink, mv source, ln destination): a path EQUAL to a link
+// is not a write through it; a path below it is.
+const underOutsideLink = (p: string, selfOp = false): boolean => {
+  if (activeOutsideLinks.size === 0) return false
+  for (let q = selfOp ? p.slice(0, p.lastIndexOf('/')) || '/' : p; q.length > 1; q = q.slice(0, q.lastIndexOf('/')) || '/') if (activeOutsideLinks.has(q)) return true
+  return false
+}
+
+// A literal path that leads outside writeRoot: absolute (not "/" and not under /dev/), home, or ..-escaping.
+// Expansions are not judged here (the generic option rule and $CMD arguments use this).
+function literalPathOutside(raw: string, cwd: string | null, writeRoot: string): boolean {
+  const t = unquoteAll(raw)
+  if (!t || t === '/' || t.startsWith('/dev/') || /[$\x60]/.test(t)) return false
+  if (t === '~' || t.startsWith('~/')) return true
+  if (t.startsWith('/')) return !isWithinRoot(t, writeRoot) || underOutsideLink(normalizePosix(t))
+  if (t === '..' || t.startsWith('../') || t.endsWith('/..') || t.includes('/../')) {
+    return cwd === null || !isWithinRoot(resolvePath(cwd, t), writeRoot)
+  }
+  return cwd !== null && underOutsideLink(resolvePath(cwd, t))
+}
+
+// Does this word, used as a write target, resolve outside writeRoot? cwd null = unknown directory.
+// Literal assignments made earlier on the line are substituted; any other expansion is flagged.
+function targetOutside(raw: string, cwd: string | null, writeRoot: string, vars?: ShellVars, depth = 0, selfOp = false): boolean {
+  if (/^[<>]\(/.test(raw)) return depth >= 4 || analyzeOutsideWrite(raw.slice(2, raw.endsWith(')') ? -1 : undefined), cwd, writeRoot, depth + 1)
+  let tok = unquoteAll(raw)
+  if (vars && vars.size > 0) tok = tok.replace(VAR_REF_RE, (all, a, b) => vars.get(a ?? b) ?? all)
+  if (!tok || HARMLESS_DEV_RE.test(tok)) return false
+  if (tok[0] === '~') return true
+  if (/\$[{(A-Za-z_]|\x60/.test(tok)) return true
+  const words = expandBraces(tok)
+  if (words === null) return true
+  for (const t of words) {
+    if (HARMLESS_DEV_RE.test(t)) continue
+    const self = selfOp && !t.endsWith('/')
+    if (t.startsWith('/')) {
+      if (!isWithinRoot(t, writeRoot) || underOutsideLink(normalizePosix(t), self)) return true
+      continue
+    }
+    if (cwd === null || !isWithinRoot(resolvePath(cwd, t), writeRoot) || underOutsideLink(resolvePath(cwd, t), self)) return true
+  }
+  return false
+}
+
+// Inline interpreter code: any absolute, parent-relative or home path it names counts as a possible target.
+function codeNamesOutside(code: string, cwd: string | null, writeRoot: string): boolean {
+  if (/(?:^|[\s"'(=,:])~\//.test(code)) return true
+  for (const part of code.split(/[\s"'|;&<>()=,:\x60\[\]{}]+/).filter(Boolean)) {
+    if (HARMLESS_DEV_RE.test(part)) continue
+    if (part.startsWith('/') && !isWithinRoot(part, writeRoot)) return true
+    if (part === '..' || part.startsWith('../') || part.endsWith('/..') || part.includes('/../')) {
+      if (cwd === null || !isWithinRoot(resolvePath(cwd, part), writeRoot)) return true
+    }
+  }
+  return false
+}
+
+interface CommandVerdict { mutating: boolean; outside: boolean; xargs?: { readsFile: boolean } }
+
+const OPT_WITH_ARG: Record<string, Set<string>> = {
+  sudo: new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-U', '-T', '--user', '--group', '--chdir', '--prompt']),
+  doas: new Set(['-u', '-C']),
+  nice: new Set(['-n']),
+  timeout: new Set(['-s', '-k', '--signal', '--kill-after']),
+  exec: new Set(['-a']),
+  xargs: new Set(['-I', '-n', '-L', '-P', '-d', '-E', '-s', '-a', '--arg-file', '--delimiter', '--max-args', '--max-procs', '--max-lines', '--replace', '--eof', '--max-chars']),
+  stdbuf: new Set(['-i', '-o', '-e']),
+  env: new Set(['-u', '-C', '-S', '--unset', '--chdir', '--split-string']),
+  ionice: new Set(['-c', '-n', '-p', '-P', '-u', '--class', '--classdata', '--pid', '--pgid', '--uid']),
+}
+// Short flags that take no value (sudo(8), env(1)): allowed before a value letter in a cluster.
+const NO_VALUE_FLAGS: Record<string, string> = { sudo: 'AbBEeHiKklNnPSsVv', env: 'i0v' }
+const WRAPPERS = ['sudo', 'doas', 'env', 'command', 'exec', 'nohup', 'nice', 'time', 'timeout', 'stdbuf', 'xargs', 'busybox', 'setsid', 'ionice', 'taskset']
+
+// Strip wrappers (sudo, env, nohup, timeout, xargs, ...) and leading assignments.
+function unwrapCommand(words: string[]): { idx: number; assigns: string[]; xargs?: { readsFile: boolean }; lookupOnly?: boolean; chdir?: string } {
+  let idx = 0
+  const assigns: string[] = []
+  let xargs: { readsFile: boolean } | undefined
+  let chdir: string | undefined
+  while (idx < words.length) {
+    const w = unquoteEdge(words[idx]!)
+    if (SHELL_KEYWORDS.has(w)) { idx++; continue }
+    if (w === 'function' && idx + 1 < words.length) { idx += 2; continue } // function NAME { ...
+    if (w === 'coproc') { idx += words[idx + 2] !== undefined && unquoteEdge(words[idx + 2]!) === '{' ? 2 : 1; continue } // coproc [NAME {] ...
+    if (ENV_ASSIGN_RE.test(w)) { assigns.push(w); idx++; continue }
+    const base = baseName(words[idx]!)
+    if (!WRAPPERS.includes(base)) break
+    idx++
+    const withArg = OPT_WITH_ARG[base] ?? new Set<string>()
+    while (idx < words.length) {
+      const o = unquoteEdge(words[idx]!)
+      if (o === '--') { idx++; break }
+      if (base === 'env' && ENV_ASSIGN_RE.test(o)) { assigns.push(o); idx++; continue }
+      if (!o.startsWith('-') || o === '-') break
+      if (base === 'command' && (o === '-v' || o === '-V')) return { idx: words.length, assigns, lookupOnly: true }
+      if (base === 'xargs' && (o === '-a' || o.startsWith('--arg-file'))) xargs = { readsFile: true }
+      // sudo -D DIR / --chdir, env -C DIR / --chdir: the command runs in DIR.
+      const cd = base === 'sudo' ? 'D' : base === 'env' ? 'C' : ''
+      if (cd && o.startsWith('--chdir=')) { chdir = o.slice('--chdir='.length); idx++; continue }
+      if (cd && o === '--chdir') { if (idx + 1 < words.length) chdir = words[idx + 1]!; idx += 2; continue }
+      if (cd && !o.startsWith('--')) {
+        // Short cluster (K3): the first letter that takes a value ends the flags. Last letter: the next word
+        // is its value; otherwise the rest of the word is (sudo -uroot, env -uCC). Letters before it must be
+        // known no-value flags, else the word is an unknown option without a value.
+        const letters = o.slice(1)
+        const k = [...letters].findIndex(ch => withArg.has('-' + ch))
+        if (k < 0 || ![...letters.slice(0, k)].every(ch => NO_VALUE_FLAGS[base]!.includes(ch))) { idx++; continue }
+        const value = k === letters.length - 1 ? words[idx + 1] : letters.slice(k + 1)
+        if (letters[k] === cd && value !== undefined) chdir = value
+        idx += k === letters.length - 1 ? 2 : 1
+        continue
+      }
+      idx += withArg.has(o) ? 2 : 1
+    }
+    if ((base === 'timeout' || base === 'taskset') && idx < words.length) idx++ // DURATION / CPU mask or list
+    if (base === 'xargs') xargs ??= { readsFile: false }
+  }
+  return { idx, assigns, ...(xargs ? { xargs } : {}), ...(chdir !== undefined ? { chdir } : {}) }
+}
+
+function gitIsReadOnly(sub: string, rest: string[]): boolean {
+  if (READONLY_GIT.has(sub)) return true
+  const pos = rest.filter(a => !unquoteEdge(a).startsWith('-'))
+  const opts = rest.map(unquoteEdge)
+  if (sub === 'branch' || sub === 'tag') return pos.length === 0 || opts.includes('--list') || opts.includes('-l')
+  if (sub === 'remote') return pos.length === 0 || ['show', 'get-url'].includes(unquoteEdge(pos[0]!))
+  if (sub === 'stash' || sub === 'worktree' || sub === 'submodule' || sub === 'reflog' || sub === 'notes') {
+    return pos.length > 0 && ['list', 'show', 'status'].includes(unquoteEdge(pos[0]!)) || (sub === 'reflog' && pos.length === 0)
+  }
+  if (sub === 'config') return opts.some(o => /^(?:--get|--get-all|--get-regexp|-l|--list|--show-origin|--name-only)$/.test(o))
+  return false
+}
+
+// Code that is entirely one parameter expansion the line does not resolve ($CMD, ${X}, $1): not analysable.
+const OPAQUE_CODE_RE = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]*\}|[0-9@*#?!$-])$/
+const substVars = (s: string, vars: ShellVars): string =>
+  vars.size > 0 ? s.replace(VAR_REF_RE, (all, a, b) => vars.get(a ?? b) ?? all) : s
+// Commands that only read (or print): the generic option rule does not apply to them.
+const KNOWN_READERS = new Set([
+  'ls', 'cat', 'grep', 'rg', 'head', 'tail', 'wc', 'stat', 'file', 'du', 'df', 'diff', 'cmp', 'less', 'more', 'sort', 'uniq',
+  'cut', 'tr', 'ps', 'echo', 'printf', 'test', '[', 'which', 'type', 'date', 'id', 'uname', 'pwd', 'true', 'false', 'basename',
+  'dirname', 'realpath', 'readlink', 'sha1sum', 'sha256sum', 'md5sum', 'jq', 'column', 'nl', 'od', 'xxd', 'strings',
+])
+const AWKS = new Set(['awk', 'gawk', 'mawk', 'nawk'])
+// Remote or container wrappers: the paths on their line are not this host's (out of model).
+const REMOTE_WRAPPERS = new Set(['ssh', 'docker', 'podman', 'nerdctl', 'kubectl', 'oc', 'docker-compose', 'vagrant'])
+// Tools whose -o names their output file.
+const OUT_O_TOOLS = new Set(['gcc', 'g++', 'cc', 'c++', 'clang', 'clang++', 'ld', 'ld.lld', 'ld.gold', 'rustc', 'as', 'pandoc', 'dot'])
+// npm / pnpm / yarn subcommands that install into the prefix (or cwd).
+const PKG_WRITE_SUBS = new Set(['install', 'i', 'ci', 'add', 'remove', 'rm', 'uninstall', 'update', 'up', 'upgrade', 'link', 'rebuild', 'dedupe', 'prune'])
+// Option words whose next word is a value (so it is not the subcommand).
+const TABLE_VALUE_OPTS = new Set(['--prefix', '--cwd', '--target', '-t', '--root', '--target-dir', '-C', '--directory', '-B', '--destdir', '-o', '-d', '-out'])
+// git options whose value is a path the command writes to (after the subcommand, or global).
+const GIT_PATH_OPTS = ['--directory', '--work-tree', '--git-dir', '--output', '--output-directory', '--separate-git-dir']
+
+// The cwd a wrapper chdir (sudo -D, env -C) gives the command.
+function applyChdir(chdir: string | undefined, cwd: string | null, vars: ShellVars): string | null {
+  if (chdir === undefined) return cwd
+  const d = unquoteAll(substVars(chdir, vars))
+  return /[$\x60~]/.test(d) ? null : d.startsWith('/') ? normalizePosix(d) : cwd === null ? null : resolvePath(cwd, d)
+}
+
+function evalCommand(words: string[], cwd: string | null, writeRoot: string, vars: ShellVars, depth: number): CommandVerdict {
+  const u = unwrapCommand(words)
+  if (u.lookupOnly || u.idx >= words.length) return { mutating: false, outside: false }
+  cwd = applyChdir(u.chdir, cwd, vars)
+  const cmd = baseName(words[u.idx]!)
+  const args = words.slice(u.idx + 1)
+  const plain = args.map(unquoteEdge)
+  const nonOpt = (list: string[]): string[] => {
+    const out: string[] = []
+    let endOpts = false
+    for (const a of list) {
+      const ua = unquoteEdge(a)
+      if (!endOpts && ua === '--') { endOpts = true; continue }
+      if (!endOpts && ua.startsWith('-') && ua !== '-') continue
+      out.push(a)
+    }
+    return out
+  }
+  // Values of options: "-t DIR", "-rt DIR" (short-flag cluster ending in the letter), "-t/dir", "--target-directory=DIR".
+  const optValue = (names: string[]): string[] => {
+    const out: string[] = []
+    for (let i = 0; i < plain.length; i++) {
+      const a = plain[i]!
+      for (const n of names) {
+        if (n.startsWith('--')) {
+          if (a === n && i + 1 < args.length) out.push(args[i + 1]!)
+          else if (a.startsWith(n + '=')) out.push(a.slice(n.length + 1))
+          continue
+        }
+        const letter = n[1]!
+        if (a === n || (/^-[A-Za-z]+$/.test(a) && a.endsWith(letter))) {
+          if (i + 1 < args.length) out.push(args[i + 1]!)
+        } else if (a.startsWith(n) && /^[/.~$]/.test(a.slice(2))) {
+          out.push(a.slice(2))
+        }
+      }
+    }
+    return out
+  }
+  const anyOutside = (targets: string[], base: string | null = cwd, selfOp = false) => targets.some(t => targetOutside(t, base, writeRoot, vars, depth, selfOp))
+  const assignOutside = u.assigns.some(a => /=~/.test(a))
+  // (a) Generic: an outside path as the value of a --out* option (=value or the next word).
+  const outOptOutside = (): boolean => {
+    for (let k = 0; k < plain.length; k++) {
+      const m = /^(--out[-_a-zA-Z]*)(?:=(.*))?$/s.exec(plain[k]!)
+      if (!m) continue
+      const v = m[2] !== undefined ? m[2] : args[k + 1]
+      if (v !== undefined && literalPathOutside(v, cwd, writeRoot)) return true
+    }
+    return false
+  }
+  const verdict = (mutating: boolean, outside: boolean): CommandVerdict => ({
+    mutating,
+    outside: mutating && (outside || assignOutside),
+    ...(u.xargs ? { xargs: u.xargs } : {}),
+  })
+
+  if ((cmd === 'sed' || cmd === 'perl') && plain.some(a => a.startsWith('--in-place') || /^-[a-zA-Z]*i/.test(a))) {
+    return verdict(true, anyOutside(nonOpt(args)))
+  }
+  if (AWKS.has(cmd)) {
+    // The program text is not inspected (documented limit). -i inplace makes the file operands targets.
+    let inplace = false
+    let program = false
+    let endOpts = false
+    const operands: string[] = []
+    for (let k = 0; k < plain.length; k++) {
+      const a = plain[k]!
+      if (!endOpts && a === '--') { endOpts = true; continue }
+      if (!endOpts && (a === '-i' || a === '--include')) { if (plain[k + 1] === 'inplace') inplace = true; k++; continue }
+      if (!endOpts && (a === '-iinplace' || a === '--include=inplace')) { inplace = true; continue }
+      if (!endOpts && (a === '-f' || a === '--file')) { program = true; k++; continue }
+      if (!endOpts && (a === '-v' || a === '-F' || a === '--assign' || a === '--field-separator')) { k++; continue }
+      if (!endOpts && a.startsWith('--file=')) { program = true; continue }
+      if (!endOpts && a.startsWith('-') && a !== '-') continue
+      if (!program) { program = true; continue }
+      operands.push(args[k]!)
+    }
+    return verdict(inplace, anyOutside(operands))
+  }
+  // rm, unlink and mv's sources act on a link itself: a path equal to a link to outside is not a write through it.
+  if (cmd === 'rm' || cmd === 'unlink') return verdict(true, anyOutside(nonOpt(args), cwd, true))
+  if (cmd === 'mv') {
+    const pos = nonOpt(args)
+    const t = optValue(['-t', '--target-directory'])
+    if (t.length > 0) return verdict(true, anyOutside(t) || anyOutside(pos, cwd, true))
+    return verdict(true, anyOutside(pos.slice(-1)) || anyOutside(pos.slice(0, -1), cwd, true))
+  }
+  if (PATH_WRITERS.has(cmd) || (cmd === 'rsync' && plain.includes('--remove-source-files'))) return verdict(true, anyOutside(nonOpt(args)))
+  if (DEST_WRITERS.has(cmd)) {
+    // ln, cp, install -t DIR / --target-directory[=]DIR: every operand is a source, DIR is the destination (B6).
+    const tdir = cmd === 'rsync' ? [] : optValue(['-t', '--target-directory'])
+    if (tdir.length > 0) return verdict(true, anyOutside(tdir))
+    const pos = nonOpt(args)
+    const dest = cmd === 'ln' && pos.length === 1 ? ['.'] : pos.length > 0 ? [pos[pos.length - 1]!] : []
+    return verdict(true, anyOutside(optValue(['-t', '--target-directory'])) || anyOutside(dest, cwd, cmd === 'ln'))
+  }
+  if (cmd === 'scp') {
+    const pos = nonOpt(args)
+    const dest = pos[pos.length - 1]
+    return verdict(true, dest !== undefined && !/^[^/]*:/.test(unquoteEdge(dest)) && anyOutside([dest]))
+  }
+  if (cmd === 'sort') {
+    const o = optValue(['-o', '--output'])
+    return verdict(o.length > 0, anyOutside(o))
+  }
+  if (INPLACE_CODECS.has(cmd)) {
+    if (plain.some(a => a === '--stdout' || a === '--test' || a === '--list' || /^-[a-zA-Z]*[ctl]/.test(a))) return verdict(false, false)
+    const out = cmd === 'zstd' || cmd === 'unzstd' ? optValue(['-o']) : []
+    if (out.length > 0) return verdict(true, anyOutside(out))
+    return verdict(true, anyOutside(nonOpt(args)))
+  }
+  if (cmd === 'zip') return verdict(true, anyOutside(nonOpt(args).slice(0, 1)))
+  if (cmd === 'eval') {
+    const code = substVars(args.map(unquoteCode).join(' ').trim(), vars)
+    return verdict(true, depth >= 4 || OPAQUE_CODE_RE.test(code) || analyzeOutsideWrite(code, cwd, writeRoot, depth + 1))
+  }
+  if (cmd === 'dd') return verdict(true, anyOutside(plain.filter(a => a.startsWith('of=')).map(a => a.slice(3))))
+  if (cmd === 'curl') {
+    const targets = optValue(['-o', '--output', '--output-dir'])
+    if (plain.some(a => a === '-O' || a === '--remote-name' || /^-[a-zA-Z]*O$/.test(a))) targets.push('.')
+    return verdict(targets.length > 0, anyOutside(targets))
+  }
+  if (cmd === 'wget') {
+    const targets = optValue(['-O', '--output-document', '-P', '--directory-prefix']).filter(t => unquoteEdge(t) !== '-')
+    if (!plain.some(a => a === '-O' || a === '-O-' || /^-[a-zA-Z]*O-?$/.test(a) || a.startsWith('--output-document'))) targets.push('.')
+    return verdict(true, anyOutside(targets))
+  }
+  if (cmd === 'tar') {
+    // List mode (-t, --list) reads the archive only.
+    if (plain.some(a => a === '--list' || /^-[a-zA-Z]*t/.test(a)) || (plain[0] !== undefined && !plain[0].startsWith('-') && plain[0].includes('t'))) return verdict(false, false)
+    const extract = plain.some(a => a === '-x' || a === '--extract' || a === '--get' || /^-[a-zA-Z]*x/.test(a)) || (plain[0] !== undefined && !plain[0].startsWith('-') && plain[0].includes('x'))
+    const dir = optValue(['-C', '--directory'])
+    const targets = extract ? (dir.length > 0 ? dir : ['.']) : [...dir, ...optValue(['-f', '--file']), ...nonOpt(args).slice(0, 2)]
+    return verdict(true, anyOutside(targets))
+  }
+  if (cmd === 'unzip') {
+    if (plain.some(a => /^-[a-zA-Z]*[lvtpz]/.test(a))) return verdict(false, false)
+    const d = optValue(['-d'])
+    return verdict(true, anyOutside(d.length > 0 ? d : ['.']))
+  }
+  if (cmd === 'find') {
+    const starts: string[] = []
+    let i = 0
+    while (i < plain.length && /^-[HLP]$/.test(plain[i]!)) i++
+    while (i < plain.length && !/^[-(!]/.test(plain[i]!) && plain[i] !== '\\(' && plain[i] !== '\\!') starts.push(args[i++]!)
+    const roots = starts.length > 0 ? starts : ['.']
+    // One representative start path: an outside one if there is any.
+    const root = roots.find(r => targetOutside(r, cwd, writeRoot, vars, depth)) ?? roots[0]!
+    let mutating = false
+    let outside = false
+    if (plain.includes('-delete')) {
+      mutating = true
+      outside ||= anyOutside([root])
+    }
+    for (let j = i; j < plain.length; j++) {
+      if (!/^-(?:exec|execdir|ok|okdir)$/.test(plain[j]!)) continue
+      let k = j + 1
+      const inner: string[] = []
+      while (k < args.length && !/^(?:\\;|;|\+)$/.test(unquoteEdge(args[k]!)) && unquoteEdge(args[k]!) !== "';'") inner.push(args[k++]!)
+      j = k
+      const v = evalCommand(inner.map(w => (unquoteEdge(w) === '{}' ? root : w)), cwd, writeRoot, vars, depth)
+      mutating ||= v.mutating
+      outside ||= v.outside
+    }
+    return verdict(mutating, outside)
+  }
+  if (cmd === 'git') {
+    let repo: string | null = cwd
+    let i = 0
+    while (i < plain.length && plain[i]!.startsWith('-')) {
+      const o = plain[i]!
+      if (o === '-C' && i + 1 < args.length) {
+        const dir = unquoteAll(args[i + 1]!)
+        repo = /[$\x60~]/.test(dir) ? null : dir.startsWith('/') ? normalizePosix(dir) : repo === null ? null : resolvePath(repo, dir)
+        i += 2
+        continue
+      }
+      if ((o === '--git-dir' || o === '--work-tree') && i + 1 < args.length && targetOutside(args[i + 1]!, cwd, writeRoot, vars, depth)) repo = null
+      if (o === '-c' || o === '--git-dir' || o === '--work-tree' || o === '--namespace') { i += 2; continue }
+      if (o.startsWith('--git-dir=') || o.startsWith('--work-tree=')) repo = null
+      i++
+    }
+    const sub = plain[i] ?? ''
+    // --output names a file git writes, read-only subcommands included (git log/diff/show --output=FILE).
+    const gitOut: string[] = []
+    for (let k = i + 1; k < plain.length; k++) {
+      if (plain[k] === '--output' && k + 1 < args.length) gitOut.push(args[k + 1]!)
+      else if (plain[k]!.startsWith('--output=')) gitOut.push(plain[k]!.slice('--output='.length))
+    }
+    if (anyOutside(gitOut, repo)) return verdict(true, true)
+    if (!sub || gitIsReadOnly(sub, args.slice(i + 1))) return verdict(false, false)
+    if (sub === 'config') {
+      const rest = plain.slice(i + 1)
+      if (rest.includes('--global') || rest.includes('--system')) return verdict(true, true) // ~/.gitconfig, /etc/gitconfig
+      const file = optValue(['--file', '-f'])
+      if (file.length > 0) return verdict(true, anyOutside(file, repo))
+    }
+    const repoOutside = repo === null || !isWithinRoot(repo, writeRoot)
+    // Path values of writing options after the subcommand (git apply --directory=/tmp).
+    const optPaths: string[] = []
+    for (let k = i + 1; k < plain.length; k++) {
+      for (const n of GIT_PATH_OPTS) {
+        if (plain[k] === n && k + 1 < args.length) optPaths.push(args[k + 1]!)
+        else if (plain[k]!.startsWith(n + '=')) optPaths.push(plain[k]!.slice(n.length + 1))
+      }
+    }
+    return verdict(true, repoOutside || anyOutside(optPaths, repo) || anyOutside(nonOpt(args.slice(i + 1)).filter(a => /^[./~$]/.test(unquoteEdge(a))), repo))
+  }
+  if (SHELLS.has(cmd)) {
+    const ci = plain.findIndex(a => /^-[a-zA-Z]*c$/.test(a))
+    const code = ci < 0 ? -1 : plain[ci + 1] === '--' ? ci + 2 : ci + 1
+    if (ci >= 0 && code < args.length) {
+      const text = unquoteCode(args[code]!)
+      return verdict(true, depth >= 4 || OPAQUE_CODE_RE.test(substVars(text.trim(), vars)) || analyzeOutsideWrite(text, cwd, writeRoot, depth + 1))
+    }
+    const out = outOptOutside() // no inline code: the --out* rule (B6)
+    return verdict(out, out)
+  }
+  if (INTERPRETERS.has(cmd)) {
+    const ci = plain.findIndex(a => a === '-c' || a === '-e' || a === '-E' || a === '--eval' || a === '-p' || a === '--print')
+    if (ci >= 0 && ci + 1 < args.length) return verdict(true, codeNamesOutside(args[ci + 1]!, cwd, writeRoot))
+    // python -m pip ...: the pip row of the tool table (B6)
+    const mi = plain.indexOf('-m')
+    if (/^python[23]?$/.test(cmd) && mi >= 0 && plain[mi + 1] === 'pip' && depth < 4) return evalCommand(['pip', ...args.slice(mi + 2)], cwd, writeRoot, vars, depth + 1)
+    const out = outOptOutside() // no inline code: the --out* rule (B6)
+    return verdict(out, out)
+  }
+  if (REMOTE_WRAPPERS.has(cmd)) return verdict(false, false)
+  // A command word the line cannot resolve ($CMD): flagged when it is given a literal outside path.
+  const cmdWord = substVars(unquoteAll(words[u.idx]!), vars)
+  if (/[$\x60]/.test(cmdWord)) {
+    const found = args.some(a => literalPathOutside(a, cwd, writeRoot))
+    return verdict(found, found)
+  }
+  if (cmdWord !== unquoteAll(words[u.idx]!) && depth < 4) return evalCommand([...cmdWord.split(/\s+/).filter(Boolean), ...args], cwd, writeRoot, vars, depth + 1)
+  // (b) Tools whose option certainly names where they write (K3 table).
+  const optVals = (name: string, attached: 'no' | 'yes' | 'only' = 'no'): string[] => {
+    const out: string[] = []
+    for (let k = 0; k < plain.length; k++) {
+      const a = plain[k]!
+      if (attached !== 'only') {
+        if (a === name && k + 1 < args.length) out.push(args[k + 1]!)
+        else if (a.startsWith(name + '=')) out.push(a.slice(name.length + 1))
+      }
+      if (attached !== 'no' && a.startsWith(name) && a.length > name.length && a[name.length] !== '=') out.push(a.slice(name.length))
+    }
+    return out
+  }
+  const sub0 = plain.find((a, k) => !a.startsWith('-') && !(k > 0 && TABLE_VALUE_OPTS.has(plain[k - 1]!)))
+  // npm, pnpm, yarn, pip, pip3, cargo, meson: the subcommand is any non-option word before "--" (B6).
+  const dd = plain.indexOf('--')
+  const words0 = (dd < 0 ? plain : plain.slice(0, dd)).filter(a => !a.startsWith('-') && !a.startsWith('+'))
+  const hasSub = (subs: readonly string[] | Set<string>) => words0.some(a => (subs instanceof Set ? subs.has(a) : subs.includes(a)))
+  let vals: string[] = []
+  let absVals: string[] = []
+  if (OUT_O_TOOLS.has(cmd) || (cmd === 'go' && (sub0 === 'build' || sub0 === 'test'))) vals = optVals('-o', 'yes')
+  else if (cmd === '7z' || cmd === '7za' || cmd === '7zr') vals = optVals('-o', 'only')
+  else if (cmd === 'openssl') vals = optVals('-out')
+  else if (cmd === 'make' || cmd === 'gmake') {
+    absVals = [...optVals('-C', 'yes'), ...optVals('--directory')]
+    vals = [...plain, ...u.assigns].filter(a => a.startsWith('DESTDIR=')).map(a => a.slice('DESTDIR='.length))
+  } else if (cmd === 'ninja') absVals = optVals('-C', 'yes')
+  else if ((cmd === 'npm' || cmd === 'pnpm') && hasSub(PKG_WRITE_SUBS)) vals = optVals('--prefix')
+  else if (cmd === 'yarn' && hasSub(PKG_WRITE_SUBS)) vals = optVals('--cwd')
+  else if ((cmd === 'pip' || cmd === 'pip3') && hasSub(['install', 'download', 'wheel'])) {
+    vals = [...optVals('--prefix'), ...optVals('--target'), ...optVals('-t', 'yes'), ...optVals('--root')]
+  } else if (cmd === 'cargo') vals = [...optVals('--target-dir'), ...(hasSub(['install']) ? optVals('--root') : [])]
+  else if (cmd === 'cmake') vals = [...optVals('-B', 'yes'), ...(plain.includes('--install') ? optVals('--prefix') : [])]
+  else if (cmd === 'meson' && hasSub(['install'])) vals = optVals('--destdir')
+  else if (cmd === 'patch') vals = [...optVals('-d', 'yes'), ...optVals('--directory')]
+  if (vals.some(v => literalPathOutside(v, cwd, writeRoot))) return verdict(true, true)
+  if (absVals.some(v => unquoteAll(v).startsWith('/') && literalPathOutside(v, cwd, writeRoot))) return verdict(true, true)
+  // (a) Generic: an outside path as the value of a --out* option of a command that is not a known reader.
+  if (!KNOWN_READERS.has(cmd) && outOptOutside()) return verdict(true, true)
+  return verdict(false, false)
+}
+
+function analyzeOutsideWrite(cmd: string, cwd: string | null, writeRoot: string, depth = 0): boolean {
+  const stripped = stripShellComments(cmd).replace(/https?:\/\/[^\s"'<>|;&)]+/g, ' ')
+  const commands: ShellCommand[] = []
+  let current: ShellCommand = { words: [], redirs: [], sepBefore: '' }
+  for (const tok of lexShell(stripped)) {
+    if (tok.t === 'op') {
+      commands.push(current)
+      current = { words: [], redirs: [], sepBefore: tok.v }
+    } else if (tok.t === 'w') current.words.push(tok.v)
+    else current.redirs.push({ op: tok.op, target: tok.target, ...(tok.body !== undefined ? { body: tok.body } : {}) })
+  }
+  commands.push(current)
+
+  let curCwd = cwd
+  let vars: ShellVars = new Map()
+  const subshells: { cwd: string | null; vars: ShellVars }[] = []
+  const dirStack: (string | null)[] = []
+  for (let ci = 0; ci < commands.length; ci++) {
+    const c = commands[ci]!
+    // A ( ... ) subshell: a cd or an assignment inside it does not leak out.
+    if (c.sepBefore === '(') {
+      if (subshells.length >= 64) return true // nesting past the limit: not analysed, flagged (keeps the copies bounded)
+      subshells.push({ cwd: curCwd, vars: new Map(vars) })
+    }
+    else if (c.sepBefore === ')' && subshells.length > 0) ({ cwd: curCwd, vars } = subshells.pop()!)
+    // Command substitutions in words and redirect targets run as commands (depth-limited).
+    for (const w of [...c.words, ...c.redirs.filter(r => !isHeredocOp(r.op)).map(r => r.target)]) {
+      for (const body of substitutionBodies(w)) if (depth >= 4 || analyzeOutsideWrite(body, curCwd, writeRoot, depth + 1)) return true
+    }
+    for (const r of c.redirs) {
+      // An unquoted here-document delimiter: $( ... ) in the body is expanded too.
+      if (r.body === undefined || /["'\\]/.test(r.target)) continue
+      for (const body of substitutionBodies(r.body, false)) if (depth >= 4 || analyzeOutsideWrite(body, curCwd, writeRoot, depth + 1)) return true
+    }
+    // Output redirects: >, >>, >|, &>, &>>, n>, n>>, <>, >& file (not fd duplications).
+    for (const r of c.redirs) {
+      if (!r.op.includes('>')) continue
+      if (/&$/.test(r.op) && /^(?:\d+|-)$/.test(unquoteEdge(r.target))) continue
+      if (r.target === '' || targetOutside(r.target, curCwd, writeRoot, vars, depth)) return true
+    }
+    const u = unwrapCommand(c.words)
+    const first = c.words[u.idx] !== undefined ? baseName(c.words[u.idx]!) : ''
+    // Here-documents feeding a shell or an interpreter are code; others are data.
+    for (const r of c.redirs) {
+      if (r.body === undefined || !first) continue
+      const rest = c.words.slice(u.idx + 1).map(unquoteEdge)
+      if (SHELLS.has(first) && !rest.some(a => /^-[a-zA-Z]*c$/.test(a))) {
+        if (depth >= 4 || analyzeOutsideWrite(r.body, curCwd, writeRoot, depth + 1)) return true
+      } else if (INTERPRETERS.has(first) && rest.every(a => a === '-' || a.startsWith('-'))) {
+        if (codeNamesOutside(r.body, curCwd, writeRoot)) return true
+      } else {
+        // cat <<EOF | sh: the body reaches a shell or an interpreter later in the pipeline.
+        for (let k = ci + 1; k < commands.length && commands[k]!.sepBefore === '|'; k++) {
+          const pw = commands[k]!.words
+          const pu = unwrapCommand(pw)
+          const reader = pw[pu.idx] !== undefined ? baseName(pw[pu.idx]!) : ''
+          const prest = pw.slice(pu.idx + 1).map(unquoteEdge)
+          if (SHELLS.has(reader) && !prest.some(a => /^-[a-zA-Z]*c$/.test(a))) {
+            if (depth >= 4 || analyzeOutsideWrite(r.body, curCwd, writeRoot, depth + 1)) return true
+          } else if (INTERPRETERS.has(reader) && prest.every(a => a === '-' || a.startsWith('-'))) {
+            if (codeNamesOutside(r.body, curCwd, writeRoot)) return true
+          }
+        }
+      }
+    }
+    // Literal assignments (D=/x; export D=/x) are remembered for later targets; anything else is unknown.
+    if (u.idx >= c.words.length || first === 'export' || first === 'declare' || first === 'local' || first === 'readonly') {
+      const assigns = u.idx >= c.words.length ? u.assigns : c.words.slice(u.idx + 1).map(unquoteEdge).filter(w => ENV_ASSIGN_RE.test(w))
+      for (const a of assigns) {
+        const eq = a.indexOf('=')
+        const value = a.slice(eq + 1)
+        if (/[$\x60(]/.test(value)) vars.delete(a.slice(0, eq))
+        else vars.set(a.slice(0, eq), unquoteAll(value))
+      }
+      if (u.idx >= c.words.length) continue
+    }
+    if (first === 'cd' || first === 'pushd' || first === 'popd') {
+      if (first === 'popd') {
+        curCwd = dirStack.length > 0 ? dirStack.pop()! : null
+        continue
+      }
+      if (first === 'pushd') dirStack.push(curCwd)
+      let arg = c.words.slice(u.idx + 1).map(unquoteEdge).find(a => !a.startsWith('-') || a === '-')
+      if (arg !== undefined && vars.size > 0) arg = arg.replace(VAR_REF_RE, (all, a, b) => vars.get(a ?? b) ?? all)
+      if (arg === undefined || arg === '-' || /[$\x60~]/.test(arg)) curCwd = null
+      else curCwd = arg.startsWith('/') ? normalizePosix(unquoteAll(arg)) : curCwd === null ? null : resolvePath(curCwd, unquoteAll(arg))
+      if (curCwd !== null && curCwd.length > 4096) curCwd = null // keeps a long cd chain linear; unknown dir = flagged relative targets
+      continue
+    }
+    const v = evalCommand(c.words, curCwd, writeRoot, vars, depth)
+    if (v.outside) return true
+    const lnCwd = first === 'ln' ? applyChdir(u.chdir, curCwd, vars) : null
+    if (lnCwd !== null) {
+      // ln -s SRC... [DEST] with SRC outside write_root: later writes through the link are outside writes.
+      // One operand: ./basename(SRC). DEST ending in "/", ".", "./" or 3+ operands: DEST/basename(SRC).
+      // (Accepted limit: an existing folder named without a trailing slash is taken as the link itself.)
+      // Operands without the values of -S/--suffix and -t/--target-directory; -t DIR: DIR/basename(SRC) (B6).
+      const raw = c.words.slice(u.idx + 1)
+      const pos: string[] = []
+      let symbolic = false
+      let tdir: string | undefined
+      for (let k = 0, endOpts = false; k < raw.length; k++) {
+        const a = unquoteEdge(raw[k]!)
+        if (endOpts || !a.startsWith('-') || a === '-') { pos.push(unquoteAll(raw[k]!)); continue }
+        if (a === '--') { endOpts = true; continue }
+        if (a.startsWith('--')) {
+          if (a === '--symbolic') symbolic = true
+          else if (a === '--suffix') k++
+          else if (a === '--target-directory') { if (k + 1 < raw.length) tdir = unquoteAll(raw[k + 1]!); k++ }
+          else if (a.startsWith('--target-directory=')) tdir = unquoteAll(a.slice('--target-directory='.length))
+          continue
+        }
+        for (let j = 1; j < a.length; j++) {
+          const ch = a[j]!
+          if (ch === 's') symbolic = true
+          if (ch === 'S' || ch === 't') {
+            const value = j === a.length - 1 ? (k + 1 < raw.length ? unquoteAll(raw[++k]!) : undefined) : unquoteAll(a.slice(j + 1))
+            if (ch === 't') tdir = value
+            break
+          }
+        }
+      }
+      if (symbolic) {
+        const inside = (p: string) => isWithinRoot(p, writeRoot) || (activeRealRoot !== undefined && isWithinRoot(p, activeRealRoot))
+        const join = (d: string, n: string) => (d === '/' ? '/' + n : d + '/' + n)
+        const base = (s: string) => s.replace(/\/+$/, '').split('/').pop() ?? s
+        let srcs: string[] = []
+        let destDir: string | undefined
+        let destLink: string | undefined
+        if (tdir !== undefined) { srcs = pos; destDir = resolvePath(lnCwd, tdir) }
+        else if (pos.length === 1) { srcs = pos; destDir = lnCwd }
+        else if (pos.length >= 2) {
+          const d = pos[pos.length - 1]!
+          srcs = pos.slice(0, -1)
+          if (pos.length >= 3 || d.endsWith('/') || d === '.' || d === './') destDir = resolvePath(lnCwd, d)
+          else destLink = resolvePath(lnCwd, d)
+        }
+        for (const s of srcs) {
+          if (!s || /[$\x60~]/.test(s)) continue
+          const link = destLink ?? join(destDir!, base(s))
+          const linkDir = link.slice(0, link.lastIndexOf('/')) || '/'
+          if (!inside(s.startsWith('/') ? normalizePosix(s) : resolvePath(linkDir, s))) activeOutsideLinks.add(link)
+        }
+      }
+    }
+    if (v.mutating && v.xargs) {
+      // xargs <mutating>: the paths come from stdin. Flag when the pipeline names an outside path
+      // or when the source is not a plain listing we can see.
+      let lo = ci
+      while (lo > 0 && commands[lo]!.sepBefore === '|') lo--
+      let hi = ci
+      while (hi + 1 < commands.length && commands[hi + 1]!.sepBefore === '|') hi++
+      if (lo === ci || v.xargs.readsFile || c.redirs.some(r => r.op === '<')) return true
+      for (let k = lo; k <= hi; k++) {
+        if (k === ci) continue
+        const pw = commands[k]!
+        const pu = unwrapCommand(pw.words)
+        if (k < ci && !KNOWN_LISTERS.has(baseName(pw.words[pu.idx] ?? ''))) return true
+        if (pw.words.slice(pu.idx + 1).some(w => !unquoteEdge(w).startsWith('-') && /^[/.~$]/.test(unquoteEdge(w)) && targetOutside(w, curCwd, writeRoot, vars, depth))) return true
       }
     }
   }
   return false
+}
+
+// Heuristic check for whether a shell command may write to paths outside writeRoot. Evaluated per
+// command (split on ; && || | & and newlines, quote-aware): a command is flagged when one of its
+// output redirects, or one write-target argument of a mutating command (after unwrapping sudo, env,
+// xargs, find -exec, eval, ...), resolves outside writeRoot or holds an expansion that cannot be resolved.
+// A line longer than MAX_OUTSIDE_WRITE_ANALYSIS_CHARS is not analysed and is flagged; with ctx a
+// warning says so.
+export function commandMayWriteOutsideWriteRoot(cmd: string, cwd: string, writeRoot: string, ctx?: ToolRunContext): boolean {
+  if (cmd.length > MAX_OUTSIDE_WRITE_ANALYSIS_CHARS) {
+    if (ctx) {
+      ctx.snapshotWarnings ??= []
+      const w = 'possible_outside_write: a shell command of ' + cmd.length + ' characters was too long to analyse (limit ' + MAX_OUTSIDE_WRITE_ANALYSIS_CHARS + ') and is flagged unchecked'
+      if (!ctx.snapshotWarnings.includes(w)) ctx.snapshotWarnings.push(w)
+    }
+    return true
+  }
+  activeOutsideLinks = new Set(ctx?.outsideLinks?.keys() ?? [])
+  activeRealRoot = ctx?.snapshotRealRoot
+  try {
+    return analyzeOutsideWrite(cmd, cwd, writeRoot)
+  } finally {
+    activeOutsideLinks = new Set()
+    activeRealRoot = undefined
+  }
 }
 
 // Pick only declared HOST_TOOL_SCHEMAS fields for a host tool and check primitive types.
@@ -570,15 +1269,24 @@ async function checkReadOutsideRoot(
 export interface SnapshotEntry {
   size: number
   mtimeMs: number
-  gitStatus?: SnapshotFileEntry['gitStatus']
+  link?: string // a symbolic link, compared as a link: where it leads ('' when nowhere or not known); never followed
+}
+
+export interface NotTrackedFolder {
+  rel: string // relative to write_root
+  why: 'cap' | 'list' // more entries than the cap, or could not be listed
 }
 
 export interface WriteRootSnapshot {
-  complete: boolean
+  complete: boolean // false: no change can be inferred from this snapshot (beyond the not-tracked folders)
   files: Map<string, SnapshotEntry>
   capExceeded?: boolean
-  isGitStatus?: boolean
+  reason?: string // why the snapshot is incomplete
+  realRoot?: string // write_root with every link resolved (set by a walk that ran)
+  notTracked?: Map<string, NotTrackedFolder> // absolute folder path -> why; nothing below it is compared
 }
+
+const SNAPSHOT_CAP_REASON = 'the snapshot entry cap was reached'
 
 function globToRegex(pattern: string): RegExp {
   let re = '^'
@@ -653,7 +1361,7 @@ export async function snapshotWriteRoot(
 ): Promise<WriteRootSnapshot> {
   const files = new Map<string, SnapshotEntry>()
   if (ctx?.snapshotCapExceeded) {
-    return { complete: false, files, capExceeded: true }
+    return { complete: false, files, capExceeded: true, reason: SNAPSHOT_CAP_REASON }
   }
   if (!deps.listDir || !deps.statFile || maxEntries <= 0) {
     return { complete: false, files }
@@ -679,44 +1387,90 @@ export async function snapshotWriteRoot(
   const queue: { dir: string; rel: string }[] = [{ dir: normRoot, rel: '' }]
   let seenEntries = 0
   let complete = true
-
+  // Folders that are not tracked (G1): cached per call, so later snapshots skip them at once.
+  const cached = ctx ? (ctx.snapshotNotTracked ??= new Map()) : new Map<string, NotTrackedFolder>()
+  const notTracked = new Map<string, NotTrackedFolder>()
+  const markNotTracked = (dir: string, rel: string, why: NotTrackedFolder['why']) => {
+    const f = cached.get(dir) ?? { rel, why }
+    cached.set(dir, f)
+    notTracked.set(dir, f)
+  }
+  // Breadth-first. Within one listing, folders whose name starts with "." are queued after the others,
+  // so hidden trees (.venv, .cache, ...) come last at every level. At the cap (K1, frontier rule): the
+  // folder whose listing would pass it, and every folder still queued, are not tracked; the walk stops.
+  // Only write_root's own listing passing the cap gives the whole-snapshot fallback.
   while (queue.length > 0) {
     const { dir, rel } = queue.shift()!
     let entries: FsDirEntry[]
     try {
       entries = await deps.listDir(dir)
     } catch {
-      return { complete: false, files }
+      if (rel === '') return { complete: false, files }
+      markNotTracked(dir, rel, 'list')
+      continue
     }
+    const items: { ent: FsDirEntry; relPath: string; childPath: string }[] = []
     for (const ent of entries) {
       if (ent.name === '.' || ent.name === '..') continue
       const relPath = rel ? rel + '/' + ent.name : ent.name
       if (isIgnored(relPath, ent.name)) continue
-      seenEntries++
-      if (seenEntries > maxEntries) {
-        if (ctx) ctx.snapshotCapExceeded = true
-        return { complete: false, files, capExceeded: true }
-      }
       const childPath = dir === '/' ? '/' + ent.name : dir + '/' + ent.name
+      const known = cached.get(childPath)
+      if (known) {
+        // Skipped only while it is still a real folder; a link or a file in its place is looked at again.
+        if (ent.kind === 'dir' && !ent.isLink) {
+          notTracked.set(childPath, known)
+          continue
+        }
+        cached.delete(childPath)
+      }
+      items.push({ ent, relPath, childPath })
+    }
+    if (seenEntries + items.length > maxEntries) {
+      if (rel === '') {
+        if (ctx) ctx.snapshotCapExceeded = true
+        return { complete: false, files, capExceeded: true, reason: SNAPSHOT_CAP_REASON }
+      }
+      markNotTracked(dir, rel, 'cap')
+      for (const q of queue) markNotTracked(q.dir, q.rel, 'cap')
+      queue.length = 0
+      break
+    }
+    seenEntries += items.length
+    const plainDirs: { dir: string; rel: string }[] = []
+    const hiddenDirs: { dir: string; rel: string }[] = []
+    for (const { ent, relPath, childPath } of items) {
+      if (ent.isLink) {
+        // A symbolic link is recorded as a link (where it leads) and never walked or followed, inside
+        // write_root or out of it. (The host's stat follows links, so isLink is checked first.) The host
+        // has no readlink: the value is the fully resolved target, not the link's own target string.
+        let link = ''
+        try {
+          const st = await deps.statFile(childPath, { resolve: true })
+          if (!isRefusedStatSentinel(st) && st.realPath) link = normalizePosix(st.realPath)
+        } catch {
+          // leads nowhere
+        }
+        files.set(childPath, { size: 0, mtimeMs: 0, link })
+        continue
+      }
       if (ent.kind === 'dir') {
-        if (ent.isLink) continue
         try {
           const st = await deps.statFile(childPath, { resolve: true })
           if (isRefusedStatSentinel(st)) {
-            complete = false
+            markNotTracked(childPath, relPath, 'list')
             continue
           }
-          if (st.kind !== 'dir') continue
+          if (st.kind !== 'dir' || st.isLink) continue
           const realChild = st.realPath ? normalizePosix(st.realPath) : childPath
           if (!isWithinRoot(realChild, realRoot)) continue
           if (visitedDirs.has(realChild)) continue
           visitedDirs.add(realChild)
-          queue.push({ dir: childPath, rel: relPath })
+          ;(ent.name.startsWith('.') ? hiddenDirs : plainDirs).push({ dir: childPath, rel: relPath })
         } catch {
-          return { complete: false, files }
+          markNotTracked(childPath, relPath, 'list') // vanished or unreadable
         }
       } else if (ent.kind === 'file') {
-        if (ent.isLink) continue
         let size = ent.size
         let mtimeMs = ent.mtimeMs
         if (mtimeMs === 0 && size === 0) {
@@ -735,59 +1489,35 @@ export async function snapshotWriteRoot(
         files.set(childPath, { size, mtimeMs })
       }
     }
+    queue.push(...plainDirs, ...hiddenDirs)
   }
-  return { complete, files }
+  return { complete, files, realRoot, ...(notTracked.size > 0 ? { notTracked } : {}) }
+}
+
+function addSnapshotWarning(ctx: ToolRunContext | undefined, text: string): void {
+  if (!ctx) return
+  ctx.snapshotWarnings ??= []
+  const w = 'files_changed may be incomplete: ' + text
+  if (!ctx.snapshotWarnings.includes(w)) ctx.snapshotWarnings.push(w)
 }
 
 export async function takeWriteRootSnapshot(
   root: string,
   deps: Deps,
   ctx?: ToolRunContext,
-  forceFullWalk?: boolean,
 ): Promise<WriteRootSnapshot> {
   if (ctx?.snapshotCapExceeded) {
-    return { complete: false, files: new Map(), capExceeded: true }
+    return { complete: false, files: new Map(), capExceeded: true, reason: SNAPSHOT_CAP_REASON }
   }
-  const normRoot = normalizePosix(root)
-  if (!forceFullWalk && deps.gitStatusSnapshot) {
-    try {
-      const gitMap = await deps.gitStatusSnapshot(normRoot)
-      if (gitMap !== null) {
-        const ignorePatterns = [
-          ...DEFAULT_SNAPSHOT_IGNORES,
-          ...(deps.snapshotIgnore ?? []),
-          ...(ctx?.snapshotIgnore ?? []),
-        ]
-        const isIgnored = buildSnapshotIgnoreMatcher(ignorePatterns)
-        const files = new Map<string, SnapshotEntry>()
-        const prefix = normRoot === '/' ? '/' : normRoot + '/'
-        for (const [absPath, entry] of Object.entries(gitMap)) {
-          const normPath = normalizePosix(absPath)
-          const relPath = normPath.startsWith(prefix) ? normPath.slice(prefix.length) : normPath
-          const parts = relPath.split('/').filter(Boolean)
-          let ignored = false
-          let partialRel = ''
-          for (const seg of parts) {
-            partialRel = partialRel ? partialRel + '/' + seg : seg
-            if (isIgnored(partialRel, seg)) {
-              ignored = true
-              break
-            }
-          }
-          if (ignored) continue
-          files.set(normPath, {
-            size: entry.size,
-            mtimeMs: entry.mtimeMs,
-            ...(entry.gitStatus ? { gitStatus: entry.gitStatus } : {}),
-          })
-        }
-        return { complete: true, files, isGitStatus: true }
-      }
-    } catch {
-      // Fall back to full directory snapshot if git status probe fails.
-    }
+  const snap = await snapshotWriteRoot(normalizePosix(root), deps, undefined, ctx?.snapshotIgnore, ctx)
+  if (ctx && snap.realRoot) {
+    // Links that lead outside write_root, from every snapshot of the call (K2: writes through them are
+    // flagged, also when the same step then removes the link).
+    ctx.outsideLinks ??= new Map()
+    for (const [p, e] of snap.files) if (e.link && !isWithinRoot(e.link, snap.realRoot)) ctx.outsideLinks.set(p, e.link)
+    ctx.snapshotRealRoot = snap.realRoot
   }
-  return snapshotWriteRoot(normRoot, deps, undefined, ctx?.snapshotIgnore, ctx)
+  return snap
 }
 
 export function applyFileChange(
@@ -849,83 +1579,42 @@ export function recordSnapshotDiff(
   if (ctx) ctx.snapshotTaken = true
   if (!pre.complete || !post.complete) {
     if (ctx) ctx.filesChangedComplete = false
+    addSnapshotWarning(ctx, (!pre.complete ? pre.reason : post.reason) ?? 'the write_root snapshot could not inspect every path')
+  }
+  // A folder not tracked in either snapshot: nothing below it is compared. One warning per reason per step.
+  const notTracked = new Map([...(pre.notTracked ?? []), ...(post.notTracked ?? [])])
+  if (notTracked.size > 0 && ctx) {
+    ctx.filesChangedComplete = false
+    for (const why of ['cap', 'list'] as const) {
+      const rels = [...notTracked.values()].filter(f => f.why === why).map(f => f.rel)
+      if (rels.length === 0) continue
+      rels.sort((x, y) => x.length - y.length || (x < y ? -1 : x > y ? 1 : 0))
+      const shown = rels.slice(0, 5).map(r => r + '/').join(', ') + (rels.length > 5 ? ' and ' + (rels.length - 5) + ' more' : '')
+      addSnapshotWarning(ctx, rels.length + ' folder(s) not tracked (' + (why === 'cap'
+        ? 'snapshot entry cap reached): ' + shown + '; add large folders to snapshot_ignore'
+        : 'could not be listed): ' + shown))
+    }
+  }
+  const skip = (p: string) => {
+    if (notTracked.size === 0) return false
+    for (let q = p.slice(0, p.lastIndexOf('/')); q.length > 1; q = q.slice(0, q.lastIndexOf('/')) || '/') if (notTracked.has(q)) return true
+    return false
   }
   if (!ctx?.filesChanged) return
-
-  if (pre.isGitStatus || post.isGitStatus) {
-    if (!pre.isGitStatus || !post.isGitStatus) {
-      ctx.filesChangedComplete = false
-      return
-    }
-    if (pre.complete) {
-      for (const [path, postEntry] of post.files) {
-        const preEntry = pre.files.get(path)
-        if (postEntry.gitStatus === 'deleted') {
-          if (!preEntry || preEntry.gitStatus !== 'deleted') {
-            applyFileChange(ctx.filesChanged, path, 'deleted', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
-            ctx.historyDirty = true
-            if (ctx.filesChangedMeta) {
-              if (ctx.filesChanged.has(path)) ctx.filesChangedMeta.set(path, { source: 'snapshot' })
-              else ctx.filesChangedMeta.delete(path)
-            }
-          }
-          continue
-        }
-        if (!preEntry) {
-          const prevChange = ctx.filesChanged.get(path)
-          const wasTracked = wasKnownBeforeSnapshot(path, ctx)
-          const prevMeta = ctx.filesChangedMeta?.get(path)
-          const changeKind: FileChange['change'] =
-            postEntry.gitStatus === 'untracked' || postEntry.gitStatus === 'added' ? 'created' : 'modified'
-          applyFileChange(ctx.filesChanged, path, changeKind, ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
-          ctx.historyDirty = true
-          const nowChange = ctx.filesChanged.get(path)
-          if (ctx.filesChangedMeta && nowChange) {
-            if (nowChange === 'created') {
-              ctx.filesChangedMeta.set(path, { source: prevMeta?.source ?? 'snapshot' })
-            } else if (changeKind === 'modified' || prevChange === 'deleted') {
-              const unread = !isDerivedBuildArtifactPath(path) && (!wasTracked || Boolean(prevMeta?.unread_overwrite))
-              ctx.filesChangedMeta.set(path, { source: 'snapshot', ...(unread ? { unread_overwrite: true } : {}) })
-            } else {
-              ctx.filesChangedMeta.set(path, { source: 'snapshot' })
-            }
-          }
-          if (changeKind === 'modified') invalidateFileReadOnSnapshotChange(path, postEntry, undefined, ctx)
-        } else if (preEntry.gitStatus === 'deleted' || postEntry.mtimeMs !== preEntry.mtimeMs || postEntry.size !== preEntry.size) {
-          const wasTracked = wasKnownBeforeSnapshot(path, ctx)
-          const prevMeta = ctx.filesChangedMeta?.get(path)
-          applyFileChange(ctx.filesChanged, path, 'modified', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
-          ctx.historyDirty = true
-          const nowChange = ctx.filesChanged.get(path)
-          if (ctx.filesChangedMeta && nowChange) {
-            if (nowChange === 'created') {
-              ctx.filesChangedMeta.set(path, { source: prevMeta?.source ?? 'snapshot' })
-            } else {
-              const unread = !isDerivedBuildArtifactPath(path) && (!wasTracked || Boolean(prevMeta?.unread_overwrite))
-              ctx.filesChangedMeta.set(path, { source: 'snapshot', ...(unread ? { unread_overwrite: true } : {}) })
-            }
-          }
-          invalidateFileReadOnSnapshotChange(path, postEntry, preEntry, ctx)
-        }
-      }
-      for (const [path, preEntry] of pre.files) {
-        if (!post.files.has(path) && preEntry.gitStatus === 'untracked') {
-          applyFileChange(ctx.filesChanged, path, 'deleted', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
-          ctx.historyDirty = true
-          if (ctx.filesChangedMeta) {
-            if (ctx.filesChanged.has(path)) ctx.filesChangedMeta.set(path, { source: 'snapshot' })
-            else ctx.filesChangedMeta.delete(path)
-          }
-        }
-      }
-    }
-    return
-  }
+  const newOutsideLinks: string[] = []
 
   if (pre.complete) {
     for (const [path, postEntry] of post.files) {
+      if (skip(path)) continue
       const preEntry = pre.files.get(path)
+      // A new or retargeted link that leads outside write_root: informational (K2); a write through it is flagged.
+      if (postEntry.link && post.realRoot && !isWithinRoot(postEntry.link, post.realRoot) && preEntry?.link !== postEntry.link) {
+        newOutsideLinks.push(path + ' -> ' + postEntry.link)
+      }
+      // No unread_overwrite when the entry replaced was a link: no file content was overwritten (K2, R4B-6).
+      const isLink = preEntry ? preEntry.link !== undefined : ctx.deletedLinkPaths?.has(path) === true
       if (!preEntry) {
+        ctx.deletedLinkPaths?.delete(path)
         const prevChange = ctx.filesChanged.get(path)
         const wasTracked = wasKnownBeforeSnapshot(path, ctx)
         applyFileChange(ctx.filesChanged, path, 'created', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
@@ -934,13 +1623,13 @@ export function recordSnapshotDiff(
         if (ctx.filesChangedMeta && nowChange) {
           if (nowChange === 'modified' && prevChange === 'deleted') {
             const prevMeta = ctx.filesChangedMeta.get(path)
-            const unread = !isDerivedBuildArtifactPath(path) && (!wasTracked || Boolean(prevMeta?.unread_overwrite))
+            const unread = !isLink && !isDerivedBuildArtifactPath(path) && (!wasTracked || Boolean(prevMeta?.unread_overwrite))
             ctx.filesChangedMeta.set(path, { source: 'snapshot', ...(unread ? { unread_overwrite: true } : {}) })
           } else {
             ctx.filesChangedMeta.set(path, { source: 'snapshot' })
           }
         }
-      } else if (postEntry.mtimeMs !== preEntry.mtimeMs || postEntry.size !== preEntry.size) {
+      } else if (postEntry.mtimeMs !== preEntry.mtimeMs || postEntry.size !== preEntry.size || postEntry.link !== preEntry.link) {
         const wasTracked = wasKnownBeforeSnapshot(path, ctx)
         const prevMeta = ctx.filesChangedMeta?.get(path)
         applyFileChange(ctx.filesChanged, path, 'modified', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
@@ -950,7 +1639,7 @@ export function recordSnapshotDiff(
           if (nowChange === 'created') {
             ctx.filesChangedMeta.set(path, { source: prevMeta?.source ?? 'snapshot' })
           } else {
-            const unread = !isDerivedBuildArtifactPath(path) && (!wasTracked || Boolean(prevMeta?.unread_overwrite))
+            const unread = !isLink && !isDerivedBuildArtifactPath(path) && (!wasTracked || Boolean(prevMeta?.unread_overwrite))
             ctx.filesChangedMeta.set(path, { source: 'snapshot', ...(unread ? { unread_overwrite: true } : {}) })
           }
         }
@@ -959,8 +1648,9 @@ export function recordSnapshotDiff(
     }
   }
   if (pre.complete && post.complete) {
-    for (const path of pre.files.keys()) {
-      if (!post.files.has(path)) {
+    for (const [path, preEntry] of pre.files) {
+      if (!post.files.has(path) && !skip(path)) {
+        if (preEntry.link !== undefined) (ctx.deletedLinkPaths ??= new Set()).add(path)
         applyFileChange(ctx.filesChanged, path, 'deleted', ctx.filesCreated, ctx.filesRead, ctx.createdMtimes)
         ctx.historyDirty = true
         if (ctx.filesChangedMeta) {
@@ -969,6 +1659,12 @@ export function recordSnapshotDiff(
         }
       }
     }
+  }
+  if (newOutsideLinks.length > 0) {
+    ctx.snapshotWarnings ??= []
+    const w = newOutsideLinks.length + ' symbolic link(s) to outside write_root created or retargeted: ' + newOutsideLinks.slice(0, 3).join(', ')
+      + (newOutsideLinks.length > 3 ? ' and ' + (newOutsideLinks.length - 3) + ' more' : '') + '; a later write through them is flagged'
+    if (!ctx.snapshotWarnings.includes(w)) ctx.snapshotWarnings.push(w)
   }
 }
 
@@ -1020,11 +1716,17 @@ function recordRead(
   mtimeMs: number | undefined,
   ctx?: ToolRunContext,
 ): void {
-  setReadEntry(ctx?.filesRead, normPath, realTarget, { full, ...(mtimeMs !== undefined ? { mtimeMs } : {}) })
+  // N16: mark the history dirty only when this read changes the recorded state.
+  const fr = ctx?.filesRead
+  const readState = () => JSON.stringify([normPath, realTarget].map(p => p === undefined
+    ? null
+    : [fr instanceof Map ? fr.get(p) ?? null : fr?.has(p) ?? null, ctx?.everReadPaths?.has(p) ?? null]))
+  const before = readState()
+  setReadEntry(fr, normPath, realTarget, { full, ...(mtimeMs !== undefined ? { mtimeMs } : {}) })
   if (ctx) {
     ctx.everReadPaths?.add(normPath)
     if (realTarget !== undefined) ctx.everReadPaths?.add(realTarget)
-    ctx.historyDirty = true
+    if (readState() !== before) ctx.historyDirty = true
   }
 }
 
@@ -1422,10 +2124,10 @@ async function runHost(
       cwd,
     })
     if (!r.denied) {
-      const post = await takeWriteRootSnapshot(root, deps, ctx, !pre.isGitStatus)
+      const post = await takeWriteRootSnapshot(root, deps, ctx)
       recordSnapshotDiff(pre, post, ctx)
       const rawBashCmd = checkCommand ?? String(resolved.command ?? '')
-      if (commandMayWriteOutsideWriteRoot(rawBashCmd, cwd, root) && ctx) {
+      if (commandMayWriteOutsideWriteRoot(rawBashCmd, cwd, root, ctx) && ctx) {
         ctx.possibleOutsideWrite = true
         ctx.outsideWriteCommands ??= []
         ctx.outsideWriteCommands.push(rawBashCmd)
@@ -1529,18 +2231,18 @@ async function runDetailed(
       const pre = await takeWriteRootSnapshot(root, deps, ctx)
       try {
         const r = await deps.exec(cmd, { cwd, timeoutMs: seconds * 1000 })
-        const post = await takeWriteRootSnapshot(root, deps, ctx, !pre.isGitStatus)
+        const post = await takeWriteRootSnapshot(root, deps, ctx)
         recordSnapshotDiff(pre, post, ctx)
-        if (commandMayWriteOutsideWriteRoot(cmd, cwd, root) && ctx) {
+        if (commandMayWriteOutsideWriteRoot(cmd, cwd, root, ctx) && ctx) {
           ctx.possibleOutsideWrite = true
           ctx.outsideWriteCommands ??= []
           ctx.outsideWriteCommands.push(cmd)
         }
         return { text: 'exit code: ' + r.exitCode + '\nstdout:\n' + r.stdout + '\nstderr:\n' + r.stderr, executed: true, ok: r.exitCode === 0, toolName: name }
       } catch (e) {
-        const post = await takeWriteRootSnapshot(root, deps, ctx, !pre.isGitStatus)
+        const post = await takeWriteRootSnapshot(root, deps, ctx)
         recordSnapshotDiff(pre, post, ctx)
-        if (commandMayWriteOutsideWriteRoot(cmd, cwd, root) && ctx) {
+        if (commandMayWriteOutsideWriteRoot(cmd, cwd, root, ctx) && ctx) {
           ctx.possibleOutsideWrite = true
           ctx.outsideWriteCommands ??= []
           ctx.outsideWriteCommands.push(cmd)

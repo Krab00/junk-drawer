@@ -77,14 +77,18 @@ export async function runDoctor(
           } else if (explicit !== undefined && explicit > 0) {
             if (lowered !== undefined && lowered < explicit) {
               entry.context_tokens = lowered
-              entry.context_tokens_source = 'discovered'
+              entry.context_tokens_source = 'server_limit'
             } else {
               entry.context_tokens = explicit
               entry.context_tokens_source = 'configured'
             }
           } else {
             const disc = discovered ?? getDiscoveredContextTokens(ep.baseUrl, ep.model)
-            if (disc !== undefined) {
+            if (lowered !== undefined && (disc === undefined || lowered <= disc)) {
+              // N9: lowered from an HTTP 400 error text in this session
+              entry.context_tokens = lowered
+              entry.context_tokens_source = 'server_limit'
+            } else if (disc !== undefined) {
               entry.context_tokens = disc
               entry.context_tokens_source = 'discovered'
             } else {
@@ -161,6 +165,10 @@ export async function runDoctor(
           entry.reachable = false
           applyDoctorContextWindow(undefined)
           entry.error = scrub(message(err)).slice(0, SNIPPET_CHARS)
+        }
+        // F7: a requested model probe is skipped when GET /models failed; the note says so.
+        if (input.probe_model && !entry.model_probed) {
+          entry.reachable_note = 'reachable reflects GET /models only; the model probe (probe_model: true) was skipped because GET /models failed'
         }
       } else {
         const bin = ep.command || runner

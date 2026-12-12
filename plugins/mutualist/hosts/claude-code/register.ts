@@ -9,7 +9,6 @@ import type {
   ReasoningOffMode,
   RunnerKind,
   Settings,
-  SnapshotFileEntry,
 } from '../../core/contract'
 import { runDoctor } from '../../core/doctor'
 import {
@@ -254,110 +253,6 @@ function createExecArgv(
         return { exitCode: -1, stdout: '', stderr: msg2, spawnError: isSpawnErrMsg(msg2), ranUnsandboxed: true }
       }
     }
-  }
-}
-
-function unquotePorcelainPath(raw: string): string {
-  const s = raw.trim()
-  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
-    try {
-      return JSON.parse(s) as string
-    } catch {
-      return s.slice(1, -1)
-    }
-  }
-  return s
-}
-
-function mapPorcelainKind(xy: string): NonNullable<SnapshotFileEntry['gitStatus']> {
-  if (xy === '??') return 'untracked'
-  if (xy[0] === 'A' || xy[1] === 'A') return 'added'
-  if (xy[0] === 'D' || xy[1] === 'D') return 'deleted'
-  return 'modified'
-}
-
-function createGitStatusSnapshot($: EngineInterface): NonNullable<Deps['gitStatusSnapshot']> {
-  return async writeRoot => {
-    const normRoot = writeRoot.length > 1 ? writeRoot.replace(/\/+$/, '') : writeRoot
-    let gitRoot: string | undefined
-    let cur = normRoot
-    while (cur.length > 1) {
-      if (await $.fs.exists(cur + '/.git').catch(() => false)) {
-        gitRoot = cur
-        break
-      }
-      const slash = cur.lastIndexOf('/')
-      cur = slash <= 0 ? '/' : cur.slice(0, slash)
-    }
-    if (!gitRoot) return null
-
-    const pathspecArgs = gitRoot === normRoot
-      ? []
-      : ['--', normRoot.slice(gitRoot === '/' ? 1 : gitRoot.length + 1)]
-    let res
-    try {
-      res = await $.process.run(
-        ['git', '-C', gitRoot, 'status', '--porcelain', '-z', '-uall', ...pathspecArgs],
-        { cwd: normRoot, timeoutMs: 2000 },
-      )
-    } catch {
-      return null
-    }
-    if (res.exitCode !== 0 || res.isStdoutTruncated) return null
-    if (res.stdout === '') return {}
-
-    const out: Record<string, SnapshotFileEntry> = {}
-    const prefix = normRoot === '/' ? '/' : normRoot + '/'
-    const recordEntry = async (relPath: string, kind: NonNullable<SnapshotFileEntry['gitStatus']>) => {
-      const cleanRel = relPath.replace(/^\.?\//, '')
-      const absPath = gitRoot === '/' ? '/' + cleanRel : gitRoot + '/' + cleanRel
-      if (absPath !== normRoot && !absPath.startsWith(prefix)) return
-      if (kind === 'deleted') {
-        out[absPath] = { size: 0, mtimeMs: 0, gitStatus: 'deleted' }
-        return
-      }
-      try {
-        const st = await $.fs.stat(absPath)
-        if (st.kind === 'file') {
-          out[absPath] = { size: st.size, mtimeMs: st.mtimeMs, gitStatus: kind }
-        }
-      } catch {
-        // Ignore directory / vanished / unreadable entries cleanly.
-      }
-    }
-
-    if (res.stdout.includes('\0')) {
-      const parts = res.stdout.split('\0')
-      for (let i = 0; i < parts.length; i++) {
-        const rec = parts[i]!
-        if (rec.length < 4) continue
-        const xy = rec.slice(0, 2)
-        const p1 = rec.slice(3)
-        if (xy[0] === 'R' || xy[0] === 'C') {
-          const p2 = parts[++i]
-          if (xy[0] === 'R' && p2) await recordEntry(p2, 'deleted')
-          await recordEntry(p1, 'added')
-        } else {
-          await recordEntry(p1, mapPorcelainKind(xy))
-        }
-      }
-    } else {
-      for (const line of res.stdout.split(/\r?\n/)) {
-        if (line.length < 4) continue
-        const xy = line.slice(0, 2)
-        const rest = line.slice(3)
-        if ((xy[0] === 'R' || xy[0] === 'C') && rest.includes(' -> ')) {
-          const arrow = rest.indexOf(' -> ')
-          const oldP = unquotePorcelainPath(rest.slice(0, arrow))
-          const newP = unquotePorcelainPath(rest.slice(arrow + 4))
-          if (xy[0] === 'R') await recordEntry(oldP, 'deleted')
-          await recordEntry(newP, 'added')
-        } else {
-          await recordEntry(unquotePorcelainPath(rest), mapPorcelainKind(xy))
-        }
-      }
-    }
-    return out
   }
 }
 
@@ -809,7 +704,6 @@ export const register: Register = (on, options) => {
           throw new Error('portable bash -c fallback is disabled on Claude Code')
         },
         execArgv: createExecArgv($, config, sandboxState),
-        gitStatusSnapshot: createGitStatusSnapshot($),
         probeHostTools: tools => probeAvailableHostTools($, tools, effectiveCwd),
         execHostTool,
         callHostTool: async (name, input) => (await execHostTool(name, input)).text,

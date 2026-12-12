@@ -50,6 +50,15 @@ test('AC7: save then load round-trips one file per id', async () => {
   expect(await loadHistory(deps, 'b2')).toEqual({ history: { ...H, model: 'other-model' } })
 })
 
+test('N11 (A1-3): allow_questions must be a boolean when present', async () => {
+  const f = fakeDeps()
+  f.files.set('/data/conversations/aq1.json', JSON.stringify({ ...H, allow_questions: false }))
+  f.files.set('/data/conversations/aq2.json', JSON.stringify({ ...H, allow_questions: 'no' }))
+  const ok = await loadHistory(f.deps, 'aq1')
+  expect('history' in ok && ok.history.allow_questions).toBe(false)
+  expect('deny' in (await loadHistory(f.deps, 'aq2'))).toBe(true)
+})
+
 test('AC7: pending_tool_call_id survives a round-trip', async () => {
   const { deps } = spy()
   const h: History = { ...H, pending_tool_call_id: 'call1' }

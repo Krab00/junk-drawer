@@ -574,3 +574,48 @@ test('AC3 (G3 / R6-LIVE-1): 503 with non-transient error.code fails immediately 
     expect('message' in ok && ok.message.content).toBe('recovered ' + transientCode)
   }
 })
+
+test('G2 + N15 (A1-1 / A1-2): whitespace-only reasoning_content still strips a leading <think> block (JSON and SSE); prefilled_think_tag never cuts a reasoning-off reply', async () => {
+  // (e) JSON: reasoning_content "\n" counts as empty -> leading <think>x</think> goes to thinking
+  const f = fakeDeps()
+  f.replies.push(reply({ content: '<think>x</think>y', reasoning_content: '\n' }))
+  const rj = await requestCompletion(CFG, BODY, f.deps)
+  expect('message' in rj && rj.message).toEqual({ role: 'assistant', content: 'y', reasoning_content: 'x' })
+
+  // (e) SSE: same rule on the streaming path
+  const fs = fakeDeps()
+  fs.deps.fetchStream = (url, init) => {
+    fs.requests.push({ url, init })
+    const chunks = [
+      'data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"\\n"}}]}\n',
+      'data: {"choices":[{"index":0,"delta":{"content":"<think>x</think>y"},"finish_reason":"stop"}]}\n',
+      'data: [DONE]\n',
+    ]
+    return {
+      async *[Symbol.asyncIterator]() { for (const c of chunks) yield c },
+      result: Promise.resolve({ status: 200, ok: true, headers: {}, text: '' }),
+    }
+  }
+  const rs = await requestCompletion(CFG, BODY, fs.deps)
+  expect('message' in rs && rs.message).toEqual({ role: 'assistant', content: 'y', reasoning_content: 'x' })
+
+  // N15: prefilled_think_tag with reasoning off (enable_thinking:false or reasoning_effort "none") leaves the reply unchanged
+  const line = 'The closing tag </think> ends a reasoning block.'
+  const fp = fakeDeps()
+  fp.replies.push(reply({ content: line }), reply({ content: line }), reply({ content: 'a</think>b</think>c' }))
+  const off1 = await requestCompletion({ ...CFG, prefilledThinkTag: true }, { ...BODY, chat_template_kwargs: { enable_thinking: false } }, fp.deps)
+  expect('message' in off1 && off1.message).toEqual({ role: 'assistant', content: line })
+  const off2 = await requestCompletion({ ...CFG, prefilledThinkTag: true }, { ...BODY, reasoning_effort: 'none' }, fp.deps)
+  expect('message' in off2 && off2.message).toEqual({ role: 'assistant', content: line })
+  // reasoning on: the cut is at the FIRST </think> and the cut text goes to thinking
+  const on = await requestCompletion({ ...CFG, prefilledThinkTag: true }, { ...BODY, reasoning_effort: 'low', chat_template_kwargs: { enable_thinking: true } }, fp.deps)
+  expect('message' in on && on.message).toEqual({ role: 'assistant', content: 'b</think>c', reasoning_content: 'a' })
+})
+
+test('F5 (r8 A3): a network error before the first byte carries network: true, whatever its text', async () => {
+  const f = fakeDeps()
+  f.replies.push(new Error('fetch failed'), new Error('fetch failed'))
+  const r = await requestCompletion(CFG, BODY, f.deps)
+  expect(r).toMatchObject({ network: true })
+  expect('error' in r && r.error).toContain('fetch failed')
+})

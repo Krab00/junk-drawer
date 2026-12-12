@@ -30,6 +30,7 @@ export type CompletionResult =
       retryAfterS?: number
       httpStatus?: number
       midStream?: boolean
+      network?: boolean // F5: a network error before the first byte (never busy; always retryable)
       serverCode?: string
       serverMessage?: string
       modelUnavailable?: boolean
@@ -45,6 +46,8 @@ export const TRANSIENT_503_CODES = new Set([
   'capacity_exceeded',
   'too_many_requests',
   'try_again',
+  'service_unavailable',
+  'model_loading',
 ])
 
 export function parseErrorBody(body: string): { code?: string; message?: string } {
@@ -179,9 +182,10 @@ function parseJsonCompletion(
   const m = message as { content?: unknown; tool_calls?: unknown; reasoning_content?: unknown; reasoning?: unknown }
   const finishReason = typeof c0?.finish_reason === 'string' && c0.finish_reason !== '' ? c0.finish_reason : undefined
   const hasToolCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0
-  const rc = typeof m.reasoning_content === 'string' && m.reasoning_content !== ''
+  // G2: whitespace-only reasoning counts as empty (same rule as the loop's split check).
+  const rc = typeof m.reasoning_content === 'string' && m.reasoning_content.trim() !== ''
     ? m.reasoning_content
-    : typeof m.reasoning === 'string' && m.reasoning !== ''
+    : typeof m.reasoning === 'string' && m.reasoning.trim() !== ''
       ? m.reasoning
       : ''
   let visibleContent: string | null = null
@@ -373,7 +377,7 @@ async function streamAttempt(
   let msgContent: string | null = null
   let extractedThinking = ''
   if (hasContent) {
-    if (stripThinkTags && reasoningContent === '') {
+    if (stripThinkTags && reasoningContent.trim() === '') {
       const ext = extractThinkTags(content, { finishReason, prefilledThinkTag })
       extractedThinking = ext.thinking
       msgContent = toolCalls.length > 0 && ext.content.trim() === '' ? null : ext.content
@@ -383,7 +387,7 @@ async function streamAttempt(
   }
   const out: AssistantMessage = { role: 'assistant', content: msgContent }
   if (toolCalls.length > 0) out.tool_calls = toolCalls
-  const combinedRc = [reasoningContent, extractedThinking].filter(Boolean).join('\n')
+  const combinedRc = [reasoningContent, extractedThinking].filter(s => s.trim() !== '').join('\n')
   if (combinedRc !== '') out.reasoning_content = combinedRc
 
   const done: Extract<CompletionResult, { message: AssistantMessage }> = { message: out }
@@ -399,6 +403,12 @@ export function backoffMs(attempt: number, retryAfter: string | undefined): numb
   const s = retryAfter?.trim() ? Number(retryAfter) : NaN
   if (Number.isFinite(s) && s >= 0) return Math.min(s, MAX_RETRY_AFTER_S) * 1000
   return 1000 * 2 ** attempt
+}
+
+// True when the request body itself switches reasoning off (enable_thinking:false or reasoning_effort "none").
+// reasoning_off_mode "omit" leaves no trace in the body and "map_to_low" really reasons, so neither counts.
+export function requestHasReasoningOff(body: ChatRequest): boolean {
+  return body.chat_template_kwargs?.enable_thinking === false || body.reasoning_effort === 'none'
 }
 
 // POST <baseUrl>/chat/completions with streaming, retry (429/503/529, 1x pre-first-byte network retry), and 3s call-level sleep budget cap shared across endpoints.
@@ -419,7 +429,8 @@ export async function requestCompletion(
   const init: FetchInit = { method: 'POST', headers, body: JSON.stringify(payload), timeoutMs: REQUEST_TIMEOUT_MS }
   const budget = opts.budget ?? { remainingMs: MAX_INLINE_RETRY_AFTER_S * 1000 }
   const stripThinkTags = config.stripThinkTags !== false
-  const prefilledThinkTag = config.prefilledThinkTag === true
+  // N15: a request sent with reasoning off makes the template pre-fill nothing, so the prefilled cut would eat real text.
+  const prefilledThinkTag = config.prefilledThinkTag === true && !requestHasReasoningOff(body)
   let networkRetried = false
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
@@ -448,13 +459,14 @@ export async function requestCompletion(
           return {
             error: snippet('model request failed: ' + String(outcome.networkError)),
             retryAfterS: Math.max(1, Math.ceil(waitMs / 1000)),
+            network: true,
           }
         }
         budget.remainingMs -= waitMs
         await deps.sleep(waitMs)
         continue
       }
-      return { error: snippet('model request failed: ' + String(outcome.networkError)) }
+      return { error: snippet('model request failed: ' + String(outcome.networkError)), network: true }
     }
 
     const { status, headers: resHeaders, bodyText } = outcome.httpError
