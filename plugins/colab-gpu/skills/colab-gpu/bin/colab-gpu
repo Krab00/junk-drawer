@@ -14,6 +14,7 @@ import getpass
 import json
 import os
 import pathlib
+import random
 import re
 import secrets
 import shlex
@@ -24,8 +25,10 @@ import subprocess
 import sys
 sys.dont_write_bytecode = True
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -61,6 +64,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "drive_cache": False,
     "mutualist_endpoints_file": "",
     "colab_bin": "",
+    "notify_webhook": "",
+    "wait_interval_s": 60,
+    "wait_max_min": 30,
 }
 
 
@@ -185,12 +191,137 @@ def auto_gpu_candidates(recipe: Dict[str, Any]) -> List[str]:
 
 
 def classify_capacity_error(returncode: int, raw_err: str) -> Optional[str]:
-    low = (raw_err or "").lower()
-    if "503" in (raw_err or "") or "service unavailable" in low:
+    raw = raw_err or ""
+    low = raw.lower()
+    if "400" in raw or "bad request" in low or "invalid" in low or "401" in raw or "403" in raw or "unauthorized" in low:
+        return None
+    if "503" in raw or "service unavailable" in low:
         return "503"
     if returncode == 124 or "timed out" in low:
         return "timeout"
+    if "no free" in low or "out of capacity" in low or "busy" in low or "cannot connect to gpu backend" in low:
+        return "busy"
     return None
+
+
+def validate_webhook_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        raise ValueError("notify_webhook must start with http:// or https://")
+    return cleaned
+
+
+def clamp_wait_interval_cfg(val: Any) -> int:
+    try:
+        n = int(round(float(val)))
+    except (TypeError, ValueError):
+        raise ValueError("wait_interval_s must be a number (10-600)") from None
+    return max(10, min(n, 600))
+
+
+def clamp_wait_max_min(val: Any) -> int:
+    try:
+        n = int(round(float(val)))
+    except (TypeError, ValueError):
+        raise ValueError("wait_max_min must be a number (1-240)") from None
+    return max(1, min(n, 240))
+
+
+def send_notification(
+    title: str,
+    message: str,
+    cfg: Optional[Dict[str, Any]] = None,
+    meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Send desktop notification, terminal bell, and optional webhook POST.
+
+    Never includes api_key or hf_token in payloads; never raises on delivery errors.
+    """
+    bell_sent = False
+    try:
+        if sys.stderr.isatty():
+            sys.stderr.write("\a")
+            sys.stderr.flush()
+            bell_sent = True
+    except Exception:
+        pass
+
+    desktop_sent = False
+    try:
+        if sys.platform == "darwin":
+            osascript = shutil.which("osascript")
+            if osascript:
+                esc_t = title.replace("\\", "\\\\").replace('"', '\\"')
+                esc_m = message.replace("\\", "\\\\").replace('"', '\\"')
+                subprocess.run(
+                    [osascript, "-e", f'display notification "{esc_m}" with title "{esc_t}"'],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+                desktop_sent = True
+        elif sys.platform.startswith("linux"):
+            notify_send = shutil.which("notify-send")
+            if notify_send and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                subprocess.run(
+                    [notify_send, "--app-name=colab-gpu", title, message],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+                desktop_sent = True
+    except Exception:
+        pass
+
+    webhook_sent = False
+    webhook_error = ""
+    raw_url = str((cfg or {}).get("notify_webhook") or "").strip()
+    if raw_url.startswith("http://") or raw_url.startswith("https://"):
+        try:
+            parsed = urllib.parse.urlparse(raw_url)
+            host = (parsed.hostname or "").lower()
+            is_ntfy = host == "ntfy.sh" or host.endswith(".ntfy.sh")
+            if is_ntfy:
+                body_bytes = message.encode("utf-8")
+                req = urllib.request.Request(raw_url, data=body_bytes, method="POST")
+                req.add_header("Content-Type", "text/plain; charset=utf-8")
+                req.add_header("Title", title)
+                req.add_header("Tags", "rocket")
+            else:
+                full_text = f"{title}: {message}" if title else message
+                payload_obj: Dict[str, Any] = {
+                    "title": title,
+                    "message": message,
+                    "content": full_text,
+                    "text": full_text,
+                }
+                if isinstance(meta, dict):
+                    for k in ("session", "gpu", "model", "url"):
+                        v = meta.get(k)
+                        if v is not None and v != "":
+                            payload_obj[k] = v
+                body_bytes = json.dumps(payload_obj).encode("utf-8")
+                req = urllib.request.Request(raw_url, data=body_bytes, method="POST")
+                req.add_header("Content-Type", "application/json; charset=utf-8")
+                req.add_header("User-Agent", f"colab-gpu/{VERSION}")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                webhook_sent = 200 <= resp.status < 300
+        except Exception as e:
+            webhook_error = str(e)
+
+    return {
+        "bell": bell_sent,
+        "desktop": desktop_sent,
+        "webhook": webhook_sent,
+        "webhook_configured": bool(raw_url),
+        "webhook_error": webhook_error,
+    }
 
 
 def write_progress(
@@ -202,6 +333,8 @@ def write_progress(
     gpu: str = "",
     model: str = "",
     tunnel_pid: Optional[int] = None,
+    round_num: Optional[int] = None,
+    next_retry_at: Optional[str] = None,
 ) -> None:
     payload: Dict[str, Any] = {
         "active": True,
@@ -217,6 +350,10 @@ def write_progress(
     }
     if tunnel_pid:
         payload["tunnel_pid"] = int(tunnel_pid)
+    if round_num is not None:
+        payload["round"] = int(round_num)
+    if next_retry_at is not None:
+        payload["next_retry_at"] = next_retry_at
     try:
         atomic_write_json(progress_path(), payload, mode=0o600)
     except OSError:
@@ -330,6 +467,16 @@ def load_config() -> Dict[str, Any]:
         cfg.update(raw)
     if cfg.get("api_key_mode") not in ("fixed", "ephemeral"):
         cfg["api_key_mode"] = "fixed"
+    try:
+        cfg["wait_interval_s"] = clamp_wait_interval_cfg(cfg.get("wait_interval_s", 60))
+    except ValueError:
+        cfg["wait_interval_s"] = 60
+    try:
+        cfg["wait_max_min"] = clamp_wait_max_min(cfg.get("wait_max_min", 30))
+    except ValueError:
+        cfg["wait_max_min"] = 30
+    raw_wh = str(cfg.get("notify_webhook") or "").strip()
+    cfg["notify_webhook"] = raw_wh if (raw_wh.startswith("http://") or raw_wh.startswith("https://")) else ""
     if not cfg.get("api_key") and cfg["api_key_mode"] == "fixed":
         cfg["api_key"] = generate_api_key()
         try:
@@ -937,6 +1084,7 @@ def strip_keyring_warnings(text: str) -> str:
 
 
 _ACTIVE_CHILD_PGIDS: set[int] = set()
+_CANCEL_EVENT = threading.Event()
 
 
 class _DeployCancelled(BaseException):
@@ -1054,10 +1202,23 @@ def deploy_up(
     preset_name: Optional[str] = None,
     wait_ready: bool = True,
     timeout_s: int = 600,
+    wait_gpu: bool = False,
+    wait_interval_s: Optional[float] = None,
+    wait_max_min: Optional[float] = None,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     cfg = load_config()
     recipe = load_recipe(recipe_name)
+
+    if wait_interval_s is not None:
+        eff_wait_interval = max(0.1, min(float(wait_interval_s), 600.0))
+    else:
+        eff_wait_interval = float(clamp_wait_interval_cfg(cfg.get("wait_interval_s", 60)))
+
+    if wait_max_min is not None:
+        eff_wait_max_min = max(1.0, min(float(wait_max_min), 240.0))
+    else:
+        eff_wait_max_min = float(clamp_wait_max_min(cfg.get("wait_max_min", 30)))
 
     resolved_tpu = (tpu or "").strip() or None
     cfg_default_gpu = str(cfg.get("default_gpu") or "G4").strip().upper()
@@ -1138,6 +1299,10 @@ def deploy_up(
         }
         if is_auto_gpu:
             plan["candidate_gpus"] = candidates
+        if wait_gpu:
+            plan["wait_gpu"] = True
+            plan["wait_interval_s"] = eff_wait_interval
+            plan["wait_max_min"] = eff_wait_max_min
         return plan
 
     colab_bin = resolve_colab_bin(cfg)
@@ -1151,6 +1316,11 @@ def deploy_up(
     step_i = 1
     tunnel_pid: Optional[int] = None
     prev_sigterm = None
+    wait_round = 0
+    waited_any_round = False
+    notified_assigned = False
+    notified_ready = False
+    _CANCEL_EVENT.clear()
     try:
         def _on_cancel_signal(_signum: int, _frame: Any) -> None:
             raise _DeployCancelled()
@@ -1161,93 +1331,177 @@ def deploy_up(
             prev_sigterm = None
 
         # 1. Provision Colab runtime (supports AUTO failover across recipe's recommended_gpus,
-        # plus automatic retry without --high-mem for single-shape large GPUs H100/G4/A100).
+        # optional wait-until-free retry loop when wait_gpu=True, plus automatic retry
+        # without --high-mem for single-shape large GPUs H100/G4/A100).
         attempt_timeout = 35 if is_auto_gpu else 55
         total_cands = len(candidates)
-        failures: List[str] = []
-        prev_fail_msg = ""
+        wait_deadline = (time.monotonic() + eff_wait_max_min * 60.0) if wait_gpu else 0.0
         provisioned = False
 
-        for idx, cand_gpu in enumerate(candidates):
-            cand_accel = (resolved_tpu or cand_gpu or "cpu")
-            cand_session = sanitize_session_name(session_name or f"{recipe['name']}-{cand_accel.lower()}")
-            cand_high_mem = resolved_high_mem
+        while True:
+            if _CANCEL_EVENT.is_set():
+                raise _DeployCancelled()
+            wait_round += 1
+            failures: List[str] = []
+            saw_capacity_failure = False
+            prev_fail_msg = ""
 
-            if is_auto_gpu:
-                if idx == 0:
-                    stage_msg = f"Provisioning {cand_gpu} ({idx + 1}/{total_cands})…"
+            for idx, cand_gpu in enumerate(candidates):
+                if _CANCEL_EVENT.is_set():
+                    raise _DeployCancelled()
+                cand_accel = (resolved_tpu or cand_gpu or "cpu")
+                cand_session = sanitize_session_name(session_name or f"{recipe['name']}-{cand_accel.lower()}")
+                cand_high_mem = resolved_high_mem
+                round_suffix = f"round {wait_round}, " if (wait_gpu and wait_round > 1) else ""
+
+                if is_auto_gpu:
+                    if idx == 0:
+                        stage_msg = f"Provisioning {cand_gpu} ({round_suffix}{idx + 1}/{total_cands})…"
+                    else:
+                        stage_msg = f"{prev_fail_msg} → trying {cand_gpu} ({round_suffix}{idx + 1}/{total_cands})…"
                 else:
-                    stage_msg = f"{prev_fail_msg} → trying {cand_gpu} ({idx + 1}/{total_cands})…"
-            else:
-                stage_msg = f"Provisioning {cand_accel} VM on Google Colab…"
-            write_progress(step_i, total_steps, stage_msg, session=cand_session, gpu=str(cand_accel), model=resolved_model)
+                    stage_msg = (
+                        f"Provisioning {cand_accel} VM on Google Colab (round {wait_round})…"
+                        if (wait_gpu and wait_round > 1)
+                        else f"Provisioning {cand_accel} VM on Google Colab…"
+                    )
+                write_progress(
+                    step_i,
+                    total_steps,
+                    stage_msg,
+                    session=cand_session,
+                    gpu=str(cand_accel),
+                    model=resolved_model,
+                    round_num=(wait_round if wait_gpu else None),
+                )
 
-            new_argv = [colab_bin, "new", "-s", cand_session]
-            if resolved_tpu:
-                new_argv += ["--tpu", resolved_tpu]
-            elif cand_gpu:
-                new_argv += ["--gpu", cand_gpu]
-            if cand_high_mem:
-                new_argv.append("--high-mem")
+                new_argv = [colab_bin, "new", "-s", cand_session]
+                if resolved_tpu:
+                    new_argv += ["--tpu", resolved_tpu]
+                elif cand_gpu:
+                    new_argv += ["--gpu", cand_gpu]
+                if cand_high_mem:
+                    new_argv.append("--high-mem")
 
-            r_new = run_cmd(new_argv, check=False, timeout=attempt_timeout, env=colab_env(force_file_token=True))
-            raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout) if r_new.returncode != 0 else ""
+                r_new = run_cmd(new_argv, check=False, timeout=attempt_timeout, env=colab_env(force_file_token=True))
+                if _CANCEL_EVENT.is_set():
+                    raise _DeployCancelled()
+                raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout) if r_new.returncode != 0 else ""
 
-            if (
-                r_new.returncode != 0
-                and cand_high_mem
-                and cand_gpu in ("H100", "G4", "A100")
-                and classify_capacity_error(r_new.returncode, raw_err) is None
-                and "authorization code" not in raw_err.lower()
-                and "visit this url" not in raw_err.lower()
-                and "eof when reading a line" not in raw_err.lower()
-            ):
-                retry_argv = [a for a in new_argv if a != "--high-mem"]
-                r_retry = run_cmd(retry_argv, check=False, timeout=attempt_timeout, env=colab_env(force_file_token=True))
-                if r_retry.returncode == 0:
-                    r_new = r_retry
-                    cand_high_mem = False
-                    raw_err = ""
+                if (
+                    r_new.returncode != 0
+                    and cand_high_mem
+                    and cand_gpu in ("H100", "G4", "A100")
+                    and classify_capacity_error(r_new.returncode, raw_err) is None
+                    and "authorization code" not in raw_err.lower()
+                    and "visit this url" not in raw_err.lower()
+                    and "eof when reading a line" not in raw_err.lower()
+                ):
+                    retry_argv = [a for a in new_argv if a != "--high-mem"]
+                    r_retry = run_cmd(retry_argv, check=False, timeout=attempt_timeout, env=colab_env(force_file_token=True))
+                    if _CANCEL_EVENT.is_set():
+                        raise _DeployCancelled()
+                    if r_retry.returncode == 0:
+                        r_new = r_retry
+                        cand_high_mem = False
+                        raw_err = ""
+                    else:
+                        r_new = r_retry
+                        raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout)
+
+                if r_new.returncode == 0:
+                    if cand_gpu:
+                        clear_gpu_busy(cand_gpu)
+                    resolved_gpu = cand_gpu
+                    resolved_session = cand_session
+                    resolved_high_mem = cand_high_mem
+                    provisioned = True
+                    break
+
+                if "authorization code" in raw_err.lower() or "visit this url" in raw_err.lower() or "eof when reading a line" in raw_err.lower():
+                    raise RuntimeError("Not logged in to Google Colab yet — open [4:auth] and press [l] to login.")
+
+                cap_reason = classify_capacity_error(r_new.returncode, raw_err)
+                if cap_reason:
+                    saw_capacity_failure = True
+                    if cand_gpu:
+                        mark_gpu_busy(cand_gpu, reason=cap_reason)
+
+                if not is_auto_gpu:
+                    if cap_reason:
+                        if not wait_gpu:
+                            raise RuntimeError(
+                                f"Google Colab has no free {cand_accel} capacity right now ({cap_reason}). "
+                                "Try --gpu AUTO, --wait-gpu, or another GPU (e.g. H100, A100, or L4) and press [d]."
+                            )
+                        failures.append(f"{cand_accel}: {cap_reason}")
+                    else:
+                        raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {raw_err}")
                 else:
-                    r_new = r_retry
-                    raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout)
+                    if cap_reason:
+                        prev_fail_msg = f"{cand_gpu} busy ({cap_reason})"
+                        failures.append(f"{cand_gpu}: {cap_reason}")
+                    else:
+                        prev_fail_msg = f"{cand_gpu} failed"
+                        failures.append(f"{cand_gpu}: {raw_err or f'exit {r_new.returncode}'}")
 
-            if r_new.returncode == 0:
-                if cand_gpu:
-                    clear_gpu_busy(cand_gpu)
-                resolved_gpu = cand_gpu
-                resolved_session = cand_session
-                resolved_high_mem = cand_high_mem
-                provisioned = True
+            if provisioned:
                 break
 
-            if "authorization code" in raw_err.lower() or "visit this url" in raw_err.lower() or "eof when reading a line" in raw_err.lower():
-                raise RuntimeError("Not logged in to Google Colab yet — open [4:auth] and press [l] to login.")
+            if not wait_gpu:
+                raise RuntimeError(
+                    f"All AUTO GPUs failed ({', '.join(failures)}). "
+                    "Google Colab appears out of capacity right now — try again shortly or pick another GPU."
+                )
 
-            cap_reason = classify_capacity_error(r_new.returncode, raw_err)
-            if cap_reason and cand_gpu:
-                mark_gpu_busy(cand_gpu, reason=cap_reason)
+            if not saw_capacity_failure:
+                raise RuntimeError(
+                    f"GPU provisioning failed with non-capacity error ({', '.join(failures)})."
+                )
 
-            if not is_auto_gpu:
-                if cap_reason:
-                    raise RuntimeError(
-                        f"Google Colab has no free {cand_accel} capacity right now ({cap_reason}). "
-                        "Try --gpu AUTO or another GPU (e.g. H100, A100, or L4) and press [d]."
+            remaining_s = wait_deadline - time.monotonic()
+            if remaining_s <= 0:
+                raise RuntimeError(
+                    f"Timed out waiting for a free GPU after {eff_wait_max_min:g} min "
+                    f"(rounds={wait_round}, last={', '.join(failures)})."
+                )
+
+            jitter = random.uniform(0.0, 0.15 * eff_wait_interval) if eff_wait_interval >= 5.0 else 0.0
+            sleep_s = min(eff_wait_interval + jitter, remaining_s)
+            if sleep_s <= 0:
+                raise RuntimeError(
+                    f"Timed out waiting for a free GPU after {eff_wait_max_min:g} min "
+                    f"(rounds={wait_round}, last={', '.join(failures)})."
+                )
+
+            waited_any_round = True
+            sleep_end = time.monotonic() + sleep_s
+            next_retry_iso = datetime.fromtimestamp(time.time() + sleep_s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            busy_label = "All GPUs busy" if is_auto_gpu else f"{requested_gpu or resolved_tpu} busy"
+            last_progress_write = 0.0
+            while True:
+                if _CANCEL_EVENT.is_set():
+                    raise _DeployCancelled()
+                now_m = time.monotonic()
+                left_sleep = sleep_end - now_m
+                if left_sleep <= 0:
+                    break
+                total_rem = max(0.0, wait_deadline - now_m)
+                if now_m - last_progress_write >= 4.5 or last_progress_write == 0.0:
+                    rem_str = f"{max(1, int(round(total_rem / 60.0)))}m left" if total_rem >= 60.0 else f"{max(1, int(round(total_rem)))}s left"
+                    stage_wait = f"{busy_label} (round {wait_round}) — retrying in {max(1, int(round(left_sleep)))}s ({rem_str})…"
+                    write_progress(
+                        step_i,
+                        total_steps,
+                        stage_wait,
+                        session=resolved_session,
+                        gpu=str(requested_gpu or resolved_tpu or "AUTO"),
+                        model=resolved_model,
+                        round_num=wait_round,
+                        next_retry_at=next_retry_iso,
                     )
-                raise RuntimeError(f"`colab new` failed ({r_new.returncode}): {raw_err}")
-
-            if cap_reason:
-                prev_fail_msg = f"{cand_gpu} busy ({cap_reason})"
-                failures.append(f"{cand_gpu}: {cap_reason}")
-            else:
-                prev_fail_msg = f"{cand_gpu} failed"
-                failures.append(f"{cand_gpu}: {raw_err or f'exit {r_new.returncode}'}")
-
-        if not provisioned:
-            raise RuntimeError(
-                f"All AUTO GPUs failed ({', '.join(failures)}). "
-                "Google Colab appears out of capacity right now — try again shortly or pick another GPU."
-            )
+                    last_progress_write = now_m
+                time.sleep(min(0.5, left_sleep))
 
         remote_script = build_remote_script(
             recipe=recipe,
@@ -1295,10 +1549,26 @@ def deploy_up(
         # 5. Wait for healthcheck (if requested)
         ready = False
         last_probe = "starting (installing/loading model)"
+        safe_meta = {
+            "session": resolved_session,
+            "gpu": str(resolved_gpu or resolved_tpu or ""),
+            "model": resolved_served,
+            "url": base_url,
+        }
         if wait_ready:
+            if wait_gpu or waited_any_round:
+                send_notification(
+                    title=f"colab-gpu: {safe_meta['gpu']} assigned",
+                    message=f"Session {resolved_session} provisioned for {resolved_served} ({base_url}) — waiting for server ready",
+                    cfg=cfg,
+                    meta=safe_meta,
+                )
+                notified_assigned = True
             write_progress(total_steps, total_steps, f"Waiting for {resolved_model} to load & answer {health_path}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model, tunnel_pid=tunnel_pid)
             deadline = time.monotonic() + max(1, timeout_s)
             while time.monotonic() < deadline:
+                if _CANCEL_EVENT.is_set():
+                    raise _DeployCancelled()
                 if not child_alive(tunnel_pid):
                     tlog = logs_dir() / f"{resolved_session}-tunnel.log"
                     err_tail = ""
@@ -1311,6 +1581,13 @@ def deploy_up(
                 last_probe = msg
                 if ok:
                     ready = True
+                    send_notification(
+                        title=f"colab-gpu: {resolved_served} READY",
+                        message=f"Session {resolved_session} on {safe_meta['gpu']} is answering at {base_url}",
+                        cfg=cfg,
+                        meta=safe_meta,
+                    )
+                    notified_ready = True
                     break
                 time.sleep(2.0)
     except _DeployCancelled:
@@ -1365,9 +1642,18 @@ def deploy_up(
         "last_probe": last_probe,
         "started_at": now_iso(),
     }
+    if wait_gpu:
+        rec["waited_rounds"] = wait_round
     save_session_state(rec)
     synced = sync_mutualist(cfg)
     rec["mutualist_files"] = synced
+    if not notified_ready and not notified_assigned and (wait_gpu or bool(cfg.get("notify_webhook"))):
+        send_notification(
+            title=f"colab-gpu: {safe_meta['gpu']} deployed",
+            message=f"Session {resolved_session} deployed {resolved_served} at {base_url}",
+            cfg=cfg,
+            meta=safe_meta,
+        )
     return rec
 
 
@@ -1439,7 +1725,12 @@ def cancel_deploy() -> Dict[str, Any]:
     warnings: List[str] = []
 
     killed = False
-    if pid and pid != os.getpid():
+    if pid and pid == os.getpid():
+        _CANCEL_EVENT.set()
+        for cpgid in list(_ACTIVE_CHILD_PGIDS):
+            terminate_process_group(cpgid, wait_s=0.3)
+        killed = True
+    elif pid and pid != os.getpid():
         killed = terminate_process_group(pid, wait_s=0.5)
     if tunnel_pid and tunnel_pid != os.getpid():
         terminate_process_group(tunnel_pid, wait_s=0.3)
@@ -1876,6 +2167,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         custom_cmd=args.cmd or "",
         wait_ready=not args.no_wait,
         timeout_s=args.timeout,
+        wait_gpu=bool(getattr(args, "wait_gpu", False)),
+        wait_interval_s=getattr(args, "wait_interval", None),
+        wait_max_min=getattr(args, "wait_max_min", None),
         dry_run=args.dry_run,
     )
     if args.json:
@@ -1886,6 +2180,34 @@ def cmd_up(args: argparse.Namespace) -> int:
         print(rec["remote_script"])
     else:
         print_connection_summary(rec, reveal=True)
+    return 0
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    args.wait_gpu = True
+    return cmd_up(args)
+
+
+def cmd_notify_test(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    res = send_notification(
+        title="colab-gpu: test notification",
+        message="Test notification from colab-gpu (desktop / bell / webhook).",
+        cfg=cfg,
+    )
+    if args.json:
+        print(json.dumps({"ok": True, **res}, indent=2))
+    else:
+        parts = []
+        if res["desktop"]:
+            parts.append("desktop")
+        if res["bell"]:
+            parts.append("bell")
+        if res["webhook_configured"]:
+            parts.append("webhook:ok" if res["webhook"] else f"webhook:err({res['webhook_error']})")
+        else:
+            parts.append("webhook:unset")
+        print(f"Notification sent ({', '.join(parts)}).")
     return 0
 
 
@@ -2217,6 +2539,24 @@ def cmd_config(args: argparse.Namespace) -> int:
                 print("error: api_key_mode must be 'fixed' or 'ephemeral'", file=sys.stderr)
                 return 2
             cfg[k] = v
+        elif k == "notify_webhook":
+            try:
+                cfg[k] = validate_webhook_url(v)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+        elif k == "wait_interval_s":
+            try:
+                cfg[k] = clamp_wait_interval_cfg(v)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+        elif k == "wait_max_min":
+            try:
+                cfg[k] = clamp_wait_max_min(v)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
         else:
             cfg[k] = v
         save_config(cfg)
@@ -2652,27 +2992,41 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("logout", help="Sign out of Google Colab OAuth2")
     sp.set_defaults(func=cmd_logout)
 
+    def _add_deploy_flags(sp_up: argparse.ArgumentParser) -> None:
+        sp_up.add_argument("--recipe", "-r", default="qwen4-fp8")
+        sp_up.add_argument("--gpu", "-g", default=None, help="AUTO | G4 | H100 | A100 | L4 | T4")
+        sp_up.add_argument("--tpu", default=None, help="v5e1 | v6e1")
+        sp_up.add_argument("--model", "-m", default=None)
+        sp_up.add_argument("--served-name", default=None)
+        sp_up.add_argument("--session", "-s", default=None)
+        sp_up.add_argument("--port", "-p", type=int, default=None)
+        sp_up.add_argument("--remote-port", type=int, default=None)
+        sp_up.add_argument("--high-mem", action="store_true")
+        sp_up.add_argument("--no-high-mem", action="store_true")
+        sp_up.add_argument("--drive-cache", action="store_true")
+        sp_up.add_argument("--no-drive-cache", action="store_true")
+        sp_up.add_argument("--api-key", default=None)
+        sp_up.add_argument("--extra-arg", action="append", default=[])
+        sp_up.add_argument("--cmd", default="")
+        sp_up.add_argument("--timeout", type=int, default=600)
+        sp_up.add_argument("--no-wait", action="store_true")
+        sp_up.add_argument("--wait-gpu", action="store_true", help="Retry until a candidate GPU frees up (503/timeout/busy)")
+        sp_up.add_argument("--wait-interval", type=float, default=None, help="Seconds between GPU retry rounds")
+        sp_up.add_argument("--wait-max-min", type=float, default=None, help="Max minutes to wait for a free GPU (1-240)")
+        sp_up.add_argument("--dry-run", action="store_true")
+        sp_up.add_argument("--json", action="store_true")
+
     sp = sub.add_parser("up", help="Provision Colab GPU, deploy model, start SSH tunnel, and sync mutualist")
-    sp.add_argument("--recipe", "-r", default="qwen4-fp8")
-    sp.add_argument("--gpu", "-g", default=None, help="AUTO | G4 | H100 | A100 | L4 | T4")
-    sp.add_argument("--tpu", default=None, help="v5e1 | v6e1")
-    sp.add_argument("--model", "-m", default=None)
-    sp.add_argument("--served-name", default=None)
-    sp.add_argument("--session", "-s", default=None)
-    sp.add_argument("--port", "-p", type=int, default=None)
-    sp.add_argument("--remote-port", type=int, default=None)
-    sp.add_argument("--high-mem", action="store_true")
-    sp.add_argument("--no-high-mem", action="store_true")
-    sp.add_argument("--drive-cache", action="store_true")
-    sp.add_argument("--no-drive-cache", action="store_true")
-    sp.add_argument("--api-key", default=None)
-    sp.add_argument("--extra-arg", action="append", default=[])
-    sp.add_argument("--cmd", default="")
-    sp.add_argument("--timeout", type=int, default=600)
-    sp.add_argument("--no-wait", action="store_true")
-    sp.add_argument("--dry-run", action="store_true")
-    sp.add_argument("--json", action="store_true")
+    _add_deploy_flags(sp)
     sp.set_defaults(func=cmd_up)
+
+    sp = sub.add_parser("wait", help="Alias for `up --wait-gpu`: retry until a GPU frees up, then deploy & notify")
+    _add_deploy_flags(sp)
+    sp.set_defaults(func=cmd_wait)
+
+    sp = sub.add_parser("notify-test", help="Send a test notification (desktop / bell / configured webhook)")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_notify_test)
 
     sp = sub.add_parser("status", help="Show active deployments, tunnel health, and nvidia-smi")
     sp.add_argument("session", nargs="?", default=None)

@@ -17,6 +17,7 @@ export type PaneActs = {
   toggleEditFields(): void
   toggleHighMem(): void
   toggleDriveCache(): void
+  toggleWaitGpu(): void
   deploy(): void
   cancelDeploy(): void
   selectActive(idx: number): void
@@ -126,8 +127,8 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
 
   if (S.tab === 'deploy') {
     keys = inDeploy
-      ? ['1-4 tabs', 'c cancel deploy', '0/5-9 GPU', 'h high-mem', 'm drive', 'o edit', 'q close']
-      : ['1-4 tabs', 'a-i recipe', '0/5-9 GPU', 'd deploy', 'h high-mem', 'm drive', 'o edit', 'q close']
+      ? ['1-4 tabs', 'c cancel deploy', '0/5-9 GPU', 'w wait-gpu', 'h high-mem', 'm drive', 'o edit', 'q close']
+      : ['1-4 tabs', 'a-i recipe', '0/5-9 GPU', 'd deploy', 'w wait-gpu', 'h high-mem', 'm drive', 'o edit', 'q close']
     const modelW = Math.max(16, cols - 38)
     const autoOrder = recipeAutoGpus(S.recipes, S.draft.recipe).join('→')
     body = (
@@ -196,6 +197,9 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
 
         <Box flexDirection="row" columnGap={2} marginTop={1}>
           <Button key="cg-deploy" variant="primary" hotkey={S.showEditFields ? undefined : 'd'} label={`[d] Deploy ${S.draft.recipe} on ${S.draft.gpu}`} onPress={act.deploy} />
+          <Button key="cg-waitgpu" plain hotkey={S.showEditFields ? undefined : 'w'} label={`[w] wait-gpu:${S.draft.waitGpu ? 'ON' : 'off'}`} onPress={act.toggleWaitGpu} />
+        </Box>
+        <Box flexDirection="row" columnGap={2}>
           <Button key="cg-hm" plain hotkey={S.showEditFields ? undefined : 'h'} label={`[h] high-mem:${S.draft.highMem ? 'ON' : 'off'}`} onPress={act.toggleHighMem} />
           <Button key="cg-drv" plain hotkey={S.showEditFields ? undefined : 'm'} label={`[m] drive:${S.draft.driveCache ? 'ON' : 'off'}`} onPress={act.toggleDriveCache} />
           <Button key="cg-edit" plain hotkey={S.showEditFields ? undefined : 'o'} label={S.showEditFields ? 'done editing' : '[o] override model/port'} onPress={act.toggleEditFields} />
@@ -219,7 +223,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
         ) : (
           <Box marginTop={1}>
             <Text color={P.secondary} wrap="truncate-end">
-              {`Ready to deploy: ${S.draft.model} on ${S.draft.gpu === 'AUTO' ? `AUTO (${autoOrder})` : S.draft.gpu} -> http://127.0.0.1:${S.draft.port}/v1`}
+              {`Ready to deploy: ${S.draft.model} on ${S.draft.gpu === 'AUTO' ? `AUTO (${autoOrder})` : S.draft.gpu}${S.draft.waitGpu ? ' [wait-gpu]' : ''} -> http://127.0.0.1:${S.draft.port}/v1`}
             </Text>
           </Box>
         )}
@@ -365,7 +369,8 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
     const inOauth = Boolean(S.oauthUrl)
     keys = inOauth
       ? ['paste code + Enter', 'z cancel', 'q close']
-      : ['1-4 tabs', 'i install', 'l login', 'u CU balance', 'm key mode', 'n rotate key', 'g drive', 'o logout', 'q close']
+      : ['1-4 tabs', 'i install', 'l login', 'u CU balance', 'm key mode', 'n rotate key', 'g drive', 'b notify', 'o logout', 'q close']
+    const webhookState = S.config.notify_webhook ? 'webhook: configured' : 'webhook: unset'
     const authRows: { id: AuthActionId; label: string; hotkey: string }[] = [
       { id: 'install', label: '[i] Install / update google-colab-cli (isolated venv)', hotkey: 'i' },
       { id: 'login', label: '[l] Login to Google Colab (OAuth2 — generates link right here)', hotkey: 'l' },
@@ -373,6 +378,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
       { id: 'toggle-key-mode', label: `[m] Toggle API key mode (current: ${S.config.api_key_mode})`, hotkey: 'm' },
       { id: 'rotate-key', label: '[n] Rotate fixed API key', hotkey: 'n' },
       { id: 'toggle-drive', label: `[g] Toggle Google Drive HF cache (current: ${S.config.drive_cache ? 'ON' : 'off'})`, hotkey: 'g' },
+      { id: 'test-notify', label: `[b] Test notification (${webhookState})`, hotkey: 'b' },
       { id: 'logout', label: '[o] Logout of Google Colab', hotkey: 'o' },
     ]
     body = (

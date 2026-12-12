@@ -38,6 +38,7 @@ export const AUTH_ACTIONS = [
   'toggle-key-mode',
   'rotate-key',
   'toggle-drive',
+  'test-notify',
   'logout',
 ] as const
 export type AuthActionId = (typeof AUTH_ACTIONS)[number]
@@ -103,6 +104,9 @@ export type ConfigSnapshot = {
   hf_token: string
   drive_cache: boolean
   mutualist_endpoints_file: string
+  notify_webhook: string
+  wait_interval_s: number
+  wait_max_min: number
 }
 
 export type DeployDraft = {
@@ -112,6 +116,7 @@ export type DeployDraft = {
   port: string
   highMem: boolean
   driveCache: boolean
+  waitGpu: boolean
 }
 
 export type ProgressInfo = {
@@ -124,6 +129,8 @@ export type ProgressInfo = {
   session?: string
   gpu?: string
   model?: string
+  round?: number
+  next_retry_at?: string
   updated_at?: string
 }
 
@@ -228,6 +235,9 @@ export function initialState(): PaneState {
       hf_token: '',
       drive_cache: false,
       mutualist_endpoints_file: '',
+      notify_webhook: '',
+      wait_interval_s: 60,
+      wait_max_min: 30,
     },
     draft: {
       recipe: 'qwen4-fp8',
@@ -236,6 +246,7 @@ export function initialState(): PaneState {
       port: '8000',
       highMem: false,
       driveCache: false,
+      waitGpu: false,
     },
   }
 }
@@ -321,7 +332,7 @@ export function clampIndex(idx: number, len: number): number {
 
 export function buildDeployArgv(bin: string, draft: DeployDraft): string[] {
   const port = Number.parseInt(draft.port, 10)
-  return [
+  const argv = [
     bin,
     'up',
     '--recipe', draft.recipe,
@@ -330,7 +341,8 @@ export function buildDeployArgv(bin: string, draft: DeployDraft): string[] {
     '--port', String(Number.isFinite(port) && port > 0 ? port : 8000),
     draft.highMem ? '--high-mem' : '--no-high-mem',
     draft.driveCache ? '--drive-cache' : '--no-drive-cache',
-    '--no-wait',
-    '--json',
   ]
+  if (draft.waitGpu) argv.push('--wait-gpu')
+  argv.push('--no-wait', '--json')
+  return argv
 }

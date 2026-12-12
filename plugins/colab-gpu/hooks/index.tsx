@@ -201,27 +201,37 @@ async function togglePane($: $, initialTab?: Tab): Promise<void> {
 
 async function doDeploy($: $): Promise<void> {
   deployCancelled = false
+  const waitGpu = S.draft.waitGpu
   S.busy = true
   S.deploying = true
   S.deployStartedAt = Date.now()
   const firstCand = recipeAutoGpus(S.recipes, S.draft.recipe)[0] ?? 'G4'
-  const initStage = S.draft.gpu === 'AUTO'
-    ? `Provisioning ${firstCand} (AUTO failover)…`
-    : `Provisioning ${S.draft.gpu} VM on Google Colab…`
+  const initStage = waitGpu
+    ? `Provisioning ${S.draft.gpu === 'AUTO' ? firstCand : S.draft.gpu} (wait-gpu enabled)…`
+    : S.draft.gpu === 'AUTO'
+      ? `Provisioning ${firstCand} (AUTO failover)…`
+      : `Provisioning ${S.draft.gpu} VM on Google Colab…`
   S.progress = { active: true, step: 1, total: 4, stage: initStage }
-  S.note = `deploying ${S.draft.model} on ${S.draft.gpu}…`
+  S.note = waitGpu
+    ? `waiting for free GPU (${S.draft.gpu}) to deploy ${S.draft.model}…`
+    : `deploying ${S.draft.model} on ${S.draft.gpu}…`
   syncPoll($)
   void redraw($)
   try {
     const argv = ['python3', ...buildDeployArgv(cliScript($), S.draft)]
-    const r = await $.process.run(argv, { timeoutMs: 180_000 })
+    const timeoutMs = waitGpu ? 600_000 : 120_000
+    const r = await $.process.run(argv, { timeoutMs })
     if (deployCancelled) return
     if (r.exitCode !== 0) {
       S.note = `✗ ${cliError(r, 'deploy failed')}`
     } else {
       const d = safeJsonParse<{ session?: string; gpu?: string; url?: string }>(r.stdout)
       const gpuTag = d?.gpu ? ` on ${d.gpu}` : ''
-      S.note = `✓ VM & tunnel up (${d?.session ?? S.draft.recipe}${gpuTag}) — streaming model startup logs below…`
+      const sessName = d?.session ?? S.draft.recipe
+      S.note = `✓ VM & tunnel up (${sessName}${gpuTag}) — streaming model startup logs below…`
+      if (waitGpu) {
+        $.ui.toast(`colab-gpu: GPU assigned (${sessName}${gpuTag}) -> ${d?.url ?? `http://127.0.0.1:${S.draft.port}/v1`}`)
+      }
       S.tab = 'active'
     }
   } catch (err) {
@@ -444,6 +454,17 @@ async function doAuthAction($: $, action: AuthActionId, idx?: number): Promise<v
       const nextVal = !S.config.drive_cache
       const r = await runCli($, ['config', 'set', `drive_cache=${nextVal}`])
       S.note = r.exitCode === 0 ? `✓ drive_cache = ${nextVal ? 'ON' : 'off'}` : `✗ ${(r.stderr || r.stdout).trim()}`
+    } else if (action === 'test-notify') {
+      const r = await runCli($, ['notify-test', '--json'], 10_000)
+      const d = safeJsonParse<{ ok?: boolean; webhook?: boolean; webhook_configured?: boolean; webhook_error?: string }>(r.stdout)
+      if (r.exitCode === 0 && d?.ok) {
+        const wh = d.webhook_configured ? (d.webhook ? 'webhook ok' : `webhook error: ${d.webhook_error || 'failed'}`) : 'webhook unset'
+        S.note = `✓ test notification sent (${wh})`
+        $.ui.toast(`colab-gpu: test notification sent (${wh})`)
+      } else {
+        S.note = `✗ ${cliError(r, 'notification test failed')}`
+      }
+      return
     } else if (action === 'logout') {
       const r = await runCli($, ['logout'])
       S.oauthUrl = ''
@@ -541,6 +562,7 @@ export const register: Register = (on, _options) => {
       toggleEditFields: () => { S.showEditFields = !S.showEditFields; void redraw($) },
       toggleHighMem: () => { S.draft = { ...S.draft, highMem: !S.draft.highMem }; void redraw($) },
       toggleDriveCache: () => { S.draft = { ...S.draft, driveCache: !S.draft.driveCache }; void redraw($) },
+      toggleWaitGpu: () => { S.draft = { ...S.draft, waitGpu: !S.draft.waitGpu }; void redraw($) },
       deploy: () => void doDeploy($),
       cancelDeploy: () => void doCancelDeploy($),
       selectActive: idx => { S.selActive = clampIndex(idx, S.active.length); void redraw($) },

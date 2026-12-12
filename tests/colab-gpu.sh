@@ -32,6 +32,20 @@ case "${1:-}" in
       wait $!
       exit 0
     fi
+    if [ -n "${STUB_HTTP_400:-}" ]; then
+      echo "HTTP 400 Bad Request: invalid machine shape" >&2
+      exit 1
+    fi
+    if [ -n "${STUB_FAIL_COUNT_FILE:-}" ] && [ -n "${STUB_FAIL_LIMIT:-}" ]; then
+      cnt=0
+      if [ -f "$STUB_FAIL_COUNT_FILE" ]; then cnt=$(cat "$STUB_FAIL_COUNT_FILE"); fi
+      cnt=$((cnt + 1))
+      echo "$cnt" > "$STUB_FAIL_COUNT_FILE"
+      if [ "$cnt" -le "$STUB_FAIL_LIMIT" ]; then
+        echo "HTTP 503 Service Unavailable: capacity busy (attempt $cnt)" >&2
+        exit 1
+      fi
+    fi
     req_gpu=""
     prev=""
     for arg in "$@"; do
@@ -266,6 +280,103 @@ time.sleep(0.1)
 assert not mod.pid_alive(child_pid), f"orphaned child pid {child_pid} survived run_cmd timeout"
 PY
 
+# 10f. config validation for notify_webhook, wait_interval_s, wait_max_min + `wait` alias dry-run
+if run_cli config set notify_webhook=ftp://bad.example.com >/dev/null 2>&1; then
+    fail "config set notify_webhook should reject non-http(s) URL"
+fi
+run_cli config set wait_interval_s=5 >/dev/null
+[ "$(run_cli config get wait_interval_s)" = "10" ] || fail "wait_interval_s should clamp min to 10"
+run_cli config set wait_interval_s=9999 >/dev/null
+[ "$(run_cli config get wait_interval_s)" = "600" ] || fail "wait_interval_s should clamp max to 600"
+run_cli config set wait_interval_s=60 >/dev/null
+run_cli config set wait_max_min=999 >/dev/null
+[ "$(run_cli config get wait_max_min)" = "240" ] || fail "wait_max_min should clamp max to 240"
+run_cli config set wait_max_min=30 >/dev/null
+
+wait_dry=$(run_cli wait --recipe qwen4-fp8 --gpu G4 --dry-run --json)
+[ "$(jq -r '.wait_gpu' <<<"$wait_dry")" = "true" ] || fail "wait alias should set wait_gpu=true: $wait_dry"
+
+# 10g. --wait-gpu retries 503 twice, succeeds on 3rd attempt, fires local HTTP webhook with NO api_key/hf_token
+HOOK_OUT="$tmp/webhook.json"
+HOOK_PORT_FILE="$tmp/webhook.port"
+PYTHONDONTWRITEBYTECODE=1 python3 - "$HOOK_OUT" "$HOOK_PORT_FILE" <<'PY' &
+import http.server, json, pathlib, sys
+out_path, port_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or "0")
+        body = self.rfile.read(n).decode("utf-8", errors="replace")
+        out_path.write_text(body, encoding="utf-8")
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+port_path.write_text(str(srv.server_address[1]), encoding="utf-8")
+srv.handle_request()
+srv.server_close()
+PY
+HOOK_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if [ -s "$HOOK_PORT_FILE" ]; then break; fi
+    sleep 0.1
+done
+HOOK_PORT=$(cat "$HOOK_PORT_FILE")
+[ -n "$HOOK_PORT" ] || fail "local webhook stub did not start"
+
+SECRET_HF="hf_supersecret_do_not_leak_999"
+run_cli config set "hf_token=$SECRET_HF" >/dev/null
+run_cli config set "notify_webhook=http://127.0.0.1:$HOOK_PORT/hook" >/dev/null
+
+FAIL_CNT="$tmp/fail-count.txt"
+wait_up_json=$(STUB_FAIL_COUNT_FILE="$FAIL_CNT" STUB_FAIL_LIMIT=2 run_cli up --recipe qwen4-fp8 --gpu G4 --port 18096 --wait-gpu --wait-interval 1 --wait-max-min 1 --no-wait --json)
+wait "$HOOK_PID" 2>/dev/null || true
+
+[ "$(cat "$FAIL_CNT")" = "3" ] || fail "expected 3 colab new attempts, got $(cat "$FAIL_CNT")"
+[ "$(jq -r '.gpu' <<<"$wait_up_json")" = "G4" ] || fail "wait-gpu should succeed with G4: $wait_up_json"
+[ "$(jq -r '.waited_rounds' <<<"$wait_up_json")" = "3" ] || fail "expected waited_rounds=3: $wait_up_json"
+wait_api_key=$(jq -r '.api_key' <<<"$wait_up_json")
+[ -s "$HOOK_OUT" ] || fail "webhook payload was not received"
+jq -e '.session == "qwen4-fp8-g4" and .gpu == "G4"' "$HOOK_OUT" >/dev/null || fail "webhook payload missing expected metadata: $(cat "$HOOK_OUT")"
+if grep -q "$wait_api_key" "$HOOK_OUT"; then
+    fail "api_key leaked into webhook payload!"
+fi
+if grep -q "$SECRET_HF" "$HOOK_OUT"; then
+    fail "hf_token leaked into webhook payload!"
+fi
+run_cli down --all --json >/dev/null
+run_cli config set "notify_webhook=" >/dev/null
+run_cli config set "hf_token=" >/dev/null
+
+# 10h. non-capacity error (HTTP 400) does NOT retry even with --wait-gpu
+t400_start=$(date +%s)
+if bad_out=$(STUB_HTTP_400=1 run_cli up --recipe qwen4-fp8 --gpu G4 --port 18097 --wait-gpu --wait-interval 10 --wait-max-min 1 --no-wait --json 2>&1); then
+    fail "expected HTTP 400 to fail immediately under --wait-gpu: $bad_out"
+fi
+t400_end=$(date +%s)
+[ $((t400_end - t400_start)) -lt 5 ] || fail "HTTP 400 should fail immediately without sleeping"
+
+# 10i. --wait-gpu cancellation mid-wait via `colab-gpu cancel --json` exits cleanly within ~2s and clears progress.json
+WAIT_CANCEL_OUT="$tmp/wait-cancel.out"
+STUB_BUSY_GPUS="G4" run_cli up --recipe qwen4-fp8 --gpu G4 --port 18098 --wait-gpu --wait-interval 10 --wait-max-min 2 --no-wait --json > "$WAIT_CANCEL_OUT" 2>&1 &
+WAIT_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if [ -f "$STATE/progress.json" ] && grep -q '"round"' "$STATE/progress.json" && grep -q '"next_retry_at"' "$STATE/progress.json"; then
+        break
+    fi
+    sleep 0.1
+done
+[ -f "$STATE/progress.json" ] || fail "progress.json missing during wait-gpu sleep"
+jq -e '.round == 1 and (.next_retry_at | length > 0) and (.stage | contains("retrying in"))' "$STATE/progress.json" >/dev/null || fail "progress.json missing wait metadata: $(cat "$STATE/progress.json")"
+
+t_cancel_start=$(date +%s)
+cancel_wait=$(run_cli cancel --json)
+wait "$WAIT_PID" 2>/dev/null || true
+t_cancel_end=$(date +%s)
+[ "$(jq -r '.cancelled' <<<"$cancel_wait")" = "true" ] || fail "cancel mid-wait should return cancelled=true: $cancel_wait"
+[ ! -e "$STATE/progress.json" ] || fail "progress.json should be cleared after cancel mid-wait"
+[ $((t_cancel_end - t_cancel_start)) -le 3 ] || fail "cancel mid-wait took too long ($((t_cancel_end - t_cancel_start))s)"
+
 # 11. offline web panel: SSH hint, GET /api/state, and CSRF rejection on POST without token
 WEB_OUT="$tmp/web.out"
 SSH_CONNECTION="1.2.3.4 1234 5.6.7.8 22" \
@@ -291,6 +402,11 @@ state_resp=$(curl -fsS "$WEB_BASE/api/state")
 jq -e 'has("gpu_busy")' <<<"$state_resp" >/dev/null || fail "web /api/state missing gpu_busy"
 html_resp=$(curl -fsS "$WEB_BASE/")
 grep -q "AUTO — first free (recommended order)" <<<"$html_resp" || fail "web HTML missing AUTO option"
+grep -q "d-waitgpu" <<<"$html_resp" || fail "web HTML missing Wait until GPU free checkbox"
+grep -q "c-webhook" <<<"$html_resp" || fail "web HTML missing Notification Webhook URL field"
+grep -q "c-wait-interval" <<<"$html_resp" || fail "web HTML missing Wait interval field"
+grep -q "c-wait-max" <<<"$html_resp" || fail "web HTML missing Max wait field"
+grep -q "btn-cancel-deploy" <<<"$html_resp" || fail "web HTML missing Cancel Deploy button"
 
 # POST without CSRF token must return 403
 http_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$WEB_BASE/api/rotate-key")

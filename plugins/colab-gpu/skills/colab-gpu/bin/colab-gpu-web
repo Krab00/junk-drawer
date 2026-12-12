@@ -107,6 +107,12 @@ HTML_TEMPLATE = """<!doctype html>
   </nav>
 </header>
 <main>
+  <div id="progress-banner" class="card hidden" style="border-color:var(--warn);">
+    <div class="row" style="justify-content:space-between;margin-top:0;">
+      <div id="progress-text" style="color:var(--warn);font-weight:700;"></div>
+      <button class="danger" id="btn-cancel-deploy">Cancel Deploy</button>
+    </div>
+  </div>
   <section id="tab-deploy" class="hidden">
     <div class="card">
       <h2>Deploy Model to Google Colab GPU</h2>
@@ -133,6 +139,7 @@ HTML_TEMPLATE = """<!doctype html>
       <div class="row">
         <label style="flex-direction:row;align-items:center;gap:6px;"><input id="d-highmem" type="checkbox" checked /> High-RAM</label>
         <label style="flex-direction:row;align-items:center;gap:6px;"><input id="d-drive" type="checkbox" /> Google Drive HF cache</label>
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input id="d-waitgpu" type="checkbox" /> Wait until GPU free (auto-retry)</label>
         <label style="flex-direction:row;align-items:center;gap:6px;"><input id="d-nowait" type="checkbox" checked /> Return immediately (background load)</label>
       </div>
       <div class="row">
@@ -215,10 +222,20 @@ HTML_TEMPLATE = """<!doctype html>
         <label>HF_TOKEN (leave blank to keep current)
           <input id="c-hf" type="password" placeholder="hf_..." />
         </label>
+        <label>Notification Webhook URL (optional: ntfy.sh / Discord / Slack / JSON)
+          <input id="c-webhook" type="text" placeholder="https://ntfy.sh/my-colab-gpu" />
+        </label>
+        <label>Wait interval (s) [10–600]
+          <input id="c-wait-interval" type="number" min="10" max="600" value="60" />
+        </label>
+        <label>Max wait (min) [1–240]
+          <input id="c-wait-max" type="number" min="1" max="240" value="30" />
+        </label>
       </div>
       <div class="row">
         <button class="primary" id="btn-save-cfg">Save Config</button>
         <button id="btn-rotate-key">Rotate Fixed API Key</button>
+        <button id="btn-test-notify">Test Notification</button>
       </div>
     </div>
   </section>
@@ -228,6 +245,7 @@ HTML_TEMPLATE = """<!doctype html>
 const CSRF = "__CSRF_TOKEN__";
 const INITIAL_TAB = "__INITIAL_TAB__";
 let STATE = null;
+let DEPLOYING = false;
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -356,6 +374,22 @@ function renderHistory() {
       <td><button onclick="replayId(${h.id})">Replay</button> <button onclick="savePresetFrom(${h.id})">Save Preset</button></td></tr>`).join("") + `</tbody></table>`;
 }
 
+function renderProgress() {
+  const banner = document.getElementById("progress-banner");
+  const textEl = document.getElementById("progress-text");
+  const pr = STATE && STATE.progress && STATE.progress.active ? STATE.progress : null;
+  if (!pr && !DEPLOYING) {
+    banner.classList.add("hidden");
+    return;
+  }
+  banner.classList.remove("hidden");
+  if (pr) {
+    textEl.textContent = `[${pr.step || 1}/${pr.total || 4}] ${pr.stage || "Deploying…"}`;
+  } else {
+    textEl.textContent = "Deploying… (waiting for Colab GPU)";
+  }
+}
+
 function renderAuth() {
   document.getElementById("doctor-list").innerHTML = `<table><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>` +
     STATE.doctor.checks.map(c => `<tr><td>${esc(c.name)}</td><td><span class="badge ${esc(c.status)}">${esc(c.status)}</span></td><td>${esc(c.detail)}</td></tr>`).join("") + `</tbody></table>`;
@@ -363,6 +397,9 @@ function renderAuth() {
   document.getElementById("c-keymode").value = STATE.config.api_key_mode || "fixed";
   document.getElementById("c-port").value = STATE.config.default_port || 8000;
   document.getElementById("c-mutualist").value = STATE.config.mutualist_endpoints_file || "";
+  document.getElementById("c-webhook").value = STATE.config.notify_webhook || "";
+  document.getElementById("c-wait-interval").value = STATE.config.wait_interval_s ?? 60;
+  document.getElementById("c-wait-max").value = STATE.config.wait_max_min ?? 30;
 }
 
 async function refresh(initSelects = false) {
@@ -372,6 +409,7 @@ async function refresh(initSelects = false) {
     syncGpuSelectLabels();
     renderGpuTable();
   }
+  renderProgress();
   renderActive();
   renderHistory();
   renderAuth();
@@ -417,18 +455,36 @@ function gatherDeploy(dryRun) {
     session: document.getElementById("d-session").value.trim() || null,
     high_mem: document.getElementById("d-highmem").checked,
     drive_cache: document.getElementById("d-drive").checked,
+    wait_gpu: document.getElementById("d-waitgpu").checked,
     no_wait: document.getElementById("d-nowait").checked,
     extra_args: extraRaw ? extraRaw.split(/\\s+/) : [],
     dry_run: dryRun,
   };
 }
 document.getElementById("btn-deploy").onclick = async () => {
+  DEPLOYING = true;
+  renderProgress();
   try {
     const res = await api("/api/up", gatherDeploy(false));
     toast("Started " + res.session + " -> " + res.url);
     setTab("active");
     await refresh();
-  } catch (e) { toast("Deploy failed: " + e.message); }
+  } catch (e) {
+    toast("Deploy failed: " + e.message);
+  } finally {
+    DEPLOYING = false;
+    renderProgress();
+  }
+};
+document.getElementById("btn-cancel-deploy").onclick = async () => {
+  try {
+    await api("/api/cancel", {});
+    DEPLOYING = false;
+    if (STATE) STATE.progress = null;
+    renderProgress();
+    toast("Cancelled deploy");
+    await refresh();
+  } catch (e) { toast("Cancel failed: " + e.message); }
 };
 document.getElementById("btn-dryrun").onclick = async () => {
   try {
@@ -496,6 +552,9 @@ document.getElementById("btn-save-cfg").onclick = async () => {
       default_port: parseInt(document.getElementById("c-port").value, 10) || 8000,
       mutualist_endpoints_file: document.getElementById("c-mutualist").value.trim(),
       hf_token: document.getElementById("c-hf").value.trim() || undefined,
+      notify_webhook: document.getElementById("c-webhook").value.trim(),
+      wait_interval_s: parseInt(document.getElementById("c-wait-interval").value, 10) || 60,
+      wait_max_min: parseInt(document.getElementById("c-wait-max").value, 10) || 30,
     });
     document.getElementById("c-hf").value = "";
     toast("Configuration saved (chmod 600)");
@@ -506,6 +565,13 @@ document.getElementById("btn-rotate-key").onclick = async () => {
   try { const r = await api("/api/rotate-key", {}); toast("Key rotated: " + r.masked); await refresh(); }
   catch (e) { toast("Error: " + e.message); }
 };
+document.getElementById("btn-test-notify").onclick = async () => {
+  try {
+    const r = await api("/api/notify-test", {});
+    const wh = r.webhook_configured ? (r.webhook ? "webhook ok" : "webhook error: " + (r.webhook_error || "failed")) : "webhook unset";
+    toast("Test notification sent (" + wh + ")");
+  } catch (e) { toast("Test notification failed: " + e.message); }
+};
 
 const startTab = (location.hash || "").replace("#", "") || INITIAL_TAB;
 setTab(["deploy","active","history","auth"].includes(startTab) ? startTab : "deploy");
@@ -513,7 +579,7 @@ refresh(true).catch(e => toast("Load error: " + e.message));
 setInterval(async () => {
   if (!STATE) return;
   const starting = (STATE.active || []).some(a => !a.http_ready);
-  if (!starting && !STATE.progress) return;
+  if (!starting && !STATE.progress && !DEPLOYING) return;
   try {
     const p = await api("/api/progress");
     STATE.progress = p.progress;
@@ -524,6 +590,7 @@ setInterval(async () => {
       syncGpuSelectLabels();
       renderGpuTable();
     }
+    renderProgress();
     renderActive();
   } catch (_e) {}
 }, 3000);
@@ -604,6 +671,7 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                     "recipes": CLI.list_recipes(),
                     "gpus": CLI.GPUS,
                     "gpu_busy": CLI.read_gpu_busy(),
+                    "progress": CLI.read_progress(),
                     "active": CLI.collect_status(local_only=True)["active"],
                     "history": list(reversed(CLI.read_history()[-30:])),
                     "presets": CLI.load_presets(),
@@ -652,12 +720,17 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                         drive_cache=body.get("drive_cache"),
                         extra_args=body.get("extra_args") or [],
                         wait_ready=not bool(body.get("no_wait", True)),
+                        wait_gpu=bool(body.get("wait_gpu", False)),
                         dry_run=bool(body.get("dry_run", False)),
                     )
                     safe = dict(res)
                     if "api_key" in safe:
                         safe["api_key"] = CLI.mask_secret(str(safe["api_key"]))
                     self._send_json(200, safe)
+                    return
+                if path == "/api/cancel":
+                    res = CLI.cancel_deploy()
+                    self._send_json(200, res)
                     return
                 if path == "/api/down":
                     res = CLI.deploy_down(session_name=body.get("session"), stop_all=bool(body.get("all", False)))
@@ -748,9 +821,24 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                         cfg["mutualist_endpoints_file"] = str(body["mutualist_endpoints_file"] or "").strip()
                     if body.get("hf_token"):
                         cfg["hf_token"] = str(body["hf_token"]).strip()
+                    if "notify_webhook" in body:
+                        cfg["notify_webhook"] = CLI.validate_webhook_url(str(body.get("notify_webhook") or ""))
+                    if "wait_interval_s" in body and body.get("wait_interval_s") is not None:
+                        cfg["wait_interval_s"] = CLI.clamp_wait_interval_cfg(body["wait_interval_s"])
+                    if "wait_max_min" in body and body.get("wait_max_min") is not None:
+                        cfg["wait_max_min"] = CLI.clamp_wait_max_min(body["wait_max_min"])
                     CLI.save_config(cfg)
                     CLI.sync_mutualist(cfg)
                     self._send_json(200, {"ok": True})
+                    return
+                if path == "/api/notify-test":
+                    cfg = CLI.load_config()
+                    res = CLI.send_notification(
+                        title="colab-gpu: test notification",
+                        message="Test notification from colab-gpu web panel.",
+                        cfg=cfg,
+                    )
+                    self._send_json(200, {"ok": True, **res})
                     return
                 if path == "/api/install":
                     r = CLI.run_cmd(["bash", str(CLI.INSTALL_SCRIPT)], check=False)

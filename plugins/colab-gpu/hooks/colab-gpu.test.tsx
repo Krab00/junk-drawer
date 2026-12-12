@@ -62,6 +62,9 @@ test('state helpers: recipe selection, AUTO failover preservation, argv builder,
     '--no-high-mem', '--no-drive-cache', '--no-wait', '--json',
   ])
 
+  const waitArgv = buildDeployArgv('/p/bin/colab-gpu', { ...s.draft, waitGpu: true })
+  expect(waitArgv).toContain('--wait-gpu')
+
   expect(maskSecret('')).toBe('(unset)')
   expect(maskSecret('sk-colab-1234567890abcdef')).toBe('sk-colab-...cdef')
   expect(progressBar(2, 4, 8)).toBe('████░░░░')
@@ -74,7 +77,9 @@ test('state helpers: recipe selection, AUTO failover preservation, argv builder,
 function stubCli(on: On, opts?: { holdUp?: boolean }) {
   mock.store(on)
   const calls: string[][] = []
+  const timeouts: number[] = []
   const opened: string[] = []
+  const toasts: string[] = []
   let deployed = false
   let releaseUp: ((v: { value: { exitCode: number; stdout: string; stderr: string; isStdoutTruncated: boolean; isStderrTruncated: boolean } }) => void) | null = null
   const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
@@ -92,10 +97,16 @@ function stubCli(on: On, opts?: { holdUp?: boolean }) {
     return { value: undefined }
   })
   on('ui.panes', () => ({ value: opened.map(id => ({ id, title: id })) }))
+  on('ui.toast', (_$, ev) => {
+    toasts.push(String((ev as { text?: string }).text ?? ''))
+    return { value: undefined }
+  })
+  on('clock.every', () => ({ value: { cancel() {} } }))
 
   on('process.run', (_$, ev) => {
     const argv = ev.argv as string[]
     calls.push(argv)
+    timeouts.push(Number((ev as { init?: { timeoutMs?: number } }).init?.timeoutMs ?? 0))
     // argv is ['python3', '<plugin_root>/skills/colab-gpu/bin/colab-gpu', sub, ...]
     const sub = argv[0] === 'python3' ? argv[2] : argv[1]
     const activeNow = deployed ? [{
@@ -116,7 +127,7 @@ function stubCli(on: On, opts?: { holdUp?: boolean }) {
         presets: {},
         doctor: { ok: true, checks: [{ name: 'google-colab-cli', status: 'PASS', detail: '0.8.1' }] },
         recipes: FALLBACK_RECIPES,
-        config: { default_gpu: 'G4', default_recipe: 'qwen4-fp8', default_port: 8000, api_key_mode: 'fixed', api_key: 'sk-colab-...beef', hf_token: '(unset)', drive_cache: false, mutualist_endpoints_file: '' },
+        config: { default_gpu: 'G4', default_recipe: 'qwen4-fp8', default_port: 8000, api_key_mode: 'fixed', api_key: 'sk-colab-...beef', hf_token: '(unset)', drive_cache: false, mutualist_endpoints_file: '', notify_webhook: 'https://ntfy.sh/test-topic', wait_interval_s: 60, wait_max_min: 30 },
         mutualist_path: '/tmp/mutualist-endpoints.json',
         gpu_busy: { G4: { ts: '2026-12-11T23:45:00Z', epoch: Math.floor(Date.now() / 1000), reason: '503' } },
       }))
@@ -187,10 +198,13 @@ function stubCli(on: On, opts?: { holdUp?: boolean }) {
     if (sub === 'usage') {
       return ok(JSON.stringify({ ok: true, stdout: 'Balance: 2000.00 CU', stderr: '' }))
     }
+    if (sub === 'notify-test') {
+      return ok(JSON.stringify({ ok: true, bell: false, desktop: false, webhook: true, webhook_configured: true, webhook_error: '' }))
+    }
     return ok('')
   })
 
-  return { calls, opened }
+  return { calls, timeouts, opened, toasts }
 }
 
 test('pane lifecycle: /colab-gpu opens pane, deploys Qwen4 on G4, reveals key, stops cleanly', async ($, on) => {
@@ -308,4 +322,46 @@ test('cancelDeploy: pressing [c] Cancel deploy during deploying calls cancel --j
   txt = await allText(ui)
   expect(txt).toContain('cancelled deploy')
   expect(txt).not.toContain('[c] Cancel deploy')
+})
+
+test('wait-gpu toggle: [w] adds --wait-gpu, extends timeout, deploys, triggers toast, and [b] tests notifications', async ($, on) => {
+  const rec = stubCli(on)
+  await startSession($)
+
+  await runCmd($, 'colab-gpu')
+  const ui = await mountPane($)
+  await new Promise(r => setTimeout(r, 20))
+
+  let txt = await allText(ui)
+  expect(txt).toContain('[w] wait-gpu:off')
+
+  // Toggle wait-gpu ON via cg-waitgpu
+  await ui.press({ key: 'cg-waitgpu' })
+  await new Promise(r => setTimeout(r, 10))
+  txt = await allText(ui)
+  expect(txt).toContain('[w] wait-gpu:ON')
+
+  // Deploy with wait-gpu enabled -> passes --wait-gpu, extends timeout, triggers $.ui.toast
+  await ui.press({ key: 'cg-deploy' })
+  await new Promise(r => setTimeout(r, 25))
+  const upIdx = rec.calls.findIndex(argv => argv.includes('up'))
+  expect(upIdx).toBeGreaterThanOrEqual(0)
+  expect(rec.calls[upIdx]).toContain('--wait-gpu')
+  expect(rec.timeouts[upIdx]!).toBeGreaterThanOrEqual(600_000)
+  expect(rec.toasts.some(t => t.includes('GPU assigned'))).toBe(true)
+
+  // Toggle wait-gpu back OFF so module-level state is clean
+  await ui.press({ key: 'tab-deploy' })
+  await new Promise(r => setTimeout(r, 10))
+  await ui.press({ key: 'cg-waitgpu' })
+
+  // Switch to Auth tab -> verify webhook status & [b] Test notification
+  await ui.press({ key: 'tab-auth' })
+  await new Promise(r => setTimeout(r, 20))
+  txt = await allText(ui)
+  expect(txt).toContain('[b] Test notification (webhook: configured)')
+  await ui.press({ key: 'auth-test-notify' })
+  await new Promise(r => setTimeout(r, 20))
+  expect(rec.calls.some(argv => argv.includes('notify-test'))).toBe(true)
+  expect(rec.toasts.some(t => t.includes('test notification sent'))).toBe(true)
 })
