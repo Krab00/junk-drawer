@@ -66,6 +66,18 @@ SCHEMA: List[Dict[str, Any]] = [
         "description": "Context size in thousands of tokens (300 = 300k tokens for 1M window) that triggers automatic handoff; 100 or less is read as legacy window percent.",
     },
     {
+        "key": "factory_model",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "factory_model",
+        "type": "string",
+        "default": "gpt-6.3-astra",
+        "nonempty": True,
+        "main": False,
+        "title": "Codex backlog factory model",
+        "description": "Model identifier for Codex backlog workers and their checkpoint summaries.",
+    },
+    {
         "key": "handoff_checkEvery",
         "group": "handoff",
         "tab": "handoff",
@@ -722,6 +734,8 @@ def coerce_value(entry: Dict[str, Any], raw: Any) -> Tuple[Optional[Any], Option
         if isinstance(raw, (dict, list, bool)) or raw is None:
             return None, f"invalid string for {key}: {raw!r}"
         s = str(raw).strip()
+        if entry.get("nonempty") and not s:
+            return None, f"{key} requires a non-empty value"
         opts = entry.get("options")
         if opts is not None:
             low = s.lower()

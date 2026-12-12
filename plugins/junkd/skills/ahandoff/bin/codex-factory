@@ -297,7 +297,7 @@ def main():
                 b"and verification evidence, fix rounds, PR progress, pending approval/questions, "
                 b"prior decisions, and exact next steps. Do not start workers or change files.")
             instructions.seek(0)
-            monitor = launch(["codex", "exec", "--model", "gpt-6.2-astra", "resume", thread,
+            monitor = launch(["codex", "exec", "--model", factory_model, "resume", thread,
                               "--json", "-"], instructions, output, errors, summary_exit,
                              checkpointing=True)
             try:
@@ -499,6 +499,7 @@ def main():
         if backlog:
             config = json.loads(subprocess.check_output(
                 [skills / "junkd/bin/junkd-cfg", "--data-dir", data, "list", "--json"], text=True))
+            factory_model = config["factory_model"]
             threshold = config["handoff_threshold"]
             state["threshold"] = threshold * (10000 if threshold <= 100 else 1000)
         if args.command == "start":
@@ -561,7 +562,7 @@ def main():
                 return
             cmd = ["codex", "exec"]
             if backlog:
-                cmd += ["--model", "gpt-6.2-astra"]
+                cmd += ["--model", factory_model]
             if thread:
                 cmd += ["resume", thread]
             cmd += ["--json", "-"]
