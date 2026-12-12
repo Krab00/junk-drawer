@@ -63,6 +63,19 @@ case "${1:-}" in
     exit 0
     ;;
   stop|drivemount) exit 0 ;;
+  exec)
+    if [ -n "${STUB_EXEC_STDIN_FILE:-}" ]; then
+      cat > "$STUB_EXEC_STDIN_FILE"
+    else
+      cat >/dev/null
+    fi
+    if [ -n "${STUB_EXEC_STDOUT_FILE:-}" ] && [ -f "$STUB_EXEC_STDOUT_FILE" ]; then
+      cat "$STUB_EXEC_STDOUT_FILE"
+    elif [ -n "${STUB_EXEC_STDOUT:-}" ]; then
+      printf '%s\n' "$STUB_EXEC_STDOUT"
+    fi
+    exit "${STUB_EXEC_RC:-0}"
+    ;;
   ssh)
     if [ "${2:-}" = "--proxy-mode" ]; then
       sleep 60
@@ -74,17 +87,31 @@ case "${1:-}" in
       exit 0
     fi
     cat >/dev/null
-    echo "STARTED_PID=99999"
+    if [ -n "${STUB_SSH_STDOUT:-}" ]; then
+      printf '%s\n' "$STUB_SSH_STDOUT"
+    else
+      echo "STARTED_PID=99999"
+    fi
     ;;
   *) exit 0 ;;
 esac
 EOF
 chmod +x "$STUB/colab"
 
-# Stub ssh binary that sleeps (simulating an open background tunnel)
+# Stub ssh binary: handles ControlMaster mux calls (-S) synchronously and tunnel calls (-N) by sleeping
 cat > "$STUB/ssh" <<'EOF'
 #!/usr/bin/env bash
 printf 'SSH %s\n' "$*" >> "$STUB_LOG"
+for arg in "$@"; do
+  if [ "$arg" = "-S" ]; then
+    if [ -n "${STUB_SSH_MUX_STDOUT:-}" ]; then
+      printf '%s\n' "$STUB_SSH_MUX_STDOUT"
+    else
+      echo "MUX_OK"
+    fi
+    exit "${STUB_SSH_MUX_RC:-0}"
+  fi
+done
 sleep 60
 EOF
 chmod +x "$STUB/ssh"
@@ -114,11 +141,57 @@ recs=$(run_cli recipes --json)
 doc=$(run_cli doctor --json)
 [ "$(jq -r '.ok' <<<"$doc")" = "true" ] || fail "doctor should be ok: $doc"
 
-# 4. dry-run up emits Qwen4 day-0 vllm flags and --api-key
-dry=$(run_cli up --recipe qwen4-fp8 --gpu G4 --dry-run --json)
-jq -r '.remote_script' <<<"$dry" | grep -q -- '--tool-call-parser qwen4' || fail "missing --tool-call-parser qwen4"
-jq -r '.remote_script' <<<"$dry" | grep -q -- '--reasoning-parser qwen4' || fail "missing --reasoning-parser qwen4"
-jq -r '.remote_script' <<<"$dry" | grep -q -- '--api-key' || fail "missing --api-key"
+# 4. dry-run up emits Qwen4 nightly vLLM recipe flags, env vars, GPU-conditional KV cache, and --api-key
+for qrec in qwen4-fp8 qwen4-bf16; do
+    for qgpu in G4 H100; do
+        dry=$(run_cli up --recipe "$qrec" --gpu "$qgpu" --dry-run --json)
+        rscript=$(jq -r '.remote_script' <<<"$dry")
+        grep -q "https://wheels.vllm.ai/nightly" <<<"$rscript" || fail "$qrec/$qgpu missing nightly wheel URL"
+        grep -q -- "--pre -U vllm" <<<"$rscript" || fail "$qrec/$qgpu missing --pre -U vllm"
+        grep -q "tiktoken" <<<"$rscript" || fail "$qrec/$qgpu missing tiktoken"
+        grep -q "export VLLM_USE_RUST_FRONTEND=1" <<<"$rscript" || fail "$qrec/$qgpu missing VLLM_USE_RUST_FRONTEND=1"
+        grep -q "export VLLM_ENGINE_READY_TIMEOUT_S=3600" <<<"$rscript" || fail "$qrec/$qgpu missing VLLM_ENGINE_READY_TIMEOUT_S=3600"
+        grep -q "_has_vllm_ready" <<<"$rscript" || fail "$qrec/$qgpu missing _has_vllm_ready parser check"
+        grep -q -- "--force-reinstall --no-deps" <<<"$rscript" || fail "$qrec/$qgpu missing direct nightly wheel fallback"
+        grep -q "flashinfer download-kernels" <<<"$rscript" || fail "$qrec/$qgpu missing flashinfer post-install cmd"
+        grep -q -- "--disable-flashinfer-autotune" <<<"$rscript" || fail "$qrec/$qgpu missing --disable-flashinfer-autotune"
+        grep -q -- "--tool-call-parser qwen4" <<<"$rscript" || fail "$qrec/$qgpu missing --tool-call-parser qwen4"
+        grep -q -- "--reasoning-parser qwen4" <<<"$rscript" || fail "$qrec/$qgpu missing --reasoning-parser qwen4"
+        grep -q -- "--speculative-config" <<<"$rscript" || fail "$qrec/$qgpu missing --speculative-config"
+        grep -q -- "--kv-cache-dtype nvfp4" <<<"$rscript" || fail "$qrec/$qgpu missing --kv-cache-dtype nvfp4"
+        grep -q -- "--attention-config.indexer_kv_dtype fp8" <<<"$rscript" || fail "$qrec/$qgpu missing --attention-config.indexer_kv_dtype fp8"
+        grep -q -- "--api-key" <<<"$rscript" || fail "$qrec/$qgpu missing --api-key"
+        if grep -q "unsafe-best-match" <<<"$rscript"; then
+            fail "$qrec/$qgpu must NEVER pass unsafe-best-match"
+        fi
+    done
+
+    # A100 (SM80) must omit nvfp4 / fp8 indexer KV cache flags
+    dry_a100=$(run_cli up --recipe "$qrec" --gpu A100 --dry-run --json)
+    rscript_a100=$(jq -r '.remote_script' <<<"$dry_a100")
+    if grep -q -- "--kv-cache-dtype" <<<"$rscript_a100"; then
+        fail "$qrec/A100 must omit --kv-cache-dtype"
+    fi
+    if grep -q -- "--attention-config.indexer_kv_dtype" <<<"$rscript_a100"; then
+        fail "$qrec/A100 must omit --attention-config.indexer_kv_dtype"
+    fi
+done
+
+# User-supplied --kv-cache-dtype overrides gpu_extra_args on G4
+dry_override=$(run_cli up --recipe qwen4-fp8 --gpu G4 --extra-arg=--kv-cache-dtype --extra-arg=fp8 --dry-run --json)
+rscript_ov=$(jq -r '.remote_script' <<<"$dry_override")
+grep -q -- "--kv-cache-dtype fp8" <<<"$rscript_ov" || fail "user --kv-cache-dtype fp8 missing"
+if grep -q -- "--kv-cache-dtype nvfp4" <<<"$rscript_ov"; then
+    fail "user --kv-cache-dtype override must suppress gpu_extra_args nvfp4"
+fi
+grep -q -- "--attention-config.indexer_kv_dtype fp8" <<<"$rscript_ov" || fail "non-overridden gpu_extra_args flag should be kept"
+
+# Standard non-nightly vllm recipe stays on stable PyPI without nightly wheel index
+dry_std=$(run_cli up --recipe vllm --gpu G4 --dry-run --json)
+rscript_std=$(jq -r '.remote_script' <<<"$dry_std")
+if grep -q "wheels.vllm.ai/nightly" <<<"$rscript_std"; then
+    fail "standard vllm recipe should not use nightly wheel index"
+fi
 
 # 5. configure user mutualist endpoints file with a foreign fallback endpoint
 USER_MUT="$tmp/user-mutualist.json"
@@ -143,12 +216,30 @@ case "$key" in sk-colab-*) ;; *) fail "unexpected api_key: $key" ;; esac
 # Verify colab new --gpu G4 was called (without --high-mem for single-shape large GPUs)
 grep -q "new -s qwen4-fp8-g4 --gpu G4" "$tmp/stub.log" || fail "colab new args missing"
 
-# Verify start_ssh_tunnel uses `env PYTHON_KEYRING_BACKEND=...` (never bare `ProxyCommand=PYTHON_KEYRING_BACKEND=...`) and targets root@colab-runtime
-grep -q "ProxyCommand=env PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring " "$tmp/stub.log" || fail "SSH ProxyCommand must wrap env var with 'env': $(grep '^SSH ' "$tmp/stub.log")"
-if grep -q "ProxyCommand=PYTHON_KEYRING_BACKEND=" "$tmp/stub.log"; then
+# Verify start_ssh_tunnel uses `env PYTHON_KEYRING_BACKEND=...`, targets root@colab-runtime, and enables ControlMaster multiplexing
+tunnel_ssh_line=$(grep '^SSH -N ' "$tmp/stub.log" | tail -1)
+grep -q "ProxyCommand=env PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring " <<<"$tunnel_ssh_line" || fail "SSH ProxyCommand must wrap env var with 'env': $tunnel_ssh_line"
+if grep -q "ProxyCommand=PYTHON_KEYRING_BACKEND=" <<<"$tunnel_ssh_line"; then
     fail "SSH ProxyCommand must never use bare VAR=val without env"
 fi
-grep -q "root@colab-runtime" "$tmp/stub.log" || fail "SSH target must be root@colab-runtime"
+grep -q "root@colab-runtime" <<<"$tunnel_ssh_line" || fail "SSH target must be root@colab-runtime"
+grep -q -- "-o ControlMaster=yes" <<<"$tunnel_ssh_line" || fail "start_ssh_tunnel must set ControlMaster=yes: $tunnel_ssh_line"
+grep -q -- "-o ControlPath=" <<<"$tunnel_ssh_line" || fail "start_ssh_tunnel must set ControlPath=...: $tunnel_ssh_line"
+grep -q -- "-o ControlPersist=no" <<<"$tunnel_ssh_line" || fail "start_ssh_tunnel must set ControlPersist=no: $tunnel_ssh_line"
+if grep -q -- "-o ControlMaster=no" <<<"$tunnel_ssh_line"; then
+    fail "start_ssh_tunnel must NOT set ControlMaster=no: $tunnel_ssh_line"
+fi
+
+# Verify status (nvidia-smi) and logs route via colab exec (NOT colab ssh) while tunnel is alive without ControlMaster socket
+STATUS_LOG="$tmp/status-logs.log"
+st_live=$(STUB_LOG="$STATUS_LOG" STUB_EXEC_STDOUT="RTX PRO 6000, 1024 MiB, 98304 MiB, 5 %" COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DIR="$STATE" COLAB_GPU_COLAB_BIN="$STUB/colab" COLAB_GPU_SSH_BIN="$STUB/ssh" "$cli" status --json)
+[ "$(jq -r '.active[0].nvidia_smi' <<<"$st_live")" = "RTX PRO 6000, 1024 MiB, 98304 MiB, 5 %" ] || fail "status nvidia_smi mismatch: $st_live"
+logs_live=$(STUB_LOG="$STATUS_LOG" STUB_EXEC_STDOUT="[stage] vLLM ready" COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DIR="$STATE" COLAB_GPU_COLAB_BIN="$STUB/colab" COLAB_GPU_SSH_BIN="$STUB/ssh" "$cli" logs -n 10)
+grep -q "vLLM ready" <<<"$logs_live" || fail "logs output mismatch: $logs_live"
+grep -q "exec -s qwen4-fp8-g4" "$STATUS_LOG" || fail "status/logs should use colab exec when tunnel alive: $(cat "$STATUS_LOG")"
+if grep -q "^ssh -s qwen4-fp8-g4" "$STATUS_LOG"; then
+    fail "status/logs must NOT call colab ssh while tunnel is alive (causes HTTP 429): $(cat "$STATUS_LOG")"
+fi
 
 # Verify mutualist file has colab endpoint FIRST and preserves foreign endpoint SECOND
 [ "$(jq -r '.endpoints | length' "$USER_MUT")" = "2" ] || fail "expected 2 mutualist endpoints"
@@ -508,6 +599,121 @@ try:
 finally:
     mod.time.monotonic = orig_mono
 PY
+
+# 10k. run_remote_shell 3-path routing (Path 1 ControlMaster mux, Path 2 colab exec when tunnel alive, Path 3 colab ssh when no tunnel)
+PYTHONDONTWRITEBYTECODE=1 \
+COLAB_GPU_CONFIG_DIR="$CFG" \
+COLAB_GPU_STATE_DIR="$STATE" \
+COLAB_GPU_COLAB_BIN="$STUB/colab" \
+COLAB_GPU_SSH_BIN="$STUB/ssh" \
+STUB_LOG="$tmp/mux-stub.log" \
+STUB_EXEC_STDIN_FILE="$tmp/exec-stdin.py" \
+python3 - "$cli" "$tmp/mux-stub.log" "$tmp/exec-stdin.py" <<'PY'
+import importlib.machinery, importlib.util, os, pathlib, subprocess, sys
+
+cli_path, log_path, exec_stdin_path = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+loader = importlib.machinery.SourceFileLoader("colab_gpu_mod3", cli_path)
+spec = importlib.util.spec_from_loader("colab_gpu_mod3", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+sess = "mux-test-session"
+sock = mod.ssh_control_socket(sess)
+assert len(str(sock)) < 104, f"control socket path too long: {sock}"
+
+# Path 1: control socket exists -> ssh -T -S <sock> -o ControlMaster=no -o ProxyCommand=/bin/false
+mod.ensure_private_dir(sock.parent)
+sock.write_text("", encoding="utf-8")
+log_path.write_text("", encoding="utf-8")
+os.environ["STUB_SSH_MUX_STDOUT"] = "PATH1_GPU_OK"
+try:
+    r1 = mod.run_remote_shell(os.environ["COLAB_GPU_COLAB_BIN"], sess, "nvidia-smi", timeout=5.0)
+    assert r1.returncode == 0 and "PATH1_GPU_OK" in r1.stdout, (r1.returncode, r1.stdout, r1.stderr)
+    log_txt = log_path.read_text(encoding="utf-8")
+    assert f"-S {sock}" in log_txt, log_txt
+    assert "-o ControlMaster=no" in log_txt, log_txt
+    assert "-o ProxyCommand=/bin/false" in log_txt, log_txt
+    assert "exec -s" not in log_txt and "ssh -s" not in log_txt, log_txt
+finally:
+    mod.cleanup_ssh_control_socket(sess)
+    assert not sock.exists(), "cleanup_ssh_control_socket must remove socket"
+
+# Path 2: tunnel alive, no control socket -> colab exec via stdin (NEVER colab ssh)
+sleeper = subprocess.Popen(["sleep", "20"])
+log_path.write_text("", encoding="utf-8")
+os.environ["STUB_EXEC_STDOUT"] = "PATH2_EXEC_OK"
+try:
+    r2 = mod.run_remote_shell(
+        os.environ["COLAB_GPU_COLAB_BIN"],
+        sess,
+        "echo hello 'world'",
+        timeout=10.0,
+        tunnel_pid=sleeper.pid,
+    )
+    assert r2.returncode == 0 and "PATH2_EXEC_OK" in r2.stdout, (r2.returncode, r2.stdout, r2.stderr)
+    log_txt = log_path.read_text(encoding="utf-8")
+    assert f"exec -s {sess} --timeout 8" in log_txt, log_txt
+    assert f"ssh -s {sess}" not in log_txt, f"Path 2 must never call colab ssh: {log_txt}"
+    py_stdin = exec_stdin_path.read_text(encoding="utf-8")
+    compile(py_stdin, "colab_exec_stdin", "exec")
+    assert "subprocess.run" in py_stdin and "echo hello 'world'" in py_stdin, py_stdin
+finally:
+    sleeper.terminate()
+    sleeper.wait()
+
+# Path 3: no tunnel alive, no control socket -> colab ssh fallback
+log_path.write_text("", encoding="utf-8")
+os.environ["STUB_SSH_STDOUT"] = "PATH3_SSH_OK"
+r3 = mod.run_remote_shell(os.environ["COLAB_GPU_COLAB_BIN"], sess, "uptime", timeout=10.0)
+assert r3.returncode == 0 and "PATH3_SSH_OK" in r3.stdout, (r3.returncode, r3.stdout, r3.stderr)
+log_txt = log_path.read_text(encoding="utf-8")
+assert f"ssh -s {sess} -- uptime" in log_txt, log_txt
+assert f"exec -s {sess}" not in log_txt, log_txt
+PY
+
+# 10l. deploy_up fail-fast when remote process exits (__ALIVE__=0): surfaces remote log tail, saves remote log, stops tunnel & Colab VM
+FF_LOG="$tmp/failfast-stub.log"
+FF_OUT="$tmp/failfast-exec.out"
+FF_TUN_PID="$tmp/failfast-tunnel.pid"
+cat > "$STUB/ssh-ff" <<'EOF'
+#!/usr/bin/env bash
+printf 'SSH %s\n' "$*" >> "$STUB_LOG"
+echo "$$" > "$STUB_FF_TUN_PID"
+sleep 60
+EOF
+chmod +x "$STUB/ssh-ff"
+cat > "$FF_OUT" <<'EOF'
+__ALIVE__=0
+[stage] Starting vllm for Qwen/Qwen4-35B-A3B-FP8 on port 8000...
+KeyError: 'invalid tool call parser: qwen4'
+EOF
+t_ff_start=$(date +%s)
+if ff_err=$(
+    COLAB_GPU_CONFIG_DIR="$CFG" \
+    COLAB_GPU_STATE_DIR="$STATE" \
+    COLAB_GPU_COLAB_BIN="$STUB/colab" \
+    COLAB_GPU_SSH_BIN="$STUB/ssh-ff" \
+    STUB_LOG="$FF_LOG" \
+    STUB_FF_TUN_PID="$FF_TUN_PID" \
+    STUB_EXEC_STDOUT_FILE="$FF_OUT" \
+    "$cli" up --recipe qwen4-fp8 --gpu G4 --session ff-crash --port 18099 --timeout 60 --json 2>&1
+); then
+    fail "expected fail-fast deploy_up to fail on __ALIVE__=0, got: $ff_err"
+fi
+t_ff_end=$(date +%s)
+[ $((t_ff_end - t_ff_start)) -lt 10 ] || fail "fail-fast deploy_up took too long ($((t_ff_end - t_ff_start))s)"
+grep -q "exited before becoming ready" <<<"$ff_err" || fail "missing exited-before-ready message: $ff_err"
+grep -q "invalid tool call parser: qwen4" <<<"$ff_err" || fail "missing remote crash line in error: $ff_err"
+[ -f "$STATE/logs/ff-crash-remote.log" ] || fail "expected remote crash log to be saved locally"
+grep -q "invalid tool call parser: qwen4" "$STATE/logs/ff-crash-remote.log" || fail "saved remote log missing crash line"
+grep -q "stop -s ff-crash" "$FF_LOG" || fail "fail-fast crash must stop Colab VM via colab stop: $(cat "$FF_LOG")"
+jq -e '.status == "error" and (.error | contains("invalid tool call parser: qwen4"))' "$STATE/last-deploy.json" >/dev/null || fail "last-deploy.json missing crash details: $(cat "$STATE/last-deploy.json")"
+if [ -s "$FF_TUN_PID" ]; then
+    ff_tpid=$(cat "$FF_TUN_PID")
+    if kill -0 "$ff_tpid" 2>/dev/null; then
+        fail "fail-fast crash left tunnel pid $ff_tpid alive!"
+    fi
+fi
 
 # 11. offline web panel: SSH hint, GET /api/state (masked webhook), CSRF rejection, and detached POST /api/up + POST /api/cancel
 run_cli config set "notify_webhook=https://discord.com/api/webhooks/111/WebSecretToken7777" >/dev/null

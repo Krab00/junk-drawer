@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import getpass
+import hashlib
 import ipaddress
 import json
 import os
@@ -47,6 +48,7 @@ VALID_GPUS = {g["id"] for g in GPUS}
 VALID_GPU_CHOICES = VALID_GPUS | {"AUTO"}
 FALLBACK_AUTO_GPUS = ["G4", "H100", "A100", "L4", "T4"]
 GPU_BUSY_TTL_S = 600
+REMOTE_HEALTH_CHECK_INTERVAL_S = 10.0
 VALID_TPUS = {"v5e1", "v6e1"}
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve()
@@ -519,14 +521,118 @@ def clean_log_lines(raw: str, max_lines: int = 8) -> List[str]:
     return out[-max_lines:]
 
 
+def ssh_control_socket(session_name: str) -> pathlib.Path:
+    base = pathlib.Path(tempfile.gettempdir()) / f"colab-gpu-ssh-{os.getuid()}"
+    digest = hashlib.sha256(f"{state_dir()}:{session_name}".encode("utf-8")).hexdigest()[:16]
+    return base / f"{digest}.sock"
+
+
+def cleanup_ssh_control_socket(session_name: str) -> None:
+    if not session_name:
+        return
+    sock = ssh_control_socket(session_name)
+    try:
+        if sock.exists() or sock.is_socket():
+            sock.unlink()
+    except OSError:
+        pass
+
+
+def _is_tunnel_alive_for_session(session_name: str, tunnel_pid: Optional[int] = None) -> bool:
+    if tunnel_pid and pid_alive(tunnel_pid):
+        return True
+    rec = get_session_state(session_name)
+    if rec and pid_alive(rec.get("tunnel_pid")):
+        return True
+    prog = read_progress()
+    if prog and prog.get("session") == session_name and pid_alive(prog.get("tunnel_pid")):
+        return True
+    return False
+
+
+def run_remote_shell(
+    colab_bin: Optional[str],
+    session_name: str,
+    shell_cmd: str,
+    timeout: float = 12.0,
+    tunnel_pid: Optional[int] = None,
+) -> subprocess.CompletedProcess:
+    # Path 1: SSH ControlMaster multiplexing (zero HTTP 429, ~50ms)
+    ssh_bin = resolve_ssh_bin()
+    ctrl_sock = ssh_control_socket(session_name)
+    if ssh_bin and ctrl_sock.exists():
+        r = run_cmd(
+            [
+                ssh_bin,
+                "-T",
+                "-S", str(ctrl_sock),
+                "-o", "ControlMaster=no",
+                "-o", "ControlPersist=no",
+                "-o", "BatchMode=yes",
+                "-o", "ProxyCommand=/bin/false",
+                "root@colab-runtime",
+                shell_cmd,
+            ],
+            check=False,
+            timeout=timeout,
+            env=colab_env(force_file_token=True),
+        )
+        if r.returncode != 255:
+            return r
+
+    # Path 2: `colab exec` fallback when SSH tunnel is alive (avoids Colab HTTP 429)
+    if _is_tunnel_alive_for_session(session_name, tunnel_pid=tunnel_pid) and colab_bin:
+        py_code = (
+            "import subprocess, sys\n"
+            f"r = subprocess.run(['bash', '-lc', {json.dumps(shell_cmd)}], capture_output=True, text=True)\n"
+            "if r.stdout:\n"
+            "    sys.stdout.write(r.stdout)\n"
+            "if r.stderr:\n"
+            "    sys.stderr.write(r.stderr)\n"
+            "if r.returncode != 0:\n"
+            "    sys.exit(r.returncode)\n"
+        )
+        exec_timeout = str(max(5, int(timeout) - 2))
+        r = run_cmd(
+            [colab_bin, "exec", "-s", session_name, "--timeout", exec_timeout],
+            input_text=py_code,
+            check=False,
+            timeout=timeout,
+            env=colab_env(force_file_token=True),
+        )
+        return subprocess.CompletedProcess(
+            r.args,
+            r.returncode,
+            stdout=r.stdout,
+            stderr=strip_keyring_warnings(r.stderr),
+        )
+
+    # Path 3: `colab ssh` fallback when no tunnel is alive
+    if colab_bin:
+        r = run_cmd(
+            [colab_bin, "ssh", "-s", session_name, "--", shell_cmd],
+            check=False,
+            timeout=timeout,
+            env=colab_env(force_file_token=True),
+        )
+        return subprocess.CompletedProcess(
+            r.args,
+            r.returncode,
+            stdout=r.stdout,
+            stderr=strip_keyring_warnings(r.stderr),
+        )
+
+    return subprocess.CompletedProcess([], returncode=1, stdout="", stderr="colab CLI not found")
+
+
 def tail_remote_log(colab_bin: Optional[str], session_name: str, lines: int = 6) -> List[str]:
-    if not colab_bin:
+    if not colab_bin and not ssh_control_socket(session_name).exists():
         return []
-    r = run_cmd(
-        [colab_bin, "ssh", "-s", session_name, "--", f"tail -n {int(lines) * 3} /tmp/colab-gpu-{shlex.quote(session_name)}.log 2>/dev/null || true"],
-        check=False,
-        timeout=12,
-        env=colab_env(force_file_token=True),
+    r = run_remote_shell(
+        colab_bin,
+        session_name,
+        f"tail -n {int(lines) * 3} /tmp/colab-gpu-{shlex.quote(session_name)}.log 2>/dev/null || true",
+        timeout=12.0,
     )
     if r.returncode != 0:
         return []
@@ -993,6 +1099,36 @@ def sync_mutualist(cfg: Dict[str, Any]) -> List[str]:
 
 # --------------------------------------------------------------------------- remote bootstrap builder
 
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def merge_recipe_extra_args(
+    recipe: Dict[str, Any],
+    resolved_gpu: Optional[str],
+    user_extra_args: Optional[List[str]],
+) -> List[str]:
+    base = [str(a) for a in (recipe.get("extra_args") or [])]
+    user = [str(a) for a in (user_extra_args or [])]
+    user_flags = {tok.split("=", 1)[0] for tok in user if tok.startswith("--")}
+    gpu_args: List[str] = []
+    gpu_map = recipe.get("gpu_extra_args")
+    if isinstance(gpu_map, dict) and resolved_gpu:
+        raw_gpu_args = [str(a) for a in (gpu_map.get(str(resolved_gpu).upper()) or [])]
+        i = 0
+        while i < len(raw_gpu_args):
+            tok = raw_gpu_args[i]
+            flag_name = tok.split("=", 1)[0] if tok.startswith("--") else ""
+            if flag_name and flag_name in user_flags:
+                if "=" not in tok and i + 1 < len(raw_gpu_args) and not raw_gpu_args[i + 1].startswith("--"):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            gpu_args.append(tok)
+            i += 1
+    return base + gpu_args + user
+
+
 def build_remote_script(
     recipe: Dict[str, Any],
     model: str,
@@ -1007,6 +1143,7 @@ def build_remote_script(
 ) -> str:
     backend = recipe.get("backend", "vllm")
     packages = list(recipe.get("packages") or [])
+    post_install_cmds = [str(c).strip() for c in (recipe.get("post_install_cmds") or []) if str(c).strip()]
     env_file = f"/tmp/colab-gpu-{session_name}.env"
     runner_file = f"/tmp/colab-gpu-{session_name}-run.sh"
     log_file = f"/tmp/colab-gpu-{session_name}.log"
@@ -1014,13 +1151,115 @@ def build_remote_script(
 
     install_block: List[str] = []
     if backend == "vllm":
-        pkg_str = " ".join(shlex.quote(p) for p in (packages or ["vllm", "huggingface-hub"]))
-        install_block = [
-            "if ! command -v vllm >/dev/null 2>&1; then",
-            f"  echo '[stage] Installing {pkg_str} (this takes 1-3 min on a fresh VM)...'",
-            f"  if command -v uv >/dev/null 2>&1; then uv pip install --system {pkg_str}; else pip install {pkg_str}; fi",
-            "fi",
-        ]
+        use_nightly = bool(recipe.get("vllm_nightly")) or bool(recipe.get("pip_extra_index_url"))
+        if use_nightly:
+            index_url = str(recipe.get("pip_extra_index_url") or "https://wheels.vllm.ai/nightly").strip()
+            require_parser = str(recipe.get("require_vllm_parser") or "").strip()
+            extra_pkgs = [p for p in (packages or ["vllm", "huggingface-hub"]) if p.lower() != "vllm"]
+            check_imports = ["tiktoken"] if any(p.lower() == "tiktoken" for p in extra_pkgs) else []
+
+            install_block = [
+                "VENV_DIR=/tmp/colab-gpu-vllm-venv",
+                'export PATH="$VENV_DIR/bin:$PATH"',
+                "_has_vllm_ready() {",
+                '  [ -x "$VENV_DIR/bin/vllm" ] || return 1',
+            ]
+            if require_parser or check_imports:
+                check_args = " ".join(shlex.quote(x) for x in ([require_parser] + check_imports))
+                install_block += [
+                    f'  "$VENV_DIR/bin/python" - {check_args} <<\'__VLLM_CHECK__\' >/dev/null 2>&1',
+                    "import importlib.util, pathlib, sys",
+                    "name = sys.argv[1]",
+                    "for mod_req in sys.argv[2:]:",
+                    "    if importlib.util.find_spec(mod_req) is None:",
+                    "        sys.exit(1)",
+                    "if not name:",
+                    "    sys.exit(0)",
+                    "for mod in (",
+                    '    "vllm.tool_parsers",',
+                    '    "vllm.entrypoints.openai.tool_parsers",',
+                    '    "vllm.tool_parsers.abstract_tool_parser",',
+                    '    "vllm.entrypoints.openai.tool_parsers.abstract_tool_parser",',
+                    "):",
+                    "    try:",
+                    '        m = __import__(mod, fromlist=["ToolParserManager"])',
+                    '        mgr = getattr(m, "ToolParserManager", None)',
+                    "        if mgr is not None:",
+                    '            if hasattr(mgr, "tool_parsers") and name in mgr.tool_parsers:',
+                    "                sys.exit(0)",
+                    '            if hasattr(mgr, "list_registered") and name in mgr.list_registered():',
+                    "                sys.exit(0)",
+                    '            if hasattr(mgr, "get_tool_parser"):',
+                    "                try:",
+                    "                    mgr.get_tool_parser(name)",
+                    "                    sys.exit(0)",
+                    "                except Exception:",
+                    "                    pass",
+                    "    except Exception:",
+                    "        pass",
+                    'spec = importlib.util.find_spec("vllm")',
+                    "if spec and spec.submodule_search_locations:",
+                    "    root = pathlib.Path(list(spec.submodule_search_locations)[0])",
+                    '    for rel in ("tool_parsers", "entrypoints/openai/tool_parsers"):',
+                    "        d = root / rel",
+                    "        if d.is_dir():",
+                    '            for p in d.rglob("*.py"):',
+                    '                txt = p.read_text(encoding="utf-8", errors="ignore")',
+                    "                if name in p.stem or f'\"{name}\"' in txt or f\"'{name}'\" in txt:",
+                    "                    sys.exit(0)",
+                    "sys.exit(1)",
+                    "__VLLM_CHECK__",
+                ]
+            install_block += [
+                "}",
+                "if ! _has_vllm_ready; then",
+                f"  echo {shlex.quote(f'[stage] Installing nightly vLLM from {index_url} into isolated venv (1-3 min on a fresh VM)...')}",
+                "  command -v uv >/dev/null 2>&1 || pip install -q uv",
+                '  [ -x "$VENV_DIR/bin/python" ] || uv venv "$VENV_DIR"',
+                f'  uv pip install --python "$VENV_DIR/bin/python" --pre -U vllm --torch-backend=auto --extra-index-url {shlex.quote(index_url)}',
+            ]
+            if extra_pkgs:
+                extra_pkg_str = " ".join(shlex.quote(p) for p in extra_pkgs)
+                install_block.append(f'  uv pip install --python "$VENV_DIR/bin/python" -U {extra_pkg_str}')
+            if require_parser:
+                install_block += [
+                    "  if ! _has_vllm_ready; then",
+                    f"    echo {shlex.quote(f'[stage] Required vLLM parser {require_parser} missing after index install; fetching latest direct nightly wheel...')}",
+                    f'    WHL_URL=$("$VENV_DIR/bin/python" - {shlex.quote(index_url)} <<\'__VLLM_WHL__\'',
+                    "import os, platform, re, sys, urllib.parse, urllib.request",
+                    'base = sys.argv[1].rstrip("/") + "/vllm/"',
+                    'arch = platform.machine() or "x86_64"',
+                    'html = urllib.request.urlopen(base, timeout=30).read().decode("utf-8", errors="replace")',
+                    "hrefs = re.findall(r'href=[\"\\']([^\"\\']+?\\.whl(?:#[^\"\\']*)?)[\"\\']', html)",
+                    'cands = [h.split("#", 1)[0] for h in hrefs if arch in h and "vllm-" in os.path.basename(h.split("#", 1)[0])]',
+                    "def _ver_key(u):",
+                    "    b = urllib.parse.unquote(os.path.basename(u))",
+                    '    m = re.match(r"vllm-([^-]+)-", b)',
+                    '    ver = m.group(1).split("+", 1)[0] if m else b',
+                    '    return [int(x) for x in re.findall(r"\\d+", ver)]',
+                    "if cands:",
+                    "    cands.sort(key=_ver_key)",
+                    "    print(urllib.parse.urljoin(base, cands[-1]))",
+                    "__VLLM_WHL__",
+                    "    )",
+                    '    if [ -n "$WHL_URL" ]; then',
+                    '      uv pip install --python "$VENV_DIR/bin/python" --force-reinstall --no-deps "$WHL_URL"',
+                    "    fi",
+                    "  fi",
+                ]
+            for pcmd in post_install_cmds:
+                install_block.append(f"  ( {pcmd} ) || true")
+            install_block.append("fi")
+        else:
+            pkg_str = " ".join(shlex.quote(p) for p in (packages or ["vllm", "huggingface-hub"]))
+            install_block = [
+                "if ! command -v vllm >/dev/null 2>&1; then",
+                f"  echo '[stage] Installing {pkg_str} (this takes 1-3 min on a fresh VM)...'",
+                f"  if command -v uv >/dev/null 2>&1; then uv pip install --system {pkg_str}; else pip install {pkg_str}; fi",
+            ]
+            for pcmd in post_install_cmds:
+                install_block.append(f"  ( {pcmd} ) || true")
+            install_block.append("fi")
         cmd = [
             "vllm",
             "serve",
@@ -1118,6 +1357,13 @@ def build_remote_script(
     if drive_cache:
         lines.append("export HF_HOME=/content/drive/MyDrive/.cache/huggingface")
         lines.append("mkdir -p /content/drive/MyDrive/.cache/huggingface")
+    recipe_env = recipe.get("env")
+    if isinstance(recipe_env, dict):
+        for env_k, env_v in recipe_env.items():
+            k_str = str(env_k)
+            if not _ENV_NAME_RE.match(k_str):
+                raise ValueError(f"Invalid env var name in recipe: {k_str!r}")
+            lines.append(f"export {k_str}={shlex.quote(str(env_v))}")
     lines += [
         "__COLAB_GPU_ENV__",
         f"chmod 600 {shlex.quote(env_file)}",
@@ -1153,6 +1399,9 @@ def resolve_colab_ssh_identity() -> Optional[str]:
 def start_ssh_tunnel(colab_bin: str, ssh_bin: str, session_name: str, local_port: int, remote_port: int) -> int:
     ensure_private_dir(logs_dir())
     tunnel_log = logs_dir() / f"{session_name}-tunnel.log"
+    ctrl_sock = ssh_control_socket(session_name)
+    ensure_private_dir(ctrl_sock.parent)
+    cleanup_ssh_control_socket(session_name)
     # OpenSSH runs `exec <ProxyCommand>`, so bare `VAR=val cmd` fails with `not found`.
     # Always wrap with `env` so ProxyCommand sets PYTHON_KEYRING_BACKEND cleanly.
     proxy_cmd = (
@@ -1163,8 +1412,9 @@ def start_ssh_tunnel(colab_bin: str, ssh_bin: str, session_name: str, local_port
         ssh_bin,
         "-N",
         "-o", "BatchMode=yes",
-        "-o", "ControlMaster=no",
-        "-o", "ControlPath=none",
+        "-o", "ControlMaster=yes",
+        "-o", f"ControlPath={ctrl_sock}",
+        "-o", "ControlPersist=no",
         "-o", "ExitOnForwardFailure=yes",
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
@@ -1378,12 +1628,12 @@ def deploy_up(
     resolved_lport = int(local_port or cfg.get("default_port") or resolved_rport)
     resolved_high_mem = bool(recipe.get("default_high_mem", False)) if high_mem is None else bool(high_mem)
     resolved_drive = bool(cfg.get("drive_cache", False)) if drive_cache is None else bool(drive_cache)
-    merged_extra = list(recipe.get("extra_args") or []) + list(extra_args or [])
 
     candidates: List[Optional[str]] = (
         list(auto_gpu_candidates(recipe)) if is_auto_gpu else ([None] if resolved_tpu else [requested_gpu])
     )
     resolved_gpu: Optional[str] = requested_gpu
+    merged_extra = merge_recipe_extra_args(recipe, resolved_gpu, extra_args)
     preview_accel = (resolved_tpu or (candidates[0] if is_auto_gpu else requested_gpu) or "cpu").lower()
     resolved_session = sanitize_session_name(session_name or f"{recipe['name']}-{preview_accel}")
 
@@ -1400,6 +1650,7 @@ def deploy_up(
     base_url = f"http://127.0.0.1:{resolved_lport}{api_path}"
 
     if dry_run:
+        merged_extra = merge_recipe_extra_args(recipe, resolved_gpu, extra_args)
         remote_script = build_remote_script(
             recipe=recipe,
             model=resolved_model,
@@ -1448,6 +1699,7 @@ def deploy_up(
     total_steps = 4 if not resolved_drive else 5
     step_i = 1
     tunnel_pid: Optional[int] = None
+    provisioned = False
     prev_sigterm = None
     wait_round = 0
     waited_any_round = False
@@ -1469,7 +1721,6 @@ def deploy_up(
         attempt_timeout = 35 if is_auto_gpu else 55
         total_cands = len(candidates)
         wait_deadline = (time.monotonic() + eff_wait_max_min * 60.0) if wait_gpu else 0.0
-        provisioned = False
 
         while True:
             if _CANCEL_EVENT.is_set():
@@ -1636,6 +1887,7 @@ def deploy_up(
                     last_progress_write = now_m
                 time.sleep(min(0.5, left_sleep))
 
+        merged_extra = merge_recipe_extra_args(recipe, resolved_gpu, extra_args)
         remote_script = build_remote_script(
             recipe=recipe,
             model=resolved_model,
@@ -1699,6 +1951,14 @@ def deploy_up(
                 notified_assigned = True
             write_progress(total_steps, total_steps, f"Waiting for {resolved_model} to load & answer {health_path}…", session=resolved_session, gpu=str(resolved_gpu or resolved_tpu), model=resolved_model, tunnel_pid=tunnel_pid, provisioned=True)
             deadline = time.monotonic() + max(1, timeout_s)
+            last_remote_check = 0.0
+            q_pid = shlex.quote(f"/tmp/colab-gpu-{resolved_session}.pid")
+            q_log = shlex.quote(f"/tmp/colab-gpu-{resolved_session}.log")
+            remote_check_cmd = (
+                f"if [ -f {q_pid} ] && kill -0 \"$(cat {q_pid})\" 2>/dev/null; then "
+                f"echo __ALIVE__=1; else echo __ALIVE__=0; fi; "
+                f"tail -n 15 {q_log} 2>/dev/null || true"
+            )
             while time.monotonic() < deadline:
                 if _CANCEL_EVENT.is_set():
                     raise _DeployCancelled()
@@ -1722,10 +1982,81 @@ def deploy_up(
                     )
                     notified_ready = True
                     break
+                now_m = time.monotonic()
+                if now_m - last_remote_check >= REMOTE_HEALTH_CHECK_INTERVAL_S:
+                    last_remote_check = now_m
+                    r_chk = run_remote_shell(
+                        colab_bin,
+                        resolved_session,
+                        remote_check_cmd,
+                        timeout=12.0,
+                        tunnel_pid=tunnel_pid,
+                    )
+                    alive_state: Optional[bool] = None
+                    log_tail_raw: List[str] = []
+                    if r_chk.returncode == 0 and r_chk.stdout:
+                        for ln in r_chk.stdout.splitlines():
+                            stripped = ln.strip()
+                            if stripped == "__ALIVE__=1":
+                                alive_state = True
+                            elif stripped == "__ALIVE__=0":
+                                alive_state = False
+                            else:
+                                log_tail_raw.append(ln)
+                    if alive_state is True:
+                        clean_tail = clean_log_lines("\n".join(log_tail_raw), max_lines=10)
+                        stage_hint = ""
+                        for ln in reversed(clean_tail):
+                            if "[stage]" in ln:
+                                stage_hint = ln.replace("[stage]", "").strip()
+                                break
+                        if not stage_hint and clean_tail:
+                            stage_hint = clean_tail[-1]
+                        if stage_hint:
+                            write_progress(
+                                total_steps,
+                                total_steps,
+                                stage_hint[:120],
+                                detail="\n".join(clean_tail[-5:]),
+                                session=resolved_session,
+                                gpu=str(resolved_gpu or resolved_tpu),
+                                model=resolved_model,
+                                tunnel_pid=tunnel_pid,
+                                provisioned=True,
+                            )
+                    elif alive_state is False:
+                        ok2, msg2 = probe_http_health(resolved_lport, health_path, resolved_key, timeout_s=2.0)
+                        if ok2:
+                            last_probe = msg2
+                            ready = True
+                            send_notification(
+                                title=f"colab-gpu: {resolved_served} READY",
+                                message=f"Session {resolved_session} on {safe_meta['gpu']} is answering at {base_url}",
+                                cfg=cfg,
+                                meta=safe_meta,
+                            )
+                            notified_ready = True
+                            break
+                        clean_tail = clean_log_lines("\n".join(log_tail_raw), max_lines=15)
+                        err_tail = "\n".join(clean_tail[-10:]) if clean_tail else "(no remote log output captured)"
+                        try:
+                            ensure_private_dir(logs_dir())
+                            atomic_write_text(
+                                logs_dir() / f"{resolved_session}-remote.log",
+                                "\n".join(clean_tail) + ("\n" if clean_tail else ""),
+                                mode=0o600,
+                            )
+                        except OSError:
+                            pass
+                        raise RuntimeError(
+                            f"Remote {recipe.get('backend', 'vllm')} process exited before becoming ready:\n{err_tail}"
+                        )
                 time.sleep(2.0)
     except _DeployCancelled:
         if tunnel_pid:
             terminate_process_group(tunnel_pid, wait_s=0.3)
+        if resolved_session:
+            cleanup_ssh_control_socket(resolved_session)
         if provisioned and resolved_session and colab_bin:
             try:
                 run_cmd([colab_bin, "stop", "-s", resolved_session], check=False, timeout=20, env=colab_env(force_file_token=True))
@@ -1740,6 +2071,15 @@ def deploy_up(
         )
         raise RuntimeError("Deploy cancelled.") from None
     except Exception as exc:
+        if tunnel_pid:
+            terminate_process_group(tunnel_pid, wait_s=0.3)
+        if resolved_session:
+            cleanup_ssh_control_socket(resolved_session)
+        if provisioned and resolved_session and colab_bin:
+            try:
+                run_cmd([colab_bin, "stop", "-s", resolved_session], check=False, timeout=20, env=colab_env(force_file_token=True))
+            except Exception:
+                pass
         write_last_deploy(
             status="error",
             session=resolved_session,
@@ -1833,6 +2173,7 @@ def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> D
     warnings: List[str] = []
 
     if not targets and session_name:
+        cleanup_ssh_control_socket(session_name)
         # Even if local state is missing, still attempt `colab stop -s <name>`
         if colab_bin:
             r = run_cmd([colab_bin, "stop", "-s", session_name], check=False, timeout=20, env=colab_env(force_file_token=True))
@@ -1851,6 +2192,7 @@ def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> D
                 terminate_process_group(int(pid), wait_s=0.4)
             except OSError as e:
                 warnings.append(f"kill tunnel {pid}: {e}")
+        cleanup_ssh_control_socket(sname)
         if colab_bin:
             r = run_cmd([colab_bin, "stop", "-s", sname], check=False, timeout=20, env=colab_env(force_file_token=True))
             if r.returncode != 0:
@@ -1899,6 +2241,8 @@ def cancel_deploy() -> Dict[str, Any]:
             warnings.append(f"refused to signal pid {pid}: not a colab-gpu process")
     if tunnel_pid and tunnel_pid != os.getpid():
         terminate_process_group(tunnel_pid, wait_s=0.3)
+    if session:
+        cleanup_ssh_control_socket(session)
 
     clear_progress()
 
@@ -1950,13 +2294,13 @@ def collect_status(session_name: Optional[str] = None, local_only: bool = False)
             timeout_s=1.5,
         )
         gpu_info = ""
-        if not local_only and colab_bin:
-            r = run_cmd(
-                [colab_bin, "ssh", "-s", rec["session"], "--",
-                 "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader"],
-                check=False,
-                timeout=12,
-                env=colab_env(force_file_token=True),
+        if not local_only and (colab_bin or ssh_control_socket(rec["session"]).exists()):
+            r = run_remote_shell(
+                colab_bin,
+                rec["session"],
+                "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader",
+                timeout=12.0,
+                tunnel_pid=rec.get("tunnel_pid"),
             )
             if r.returncode == 0:
                 gpu_info = r.stdout.strip()
@@ -2549,14 +2893,15 @@ def cmd_logs(args: argparse.Namespace) -> int:
         return 0
     cfg = load_config()
     colab_bin = resolve_colab_bin(cfg)
-    if not colab_bin:
+    if not colab_bin and not ssh_control_socket(sname).exists():
         print("colab CLI not found.", file=sys.stderr)
         return 1
-    r = run_cmd(
-        [colab_bin, "ssh", "-s", sname, "--", f"tail -n {int(args.lines)} /tmp/colab-gpu-{shlex.quote(sname)}.log"],
-        check=False,
-        timeout=15,
-        env=colab_env(force_file_token=True),
+    r = run_remote_shell(
+        colab_bin,
+        sname,
+        f"tail -n {int(args.lines)} /tmp/colab-gpu-{shlex.quote(sname)}.log",
+        timeout=15.0,
+        tunnel_pid=rec.get("tunnel_pid"),
     )
     if r.stdout:
         print(r.stdout.rstrip())

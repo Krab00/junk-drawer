@@ -11,19 +11,44 @@
   "api_path": "/v1",
   "health_path": "/v1/models",
   "min_vram_gb": 48,
-  "packages": ["vllm", "huggingface-hub"],
+  "packages": ["vllm", "huggingface-hub", "tiktoken"],
+  "vllm_nightly": true,
+  "pip_extra_index_url": "https://wheels.vllm.ai/nightly",
+  "require_vllm_parser": "qwen4",
+  "env": {
+    "VLLM_USE_RUST_FRONTEND": "1",
+    "VLLM_ENGINE_READY_TIMEOUT_S": "3600"
+  },
+  "post_install_cmds": [
+    "command -v flashinfer >/dev/null 2>&1 && flashinfer download-kernels || true"
+  ],
   "extra_args": [
     "--trust-remote-code",
     "--enable-prefix-caching",
-    "--kv-cache-dtype",
-    "fp8",
     "--max-model-len",
     "auto",
+    "--disable-flashinfer-autotune",
     "--enable-auto-tool-choice",
     "--tool-call-parser",
     "qwen4",
     "--reasoning-parser",
-    "qwen4"
+    "qwen4",
+    "--speculative-config",
+    "{\"method\":\"mtp\",\"num_speculative_tokens\":3,\"index_share_for_mtp_iteration\":true}"
   ],
+  "gpu_extra_args": {
+    "G4": [
+      "--kv-cache-dtype",
+      "nvfp4",
+      "--attention-config.indexer_kv_dtype",
+      "fp8"
+    ],
+    "H100": [
+      "--kv-cache-dtype",
+      "nvfp4",
+      "--attention-config.indexer_kv_dtype",
+      "fp8"
+    ]
+  },
   "notes": "G4 (RTX PRO 6000 Blackwell, 96 GB VRAM) leaves ~55 GB for KV cache at the lowest CU/h cost among large GPUs."
 }
