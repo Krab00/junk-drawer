@@ -3299,7 +3299,7 @@ test('r13 r4 L2: the read set is never empty through runAgent (host write mode n
 
 test('D2: a file entry without context_tokens gets its own discovered window, not the default endpoint\'s configured one; an entry with its own value keeps it', async () => {
   clearDiscoveredContextTokens()
-  const FILE = '/home/u/ep-win.json'
+  const FILE = '/cfg/ep-win.json'
   const f = mk()
   f.files.set(FILE, JSON.stringify({
     endpoints: [

@@ -307,7 +307,7 @@ test('F7 (r8 A3): probe_model: true on an unreachable endpoint says the probe wa
 test('D2: an endpoints_file entry without context_tokens discovers its own window, never the default endpoint\'s configured one', async () => {
   clearDiscoveredContextTokens()
   const f = fakeDeps()
-  const FILE = '/home/u/ep-doc-win.json'
+  const FILE = '/cfg/ep-doc-win.json'
   f.files.set(FILE, JSON.stringify({
     endpoints: [
       { name: 'second', base_url: 'https://two.example.invalid/v1', model: 'm-two' },
