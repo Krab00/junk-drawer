@@ -19,6 +19,8 @@ In Claude Code the junkd hooks module opens or closes the pane on this command b
 
 Use `./bin/junkd-cfg --codex list`, `get <key>`, `set <key>=<value>` or `reset [<key>... | --all]` to manage settings under `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`. With no arguments, show the EGM settings; `$junkd set egm_enabled=true` opts in to automatic EGM drafting before the orch criteria freeze (default false). Explicit `$task-draft` works in either state. For `$junkd doctor`, run `./bin/junkd-doctor --codex` and relay the inventory results, including unknown when the host inventory is unavailable. The inventory comes from read-only app-server `hooks/list`; it shows listed registration, enabled counts and trust status, which cannot establish successful execution. The Codex CLI has no junkd pane or web panel, and Desktop parity is unverified.
 
+The Codex backlog factory uses `gpt-6.3-astra` by default for workers and checkpoint summaries. Use `$junkd:junkd set factory_model=<model-id>` to select a model for the next start or resume, or `$junkd:junkd reset factory_model` to restore the default.
+
 ## Antigravity CLI (Duet UI)
 
 On Antigravity CLI (`agy`), `/junkd:junkd` provides a **Duet UI** backed by `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/settings.json` (`core_output_style` defaults to `"off"` so English STE rules are never forced unless enabled):

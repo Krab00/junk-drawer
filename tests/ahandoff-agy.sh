@@ -678,7 +678,7 @@ ok
 (
     cd "$tmp"
     export GIT_CEILING_DIRECTORIES="${tmp%/*}"
-    export JD_DATA="$tmp/interactive-data" ANTIGRAVITY_CONVERSATION_ID="sess-1"
+    export JUNK_DRAWER_RUNTIME=agy JD_DATA="$tmp/interactive-data" ANTIGRAVITY_CONVERSATION_ID="sess-1"
     armed="$JD_DATA/handoff/armed"
     umask 022
     "$root_ctl" arm | rg -qxF 'ahandoff: armed interactive session sess-1 (threshold 300k)' ||
