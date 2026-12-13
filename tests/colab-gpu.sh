@@ -1328,6 +1328,57 @@ grep -q "cudaErrorUnsupportedPtxVersion" "$D2_SAVED" || fail "Defect 2: saved lo
 grep -q "cudaErrorUnsupportedPtxVersion" <<<"$d2_err" || fail "Defect 2: error output missing cudaErrorUnsupportedPtxVersion: $d2_err"
 grep -q "$D2_SAVED" <<<"$d2_err" || fail "Defect 2: error output missing path $D2_SAVED: $d2_err"
 
+# Defect 2 regression unit tests for extract_crash_summary:
+#   Case A: multi-traceback vLLM log (EngineCore root cause + MainProcess wrapper)
+#   Case B: 80-line Python 3.13 traceback with ~~~~^^^ caret lines
+PYTHONDONTWRITEBYTECODE=1 python3 - "$cli" <<'PY'
+import importlib.machinery, importlib.util, sys
+
+loader = importlib.machinery.SourceFileLoader("colab_gpu_d2_reg", sys.argv[1])
+spec = importlib.util.spec_from_loader("colab_gpu_d2_reg", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+# Case A: (EngineCore pid=2200) cudaErrorUnsupportedPtxVersion followed by unrelated logs & MainProcess wrapper
+case_a_lines = [
+    "(EngineCore pid=2200) INFO 12-13 00:44:11 [core.py:88] Initializing DeepGEMM",
+    "(EngineCore pid=2200) Traceback (most recent call last):",
+    '(EngineCore pid=2200)   File "/tmp/colab-gpu-vllm-venv/lib/python3.13/site-packages/vllm/v1/engine/core.py", line 210, in __init__',
+    "(EngineCore pid=2200)     self.model_executor = executor_class(vllm_config)",
+    '(EngineCore pid=2200)   File "/tmp/colab-gpu-vllm-venv/lib/python3.13/site-packages/deep_gemm/jit/compiler.py", line 88, in compile_and_load',
+    "(EngineCore pid=2200)     raise RuntimeError('JIT PTX load failed')",
+    "(EngineCore pid=2200) torch.AcceleratorError: CUDA error: the provided PTX was compiled with an unsupported toolchain (cudaErrorUnsupportedPtxVersion)",
+    "(APIServer pid=763) INFO 12-13 00:44:29 [launcher.py:55] waiting for engine startup...",
+    "(APIServer pid=763) INFO 12-13 00:44:29 [launcher.py:56] unrelated heartbeat log line",
+    "Traceback (most recent call last):",
+    '  File "/tmp/colab-gpu-vllm-venv/lib/python3.13/site-packages/vllm/v1/engine/utils.py", line 1511, in wait_for_engine_startup',
+    "    raise RuntimeError(",
+    "    ...<8 lines>...",
+    "    )",
+    "RuntimeError: Engine core initialization failed. See root cause above. Failed core proc(s): {}",
+    "(RustFrontend pid=2291) INFO 12-13 00:44:30 [cmd/src/main.rs:77] received shutdown signal (SIGTERM), shutting down...",
+    "(MainProcess pid=763) INFO 12-13 00:44:30 [utils.py:753] [shutdown] Process manager: send sigterm to process EngineCore",
+]
+sum_a = mod.extract_crash_summary("\n".join(case_a_lines), max_lines=25)
+assert "cudaErrorUnsupportedPtxVersion" in sum_a, f"Case A must surface EngineCore root cause:\n{sum_a}"
+assert "Engine core initialization failed" not in sum_a, f"Case A must NOT select MainProcess wrapper:\n{sum_a}"
+assert "wait_for_engine_startup" not in sum_a, f"Case A must NOT leak MainProcess wrapper traceback frames:\n{sum_a}"
+
+# Case B: 80-line Python 3.13 traceback with ~~~~^^^ caret lines ending in cudaErrorUnsupportedPtxVersion
+case_b_lines = ["Traceback (most recent call last):"]
+for i in range(1, 27):
+    case_b_lines.append(f'  File "/tmp/colab-gpu-vllm-venv/lib/python3.13/site-packages/vllm/mod_{i}.py", line {100 + i}, in fn_{i}')
+    case_b_lines.append(f"    result = call_next_layer_{i}(x, y)")
+    case_b_lines.append("             ~~~~~~~~~~~~~~~~~~~^^^^^^")
+case_b_lines.append("torch.AcceleratorError: CUDA error: the provided PTX was compiled with an unsupported toolchain (cudaErrorUnsupportedPtxVersion)")
+assert len(case_b_lines) == 80, len(case_b_lines)
+sum_b = mod.extract_crash_summary("\n".join(case_b_lines), max_lines=25)
+assert "Traceback (most recent call last):" in sum_b, f"Case B must keep Traceback header:\n{sum_b}"
+assert "..." in sum_b, f"Case B must apply head+...+tail truncation:\n{sum_b}"
+assert "cudaErrorUnsupportedPtxVersion" in sum_b, f"Case B must preserve bottom exception line:\n{sum_b}"
+assert len(sum_b.splitlines()) <= 25, f"Case B must respect max_lines=25: {len(sum_b.splitlines())}"
+PY
+
 # --- Defect 3 Proof: assign timeouts & COLAB_CLI_ASSIGN_RETRIES=0 ---
 PYTHONDONTWRITEBYTECODE=1 python3 - "$cli" <<'PY'
 import importlib.machinery, importlib.util, sys

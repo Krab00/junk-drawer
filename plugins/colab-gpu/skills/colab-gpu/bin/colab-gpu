@@ -548,9 +548,13 @@ _ROOT_CAUSE_GENERAL_RE = re.compile(r"\b(?:FATAL|ERROR|Exception)\b")
 _TB_EXC_LINE_RE = re.compile(
     r"(?:^|\]\s+|\)\s+)(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Interrupt)|cudaError\w*)(?::|\s*$)"
 )
+_VLLM_PROC_PREFIX_RE = re.compile(r"^\([^)]+pid=\d+\)\s*")
+_TB_CARET_LINE_RE = re.compile(r"^[~^]+$")
+_TB_ELLIPSIS_LINE_RE = re.compile(r"^\.\.\.<\d+ lines>\.\.\.$")
 _SHUTDOWN_NOISE_RE = re.compile(
     r"(?:\bSIGTERM\b|Received SIGTERM|KeyboardInterrupt|Shutting down|graceful shutdown|signal 15|"
-    r"\bTerminated\b|EngineCore failed to start)",
+    r"\bTerminated\b|EngineCore failed to start|"
+    r"Engine core initialization failed|See root cause above|Failed core proc)",
     re.IGNORECASE,
 )
 
@@ -584,34 +588,55 @@ def extract_crash_summary(full_log: str, max_lines: int = 25) -> str:
 
     tb_indices = [i for i, ln in enumerate(lines) if "Traceback (most recent call last):" in ln]
     if tb_indices:
+        def _strip_proc(ln: str) -> str:
+            return _VLLM_PROC_PREFIX_RE.sub("", ln).lstrip()
+
         def _tb_end(start_i: int) -> int:
             j = start_i + 1
-            cap = min(len(lines), start_i + 60)
+            cap = min(len(lines), start_i + 250)
             while j < cap:
                 ln = lines[j]
                 if j > start_i + 1 and "Traceback (most recent call last):" in ln:
                     return j
-                is_code_line = ln.startswith("File ") or ln.startswith("raise ")
-                if not is_code_line and (_ROOT_CAUSE_STRONG_RE.search(ln) or _TB_EXC_LINE_RE.search(ln)):
-                    if j + 1 < cap and lines[j + 1].startswith("File "):
-                        j += 1
-                        continue
+                stripped = _strip_proc(ln)
+                is_code_line = stripped.startswith(
+                    ("File ", "raise ", "except ", "if ", "elif ", "def ", "class ", "return ", "from ", "import ", "#")
+                )
+                if not is_code_line and (_TB_EXC_LINE_RE.search(stripped) or _ROOT_CAUSE_STRONG_RE.search(stripped)):
+                    if j + 1 < cap:
+                        nxt = _strip_proc(lines[j + 1])
+                        if (
+                            nxt.startswith("File ")
+                            or _TB_CARET_LINE_RE.match(nxt)
+                            or _TB_ELLIPSIS_LINE_RE.match(nxt)
+                        ):
+                            j += 1
+                            continue
                     return min(len(lines), j + 1)
                 j += 1
             return min(len(lines), start_i + limit)
 
-        chosen_idx = tb_indices[-1]
-        for cand_idx in reversed(tb_indices):
+        cand_info = []
+        for cand_idx in tb_indices:
             cand_end = _tb_end(cand_idx)
             cand_text = "\n".join(lines[cand_idx:cand_end])
-            if _ROOT_CAUSE_STRONG_RE.search(cand_text):
-                chosen_idx = cand_idx
-                break
-            if not _SHUTDOWN_NOISE_RE.search(cand_text):
-                chosen_idx = cand_idx
-                break
+            is_noise = bool(_SHUTDOWN_NOISE_RE.search(cand_text))
+            has_strong = bool(_ROOT_CAUSE_STRONG_RE.search(cand_text))
+            cand_info.append((cand_idx, cand_end, is_noise, has_strong))
 
-        tb_end = _tb_end(chosen_idx)
+        chosen_idx, tb_end = cand_info[-1][0], cand_info[-1][1]
+        picked = False
+        for cand_idx, cand_end, is_noise, has_strong in reversed(cand_info):
+            if not is_noise and has_strong:
+                chosen_idx, tb_end = cand_idx, cand_end
+                picked = True
+                break
+        if not picked:
+            for cand_idx, cand_end, is_noise, _has_strong in reversed(cand_info):
+                if not is_noise:
+                    chosen_idx, tb_end = cand_idx, cand_end
+                    break
+
         block = lines[chosen_idx:tb_end]
         if len(block) > limit:
             if limit <= 3:
@@ -625,7 +650,7 @@ def extract_crash_summary(full_log: str, max_lines: int = 25) -> str:
             for extra_ln in lines[tb_end:end]:
                 if len(selected) >= limit:
                     break
-                if _SHUTDOWN_NOISE_RE.search(extra_ln):
+                if "Traceback (most recent call last):" in extra_ln or _SHUTDOWN_NOISE_RE.search(extra_ln):
                     break
                 selected.append(extra_ln)
         return "\n".join(selected[:limit])
