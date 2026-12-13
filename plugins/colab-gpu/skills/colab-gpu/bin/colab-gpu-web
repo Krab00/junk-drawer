@@ -92,6 +92,8 @@ HTML_TEMPLATE = """<!doctype html>
   .INFO { background: #1c283d; color: #93c5fd; }
   .mono { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
   .toast { position: fixed; bottom: 16px; right: 16px; background: var(--panel); border: 1px solid var(--accent); padding: 10px 14px; border-radius: 8px; display: none; max-width: 440px; }
+  .server-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 8px 18px; border-bottom: 1px solid var(--border); background: #131720; font-size: 13px; }
+  .warn-banner { background: #2b1216; border: 1px solid var(--bad); border-radius: 8px; padding: 12px 16px; margin-bottom: 16px; color: #fecaca; }
   .muted { color: var(--muted); }
   .hidden { display: none; }
 </style>
@@ -106,7 +108,17 @@ HTML_TEMPLATE = """<!doctype html>
     <button class="tab" data-tab="auth">Auth &amp; Config</button>
   </nav>
 </header>
+<div id="server-status-bar" class="server-bar">
+  <div id="server-bar-text" class="muted">Colab server: checking…</div>
+  <button id="btn-refresh-server">Refresh Server</button>
+</div>
 <main>
+  <div id="billing-warning-banner" class="warn-banner hidden">
+    <div class="row" style="justify-content:space-between;margin-top:0;">
+      <div id="billing-warning-text" style="font-weight:700;"></div>
+      <button class="danger" id="btn-warn-active">Open Active</button>
+    </div>
+  </div>
   <div id="progress-banner" class="card hidden" style="border-color:var(--warn);">
     <div class="row" style="justify-content:space-between;margin-top:0;">
       <div id="progress-text" style="color:var(--warn);font-weight:700;"></div>
@@ -160,10 +172,17 @@ HTML_TEMPLATE = """<!doctype html>
         <h2 style="margin:0;">Active Deployments (url · model · api_key)</h2>
         <div>
           <button id="btn-refresh-active">Refresh</button>
-          <button class="danger" id="btn-stop-all">Stop All (Save CU)</button>
+          <button class="danger" id="btn-stop-all">Stop All Managed (Save CU)</button>
         </div>
       </div>
       <div id="active-list" style="margin-top:12px;"></div>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-top:0;">
+        <h2 style="margin:0;">Colab Server Assignments</h2>
+        <button id="btn-refresh-server-active">Refresh Server</button>
+      </div>
+      <div id="server-sessions-list" style="margin-top:12px;"></div>
     </div>
     <div class="card">
       <h2>Mutualist endpoints_file</h2>
@@ -231,6 +250,12 @@ HTML_TEMPLATE = """<!doctype html>
         <label>Max wait (min) [1–240]
           <input id="c-wait-max" type="number" min="1" max="240" value="30" />
         </label>
+        <label>Server poll idle (s) [15–3600]
+          <input id="c-poll-idle" type="number" min="15" max="3600" value="60" />
+        </label>
+        <label>Server poll active (s) [30–7200]
+          <input id="c-poll-active" type="number" min="30" max="7200" value="300" />
+        </label>
       </div>
       <div class="row">
         <label style="flex-direction:row;align-items:center;gap:6px;"><input id="c-clear-webhook" type="checkbox" /> Clear saved webhook</label>
@@ -252,6 +277,119 @@ let DEPLOYING = false;
 let DEPLOY_WORKER_PID = null;
 let USER_CANCELLED = false;
 let LAST_SEEN_DEPLOY_TS = "";
+let SERVER_POLL_TIMER = null;
+let SERVER_IN_FLIGHT = false;
+
+function formatAge(ageS) {
+  if (ageS === null || ageS === undefined || !Number.isFinite(Number(ageS))) return "";
+  const s = Math.max(0, Math.floor(Number(ageS)));
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  return Math.floor(s / 3600) + "h ago";
+}
+
+function computeServerPollMs() {
+  const cfg = (STATE && STATE.config) || {};
+  const idleS = Math.max(15, Number(cfg.server_poll_idle_s) || 60);
+  const activeS = Math.max(30, Number(cfg.server_poll_active_s) || 300);
+  const ss = STATE && STATE.server_state;
+  const isActive = Boolean(
+    DEPLOYING ||
+    (STATE && STATE.progress && STATE.progress.active) ||
+    (STATE && Array.isArray(STATE.active) && STATE.active.length > 0) ||
+    (ss && ss.usage && Number(ss.usage.rate_cu_hr) > 0) ||
+    (ss && ss.usage && Number(ss.usage.assignments_count) > 0) ||
+    (ss && Number(ss.count) > 0)
+  );
+  return (isActive ? activeS : idleS) * 1000;
+}
+
+function scheduleServerPoll() {
+  clearTimeout(SERVER_POLL_TIMER);
+  SERVER_POLL_TIMER = setTimeout(() => {
+    refreshServerStatus(false);
+  }, computeServerPollMs());
+}
+
+function renderServerState() {
+  const barText = document.getElementById("server-bar-text");
+  const warnBanner = document.getElementById("billing-warning-banner");
+  const warnText = document.getElementById("billing-warning-text");
+  const srvList = document.getElementById("server-sessions-list");
+  const ss = STATE && STATE.server_state;
+
+  if (!ss) {
+    barText.innerHTML = SERVER_IN_FLIGHT
+      ? `<span class="muted">Colab server: checking…</span>`
+      : `<span class="muted">Colab server: not fetched yet</span>`;
+    warnBanner.classList.add("hidden");
+    if (srvList) srvList.innerHTML = `<div class="muted">No server data yet. Click Refresh Server.</div>`;
+    return;
+  }
+
+  const u = ss.usage || {};
+  const ageStr = formatAge(ss.age_s);
+  if (ss.auth_required) {
+    barText.innerHTML = `<span class="badge WARN">AUTH</span> <span>Not logged in yet — open Auth &amp; Config to login</span>`;
+  } else if (u.balance_cu !== null && u.balance_cu !== undefined) {
+    const bal = Number(u.balance_cu).toFixed(2);
+    const rate = (u.rate_cu_hr !== null && u.rate_cu_hr !== undefined) ? Number(u.rate_cu_hr).toFixed(2) + "/hr" : "?/hr";
+    const assigns = (u.assignments_count !== null && u.assignments_count !== undefined) ? u.assignments_count : (ss.count || 0);
+    const rateClass = Number(u.rate_cu_hr || 0) > 0 ? "WARN" : "PASS";
+    const staleTag = ss.stale ? ` <span class="badge WARN">stale</span>` : "";
+    const spinTag = SERVER_IN_FLIGHT ? ` <span class="muted">· refreshing…</span>` : "";
+    barText.innerHTML = `<b>Colab:</b> ${esc(bal)} CU · <span class="badge ${rateClass}">${esc(rate)}</span> · ${esc(assigns)} assigned${ageStr ? ` <span class="muted">(${esc(ageStr)})</span>` : ""}${staleTag}${spinTag}`;
+  } else if (ss.error) {
+    barText.innerHTML = `<span class="badge WARN">SERVER</span> <span class="muted">${esc(ss.error)}</span>`;
+  } else {
+    barText.innerHTML = `<b>Colab:</b> ${esc(ss.count || 0)} server session(s)${ageStr ? ` <span class="muted">(${esc(ageStr)})</span>` : ""}`;
+  }
+
+  if (ss.billing_warning) {
+    warnText.textContent = "⚠ " + (ss.billing_warning_text || "Unmanaged Colab VM active on server");
+    warnBanner.classList.remove("hidden");
+  } else {
+    warnBanner.classList.add("hidden");
+  }
+
+  if (srvList) {
+    const sessions = Array.isArray(ss.sessions) ? ss.sessions : [];
+    if (!sessions.length) {
+      srvList.innerHTML = `<div class="muted">No active Colab server assignments.</div>`;
+    } else {
+      srvList.innerHTML = `<table><thead><tr><th>Session</th><th>Endpoint</th><th>Hardware</th><th>Shape / Variant</th><th>Status</th><th>Action</th></tr></thead><tbody>` +
+        sessions.map(s => {
+          const badge = s.orphan
+            ? `<span class="badge FAIL">ORPHAN [?]</span>`
+            : s.managed
+              ? `<span class="badge PASS">MANAGED</span>`
+              : `<span class="badge WARN">UNMANAGED</span>`;
+          const sv = [s.shape, s.variant].filter(Boolean).join(" · ") || "-";
+          return `<tr><td><b>${esc(s.name)}</b> ${badge}</td><td class="muted">${esc(s.endpoint)}</td><td>${esc(s.hardware || "-")}</td><td>${esc(sv)}</td><td>${esc(s.status || "-")}</td><td><button class="danger" onclick="stopRemote('${esc(s.endpoint)}')">Stop on Colab</button></td></tr>`;
+        }).join("") + `</tbody></table>`;
+    }
+  }
+}
+
+async function refreshServerStatus(force = false) {
+  if (SERVER_IN_FLIGHT) return;
+  SERVER_IN_FLIGHT = true;
+  renderServerState();
+  try {
+    const q = force ? "?force=1" : "?max_age=15";
+    const r = await fetch("/api/server-status" + q, { method: "GET" });
+    const data = await r.json();
+    if (STATE) {
+      STATE.server_state = data;
+    }
+  } catch (e) {
+    if (force) toast("Server refresh failed: " + e.message);
+  } finally {
+    SERVER_IN_FLIGHT = false;
+    renderServerState();
+    scheduleServerPoll();
+  }
+}
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -412,6 +550,8 @@ function renderAuth() {
     : "https://ntfy.sh/my-colab-gpu";
   document.getElementById("c-wait-interval").value = STATE.config.wait_interval_s ?? 60;
   document.getElementById("c-wait-max").value = STATE.config.wait_max_min ?? 30;
+  document.getElementById("c-poll-idle").value = STATE.config.server_poll_idle_s ?? 60;
+  document.getElementById("c-poll-active").value = STATE.config.server_poll_active_s ?? 300;
 }
 
 async function refresh(initSelects = false) {
@@ -429,9 +569,11 @@ async function refresh(initSelects = false) {
     renderGpuTable();
   }
   renderProgress();
+  renderServerState();
   renderActive();
   renderHistory();
   renderAuth();
+  scheduleServerPoll();
 }
 
 async function copyField(session, field) {
@@ -442,8 +584,12 @@ async function copyField(session, field) {
   } catch (e) { toast("Copy failed: " + e.message); }
 }
 async function stopOne(session) {
-  try { await api("/api/down", { session }); toast("Stopped " + session); await refresh(); }
+  try { await api("/api/down", { session }); toast("Stopped " + session); await refresh(); refreshServerStatus(true); }
   catch (e) { toast("Error: " + e.message); }
+}
+async function stopRemote(target) {
+  try { await api("/api/stop-remote", { target }); toast("Stopped on Colab: " + target); await refresh(); refreshServerStatus(true); }
+  catch (e) { toast("Stop remote failed: " + e.message); }
 }
 async function replayId(id) {
   try { await api("/api/replay", { id, no_wait: true }); toast("Replaying #" + id); setTab("active"); await refresh(); }
@@ -515,6 +661,7 @@ document.getElementById("btn-cancel-deploy").onclick = async () => {
     await api("/api/cancel", {});
     toast("Cancelled deploy");
     await refresh();
+    refreshServerStatus(true);
   } catch (e) { toast("Cancel failed: " + e.message); }
 };
 document.getElementById("btn-dryrun").onclick = async () => {
@@ -525,9 +672,12 @@ document.getElementById("btn-dryrun").onclick = async () => {
     box.classList.remove("hidden");
   } catch (e) { toast("Dry-run failed: " + e.message); }
 };
-document.getElementById("btn-refresh-active").onclick = () => refresh();
+document.getElementById("btn-refresh-active").onclick = () => { refresh(); refreshServerStatus(true); };
+document.getElementById("btn-refresh-server").onclick = () => refreshServerStatus(true);
+document.getElementById("btn-refresh-server-active").onclick = () => refreshServerStatus(true);
+document.getElementById("btn-warn-active").onclick = () => setTab("active");
 document.getElementById("btn-stop-all").onclick = async () => {
-  try { await api("/api/down", { all: true }); toast("Stopped all deployments"); await refresh(); }
+  try { await api("/api/down", { all: true }); toast("Stopped all managed deployments"); await refresh(); refreshServerStatus(true); }
   catch (e) { toast("Error: " + e.message); }
 };
 document.getElementById("btn-install").onclick = async () => {
@@ -565,6 +715,7 @@ document.getElementById("btn-oauth-finish").onclick = async () => {
       box.classList.remove("hidden");
     }
     await refresh();
+    refreshServerStatus(true);
   } catch (e) { toast("Login failed: " + e.message); }
 };
 document.getElementById("btn-usage").onclick = async () => {
@@ -589,6 +740,8 @@ document.getElementById("btn-save-cfg").onclick = async () => {
       clear_webhook: clearWh,
       wait_interval_s: parseInt(document.getElementById("c-wait-interval").value, 10) || 60,
       wait_max_min: parseInt(document.getElementById("c-wait-max").value, 10) || 30,
+      server_poll_idle_s: parseInt(document.getElementById("c-poll-idle").value, 10) || 60,
+      server_poll_active_s: parseInt(document.getElementById("c-poll-active").value, 10) || 300,
     });
     document.getElementById("c-hf").value = "";
     document.getElementById("c-webhook").value = "";
@@ -611,7 +764,7 @@ document.getElementById("btn-test-notify").onclick = async () => {
 
 const startTab = (location.hash || "").replace("#", "") || INITIAL_TAB;
 setTab(["deploy","active","history","auth"].includes(startTab) ? startTab : "deploy");
-refresh(true).catch(e => toast("Load error: " + e.message));
+refresh(true).then(() => refreshServerStatus(false)).catch(e => toast("Load error: " + e.message));
 setInterval(async () => {
   if (!STATE) return;
   const starting = (STATE.active || []).some(a => !a.http_ready);
@@ -640,12 +793,15 @@ setInterval(async () => {
         toast("Started " + ld.session + " [" + ld.gpu + "] -> " + ld.url);
         setTab("active");
         await refresh();
+        refreshServerStatus(true);
       } else if (matched && ld.status === "error") {
         toast("Deploy failed: " + (ld.error || "unknown error"));
         await refresh();
+        refreshServerStatus(true);
       } else if (matched && ld.status === "cancelled") {
         toast("Cancelled deploy");
         await refresh();
+        refreshServerStatus(true);
       }
     }
     renderProgress();
@@ -738,7 +894,30 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                     "doctor": CLI.check_doctor(),
                     "mutualist_path": str(m_path),
                     "mutualist_json": {"endpoints": redacted_eps},
+                    "server_state": CLI.read_server_state_enriched(),
                 })
+                return
+            if path == "/api/sessions":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                cached_only = qs.get("cached", ["0"])[0].lower() in ("1", "true", "yes")
+                try:
+                    max_age = float(qs.get("max_age", ["0"])[0] or "0")
+                except ValueError:
+                    max_age = 0.0
+                self._send_json(200, CLI.fetch_server_sessions(max_age=max_age, cached_only=cached_only))
+                return
+            if path == "/api/server-status":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                force = qs.get("force", ["0"])[0].lower() in ("1", "true", "yes")
+                cached_only = qs.get("cached", ["0"])[0].lower() in ("1", "true", "yes")
+                if force:
+                    max_age = 0.0
+                else:
+                    try:
+                        max_age = float(qs.get("max_age", ["0"])[0] or "0")
+                    except ValueError:
+                        max_age = 0.0
+                self._send_json(200, CLI.fetch_server_status(max_age=max_age, cached_only=cached_only))
                 return
             if path == "/api/progress":
                 cfg = CLI.load_config()
@@ -762,8 +941,12 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                 if not cb:
                     self._send_json(200, {"ok": False, "stdout": "", "stderr": "colab CLI not installed"})
                     return
-                r = CLI.run_cmd([cb, "usage"], check=False)
-                self._send_json(200, {"ok": r.returncode == 0, "stdout": r.stdout.strip(), "stderr": r.stderr.strip()})
+                r = CLI.run_cmd([cb, "usage"], check=False, timeout=12, env=CLI.colab_env(force_file_token=True))
+                self._send_json(200, {
+                    "ok": r.returncode == 0,
+                    "stdout": CLI.strip_keyring_warnings(r.stdout),
+                    "stderr": CLI.strip_keyring_warnings(r.stderr),
+                })
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -839,7 +1022,18 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                     self._send_json(200, res)
                     return
                 if path == "/api/down":
-                    res = CLI.deploy_down(session_name=body.get("session"), stop_all=bool(body.get("all", False)))
+                    res = CLI.deploy_down(
+                        session_name=body.get("session"),
+                        stop_all=bool(body.get("all", False)),
+                        include_remote=bool(body.get("include_remote", False)),
+                    )
+                    self._send_json(200, res)
+                    return
+                if path == "/api/stop-remote":
+                    target = str(body.get("target") or "").strip()
+                    res = CLI.stop_remote_session(target)
+                    if not res.get("ok"):
+                        raise RuntimeError("; ".join(res.get("warnings") or ["stop remote failed"]))
                     self._send_json(200, res)
                     return
                 if path == "/api/replay":
@@ -935,6 +1129,10 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                         cfg["wait_interval_s"] = CLI.clamp_wait_interval_cfg(body["wait_interval_s"])
                     if "wait_max_min" in body and body.get("wait_max_min") is not None:
                         cfg["wait_max_min"] = CLI.clamp_wait_max_min(body["wait_max_min"])
+                    if "server_poll_idle_s" in body and body.get("server_poll_idle_s") is not None:
+                        cfg["server_poll_idle_s"] = CLI.clamp_server_poll_idle_s(body["server_poll_idle_s"])
+                    if "server_poll_active_s" in body and body.get("server_poll_active_s") is not None:
+                        cfg["server_poll_active_s"] = CLI.clamp_server_poll_active_s(body["server_poll_active_s"])
                     CLI.save_config(cfg)
                     CLI.sync_mutualist(cfg)
                     self._send_json(200, {"ok": True})

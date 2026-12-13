@@ -8,6 +8,7 @@ import {
   applyRecipeToDraft,
   buildDeployArgv,
   clampIndex,
+  computeServerPollMs,
   initialState,
   parseStatusJson,
   recipeAutoGpus,
@@ -17,6 +18,7 @@ import {
   sanitizeHistory,
   sanitizePresets,
   sanitizeRecipes,
+  sanitizeServerState,
   type ActiveSession,
   type AuthActionId,
   type ConfigSnapshot,
@@ -47,6 +49,7 @@ type SnapshotPayload = {
   config?: Partial<ConfigSnapshot>
   mutualist_path?: string
   gpu_busy?: GpuBusyMap
+  server_state?: unknown
 }
 
 type ProgressPayload = {
@@ -61,6 +64,9 @@ const S: PaneState = initialState()
 let isOpen = false
 let pollTimer: { cancel(): void } | null = null
 let pollInFlight = false
+let serverTimer: { cancel(): void } | null = null
+let serverTimerMs = 0
+let serverInFlight = false
 let deployCancelled = false
 
 const reason = (err: unknown) => (err as Error)?.message ?? String(err)
@@ -93,11 +99,60 @@ function stopPoll() {
   pollTimer = null
 }
 
+function stopServerPoll() {
+  serverTimer?.cancel()
+  serverTimer = null
+  serverTimerMs = 0
+}
+
 function syncPoll($: $) {
   if (needsPolling()) {
     if (!pollTimer) pollTimer = $.clock.every(6_000, () => void pollProgress($))
   } else {
     stopPoll()
+  }
+}
+
+function syncServerPoll($: $) {
+  if (!isOpen) {
+    stopServerPoll()
+    return
+  }
+  const targetMs = computeServerPollMs(S)
+  if (serverTimer && serverTimerMs === targetMs) return
+  stopServerPoll()
+  serverTimerMs = targetMs
+  serverTimer = $.clock.every(targetMs, () => void refreshServerState($, false))
+}
+
+async function refreshServerState($: $, force = false): Promise<void> {
+  if (serverInFlight) return
+  serverInFlight = true
+  S.serverRefreshing = true
+  if (isOpen) void redraw($)
+  try {
+    const args = ['server-status', '--json', ...(force ? [] : ['--max-age', '15'])]
+    const r = await runCli($, args, 28_000).catch(() => undefined)
+    if (r?.stdout) {
+      const parsed = sanitizeServerState(safeJsonParse<unknown>(r.stdout))
+      if (parsed) {
+        S.serverState = parsed
+        if (parsed.usage.stdout) {
+          S.usageText = parsed.usage.stdout.replace(/\s+/g, ' ').trim()
+        }
+        S.selServer = clampIndex(S.selServer, parsed.sessions.length)
+        if (S.active.length === 0 && parsed.sessions.length > 0) {
+          S.activeFocus = 'server'
+        } else if (parsed.sessions.length === 0 && S.activeFocus === 'server') {
+          S.activeFocus = 'local'
+        }
+      }
+    }
+  } finally {
+    serverInFlight = false
+    S.serverRefreshing = false
+    syncServerPoll($)
+    void redraw($)
   }
 }
 
@@ -150,12 +205,15 @@ async function pollProgress($: $): Promise<void> {
               $.ui.toast(`colab-gpu: GPU assigned (${sessName}${gpuTag}) -> ${ld.url ?? `http://127.0.0.1:${S.draft.port}/v1`}`)
               S.tab = 'active'
               void refreshAll($)
+              void refreshServerState($, true)
             } else if (ld.status === 'error') {
               const msg = ld.error || 'deploy failed'
               S.note = `✗ ${msg}`
               $.ui.toast(`colab-gpu: deploy failed — ${msg}`)
+              void refreshServerState($, true)
             } else if (ld.status === 'cancelled') {
               S.note = '✓ cancelled deploy'
+              void refreshServerState($, true)
             }
           }
         }
@@ -207,9 +265,17 @@ async function refreshAll($: $): Promise<void> {
     if (snap.config) S.config = { ...S.config, ...snap.config }
     if (snap.mutualist_path) S.mutualistPath = snap.mutualist_path
     if (snap.gpu_busy && typeof snap.gpu_busy === 'object') S.gpuBusy = snap.gpu_busy
+    if (snap.server_state !== undefined) {
+      const parsedServer = sanitizeServerState(snap.server_state)
+      if (parsedServer) {
+        S.serverState = parsedServer
+        S.selServer = clampIndex(S.selServer, parsedServer.sessions.length)
+      }
+    }
     S.selRecipe = clampIndex(S.selRecipe, S.recipes.length)
     S.selGpu = clampIndex(S.selGpu, GPUS.length)
     S.selActive = clampIndex(S.selActive, S.active.length)
+    S.selServer = clampIndex(S.selServer, S.serverState?.sessions.length ?? 0)
     S.selHistory = clampIndex(S.selHistory, S.history.length)
     S.selPreset = clampIndex(S.selPreset, S.presets.length)
     S.selAuth = clampIndex(S.selAuth, AUTH_ACTIONS.length)
@@ -220,6 +286,7 @@ async function refreshAll($: $): Promise<void> {
   } finally {
     S.busy = false
     syncPoll($)
+    syncServerPoll($)
     void redraw($)
   }
 }
@@ -228,6 +295,7 @@ async function togglePane($: $, initialTab?: Tab): Promise<void> {
   if (isOpen && !initialTab) {
     isOpen = false
     stopPoll()
+    stopServerPoll()
     await $.ui.close({ id: PANE_ID })
     return
   }
@@ -236,6 +304,7 @@ async function togglePane($: $, initialTab?: Tab): Promise<void> {
   isOpen = true
   S.note = ''
   void refreshAll($)
+  void refreshServerState($, false)
   await opening
 }
 
@@ -315,6 +384,7 @@ async function doDeploy($: $): Promise<void> {
   }
   if (deployCancelled) return
   await refreshAll($)
+  void refreshServerState($, true)
   if (S.active.some(a => !a.http_ready)) void pollProgress($)
 }
 
@@ -340,8 +410,10 @@ async function doCancelDeploy($: $): Promise<void> {
     S.progress = null
     S.busy = false
     stopPoll()
+    syncServerPoll($)
     void redraw($)
   }
+  void refreshServerState($, true)
 }
 
 async function doStop($: $, session?: string, all = false): Promise<void> {
@@ -350,13 +422,37 @@ async function doStop($: $, session?: string, all = false): Promise<void> {
   try {
     const args = all ? ['down', '--all', '--json'] : ['down', ...(session ? [session] : []), '--json']
     const r = await runCli($, args, 25_000)
-    S.note = r.exitCode === 0 ? `✓ stopped ${all ? 'all' : (session ?? 'active')}` : `✗ ${cliError(r, 'stop failed')}`
+    S.note = r.exitCode === 0 ? `✓ stopped ${all ? 'all managed' : (session ?? 'active')}` : `✗ ${cliError(r, 'stop failed')}`
   } catch (err) {
     S.note = `✗ ${reason(err)}`
   } finally {
     S.busy = false
   }
   await refreshAll($)
+  void refreshServerState($, true)
+}
+
+async function doStopRemote($: $, target: string): Promise<void> {
+  const trimmed = String(target || '').trim()
+  if (!trimmed) return
+  S.busy = true
+  S.note = `stopping ${trimmed} on Colab…`
+  void redraw($)
+  try {
+    const r = await runCli($, ['down', '--remote', trimmed, '--json'], 35_000)
+    const d = safeJsonParse<{ ok?: boolean; warnings?: string[]; error?: string }>(r.stdout)
+    if (r.exitCode === 0 && d?.ok !== false) {
+      S.note = `✓ stopped ${trimmed} on Colab`
+    } else {
+      S.note = `✗ ${d?.error || d?.warnings?.[0] || cliError(r, 'stop remote failed')}`
+    }
+  } catch (err) {
+    S.note = `✗ ${reason(err)}`
+  } finally {
+    S.busy = false
+  }
+  await refreshAll($)
+  void refreshServerState($, true)
 }
 
 async function doRevealToggle($: $): Promise<void> {
@@ -484,6 +580,7 @@ async function doSubmitOauthCode($: $, code: string): Promise<void> {
     S.busy = false
   }
   await refreshAll($)
+  void refreshServerState($, true)
 }
 
 async function doAuthAction($: $, action: AuthActionId, idx?: number): Promise<void> {
@@ -514,6 +611,7 @@ async function doAuthAction($: $, action: AuthActionId, idx?: number): Promise<v
       const d = safeJsonParse<{ ok?: boolean; stdout?: string; stderr?: string }>(r.stdout)
       S.usageText = (d?.stdout || d?.stderr || r.stderr || '').replace(/\s+/g, ' ').trim()
       S.note = d?.ok ? '✓ updated CU balance' : `✗ ${S.usageText || 'usage check failed'}`
+      void refreshServerState($, true)
       return
     } else if (action === 'toggle-key-mode') {
       const nextMode = S.config.api_key_mode === 'fixed' ? 'ephemeral' : 'fixed'
@@ -542,6 +640,7 @@ async function doAuthAction($: $, action: AuthActionId, idx?: number): Promise<v
       S.oauthUrl = ''
       S.oauthCode = ''
       S.usageText = ''
+      S.serverState = null
       S.note = r.exitCode === 0 ? '✓ logged out of Google Colab' : `✗ ${(r.stderr || r.stdout).trim()}`
     }
   } catch (err) {
@@ -555,10 +654,19 @@ async function doAuthAction($: $, action: AuthActionId, idx?: number): Promise<v
 
 export const register: Register = (on, _options) => {
   on('session.start', async ($, e, next) => {
+    stopPoll()
+    stopServerPoll()
+    pollInFlight = false
+    serverInFlight = false
+    S.serverState = null
+    S.serverRefreshing = false
+    S.selServer = 0
+    S.activeFocus = 'local'
     isOpen = (await $.ui.panes().catch(() => [])).some((p: { id: string }) => p.id === PANE_ID)
     const st = await runCli($, ['status', '--local', '--json'], 8_000).catch(() => undefined)
     if (st?.exitCode === 0) S.active = parseStatusJson(st.stdout)
     if (isOpen) void refreshAll($)
+    void refreshServerState($, false)
     return next(e)
   })
 
@@ -589,6 +697,7 @@ export const register: Register = (on, _options) => {
   on('ui.close', { id: PANE_ID }, async (_$, e, next) => {
     isOpen = false
     stopPoll()
+    stopServerPoll()
     S.focused = undefined
     return next(e)
   })
@@ -597,11 +706,31 @@ export const register: Register = (on, _options) => {
     const { Box, Button, Text } = $.ui.resolve(e) as Els
     const below = await next(e).catch(() => undefined)
     const first = S.active[0]
+    const ss = S.serverState
+    const warn = Boolean(ss?.billing_warning)
+    const rate = ss?.usage?.rate_cu_hr ?? 0
+    const unmanaged = ss?.unmanaged_count ?? 0
     const modelShort = String(first?.model ?? '').split('/').pop() || first?.recipe || 'model'
-    const label = first ? `${first.gpu || 'GPU'} · ${modelShort}` : 'colab-gpu'
+    let label: string
+    let iconColor: 'success' | 'error' | 'claude'
+    let openTab: Tab
+    if (first) {
+      label = `${first.gpu || 'GPU'} · ${modelShort}${warn ? ' ⚠' : ''}`
+      iconColor = warn ? 'error' : 'success'
+      openTab = 'active'
+    } else if (warn) {
+      const detail = rate > 0 ? `${rate.toFixed(2)}/hr` : `${Math.max(unmanaged, ss?.usage?.assignments_count ?? 0)} VM`
+      label = `colab-gpu ⚠ ${detail}`
+      iconColor = 'error'
+      openTab = 'active'
+    } else {
+      label = 'colab-gpu'
+      iconColor = 'claude'
+      openTab = 'deploy'
+    }
     const btn = (
-      <Button key="colab-gpu-hint" plain label={label} onPress={() => void togglePane($, first ? 'active' : 'deploy')}>
-        <Text color={first ? 'success' : 'claude'}>⚡</Text> {label}
+      <Button key="colab-gpu-hint" plain label={label} onPress={() => void togglePane($, openTab)}>
+        <Text color={iconColor}>⚡</Text> {warn && !first ? <Text color="error">{label}</Text> : label}
       </Button>
     )
     const parts = [below, btn].filter(Boolean)
@@ -622,11 +751,16 @@ export const register: Register = (on, _options) => {
         S.note = ''
         S.oauthUrl = ''
         S.selActive = clampIndex(S.selActive, S.active.length)
+        S.selServer = clampIndex(S.selServer, S.serverState?.sessions.length ?? 0)
         S.selHistory = clampIndex(S.selHistory, S.history.length)
         S.selPreset = clampIndex(S.selPreset, S.presets.length)
         void redraw($)
       },
-      refresh: () => void refreshAll($),
+      refresh: () => {
+        void refreshAll($)
+        void refreshServerState($, true)
+      },
+      refreshServer: () => void refreshServerState($, true),
       toggleDeployFocus: () => { S.deployFocus = S.deployFocus === 'recipes' ? 'gpus' : 'recipes'; void redraw($) },
       pickRecipe: (name, idx) => {
         S.selRecipe = idx
@@ -650,8 +784,22 @@ export const register: Register = (on, _options) => {
       toggleWaitGpu: () => { S.draft = { ...S.draft, waitGpu: !S.draft.waitGpu }; void redraw($) },
       deploy: () => void doDeploy($),
       cancelDeploy: () => void doCancelDeploy($),
-      selectActive: idx => { S.selActive = clampIndex(idx, S.active.length); void redraw($) },
+      selectActive: idx => {
+        S.activeFocus = 'local'
+        S.selActive = clampIndex(idx, S.active.length)
+        void redraw($)
+      },
+      selectServer: idx => {
+        S.activeFocus = 'server'
+        S.selServer = clampIndex(idx, S.serverState?.sessions.length ?? 0)
+        void redraw($)
+      },
+      toggleActiveFocus: () => {
+        S.activeFocus = S.activeFocus === 'local' ? 'server' : 'local'
+        void redraw($)
+      },
       stopOne: s => void doStop($, s, false),
+      stopRemote: endpoint => void doStopRemote($, endpoint),
       stopAll: () => void doStop($, undefined, true),
       toggleReveal: () => void doRevealToggle($),
       toggleLogs: () => {
@@ -673,7 +821,12 @@ export const register: Register = (on, _options) => {
             if (g) S.draft = { ...S.draft, gpu: g }
           }
         } else if (S.tab === 'active') {
-          S.selActive = clampIndex(S.selActive + delta, S.active.length)
+          const srvLen = S.serverState?.sessions.length ?? 0
+          if (S.activeFocus === 'server' || (S.active.length === 0 && srvLen > 0)) {
+            S.selServer = clampIndex(S.selServer + delta, srvLen)
+          } else {
+            S.selActive = clampIndex(S.selActive + delta, S.active.length)
+          }
         } else if (S.tab === 'history') {
           if (S.historyFocus === 'history') S.selHistory = clampIndex(S.selHistory + delta, S.history.length)
           else S.selPreset = clampIndex(S.selPreset + delta, S.presets.length)

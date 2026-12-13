@@ -70,6 +70,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "notify_webhook": "",
     "wait_interval_s": 60,
     "wait_max_min": 30,
+    "server_poll_idle_s": 60,
+    "server_poll_active_s": 300,
 }
 
 
@@ -127,6 +129,10 @@ def last_deploy_path() -> pathlib.Path:
 
 def gpu_busy_path() -> pathlib.Path:
     return state_dir() / "gpu-busy.json"
+
+
+def server_state_path() -> pathlib.Path:
+    return state_dir() / "server-state.json"
 
 
 def read_gpu_busy(ttl_s: int = GPU_BUSY_TTL_S) -> Dict[str, Dict[str, Any]]:
@@ -285,6 +291,22 @@ def clamp_wait_max_min(val: Any) -> int:
     except (TypeError, ValueError):
         raise ValueError("wait_max_min must be a number (1-240)") from None
     return max(1, min(n, 240))
+
+
+def clamp_server_poll_idle_s(val: Any) -> int:
+    try:
+        n = int(round(float(val)))
+    except (TypeError, ValueError):
+        raise ValueError("server_poll_idle_s must be a number (15-3600)") from None
+    return max(15, min(n, 3600))
+
+
+def clamp_server_poll_active_s(val: Any) -> int:
+    try:
+        n = int(round(float(val)))
+    except (TypeError, ValueError):
+        raise ValueError("server_poll_active_s must be a number (30-7200)") from None
+    return max(30, min(n, 7200))
 
 
 def send_notification(
@@ -737,6 +759,14 @@ def load_config() -> Dict[str, Any]:
         cfg["wait_max_min"] = clamp_wait_max_min(cfg.get("wait_max_min", 30))
     except ValueError:
         cfg["wait_max_min"] = 30
+    try:
+        cfg["server_poll_idle_s"] = clamp_server_poll_idle_s(cfg.get("server_poll_idle_s", 60))
+    except ValueError:
+        cfg["server_poll_idle_s"] = 60
+    try:
+        cfg["server_poll_active_s"] = clamp_server_poll_active_s(cfg.get("server_poll_active_s", 300))
+    except ValueError:
+        cfg["server_poll_active_s"] = 300
     raw_wh = str(cfg.get("notify_webhook") or "").strip()
     try:
         cfg["notify_webhook"] = validate_webhook_url(raw_wh)
@@ -1494,6 +1524,502 @@ def strip_keyring_warnings(text: str) -> str:
     return "\n".join(kept).strip()
 
 
+# --------------------------------------------------------------------------- Colab server-state visibility
+
+_USAGE_BALANCE_RE = re.compile(r"(?:current\s+)?balance\s*:\s*([0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE)
+_USAGE_RATE_RE = re.compile(r"(?:usage\s+)?rate\s*:\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:cu\s*)?/\s*h(?:r)?", re.IGNORECASE)
+_USAGE_ASSIGN_RE = re.compile(r"active\s+assignments\s*:\s*([0-9]+)", re.IGNORECASE)
+_SESSION_LINE_RE = re.compile(r"^\[([^\]]+)\]\s+(\S+)(?:\s*\|\s*(.*))?$")
+
+
+def _is_colab_auth_error(text: str) -> bool:
+    low = (text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "authorization code",
+            "visit this url",
+            "eof when reading a line",
+            "not logged in",
+            "no credentials",
+            "invalid_grant",
+        )
+    )
+
+
+def parse_usage_output(stdout: str) -> Dict[str, Any]:
+    clean = strip_keyring_warnings(stdout or "")
+    balance_cu: Optional[float] = None
+    rate_cu_hr: Optional[float] = None
+    assignments_count: Optional[int] = None
+
+    m_bal = _USAGE_BALANCE_RE.search(clean)
+    if m_bal is not None:
+        try:
+            balance_cu = float(m_bal.group(1).replace(",", ""))
+        except ValueError:
+            balance_cu = None
+
+    m_rate = _USAGE_RATE_RE.search(clean)
+    if m_rate is not None:
+        try:
+            rate_cu_hr = float(m_rate.group(1).replace(",", ""))
+        except ValueError:
+            rate_cu_hr = None
+
+    m_assign = _USAGE_ASSIGN_RE.search(clean)
+    if m_assign is not None:
+        try:
+            assignments_count = int(m_assign.group(1))
+        except ValueError:
+            assignments_count = None
+
+    return {
+        "balance_cu": balance_cu,
+        "rate_cu_hr": rate_cu_hr,
+        "assignments_count": assignments_count,
+        "stdout": clean,
+    }
+
+
+def parse_colab_sessions(stdout: str, local_sessions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    clean = strip_keyring_warnings(stdout or "")
+    local_names = {str(s.get("session") or "") for s in (local_sessions or []) if isinstance(s, dict) and s.get("session")}
+    parsed: List[Dict[str, Any]] = []
+    for raw_line in clean.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("[colab]"):
+            continue
+        if line.lower().startswith("no active sessions"):
+            continue
+        m = _SESSION_LINE_RE.match(line)
+        if not m:
+            continue
+        name = m.group(1).strip()
+        endpoint = m.group(2).strip()
+        tail = m.group(3) or ""
+        fields: Dict[str, str] = {}
+        for part in tail.split("|"):
+            part = part.strip()
+            if ":" in part:
+                k, v = part.split(":", 1)
+                fields[k.strip().lower()] = v.strip()
+        orphan = (name == "?")
+        managed = (not orphan) and (name in local_names)
+        parsed.append({
+            "name": name,
+            "endpoint": endpoint,
+            "hardware": fields.get("hardware", ""),
+            "shape": fields.get("shape", ""),
+            "variant": fields.get("variant", ""),
+            "status": fields.get("status", ""),
+            "managed": managed,
+            "orphan": orphan,
+            "local_session": name if managed else "",
+            "raw": line,
+        })
+    return parsed
+
+
+def _empty_usage() -> Dict[str, Any]:
+    return {
+        "balance_cu": None,
+        "rate_cu_hr": None,
+        "assignments_count": None,
+        "stdout": "",
+    }
+
+
+def enrich_server_state(raw_state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw_state, dict):
+        return None
+    state = dict(raw_state)
+    local_sessions = list_sessions_state()
+    local_names = {str(s.get("session") or "") for s in local_sessions if isinstance(s, dict) and s.get("session")}
+
+    raw_sessions = state.get("sessions")
+    sessions: List[Dict[str, Any]] = []
+    if isinstance(raw_sessions, list):
+        for item in raw_sessions:
+            if not isinstance(item, dict):
+                continue
+            s = dict(item)
+            name = str(s.get("name") or "")
+            orphan = bool(s.get("orphan", False)) or (name == "?")
+            managed = (not orphan) and (name in local_names)
+            s["name"] = name
+            s["endpoint"] = str(s.get("endpoint") or "")
+            s["hardware"] = str(s.get("hardware") or "")
+            s["shape"] = str(s.get("shape") or "")
+            s["variant"] = str(s.get("variant") or "")
+            s["status"] = str(s.get("status") or "")
+            s["orphan"] = orphan
+            s["managed"] = managed
+            s["local_session"] = name if managed else ""
+            sessions.append(s)
+
+    managed_count = sum(1 for s in sessions if s["managed"])
+    unmanaged_count = sum(1 for s in sessions if not s["managed"])
+
+    usage_raw = state.get("usage")
+    usage = dict(_empty_usage())
+    if isinstance(usage_raw, dict):
+        usage["balance_cu"] = usage_raw.get("balance_cu")
+        usage["rate_cu_hr"] = usage_raw.get("rate_cu_hr")
+        usage["assignments_count"] = usage_raw.get("assignments_count")
+        usage["stdout"] = str(usage_raw.get("stdout") or "")
+
+    fetched_epoch = state.get("fetched_epoch")
+    sessions_epoch = state.get("sessions_fetched_epoch")
+    eff_epoch = 0.0
+    for cand in (fetched_epoch, sessions_epoch):
+        if isinstance(cand, (int, float)) and cand > 0:
+            eff_epoch = max(eff_epoch, float(cand))
+    age_s: Optional[int] = max(0, int(time.time() - eff_epoch)) if eff_epoch > 0 else None
+
+    deploying_now = bool(read_progress())
+    auth_required = bool(state.get("auth_required", False))
+    billing_warning = False
+    billing_warning_text = ""
+
+    if not deploying_now and not auth_required:
+        rate = float(usage.get("rate_cu_hr") or 0.0)
+        assigns = int(usage.get("assignments_count") or 0)
+        unmanaged = unmanaged_count
+        if rate > 0 and len(local_sessions) == 0:
+            billing_warning = True
+            billing_warning_text = (
+                f"Colab burning {rate:.2f} CU/hr ({max(assigns, len(sessions))} assigned) "
+                "with 0 helper sessions — open Active to stop"
+            )
+        elif (assigns > 0 or unmanaged > 0) and len(local_sessions) == 0:
+            billing_warning = True
+            billing_warning_text = (
+                f"{max(assigns, unmanaged)} unmanaged Colab VM(s) active "
+                "with 0 helper sessions — open Active to stop"
+            )
+        elif unmanaged > 0:
+            billing_warning = True
+            billing_warning_text = f"{unmanaged} unmanaged Colab VM(s) active on server — check Active tab"
+
+    state["usage"] = usage
+    state["sessions"] = sessions
+    state["count"] = len(sessions)
+    state["managed_count"] = managed_count
+    state["unmanaged_count"] = unmanaged_count
+    state["age_s"] = age_s
+    state["billing_warning"] = billing_warning
+    state["billing_warning_text"] = billing_warning_text
+    state.setdefault("ok", False)
+    state.setdefault("cached", False)
+    state.setdefault("stale", False)
+    state.setdefault("auth_required", False)
+    state.setdefault("error", "")
+    state.setdefault("fetched_at", "")
+    state.setdefault("fetched_epoch", 0)
+    return state
+
+
+def read_server_state_enriched() -> Optional[Dict[str, Any]]:
+    raw = load_json_file(server_state_path(), None)
+    if not isinstance(raw, dict):
+        return None
+    return enrich_server_state(raw)
+
+
+def invalidate_server_state_cache() -> None:
+    raw = load_json_file(server_state_path(), None)
+    if not isinstance(raw, dict):
+        return
+    raw["fetched_epoch"] = 0
+    raw["sessions_fetched_epoch"] = 0
+    raw["stale"] = True
+    try:
+        atomic_write_json(server_state_path(), raw, mode=0o600)
+    except OSError:
+        pass
+
+
+def prune_server_state_target(target: str) -> None:
+    raw = load_json_file(server_state_path(), None)
+    if not isinstance(raw, dict):
+        return
+    t = (target or "").strip()
+    if isinstance(raw.get("sessions"), list) and t:
+        raw["sessions"] = [
+            s for s in raw["sessions"]
+            if isinstance(s, dict) and s.get("endpoint") != t and s.get("name") != t
+        ]
+        raw["count"] = len(raw["sessions"])
+    raw["fetched_epoch"] = 0
+    raw["sessions_fetched_epoch"] = 0
+    raw["stale"] = True
+    try:
+        atomic_write_json(server_state_path(), raw, mode=0o600)
+    except OSError:
+        pass
+
+
+def _no_cache_server_state(error: str) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "cached": True,
+        "stale": False,
+        "auth_required": False,
+        "error": error,
+        "fetched_at": "",
+        "fetched_epoch": 0,
+        "sessions_fetched_epoch": 0,
+        "age_s": None,
+        "usage": _empty_usage(),
+        "sessions": [],
+        "count": 0,
+        "managed_count": 0,
+        "unmanaged_count": 0,
+        "billing_warning": False,
+        "billing_warning_text": "",
+    }
+
+
+def fetch_server_sessions(max_age: float = 0.0, cached_only: bool = False) -> Dict[str, Any]:
+    prev_raw = load_json_file(server_state_path(), None)
+    prev = prev_raw if isinstance(prev_raw, dict) else None
+
+    if cached_only:
+        if prev:
+            enriched = enrich_server_state(prev)
+            assert enriched is not None
+            enriched["cached"] = True
+            return enriched
+        return _no_cache_server_state("no cached server state")
+
+    if max_age > 0 and prev and prev.get("ok") and not prev.get("stale"):
+        ep = max(float(prev.get("sessions_fetched_epoch") or 0), float(prev.get("fetched_epoch") or 0))
+        if ep > 0 and (time.time() - ep) < max_age:
+            enriched = enrich_server_state(prev)
+            assert enriched is not None
+            enriched["cached"] = True
+            return enriched
+
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    if not colab_bin:
+        res = _no_cache_server_state(f"`colab` CLI not installed. Run: bash {INSTALL_SCRIPT}")
+        res["cached"] = False
+        return res
+
+    r_sess = run_cmd([colab_bin, "sessions"], check=False, timeout=12, env=colab_env(force_file_token=True))
+    out_text = strip_keyring_warnings(r_sess.stdout)
+    err_text = strip_keyring_warnings(r_sess.stderr)
+    now_ep = int(time.time())
+    now_str = now_iso()
+
+    if r_sess.returncode != 0:
+        combined = f"{out_text}\n{err_text}".strip()
+        if _is_colab_auth_error(combined):
+            payload: Dict[str, Any] = {
+                "ok": False,
+                "cached": False,
+                "stale": False,
+                "auth_required": True,
+                "error": "Not logged in yet — pick Login (OAuth2) first.",
+                "fetched_at": now_str,
+                "fetched_epoch": now_ep,
+                "sessions_fetched_epoch": now_ep,
+                "usage": _empty_usage(),
+                "sessions": [],
+            }
+            atomic_write_json(server_state_path(), payload, mode=0o600)
+            enriched = enrich_server_state(payload)
+            assert enriched is not None
+            return enriched
+
+        payload = {
+            "ok": False,
+            "cached": False,
+            "stale": True,
+            "auth_required": False,
+            "error": combined or f"colab sessions failed ({r_sess.returncode})",
+            "fetched_at": str(prev.get("fetched_at") or "") if prev else "",
+            "fetched_epoch": int(prev.get("fetched_epoch") or 0) if prev else 0,
+            "sessions_fetched_epoch": int(prev.get("sessions_fetched_epoch") or 0) if prev else 0,
+            "usage": dict(prev["usage"]) if (prev and isinstance(prev.get("usage"), dict)) else _empty_usage(),
+            "sessions": list(prev["sessions"]) if (prev and isinstance(prev.get("sessions"), list)) else [],
+        }
+        atomic_write_json(server_state_path(), payload, mode=0o600)
+        enriched = enrich_server_state(payload)
+        assert enriched is not None
+        return enriched
+
+    local_sessions = list_sessions_state()
+    sessions = parse_colab_sessions(out_text, local_sessions)
+    prev_usage = dict(prev["usage"]) if (prev and isinstance(prev.get("usage"), dict)) else _empty_usage()
+    prev_usage_ep = int(prev.get("fetched_epoch") or 0) if prev else 0
+    payload = {
+        "ok": True,
+        "cached": False,
+        "stale": False,
+        "auth_required": False,
+        "error": "",
+        "fetched_at": now_str,
+        "fetched_epoch": prev_usage_ep,
+        "sessions_fetched_epoch": now_ep,
+        "usage": prev_usage,
+        "sessions": sessions,
+    }
+    atomic_write_json(server_state_path(), payload, mode=0o600)
+    enriched = enrich_server_state(payload)
+    assert enriched is not None
+    enriched["cached"] = False
+    return enriched
+
+
+def fetch_server_status(max_age: float = 0.0, cached_only: bool = False) -> Dict[str, Any]:
+    prev_raw = load_json_file(server_state_path(), None)
+    prev = prev_raw if isinstance(prev_raw, dict) else None
+
+    if cached_only:
+        if prev:
+            enriched = enrich_server_state(prev)
+            assert enriched is not None
+            enriched["cached"] = True
+            return enriched
+        return _no_cache_server_state("no cached server state")
+
+    if max_age > 0 and prev and prev.get("ok") and not prev.get("stale"):
+        ep = float(prev.get("fetched_epoch") or 0)
+        if ep > 0 and (time.time() - ep) < max_age:
+            enriched = enrich_server_state(prev)
+            assert enriched is not None
+            enriched["cached"] = True
+            return enriched
+
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    if not colab_bin:
+        res = _no_cache_server_state(f"`colab` CLI not installed. Run: bash {INSTALL_SCRIPT}")
+        res["cached"] = False
+        return res
+
+    r_usage = run_cmd([colab_bin, "usage"], check=False, timeout=12, env=colab_env(force_file_token=True))
+    r_sess = run_cmd([colab_bin, "sessions"], check=False, timeout=12, env=colab_env(force_file_token=True))
+
+    u_out = strip_keyring_warnings(r_usage.stdout)
+    u_err = strip_keyring_warnings(r_usage.stderr)
+    s_out = strip_keyring_warnings(r_sess.stdout)
+    s_err = strip_keyring_warnings(r_sess.stderr)
+
+    now_ep = int(time.time())
+    now_str = now_iso()
+
+    usage_auth_err = r_usage.returncode != 0 and _is_colab_auth_error(f"{u_out}\n{u_err}")
+    sess_auth_err = r_sess.returncode != 0 and _is_colab_auth_error(f"{s_out}\n{s_err}")
+    if usage_auth_err or sess_auth_err:
+        payload: Dict[str, Any] = {
+            "ok": False,
+            "cached": False,
+            "stale": False,
+            "auth_required": True,
+            "error": "Not logged in yet — pick Login (OAuth2) first.",
+            "fetched_at": now_str,
+            "fetched_epoch": now_ep,
+            "sessions_fetched_epoch": now_ep,
+            "usage": _empty_usage(),
+            "sessions": [],
+        }
+        atomic_write_json(server_state_path(), payload, mode=0o600)
+        enriched = enrich_server_state(payload)
+        assert enriched is not None
+        return enriched
+
+    errors: List[str] = []
+    if r_usage.returncode == 0:
+        usage = parse_usage_output(u_out)
+    else:
+        usage = dict(prev["usage"]) if (prev and isinstance(prev.get("usage"), dict)) else _empty_usage()
+        errors.append(f"usage: {u_err or u_out or f'exit {r_usage.returncode}'}")
+
+    local_sessions = list_sessions_state()
+    if r_sess.returncode == 0:
+        sessions = parse_colab_sessions(s_out, local_sessions)
+    else:
+        sessions = list(prev["sessions"]) if (prev and isinstance(prev.get("sessions"), list)) else []
+        errors.append(f"sessions: {s_err or s_out or f'exit {r_sess.returncode}'}")
+
+    ok = (r_usage.returncode == 0 and r_sess.returncode == 0)
+    prev_fetched_at = str(prev.get("fetched_at") or "") if prev else ""
+    prev_fetched_ep = int(prev.get("fetched_epoch") or 0) if prev else 0
+    prev_sess_ep = int(prev.get("sessions_fetched_epoch") or 0) if prev else 0
+
+    payload = {
+        "ok": ok,
+        "cached": False,
+        "stale": not ok,
+        "auth_required": False,
+        "error": "; ".join(errors),
+        "fetched_at": now_str if ok else (prev_fetched_at or now_str),
+        "fetched_epoch": now_ep if ok else prev_fetched_ep,
+        "sessions_fetched_epoch": now_ep if r_sess.returncode == 0 else prev_sess_ep,
+        "usage": usage,
+        "sessions": sessions,
+    }
+    atomic_write_json(server_state_path(), payload, mode=0o600)
+    enriched = enrich_server_state(payload)
+    assert enriched is not None
+    enriched["cached"] = False
+    return enriched
+
+
+def stop_remote_session(target: str) -> Dict[str, Any]:
+    cleaned = (target or "").strip()
+    if not cleaned or cleaned.startswith("-") or any(ord(c) < 32 or c.isspace() for c in cleaned):
+        raise ValueError(f"Invalid remote target '{target}': must be a non-empty session name or endpoint not starting with '-'")
+
+    cfg = load_config()
+    colab_bin = resolve_colab_bin(cfg)
+    if not colab_bin:
+        raise RuntimeError(f"`colab` CLI not found. Run: bash {INSTALL_SCRIPT}")
+
+    r = run_cmd([colab_bin, "stop", "-s", cleaned], check=False, timeout=25, env=colab_env(force_file_token=True))
+    warnings: List[str] = []
+    ok = (r.returncode == 0)
+    if not ok:
+        err_msg = strip_keyring_warnings(r.stderr or r.stdout) or f"colab stop failed ({r.returncode})"
+        warnings.append(f"colab stop {cleaned}: {err_msg}")
+
+    # Clean up local session state if target matches a managed local session
+    matched_local = None
+    for rec in list_sessions_state():
+        if rec.get("session") == cleaned:
+            matched_local = rec
+            break
+    if matched_local:
+        sname = matched_local["session"]
+        pid = matched_local.get("tunnel_pid")
+        if pid_alive(pid):
+            try:
+                terminate_process_group(int(pid), wait_s=0.4)
+            except OSError as e:
+                warnings.append(f"kill tunnel {pid}: {e}")
+        cleanup_ssh_control_socket(sname)
+        delete_session_state(sname)
+        mark_history_stopped(matched_local.get("history_id"), sname)
+    else:
+        cleanup_ssh_control_socket(cleaned)
+
+    synced = sync_mutualist(cfg)
+    prune_server_state_target(cleaned)
+    return {
+        "ok": ok,
+        "target": cleaned,
+        "stopped": [cleaned] if ok else [],
+        "warnings": warnings,
+        "mutualist_files": synced,
+    }
+
+
 _ACTIVE_CHILD_PGIDS: set[int] = set()
 _CANCEL_EVENT = threading.Event()
 
@@ -2089,6 +2615,7 @@ def deploy_up(
                 run_cmd([colab_bin, "stop", "-s", resolved_session], check=False, timeout=20, env=colab_env(force_file_token=True))
             except Exception:
                 pass
+            invalidate_server_state_cache()
         write_last_deploy(
             status="cancelled",
             session=resolved_session,
@@ -2107,6 +2634,7 @@ def deploy_up(
                 run_cmd([colab_bin, "stop", "-s", resolved_session], check=False, timeout=20, env=colab_env(force_file_token=True))
             except Exception:
                 pass
+            invalidate_server_state_cache()
         write_last_deploy(
             status="error",
             session=resolved_session,
@@ -2166,6 +2694,7 @@ def deploy_up(
     if wait_gpu:
         rec["waited_rounds"] = wait_round
     save_session_state(rec)
+    invalidate_server_state_cache()
     synced = sync_mutualist(cfg)
     rec["mutualist_files"] = synced
     write_last_deploy(
@@ -2185,7 +2714,11 @@ def deploy_up(
     return rec
 
 
-def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> Dict[str, Any]:
+def deploy_down(
+    session_name: Optional[str] = None,
+    stop_all: bool = False,
+    include_remote: bool = False,
+) -> Dict[str, Any]:
     cfg = load_config()
     colab_bin = resolve_colab_bin(cfg)
 
@@ -2197,6 +2730,7 @@ def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> D
         targets = [one] if one else []
 
     stopped: List[str] = []
+    stopped_remote: List[str] = []
     warnings: List[str] = []
 
     if not targets and session_name:
@@ -2209,7 +2743,8 @@ def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> D
             else:
                 warnings.append((r.stderr or r.stdout).strip())
         synced = sync_mutualist(cfg)
-        return {"stopped": stopped, "warnings": warnings, "mutualist_files": synced}
+        invalidate_server_state_cache()
+        return {"stopped": stopped, "stopped_remote": stopped_remote, "warnings": warnings, "mutualist_files": synced}
 
     for rec in targets:
         sname = rec["session"]
@@ -2228,8 +2763,33 @@ def deploy_down(session_name: Optional[str] = None, stop_all: bool = False) -> D
         mark_history_stopped(rec.get("history_id"), sname)
         stopped.append(sname)
 
+    if stop_all and include_remote and colab_bin:
+        r_list = run_cmd([colab_bin, "sessions"], check=False, timeout=12, env=colab_env(force_file_token=True))
+        if r_list.returncode == 0:
+            remote_sessions = parse_colab_sessions(r_list.stdout, list_sessions_state())
+            stopped_set = set(stopped)
+            for rs in remote_sessions:
+                ep = rs.get("endpoint") or ""
+                rname = rs.get("name") or ""
+                if not ep or ep in stopped_set or (rname and rname != "?" and rname in stopped_set):
+                    continue
+                if ep.startswith("-"):
+                    continue
+                r_stop = run_cmd([colab_bin, "stop", "-s", ep], check=False, timeout=25, env=colab_env(force_file_token=True))
+                if r_stop.returncode == 0:
+                    stopped.append(ep)
+                    stopped_remote.append(ep)
+                    stopped_set.add(ep)
+                else:
+                    err_txt = strip_keyring_warnings(r_stop.stderr or r_stop.stdout)
+                    warnings.append(f"colab stop {ep}: {err_txt or f'exit {r_stop.returncode}'}")
+        else:
+            err_txt = strip_keyring_warnings(r_list.stderr or r_list.stdout)
+            warnings.append(f"colab sessions: {err_txt or f'exit {r_list.returncode}'}")
+
     synced = sync_mutualist(cfg)
-    return {"stopped": stopped, "warnings": warnings, "mutualist_files": synced}
+    invalidate_server_state_cache()
+    return {"stopped": stopped, "stopped_remote": stopped_remote, "warnings": warnings, "mutualist_files": synced}
 
 
 def cancel_deploy() -> Dict[str, Any]:
@@ -2294,6 +2854,7 @@ def cancel_deploy() -> Dict[str, Any]:
             err_txt = strip_keyring_warnings(r.stderr or r.stdout)
             if err_txt and "not found" not in err_txt.lower():
                 warnings.append(f"colab stop {session}: {err_txt}")
+    invalidate_server_state_cache()
 
     return {
         "cancelled": True,
@@ -2465,6 +3026,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         "config": masked_cfg,
         "mutualist_path": str(cfg.get("mutualist_endpoints_file") or default_mutualist_path()),
         "gpu_busy": read_gpu_busy(),
+        "server_state": read_server_state_enriched(),
     }
     print(json.dumps(payload, indent=2))
     return 0
@@ -2497,27 +3059,88 @@ def cmd_recipes(args: argparse.Namespace) -> int:
 def cmd_usage(args: argparse.Namespace) -> int:
     cfg = load_config()
     colab_bin = resolve_colab_bin(cfg)
+    fetched_at = now_iso()
     if not colab_bin:
         msg = f"`colab` CLI not installed. Run: bash {INSTALL_SCRIPT}"
         if args.json:
-            print(json.dumps({"ok": False, "stdout": "", "stderr": msg}, indent=2))
+            print(json.dumps({
+                "ok": False,
+                "stdout": "",
+                "stderr": msg,
+                "balance_cu": None,
+                "rate_cu_hr": None,
+                "assignments_count": None,
+                "fetched_at": fetched_at,
+            }, indent=2))
         else:
             print(f"error: {msg}", file=sys.stderr)
         return 1
     r = run_cmd([colab_bin, "usage"], check=False, timeout=12, env=colab_env(force_file_token=True))
     out_text = strip_keyring_warnings(r.stdout)
     err_text = strip_keyring_warnings(r.stderr)
-    if r.returncode != 0 and ("authorization code" in (out_text + err_text).lower() or "visit this url" in (out_text + err_text).lower()):
+    if r.returncode != 0 and _is_colab_auth_error(f"{out_text}\n{err_text}"):
         err_text = "Not logged in yet — pick Login (OAuth2) first."
         out_text = ""
+    parsed = parse_usage_output(out_text) if r.returncode == 0 else _empty_usage()
     if args.json:
-        print(json.dumps({"ok": r.returncode == 0, "stdout": out_text, "stderr": err_text}, indent=2))
+        print(json.dumps({
+            "ok": r.returncode == 0,
+            "stdout": out_text,
+            "stderr": err_text,
+            "balance_cu": parsed["balance_cu"],
+            "rate_cu_hr": parsed["rate_cu_hr"],
+            "assignments_count": parsed["assignments_count"],
+            "fetched_at": fetched_at,
+        }, indent=2))
     else:
         if out_text:
             print(out_text)
         if err_text:
             print(err_text, file=sys.stderr)
     return r.returncode
+
+
+def cmd_sessions(args: argparse.Namespace) -> int:
+    res = fetch_server_sessions(max_age=float(args.max_age or 0.0), cached_only=bool(args.cached))
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if (res.get("ok") or (res.get("cached") and not res.get("error"))) else 1
+    if res.get("error") and not res.get("sessions"):
+        print(f"error: {res['error']}", file=sys.stderr)
+        return 1
+    if not res.get("sessions"):
+        print("No active Colab server sessions.")
+    else:
+        for s in res["sessions"]:
+            tag = "ORPHAN ?" if s.get("orphan") else ("MANAGED" if s.get("managed") else "UNMANAGED")
+            meta = " | ".join(x for x in (s.get("hardware"), s.get("shape"), s.get("variant"), s.get("status")) if x)
+            print(f"[{s['name']}] {s['endpoint']}  [{tag}]" + (f"  {meta}" if meta else ""))
+    if res.get("billing_warning") and res.get("billing_warning_text"):
+        print(f"WARNING: {res['billing_warning_text']}", file=sys.stderr)
+    if res.get("error"):
+        print(f"warning: {res['error']}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_server_status(args: argparse.Namespace) -> int:
+    res = fetch_server_status(max_age=float(args.max_age or 0.0), cached_only=bool(args.cached))
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if (res.get("ok") or (res.get("cached") and not res.get("error"))) else 1
+    u = res.get("usage") or {}
+    bal = f"{u['balance_cu']:.2f} CU" if u.get("balance_cu") is not None else "unknown"
+    rate = f"{u['rate_cu_hr']:.2f}/hr" if u.get("rate_cu_hr") is not None else "unknown"
+    assigns = u.get("assignments_count") if u.get("assignments_count") is not None else res.get("count", 0)
+    print(f"Colab: {bal} | rate: {rate} | assignments: {assigns} | server sessions: {res.get('count', 0)}")
+    for s in res.get("sessions") or []:
+        tag = "ORPHAN ?" if s.get("orphan") else ("MANAGED" if s.get("managed") else "UNMANAGED")
+        meta = " | ".join(x for x in (s.get("hardware"), s.get("shape"), s.get("variant"), s.get("status")) if x)
+        print(f"  [{s['name']}] {s['endpoint']}  [{tag}]" + (f"  {meta}" if meta else ""))
+    if res.get("billing_warning") and res.get("billing_warning_text"):
+        print(f"WARNING: {res['billing_warning_text']}", file=sys.stderr)
+    if res.get("error"):
+        print(f"warning: {res['error']}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
 
 
 def cmd_auth_url(args: argparse.Namespace) -> int:
@@ -2685,6 +3308,7 @@ def cmd_logout(_args: argparse.Namespace) -> int:
     colab_bin = resolve_colab_bin(cfg)
     if colab_bin:
         run_cmd([colab_bin, "logout"], check=False, timeout=8, env=colab_env(force_file_token=True))
+    invalidate_server_state_cache()
     print("Logged out of Google Colab." if removed_file else "Cleared Google Colab credentials.")
     return 0
 
@@ -2972,7 +3596,27 @@ def cmd_info(args: argparse.Namespace) -> int:
 
 
 def cmd_down(args: argparse.Namespace) -> int:
-    res = deploy_down(session_name=args.session, stop_all=args.all)
+    if getattr(args, "include_remote", False) and not args.all:
+        raise ValueError("--include-remote is only valid with --all")
+    remote_target = getattr(args, "remote", None)
+    if remote_target is not None:
+        if args.all or args.session:
+            raise ValueError("--remote cannot be combined with a session name or --all")
+        res = stop_remote_session(remote_target)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            if res["ok"]:
+                print(f"Stopped on Colab: {res['target']}")
+            for w in res["warnings"]:
+                print(f"warning: {w}", file=sys.stderr)
+        return 0 if res["ok"] else 1
+
+    res = deploy_down(
+        session_name=args.session,
+        stop_all=args.all,
+        include_remote=bool(getattr(args, "include_remote", False)),
+    )
     if args.json:
         print(json.dumps(res, indent=2))
     else:
@@ -3237,6 +3881,18 @@ def cmd_config(args: argparse.Namespace) -> int:
             except ValueError as e:
                 print(f"error: {e}", file=sys.stderr)
                 return 2
+        elif k == "server_poll_idle_s":
+            try:
+                cfg[k] = clamp_server_poll_idle_s(v)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+        elif k == "server_poll_active_s":
+            try:
+                cfg[k] = clamp_server_poll_active_s(v)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
         else:
             cfg[k] = v
         save_config(cfg)
@@ -3386,10 +4042,21 @@ def cmd_ui(_args: argparse.Namespace) -> int:
     while True:
         cfg = load_config()
         st = collect_status(local_only=True)
+        ss = read_server_state_enriched()
         cb = resolve_colab_bin(cfg)
         sub_lines = []
         if not cb:
             sub_lines.append("⚠ google-colab-cli not installed yet — pick 'Setup & Auth -> Install'")
+        if ss:
+            u = ss.get("usage") or {}
+            if ss.get("auth_required"):
+                sub_lines.append("Colab: not logged in")
+            elif u.get("balance_cu") is not None:
+                rate_s = f"{u['rate_cu_hr']:.2f}/hr" if u.get("rate_cu_hr") is not None else "?/hr"
+                assigns = u.get("assignments_count") if u.get("assignments_count") is not None else ss.get("count", 0)
+                sub_lines.append(f"Colab: {u['balance_cu']:.2f} CU · {rate_s} · {assigns} assigned")
+            if ss.get("billing_warning") and ss.get("billing_warning_text"):
+                sub_lines.append(f"⚠ {ss['billing_warning_text']}")
         if st["active"]:
             for r in st["active"]:
                 sub_lines.append(f"ACTIVE: {r['session']} [{r['gpu']}] -> {r['url']} ({r['model']})")
@@ -3399,9 +4066,11 @@ def cmd_ui(_args: argparse.Namespace) -> int:
         main_items: List[Tuple[str, str]] = []
         if not cb:
             main_items.append(("install", "Install google-colab-cli (isolated venv + ~/.local/bin)"))
+        srv_cnt = ss.get("count", 0) if ss else 0
         main_items += [
             ("deploy", "Deploy model (pick Recipe -> GPU from list)"),
-            ("active", f"Active deployments ({len(st['active'])}) — url / model / api_key / stop"),
+            ("active", f"Active deployments ({len(st['active'])} managed, {srv_cnt} server) — url / model / api_key / stop"),
+            ("refresh_server", "Refresh Colab server status (CU balance & server sessions)"),
             ("history", "Replay from deployment history"),
             ("presets", "Run or save named presets"),
             ("setup", "Setup & Auth (Google login, CU balance, HF token, API key mode, mutualist)"),
@@ -3411,6 +4080,12 @@ def cmd_ui(_args: argparse.Namespace) -> int:
         choice = pick_from_list("colab-gpu", main_items, subtitle=" | ".join(sub_lines))
         if choice in (None, "quit"):
             return 0
+
+        if choice == "refresh_server":
+            cmd_server_status(argparse.Namespace(json=False, cached=False, max_age=0.0))
+            if sys.stdin.isatty():
+                input("\nPress Enter to continue...")
+            continue
 
         if choice == "install":
             cmd_install(argparse.Namespace(dry_run=False, json=False))
@@ -3457,19 +4132,42 @@ def cmd_ui(_args: argparse.Namespace) -> int:
                 input("\nPress Enter to continue...")
 
         elif choice == "active":
-            if not st["active"]:
-                print("No active deployments.")
+            srv_sessions = (ss.get("sessions") or []) if ss else []
+            unmanaged_srv = [s for s in srv_sessions if not s.get("managed")]
+            if not st["active"] and not unmanaged_srv:
+                print("No active deployments or unmanaged server sessions.")
                 if sys.stdin.isatty():
                     input("\nPress Enter to continue...")
                 continue
-            act_items = [(r["session"], f"{r['session']} [{r['gpu']}] · {r['url']} · {r['model']}") for r in st["active"]]
-            act_items.append(("__stop_all__", "Stop ALL active deployments (save CU)"))
-            picked = pick_from_list("Active Deployments", act_items)
+            act_items: List[Tuple[str, str]] = [
+                (r["session"], f"[MANAGED] {r['session']} [{r['gpu']}] · {r['url']} · {r['model']}")
+                for r in st["active"]
+            ]
+            for s in unmanaged_srv:
+                tag = "ORPHAN ?" if s.get("orphan") else "UNMANAGED"
+                meta = " · ".join(x for x in (s.get("hardware"), s.get("shape"), s.get("variant")) if x)
+                act_items.append((f"__remote__:{s['endpoint']}", f"[{tag}] [{s['name']}] {s['endpoint']} · {meta} — Stop on Colab"))
+            if st["active"]:
+                act_items.append(("__stop_all__", "Stop ALL managed deployments (save CU)"))
+            act_items.append(("__refresh_server__", "Refresh Colab server status"))
+            picked = pick_from_list("Active Deployments & Colab Server Assignments", act_items)
             if not picked:
                 continue
-            if picked == "__stop_all__":
+            if picked == "__refresh_server__":
+                cmd_server_status(argparse.Namespace(json=False, cached=False, max_age=0.0))
+            elif picked == "__stop_all__":
                 res = deploy_down(stop_all=True)
                 print(f"Stopped: {', '.join(res['stopped']) or 'none'}")
+            elif picked.startswith("__remote__:"):
+                ep = picked.split(":", 1)[1]
+                try:
+                    res = stop_remote_session(ep)
+                    if res["ok"]:
+                        print(f"Stopped on Colab: {ep}")
+                    for w in res["warnings"]:
+                        print(f"warning: {w}")
+                except Exception as e:
+                    print(f"stop remote failed: {e}")
             else:
                 sub_act = pick_from_list(f"Session: {picked}", [
                     ("info", "Show full connection (url, model, api_key + mutualist path)"),
@@ -3655,6 +4353,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_usage)
 
+    sp = sub.add_parser("sessions", help="List live Google Colab server sessions/assignments (cross-referenced with local state)")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--cached", action="store_true", help="Return cached server-state.json without calling Colab API")
+    sp.add_argument("--max-age", type=float, default=0.0, help="Use cache if fresher than SECONDS")
+    sp.set_defaults(func=cmd_sessions)
+
+    sp = sub.add_parser("server-status", help="Fetch combined Google Colab CU balance, burn rate, and server assignments")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--cached", action="store_true", help="Return cached server-state.json without calling Colab API")
+    sp.add_argument("--max-age", type=float, default=0.0, help="Use cache if fresher than SECONDS")
+    sp.set_defaults(func=cmd_server_status)
+
     sp = sub.add_parser("auth-url", help="Generate non-blocking Google OAuth2 PKCE URL")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_auth_url)
@@ -3737,6 +4447,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("down", help="Close SSH tunnel and terminate Colab runtime (stops CU burn)")
     sp.add_argument("session", nargs="?", default=None)
     sp.add_argument("--all", action="store_true")
+    sp.add_argument("--remote", default=None, help="Stop a specific Colab server session or endpoint directly")
+    sp.add_argument("--include-remote", action="store_true", help="With --all, also stop unmanaged/orphan Colab server sessions")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_down)
 

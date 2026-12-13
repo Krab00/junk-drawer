@@ -107,6 +107,46 @@ export type ConfigSnapshot = {
   notify_webhook: string
   wait_interval_s: number
   wait_max_min: number
+  server_poll_idle_s: number
+  server_poll_active_s: number
+}
+
+export type ServerUsage = {
+  balance_cu: number | null
+  rate_cu_hr: number | null
+  assignments_count: number | null
+  stdout: string
+}
+
+export type ServerSession = {
+  name: string
+  endpoint: string
+  hardware: string
+  shape: string
+  variant: string
+  status: string
+  managed: boolean
+  orphan: boolean
+  local_session: string
+  raw?: string
+}
+
+export type ServerState = {
+  ok: boolean
+  cached?: boolean
+  stale?: boolean
+  auth_required?: boolean
+  error?: string
+  fetched_at: string
+  fetched_epoch?: number
+  age_s: number | null
+  usage: ServerUsage
+  sessions: ServerSession[]
+  count: number
+  managed_count: number
+  unmanaged_count: number
+  billing_warning: boolean
+  billing_warning_text: string
 }
 
 export type DeployDraft = {
@@ -180,12 +220,16 @@ export type PaneState = {
   selRecipe: number
   selGpu: number
   selActive: number
+  selServer: number
+  activeFocus: 'local' | 'server'
   selHistory: number
   selPreset: number
   selAuth: number
   historyFocus: 'presets' | 'history'
   recipes: RecipeInfo[]
   active: ActiveSession[]
+  serverState: ServerState | null
+  serverRefreshing: boolean
   history: HistoryEntry[]
   presets: PresetEntry[]
   checks: DoctorCheck[]
@@ -234,12 +278,16 @@ export function initialState(): PaneState {
     selRecipe: 0,
     selGpu: 0,
     selActive: 0,
+    selServer: 0,
+    activeFocus: 'local',
     selHistory: 0,
     selPreset: 0,
     selAuth: 0,
     historyFocus: 'history',
     recipes: [...FALLBACK_RECIPES],
     active: [],
+    serverState: null,
+    serverRefreshing: false,
     history: [],
     presets: [],
     checks: [],
@@ -257,6 +305,8 @@ export function initialState(): PaneState {
       notify_webhook: '',
       wait_interval_s: 60,
       wait_max_min: 30,
+      server_poll_idle_s: 60,
+      server_poll_active_s: 300,
     },
     draft: {
       recipe: 'qwen4-fp8',
@@ -436,6 +486,84 @@ export function parseRecipesJson(raw: string): RecipeInfo[] {
 export function clampIndex(idx: number, len: number): number {
   if (len <= 0) return 0
   return Math.max(0, Math.min(idx, len - 1))
+}
+
+export function formatAge(ageS: number | null | undefined): string {
+  if (ageS === null || ageS === undefined || !Number.isFinite(ageS) || ageS < 0) return ''
+  const s = Math.floor(ageS)
+  if (s < 60) return `${s}s ago`
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`
+  return `${Math.floor(s / 3600)}h ago`
+}
+
+export function sanitizeServerState(raw: unknown): ServerState | null {
+  if (!isRecord(raw)) return null
+  const uRaw = isRecord(raw.usage) ? raw.usage : {}
+  const bal = toOptionalNum(uRaw.balance_cu)
+  const rate = toOptionalNum(uRaw.rate_cu_hr)
+  const assigns = toOptionalNum(uRaw.assignments_count)
+  const usage: ServerUsage = {
+    balance_cu: bal !== undefined ? bal : null,
+    rate_cu_hr: rate !== undefined ? rate : null,
+    assignments_count: assigns !== undefined ? Math.floor(assigns) : null,
+    stdout: String(uRaw.stdout ?? ''),
+  }
+  const sessions: ServerSession[] = Array.isArray(raw.sessions)
+    ? raw.sessions.filter(isRecord).map(s => {
+        const name = String(s.name ?? '')
+        const orphan = Boolean(s.orphan) || name === '?'
+        return {
+          name,
+          endpoint: String(s.endpoint ?? ''),
+          hardware: String(s.hardware ?? ''),
+          shape: String(s.shape ?? ''),
+          variant: String(s.variant ?? ''),
+          status: String(s.status ?? ''),
+          managed: Boolean(s.managed),
+          orphan,
+          local_session: String(s.local_session ?? ''),
+          raw: typeof s.raw === 'string' ? s.raw : undefined,
+        }
+      })
+    : []
+  const managedCount = toOptionalNum(raw.managed_count) ?? sessions.filter(s => s.managed).length
+  const unmanagedCount = toOptionalNum(raw.unmanaged_count) ?? sessions.filter(s => !s.managed).length
+  const count = toOptionalNum(raw.count) ?? sessions.length
+  const ageVal = toOptionalNum(raw.age_s)
+  return {
+    ok: Boolean(raw.ok),
+    cached: raw.cached !== undefined ? Boolean(raw.cached) : undefined,
+    stale: raw.stale !== undefined ? Boolean(raw.stale) : undefined,
+    auth_required: raw.auth_required !== undefined ? Boolean(raw.auth_required) : undefined,
+    error: typeof raw.error === 'string' ? raw.error : '',
+    fetched_at: String(raw.fetched_at ?? ''),
+    fetched_epoch: toOptionalNum(raw.fetched_epoch),
+    age_s: ageVal !== undefined ? Math.max(0, Math.floor(ageVal)) : null,
+    usage,
+    sessions,
+    count: Math.floor(count),
+    managed_count: Math.floor(managedCount),
+    unmanaged_count: Math.floor(unmanagedCount),
+    billing_warning: Boolean(raw.billing_warning),
+    billing_warning_text: String(raw.billing_warning_text ?? ''),
+  }
+}
+
+export function computeServerPollMs(state: PaneState): number {
+  const idleS = Math.max(15, Number(state.config.server_poll_idle_s) || 60)
+  const activeS = Math.max(30, Number(state.config.server_poll_active_s) || 300)
+  const rate = state.serverState?.usage?.rate_cu_hr ?? 0
+  const assigns = state.serverState?.usage?.assignments_count ?? 0
+  const count = state.serverState?.count ?? 0
+  const isActive = Boolean(
+    state.deploying ||
+    state.progress ||
+    state.active.length > 0 ||
+    rate > 0 ||
+    assigns > 0 ||
+    count > 0,
+  )
+  return (isActive ? activeS : idleS) * 1000
 }
 
 export function buildDeployArgv(bin: string, draft: DeployDraft): string[] {

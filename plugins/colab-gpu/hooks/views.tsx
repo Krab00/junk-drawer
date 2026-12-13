@@ -3,7 +3,7 @@
 // Note: Claude Code compiles TSX with classic jsxFactory `h` and jsxFragmentFactory `Fragment`;
 // never name a local variable/parameter `h` or `Fragment` inside functions containing JSX.
 import type { ElementTable, RenderInput } from 'claude-code'
-import { GPU_SPECS, SPINNER, TABS, fit, pad, progressBar, recipeAutoGpus, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
+import { GPU_SPECS, SPINNER, TABS, fit, formatAge, pad, progressBar, recipeAutoGpus, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
 
 export type Els = Pick<ElementTable<'terminal'>, 'Box' | 'Text' | 'Button' | 'Input'>
 
@@ -11,6 +11,7 @@ export type PaneActs = {
   close(): void
   setTab(tab: Tab): void
   refresh(): void
+  refreshServer(): void
   toggleDeployFocus(): void
   pickRecipe(name: string, idx: number): void
   pickGpu(gpu: GpuId, idx: number): void
@@ -23,7 +24,10 @@ export type PaneActs = {
   deploy(): void
   cancelDeploy(): void
   selectActive(idx: number): void
+  selectServer(idx: number): void
+  toggleActiveFocus(): void
   stopOne(session: string): void
+  stopRemote(endpoint: string): void
   stopAll(): void
   toggleReveal(): void
   toggleLogs(): void
@@ -105,6 +109,67 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
       </Box>
     </Box>
   )
+
+  const ss = S.serverState
+  let serverBarLine: string
+  let serverBarColor: typeof P.secondary | typeof P.warn | typeof P.bad | typeof P.ok = P.secondary
+  if (ss) {
+    if (ss.auth_required) {
+      serverBarLine = 'Colab: not logged in — open [4:auth] and press [l] to login'
+      serverBarColor = P.warn
+    } else if (ss.usage.balance_cu !== null) {
+      const balStr = `${ss.usage.balance_cu.toFixed(2)} CU`
+      const rateStr = ss.usage.rate_cu_hr !== null ? `${ss.usage.rate_cu_hr.toFixed(2)}/hr` : '?/hr'
+      const assignedNum = ss.usage.assignments_count ?? ss.count
+      const ageStr = formatAge(ss.age_s)
+      const suffix = S.serverRefreshing
+        ? ' · refreshing…'
+        : ss.stale
+          ? ` · stale${ageStr ? ` (${ageStr})` : ''}`
+          : ageStr
+            ? ` (${ageStr})`
+            : ''
+      serverBarLine = `Colab: ${balStr} · ${rateStr} · ${assignedNum} assigned${suffix}`
+      serverBarColor = ss.billing_warning ? P.bad : (ss.usage.rate_cu_hr ?? 0) > 0 ? P.warn : P.secondary
+    } else if (ss.error) {
+      serverBarLine = `Colab: ${ss.error}${S.serverRefreshing ? ' · refreshing…' : ''}`
+      serverBarColor = P.warn
+    } else {
+      const ageStr = formatAge(ss.age_s)
+      serverBarLine = `Colab: ${ss.count} server session(s)${ageStr ? ` (${ageStr})` : ''}${S.serverRefreshing ? ' · refreshing…' : ''}`
+    }
+  } else if (S.serverRefreshing) {
+    serverBarLine = `Colab: ${spin} checking server status…`
+    serverBarColor = P.secondary
+  } else {
+    serverBarLine = 'Colab: server status pending (press [r] to refresh)'
+    serverBarColor = P.secondary
+  }
+
+  const serverStatusBar = (
+    <Box key="cg-server-bar" flexDirection="row" height={1} overflow="hidden">
+      <Box flexGrow={1} flexShrink={1} overflow="hidden">
+        <Text color={serverBarColor} wrap="truncate-end">{serverBarLine}</Text>
+      </Box>
+    </Box>
+  )
+
+  const billingBanner = ss?.billing_warning ? (
+    <Box key="cg-billing-warn" flexDirection="column" borderStyle="single" borderColor={P.bad} paddingX={1} marginTop={1}>
+      <Box flexDirection="row" justifyContent="space-between" columnGap={2}>
+        <Box flexGrow={1} flexShrink={1}>
+          <Text bold color={P.bad} wrap="wrap">
+            {`⚠ ${ss.billing_warning_text || 'Unmanaged Colab VM active on server'}`}
+          </Text>
+        </Box>
+        {S.tab !== 'active' ? (
+          <Box flexShrink={0}>
+            <Button key="cg-warn-active" plain label="[2:active]" onPress={() => act.setTab('active')} />
+          </Box>
+        ) : null}
+      </Box>
+    </Box>
+  ) : null
 
   const inDeploy = Boolean(S.deploying || S.progress)
   const progressBanner = inDeploy ? (
@@ -238,68 +303,134 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
       </Box>
     )
   } else if (S.tab === 'active') {
-    keys = ['1-4 tabs', 'j/k select', 'l logs', 'v reveal key', 'm sync mutualist', 'x stop', 'a stop all', 'q close']
+    const serverSessions = ss?.sessions ?? []
+    const focusServer = S.activeFocus === 'server' || (S.active.length === 0 && serverSessions.length > 0)
     const sel = S.active[S.selActive]
+    const selSrv = serverSessions[S.selServer]
     const selLogs = sel && Array.isArray(S.remoteLogs[sel.session]) ? S.remoteLogs[sel.session]! : []
     const showLogBox = Boolean(sel && (!sel.http_ready || S.showLogs))
+    keys = [
+      '1-4 tabs',
+      'j/k select',
+      ...(S.active.length > 0 && serverSessions.length > 0 ? ['t switch section'] : []),
+      ...(S.active.length > 0 ? ['l logs', 'v reveal key', 'm sync mutualist', 'x stop', 'a stop all managed'] : []),
+      ...(selSrv ? ['s stop on Colab'] : []),
+      'r refresh',
+      'q close',
+    ]
     body = (
       <Box key="body-active" flexDirection="column" rowGap={1}>
         {hidden('cg-down', 'j', () => act.moveSel(1))}
         {hidden('cg-up', 'k', () => act.moveSel(-1))}
-        {S.active.length === 0 ? (
-          <Text dimColor>No active Colab deployments. Pick a model &amp; GPU in [1:deploy] or replay in [3:history].</Text>
-        ) : (
-          [
-            ...S.active.map((a, idx) => {
-              const btnKey = `act-btn:${idx}:${a.session}`
-              const on = S.focused === btnKey || idx === S.selActive
-              const badge = a.http_ready ? 'READY' : `${spin} STARTING (${a.http_status || 'pending'})`
-              return (
-                <Box key={`act-row:${idx}`} flexDirection="column" backgroundColor={on ? P.bg : undefined}>
-                  <Box flexDirection="row" height={1} overflow="hidden">
-                    <Box width={2} flexShrink={0}>
-                      <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
+        {S.active.length > 0 && serverSessions.length > 0 ? hidden('cg-act-toggle', 't', act.toggleActiveFocus) : null}
+
+        <Box flexDirection="column">
+          <Box flexDirection="row" columnGap={2}>
+            <Text bold color={!focusServer ? P.accent : P.secondary}>
+              {`${!focusServer ? '▸ ' : '  '}Helper Deployments (${S.active.length})`}
+            </Text>
+            {S.active.length > 0 && serverSessions.length > 0 ? (
+              <Button key="cg-act-sw" plain dimColor label="[t] switch section" onPress={act.toggleActiveFocus} />
+            ) : null}
+          </Box>
+          {S.active.length === 0 ? (
+            <Text dimColor>No active Colab deployments. Pick a model &amp; GPU in [1:deploy] or replay in [3:history].</Text>
+          ) : (
+            [
+              ...S.active.map((a, idx) => {
+                const btnKey = `act-btn:${idx}:${a.session}`
+                const on = S.focused === btnKey || (!focusServer && idx === S.selActive)
+                const badge = a.http_ready ? 'READY' : `${spin} STARTING (${a.http_status || 'pending'})`
+                return (
+                  <Box key={`act-row:${idx}`} flexDirection="column" backgroundColor={on ? P.bg : undefined}>
+                    <Box flexDirection="row" height={1} overflow="hidden">
+                      <Box width={2} flexShrink={0}>
+                        <Text color={P.accent}>{on ? '▸ ' : '  '}</Text>
+                      </Box>
+                      <Box flexGrow={1} flexShrink={1} overflow="hidden">
+                        <Button
+                          key={btnKey}
+                          plain
+                          label={`${a.session || 'session'} [${a.gpu || '-'}] · ${badge}`}
+                          onPress={() => act.selectActive(idx)}
+                        />
+                      </Box>
                     </Box>
-                    <Box flexGrow={1} flexShrink={1} overflow="hidden">
-                      <Button
-                        key={btnKey}
-                        plain
-                        label={`${a.session || 'session'} [${a.gpu || '-'}] · ${badge}`}
-                        onPress={() => act.selectActive(idx)}
-                      />
-                    </Box>
+                    <Text color={P.secondary} wrap="truncate-end">{`   url   : ${a.url}`}</Text>
+                    <Text color={P.secondary} wrap="truncate-end">{`   model : ${a.model}`}</Text>
+                    <Text color={P.secondary} wrap="truncate-end">
+                      {`   key   : ${S.revealKey && a.api_key_plain ? a.api_key_plain : a.api_key_masked}`}
+                    </Text>
                   </Box>
-                  <Text color={P.secondary} wrap="truncate-end">{`   url   : ${a.url}`}</Text>
-                  <Text color={P.secondary} wrap="truncate-end">{`   model : ${a.model}`}</Text>
-                  <Text color={P.secondary} wrap="truncate-end">
-                    {`   key   : ${S.revealKey && a.api_key_plain ? a.api_key_plain : a.api_key_masked}`}
+                )
+              }),
+              showLogBox ? (
+                <Box key="cg-log-box" flexDirection="column" borderStyle="single" borderColor={sel?.http_ready ? P.dim : P.warn} paddingX={1} marginTop={1}>
+                  <Text bold color={sel?.http_ready ? P.secondary : P.warn}>
+                    {sel?.http_ready ? `Server Log · ${sel.session}` : `${spin} Live Server Progress · ${sel?.session} (auto-refreshing)`}
                   </Text>
+                  {selLogs.length === 0 ? (
+                    <Text dimColor>  waiting for first log lines from VM…</Text>
+                  ) : (
+                    selLogs.map((ln, idx) => (
+                      <Text key={`log-${idx}`} color={P.secondary} wrap="wrap">{`  ${ln}`}</Text>
+                    ))
+                  )}
+                </Box>
+              ) : null,
+              <Box key="cg-active-actions" flexDirection="row" columnGap={2} marginTop={1}>
+                <Button key="cg-logs" plain hotkey="l" label={S.showLogs ? '[l] hide logs' : '[l] logs'} onPress={act.toggleLogs} />
+                <Button key="cg-reveal" plain hotkey="v" label={S.revealKey ? '[v] hide key' : '[v] reveal key'} onPress={act.toggleReveal} />
+                <Button key="cg-sync" plain hotkey="m" label="[m] sync mutualist" onPress={act.syncMutualist} />
+                {sel ? <Button key="cg-stop1" plain hotkey="x" label={`[x] stop ${sel.session}`} onPress={() => act.stopOne(sel.session)} /> : null}
+                <Button key="cg-stopall" plain hotkey="a" label="[a] stop all managed" onPress={act.stopAll} />
+              </Box>,
+            ]
+          )}
+        </Box>
+
+        <Box key="cg-server-section" flexDirection="column">
+          <Box flexDirection="row" columnGap={2}>
+            <Text bold color={focusServer ? P.accent : P.secondary}>
+              {`${focusServer ? '▸ ' : '  '}Server Assignments on Colab (${serverSessions.length})`}
+            </Text>
+            {selSrv ? (
+              <Button
+                key="cg-stop-remote-sel"
+                plain
+                hotkey="s"
+                label={`[s] stop ${selSrv.endpoint} on Colab`}
+                onPress={() => act.stopRemote(selSrv.endpoint)}
+              />
+            ) : null}
+          </Box>
+          {serverSessions.length === 0 ? (
+            <Text dimColor>  (no active Colab server assignments)</Text>
+          ) : (
+            serverSessions.map((srv, idx) => {
+              const btnKey = `srv-btn:${idx}:${srv.endpoint}`
+              const on = S.focused === btnKey || (focusServer && idx === S.selServer)
+              const tag = srv.orphan ? '[? ORPHAN]' : srv.managed ? '[MANAGED]' : '[UNMANAGED]'
+              const nameLbl = srv.orphan ? '[? ORPHAN]' : `[${srv.name}]`
+              const meta = [srv.hardware, srv.shape, srv.variant, srv.status].filter(Boolean).join(' · ')
+              const rowLbl = `${nameLbl} ${srv.endpoint} ${srv.orphan ? '' : `${tag} `}${meta ? `· ${meta}` : ''}`.trim()
+              return (
+                <Box key={`srv-row:${idx}:${srv.endpoint}`} flexDirection="row" height={1} overflow="hidden" backgroundColor={on ? P.bg : undefined}>
+                  <Box width={2} flexShrink={0}>
+                    <Text color={srv.managed ? P.ok : P.bad}>{on ? '▸ ' : '  '}</Text>
+                  </Box>
+                  <Box flexGrow={1} flexShrink={1} overflow="hidden">
+                    <Button key={btnKey} plain label={rowLbl} onPress={() => act.selectServer(idx)} />
+                  </Box>
+                  <Box flexShrink={0} marginLeft={1}>
+                    <Button key={`srv-stop:${idx}`} plain label="Stop on Colab" onPress={() => act.stopRemote(srv.endpoint)} />
+                  </Box>
                 </Box>
               )
-            }),
-            showLogBox ? (
-              <Box key="cg-log-box" flexDirection="column" borderStyle="single" borderColor={sel?.http_ready ? P.dim : P.warn} paddingX={1}>
-                <Text bold color={sel?.http_ready ? P.secondary : P.warn}>
-                  {sel?.http_ready ? `Server Log · ${sel.session}` : `${spin} Live Server Progress · ${sel?.session} (auto-refreshing)`}
-                </Text>
-                {selLogs.length === 0 ? (
-                  <Text dimColor>  waiting for first log lines from VM…</Text>
-                ) : (
-                  selLogs.map((ln, idx) => (
-                    <Text key={`log-${idx}`} color={P.secondary} wrap="wrap">{`  ${ln}`}</Text>
-                  ))
-                )}
-              </Box>
-            ) : null,
-            <Box key="cg-active-actions" flexDirection="row" columnGap={2}>
-              <Button key="cg-logs" plain hotkey="l" label={S.showLogs ? '[l] hide logs' : '[l] logs'} onPress={act.toggleLogs} />
-              <Button key="cg-reveal" plain hotkey="v" label={S.revealKey ? '[v] hide key' : '[v] reveal key'} onPress={act.toggleReveal} />
-              <Button key="cg-sync" plain hotkey="m" label="[m] sync mutualist" onPress={act.syncMutualist} />
-              {sel ? <Button key="cg-stop1" plain hotkey="x" label={`[x] stop ${sel.session}`} onPress={() => act.stopOne(sel.session)} /> : null}
-              <Button key="cg-stopall" plain hotkey="a" label="[a] stop all" onPress={act.stopAll} />
-            </Box>,
-          ]
-        )}
+            })
+          )}
+        </Box>
+
         <Text color={P.secondary} wrap="truncate-end">{`mutualist endpoints_file: ${S.config.mutualist_endpoints_file || S.mutualistPath}`}</Text>
       </Box>
     )
@@ -482,6 +613,8 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
       {header}
       {tabBar}
       {rule('rule-top')}
+      {serverStatusBar}
+      {billingBanner}
       {progressBanner}
       <Box flexDirection="column" flexGrow={1}>
         {body}

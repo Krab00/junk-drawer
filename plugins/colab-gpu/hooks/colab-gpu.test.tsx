@@ -7,7 +7,9 @@ import {
   PANE_ID,
   applyRecipeToDraft,
   buildDeployArgv,
+  computeServerPollMs,
   fit,
+  formatAge,
   initialState,
   maskSecret,
   pad,
@@ -16,6 +18,7 @@ import {
   parseStatusJson,
   progressBar,
   recipeAutoGpus,
+  sanitizeServerState,
 } from './state'
 
 const composer = { origin: { kind: 'composer' as const }, presentation: { isFullscreen: false, columns: 120 } }
@@ -88,8 +91,12 @@ function stubCli(
   on: On,
   opts?: {
     holdUp?: boolean
+    holdServerStatus?: boolean
     history?: unknown[]
     presets?: Record<string, unknown>
+    serverState?: Record<string, unknown> | null
+    pollIdleS?: number
+    pollActiveS?: number
   },
 ) {
   mock.store(on)
@@ -101,6 +108,25 @@ function stubCli(
   let deployed = false
   let detachedProgress: Record<string, unknown> | null = null
   let lastDeploy: Record<string, unknown> | null = null
+  let serverState: Record<string, unknown> | null = opts?.serverState === undefined ? {
+    ok: true,
+    cached: false,
+    stale: false,
+    auth_required: false,
+    error: '',
+    fetched_at: '2026-12-13T06:00:00Z',
+    fetched_epoch: Math.floor(Date.now() / 1000),
+    age_s: 5,
+    usage: { balance_cu: 2000.0, rate_cu_hr: 0.0, assignments_count: 0, stdout: 'Balance: 2000.00 CU (rate: 0.00 CU/h)' },
+    sessions: [],
+    count: 0,
+    managed_count: 0,
+    unmanaged_count: 0,
+    billing_warning: false,
+    billing_warning_text: '',
+  } : opts.serverState
+  let holdNextServerStatus = Boolean(opts?.holdServerStatus)
+  let releaseServerStatusFn: (() => void) | null = null
   const presetsState: Record<string, unknown> = { ...(opts?.presets ?? {}) }
   const historyState: unknown[] = opts?.history ?? [
     { id: 1, ts: '2026-12-10T23:00:00Z', session: 'qwen4-fp8-g4', recipe: 'qwen4-fp8', model: 'Qwen/Qwen4-35B-A3B-FP8', gpu: 'G4', local_port: 8000, status: 'ready' },
@@ -152,10 +178,34 @@ function stubCli(
         presets: presetsState,
         doctor: { ok: true, checks: [{ name: 'google-colab-cli', status: 'PASS', detail: '0.8.1' }] },
         recipes: FALLBACK_RECIPES,
-        config: { default_gpu: 'G4', default_recipe: 'qwen4-fp8', default_port: 8000, api_key_mode: 'fixed', api_key: 'sk-colab-...beef', hf_token: '(unset)', drive_cache: false, mutualist_endpoints_file: '', notify_webhook: 'https://ntfy.sh/...opic', wait_interval_s: 60, wait_max_min: 30 },
+        config: {
+          default_gpu: 'G4',
+          default_recipe: 'qwen4-fp8',
+          default_port: 8000,
+          api_key_mode: 'fixed',
+          api_key: 'sk-colab-...beef',
+          hf_token: '(unset)',
+          drive_cache: false,
+          mutualist_endpoints_file: '',
+          notify_webhook: 'https://ntfy.sh/...opic',
+          wait_interval_s: 60,
+          wait_max_min: 30,
+          server_poll_idle_s: opts?.pollIdleS ?? 60,
+          server_poll_active_s: opts?.pollActiveS ?? 300,
+        },
         mutualist_path: '/tmp/mutualist-endpoints.json',
         gpu_busy: { G4: { ts: '2026-12-11T23:45:00Z', epoch: Math.floor(Date.now() / 1000), reason: '503' } },
+        server_state: serverState,
       }))
+    }
+    if (sub === 'server-status' || sub === 'sessions') {
+      if (holdNextServerStatus) {
+        holdNextServerStatus = false
+        return new Promise(resolve => {
+          releaseServerStatusFn = () => resolve(ok(JSON.stringify(serverState ?? {})))
+        })
+      }
+      return ok(JSON.stringify(serverState ?? { ok: false, error: 'no cached server state', sessions: [], count: 0, managed_count: 0, unmanaged_count: 0, billing_warning: false, billing_warning_text: '', usage: { balance_cu: null, rate_cu_hr: null, assignments_count: null, stdout: '' } }))
     }
     if (sub === 'progress') {
       return ok(JSON.stringify({
@@ -202,8 +252,25 @@ function stubCli(
       return ok(JSON.stringify({ cancelled: true, pid: 4242, killed: true, session: 'qwen4-fp8-g4', session_stopped: false, warnings: [] }))
     }
     if (sub === 'down') {
+      const remIdx = argv.indexOf('--remote')
+      if (remIdx >= 0 && argv[remIdx + 1]) {
+        const target = argv[remIdx + 1]!
+        if (serverState && Array.isArray(serverState.sessions)) {
+          const remaining = (serverState.sessions as Array<{ endpoint?: string }>).filter(s => s.endpoint !== target)
+          serverState = {
+            ...serverState,
+            sessions: remaining,
+            count: remaining.length,
+            unmanaged_count: remaining.filter(s => !(s as { managed?: boolean }).managed).length,
+            usage: { ...(serverState.usage as Record<string, unknown>), rate_cu_hr: remaining.length ? 12.35 : 0.0, assignments_count: remaining.length },
+            billing_warning: remaining.length > 0,
+            billing_warning_text: remaining.length > 0 ? 'still active' : '',
+          }
+        }
+        return ok(JSON.stringify({ ok: true, target, stopped: [target], warnings: [] }))
+      }
       deployed = false
-      return ok(JSON.stringify({ stopped: ['qwen4-fp8-g4'], warnings: [] }))
+      return ok(JSON.stringify({ stopped: ['qwen4-fp8-g4'], stopped_remote: [], warnings: [] }))
     }
     if (sub === 'info') {
       return ok(JSON.stringify({ url: 'http://127.0.0.1:8000/v1', model: 'Qwen/Qwen4-35B-A3B-FP8', api_key: 'sk-colab-000011112222beef' }))
@@ -268,6 +335,16 @@ function stubCli(
     timeouts,
     opened,
     toasts,
+    setServerState(nextState: Record<string, unknown> | null) {
+      serverState = nextState
+    },
+    releaseServerStatus() {
+      if (releaseServerStatusFn) {
+        const fn = releaseServerStatusFn
+        releaseServerStatusFn = null
+        fn()
+      }
+    },
     finishDetached(status: 'ok' | 'error' = 'ok') {
       detachedProgress = null
       if (status === 'ok') {
@@ -575,4 +652,217 @@ test('history tab: renders realistic and edge-case history & presets, navigates 
   txt = await allText(ui)
   expect(txt).toContain('replayed #2')
   expect(txt).toContain('http://127.0.0.1:8000/v1')
+})
+
+test('server-state pure helpers: computeServerPollMs, sanitizeServerState, formatAge', () => {
+  const idle = initialState()
+  expect(computeServerPollMs(idle)).toBe(60_000)
+
+  // Custom idle/active intervals + min clamping
+  expect(computeServerPollMs({ ...idle, config: { ...idle.config, server_poll_idle_s: 5, server_poll_active_s: 10 } })).toBe(15_000)
+  expect(computeServerPollMs({ ...idle, deploying: true })).toBe(300_000)
+  expect(computeServerPollMs({ ...idle, deploying: true, config: { ...idle.config, server_poll_active_s: 10 } })).toBe(30_000)
+  expect(computeServerPollMs({ ...idle, active: [{ session: 's', recipe: 'r', model: 'm', gpu: 'G4', url: 'u', api_key_masked: 'k', tunnel_alive: true, http_ready: true, http_status: 'HTTP 200' }] })).toBe(300_000)
+
+  const burning = sanitizeServerState({
+    ok: true,
+    age_s: 12,
+    usage: { balance_cu: 2973.84, rate_cu_hr: 12.35, assignments_count: 1, stdout: 'Current balance: 2973.84 compute units' },
+    sessions: [{ name: '?', endpoint: 'm-s-orphan1', hardware: 'NVIDIA L4', shape: 'High-RAM', variant: 'GPU', status: 'RUNNING', managed: false }],
+    billing_warning: true,
+    billing_warning_text: 'Colab burning 12.35 CU/hr (1 assigned) with 0 helper sessions — open Active to stop',
+  })
+  expect(burning).not.toBeNull()
+  expect(burning!.sessions[0]?.orphan).toBe(true)
+  expect(computeServerPollMs({ ...idle, serverState: burning })).toBe(300_000)
+  expect(sanitizeServerState(null)).toBeNull()
+  expect(formatAge(0)).toBe('0s ago')
+  expect(formatAge(42)).toBe('42s ago')
+  expect(formatAge(125)).toBe('2m ago')
+  expect(formatAge(7200)).toBe('2h ago')
+  expect(formatAge(null)).toBe('')
+})
+
+test('server-state visibility: persistent status bar, billing warning banner across tabs, orphan stop via down --remote', async ($, on) => {
+  const orphanState = {
+    ok: true,
+    cached: false,
+    stale: false,
+    auth_required: false,
+    error: '',
+    fetched_at: '2026-12-13T06:10:00Z',
+    fetched_epoch: Math.floor(Date.now() / 1000),
+    age_s: 12,
+    usage: {
+      balance_cu: 2973.84,
+      rate_cu_hr: 12.35,
+      assignments_count: 1,
+      stdout: 'Current balance: 2973.84 compute units\nUsage rate: 12.35/hr\nActive assignments: 1',
+    },
+    sessions: [
+      {
+        name: '?',
+        endpoint: 'm-s-orphan999',
+        hardware: 'NVIDIA RTX PRO 6000',
+        shape: 'Standard',
+        variant: 'GPU',
+        status: 'RUNNING',
+        managed: false,
+        orphan: true,
+        local_session: '',
+      },
+    ],
+    count: 1,
+    managed_count: 0,
+    unmanaged_count: 1,
+    billing_warning: true,
+    billing_warning_text: 'Colab burning 12.35 CU/hr (1 assigned) with 0 helper sessions — open Active to stop',
+  }
+  const rec = stubCli(on, { serverState: orphanState })
+  await startSession($)
+  await runCmd($, 'colab-gpu')
+  const ui = await mountPane($)
+  await new Promise(r => setTimeout(r, 30))
+
+  // Deploy tab shows persistent server status bar AND billing warning banner with jump button to [2:active]
+  let txt = await allText(ui)
+  expect(txt).toContain('Colab: 2973.84 CU · 12.35/hr · 1 assigned')
+  expect(txt).toContain('Colab burning 12.35 CU/hr')
+  expect(txt).toContain('[2:active]')
+
+  // Jump to Active tab via warning banner button
+  await ui.press({ key: 'cg-warn-active' })
+  await new Promise(r => setTimeout(r, 20))
+  txt = await allText(ui)
+  expect(txt).toContain('Server Assignments on Colab (1)')
+  expect(txt).toContain('[? ORPHAN]')
+  expect(txt).toContain('m-s-orphan999')
+  expect(txt).toContain('Stop on Colab')
+
+  // Stop orphan on Colab -> calls `down --remote m-s-orphan999 --json` and clears warning banner
+  await ui.press({ key: 'cg-stop-remote-sel' })
+  await new Promise(r => setTimeout(r, 35))
+  expect(rec.calls.some(argv => argv.includes('down') && argv.includes('--remote') && argv.includes('m-s-orphan999'))).toBe(true)
+  txt = await allText(ui)
+  expect(txt).toContain('stopped m-s-orphan999 on Colab')
+  expect(txt).toContain('Server Assignments on Colab (0)')
+  expect(txt).not.toContain('Colab burning 12.35 CU/hr')
+
+  // Close pane cleanly
+  await runCmd($, 'colab-gpu')
+})
+
+test('PromptHint warning badge & non-blocking session.start without continuous polling when pane closed', async ($, on) => {
+  const warnState = {
+    ok: true,
+    cached: false,
+    stale: false,
+    auth_required: false,
+    error: '',
+    fetched_at: '2026-12-13T06:15:00Z',
+    age_s: 4,
+    usage: { balance_cu: 2500.0, rate_cu_hr: 12.35, assignments_count: 1, stdout: '' },
+    sessions: [{ name: '?', endpoint: 'm-s-burn1', hardware: 'NVIDIA L4', shape: 'High-RAM', variant: 'GPU', status: 'RUNNING', managed: false, orphan: true, local_session: '' }],
+    count: 1,
+    managed_count: 0,
+    unmanaged_count: 1,
+    billing_warning: true,
+    billing_warning_text: 'Colab burning 12.35 CU/hr (1 assigned) with 0 helper sessions — open Active to stop',
+  }
+  const rec = stubCli(on, { serverState: warnState, holdServerStatus: true })
+  on('ui.render', { component: 'PromptHint' }, (ctx, ev) => {
+    const { Text } = ctx.ui.resolve(ev)
+    return <Text key="engine-hint">engine-hint</Text>
+  })
+
+  // session.start must return immediately even while server-status is still in-flight!
+  await startSession($)
+  expect(rec.calls.filter(argv => argv.includes('server-status'))).toHaveLength(1)
+
+  // Release the background server-status call -> PromptHint shows warning badge `colab-gpu ⚠ 12.35/hr`
+  rec.releaseServerStatus()
+  await new Promise(r => setTimeout(r, 25))
+
+  const hint = await $.ui.mount({
+    plugin: 'colab-gpu',
+    surface: 'terminal',
+    component: 'PromptHint',
+    props: {} as never,
+  })
+  const txt = await allText(hint)
+  expect(txt).toContain('⚡')
+  expect(txt).toContain('colab-gpu ⚠ 12.35/hr')
+
+  // Pane is closed -> advancing clock 600s must NOT fire any additional server-status polls!
+  await rec.clock.advance(60_000)
+  await rec.clock.advance(300_000)
+  await rec.clock.advance(300_000)
+  await new Promise(r => setTimeout(r, 15))
+  expect(rec.calls.filter(argv => argv.includes('server-status'))).toHaveLength(1)
+})
+
+test('adaptive server polling: 60s when idle, 300s when active, stops immediately on pane close', async ($, on) => {
+  const idleState = {
+    ok: true,
+    cached: false,
+    stale: false,
+    auth_required: false,
+    error: '',
+    fetched_at: '2026-12-13T06:20:00Z',
+    age_s: 2,
+    usage: { balance_cu: 2000.0, rate_cu_hr: 0.0, assignments_count: 0, stdout: '' },
+    sessions: [],
+    count: 0,
+    managed_count: 0,
+    unmanaged_count: 0,
+    billing_warning: false,
+    billing_warning_text: '',
+  }
+  const activeState = {
+    ...idleState,
+    usage: { balance_cu: 1995.0, rate_cu_hr: 8.5, assignments_count: 1, stdout: '' },
+    sessions: [{ name: 'manual-nb', endpoint: 'm-s-act1', hardware: 'G4', shape: 'Standard', variant: 'GPU', status: 'RUNNING', managed: false, orphan: false, local_session: '' }],
+    count: 1,
+    unmanaged_count: 1,
+    billing_warning: true,
+    billing_warning_text: 'Colab burning 8.50 CU/hr (1 assigned) with 0 helper sessions — open Active to stop',
+  }
+
+  const rec = stubCli(on, { serverState: idleState })
+  await startSession($)
+  await new Promise(r => setTimeout(r, 20))
+  await runCmd($, 'colab-gpu')
+  await new Promise(r => setTimeout(r, 30))
+
+  const countPolls = () => rec.calls.filter(argv => argv.includes('server-status')).length
+  const basePolls = countPolls()
+
+  // Idle interval = 60s: advancing 59s does not poll; advancing +1s (60s) fires 1 poll
+  await rec.clock.advance(59_000)
+  await new Promise(r => setTimeout(r, 15))
+  expect(countPolls()).toBe(basePolls)
+
+  // Switch stub to active BEFORE the 60s tick fires so the response switches timer to 300s active interval
+  rec.setServerState(activeState)
+  await rec.clock.advance(1_000)
+  await new Promise(r => setTimeout(r, 25))
+  expect(countPolls()).toBe(basePolls + 1)
+
+  // Now active (rate > 0, count = 1) -> timer rescheduled to 300s!
+  // Advancing 240s (4 min) must NOT fire a poll yet
+  await rec.clock.advance(240_000)
+  await new Promise(r => setTimeout(r, 15))
+  expect(countPolls()).toBe(basePolls + 1)
+
+  // Advancing remaining 60s (total 300s) fires 1 poll
+  await rec.clock.advance(60_000)
+  await new Promise(r => setTimeout(r, 25))
+  expect(countPolls()).toBe(basePolls + 2)
+
+  // Close pane -> timer cancelled immediately; advancing 600s fires ZERO polls
+  await runCmd($, 'colab-gpu')
+  await new Promise(r => setTimeout(r, 15))
+  await rec.clock.advance(600_000)
+  await new Promise(r => setTimeout(r, 15))
+  expect(countPolls()).toBe(basePolls + 2)
 })
