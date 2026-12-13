@@ -327,6 +327,7 @@ async function doDeploy($: $): Promise<void> {
     ? `waiting for free GPU (${S.draft.gpu}) to deploy ${S.draft.model}…`
     : `deploying ${S.draft.model} on ${S.draft.gpu}…`
   syncPoll($)
+  syncServerPoll($)
   void redraw($)
   const argv = ['python3', ...buildDeployArgv(cliScript($), S.draft)]
   if (waitGpu) {
@@ -355,6 +356,7 @@ async function doDeploy($: $): Promise<void> {
     } finally {
       S.busy = false
       syncPoll($)
+      syncServerPoll($)
       void redraw($)
     }
     return

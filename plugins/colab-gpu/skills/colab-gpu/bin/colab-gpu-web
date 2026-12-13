@@ -365,7 +365,7 @@ function renderServerState() {
               ? `<span class="badge PASS">MANAGED</span>`
               : `<span class="badge WARN">UNMANAGED</span>`;
           const sv = [s.shape, s.variant].filter(Boolean).join(" · ") || "-";
-          return `<tr><td><b>${esc(s.name)}</b> ${badge}</td><td class="muted">${esc(s.endpoint)}</td><td>${esc(s.hardware || "-")}</td><td>${esc(sv)}</td><td>${esc(s.status || "-")}</td><td><button class="danger" onclick="stopRemote('${esc(s.endpoint)}')">Stop on Colab</button></td></tr>`;
+          return `<tr><td><b>${esc(s.name)}</b> ${badge}</td><td class="muted">${esc(s.endpoint)}</td><td>${esc(s.hardware || "-")}</td><td>${esc(sv)}</td><td>${esc(s.status || "-")}</td><td><button class="danger" data-stop-remote="${esc(s.endpoint)}">Stop on Colab</button></td></tr>`;
         }).join("") + `</tbody></table>`;
     }
   }
@@ -676,6 +676,10 @@ document.getElementById("btn-refresh-active").onclick = () => { refresh(); refre
 document.getElementById("btn-refresh-server").onclick = () => refreshServerStatus(true);
 document.getElementById("btn-refresh-server-active").onclick = () => refreshServerStatus(true);
 document.getElementById("btn-warn-active").onclick = () => setTab("active");
+document.getElementById("server-sessions-list").addEventListener("click", ev => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest("[data-stop-remote]") : null;
+  if (btn && btn.dataset.stopRemote) stopRemote(btn.dataset.stopRemote);
+});
 document.getElementById("btn-stop-all").onclick = async () => {
   try { await api("/api/down", { all: true }); toast("Stopped all managed deployments"); await refresh(); refreshServerStatus(true); }
   catch (e) { toast("Error: " + e.message); }
@@ -891,7 +895,7 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                     "active": CLI.collect_status(local_only=True)["active"],
                     "history": list(reversed(CLI.read_history()[-30:])),
                     "presets": CLI.load_presets(),
-                    "doctor": CLI.check_doctor(),
+                    "doctor": CLI.check_doctor(local_only=True),
                     "mutualist_path": str(m_path),
                     "mutualist_json": {"endpoints": redacted_eps},
                     "server_state": CLI.read_server_state_enriched(),

@@ -88,7 +88,14 @@ case "${1:-}" in
     fi
     exit 0
     ;;
-  stop|drivemount) exit 0 ;;
+  stop)
+    if [ -n "${STUB_STOP_RC:-}" ] && [ "${STUB_STOP_RC}" != "0" ]; then
+      echo "HTTP 500 Internal Server Error: failed to stop" >&2
+      exit "${STUB_STOP_RC}"
+    fi
+    exit 0
+    ;;
+  drivemount) exit 0 ;;
   exec)
     if [ -n "${STUB_EXEC_RUN_PY:-}" ]; then
       echo "[colab] A new version of Colab CLI is available (0.9.0). Run: pip install -U google-colab-cli"
@@ -911,6 +918,12 @@ run_cli config set server_poll_active_s=99999 >/dev/null
 if run_cli config set server_poll_idle_s=notanumber >/dev/null 2>&1; then
     fail "server_poll_idle_s should reject non-numeric input"
 fi
+if run_cli config set server_poll_idle_s=nan >/dev/null 2>&1; then
+    fail "server_poll_idle_s should reject nan"
+fi
+if run_cli config set server_poll_active_s=inf >/dev/null 2>&1; then
+    fail "server_poll_active_s should reject inf"
+fi
 run_cli config set server_poll_idle_s=60 >/dev/null
 run_cli config set server_poll_active_s=300 >/dev/null
 
@@ -932,6 +945,7 @@ REAL_SESS_FILE="$tmp/real-sessions.txt"
 cat > "$REAL_SESS_FILE" <<'EOF'
 Keyring 'SecretService' warning ignored
 [colab] A new version of Colab CLI is available
+[COLAB] Case-insensitive notice line
 [qwen4-fp8-g4] m-s-managed1 | Hardware: NVIDIA RTX PRO 6000 | Shape: Standard | Variant: GPU | Status: RUNNING
 [manual-nb] m-s-manual2 | Hardware: NVIDIA L4 | Shape: High-RAM | Variant: GPU
 [?] m-s-orphan3 | Hardware: NVIDIA T4 | Shape: Standard | Variant: GPU
@@ -951,7 +965,7 @@ srv_json=$(
 )
 jq -e '.ok == true and .cached == false and .count == 3 and .managed_count == 0 and .unmanaged_count == 3 and .billing_warning == true and (.billing_warning_text | contains("12.35 CU/hr")) and .sessions[2].orphan == true and .sessions[2].endpoint == "m-s-orphan3"' <<<"$srv_json" >/dev/null || fail "server-status --json unexpected: $srv_json"
 
-srv_perm=$(stat -c '%a' "$STATE/server-state.json")
+srv_perm=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$STATE/server-state.json")
 [ "$srv_perm" = "600" ] || fail "server-state.json permissions should be 600, got $srv_perm"
 
 # --cached and --max-age 60 must NOT invoke colab stub
@@ -964,12 +978,15 @@ sess_cached=$(STUB_LOG="$SRV_LOG" COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DI
 jq -e '.ok == true and .cached == true and .count == 3 and .sessions[2].orphan == true' <<<"$sess_cached" >/dev/null || fail "sessions --cached failed: $sess_cached"
 [ ! -s "$SRV_LOG" ] || fail "sessions --cached should NOT call colab CLI: $(cat "$SRV_LOG")"
 
-# snapshot --json includes enriched server_state from cache without calling colab sessions
+# snapshot --json includes enriched server_state from cache without calling colab usage OR colab sessions
 : > "$SRV_LOG"
 snap_srv=$(STUB_LOG="$SRV_LOG" COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DIR="$STATE" COLAB_GPU_COLAB_BIN="$STUB/colab" COLAB_GPU_SSH_BIN="$STUB/ssh" "$cli" snapshot --json)
 jq -e '.server_state.count == 3 and .server_state.billing_warning == true and .server_state.usage.balance_cu == 2973.84' <<<"$snap_srv" >/dev/null || fail "snapshot --json missing server_state: $snap_srv"
 if grep -q "^sessions" "$SRV_LOG"; then
     fail "snapshot --json must NEVER call colab sessions: $(cat "$SRV_LOG")"
+fi
+if grep -q "^usage" "$SRV_LOG"; then
+    fail "snapshot --json must NEVER call colab usage: $(cat "$SRV_LOG")"
 fi
 
 # 12d. enrich_server_state suppresses billing_warning while deploying (progress.json active) and re-evaluates managed vs unmanaged
@@ -1007,6 +1024,17 @@ raw_zero_rate = {
 }
 enr2 = mod.enrich_server_state(raw_zero_rate)
 assert enr2["billing_warning"] is True and "0 helper sessions" in enr2["billing_warning_text"], enr2
+
+# Corrupt/non-numeric fields in server-state.json must not raise TypeError/ValueError
+corrupt_state = {
+    "ok": True,
+    "fetched_epoch": "not-an-epoch",
+    "sessions_fetched_epoch": float("nan"),
+    "usage": {"balance_cu": "corrupt", "rate_cu_hr": "inf", "assignments_count": "bad", "stdout": ""},
+    "sessions": [],
+}
+enr_corrupt = mod.enrich_server_state(corrupt_state)
+assert enr_corrupt is not None and enr_corrupt["age_s"] is None and enr_corrupt["usage"]["balance_cu"] is None and enr_corrupt["usage"]["rate_cu_hr"] is None and enr_corrupt["usage"]["assignments_count"] is None, enr_corrupt
 PY
 
 # 12e. Transient error preserves stale usage/sessions; auth error clears sessions and sets auth_required=true
@@ -1043,7 +1071,30 @@ STUB_USAGE_STDOUT_FILE="$REAL_USAGE_FILE" STUB_SESSIONS_STDOUT_FILE="$REAL_SESS_
 enr_mixed=$(run_cli server-status --json --cached)
 jq -e '.managed_count == 1 and .unmanaged_count == 2 and .billing_warning == true and (.billing_warning_text | contains("2 unmanaged Colab VM(s) active on server"))' <<<"$enr_mixed" >/dev/null || fail "expected 1 managed + 2 unmanaged warning: $enr_mixed"
 
-# Default `down --all` stops ONLY managed session, NEVER touches m-s-manual2 or m-s-orphan3
+# Failed `down --remote` (colab stop rc=1) must exit non-zero and preserve server-state.json AND local session!
+if fail_rem=$(STUB_STOP_RC=1 run_cli down --remote m-s-orphan3 --json); then
+    fail "down --remote should exit non-zero when colab stop fails: $fail_rem"
+fi
+jq -e '.ok == false and (.stopped | length == 0)' <<<"$fail_rem" >/dev/null || fail "failed down --remote should report ok=false and stopped=[]: $fail_rem"
+grep -q "m-s-orphan3" "$STATE/server-state.json" || fail "failed down --remote must preserve m-s-orphan3 in server-state.json!"
+[ -f "$STATE/sessions/qwen4-fp8-g4.json" ] || fail "failed down --remote must not touch local session state!"
+
+# Stopping a managed session via its remote endpoint (`down --remote m-s-managed1`) tears down local session + tunnel + mutualist AND prunes cache!
+managed_tun_pid=$(jq -r '.tunnel_pid' "$STATE/sessions/qwen4-fp8-g4.json")
+down_rem_managed=$(run_cli down --remote m-s-managed1 --json)
+jq -e '.ok == true and .target == "m-s-managed1" and .stopped == ["m-s-managed1"]' <<<"$down_rem_managed" >/dev/null || fail "down --remote managed endpoint failed: $down_rem_managed"
+[ ! -e "$STATE/sessions/qwen4-fp8-g4.json" ] || fail "down --remote <managed-endpoint> must remove local session file!"
+if kill -0 "$managed_tun_pid" 2>/dev/null; then
+    fail "down --remote <managed-endpoint> left managed tunnel pid $managed_tun_pid alive!"
+fi
+[ "$(jq -r '.endpoints | length' "$USER_MUT")" = "1" ] || fail "down --remote <managed-endpoint> must remove managed mutualist entry (keeping fallback)!"
+if grep -q "m-s-managed1" "$STATE/server-state.json"; then
+    fail "down --remote <managed-endpoint> must prune m-s-managed1 from server-state.json!"
+fi
+
+# Re-start managed session + refresh cache to verify default `down --all` stops ONLY managed session, NEVER touches m-s-manual2 or m-s-orphan3
+run_cli up --recipe qwen4-fp8 --gpu G4 --port 18102 --no-wait --json >/dev/null
+STUB_USAGE_STDOUT_FILE="$REAL_USAGE_FILE" STUB_SESSIONS_STDOUT_FILE="$REAL_SESS_FILE" run_cli server-status --json >/dev/null
 DOWN_SAFE_LOG="$tmp/down-safe.log"
 down_safe=$(STUB_LOG="$DOWN_SAFE_LOG" STUB_SESSIONS_STDOUT_FILE="$REAL_SESS_FILE" COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DIR="$STATE" COLAB_GPU_COLAB_BIN="$STUB/colab" COLAB_GPU_SSH_BIN="$STUB/ssh" "$cli" down --all --json)
 jq -e '.stopped == ["qwen4-fp8-g4"] and (.stopped_remote | length == 0)' <<<"$down_safe" >/dev/null || fail "down --all must stop only managed sessions: $down_safe"
@@ -1067,8 +1118,12 @@ jq -e '(.stopped_remote | index("m-s-orphan3") != null) and (.stopped_remote | i
 grep -q "stop -s m-s-orphan3" "$DOWN_INC_LOG" || fail "down --all --include-remote missing colab stop -s m-s-orphan3"
 
 # 12g. Web panel routes & HTML for server-state visibility
+: > "$tmp/stub.log"
 web_state_srv=$(curl -fsS "$WEB_BASE/api/state")
 jq -e 'has("server_state") and .config.server_poll_idle_s == 60 and .config.server_poll_active_s == 300' <<<"$web_state_srv" >/dev/null || fail "web /api/state missing server_state or poll config: $web_state_srv"
+if grep -q "^usage\|^sessions" "$tmp/stub.log"; then
+    fail "web /api/state must NEVER call colab usage or sessions: $(cat "$tmp/stub.log")"
+fi
 
 web_ss=$(curl -fsS "$WEB_BASE/api/server-status?force=1")
 jq -e '.ok == true and .usage.balance_cu == 2000.0' <<<"$web_ss" >/dev/null || fail "web /api/server-status failed: $web_ss"
@@ -1096,6 +1151,10 @@ grep -q "Stop All Managed" <<<"$html_resp" || fail "web HTML missing Stop All Ma
 grep -q "c-poll-idle" <<<"$html_resp" || fail "web HTML missing #c-poll-idle"
 grep -q "c-poll-active" <<<"$html_resp" || fail "web HTML missing #c-poll-active"
 grep -q "scheduleServerPoll" <<<"$html_resp" || fail "web HTML missing scheduleServerPoll"
+grep -q "data-stop-remote" <<<"$html_resp" || fail "web HTML missing data-stop-remote delegated attribute"
+if grep -q 'onclick="stopRemote(' <<<"$html_resp"; then
+    fail "web HTML must NOT use inline onclick=\"stopRemote(...)\" (XSS risk)"
+fi
 
 kill "$WEB_PID" 2>/dev/null || true
 wait "$WEB_PID" 2>/dev/null || true

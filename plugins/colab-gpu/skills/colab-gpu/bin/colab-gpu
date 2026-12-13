@@ -14,6 +14,7 @@ import getpass
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import pathlib
 import random
@@ -295,16 +296,22 @@ def clamp_wait_max_min(val: Any) -> int:
 
 def clamp_server_poll_idle_s(val: Any) -> int:
     try:
-        n = int(round(float(val)))
-    except (TypeError, ValueError):
+        f = float(val)
+        if not math.isfinite(f):
+            raise ValueError("not finite")
+        n = int(round(f))
+    except (TypeError, ValueError, OverflowError):
         raise ValueError("server_poll_idle_s must be a number (15-3600)") from None
     return max(15, min(n, 3600))
 
 
 def clamp_server_poll_active_s(val: Any) -> int:
     try:
-        n = int(round(float(val)))
-    except (TypeError, ValueError):
+        f = float(val)
+        if not math.isfinite(f):
+            raise ValueError("not finite")
+        n = int(round(f))
+    except (TypeError, ValueError, OverflowError):
         raise ValueError("server_poll_active_s must be a number (30-7200)") from None
     return max(30, min(n, 7200))
 
@@ -1532,6 +1539,28 @@ _USAGE_ASSIGN_RE = re.compile(r"active\s+assignments\s*:\s*([0-9]+)", re.IGNOREC
 _SESSION_LINE_RE = re.compile(r"^\[([^\]]+)\]\s+(\S+)(?:\s*\|\s*(.*))?$")
 
 
+def _safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        if isinstance(val, int):
+            return val
+        f = float(val)
+        return int(f) if math.isfinite(f) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _is_colab_auth_error(text: str) -> bool:
     low = (text or "").lower()
     return any(
@@ -1590,7 +1619,7 @@ def parse_colab_sessions(stdout: str, local_sessions: List[Dict[str, Any]]) -> L
         line = raw_line.strip()
         if not line:
             continue
-        if line.startswith("[colab]"):
+        if line.lower().startswith("[colab]"):
             continue
         if line.lower().startswith("no active sessions"):
             continue
@@ -1666,17 +1695,14 @@ def enrich_server_state(raw_state: Optional[Dict[str, Any]]) -> Optional[Dict[st
     usage_raw = state.get("usage")
     usage = dict(_empty_usage())
     if isinstance(usage_raw, dict):
-        usage["balance_cu"] = usage_raw.get("balance_cu")
-        usage["rate_cu_hr"] = usage_raw.get("rate_cu_hr")
-        usage["assignments_count"] = usage_raw.get("assignments_count")
+        usage["balance_cu"] = _safe_float(usage_raw.get("balance_cu"), None)
+        usage["rate_cu_hr"] = _safe_float(usage_raw.get("rate_cu_hr"), None)
+        usage["assignments_count"] = _safe_int(usage_raw.get("assignments_count"), None)
         usage["stdout"] = str(usage_raw.get("stdout") or "")
 
-    fetched_epoch = state.get("fetched_epoch")
-    sessions_epoch = state.get("sessions_fetched_epoch")
-    eff_epoch = 0.0
-    for cand in (fetched_epoch, sessions_epoch):
-        if isinstance(cand, (int, float)) and cand > 0:
-            eff_epoch = max(eff_epoch, float(cand))
+    fetched_epoch = _safe_float(state.get("fetched_epoch"), 0.0) or 0.0
+    sessions_epoch = _safe_float(state.get("sessions_fetched_epoch"), 0.0) or 0.0
+    eff_epoch = max(0.0, fetched_epoch, sessions_epoch)
     age_s: Optional[int] = max(0, int(time.time() - eff_epoch)) if eff_epoch > 0 else None
 
     deploying_now = bool(read_progress())
@@ -1685,8 +1711,8 @@ def enrich_server_state(raw_state: Optional[Dict[str, Any]]) -> Optional[Dict[st
     billing_warning_text = ""
 
     if not deploying_now and not auth_required:
-        rate = float(usage.get("rate_cu_hr") or 0.0)
-        assigns = int(usage.get("assignments_count") or 0)
+        rate = _safe_float(usage.get("rate_cu_hr"), 0.0) or 0.0
+        assigns = _safe_int(usage.get("assignments_count"), 0) or 0
         unmanaged = unmanaged_count
         if rate > 0 and len(local_sessions) == 0:
             billing_warning = True
@@ -1742,15 +1768,18 @@ def invalidate_server_state_cache() -> None:
         pass
 
 
-def prune_server_state_target(target: str) -> None:
+def prune_server_state_targets(targets: Any) -> None:
     raw = load_json_file(server_state_path(), None)
     if not isinstance(raw, dict):
         return
-    t = (target or "").strip()
-    if isinstance(raw.get("sessions"), list) and t:
+    target_set = {str(t or "").strip() for t in targets if str(t or "").strip()}
+    if isinstance(raw.get("sessions"), list) and target_set:
         raw["sessions"] = [
             s for s in raw["sessions"]
-            if isinstance(s, dict) and s.get("endpoint") != t and s.get("name") != t
+            if isinstance(s, dict)
+            and str(s.get("endpoint") or "") not in target_set
+            and str(s.get("name") or "") not in target_set
+            and str(s.get("local_session") or "") not in target_set
         ]
         raw["count"] = len(raw["sessions"])
     raw["fetched_epoch"] = 0
@@ -1760,6 +1789,10 @@ def prune_server_state_target(target: str) -> None:
         atomic_write_json(server_state_path(), raw, mode=0o600)
     except OSError:
         pass
+
+
+def prune_server_state_target(target: str) -> None:
+    prune_server_state_targets([target])
 
 
 def _no_cache_server_state(error: str) -> Dict[str, Any]:
@@ -1796,7 +1829,10 @@ def fetch_server_sessions(max_age: float = 0.0, cached_only: bool = False) -> Di
         return _no_cache_server_state("no cached server state")
 
     if max_age > 0 and prev and prev.get("ok") and not prev.get("stale"):
-        ep = max(float(prev.get("sessions_fetched_epoch") or 0), float(prev.get("fetched_epoch") or 0))
+        ep = max(
+            _safe_float(prev.get("sessions_fetched_epoch"), 0.0) or 0.0,
+            _safe_float(prev.get("fetched_epoch"), 0.0) or 0.0,
+        )
         if ep > 0 and (time.time() - ep) < max_age:
             enriched = enrich_server_state(prev)
             assert enriched is not None
@@ -1843,8 +1879,8 @@ def fetch_server_sessions(max_age: float = 0.0, cached_only: bool = False) -> Di
             "auth_required": False,
             "error": combined or f"colab sessions failed ({r_sess.returncode})",
             "fetched_at": str(prev.get("fetched_at") or "") if prev else "",
-            "fetched_epoch": int(prev.get("fetched_epoch") or 0) if prev else 0,
-            "sessions_fetched_epoch": int(prev.get("sessions_fetched_epoch") or 0) if prev else 0,
+            "fetched_epoch": (_safe_int(prev.get("fetched_epoch"), 0) or 0) if prev else 0,
+            "sessions_fetched_epoch": (_safe_int(prev.get("sessions_fetched_epoch"), 0) or 0) if prev else 0,
             "usage": dict(prev["usage"]) if (prev and isinstance(prev.get("usage"), dict)) else _empty_usage(),
             "sessions": list(prev["sessions"]) if (prev and isinstance(prev.get("sessions"), list)) else [],
         }
@@ -1856,7 +1892,7 @@ def fetch_server_sessions(max_age: float = 0.0, cached_only: bool = False) -> Di
     local_sessions = list_sessions_state()
     sessions = parse_colab_sessions(out_text, local_sessions)
     prev_usage = dict(prev["usage"]) if (prev and isinstance(prev.get("usage"), dict)) else _empty_usage()
-    prev_usage_ep = int(prev.get("fetched_epoch") or 0) if prev else 0
+    prev_usage_ep = (_safe_int(prev.get("fetched_epoch"), 0) or 0) if prev else 0
     payload = {
         "ok": True,
         "cached": False,
@@ -1889,7 +1925,7 @@ def fetch_server_status(max_age: float = 0.0, cached_only: bool = False) -> Dict
         return _no_cache_server_state("no cached server state")
 
     if max_age > 0 and prev and prev.get("ok") and not prev.get("stale"):
-        ep = float(prev.get("fetched_epoch") or 0)
+        ep = _safe_float(prev.get("fetched_epoch"), 0.0) or 0.0
         if ep > 0 and (time.time() - ep) < max_age:
             enriched = enrich_server_state(prev)
             assert enriched is not None
@@ -1950,8 +1986,8 @@ def fetch_server_status(max_age: float = 0.0, cached_only: bool = False) -> Dict
 
     ok = (r_usage.returncode == 0 and r_sess.returncode == 0)
     prev_fetched_at = str(prev.get("fetched_at") or "") if prev else ""
-    prev_fetched_ep = int(prev.get("fetched_epoch") or 0) if prev else 0
-    prev_sess_ep = int(prev.get("sessions_fetched_epoch") or 0) if prev else 0
+    prev_fetched_ep = (_safe_int(prev.get("fetched_epoch"), 0) or 0) if prev else 0
+    prev_sess_ep = (_safe_int(prev.get("sessions_fetched_epoch"), 0) or 0) if prev else 0
 
     payload = {
         "ok": ok,
@@ -1988,33 +2024,56 @@ def stop_remote_session(target: str) -> Dict[str, Any]:
     if not ok:
         err_msg = strip_keyring_warnings(r.stderr or r.stdout) or f"colab stop failed ({r.returncode})"
         warnings.append(f"colab stop {cleaned}: {err_msg}")
+        return {
+            "ok": False,
+            "target": cleaned,
+            "stopped": [],
+            "warnings": warnings,
+            "mutualist_files": [],
+        }
 
-    # Clean up local session state if target matches a managed local session
-    matched_local = None
+    # Resolve candidate local session names from both `cleaned` and cached server-state entries matching `cleaned`
+    candidates: set[str] = {cleaned}
+    raw_cache = load_json_file(server_state_path(), None)
+    if isinstance(raw_cache, dict) and isinstance(raw_cache.get("sessions"), list):
+        for s in raw_cache["sessions"]:
+            if not isinstance(s, dict):
+                continue
+            ep = str(s.get("endpoint") or "").strip()
+            sname_c = str(s.get("name") or "").strip()
+            loc_c = str(s.get("local_session") or "").strip()
+            if cleaned in (ep, sname_c, loc_c):
+                if ep:
+                    candidates.add(ep)
+                if sname_c and sname_c != "?":
+                    candidates.add(sname_c)
+                if loc_c:
+                    candidates.add(loc_c)
+
+    # Clean up any local managed session(s) matching target or its resolved server-state session name
+    matched_any = False
     for rec in list_sessions_state():
-        if rec.get("session") == cleaned:
-            matched_local = rec
-            break
-    if matched_local:
-        sname = matched_local["session"]
-        pid = matched_local.get("tunnel_pid")
-        if pid_alive(pid):
-            try:
-                terminate_process_group(int(pid), wait_s=0.4)
-            except OSError as e:
-                warnings.append(f"kill tunnel {pid}: {e}")
-        cleanup_ssh_control_socket(sname)
-        delete_session_state(sname)
-        mark_history_stopped(matched_local.get("history_id"), sname)
-    else:
+        sname = str(rec.get("session") or "")
+        if sname and sname in candidates:
+            matched_any = True
+            pid = rec.get("tunnel_pid")
+            if pid_alive(pid):
+                try:
+                    terminate_process_group(int(pid), wait_s=0.4)
+                except OSError as e:
+                    warnings.append(f"kill tunnel {pid}: {e}")
+            cleanup_ssh_control_socket(sname)
+            delete_session_state(sname)
+            mark_history_stopped(rec.get("history_id"), sname)
+    if not matched_any:
         cleanup_ssh_control_socket(cleaned)
 
     synced = sync_mutualist(cfg)
-    prune_server_state_target(cleaned)
+    prune_server_state_targets(candidates)
     return {
-        "ok": ok,
+        "ok": True,
         "target": cleaned,
-        "stopped": [cleaned] if ok else [],
+        "stopped": [cleaned],
         "warnings": warnings,
         "mutualist_files": synced,
     }
@@ -2910,7 +2969,7 @@ def collect_status(session_name: Optional[str] = None, local_only: bool = False)
     return {"active": rows, "count": len(rows)}
 
 
-def check_doctor() -> Dict[str, Any]:
+def check_doctor(local_only: bool = False) -> Dict[str, Any]:
     cfg = load_config()
     colab_bin = resolve_colab_bin(cfg)
     ssh_bin = resolve_ssh_bin()
@@ -2932,7 +2991,19 @@ def check_doctor() -> Dict[str, Any]:
         checks.append({"name": "google-colab-cli", "status": "PASS" if rv.returncode == 0 else "WARN", "detail": f"{colab_bin} ({ver})"})
         has_token_file = colab_token_path().exists()
         is_stub = bool(os.environ.get("COLAB_GPU_COLAB_BIN", "").strip())
-        if has_token_file or is_stub:
+        if local_only:
+            ss = read_server_state_enriched()
+            if ss and ss.get("auth_required"):
+                checks.append({"name": "colab-auth", "status": "WARN", "detail": "Not logged in yet — pick Login (OAuth2) to sign in"})
+            elif ss and ss.get("ok"):
+                u_out = str((ss.get("usage") or {}).get("stdout") or "").strip()
+                first = (u_out.splitlines() or ["authenticated"])[0]
+                checks.append({"name": "colab-auth", "status": "PASS", "detail": first})
+            elif has_token_file or is_stub:
+                checks.append({"name": "colab-auth", "status": "PASS", "detail": "token file present (checking server…)"})
+            else:
+                checks.append({"name": "colab-auth", "status": "WARN", "detail": "Not logged in — pick Login (OAuth2)"})
+        elif has_token_file or is_stub:
             ru = run_cmd([colab_bin, "usage"], check=False, timeout=6, env=colab_env(force_file_token=True))
             if ru.returncode == 0:
                 first = (ru.stdout.strip().splitlines() or ["authenticated"])[0]
@@ -3021,7 +3092,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         "active": collect_status(local_only=True)["active"],
         "history": list(reversed(read_history()[-20:])),
         "presets": load_presets(),
-        "doctor": check_doctor(),
+        "doctor": check_doctor(local_only=True),
         "recipes": list_recipes(),
         "config": masked_cfg,
         "mutualist_path": str(cfg.get("mutualist_endpoints_file") or default_mutualist_path()),
