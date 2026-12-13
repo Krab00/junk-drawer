@@ -8,13 +8,16 @@ import {
   applyRecipeToDraft,
   buildDeployArgv,
   computeServerPollMs,
+  defaultDriveCacheForRecipe,
   fit,
   formatAge,
   initialState,
+  isLargeCheckpointRecipe,
   maskSecret,
   pad,
   parseHistoryJson,
   parsePresetsJson,
+  parseRecipesJson,
   parseStatusJson,
   progressBar,
   recipeAutoGpus,
@@ -97,6 +100,7 @@ function stubCli(
     serverState?: Record<string, unknown> | null
     pollIdleS?: number
     pollActiveS?: number
+    driveCache?: boolean
   },
 ) {
   mock.store(on)
@@ -185,7 +189,7 @@ function stubCli(
           api_key_mode: 'fixed',
           api_key: 'sk-colab-...beef',
           hf_token: '(unset)',
-          drive_cache: false,
+          drive_cache: Boolean(opts?.driveCache),
           mutualist_endpoints_file: '',
           notify_webhook: 'https://ntfy.sh/...opic',
           wait_interval_s: 60,
@@ -865,4 +869,63 @@ test('adaptive server polling: 60s when idle, 300s when active, stops immediatel
   await rec.clock.advance(600_000)
   await new Promise(r => setTimeout(r, 15))
   expect(countPolls()).toBe(basePolls + 2)
+})
+
+test('Defect 6 drive_cache guard: qwen4-fp8 skips global drive_cache=true, vllm inherits true, manual [m] toggle shows Drive FUSE/quota warning', async ($, on) => {
+  // Pure state helper checks
+  const parsedRecs = parseRecipesJson(JSON.stringify({
+    recipes: [
+      { name: 'qwen4-fp8', title: 'Qwen4 FP8', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', default_high_mem: false, default_drive_cache: false, checkpoint_gb: 56 },
+      { name: 'vllm', title: 'Generic vLLM', backend: 'vllm', default_model: 'Qwen/Qwen3-32B', default_gpu: 'G4', default_high_mem: false },
+    ],
+  }))
+  expect(parsedRecs[0]?.checkpoint_gb).toBe(56)
+  expect(parsedRecs[0]?.default_drive_cache).toBe(false)
+  expect(isLargeCheckpointRecipe(parsedRecs[0])).toBe(true)
+  expect(isLargeCheckpointRecipe(parsedRecs[1])).toBe(false)
+  expect(defaultDriveCacheForRecipe(parsedRecs[0], true)).toBe(false)
+  expect(defaultDriveCacheForRecipe(parsedRecs[1], true)).toBe(true)
+
+  const baseDraft = initialState().draft
+  expect(applyRecipeToDraft(baseDraft, 'vllm', parsedRecs, true).driveCache).toBe(true)
+  expect(applyRecipeToDraft(baseDraft, 'qwen4-fp8', parsedRecs, true).driveCache).toBe(false)
+
+  // Live pane interaction with global config.drive_cache = true
+  stubCli(on, { driveCache: true })
+  await startSession($)
+  await runCmd($, 'colab-gpu', 'deploy')
+  const ui = await mountPane($)
+  await new Promise(r => setTimeout(r, 30))
+
+  // Default recipe qwen4-fp8 skips global drive_cache=true -> [m] drive:off and no warning
+  let txt = await allText(ui)
+  expect(txt).toContain('[m] drive:off')
+  expect(txt).not.toContain('Drive FUSE')
+
+  // Switching to generic vllm recipe inherits config.drive_cache = true -> [m] drive:ON without large-checkpoint warning
+  await ui.press({ key: 'rec-vllm' })
+  await new Promise(r => setTimeout(r, 15))
+  txt = await allText(ui)
+  expect(txt).toContain('[m] drive:ON')
+  expect(txt).not.toContain('Drive FUSE')
+
+  // Switching back to qwen4-fp8 resets driveCache to false -> [m] drive:off
+  await ui.press({ key: 'rec-qwen4-fp8' })
+  await new Promise(r => setTimeout(r, 15))
+  txt = await allText(ui)
+  expect(txt).toContain('[m] drive:off')
+
+  // Manually toggling [m] ON for qwen4-fp8 shows explicit Drive FUSE & quota warning
+  await ui.press({ key: 'cg-drv' })
+  await new Promise(r => setTimeout(r, 15))
+  txt = await allText(ui)
+  expect(txt).toContain('[m] drive:ON')
+  expect(txt).toContain('~56 GiB')
+  expect(txt).toContain('Drive FUSE')
+  expect(txt).toContain('Drive quota')
+
+  // Toggle back OFF and close pane cleanly
+  await ui.press({ key: 'cg-drv' })
+  await new Promise(r => setTimeout(r, 10))
+  await runCmd($, 'colab-gpu')
 })

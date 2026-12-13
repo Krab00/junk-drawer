@@ -50,6 +50,11 @@ VALID_GPU_CHOICES = VALID_GPUS | {"AUTO"}
 FALLBACK_AUTO_GPUS = ["G4", "H100", "A100", "L4", "T4"]
 GPU_BUSY_TTL_S = 600
 REMOTE_HEALTH_CHECK_INTERVAL_S = 10.0
+ASSIGN_REQUEST_TIMEOUT_AUTO_S = 60
+ASSIGN_REQUEST_TIMEOUT_SINGLE_S = 75
+ASSIGN_ATTEMPT_TIMEOUT_AUTO_S = 80
+ASSIGN_ATTEMPT_TIMEOUT_SINGLE_S = 95
+LARGE_CHECKPOINT_DRIVE_CACHE_GB = 40
 VALID_TPUS = {"v5e1", "v6e1"}
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve()
@@ -535,9 +540,22 @@ def read_progress() -> Optional[Dict[str, Any]]:
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_ROOT_CAUSE_STRONG_RE = re.compile(
+    r"\b(?:cudaError\w*|RuntimeError|KeyError|ValueError|ImportError|ModuleNotFoundError|"
+    r"AssertionError|OSError|MemoryError|OutOfMemoryError|AcceleratorError)\b"
+)
+_ROOT_CAUSE_GENERAL_RE = re.compile(r"\b(?:FATAL|ERROR|Exception)\b")
+_TB_EXC_LINE_RE = re.compile(
+    r"(?:^|\]\s+|\)\s+)(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Interrupt)|cudaError\w*)(?::|\s*$)"
+)
+_SHUTDOWN_NOISE_RE = re.compile(
+    r"(?:\bSIGTERM\b|Received SIGTERM|KeyboardInterrupt|Shutting down|graceful shutdown|signal 15|"
+    r"\bTerminated\b|EngineCore failed to start)",
+    re.IGNORECASE,
+)
 
 
-def clean_log_lines(raw: str, max_lines: int = 8) -> List[str]:
+def _clean_all_log_lines(raw: str) -> List[str]:
     out: List[str] = []
     for raw_line in (raw or "").splitlines():
         # Handle carriage-return progress bars (tqdm) by keeping the last segment
@@ -547,7 +565,95 @@ def clean_log_lines(raw: str, max_lines: int = 8) -> List[str]:
         cleaned = _ANSI_RE.sub("", raw_line).strip()
         if cleaned:
             out.append(cleaned)
-    return out[-max_lines:]
+    return out
+
+
+def clean_log_lines(raw: str, max_lines: int = 8) -> List[str]:
+    lines = _clean_all_log_lines(raw)
+    if max_lines <= 0:
+        return []
+    return lines[-max_lines:]
+
+
+def extract_crash_summary(full_log: str, max_lines: int = 25) -> str:
+    """Extract the most informative root-cause traceback or error slice from a remote log."""
+    lines = _clean_all_log_lines(full_log)
+    if not lines:
+        return "(no remote log output captured)"
+    limit = max(1, int(max_lines))
+
+    tb_indices = [i for i, ln in enumerate(lines) if "Traceback (most recent call last):" in ln]
+    if tb_indices:
+        def _tb_end(start_i: int) -> int:
+            j = start_i + 1
+            cap = min(len(lines), start_i + 60)
+            while j < cap:
+                ln = lines[j]
+                if j > start_i + 1 and "Traceback (most recent call last):" in ln:
+                    return j
+                is_code_line = ln.startswith("File ") or ln.startswith("raise ")
+                if not is_code_line and (_ROOT_CAUSE_STRONG_RE.search(ln) or _TB_EXC_LINE_RE.search(ln)):
+                    if j + 1 < cap and lines[j + 1].startswith("File "):
+                        j += 1
+                        continue
+                    return min(len(lines), j + 1)
+                j += 1
+            return min(len(lines), start_i + limit)
+
+        chosen_idx = tb_indices[-1]
+        for cand_idx in reversed(tb_indices):
+            cand_end = _tb_end(cand_idx)
+            cand_text = "\n".join(lines[cand_idx:cand_end])
+            if _ROOT_CAUSE_STRONG_RE.search(cand_text):
+                chosen_idx = cand_idx
+                break
+            if not _SHUTDOWN_NOISE_RE.search(cand_text):
+                chosen_idx = cand_idx
+                break
+
+        tb_end = _tb_end(chosen_idx)
+        block = lines[chosen_idx:tb_end]
+        if len(block) > limit:
+            if limit <= 3:
+                selected = block[-limit:]
+            else:
+                selected = block[:2] + ["..."] + block[-(limit - 3):]
+        else:
+            start = max(0, chosen_idx - 1) if len(block) < limit else chosen_idx
+            end = min(len(lines), max(tb_end, start + limit))
+            selected = list(lines[start:tb_end])
+            for extra_ln in lines[tb_end:end]:
+                if len(selected) >= limit:
+                    break
+                if _SHUTDOWN_NOISE_RE.search(extra_ln):
+                    break
+                selected.append(extra_ln)
+        return "\n".join(selected[:limit])
+
+    strong_hits = [
+        i for i, ln in enumerate(lines)
+        if _ROOT_CAUSE_STRONG_RE.search(ln) and not _SHUTDOWN_NOISE_RE.search(ln)
+    ]
+    if not strong_hits:
+        strong_hits = [i for i, ln in enumerate(lines) if _ROOT_CAUSE_STRONG_RE.search(ln)]
+    if not strong_hits:
+        strong_hits = [
+            i for i, ln in enumerate(lines)
+            if _ROOT_CAUSE_GENERAL_RE.search(ln) and not _SHUTDOWN_NOISE_RE.search(ln)
+        ]
+    if not strong_hits:
+        strong_hits = [i for i, ln in enumerate(lines) if _ROOT_CAUSE_GENERAL_RE.search(ln)]
+
+    if strong_hits:
+        anchor = strong_hits[-1]
+        before = min(4, limit // 4)
+        start = max(0, anchor - before)
+        end = min(len(lines), start + limit)
+        if end - start < limit and start > 0:
+            start = max(0, end - limit)
+        return "\n".join(lines[start:end])
+
+    return "\n".join(lines[-limit:])
 
 
 def ssh_control_socket(session_name: str) -> pathlib.Path:
@@ -1192,6 +1298,34 @@ def merge_recipe_extra_args(
     return base + gpu_args + user
 
 
+def resolve_drive_cache(
+    cfg: Dict[str, Any],
+    recipe: Dict[str, Any],
+    drive_cache_arg: Optional[bool],
+) -> Tuple[bool, str]:
+    """Resolve effective drive_cache setting and optional notice/warning for large checkpoints."""
+    ckpt_gb = int(recipe.get("checkpoint_gb") or 0)
+    large_ckpt = (recipe.get("default_drive_cache") is False) or (ckpt_gb >= LARGE_CHECKPOINT_DRIVE_CACHE_GB)
+    size_label = f"~{ckpt_gb} GiB" if ckpt_gb > 0 else "large"
+    if drive_cache_arg is None:
+        if cfg.get("drive_cache") and large_ckpt:
+            return (
+                False,
+                f"Skipped global drive_cache=true for {size_label} checkpoint "
+                "(avoids Drive FUSE slowdown & quota overflow); pass --drive-cache to override.",
+            )
+        return (bool(cfg.get("drive_cache", False)), "")
+    if drive_cache_arg is True:
+        if large_ckpt:
+            return (
+                True,
+                f"Warning: --drive-cache forced for {size_label} checkpoint "
+                "(downloads through Google Drive FUSE & counts against Drive quota).",
+            )
+        return (True, "")
+    return (False, "")
+
+
 def build_remote_script(
     recipe: Dict[str, Any],
     model: str,
@@ -1214,7 +1348,97 @@ def build_remote_script(
 
     install_block: List[str] = []
     if backend == "vllm":
+        # Qwen4 recipes install vLLM nightly wheels (0.35.0rc1.dev+ ahead of stable 0.36.0),
+        # verified by required tool-call parser presence (e.g. qwen4) rather than semver >= 0.36.
         use_nightly = bool(recipe.get("vllm_nightly")) or bool(recipe.get("pip_extra_index_url"))
+        cuda_compat_block = [
+            "_setup_cuda_compat() {",
+            '  local vllm_py="${1:-python3}"',
+            '  if [ -z "$vllm_py" ] || [ ! -x "$vllm_py" ]; then',
+            '    vllm_py="$(command -v "${vllm_py:-python3}" 2>/dev/null || true)"',
+            "  fi",
+            '  [ -n "$vllm_py" ] || return 0',
+            "  local host_drv host_drv_major torch_cuda cuda_major cuda_rest cuda_minor req_drv_major cuda_dash compat_root compat_dir",
+            "  host_drv=\"$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | sed -n '1p' | tr -d '[:space:]' || true)\"",
+            '  host_drv_major="${host_drv%%.*}"',
+            '  case "$host_drv_major" in ""|*[!0-9]*) return 0 ;; esac',
+            "  torch_cuda=\"$(\"$vllm_py\" -c \"import torch; print(torch.version.cuda or '')\" 2>/dev/null | sed -n '1p' | tr -d '[:space:]' || true)\"",
+            '  [ -n "$torch_cuda" ] || return 0',
+            '  cuda_major="${torch_cuda%%.*}"',
+            '  cuda_rest="${torch_cuda#*.}"',
+            '  cuda_minor="${cuda_rest%%.*}"',
+            '  case "$cuda_major" in ""|*[!0-9]*) return 0 ;; esac',
+            '  case "$cuda_minor" in ""|*[!0-9]*) cuda_minor=0 ;; esac',
+            "  req_drv_major=0",
+            '  case "${cuda_major}.${cuda_minor}" in',
+            "    13.2) req_drv_major=595 ;;",
+            "    13.1) req_drv_major=590 ;;",
+            "    13.0) req_drv_major=580 ;;",
+            "    12.9) req_drv_major=575 ;;",
+            "    12.8) req_drv_major=570 ;;",
+            "    12.6) req_drv_major=560 ;;",
+            "    *)",
+            '      if [ "$cuda_major" -gt 13 ] || { [ "$cuda_major" -eq 13 ] && [ "$cuda_minor" -gt 2 ]; }; then',
+            "        req_drv_major=595",
+            "      fi",
+            "      ;;",
+            "  esac",
+            '  if [ "$req_drv_major" -le 0 ] || [ "$host_drv_major" -ge "$req_drv_major" ]; then',
+            "    return 0",
+            "  fi",
+            '  cuda_dash="${cuda_major}-${cuda_minor}"',
+            '  compat_root="${COLAB_GPU_CUDA_COMPAT_ROOT:-/usr/local}"',
+            '  compat_dir="${compat_root}/cuda-${cuda_major}.${cuda_minor}/compat"',
+            '  if [ ! -f "$compat_dir/libcuda.so.1" ]; then',
+            '    echo "[stage] Host driver $host_drv (< $req_drv_major for CUDA ${cuda_major}.${cuda_minor}) — installing cuda-compat-${cuda_dash}..."',
+            "    (",
+            '      DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true',
+            '      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "cuda-compat-${cuda_dash}" >/dev/null 2>&1 || true',
+            "    ) || true",
+            '    if [ ! -f "$compat_dir/libcuda.so.1" ]; then',
+            "      (",
+            '        distro="ubuntu2204"',
+            "        if [ -r /etc/os-release ]; then",
+            "          vid=\"$(. /etc/os-release && printf '%s' \"${VERSION_ID:-}\")\"",
+            '          case "$vid" in',
+            '            24.04*) distro="ubuntu2404" ;;',
+            '            22.04*) distro="ubuntu2204" ;;',
+            "          esac",
+            "        fi",
+            '        arch="x86_64"',
+            '        case "$(uname -m 2>/dev/null || echo x86_64)" in',
+            '          aarch64|arm64) arch="sbsa" ;;',
+            "        esac",
+            '        kr_url="https://developer.download.nvidia.com/compute/cuda/repos/${distro}/${arch}/cuda-keyring_1.1-1_all.deb"',
+            '        kr_deb="/tmp/cuda-keyring_1.1-1_all.deb"',
+            "        if command -v curl >/dev/null 2>&1; then",
+            '          curl -fsSL "$kr_url" -o "$kr_deb" >/dev/null 2>&1 || true',
+            "        elif command -v wget >/dev/null 2>&1; then",
+            '          wget -q "$kr_url" -O "$kr_deb" >/dev/null 2>&1 || true',
+            "        fi",
+            '        if [ -s "$kr_deb" ]; then',
+            '          dpkg -i "$kr_deb" >/dev/null 2>&1 || true',
+            '          rm -f "$kr_deb"',
+            '          DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true',
+            '          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "cuda-compat-${cuda_dash}" >/dev/null 2>&1 || true',
+            "        fi",
+            "      ) || true",
+            "    fi",
+            "  fi",
+            '  if [ -f "$compat_dir/libcuda.so.1" ]; then',
+            '    if LD_LIBRARY_PATH="$compat_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$vllm_py" -c "import torch; assert torch.cuda.is_available(); _ = torch.zeros(1, device=\'cuda\'); print(\'ok\')" >/dev/null 2>&1; then',
+            '      export LD_LIBRARY_PATH="$compat_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"',
+            "      export VLLM_ENABLE_CUDA_COMPATIBILITY=1",
+            '      export VLLM_CUDA_COMPATIBILITY_PATH="$compat_dir"',
+            '      echo "[stage] Enabled CUDA forward compatibility ($compat_dir) for driver $host_drv -> CUDA ${cuda_major}.${cuda_minor}"',
+            "    else",
+            '      echo "[stage] Warning: CUDA forward-compat probe failed for $compat_dir; leaving LD_LIBRARY_PATH unchanged."',
+            "    fi",
+            "  else",
+            '    echo "[stage] Warning: cuda-compat-${cuda_dash} not available at $compat_dir; continuing with host driver $host_drv."',
+            "  fi",
+            "}",
+        ]
         if use_nightly:
             index_url = str(recipe.get("pip_extra_index_url") or "https://wheels.vllm.ai/nightly").strip()
             require_parser = str(recipe.get("require_vllm_parser") or "").strip()
@@ -1315,6 +1539,8 @@ def build_remote_script(
             for pcmd in post_install_cmds:
                 install_block.append(f"  ( {pcmd} ) || true")
             install_block.append("fi")
+            install_block += cuda_compat_block
+            install_block.append('_setup_cuda_compat "$VENV_DIR/bin/python"')
         else:
             pkg_str = " ".join(shlex.quote(p) for p in (packages or ["vllm", "huggingface-hub"]))
             install_block = [
@@ -1325,6 +1551,8 @@ def build_remote_script(
             for pcmd in post_install_cmds:
                 install_block.append(f"  ( {pcmd} ) || true")
             install_block.append("fi")
+            install_block += cuda_compat_block
+            install_block.append('_setup_cuda_compat "$(command -v python3 || command -v python || true)"')
         cmd = [
             "vllm",
             "serve",
@@ -2240,7 +2468,7 @@ def deploy_up(
     resolved_rport = int(remote_port or recipe.get("remote_port") or 8000)
     resolved_lport = int(local_port or cfg.get("default_port") or resolved_rport)
     resolved_high_mem = bool(recipe.get("default_high_mem", False)) if high_mem is None else bool(high_mem)
-    resolved_drive = bool(cfg.get("drive_cache", False)) if drive_cache is None else bool(drive_cache)
+    resolved_drive, drive_cache_notice = resolve_drive_cache(cfg, recipe, drive_cache)
 
     candidates: List[Optional[str]] = (
         list(auto_gpu_candidates(recipe)) if is_auto_gpu else ([None] if resolved_tpu else [requested_gpu])
@@ -2293,6 +2521,8 @@ def deploy_up(
             "extra_args": merged_extra,
             "remote_script": remote_script,
         }
+        if drive_cache_notice:
+            plan["drive_cache_notice"] = drive_cache_notice
         if is_auto_gpu:
             plan["candidate_gpus"] = candidates
         if wait_gpu:
@@ -2330,7 +2560,13 @@ def deploy_up(
         # 1. Provision Colab runtime (supports AUTO failover across recipe's recommended_gpus,
         # optional wait-until-free retry loop when wait_gpu=True, plus automatic retry
         # without --high-mem for single-shape large GPUs H100/G4/A100).
-        attempt_timeout = 35 if is_auto_gpu else 55
+        # Disable colab_cli's internal assign retries (COLAB_CLI_ASSIGN_RETRIES=0) so each
+        # attempt executes a single clean POST /assign and finishes cleanly inside attempt_timeout.
+        req_timeout = ASSIGN_REQUEST_TIMEOUT_AUTO_S if is_auto_gpu else ASSIGN_REQUEST_TIMEOUT_SINGLE_S
+        attempt_timeout = ASSIGN_ATTEMPT_TIMEOUT_AUTO_S if is_auto_gpu else ASSIGN_ATTEMPT_TIMEOUT_SINGLE_S
+        assign_env = colab_env(force_file_token=True)
+        assign_env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
+        assign_env["COLAB_CLI_REQUEST_TIMEOUT"] = str(req_timeout)
         total_cands = len(candidates)
         wait_deadline = (time.monotonic() + eff_wait_max_min * 60.0) if wait_gpu else 0.0
 
@@ -2379,7 +2615,7 @@ def deploy_up(
                 if cand_high_mem:
                     new_argv.append("--high-mem")
 
-                r_new = run_cmd(new_argv, check=False, timeout=attempt_timeout, env=colab_env(force_file_token=True))
+                r_new = run_cmd(new_argv, check=False, timeout=attempt_timeout, env=assign_env)
                 if _CANCEL_EVENT.is_set():
                     raise _DeployCancelled()
                 raw_err = strip_keyring_warnings(r_new.stderr or r_new.stdout) if r_new.returncode != 0 else ""
@@ -2394,7 +2630,7 @@ def deploy_up(
                     and "eof when reading a line" not in raw_err.lower()
                 ):
                     retry_argv = [a for a in new_argv if a != "--high-mem"]
-                    r_retry = run_cmd(retry_argv, check=False, timeout=attempt_timeout, env=colab_env(force_file_token=True))
+                    r_retry = run_cmd(retry_argv, check=False, timeout=attempt_timeout, env=assign_env)
                     if _CANCEL_EVENT.is_set():
                         raise _DeployCancelled()
                     if r_retry.returncode == 0:
@@ -2649,19 +2885,35 @@ def deploy_up(
                             )
                             notified_ready = True
                             break
-                        clean_tail = clean_log_lines("\n".join(log_tail_raw), max_lines=15)
-                        err_tail = "\n".join(clean_tail[-10:]) if clean_tail else "(no remote log output captured)"
+                        # Capture full remote log (up to 400 lines) BEFORE raising & calling `colab stop`
+                        r_full = run_remote_shell(
+                            colab_bin,
+                            resolved_session,
+                            f"tail -n 400 {q_log} 2>/dev/null || true",
+                            timeout=15.0,
+                            tunnel_pid=tunnel_pid,
+                        )
+                        full_raw = (
+                            r_full.stdout
+                            if (r_full.returncode == 0 and (r_full.stdout or "").strip())
+                            else "\n".join(log_tail_raw)
+                        )
+                        full_lines = _clean_all_log_lines(full_raw)
+                        remote_log_path = logs_dir() / f"{resolved_session}-remote.log"
                         try:
                             ensure_private_dir(logs_dir())
                             atomic_write_text(
-                                logs_dir() / f"{resolved_session}-remote.log",
-                                "\n".join(clean_tail) + ("\n" if clean_tail else ""),
+                                remote_log_path,
+                                "\n".join(full_lines) + ("\n" if full_lines else ""),
                                 mode=0o600,
                             )
                         except OSError:
                             pass
+                        crash_summary = extract_crash_summary(full_raw, max_lines=25)
                         raise RuntimeError(
-                            f"Remote {recipe.get('backend', 'vllm')} process exited before becoming ready:\n{err_tail}"
+                            f"Remote {recipe.get('backend', 'vllm')} process exited before becoming ready:\n"
+                            f"{crash_summary}\n"
+                            f"(full remote log: {remote_log_path})"
                         )
                 time.sleep(2.0)
     except _DeployCancelled:
@@ -2752,6 +3004,8 @@ def deploy_up(
     }
     if wait_gpu:
         rec["waited_rounds"] = wait_round
+    if drive_cache_notice:
+        rec["drive_cache_notice"] = drive_cache_notice
     save_session_state(rec)
     invalidate_server_state_cache()
     synced = sync_mutualist(cfg)
@@ -3485,7 +3739,7 @@ def spawn_detached_deploy(args: argparse.Namespace, high_mem: Optional[bool], dr
             pid=proc.pid,
             state="running",
         )
-    return {
+    out_info: Dict[str, Any] = {
         "detached": True,
         "pid": proc.pid,
         "session": plan["session"],
@@ -3495,6 +3749,9 @@ def spawn_detached_deploy(args: argparse.Namespace, high_mem: Optional[bool], dr
         "wait_gpu": bool(getattr(args, "wait_gpu", False)),
         "log_file": str(worker_log),
     }
+    if plan.get("drive_cache_notice"):
+        out_info["drive_cache_notice"] = plan["drive_cache_notice"]
+    return out_info
 
 
 def cmd_up(args: argparse.Namespace) -> int:
@@ -3515,6 +3772,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(info, indent=2))
         else:
+            if info.get("drive_cache_notice"):
+                sys.stderr.write(f"colab-gpu: {info['drive_cache_notice']}\n")
             print(f"Detached deploy started (pid={info['pid']}, session={info['session']}, gpu={info['gpu']}).")
         return 0
 
@@ -3546,10 +3805,14 @@ def cmd_up(args: argparse.Namespace) -> int:
             out_rec["api_key"] = mask_secret(str(out_rec["api_key"]))
         print(json.dumps(out_rec, indent=2))
     elif args.dry_run:
+        if rec.get("drive_cache_notice"):
+            sys.stderr.write(f"colab-gpu: {rec['drive_cache_notice']}\n")
         print(f"[dry-run] session={rec['session']} recipe={rec['recipe']} gpu={rec['gpu'] or rec['tpu']} model={rec['model']} url={rec['url']}")
         print("--- remote bootstrap script ---")
         print(rec["remote_script"])
     else:
+        if rec.get("drive_cache_notice"):
+            sys.stderr.write(f"colab-gpu: {rec['drive_cache_notice']}\n")
         print_connection_summary(rec, reveal=not is_detached_worker)
     return 0
 

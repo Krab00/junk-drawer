@@ -154,6 +154,7 @@ HTML_TEMPLATE = """<!doctype html>
         <label style="flex-direction:row;align-items:center;gap:6px;"><input id="d-waitgpu" type="checkbox" /> Wait until GPU free (auto-retry)</label>
         <label style="flex-direction:row;align-items:center;gap:6px;"><input id="d-nowait" type="checkbox" checked /> Return immediately (background load)</label>
       </div>
+      <div id="drive-cache-warn" class="hidden" style="color:var(--warn);margin-top:8px;font-size:12px;font-weight:600;"></div>
       <div class="row">
         <button class="primary" id="btn-deploy">Deploy Now</button>
         <button id="btn-dryrun">Preview Script (Dry-Run)</button>
@@ -454,24 +455,50 @@ function syncGpuSelectLabels() {
   cGpu.value = prevC;
 }
 
+function isLargeCheckpoint(r) {
+  return !!(r && (r.default_drive_cache === false || Number(r.checkpoint_gb || 0) >= 40));
+}
+
+function updateDriveCacheWarning() {
+  const warnEl = document.getElementById("drive-cache-warn");
+  if (!warnEl || !STATE) return;
+  const rSel = document.getElementById("d-recipe");
+  const r = STATE.recipes.find(x => x.name === rSel.value);
+  const drvOn = document.getElementById("d-drive").checked;
+  if (drvOn && isLargeCheckpoint(r)) {
+    const gb = Number(r.checkpoint_gb || 0);
+    const sz = gb > 0 ? ("~" + gb + " GiB") : "large";
+    warnEl.textContent = "⚠ Warning: Google Drive cache enabled for " + sz + " checkpoint (slow Drive FUSE download & counts against Drive quota).";
+    warnEl.classList.remove("hidden");
+  } else {
+    warnEl.textContent = "";
+    warnEl.classList.add("hidden");
+  }
+}
+
+function syncRecipeDefaults() {
+  const rSel = document.getElementById("d-recipe");
+  const r = STATE.recipes.find(x => x.name === rSel.value);
+  if (!r) return;
+  document.getElementById("d-model").value = r.default_model || "";
+  const gSel = document.getElementById("d-gpu");
+  if (gSel.value !== "AUTO" && r.default_gpu) gSel.value = r.default_gpu;
+  document.getElementById("d-highmem").checked = !!r.default_high_mem;
+  document.getElementById("d-drive").checked = isLargeCheckpoint(r) ? false : !!(STATE.config && STATE.config.drive_cache);
+  updateDriveCacheWarning();
+}
+
 function populateSelects() {
   const rSel = document.getElementById("d-recipe");
   rSel.innerHTML = STATE.recipes.map(r => `<option value="${esc(r.name)}">${esc(r.name)} — ${esc(r.title)}</option>`).join("");
   document.getElementById("d-gpu").innerHTML = buildGpuOptions(true);
   document.getElementById("c-gpu").innerHTML = buildGpuOptions(false);
   document.getElementById("d-gpu").value = "AUTO";
-  rSel.onchange = () => {
-    const r = STATE.recipes.find(x => x.name === rSel.value);
-    if (!r) return;
-    document.getElementById("d-model").value = r.default_model || "";
-    const gSel = document.getElementById("d-gpu");
-    if (gSel.value !== "AUTO" && r.default_gpu) gSel.value = r.default_gpu;
-    document.getElementById("d-highmem").checked = !!r.default_high_mem;
-  };
+  rSel.onchange = syncRecipeDefaults;
+  document.getElementById("d-drive").onchange = updateDriveCacheWarning;
   rSel.value = STATE.config.default_recipe || "qwen4-fp8";
-  rSel.onchange();
+  syncRecipeDefaults();
   document.getElementById("d-port").value = STATE.config.default_port || 8000;
-  document.getElementById("d-drive").checked = !!STATE.config.drive_cache;
   renderGpuTable();
 }
 

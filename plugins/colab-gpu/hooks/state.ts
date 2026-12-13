@@ -51,7 +51,9 @@ export type RecipeInfo = {
   default_gpu: string
   recommended_gpus?: string[]
   default_high_mem: boolean
+  default_drive_cache?: boolean
   min_vram_gb?: number
+  checkpoint_gb?: number
 }
 
 export type ActiveSession = {
@@ -240,8 +242,8 @@ export type PaneState = {
 }
 
 export const FALLBACK_RECIPES: RecipeInfo[] = [
-  { name: 'qwen4-fp8', title: 'Qwen4-35B-A3B (FP8 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', recommended_gpus: ['G4', 'H100', 'A100'], default_high_mem: false, min_vram_gb: 48 },
-  { name: 'qwen4-bf16', title: 'Qwen4-35B-A3B (BF16 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B', default_gpu: 'G4', recommended_gpus: ['G4', 'H100', 'A100'], default_high_mem: false, min_vram_gb: 80 },
+  { name: 'qwen4-fp8', title: 'Qwen4-35B-A3B (FP8 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', recommended_gpus: ['G4', 'H100', 'A100'], default_high_mem: false, default_drive_cache: false, min_vram_gb: 48, checkpoint_gb: 56 },
+  { name: 'qwen4-bf16', title: 'Qwen4-35B-A3B (BF16 · vLLM)', backend: 'vllm', default_model: 'Qwen/Qwen4-35B-A3B', default_gpu: 'G4', recommended_gpus: ['G4', 'H100', 'A100'], default_high_mem: false, default_drive_cache: false, min_vram_gb: 80, checkpoint_gb: 114 },
   { name: 'qwen4-gguf', title: 'Qwen4-35B-A3B (GGUF · llama.cpp)', backend: 'llamacpp', default_model: 'unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M', default_gpu: 'L4', recommended_gpus: ['L4', 'G4', 'T4'], default_high_mem: true, min_vram_gb: 16 },
   { name: 'vllm', title: 'Generic vLLM', backend: 'vllm', default_model: 'Qwen/Qwen3-32B', default_gpu: 'G4', recommended_gpus: ['G4', 'A100', 'H100', 'L4'], default_high_mem: false, min_vram_gb: 22 },
   { name: 'sglang', title: 'Generic SGLang', backend: 'sglang', default_model: 'Qwen/Qwen4-35B-A3B-FP8', default_gpu: 'G4', recommended_gpus: ['G4', 'H100', 'A100'], default_high_mem: false, min_vram_gb: 48 },
@@ -350,7 +352,22 @@ export function safeJsonParse<T>(raw: string): T | undefined {
   }
 }
 
-export function applyRecipeToDraft(draft: DeployDraft, recipeName: string, recipes: readonly RecipeInfo[]): DeployDraft {
+export function isLargeCheckpointRecipe(rec?: RecipeInfo): boolean {
+  if (!rec) return false
+  return rec.default_drive_cache === false || (rec.checkpoint_gb ?? 0) >= 40
+}
+
+export function defaultDriveCacheForRecipe(rec: RecipeInfo | undefined, configDriveCache: boolean): boolean {
+  if (isLargeCheckpointRecipe(rec)) return false
+  return Boolean(configDriveCache)
+}
+
+export function applyRecipeToDraft(
+  draft: DeployDraft,
+  recipeName: string,
+  recipes: readonly RecipeInfo[],
+  configDriveCache = false,
+): DeployDraft {
   const rec = recipes.find(r => r.name === recipeName)
   if (!rec) return { ...draft, recipe: recipeName }
   const gpu = draft.gpu === 'AUTO'
@@ -362,6 +379,7 @@ export function applyRecipeToDraft(draft: DeployDraft, recipeName: string, recip
     gpu,
     model: rec.default_model || draft.model,
     highMem: rec.default_high_mem,
+    driveCache: defaultDriveCacheForRecipe(rec, configDriveCache),
   }
 }
 
@@ -453,7 +471,9 @@ export function sanitizeRecipes(items: unknown): RecipeInfo[] {
       default_gpu: String(r.default_gpu ?? 'G4'),
       recommended_gpus: Array.isArray(r.recommended_gpus) ? r.recommended_gpus.map(g => String(g ?? '')).filter(Boolean) : undefined,
       default_high_mem: Boolean(r.default_high_mem),
+      default_drive_cache: typeof r.default_drive_cache === 'boolean' ? r.default_drive_cache : undefined,
       min_vram_gb: toOptionalNum(r.min_vram_gb),
+      checkpoint_gb: toOptionalNum(r.checkpoint_gb),
     }))
   return out.length > 0 ? out : [...FALLBACK_RECIPES]
 }

@@ -22,10 +22,11 @@ colab-gpu doctor
   ```bash
   colab-gpu login --no-browser --hf-token hf_...
   ```
-- Enable Google Drive model cache (avoids re-downloading weights on restart):
+- Enable Google Drive model cache (avoids re-downloading smaller weights on restart):
   ```bash
   colab-gpu config set drive_cache=true
   ```
+  Note: large checkpoints (`>= 40 GiB` or `default_drive_cache: false`, including `qwen4-fp8` ~56 GiB and `qwen4-bf16` ~114 GiB) automatically skip global `drive_cache=true` to avoid Drive FUSE slowdowns and Drive quota overflow; pass `--drive-cache` explicitly to override.
 
 ## 4. API Key Flexibility (`fixed` vs `ephemeral`)
 

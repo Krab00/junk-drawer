@@ -9,7 +9,9 @@ import {
   buildDeployArgv,
   clampIndex,
   computeServerPollMs,
+  defaultDriveCacheForRecipe,
   initialState,
+  isLargeCheckpointRecipe,
   parseStatusJson,
   recipeAutoGpus,
   safeJsonParse,
@@ -68,6 +70,7 @@ let serverTimer: { cancel(): void } | null = null
 let serverTimerMs = 0
 let serverInFlight = false
 let deployCancelled = false
+let draftDriveTouched = false
 
 const reason = (err: unknown) => (err as Error)?.message ?? String(err)
 
@@ -263,6 +266,10 @@ async function refreshAll($: $): Promise<void> {
     if (Array.isArray(snap.doctor?.checks)) S.checks = sanitizeChecks(snap.doctor.checks)
     if (Array.isArray(snap.recipes) && snap.recipes.length > 0) S.recipes = sanitizeRecipes(snap.recipes)
     if (snap.config) S.config = { ...S.config, ...snap.config }
+    if (!draftDriveTouched) {
+      const curRec = S.recipes.find(r => r.name === S.draft.recipe)
+      S.draft = { ...S.draft, driveCache: defaultDriveCacheForRecipe(curRec, Boolean(S.config.drive_cache)) }
+    }
     if (snap.mutualist_path) S.mutualistPath = snap.mutualist_path
     if (snap.gpu_busy && typeof snap.gpu_busy === 'object') S.gpuBusy = snap.gpu_busy
     if (snap.server_state !== undefined) {
@@ -660,6 +667,7 @@ export const register: Register = (on, _options) => {
     stopServerPoll()
     pollInFlight = false
     serverInFlight = false
+    draftDriveTouched = false
     S.serverState = null
     S.serverRefreshing = false
     S.selServer = 0
@@ -766,7 +774,8 @@ export const register: Register = (on, _options) => {
       toggleDeployFocus: () => { S.deployFocus = S.deployFocus === 'recipes' ? 'gpus' : 'recipes'; void redraw($) },
       pickRecipe: (name, idx) => {
         S.selRecipe = idx
-        S.draft = applyRecipeToDraft(S.draft, name, S.recipes)
+        draftDriveTouched = false
+        S.draft = applyRecipeToDraft(S.draft, name, S.recipes, Boolean(S.config.drive_cache))
         const gi = GPUS.indexOf(S.draft.gpu)
         if (gi >= 0) S.selGpu = gi
         S.note = `✓ selected ${name} (${S.draft.gpu})`
@@ -782,7 +791,17 @@ export const register: Register = (on, _options) => {
       setPort: port => { S.draft = { ...S.draft, port }; void redraw($) },
       toggleEditFields: () => { S.showEditFields = !S.showEditFields; void redraw($) },
       toggleHighMem: () => { S.draft = { ...S.draft, highMem: !S.draft.highMem }; void redraw($) },
-      toggleDriveCache: () => { S.draft = { ...S.draft, driveCache: !S.draft.driveCache }; void redraw($) },
+      toggleDriveCache: () => {
+        draftDriveTouched = true
+        const nextDrive = !S.draft.driveCache
+        S.draft = { ...S.draft, driveCache: nextDrive }
+        const curRec = S.recipes.find(r => r.name === S.draft.recipe)
+        if (nextDrive && isLargeCheckpointRecipe(curRec)) {
+          const sz = curRec?.checkpoint_gb ? `~${curRec.checkpoint_gb} GiB` : 'large'
+          S.note = `⚠ Drive cache ON for ${sz} checkpoint (slow Drive FUSE & counts against Drive quota)`
+        }
+        void redraw($)
+      },
       toggleWaitGpu: () => { S.draft = { ...S.draft, waitGpu: !S.draft.waitGpu }; void redraw($) },
       deploy: () => void doDeploy($),
       cancelDeploy: () => void doCancelDeploy($),

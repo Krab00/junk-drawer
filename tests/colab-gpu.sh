@@ -53,6 +53,7 @@ case "${1:-}" in
     exit "${STUB_SESSIONS_RC:-0}"
     ;;
   new)
+    printf 'NEW_ENV retries=%s req_timeout=%s args=%s\n' "${COLAB_CLI_ASSIGN_RETRIES:-}" "${COLAB_CLI_REQUEST_TIMEOUT:-}" "$*" >> "$STUB_LOG"
     if [ -n "${STUB_SLOW_NEW:-}" ]; then
       sleep 30 &
       wait $!
@@ -98,9 +99,17 @@ case "${1:-}" in
   drivemount) exit 0 ;;
   exec)
     if [ -n "${STUB_EXEC_RUN_PY:-}" ]; then
+      exec_tmp_py=$(mktemp "${TMPDIR:-/tmp}/stub-exec-$$.XXXXXX")
+      cat > "$exec_tmp_py"
+      if grep -q "tail -n 400" "$exec_tmp_py"; then
+        printf 'EXEC_CMD tail -n 400 %s\n' "$*" >> "$STUB_LOG"
+      elif grep -q "tail -n 15" "$exec_tmp_py"; then
+        printf 'EXEC_CMD tail -n 15 %s\n' "$*" >> "$STUB_LOG"
+      fi
       echo "[colab] A new version of Colab CLI is available (0.9.0). Run: pip install -U google-colab-cli"
-      python3 -
+      python3 "$exec_tmp_py"
       rc=$?
+      rm -f "$exec_tmp_py"
       echo "[colab] Update check complete."
       exit "$rc"
     fi
@@ -1152,11 +1161,235 @@ grep -q "c-poll-idle" <<<"$html_resp" || fail "web HTML missing #c-poll-idle"
 grep -q "c-poll-active" <<<"$html_resp" || fail "web HTML missing #c-poll-active"
 grep -q "scheduleServerPoll" <<<"$html_resp" || fail "web HTML missing scheduleServerPoll"
 grep -q "data-stop-remote" <<<"$html_resp" || fail "web HTML missing data-stop-remote delegated attribute"
+grep -q "drive-cache-warn" <<<"$html_resp" || fail "web HTML missing #drive-cache-warn"
+grep -q "isLargeCheckpoint" <<<"$html_resp" || fail "web HTML missing isLargeCheckpoint helper"
+grep -q "syncRecipeDefaults" <<<"$html_resp" || fail "web HTML missing syncRecipeDefaults helper"
 if grep -q 'onclick="stopRemote(' <<<"$html_resp"; then
     fail "web HTML must NOT use inline onclick=\"stopRemote(...)\" (XSS risk)"
 fi
 
 kill "$WEB_PID" 2>/dev/null || true
 wait "$WEB_PID" 2>/dev/null || true
+
+# ============================================================================
+# 13. Automated Proof Tests for G4 Run Defects 1–6
+# ============================================================================
+
+# --- Defect 1 Proof: CUDA forward compatibility (_setup_cuda_compat) ---
+for d1_rec in qwen4-fp8 vllm; do
+    d1_dry=$(run_cli up --recipe "$d1_rec" --gpu G4 --dry-run --json)
+    d1_full="$tmp/d1-${d1_rec}-full.sh"
+    d1_runner="$tmp/d1-${d1_rec}-runner.sh"
+    jq -r '.remote_script' <<<"$d1_dry" > "$d1_full"
+    bash -n "$d1_full" || fail "Defect 1: bash -n failed on full remote script for $d1_rec"
+    sed -n "/^cat > .* <<'__COLAB_GPU_RUNNER__'$/,/^__COLAB_GPU_RUNNER__$/p" "$d1_full" | sed '1d;$d' > "$d1_runner"
+    [ -s "$d1_runner" ] || fail "Defect 1: failed to extract runner script for $d1_rec"
+    bash -n "$d1_runner" || fail "Defect 1: bash -n failed on runner script for $d1_rec"
+    grep -q "_setup_cuda_compat()" "$d1_runner" || fail "Defect 1: $d1_rec runner missing _setup_cuda_compat"
+    grep -q "VLLM_ENABLE_CUDA_COMPATIBILITY=1" "$d1_runner" || fail "Defect 1: $d1_rec runner missing VLLM_ENABLE_CUDA_COMPATIBILITY=1"
+    grep -q "VLLM_CUDA_COMPATIBILITY_PATH=" "$d1_runner" || fail "Defect 1: $d1_rec runner missing VLLM_CUDA_COMPATIBILITY_PATH"
+done
+
+# Extract _setup_cuda_compat from generated qwen4-fp8 runner and execute Cases A, B, C, D
+D1_FN="$tmp/d1-compat-fn.sh"
+sed -n '/^_setup_cuda_compat() {$/,/^}$/p' "$tmp/d1-qwen4-fp8-runner.sh" > "$D1_FN"
+[ -s "$D1_FN" ] || fail "Defect 1: could not extract _setup_cuda_compat function"
+bash -n "$D1_FN" || fail "Defect 1: bash -n failed on extracted _setup_cuda_compat"
+
+D1_MOCK_BIN="$tmp/d1-mock-bin"
+D1_COMPAT_ROOT="$tmp/d1-compat-root"
+mkdir -p "$D1_MOCK_BIN" "$D1_COMPAT_ROOT/cuda-13.2/compat"
+: > "$D1_COMPAT_ROOT/cuda-13.2/compat/libcuda.so.1"
+
+cat > "$D1_MOCK_BIN/nvidia-smi" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${MOCK_DRIVER_VER:-580.82.07}"
+EOF
+cat > "$D1_MOCK_BIN/fake-vllm-py" <<'EOF'
+#!/usr/bin/env bash
+case "${2:-}" in
+  *"torch.version.cuda"*)
+    printf '%s\n' "${MOCK_TORCH_CUDA:-13.2}"
+    exit 0
+    ;;
+  *"torch.cuda.is_available"*)
+    if [ "${MOCK_PROBE_RC:-0}" = "0" ]; then
+      echo "ok"
+      exit 0
+    fi
+    exit "${MOCK_PROBE_RC}"
+    ;;
+esac
+exit 0
+EOF
+chmod +x "$D1_MOCK_BIN/nvidia-smi" "$D1_MOCK_BIN/fake-vllm-py"
+
+run_d1_case() {
+    local drv="$1" cuda="$2" probe_rc="$3"
+    PATH="$D1_MOCK_BIN:$PATH" \
+    MOCK_DRIVER_VER="$drv" \
+    MOCK_TORCH_CUDA="$cuda" \
+    MOCK_PROBE_RC="$probe_rc" \
+    COLAB_GPU_CUDA_COMPAT_ROOT="$D1_COMPAT_ROOT" \
+    LD_LIBRARY_PATH="/existing/lib" \
+    bash -euo pipefail -c '
+      . "$1"
+      _setup_cuda_compat "$2"
+      printf "EN=%s|PATH=%s|LD=%s\n" "${VLLM_ENABLE_CUDA_COMPATIBILITY:-}" "${VLLM_CUDA_COMPATIBILITY_PATH:-}" "${LD_LIBRARY_PATH:-}"
+    ' _ "$D1_FN" "$D1_MOCK_BIN/fake-vllm-py"
+}
+
+# Case A: driver 580.82.07 + torch CUDA 13.2 -> activates compat vars & prepends LD_LIBRARY_PATH
+d1_a=$(run_d1_case "580.82.07" "13.2" "0")
+grep -q "EN=1|PATH=$D1_COMPAT_ROOT/cuda-13.2/compat|LD=$D1_COMPAT_ROOT/cuda-13.2/compat:/existing/lib" <<<"$d1_a" || fail "Defect 1 Case A failed: $d1_a"
+
+# Case B: driver 595.45.04 + torch CUDA 13.2 -> no-op
+d1_b=$(run_d1_case "595.45.04" "13.2" "0")
+grep -q "EN=|PATH=|LD=/existing/lib" <<<"$d1_b" || fail "Defect 1 Case B failed: $d1_b"
+
+# Case C: driver 580.82.07 + torch CUDA 13.0 -> no-op
+d1_c=$(run_d1_case "580.82.07" "13.0" "0")
+grep -q "EN=|PATH=|LD=/existing/lib" <<<"$d1_c" || fail "Defect 1 Case C failed: $d1_c"
+
+# Case D: driver 580.82.07 + torch CUDA 13.2 with failing CUDA probe -> does NOT poison LD_LIBRARY_PATH
+d1_d=$(run_d1_case "580.82.07" "13.2" "1")
+grep -q "EN=|PATH=|LD=/existing/lib" <<<"$d1_d" || fail "Defect 1 Case D failed: $d1_d"
+
+# --- Defect 2 Proof: Full 400-line log capture BEFORE colab stop & root-cause traceback extraction ---
+D2_SESS="ff-d2-ptx-$$"
+D2_REMOTE_LOG="/tmp/colab-gpu-${D2_SESS}.log"
+D2_REMOTE_PID="/tmp/colab-gpu-${D2_SESS}.pid"
+D2_STUB_LOG="$tmp/d2-stub.log"
+D2_TUN_PID="$tmp/d2-tun.pid"
+rm -f "$D2_REMOTE_LOG" "$D2_REMOTE_PID"
+
+# Build 120-line remote log: lines 1-49 startup, lines 50-65 Traceback + cudaErrorUnsupportedPtxVersion, lines 66-120 SIGTERM noise
+PYTHONDONTWRITEBYTECODE=1 python3 - "$D2_REMOTE_LOG" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+lines = []
+for i in range(1, 50):
+    lines.append(f"[stage] startup progress line {i:03d}")
+lines += [
+    "Traceback (most recent call last):",
+    '  File "/tmp/colab-gpu-vllm-venv/lib/python3.12/site-packages/vllm/v1/engine/core.py", line 210, in __init__',
+    "    self.model_executor = executor_class(vllm_config)",
+    '  File "/tmp/colab-gpu-vllm-venv/lib/python3.12/site-packages/vllm/v1/worker/gpu_worker.py", line 142, in init_device',
+    "    self._init_deep_gemm()",
+    '  File "/tmp/colab-gpu-vllm-venv/lib/python3.12/site-packages/deep_gemm/jit/compiler.py", line 88, in compile_and_load',
+    "    raise RuntimeError('JIT PTX load failed')",
+    "torch.AcceleratorError: CUDA error: the provided PTX was compiled with an unsupported toolchain (cudaErrorUnsupportedPtxVersion)",
+    "EngineCore failed to initialize worker 0",
+    "frame_pad_10",
+    "frame_pad_11",
+    "frame_pad_12",
+    "frame_pad_13",
+    "frame_pad_14",
+    "frame_pad_15",
+    "frame_pad_16",
+]
+for i in range(len(lines) + 1, 121):
+    lines.append(f"INFO 12-13 00:44:30 [launcher.py:99] Received SIGTERM shutdown cleanup line {i:03d}")
+assert len(lines) == 120, len(lines)
+p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+
+if d2_err=$(
+    COLAB_GPU_CONFIG_DIR="$CFG" \
+    COLAB_GPU_STATE_DIR="$STATE" \
+    COLAB_GPU_COLAB_BIN="$STUB/colab" \
+    COLAB_GPU_SSH_BIN="$STUB/ssh-ff" \
+    STUB_LOG="$D2_STUB_LOG" \
+    STUB_FF_TUN_PID="$D2_TUN_PID" \
+    STUB_EXEC_RUN_PY=1 \
+    "$cli" up --recipe qwen4-fp8 --gpu G4 --session "$D2_SESS" --port 18110 --timeout 60 --json 2>&1
+); then
+    rm -f "$D2_REMOTE_LOG" "$D2_REMOTE_PID"
+    fail "Defect 2: expected fail-fast deploy_up to fail, got: $d2_err"
+fi
+rm -f "$D2_REMOTE_LOG" "$D2_REMOTE_PID"
+
+# 1. Assert tail -n 400 ran BEFORE stop -s <session> in D2_STUB_LOG
+tail400_line=$(grep -n "^EXEC_CMD tail -n 400" "$D2_STUB_LOG" | head -1 | cut -d: -f1)
+stop_line=$(grep -n "^stop -s $D2_SESS" "$D2_STUB_LOG" | head -1 | cut -d: -f1)
+[ -n "$tail400_line" ] || fail "Defect 2: tail -n 400 not invoked before stop: $(cat "$D2_STUB_LOG")"
+[ -n "$stop_line" ] || fail "Defect 2: stop -s $D2_SESS not invoked: $(cat "$D2_STUB_LOG")"
+[ "$tail400_line" -lt "$stop_line" ] || fail "Defect 2: tail -n 400 (line $tail400_line) must run BEFORE stop (line $stop_line)"
+
+# 2. Assert saved remote log has ALL 120 lines including Traceback & cudaErrorUnsupportedPtxVersion
+D2_SAVED="$STATE/logs/${D2_SESS}-remote.log"
+[ -f "$D2_SAVED" ] || fail "Defect 2: missing saved remote log $D2_SAVED"
+d2_saved_lines=$(wc -l < "$D2_SAVED" | tr -d '[:space:]')
+[ "$d2_saved_lines" = "120" ] || fail "Defect 2: expected 120 lines in $D2_SAVED, got $d2_saved_lines"
+grep -q "Traceback (most recent call last):" "$D2_SAVED" || fail "Defect 2: saved log missing Traceback"
+grep -q "cudaErrorUnsupportedPtxVersion" "$D2_SAVED" || fail "Defect 2: saved log missing cudaErrorUnsupportedPtxVersion"
+
+# 3. Assert error output surfaces cudaErrorUnsupportedPtxVersion AND full remote log path
+grep -q "cudaErrorUnsupportedPtxVersion" <<<"$d2_err" || fail "Defect 2: error output missing cudaErrorUnsupportedPtxVersion: $d2_err"
+grep -q "$D2_SAVED" <<<"$d2_err" || fail "Defect 2: error output missing path $D2_SAVED: $d2_err"
+
+# --- Defect 3 Proof: assign timeouts & COLAB_CLI_ASSIGN_RETRIES=0 ---
+PYTHONDONTWRITEBYTECODE=1 python3 - "$cli" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("colab_gpu_d3", sys.argv[1])
+spec = importlib.util.spec_from_loader("colab_gpu_d3", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+assert mod.ASSIGN_ATTEMPT_TIMEOUT_AUTO_S > mod.ASSIGN_REQUEST_TIMEOUT_AUTO_S + 15, (mod.ASSIGN_ATTEMPT_TIMEOUT_AUTO_S, mod.ASSIGN_REQUEST_TIMEOUT_AUTO_S)
+assert mod.ASSIGN_ATTEMPT_TIMEOUT_SINGLE_S > mod.ASSIGN_REQUEST_TIMEOUT_SINGLE_S + 15, (mod.ASSIGN_ATTEMPT_TIMEOUT_SINGLE_S, mod.ASSIGN_REQUEST_TIMEOUT_SINGLE_S)
+assert mod.ASSIGN_ATTEMPT_TIMEOUT_SINGLE_S >= 90, mod.ASSIGN_ATTEMPT_TIMEOUT_SINGLE_S
+PY
+
+# Single GPU 503 -> passes COLAB_CLI_ASSIGN_RETRIES=0 and COLAB_CLI_REQUEST_TIMEOUT=75, records "503" (not "timeout")
+D3_LOG_SINGLE="$tmp/d3-single.log"
+rm -f "$STATE/gpu-busy.json"
+if STUB_LOG="$D3_LOG_SINGLE" STUB_BUSY_GPUS="G4" COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DIR="$STATE" COLAB_GPU_COLAB_BIN="$STUB/colab" COLAB_GPU_SSH_BIN="$STUB/ssh" "$cli" up --recipe qwen4-fp8 --gpu G4 --port 18111 --no-wait --json >/dev/null 2>&1; then
+    fail "Defect 3: expected G4 503 failure"
+fi
+grep -q "^NEW_ENV retries=0 req_timeout=75 " "$D3_LOG_SINGLE" || fail "Defect 3: single GPU must pass retries=0 req_timeout=75: $(cat "$D3_LOG_SINGLE")"
+[ "$(jq -r '.G4.reason' "$STATE/gpu-busy.json")" = "503" ] || fail "Defect 3: gpu-busy.json must record '503' (not timeout): $(cat "$STATE/gpu-busy.json")"
+
+# AUTO GPU failover -> passes COLAB_CLI_ASSIGN_RETRIES=0 and COLAB_CLI_REQUEST_TIMEOUT=60
+D3_LOG_AUTO="$tmp/d3-auto.log"
+STUB_LOG="$D3_LOG_AUTO" STUB_BUSY_GPUS="G4" COLAB_GPU_CONFIG_DIR="$CFG" COLAB_GPU_STATE_DIR="$STATE" COLAB_GPU_COLAB_BIN="$STUB/colab" COLAB_GPU_SSH_BIN="$STUB/ssh" "$cli" up --recipe qwen4-fp8 --gpu AUTO --port 18112 --no-wait --json >/dev/null
+grep -q "^NEW_ENV retries=0 req_timeout=60 " "$D3_LOG_AUTO" || fail "Defect 3: AUTO GPU must pass retries=0 req_timeout=60: $(cat "$D3_LOG_AUTO")"
+[ "$(jq -r '.G4.reason' "$STATE/gpu-busy.json")" = "503" ] || fail "Defect 3: AUTO 503 must record '503' in gpu-busy.json: $(cat "$STATE/gpu-busy.json")"
+run_cli down --all --json >/dev/null
+
+# --- Defect 4 Proof: accurate vLLM nightly version claim (0.35.0rc1.dev+, parser-verified, never claiming nightly >= 0.36) ---
+recs_d45=$(run_cli recipes --json)
+jq -e '.recipes[] | select(.name == "qwen4-fp8") | (.notes | contains("0.35.0rc1.dev+") and contains("qwen4"))' <<<"$recs_d45" >/dev/null || fail "Defect 4: qwen4-fp8 notes missing accurate 0.35.0rc1.dev+ / parser note"
+jq -e '.recipes[] | select(.name == "qwen4-bf16") | (.notes | contains("0.35.0rc1.dev+") and contains("qwen4"))' <<<"$recs_d45" >/dev/null || fail "Defect 4: qwen4-bf16 notes missing accurate 0.35.0rc1.dev+ / parser note"
+if grep -rnE "nightly\s*>=\s*0\.36|vLLM\s*>=\s*0\.36" "$root/plugins/colab-gpu"; then
+    fail "Defect 4: found inaccurate 'nightly >= 0.36' claim in plugins/colab-gpu"
+fi
+
+# --- Defect 5 Proof: accurate checkpoint download size (56 GiB for FP8, 114 GiB for BF16) ---
+jq -e '.recipes[] | select(.name == "qwen4-fp8") | (.checkpoint_gb == 56) and (.default_drive_cache == false) and (.description | contains("56 GiB")) and (.notes | contains("56 GiB"))' <<<"$recs_d45" >/dev/null || fail "Defect 5: qwen4-fp8 checkpoint_gb/56 GiB check failed"
+jq -e '.recipes[] | select(.name == "qwen4-bf16") | (.checkpoint_gb == 114) and (.default_drive_cache == false) and (.description | contains("114 GiB")) and (.notes | contains("114 GiB"))' <<<"$recs_d45" >/dev/null || fail "Defect 5: qwen4-bf16 checkpoint_gb/114 GiB check failed"
+
+# --- Defect 6 Proof: large checkpoints skip global drive_cache=true unless --drive-cache is passed ---
+run_cli config set drive_cache=true >/dev/null
+
+# 6a. qwen4-fp8 skips global drive_cache=true
+d6_q4=$(run_cli up --recipe qwen4-fp8 --gpu G4 --dry-run --json)
+[ "$(jq -r '.drive_cache' <<<"$d6_q4")" = "false" ] || fail "Defect 6: qwen4-fp8 must skip global drive_cache=true: $d6_q4"
+if jq -r '.remote_script' <<<"$d6_q4" | grep -q "HF_HOME=/content/drive"; then
+    fail "Defect 6: qwen4-fp8 remote_script must NOT mount HF_HOME=/content/drive when skipped"
+fi
+jq -e '.drive_cache_notice | contains("56 GiB")' <<<"$d6_q4" >/dev/null || fail "Defect 6: qwen4-fp8 drive_cache_notice must cite 56 GiB: $d6_q4"
+
+# 6b. qwen4-fp8 with explicit --drive-cache enables it and emits Drive FUSE/quota warning
+d6_q4_force=$(run_cli up --recipe qwen4-fp8 --gpu G4 --drive-cache --dry-run --json)
+[ "$(jq -r '.drive_cache' <<<"$d6_q4_force")" = "true" ] || fail "Defect 6: --drive-cache override must enable drive_cache: $d6_q4_force"
+jq -r '.remote_script' <<<"$d6_q4_force" | grep -q "HF_HOME=/content/drive" || fail "Defect 6: --drive-cache override must set HF_HOME=/content/drive"
+jq -e '.drive_cache_notice | contains("FUSE") and contains("quota")' <<<"$d6_q4_force" >/dev/null || fail "Defect 6: --drive-cache override must warn about Drive FUSE/quota: $d6_q4_force"
+
+# 6c. standard vllm recipe STILL inherits global drive_cache=true
+d6_vllm=$(run_cli up --recipe vllm --gpu G4 --dry-run --json)
+[ "$(jq -r '.drive_cache' <<<"$d6_vllm")" = "true" ] || fail "Defect 6: generic vllm recipe must still inherit global drive_cache=true: $d6_vllm"
+jq -r '.remote_script' <<<"$d6_vllm" | grep -q "HF_HOME=/content/drive" || fail "Defect 6: generic vllm recipe must set HF_HOME=/content/drive when config drive_cache=true"
+
+run_cli config set drive_cache=false >/dev/null
 
 echo "colab-gpu tests: PASS"

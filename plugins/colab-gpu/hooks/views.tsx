@@ -3,7 +3,7 @@
 // Note: Claude Code compiles TSX with classic jsxFactory `h` and jsxFragmentFactory `Fragment`;
 // never name a local variable/parameter `h` or `Fragment` inside functions containing JSX.
 import type { ElementTable, RenderInput } from 'claude-code'
-import { GPU_SPECS, SPINNER, TABS, fit, formatAge, pad, progressBar, recipeAutoGpus, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
+import { GPU_SPECS, SPINNER, TABS, fit, formatAge, isLargeCheckpointRecipe, pad, progressBar, recipeAutoGpus, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
 
 export type Els = Pick<ElementTable<'terminal'>, 'Box' | 'Text' | 'Button' | 'Input'>
 
@@ -198,6 +198,8 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
       : ['1-4 tabs', 'a-i recipe', '0/5-9 GPU', 'd deploy', 'w wait-gpu', 'h high-mem', 'm drive', 'o edit', 'q close']
     const modelW = Math.max(16, cols - 38)
     const autoOrder = recipeAutoGpus(S.recipes, S.draft.recipe).join('→')
+    const activeRecipe = S.recipes.find(r => r.name === S.draft.recipe)
+    const showDriveWarn = Boolean(S.draft.driveCache && isLargeCheckpointRecipe(activeRecipe))
     body = (
       <Box key="body-deploy" flexDirection="column">
         {!S.showEditFields && hidden('cg-dep-down', 'j', () => act.moveSel(1))}
@@ -277,6 +279,13 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
           <Button key="cg-drv" plain hotkey={S.showEditFields ? undefined : 'm'} label={`[m] drive:${S.draft.driveCache ? 'ON' : 'off'}`} onPress={act.toggleDriveCache} />
           <Button key="cg-edit" plain hotkey={S.showEditFields ? undefined : 'o'} label={S.showEditFields ? 'done editing' : '[o] override model/port'} onPress={act.toggleEditFields} />
         </Box>
+        {showDriveWarn ? (
+          <Box key="cg-drive-warn" marginTop={1}>
+            <Text bold color={P.warn} wrap="wrap">
+              {`⚠ Warning: Drive cache ON for ${activeRecipe?.checkpoint_gb ? `~${activeRecipe.checkpoint_gb} GiB` : 'large'} checkpoint (slow Drive FUSE download & counts against Drive quota)`}
+            </Text>
+          </Box>
+        ) : null}
 
         {S.showEditFields ? (
           <Box flexDirection="column" marginTop={1}>
@@ -593,11 +602,12 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
   }
 
   const noteStr = String(S.note ?? '')
-  const sign = /^[✓✗]/.exec(noteStr)?.[0]
+  const sign = /^[✓✗⚠]/.exec(noteStr)?.[0]
+  const signColor = sign === '✓' ? P.ok : sign === '⚠' ? P.warn : P.bad
   const noteEl = noteStr ? (
     <Box key="cg-note" flexDirection="column">
       <Text color={P.secondary} wrap="wrap">
-        {sign ? <Text color={sign === '✓' ? P.ok : P.bad}>{sign}</Text> : null}
+        {sign ? <Text color={signColor}>{sign}</Text> : null}
         {sign ? noteStr.slice(1) : noteStr}
       </Text>
     </Box>

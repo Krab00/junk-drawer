@@ -34,7 +34,7 @@ colab-gpu down
 
 ## Priority Recipes
 
-- `qwen4-fp8` (default): `Qwen/Qwen4-35B-A3B-FP8` (~40 GB VRAM) on `G4` / `H100` / `A100` via `vLLM` with `--tool-call-parser qwen4 --reasoning-parser qwen4 --kv-cache-dtype fp8`.
-- `qwen4-bf16`: Full BF16 `Qwen/Qwen4-35B-A3B` (~73 GB VRAM) on `G4` / `H100` / `A100-80GB`.
+- `qwen4-fp8` (default): `Qwen/Qwen4-35B-A3B-FP8` (~40 GB VRAM / ~56 GiB download, with ~20 GB host RAM for CPU-offloaded PLE embeddings) on `G4` / `H100` / `A100` via `vLLM` nightly (`0.35.0rc1.dev+` ahead of stable `0.36.0`, verified by `qwen4` tool-call parser presence) with `--tool-call-parser qwen4 --reasoning-parser qwen4` (plus `--kv-cache-dtype nvfp4` on G4/H100). Defaults to `drive_cache=false` even when global `drive_cache=true` to avoid Drive FUSE slowdown and quota overflow.
+- `qwen4-bf16`: Full BF16 `Qwen/Qwen4-35B-A3B` (~73 GB VRAM / ~114 GiB download, ~41 GB host RAM) on `G4` / `H100` / `A100-80GB` via `vLLM` nightly (`0.35.0rc1.dev+`, parser-verified). Defaults to `drive_cache=false`.
 - `qwen4-gguf`: GGUF fallback via `llama-server` with host-RAM PLE offload (`--high-mem`) for `L4` / `T4`.
 - `vllm`, `sglang`, `llamacpp`, `custom`: generic recipes for any Hugging Face model or HTTP server.

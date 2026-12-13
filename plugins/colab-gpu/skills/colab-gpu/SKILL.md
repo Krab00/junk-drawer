@@ -41,7 +41,7 @@ Helper paths (all bundled inside this skill directory):
    - **Login:** run `./bin/colab-gpu login` (triggers Google OAuth2 browser sign-in once), then confirm CU balance with `./bin/colab-gpu server-status --json`.
    - **Check server status:** run `./bin/colab-gpu server-status --json` (or `./bin/colab-gpu sessions --json` for server assignments only), reporting CU balance, burn rate, and any `[MANAGED]` / `[UNMANAGED]` / `[? ORPHAN]` server VMs.
    - **Deploy (2-step list picker — never ask the user for flags):**
-     1. Read `./bin/colab-gpu recipes --json` and present a **Model / Recipe list** with `qwen4-fp8` (`Qwen/Qwen4-35B-A3B-FP8 · vLLM · ~40 GB`) first as `(Recommended)`, followed by `qwen4-bf16`, `qwen4-gguf`, `vllm`, `sglang`, `llamacpp`, `custom`.
+     1. Read `./bin/colab-gpu recipes --json` and present a **Model / Recipe list** with `qwen4-fp8` (`Qwen/Qwen4-35B-A3B-FP8 · vLLM nightly · ~40 GB VRAM / ~56 GiB download`) first as `(Recommended)`, followed by `qwen4-bf16`, `qwen4-gguf`, `vllm`, `sglang`, `llamacpp`, `custom`.
      2. Present the **GPU list** from `recipes --json` (`G4 · 96 GB · ~6.5-10 CU/h` first as `(Recommended)` for Qwen4, then `H100`, `A100`, `L4`, `T4`).
      3. Run `./bin/colab-gpu up --recipe <picked_recipe> --gpu <picked_gpu> --json`, then show **`url`**, **`model`**, **`api_key`**, and the synced **`mutualist_endpoints_file`** path.
    - **Replay / Presets:** read `./bin/colab-gpu preset ls --json` and `./bin/colab-gpu history -n 10 --json`, present every saved preset and recent history entry as a selectable list, and run `./bin/colab-gpu preset run <name>` or `./bin/colab-gpu replay <id>` on the picked row. Also offer `Save a history row as a preset`.
