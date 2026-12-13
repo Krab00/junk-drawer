@@ -212,6 +212,9 @@ export interface Deps {
   dataDir: string // the plugin's data folder; histories live in <dataDir>/conversations/<id>.json
   sessionCwd: string // default working directory
   signal?: { readonly aborted: boolean } // the host's abort signal; once aborted, no further request is sent
+  // r13 C1, internal (tests and the A/B only; the host never sets it): the tool set of the think-split retry when the
+  // discarded answer held no tool call. Unset: THINK_SPLIT_RETRY_TOOLS_DEFAULT in core/loop.ts.
+  thinkSplitRetryTools?: 'read_tools' | 'none' | 'ask_only' | 'all'
 }
 
 // OpenAI chat/completions messages.
@@ -245,7 +248,7 @@ export interface ToolSchema {
 export interface ChatRequest {
   model: string
   messages: Message[]
-  tools: ToolSchema[]
+  tools?: ToolSchema[] // r13 C1: left out on a think-split retry that offers no tools
   max_tokens?: number
   reasoning_effort?: Exclude<ReasoningLevel, 'off'> | 'none'
   chat_template_kwargs?: { enable_thinking: boolean }

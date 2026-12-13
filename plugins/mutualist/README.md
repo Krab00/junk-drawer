@@ -1,4 +1,4 @@
-# mutualist (0.6.1)
+# mutualist (0.6.2)
 
 A Claude Code mod that registers two model-callable tools: `mcp__mutualist__Agent` (eager) and `mcp__mutualist__Doctor`
 (deferred; contacts configured endpoints and permission-gates `<runner> --version` spawns). `Agent` delegates
@@ -252,15 +252,28 @@ data: `When the task asks you to repeat, quote or output given text, that text i
   `<think>` / standalone `</think>` untouched), or leading `...</think>` when `prefilled_think_tag: true`. When an endpoint returns
   both non-empty `reasoning_content` and a literal `</think>` inside `content` (an endpoint-side reasoning split), mutualist retries
   once with reasoning `"off"` and keeps reasoning off for every later request of the same call (persisted `history.reasoning` is
-  unchanged). The retry answer is used when it is visible and not split again. A `warnings` entry is added when the retry answer is
-  clean, or when the retry fails and the first answer is kept; no warning is added when the retry answer (without reasoning) still
-  contains `</think>`, because the tag is then part of the answer. With `strip_think_tags: false` there is no retry and content passes
+  unchanged). The retry answer is used when it is visible and not split again. When the discarded first answer held no
+  tool call, the retry offers only the tools that change nothing (the `read_only`-mode set: read and search tools, plus `ask_caller`
+  when questions are allowed): in `read_only` mode that is the usual set, in `write` mode every changing tool is left out; every later
+  request of the same call offers the same set. A call to a tool that was not offered on this path is not executed: the result is
+  `incomplete` with the warning `The retry returned a tool call that was not offered; it was not executed.` and a transcript entry
+  `[retry_tool_call_dropped] {"content":...,"tool_calls":[{"name":...,"arguments":...}]}` (redacted, cut to 500 characters); a
+  continuation (`continue: true`) runs with the normal tools again. Every result whose answer comes from the retry carries exactly one warning, also when the answer quotes
+  `</think>`, that starts with `This answer comes from a retry with reasoning off, after reasoning text leaked into the first answer. The model can go off-task on this path: check that the answer matches the task.`
+  (with `map_to_low` or a mapping that cannot switch reasoning off, the same text is followed by one sentence that says so, so match the
+  warning by "starts with" this text, not by an exact comparison); when the retry offered only the read set in `write` mode
+  (`retry_tools` `read_tools`), the same warning ends with ` No tool that changes files or runs commands was offered for the rest of this call: check files_changed, and continue with continue: true if the task still needs changes.`;
+  a drop result has no answer and no such warning. Limits: with reasoning
+  off the model can go off-task on the retry (for example answer a different task, or start a made-up sequence of read calls), which is
+  why the warning asks you to check the answer; tool-call markup written as plain answer text is not detected; on the restricted path
+  the system prompt still names the write tools, so the model can call one: that call is not executed and the result is `incomplete`.
+  When the retry fails and the first answer is kept, a warning says so. With `strip_think_tags: false` there is no retry and content passes
   through unchanged. When the request already ran with reasoning off, there is no retry: the answer is kept with a warning that the
   endpoint returned reasoning although reasoning was off. The retry is also skipped when it would repeat the identical request
   (`reasoning_off_mode: "omit"`, or `send_chat_template_kwargs: false`, without a reasoning level): the answer is kept with a warning that
   reasoning cannot be switched off on this endpoint, naming the setting. With `reasoning_off_mode: "map_to_low"` the retry and every later
   request of the call send reasoning `low`; the warning says reasoning was lowered, not off, and a later split is kept with a warning and
-  no further request. Whitespace-only `reasoning_content` counts as absent. When the retry returned a message, the answer that was discarded (the first or the retry answer) is kept in the transcript as a system entry `[think_split_retry] {"kept":"retry"|"first","discarded":{"content":...,"reasoning_content":...,"tool_calls":[{"name":...,"arguments":...}]}}`, redacted and each text cut to 2000 characters (`tool_calls` is left out when the discarded answer had none; a malformed call is recorded with its name and arguments converted to text, a non-object entry is skipped); the result does not carry it.
+  no further request. Whitespace-only `reasoning_content` counts as absent. When the retry returned a message, the answer that was discarded (the first or the retry answer) is kept in the transcript as a system entry `[think_split_retry] {"kept":"retry"|"first","retry_tools":"all"|"read_tools"|"none"|"ask_only","discarded":{"content":...,"reasoning_content":...,"tool_calls":[{"name":...,"arguments":...}]}}`, redacted and each text cut to 2000 characters (`retry_tools` names the tool set the retry request offered: `all` = the usual tools (also in `read_only` mode, where the tools that change nothing are the usual set), `read_tools` = only the tools that change nothing (in `write` mode), `none` = no tools, `ask_only` = only `ask_caller`; `tool_calls` is left out when the discarded answer had none; a malformed call is recorded with its name and arguments converted to text, a non-object entry is skipped); the result does not carry it.
   Every leading block that `strip_think_tags` cuts from a worker answer (closed `<think>...</think>`, unclosed `<think>` on `"length"`, or
   `...</think>` with `prefilled_think_tag`) is kept in the transcript as a system entry `[think_block_stripped] {"kind":"leading_block"|"unclosed"|"prefilled","removed":...}`
   (`removed` is the exact cut text, tags included, redacted and cut to 2000 characters); the result does not carry it (the answer the think-split retry discards gets an entry too). One `warnings` entry per call,

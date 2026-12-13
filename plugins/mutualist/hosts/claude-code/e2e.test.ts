@@ -1578,7 +1578,7 @@ test('AC1-AC7 E2E (0.5.0): G1/G2/G3/G4 TTL & /models/<id> / G5 allow-mode warnin
   expect(rPre.auto_answered_question).toBeUndefined()
   const rSplit = done(await run($, { prompt: 'Exact line', mode: 'read_only', reasoning: 'low' })) as Record<string, unknown>
   expect(rSplit.result).toBe('clean line')
-  expect((rSplit.warnings as string[])?.some(x => x.includes('literal </think>'))).toBe(true)
+  expect((rSplit.warnings as string[])?.some(x => x.startsWith('This answer comes from a retry with reasoning off'))).toBe(true) // r13 C2
 
   // allow_questions: false via host Agent args omits ask_caller
   w.replies.push(reply({ content: 'no questions needed' }))

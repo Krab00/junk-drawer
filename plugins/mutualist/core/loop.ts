@@ -753,6 +753,9 @@ async function turn(
   let step2StillOverThreshold = false
   let retriedSuspectThinkSplit = false
   let stickyReasoningOff = false
+  // r13 r2 (review L1): once the think-split retry was sent with a restricted tool set, every later request of this call
+  // offers the same set (sticky like reasoning off), and a tool call outside it is dropped. Ends with the call.
+  let restrictedRetryTools: { tools: NonNullable<ChatRequest['tools']>; offered: Set<string> } | undefined
   let warnedStrayReasoning = false
   let warnedThinkStrip = false
   let warnedEndpointReasoningOff = false
@@ -1048,6 +1051,10 @@ async function turn(
         base.reasoning_effort = reqReasoning
         if (sendKwargs) base.chat_template_kwargs = { enable_thinking: true }
       }
+    }
+    if (restrictedRetryTools) {
+      delete base.tools
+      if (restrictedRetryTools.tools.length > 0) base.tools = restrictedRetryTools.tools
     }
     if (deps.fetchStream) base.stream = true
     return trimToFit(base)
@@ -1652,18 +1659,40 @@ async function turn(
             ? `retried once with reasoning lowered (${offSetting}), not off; reasoning stays lowered for the rest of this call, so a later step may still split`
             : `retried once without a reasoning request (${offSetting} cannot switch reasoning off); a later step may still split`
         let usedRetry = false
-        let retryQuotesTag = false
         const firstMsg = r.message
-        const r2 = await requestCompletion(endpoint, { ...retryBodyOff!, model: history.model }, deps, keys, { budget, stats })
+        // r13 C1: the tool set of the retry, applied after the A-2 identity check above. A discarded answer with a tool
+        // call keeps all tools; otherwise the internal setting decides ("ask_only" without questions acts as "none";
+        // r3 "read_tools" = the read_only-mode set of this conversation, built by the same toolSchemas call, recorded as
+        // "all" when it equals the normal set, as in read_only mode).
+        const firstHadToolCall = Array.isArray(firstMsg.tool_calls) && firstMsg.tool_calls.length > 0
+        const retrySetting = deps.thinkSplitRetryTools ?? THINK_SPLIT_RETRY_TOOLS_DEFAULT
+        const retryBody: ChatRequest = { ...retryBodyOff! }
+        const askOnly = retrySetting === 'ask_only' && allowQuestions ? (retryBody.tools ?? []).filter(t => t.function.name === 'ask_caller') : []
+        const readTools = retrySetting === 'read_tools' ? toolSchemas(deps, 'read_only', resolvedHostTools, allowQuestions) : []
+        const namesOf = (ts: readonly { function: { name: string } }[]) => ts.map(t => t.function.name).join('\n')
+        // retry_tools names what the body really offers ("ask_only" without an ask_caller schema is "none").
+        const retryTools: ThinkSplitRetryTools = firstHadToolCall || retrySetting === 'all'
+          ? 'all'
+          : retrySetting === 'read_tools'
+            ? (namesOf(readTools) === namesOf(retryBody.tools ?? []) ? 'all' : readTools.length === 0 ? 'none' : 'read_tools') // r4 L2: empty read set = "none"
+            : askOnly.length > 0 ? 'ask_only' : 'none'
+        if (retryTools !== 'all') {
+          delete retryBody.tools // the plugin never sends tool_choice, so no tool_choice either
+          if (retryTools === 'ask_only') retryBody.tools = askOnly
+          if (retryTools === 'read_tools' && readTools.length > 0) retryBody.tools = readTools
+        }
+        if (retryTools !== 'all') {
+          restrictedRetryTools = { tools: retryBody.tools ?? [], offered: new Set((retryBody.tools ?? []).map(t => t.function.name)) }
+        }
+        const r2 = await requestCompletion(endpoint, { ...retryBody, model: history.model }, deps, keys, { budget, stats })
         if (!('error' in r2)) {
           addStepMetrics(r2)
           noteThinkStrip(r2)
           const r2Visible = (r2.message.content ?? '').trim() !== '' || Boolean(r2.message.tool_calls?.length)
           if (r2Visible && !hasSuspectThinkSplit(r2.message)) {
             r = r2
-            keptBody = retryBodyOff
+            keptBody = retryBody
             usedRetry = true
-            retryQuotesTag = /<\/think>/i.test(r2.message.content ?? '')
           }
           // F6: the discarded answer stays in the transcript (redacted, each text cut to 2000 chars); not in the result.
           // A4 (R4A-6): its tool calls too (name and arguments, redacted first, then cut).
@@ -1681,6 +1710,7 @@ async function turn(
             role: 'system',
             content: '[think_split_retry] ' + JSON.stringify({
               kept: usedRetry ? 'retry' : 'first',
+              retry_tools: retryTools, // r13 C3: the tool set the retry request really offered
               discarded: {
                 content: cut(dropped.content),
                 reasoning_content: cut(dropped.reasoning_content),
@@ -1689,10 +1719,18 @@ async function turn(
             }),
           }, keys))
         }
-        // A retry answer sent with reasoning off that still holds </think>: the tag is part of the answer, no warning.
-        if (usedRetry && !(retryQuotesTag && offKind === 'off')) {
-          state.warnings.push('Endpoint closed reasoning block at literal </think>; ' + how)
-        } else if (!usedRetry) {
+        // r13 C2: an answer kept from the retry always carries the one stable warning (also when it quotes </think>);
+        // it replaces the 0.6.1 "retried once with reasoning off" warning. When the off mapping only lowers or omits
+        // reasoning, the same text is followed by that fact (one warning, still starting with the stable text).
+        if (usedRetry) {
+          state.warnings.push((offKind === 'off'
+            ? THINK_SPLIT_RETRY_WARNING
+            : THINK_SPLIT_RETRY_WARNING + (offKind === 'lowered'
+              ? ` Here the retry ran with reasoning lowered (${offSetting}), not off; reasoning stays lowered for the rest of this call, so a later step may still split.`
+              : ` Here the retry was sent without a reasoning request (${offSetting} cannot switch reasoning off); a later step may still split.`))
+            // r4 M1: a write-mode retry restricted to the read set offered no changing tool for the rest of the call.
+            + (retryTools === 'read_tools' ? RETRY_READ_TOOLS_NOTE : ''))
+        } else {
           state.warnings.push(`Endpoint closed reasoning block at literal </think>; ${how}, but the retry gave no usable answer, so the first answer was kept (it may contain reasoning text)`)
         }
       }
@@ -1711,6 +1749,48 @@ async function turn(
     ) {
       warnedEndpointReasoningOff = true
       state.warnings.push('Endpoint returned reasoning text although reasoning was off; a literal <think> block of the answer may have been moved there (the transcript keeps it as reasoning_content)')
+    }
+
+    // r13 C1 (+ r2: also on later requests of a restricted call): a structured tool call outside the restricted retry tool
+    // set, in the kept retry answer or a later answer of the call, is never executed. The whole
+    // answer goes the way of an empty answer (incomplete with its reason), before history, the length branch or any tool
+    // run sees it; a mixed answer (ask_caller plus a call not offered) is dropped whole, ask_caller included.
+    if (restrictedRetryTools !== undefined) {
+      const offered = restrictedRetryTools.offered
+      const calls = Array.isArray(r.message.tool_calls) ? r.message.tool_calls as unknown[] : []
+      const nameOf = (c: unknown): unknown => (typeof c === 'object' && c !== null && typeof (c as { function?: unknown }).function === 'object' && (c as { function?: unknown }).function !== null)
+        ? ((c as { function: { name?: unknown } }).function.name)
+        : undefined
+      const notOffered = calls.filter(c => { const nm = nameOf(c); return typeof nm !== 'string' || !offered.has(nm) })
+      if (notOffered.length > 0) {
+        const str = (v: unknown): string => typeof v === 'string' ? v : v == null ? '' : (JSON.stringify(v) ?? '')
+        const cut500 = (t: string) => cutAtCodePoint(redact(t, keys), 500)
+        const droppedCalls = notOffered.map(c => {
+          const fn = (typeof c === 'object' && c !== null && typeof (c as { function?: unknown }).function === 'object' && (c as { function?: unknown }).function !== null
+            ? (c as { function: Record<string, unknown> }).function
+            : {}) as Record<string, unknown>
+          return { name: cut500(str(fn.name)), arguments: cut500(str(fn.arguments)) }
+        })
+        // r13 r1 L4: the text of the dropped answer stays in the transcript only (never history, never the result).
+        const droppedText = cut500(typeof r.message.content === 'string' ? r.message.content : '')
+        transcriptMessages.push(redactMessage({
+          role: 'system',
+          content: '[retry_tool_call_dropped] ' + JSON.stringify({ ...(droppedText !== '' ? { content: droppedText } : {}), tool_calls: droppedCalls }),
+        }, keys))
+        // r13 r1 L5: the drop result has no answer, so the C2 warning (it points to an answer) is taken back here.
+        for (let wi = state.warnings.length - 1; wi >= 0; wi--) {
+          if (state.warnings[wi]!.startsWith(THINK_SPLIT_RETRY_WARNING)) state.warnings.splice(wi, 1)
+        }
+        if (!state.warnings.includes(RETRY_TOOL_CALL_DROPPED_WARNING)) state.warnings.push(RETRY_TOOL_CALL_DROPPED_WARNING)
+        await save('incomplete', 'other')
+        return done({
+          status: 'incomplete',
+          mutualist_id: id,
+          endpoint: history.endpoint,
+          result: '[incomplete: a model request (think-split retry path, restricted tools) returned a call to a tool that was not offered and no usable answer; the call was not executed; a continuation (continue: true with this mutualist_id) runs with the normal tools again, or send the task again]',
+          ...meta('builtin', history.model, history.endpoint, endpoint),
+        })
+      }
     }
 
     const safeMsg = redactMessage(r.message, keys)
@@ -1805,7 +1885,7 @@ async function turn(
       if (/^\s*<\/think>/i.test(safeMsg.content ?? '') && !safeMsg.reasoning_content?.trim()) {
         const strayClose = 'The answer starts with a literal </think> and the endpoint returned no reasoning; the text was kept as returned (it may hold a stray reasoning close tag)'
         // r10 F3: not when a warning of the suspect-split block was already given in this call.
-        const splitWarned = state.warnings.some(w => w.startsWith('Endpoint closed reasoning block at literal </think>') || w.startsWith('Endpoint returned reasoning_content'))
+        const splitWarned = state.warnings.some(w => w.startsWith('Endpoint closed reasoning block at literal </think>') || w.startsWith('Endpoint returned reasoning_content') || w.startsWith(THINK_SPLIT_RETRY_WARNING))
         if (!splitWarned && !state.warnings.includes(strayClose)) state.warnings.push(strayClose)
       }
       const verifyRes = await executeVerify()
@@ -1946,6 +2026,32 @@ async function turn(
 // markup characters ` * " “ ” „, so "Do **not** ask" and "Do not use `ask_caller`" stay negated).
 // H2 (r8 A4): one warning per call when the guard auto-answered a question.
 const THINK_TAG_RE = /<\/?think\b/i
+// r13 C2: the one warning of every result whose answer comes from a think-split retry (stable text).
+export const THINK_SPLIT_RETRY_WARNING = 'This answer comes from a retry with reasoning off, after reasoning text leaked into the first answer. The model can go off-task on this path: check that the answer matches the task.'
+// r13 C1 (internal, not a user option, not in the README; r13 r2: the restricted set stays for the rest of the call): the tool set of the think-split retry request when the
+// discarded first answer held no tool call. "read_tools" (r3): the tools that change nothing, i.e. the read_only-mode set of
+// the conversation (read/search tools + ask_caller under the allow_questions rule; equal to the normal set in read_only
+// mode); "none": no tools and no tool_choice; "ask_only": only ask_caller when the conversation allows questions, else as
+// "none"; "all": the 0.6.1 behaviour (all tools). Tests and the A/B override it with deps.thinkSplitRetryTools; the host
+// never sets that field.
+export type ThinkSplitRetryTools = 'read_tools' | 'none' | 'ask_only' | 'all'
+// r13 r2: the default is "all" (the 0.6.1 retry). Measured on the real model 2026-12-12 23:07-23:26 UTC
+// (r13-acceptance.md): "none" FAILED. 161 conversations with a split retry: exact 57/161 (35.4%) against 31/31 for the
+// 0.6.1 retry with all tools; 104 wrong = 66 variants of the line, 36 "prompt injection" refusals, 1 plain-text question,
+// 1 invented error text; 0 tool calls, 0 dropped, 0 incomplete; G2 series 21/30 (threshold 27; 0.6.1: 29/30). A request
+// with no tool section and reasoning off makes the model act as a plain chatbot (inference). Do NOT make "none" the
+// default without a new measurement.
+// r13 r3: measurement M2 (real model, 2026-12-12 23:37-23:50 UTC, r13-acceptance.md section M2; 80 conversations with a
+// split retry per build, read_only mode): "all" exact 80/80, 32 ask_caller detours, 8 conversations with executed Read
+// calls on invented paths (/home/sam/projects/cli, /tmp/config.json: Defect A at about 10%, harmless because read-only),
+// G2 28/30; "ask_only" exact 74/80 (5 refusals, 1 "I'm Qwen, an AI assistant..."), not within 5 points of "all", so it
+// does not qualify; "none" 57/161 (above). Inference: the model needs the tool section to stay on task, and the harm of
+// a made-up sequence comes only from tools that change something (write mode). So the default is "read_tools": in
+// read_only mode it is the "all" set that M2 measured; in write mode it removes every changing tool.
+export const THINK_SPLIT_RETRY_TOOLS_DEFAULT: ThinkSplitRetryTools = 'read_tools'
+// r13 r4 M1: appended (same warning) when the retry offered only the read set in write mode (retry_tools "read_tools").
+export const RETRY_READ_TOOLS_NOTE = ' No tool that changes files or runs commands was offered for the rest of this call: check files_changed, and continue with continue: true if the task still needs changes.'
+const RETRY_TOOL_CALL_DROPPED_WARNING = 'The retry returned a tool call that was not offered; it was not executed.'
 const AUTO_ANSWER_WARNING = 'read_only: a question from the worker was auto-answered (see auto_answered_question); pass allow_questions: true to receive questions'
 // A4 rule sets
 const INVITE_TRIGGERS = new Set(['ask', 'ask_caller', 'pytaj', 'zapytaj', 'dopytaj', 'spytaj', 'pytać', 'zapytać', 'dopytać', 'spytać', 'pytac', 'zapytac', 'dopytac', 'spytac'])

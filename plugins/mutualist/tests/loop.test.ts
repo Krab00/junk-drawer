@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { buildVerifyWrapperCommand, promptInvitesQuestion, runAgent, SYSTEM_PROMPT } from '../core/loop'
+import { buildVerifyWrapperCommand, promptInvitesQuestion, runAgent, SYSTEM_PROMPT, THINK_SPLIT_RETRY_TOOLS_DEFAULT } from '../core/loop'
 import { clearDiscoveredContextTokens, getDiscoveredContextTokens, setDiscoveredContextTokens } from '../core/endpoints'
 import type { Config, FsDirEntry, FsStat, History, Message } from '../core/contract'
 import { fakeDeps, reply, status, toolReply } from './fake-deps'
@@ -19,6 +19,10 @@ function mk(...args: Parameters<typeof fakeDeps>) {
 const body = (f: ReturnType<typeof mk>, n: number) => JSON.parse(f.requests[n]!.init.body)
 const saved = (f: ReturnType<typeof mk>, id: string): History => JSON.parse(f.files.get('/data/conversations/' + id + '.json')!)
 const parse = (o: unknown) => JSON.parse((o as { result: string }).result)
+// r13 C2: the stable warning of an answer kept from the think-split retry
+const RETRY_WARN = 'This answer comes from a retry with reasoning off, after reasoning text leaked into the first answer. The model can go off-task on this path: check that the answer matches the task.'
+// r13 r4 M1: the C2 warning of a kept write-mode "read_tools" retry answer (one warning, starts with the stable text)
+const RETRY_WARN_READ_TOOLS = RETRY_WARN + ' No tool that changes files or runs commands was offered for the rest of this call: check files_changed, and continue with continue: true if the task still needs changes.'
 const AUTO_ANSWER_WARNING = 'read_only: a question from the worker was auto-answered (see auto_answered_question); pass allow_questions: true to receive questions'
 // Every tool_call_id of every assistant message has its role:tool answer, except the pending one.
 function answered(h: History): boolean {
@@ -1419,8 +1423,8 @@ test('AC2 (G2): suspect </think> split retries once with reasoning off, preserve
   const r = parse(await runAgent({ prompt: 'Reply with exact line', mode: 'read_only', reasoning: 'low' }, CFG, f.deps))
   expect(r.status).toBe('done')
   expect(r.result).toBe('The closing tag </think> ends a reasoning block.')
-  // G2 r8: the retry answer (no reasoning) still quotes </think>, so the tag is part of the answer: no warning
-  expect(r.warnings).toBeUndefined()
+  // r13 C2 (was G2 r8 "no warning"): every answer kept from the retry carries the one stable warning, also when it quotes </think>
+  expect(r.warnings).toEqual([RETRY_WARN])
   expect(body(f, 1).chat_template_kwargs).toEqual({ enable_thinking: false })
   expect(saved(f, r.mutualist_id).reasoning).toBe('low')
 
@@ -1598,6 +1602,7 @@ test('AC3 + AC4 + AC6 + AC7 (G3, G4/R6-3, G6, G7, G10, G11, G13): 503 node_unava
 test('G2 + N7 (A1-1): sticky reasoning off after a split, strip_think_tags:false gate, stray reasoning with reasoning off, clean retry warning', async () => {
   // (a) the L3-medium sequence: split -> retry (off) returns ask_caller -> guard auto-answers -> step 2 is sent with reasoning off
   const f = mk()
+  f.deps.thinkSplitRetryTools = 'ask_only' // r13: the retry returns ask_caller; "ask_only" offers it and keeps it for step 2
   f.replies.push(
     reply({ content: 'quote it: Wrap text as <think>hidden</think> VISIBLE', reasoning_content: 'The user wants me to print. Wrap text as <think>hidden' }),
     toolReply([['ask_caller', { question: 'Which line?' }]]),
@@ -1614,11 +1619,12 @@ test('G2 + N7 (A1-1): sticky reasoning off after a split, strip_think_tags:false
     expect(body(f, i).chat_template_kwargs).toEqual({ enable_thinking: false })
   }
   expect(r.auto_answered_question).toBe('Which line?')
-  expect(r.warnings).toEqual(['Endpoint closed reasoning block at literal </think>; retried once with reasoning off; reasoning is off for the rest of this call', AUTO_ANSWER_WARNING])
+  expect(r.warnings).toEqual([RETRY_WARN, AUTO_ANSWER_WARNING]) // r13 C2 replaces the 0.6.1 split-retry warning
   expect(saved(f, r.mutualist_id).reasoning).toBe('medium')
 
   // a split on a later step (sticky off already in force, request visibly off) is not retried again: 1 warning, no extra request
   const f2 = mk()
+  f2.deps.thinkSplitRetryTools = 'all' // r13: the retry here returns a tool call; this case tests the later step
   f2.replies.push(
     reply({ content: 'a</think>b', reasoning_content: 'r1' }),
     toolReply([['read_file', { path: 'x' }]]),
@@ -1659,6 +1665,7 @@ test('G2 + N7 (A1-1): sticky reasoning off after a split, strip_think_tags:false
   }
   // with omit, a split after the retry (sticky off, body without signal) is kept with one warning, no third request
   const om = mk()
+  om.deps.thinkSplitRetryTools = 'all' // r13: the retry here returns a tool call; this case tests the later step
   om.replies.push(
     reply({ content: 'a</think>b', reasoning_content: 'r1' }),
     toolReply([['read_file', { path: 'x' }]]),
@@ -1667,16 +1674,16 @@ test('G2 + N7 (A1-1): sticky reasoning off after a split, strip_think_tags:false
   const rom = parse(await runAgent({ prompt: 'go', mode: 'read_only', reasoning: 'low' }, { ...CFG, reasoningOffMode: 'omit' }, om.deps))
   expect(om.requests).toHaveLength(3)
   expect(rom.result).toBe('c</think>d')
-  expect(rom.warnings?.[0]).toContain('retried once without a reasoning request (reasoning_off_mode: omit cannot switch reasoning off)') // A-2
+  expect(rom.warnings?.[0]).toBe(RETRY_WARN + ' Here the retry was sent without a reasoning request (reasoning_off_mode: omit cannot switch reasoning off); a later step may still split.') // A-2 + r13 C2
   expect(rom.warnings?.[1]).toContain('reasoning cannot be switched off on this endpoint (reasoning_off_mode: omit)')
 
-  // (d) legit quote: both answers hold </think> -> retry answer used, no warning (see also AC2)
+  // (d) legit quote: both answers hold </think> -> retry answer used; r13 C2: the stable retry warning (see also AC2)
   const k = mk()
   k.replies.push(reply({ content: 'Tag </think> closes it. extra', reasoning_content: 'th' }), reply({ content: 'Tag </think> closes it.' }))
   const rk = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low' }, CFG, k.deps))
   expect(k.requests).toHaveLength(2)
   expect(rk.result).toBe('Tag </think> closes it.')
-  expect(rk.warnings).toBeUndefined()
+  expect(rk.warnings).toEqual([RETRY_WARN])
 
   // retry fails -> first answer kept intact with a warning that says so
   const m = mk()
@@ -1929,6 +1936,7 @@ test('A-2 (r8 A2 round 2): no identical retry, and true warnings when the off ma
   }
   // map_to_low + reasoning medium: the retry lowers reasoning (warning says lowered); a later split sends nothing more
   const f = mk()
+  f.deps.thinkSplitRetryTools = 'all' // r13: the retry here returns a tool call; this case tests the later step
   f.replies.push(split(), toolReply([['read_file', { path: 'x' }]]), reply({ content: 'c</think>d', reasoning_content: 'r2' }), reply({ content: 'never' }))
   const r = parse(await runAgent({ prompt: 'go', mode: 'read_only', reasoning: 'medium' }, { ...CFG, reasoningOffMode: 'map_to_low' }, f.deps))
   expect(f.requests).toHaveLength(3)
@@ -1936,8 +1944,7 @@ test('A-2 (r8 A2 round 2): no identical retry, and true warnings when the off ma
   expect(body(f, 1).reasoning_effort).toBe('low')
   expect(body(f, 2).reasoning_effort).toBe('low')
   expect(r.result).toBe('c</think>d')
-  expect(r.warnings?.[0]).toContain('retried once with reasoning lowered (reasoning_off_mode: map_to_low), not off')
-  expect(r.warnings?.[0]).toContain('a later step may still split')
+  expect(r.warnings?.[0]).toBe(RETRY_WARN + ' Here the retry ran with reasoning lowered (reasoning_off_mode: map_to_low), not off; reasoning stays lowered for the rest of this call, so a later step may still split.') // r13 C2
   expect(r.warnings?.[1]).toContain('although reasoning was lowered (reasoning_off_mode: map_to_low); nothing lower is available')
   expect(r.warnings.join(' ')).not.toContain('reasoning is off')
   // map_to_low with reasoning already low: the off body equals the sent body -> no retry
@@ -2476,7 +2483,7 @@ test('F6 (r8 A3): the answer the think-split retry discards is recorded in the t
   const tx1 = JSON.parse(t1.files.get('/data/conversations/' + rt1.mutualist_id + '.transcript.json')!) as { messages: { role: string; content: string }[] }
   const e1 = tx1.messages.find(m => m.role === 'system' && m.content.startsWith('[think_split_retry] '))!
   expect(JSON.parse(e1.content.slice('[think_split_retry] '.length))).toEqual({
-    kept: 'retry', discarded: { content: 'leak [redacted]</think>answer', reasoning_content: 'why [redacted]' },
+    kept: 'retry', retry_tools: 'all', discarded: { content: 'leak [redacted]</think>answer', reasoning_content: 'why [redacted]' },
   })
   expect(t1.files.get('/data/conversations/' + rt1.mutualist_id + '.transcript.json')).not.toContain(KEY)
   // the retry also splits: the first answer is kept and the retry's answer is recorded (cut to 2000 chars)
@@ -2520,7 +2527,7 @@ const LITERAL_RULE = 'When the task asks you to repeat, quote or output given te
 const STRIP_WARN_TAG = 'A leading <think> block was removed from the answer as reasoning, but the task text contains a think tag, so the removed text may belong to the answer (the transcript entry [think_block_stripped] holds it)'
 const STRIP_WARN_OFF = 'A leading <think> block was removed from the answer although reasoning was off, so the removed text may belong to the answer (the transcript entry [think_block_stripped] holds it)'
 const STRAY_CLOSE_WARN = 'The answer starts with a literal </think> and the endpoint returned no reasoning; the text was kept as returned (it may hold a stray reasoning close tag)'
-const SPLIT_OFF_WARN = 'Endpoint closed reasoning block at literal </think>; retried once with reasoning off; reasoning is off for the rest of this call'
+const SPLIT_OFF_WARN = RETRY_WARN // r13 C2: the stable retry warning replaced the 0.6.1 split-retry text
 const txOf = (f: ReturnType<typeof mk>, id: string) =>
   (JSON.parse(f.files.get('/data/conversations/' + id + '.transcript.json')!) as { messages: { role: string; content: string }[] }).messages
 const stripEntries = (f: ReturnType<typeof mk>, id: string) =>
@@ -2675,14 +2682,14 @@ test('r10 C4: a final answer starting with a literal </think> and no reasoning k
   const ro = parse(await runAgent({ prompt: 'go', mode: 'read_only', reasoning: 'off' }, CFG, fo.deps))
   expect(ro.warnings).toHaveLength(1)
   expect(ro.warnings[0]).toContain('although reasoning was off')
-  // the split retry (reasoning off) returns an answer that starts with </think>: the split warning is not given
-  // (the tag is part of the answer), the C4 warning is given once
+  // the split retry (reasoning off) returns an answer that starts with </think>: r13 C2 gives the stable retry warning
+  // (0.6.1 gave none here), so the C4 warning is not given beside it (r10 F3 rule)
   const fs = mk()
   fs.replies.push(reply({ content: 'a</think>b', reasoning_content: 'r' }), reply({ content: '</think>b' }))
   const rs = parse(await runAgent({ prompt: 'go', mode: 'read_only', reasoning: 'low' }, CFG, fs.deps))
   expect(rs.requests).toBe(2)
   expect(rs.result).toBe('</think>b')
-  expect(rs.warnings).toEqual([STRAY_CLOSE_WARN])
+  expect(rs.warnings).toEqual([RETRY_WARN])
 })
 
 test('r10 F1: with reasoning off an empty think block gives the entry but no warning; a non-empty one warns; a think tag in the task warns also for an empty block', async () => {
@@ -2705,15 +2712,15 @@ test('r10 F1: with reasoning off an empty think block gives the entry but no war
 })
 
 test('r10 F2: a strip in a discarded completion is recorded but gives no caller warning', async () => {
-  // A: the first answer is stripped and splits; the clean retry answer is kept -> no strip warning (and no split warning,
-  // because the kept retry answer quotes </think> with reasoning off)
+  // A: the first answer is stripped and splits; the clean retry answer is kept -> no strip warning (r13 C2: only the
+  // stable retry warning, also when the kept retry answer quotes </think> with reasoning off)
   const line = 'Wrap text as <think>hidden</think> and then print VISIBLE.'
   const fa = mk()
   fa.replies.push(reply({ content: '<think>a</think>b</think>c' }), reply({ content: line }))
   const ra = parse(await runAgent({ prompt: 'Reply with exactly this one line: ' + line, mode: 'read_only', reasoning: 'low' }, CFG, fa.deps))
   expect(ra.requests).toBe(2)
   expect(ra.result).toBe(line)
-  expect(ra.warnings).toBeUndefined()
+  expect(ra.warnings).toEqual([RETRY_WARN])
   expect(stripEntries(fa, ra.mutualist_id)).toEqual([{ kind: 'leading_block', removed: '<think>a</think>' }])
   // B: endpoint split; the retry (reasoning off) is stripped and splits again -> discarded, first answer kept -> no strip warning
   const fb = mk()
@@ -2735,7 +2742,7 @@ test('r10 F3: a kept lowered retry answer that starts with </think> gives only t
   expect(body(f, 1).reasoning_effort).toBe('low')
   expect(r.result).toBe('</think>b')
   expect(r.warnings).toHaveLength(1)
-  expect(r.warnings[0]).toContain('Endpoint closed reasoning block at literal </think>; retried once with reasoning lowered')
+  expect(r.warnings[0]).toContain(RETRY_WARN + ' Here the retry ran with reasoning lowered') // r13 C2
   expect(r.warnings).not.toContain(STRAY_CLOSE_WARN)
 })
 
@@ -2854,4 +2861,437 @@ test('r10 N1: an answer to a pending question given with continue: true is sent 
   expect(body(f, 1).messages.some((m: Message) => m.role === 'tool' && m.content === 'print it as <think>x</think> y')).toBe(true)
   expect(saved(f, r1.mutualist_id).prompt_think_tag).toBe(true)
   expect(r2.warnings).toEqual([STRIP_WARN_TAG])
+})
+
+
+// r13 (0.6.2): the tool set of the think-split retry, the dropped tool call, the stable retry warning, retry_tools
+const RETRY_DROP_WARN = 'The retry returned a tool call that was not offered; it was not executed.'
+const toolNames = (b: { tools?: { function: { name: string } }[] }) => b.tools?.map(t => t.function.name)
+const splitEntry = (f: ReturnType<typeof mk>, id: string) =>
+  JSON.parse(txOf(f, id).find(m => m.role === 'system' && m.content.startsWith('[think_split_retry] '))!.content.slice('[think_split_retry] '.length))
+const dropEntries = (f: ReturnType<typeof mk>, id: string) =>
+  txOf(f, id).filter(m => m.role === 'system' && m.content.startsWith('[retry_tool_call_dropped] '))
+    .map(m => JSON.parse(m.content.slice('[retry_tool_call_dropped] '.length)))
+const leak = () => reply({ content: 'thinking more</think>Line.', reasoning_content: 'r' })
+
+test('r13 C1 + C3: "none" sends the retry with no tools and no tool_choice; retry_tools is "none"', async () => {
+  for (const setting of ['none'] as const) {
+    const f = mk()
+    if (setting) f.deps.thinkSplitRetryTools = setting
+    f.replies.push(leak(), reply({ content: 'Line.' }))
+    const r = parse(await runAgent({ prompt: 'Reply with exactly this one line: Line.', mode: 'read_only', reasoning: 'medium' }, CFG, f.deps))
+    expect([r.status, r.result, r.requests]).toEqual(['done', 'Line.', 2])
+    expect(toolNames(body(f, 0))).toEqual(['read_file', 'ask_caller'])
+    const b1 = body(f, 1)
+    expect('tools' in b1).toBe(false)
+    expect('tool_choice' in b1).toBe(false)
+    expect(b1.chat_template_kwargs).toEqual({ enable_thinking: false })
+    expect(splitEntry(f, r.mutualist_id).retry_tools).toBe('none')
+    expect(splitEntry(f, r.mutualist_id).kept).toBe('retry')
+    expect(r.warnings).toEqual([RETRY_WARN])
+  }
+})
+
+test('r13 C1 + C3: "ask_only" offers only ask_caller; with allow_questions false it acts as "none"', async () => {
+  const f = mk()
+  f.deps.thinkSplitRetryTools = 'ask_only'
+  f.replies.push(leak(), reply({ content: 'Line.' }))
+  const r = parse(await runAgent({ prompt: 'p', mode: 'write', reasoning: 'low' }, CFG, f.deps))
+  expect(r.result).toBe('Line.')
+  expect(toolNames(body(f, 0))).toEqual(['read_file', 'write_file', 'edit_file', 'shell', 'ask_caller'])
+  expect(toolNames(body(f, 1))).toEqual(['ask_caller'])
+  expect(splitEntry(f, r.mutualist_id).retry_tools).toBe('ask_only')
+  expect(r.warnings).toEqual([RETRY_WARN])
+  const g = mk()
+  g.deps.thinkSplitRetryTools = 'ask_only'
+  g.replies.push(leak(), reply({ content: 'Line.' }))
+  const rg = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low', allow_questions: false }, CFG, g.deps))
+  expect(rg.result).toBe('Line.')
+  expect(toolNames(body(g, 0))).toEqual(['read_file'])
+  expect('tools' in body(g, 1)).toBe(false)
+  expect(splitEntry(g, rg.mutualist_id).retry_tools).toBe('none')
+})
+
+test('r13 C1 + C3: a discarded answer with a tool call keeps all tools on the retry; "all" keeps the 0.6.1 tool set', async () => {
+  for (const setting of [undefined, 'none', 'ask_only'] as const) {
+    const f = mk()
+    if (setting) f.deps.thinkSplitRetryTools = setting
+    f.replies.push(
+      reply({ content: 'x</think>y', reasoning_content: 'r', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a"}' } }] }),
+      reply({ content: 'clean' }),
+    )
+    const r = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low' }, CFG, f.deps))
+    expect(r.result).toBe('clean')
+    expect(toolNames(body(f, 1))).toEqual(['read_file', 'ask_caller'])
+    expect(splitEntry(f, r.mutualist_id).retry_tools).toBe('all')
+    expect(r.warnings).toEqual([RETRY_WARN])
+  }
+  // "all": all tools, and a tool call of the retry runs as in 0.6.1
+  const a = mk()
+  a.deps.thinkSplitRetryTools = 'all'
+  a.files.set('/work/a.txt', 'hello')
+  a.replies.push(leak(), toolReply([['read_file', { path: '/work/a.txt' }]]), reply({ content: 'hello' }))
+  const ra = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low' }, CFG, a.deps))
+  expect([ra.status, ra.result, ra.steps]).toEqual(['done', 'hello', 1])
+  expect(toolNames(body(a, 1))).toEqual(['read_file', 'ask_caller'])
+  expect(splitEntry(a, ra.mutualist_id).retry_tools).toBe('all')
+  expect(ra.warnings).toEqual([RETRY_WARN]) // C2 exactly once over a multi-step call
+})
+
+test('r13 C1: a tool call the retry did not offer is not executed: incomplete, one warning, a transcript entry, valid history', async () => {
+  const f = mk()
+  f.deps.thinkSplitRetryTools = 'none' // r13 r2: set explicitly (the default is "all")
+  f.files.set('/work/a.txt', 'secret')
+  f.replies.push(leak(), toolReply([['read_file', { path: '/Users/jordan/work/ml-pipeline/tests/test_splits.py' }], ['shell', { command: 'ls' }]]))
+  const r = parse(await runAgent({ prompt: 'Reply with exactly this one line: Line.', mode: 'read_only', reasoning: 'medium' }, CFG, f.deps))
+  expect(r.status).toBe('incomplete')
+  expect(r.result).toContain('[incomplete: a model request (think-split retry path, restricted tools) returned a call to a tool that was not offered')
+  expect(r.requests).toBe(2)
+  expect(r.steps).toBe(0)
+  expect(f.execs).toHaveLength(0)
+  expect(r.warnings).toEqual([RETRY_DROP_WARN]) // r13 r1 L5: no C2 on the drop result (it has no answer)
+  expect(dropEntries(f, r.mutualist_id)).toEqual([{ tool_calls: [
+    { name: 'read_file', arguments: '{"path":"/Users/jordan/work/ml-pipeline/tests/test_splits.py"}' },
+    { name: 'shell', arguments: '{"command":"ls"}' },
+  ] }])
+  const h = saved(f, r.mutualist_id)
+  expect(h.last_status).toBe('incomplete')
+  expect(h.messages.some(m => m.role === 'assistant' && (m.tool_calls?.length ?? 0) > 0)).toBe(false)
+  expect(answered(h)).toBe(true)
+  // the conversation continues cleanly; the next call has its own warnings and the full tool set
+  f.replies.push(reply({ content: 'Line.' }))
+  const r2 = parse(await runAgent({ mutualist_id: r.mutualist_id, continue: true, prompt: '' } as never, CFG, f.deps))
+  expect([r2.status, r2.result]).toEqual(['done', 'Line.'])
+  expect(r2.warnings).toBeUndefined()
+  expect(body(f, 2).messages.some((m: { tool_calls?: unknown[] }) => (m.tool_calls?.length ?? 0) > 0)).toBe(false)
+})
+
+test('r13 C1: "ask_only": ask_caller alone runs (guard), a mixed answer is dropped whole; arguments redacted then cut to 500', async () => {
+  const f = mk()
+  f.deps.thinkSplitRetryTools = 'ask_only'
+  f.replies.push(leak(), toolReply([['ask_caller', { question: 'Which line?' }]]), reply({ content: 'Line.' }))
+  const r = parse(await runAgent({ prompt: 'Reply with exactly this one line: Line.', mode: 'read_only', reasoning: 'medium' }, CFG, f.deps))
+  expect([r.status, r.result, r.auto_answered_question]).toEqual(['done', 'Line.', 'Which line?'])
+  expect(r.warnings).toEqual([RETRY_WARN, AUTO_ANSWER_WARNING])
+  expect(dropEntries(f, r.mutualist_id)).toEqual([])
+  const m = mk()
+  m.deps.thinkSplitRetryTools = 'ask_only'
+  m.replies.push(leak(), toolReply([['ask_caller', { question: 'Q?' }], ['read_file', 'k=' + KEY + 'z'.repeat(600)]]))
+  const rm = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low', allow_questions: true }, CFG, m.deps))
+  expect(rm.status).toBe('incomplete')
+  expect(rm.question).toBeUndefined()
+  expect(rm.warnings).toEqual([RETRY_DROP_WARN]) // r13 r1 L5
+  const e = dropEntries(m, rm.mutualist_id)[0]
+  expect(e.tool_calls).toHaveLength(1)
+  expect(e.tool_calls[0].name).toBe('read_file')
+  expect(e.tool_calls[0].arguments).toBe(('k=[redacted]' + 'z'.repeat(600)).slice(0, 500))
+  expect(m.files.get('/data/conversations/' + rm.mutualist_id + '.transcript.json')).not.toContain(KEY)
+  expect(saved(m, rm.mutualist_id).pending_tool_call_id).toBeUndefined()
+})
+
+test('r13 C1: a not-offered call is dropped before the length branch; a malformed call is dropped too', async () => {
+  const lenTool = { status: 200, ok: true, headers: { 'content-type': 'application/json' }, text: JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'Grep', arguments: '{"pattern":"x' } }] }, finish_reason: 'length' }] }) }
+  const f = mk()
+  f.deps.thinkSplitRetryTools = 'none' // r13 r2: set explicitly (the default is "all")
+  f.replies.push(leak(), lenTool, reply({ content: 'never' }))
+  const r = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low' }, CFG, f.deps))
+  expect(r.status).toBe('incomplete')
+  expect(f.requests).toHaveLength(2) // no D11 "truncated tool call" re-request with all tools
+  expect(dropEntries(f, r.mutualist_id)).toEqual([{ tool_calls: [{ name: 'Grep', arguments: '{"pattern":"x' }] }])
+  const g = mk()
+  g.deps.thinkSplitRetryTools = 'none' // r13 r2: set explicitly (the default is "all")
+  g.replies.push(leak(), reply({ content: 'Line.', tool_calls: [{ id: 'c1', type: 'function' }] } as never))
+  const rg = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low' }, CFG, g.deps))
+  expect(rg.status).toBe('incomplete')
+  expect(dropEntries(g, rg.mutualist_id)).toEqual([{ content: 'Line.', tool_calls: [{ name: '', arguments: '' }] }]) // r13 r1 L4: content kept
+})
+
+
+test('r13 r1 L4 + L5: the dropped answer text is in the transcript entry (redacted, cut to 500), never in history or result; no C2', async () => {
+  const f = mk()
+  f.deps.thinkSplitRetryTools = 'none' // r13 r2: set explicitly (the default is "all")
+  const text = 'I will read /Users/jordan/work/ml-pipeline/tests/test_splits.py ' + KEY + ' ' + 'w'.repeat(600)
+  f.replies.push(leak(), reply({ content: text, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"/Users/jordan/x"}' } }] }))
+  const r = parse(await runAgent({ prompt: 'Reply with exactly this one line: Line.', mode: 'read_only', reasoning: 'medium' }, CFG, f.deps))
+  expect(r.status).toBe('incomplete')
+  expect(r.warnings).toEqual([RETRY_DROP_WARN])
+  expect(r.result).not.toContain('jordan')
+  const e = dropEntries(f, r.mutualist_id)
+  expect(e).toHaveLength(1)
+  expect(e[0].content).toBe(text.replace(KEY, '[redacted]').slice(0, 500))
+  expect(e[0].tool_calls).toEqual([{ name: 'read_file', arguments: '{"path":"/Users/jordan/x"}' }])
+  expect(f.files.get('/data/conversations/' + r.mutualist_id + '.json')).not.toContain('jordan')
+  expect(f.files.get('/data/conversations/' + r.mutualist_id + '.transcript.json')).not.toContain(KEY)
+})
+
+test('r13 r1 L6a: with "none", a not-offered tool call that arrives through the streamed path is dropped', async () => {
+  const f = mk()
+  f.deps.thinkSplitRetryTools = 'none' // r13 r2: set explicitly (the default is "all")
+  const streams: string[][] = [
+    [
+      'data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"r"}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"content":"thinking more</think>Line."},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ],
+    [
+      'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Reading."}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_","arguments":"{\\"path\\":"}}]}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"\\"/work/a.txt\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+      'data: [DONE]\n\n',
+    ],
+  ]
+  f.files.set('/work/a.txt', 'secret')
+  f.deps.fetchStream = (url, init) => {
+    f.requests.push({ url, init })
+    const chunks = streams.shift() ?? []
+    return {
+      async *[Symbol.asyncIterator]() { for (const c of chunks) yield c },
+      result: Promise.resolve({ status: 200, ok: true, headers: {}, text: '' }),
+    }
+  }
+  const r = parse(await runAgent({ prompt: 'Reply with exactly this one line: Line.', mode: 'read_only', reasoning: 'medium' }, CFG, f.deps))
+  expect(f.requests).toHaveLength(2)
+  expect(body(f, 0).stream).toBe(true)
+  expect(toolNames(body(f, 0))).toEqual(['read_file', 'ask_caller'])
+  expect(body(f, 1).stream).toBe(true)
+  expect('tools' in body(f, 1)).toBe(false)
+  expect([r.status, r.steps]).toEqual(['incomplete', 0])
+  expect(r.warnings).toEqual([RETRY_DROP_WARN])
+  expect(splitEntry(f, r.mutualist_id).retry_tools).toBe('none')
+  expect(dropEntries(f, r.mutualist_id)).toEqual([{ content: 'Reading.', tool_calls: [{ name: 'read_file', arguments: '{"path":"/work/a.txt"}' }] }])
+  expect(saved(f, r.mutualist_id).messages.some(m => m.role === 'assistant' && (m.tool_calls?.length ?? 0) > 0)).toBe(false)
+})
+
+test('r13 r1 L6b: with "none", a split on a later step (history holds a tool call and its result) retries with no tools', async () => {
+  const f = mk()
+  f.deps.thinkSplitRetryTools = 'none' // r13 r2: set explicitly (the default is "all")
+  f.files.set('/work/a.txt', 'hello')
+  f.replies.push(toolReply([['read_file', { path: '/work/a.txt' }]]), leak(), reply({ content: 'Line.' }))
+  const r = parse(await runAgent({ prompt: 'Read a.txt, then reply with exactly this one line: Line.', mode: 'read_only', reasoning: 'medium' }, CFG, f.deps))
+  expect([r.status, r.result, r.requests, r.steps]).toEqual(['done', 'Line.', 3, 1])
+  expect(toolNames(body(f, 1))).toEqual(['read_file', 'ask_caller']) // the step that split was sent with tools
+  const b2 = body(f, 2)
+  expect('tools' in b2).toBe(false)
+  expect(b2.chat_template_kwargs).toEqual({ enable_thinking: false })
+  const msgs = b2.messages as { role: string; tool_calls?: unknown[]; content?: string }[]
+  expect(msgs.some(m => m.role === 'assistant' && (m.tool_calls?.length ?? 0) > 0)).toBe(true)
+  expect(msgs.some(m => m.role === 'tool' && m.content?.includes('hello'))).toBe(true)
+  expect(splitEntry(f, r.mutualist_id)).toMatchObject({ kept: 'retry', retry_tools: 'none' })
+  expect(r.warnings).toEqual([RETRY_WARN])
+  expect(answered(saved(f, r.mutualist_id))).toBe(true)
+})
+
+
+test('r13 r2: "all" (the 0.6.1 retry): the retry and later requests offer all tools; C2 on the kept retry answer', async () => {
+  const f = mk()
+  f.deps.thinkSplitRetryTools = 'all' // r13 r3: set explicitly (the default is "read_tools")
+  f.files.set('/work/a.txt', 'hello')
+  f.replies.push(leak(), toolReply([['read_file', { path: '/work/a.txt' }]]), reply({ content: 'Line.' }))
+  const r = parse(await runAgent({ prompt: 'Reply with exactly this one line: Line.', mode: 'read_only', reasoning: 'medium' }, CFG, f.deps))
+  expect([r.status, r.result, r.requests, r.steps]).toEqual(['done', 'Line.', 3, 1])
+  for (const i of [0, 1, 2]) expect(toolNames(body(f, i))).toEqual(['read_file', 'ask_caller'])
+  for (const i of [1, 2]) expect(body(f, i).chat_template_kwargs).toEqual({ enable_thinking: false })
+  expect(splitEntry(f, r.mutualist_id).retry_tools).toBe('all')
+  expect(r.warnings).toEqual([RETRY_WARN])
+  expect(dropEntries(f, r.mutualist_id)).toEqual([])
+})
+
+test('r13 r2: "ask_only" stays for the rest of the call: after an auto-answered ask_caller the next request offers only ask_caller with reasoning off', async () => {
+  const f = mk()
+  f.deps.thinkSplitRetryTools = 'ask_only'
+  f.replies.push(leak(), toolReply([['ask_caller', { question: 'Which line?' }]]), reply({ content: 'Line.' }))
+  const r = parse(await runAgent({ prompt: 'Reply with exactly this one line: Line.', mode: 'read_only', reasoning: 'medium' }, CFG, f.deps))
+  expect([r.status, r.result, r.requests, r.auto_answered_question]).toEqual(['done', 'Line.', 3, 'Which line?'])
+  expect(toolNames(body(f, 0))).toEqual(['read_file', 'ask_caller'])
+  for (const i of [1, 2]) {
+    expect(toolNames(body(f, i))).toEqual(['ask_caller'])
+    expect(body(f, i).chat_template_kwargs).toEqual({ enable_thinking: false })
+  }
+  expect(splitEntry(f, r.mutualist_id).retry_tools).toBe('ask_only')
+  expect(r.warnings).toEqual([RETRY_WARN, AUTO_ANSWER_WARNING])
+})
+
+test('r13 r2: a not-offered call on a later request of the restricted call is dropped; a continuation offers the normal set again', async () => {
+  const f = mk()
+  f.deps.thinkSplitRetryTools = 'ask_only'
+  f.files.set('/work/a.txt', 'secret')
+  f.replies.push(
+    leak(),
+    toolReply([['ask_caller', { question: 'Which line?' }]]),
+    reply({ content: 'Let me look.', tool_calls: [{ id: 'c9', type: 'function', function: { name: 'read_file', arguments: '{"path":"/work/a.txt"}' } }] }),
+  )
+  const r = parse(await runAgent({ prompt: 'Reply with exactly this one line: Line.', mode: 'read_only', reasoning: 'medium' }, CFG, f.deps))
+  expect([r.status, r.steps, r.requests]).toEqual(['incomplete', 0, 3])
+  expect(r.result).toContain('returned a call to a tool that was not offered')
+  expect(r.result).not.toContain('secret')
+  expect(toolNames(body(f, 2))).toEqual(['ask_caller'])
+  expect(r.warnings).toEqual([AUTO_ANSWER_WARNING, RETRY_DROP_WARN]) // no C2 on a drop result
+  expect(dropEntries(f, r.mutualist_id)).toEqual([{ content: 'Let me look.', tool_calls: [{ name: 'read_file', arguments: '{"path":"/work/a.txt"}' }] }])
+  const h = saved(f, r.mutualist_id)
+  expect(h.messages.some(m => m.role === 'assistant' && (m.tool_calls ?? []).some(c => c.id === 'c9'))).toBe(false)
+  expect(answered(h)).toBe(true)
+  // the restriction ends with the call: the continuation is sent with the normal tool set and the stored reasoning level
+  f.replies.push(reply({ content: 'Line.' }))
+  const r2 = parse(await runAgent({ mutualist_id: r.mutualist_id, continue: true, prompt: '' } as never, CFG, f.deps))
+  expect([r2.status, r2.result]).toEqual(['done', 'Line.'])
+  expect(toolNames(body(f, 3))).toEqual(['read_file', 'ask_caller'])
+  expect(body(f, 3).reasoning_effort).toBe('medium')
+  expect(r2.warnings).toBeUndefined()
+})
+
+test('r13 r2: an answer to needs_input after a restricted retry starts with the normal tool set', async () => {
+  const f = mk()
+  f.deps.thinkSplitRetryTools = 'ask_only'
+  f.replies.push(leak(), toolReply([['ask_caller', { question: 'Which line?' }]]))
+  const r = parse(await runAgent({ prompt: 'p', mode: 'write', reasoning: 'low', allow_questions: true }, CFG, f.deps))
+  expect([r.status, r.question]).toEqual(['needs_input', 'Which line?'])
+  expect(toolNames(body(f, 1))).toEqual(['ask_caller'])
+  expect(r.warnings).toEqual([RETRY_WARN])
+  f.replies.push(reply({ content: 'ok' }))
+  const r2 = parse(await runAgent({ mutualist_id: r.mutualist_id, prompt: 'The first one.' }, CFG, f.deps))
+  expect(r2.status).toBe('done')
+  // r13 r3 (review r2 L1): the answer is the tool reply paired with the pending ask_caller id
+  expect(body(f, 2).messages.at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'call1', content: 'The first one.' })
+  expect(toolNames(body(f, 2))).toEqual(['read_file', 'write_file', 'edit_file', 'shell', 'ask_caller'])
+})
+
+
+// r13 r3: the default "read_tools" (the read_only-mode tool set of the conversation) on the think-split retry
+const hostDeps = (f: ReturnType<typeof mk>) => {
+  const calls: string[] = []
+  f.deps.hostTools = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash']
+  f.deps.execHostTool = async (name: string) => { calls.push(name); return { text: 'ran ' + name, ok: true } }
+  return calls
+}
+
+test('r13 r3: the default is "read_tools"; in read_only mode the retry offers the normal read_only set and retry_tools is "all"', async () => {
+  expect(THINK_SPLIT_RETRY_TOOLS_DEFAULT).toBe('read_tools')
+  const f = mk()
+  f.replies.push(leak(), reply({ content: 'Line.' }))
+  const r = parse(await runAgent({ prompt: 'Reply with exactly this one line: Line.', mode: 'read_only', reasoning: 'medium' }, CFG, f.deps))
+  expect([r.status, r.result]).toEqual(['done', 'Line.'])
+  expect(toolNames(body(f, 1))).toEqual(toolNames(body(f, 0)))
+  expect(toolNames(body(f, 1))).toEqual(['read_file', 'ask_caller'])
+  expect(splitEntry(f, r.mutualist_id).retry_tools).toBe('all')
+  expect(r.warnings).toEqual([RETRY_WARN])
+  // host tools: the read_only host set (Read, Grep, Glob, ask_caller) equals the normal read_only set
+  const h = mk()
+  hostDeps(h)
+  h.replies.push(leak(), reply({ content: 'Line.' }))
+  const rh = parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low' }, CFG, h.deps))
+  expect(toolNames(body(h, 1))).toEqual(toolNames(body(h, 0)))
+  expect(splitEntry(h, rh.mutualist_id).retry_tools).toBe('all')
+})
+
+test('r13 r3: in write mode the default retry offers no changing tool (portable and host tools); retry_tools is "read_tools"', async () => {
+  const f = mk()
+  f.replies.push(leak(), reply({ content: 'Line.' }))
+  const r = parse(await runAgent({ prompt: 'p', mode: 'write', reasoning: 'low' }, CFG, f.deps))
+  expect([r.status, r.result]).toEqual(['done', 'Line.'])
+  expect(toolNames(body(f, 0))).toEqual(['read_file', 'write_file', 'edit_file', 'shell', 'ask_caller'])
+  expect(toolNames(body(f, 1))).toEqual(['read_file', 'ask_caller'])
+  expect(body(f, 1).chat_template_kwargs).toEqual({ enable_thinking: false })
+  expect(splitEntry(f, r.mutualist_id).retry_tools).toBe('read_tools')
+  expect(r.warnings).toEqual([RETRY_WARN_READ_TOOLS]) // r13 r4 M1
+  const h = mk()
+  hostDeps(h)
+  h.replies.push(leak(), reply({ content: 'Line.' }))
+  const rh = parse(await runAgent({ prompt: 'p', mode: 'write', reasoning: 'low' }, CFG, h.deps))
+  expect([...toolNames(body(h, 0))!].sort()).toEqual(['Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Write', 'ask_caller'])
+  expect([...toolNames(body(h, 1))!].sort()).toEqual(['Glob', 'Grep', 'Read', 'ask_caller'])
+  expect(splitEntry(h, rh.mutualist_id).retry_tools).toBe('read_tools')
+  // allow_questions false: the read set without ask_caller
+  const q = mk()
+  q.replies.push(leak(), reply({ content: 'Line.' }))
+  await runAgent({ prompt: 'p', mode: 'write', reasoning: 'low', allow_questions: false }, CFG, q.deps)
+  expect(toolNames(body(q, 1))).toEqual(['read_file'])
+})
+
+test('r13 r3: the read set stays for later requests of a write-mode call; an offered read tool runs', async () => {
+  const f = mk()
+  f.files.set('/work/a.txt', 'hello')
+  f.replies.push(leak(), toolReply([['read_file', { path: '/work/a.txt' }]]), reply({ content: 'Line.' }))
+  const r = parse(await runAgent({ prompt: 'p', mode: 'write', reasoning: 'medium' }, CFG, f.deps))
+  expect([r.status, r.result, r.steps, r.requests]).toEqual(['done', 'Line.', 1, 3])
+  for (const i of [1, 2]) {
+    expect(toolNames(body(f, i))).toEqual(['read_file', 'ask_caller'])
+    expect(body(f, i).chat_template_kwargs).toEqual({ enable_thinking: false })
+  }
+  expect(r.warnings).toEqual([RETRY_WARN_READ_TOOLS]) // r13 r4 M1
+})
+
+test('r13 r3: an Edit, Write or Bash call on the retry or on a later request is not executed (host tools, write mode)', async () => {
+  for (const [name, args] of [['Edit', { file_path: '/work/a.txt', old_string: 'a', new_string: 'b' }], ['Write', { file_path: '/work/n.txt', content: 'x' }], ['Bash', { command: 'rm -rf /work' }]] as const) {
+    // on the retry
+    const f = mk()
+    const calls = hostDeps(f)
+    f.replies.push(leak(), toolReply([[name, args]]))
+    const r = parse(await runAgent({ prompt: 'p', mode: 'write', reasoning: 'low' }, CFG, f.deps))
+    expect([name, r.status, r.steps]).toEqual([name, 'incomplete', 0])
+    expect(calls).toEqual([])
+    expect(r.warnings).toEqual([RETRY_DROP_WARN])
+    expect(r.result).toContain('a continuation (continue: true with this mutualist_id) runs with the normal tools again')
+    expect(dropEntries(f, r.mutualist_id)).toEqual([{ tool_calls: [{ name, arguments: JSON.stringify(args) }] }])
+    // on a later request (after an offered Read ran)
+    const g = mk()
+    const gcalls = hostDeps(g)
+    g.replies.push(leak(), toolReply([['Read', { file_path: '/work/a.txt' }]]), toolReply([[name, args]]))
+    const rg = parse(await runAgent({ prompt: 'p', mode: 'write', reasoning: 'low' }, CFG, g.deps))
+    expect([name, rg.status, rg.requests]).toEqual([name, 'incomplete', 3])
+    expect(gcalls).toEqual(['Read'])
+    expect([...toolNames(body(g, 2))!].sort()).toEqual(['Glob', 'Grep', 'Read', 'ask_caller'])
+    expect(rg.warnings).toEqual([RETRY_DROP_WARN])
+    expect(dropEntries(g, rg.mutualist_id)).toHaveLength(1)
+    expect(answered(saved(g, rg.mutualist_id))).toBe(true)
+  }
+})
+
+test('r13 r3: a continuation after a drop in write mode offers the full write set and runs a changing tool', async () => {
+  const f = mk()
+  f.replies.push(leak(), toolReply([['write_file', { path: '/work/n.txt', content: 'early' }]]))
+  const r = parse(await runAgent({ prompt: 'Create n.txt with the text ok.', mode: 'write', reasoning: 'low' }, CFG, f.deps))
+  expect(r.status).toBe('incomplete')
+  expect(f.files.has('/work/n.txt')).toBe(false)
+  f.replies.push(toolReply([['write_file', { path: '/work/n.txt', content: 'ok' }]]), reply({ content: 'created' }))
+  const r2 = parse(await runAgent({ mutualist_id: r.mutualist_id, continue: true, prompt: '' } as never, CFG, f.deps))
+  expect([r2.status, r2.result, r2.steps]).toEqual(['done', 'created', 1])
+  expect(toolNames(body(f, 2))).toEqual(['read_file', 'write_file', 'edit_file', 'shell', 'ask_caller'])
+  expect(body(f, 2).reasoning_effort).toBe('low')
+  expect(f.files.get('/work/n.txt')).toBe('ok')
+  expect(r2.warnings).toBeUndefined()
+})
+
+test('r13 r4 M1: a write-mode done result after a "read_tools" retry: one warning with the read-tools sentence, files_changed empty, nothing changed', async () => {
+  const f = mk()
+  f.files.set('/work/a.txt', 'hello')
+  f.replies.push(leak(), toolReply([['read_file', { path: '/work/a.txt' }]]), reply({ content: 'I read a.txt; no change was made.' }))
+  const r = parse(await runAgent({ prompt: 'Change a.txt to say bye.', mode: 'write', reasoning: 'low' }, CFG, f.deps))
+  expect([r.status, r.result, r.steps]).toEqual(['done', 'I read a.txt; no change was made.', 1])
+  expect(r.warnings).toEqual([RETRY_WARN_READ_TOOLS])
+  expect(r.warnings.filter((w: string) => w.startsWith(RETRY_WARN))).toHaveLength(1)
+  expect(r.files_changed).toEqual([])
+  expect(f.execs).toHaveLength(0)
+  expect(f.files.get('/work/a.txt')).toBe('hello')
+  expect(splitEntry(f, r.mutualist_id).retry_tools).toBe('read_tools')
+  // read_only mode (retry_tools "all"): no extra sentence
+  const g = mk()
+  g.replies.push(leak(), reply({ content: 'Line.' }))
+  expect(parse(await runAgent({ prompt: 'p', mode: 'read_only', reasoning: 'low' }, CFG, g.deps)).warnings).toEqual([RETRY_WARN])
+})
+
+test('r13 r4 L2: the read set is never empty through runAgent (host write mode needs Read; portable always has read_file), so "none" from an empty read set is defensive only', async () => {
+  // host tools without Read: the call is denied before any request, so no retry with an empty read set can happen
+  const f = mk()
+  f.deps.hostTools = ['Edit', 'Write', 'Bash']
+  f.deps.execHostTool = async (name: string) => ({ text: 'ran ' + name, ok: true })
+  f.replies.push(leak(), reply({ content: 'Line.' }))
+  const raw = await runAgent({ prompt: 'p', mode: 'write', reasoning: 'low', allow_questions: false }, CFG, f.deps) as { deny?: string }
+  expect(JSON.parse(raw.deny!).kind).toBe('missing_tools')
+  expect(f.requests).toHaveLength(0)
+  // the smallest reachable read set (portable, questions off) is ['read_file'] and is recorded as "read_tools"
+  const g = mk()
+  g.replies.push(leak(), reply({ content: 'Line.' }))
+  const rg = parse(await runAgent({ prompt: 'p', mode: 'write', reasoning: 'low', allow_questions: false }, CFG, g.deps))
+  expect(toolNames(body(g, 1))).toEqual(['read_file'])
+  expect(splitEntry(g, rg.mutualist_id).retry_tools).toBe('read_tools')
 })
