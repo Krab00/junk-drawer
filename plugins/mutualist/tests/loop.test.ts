@@ -3509,3 +3509,82 @@ test('AC2: in portable mode the inner model reads a spilled shell output through
   expect(toolMsgs[1]).toBe('[spill file ' + spill + ': lines 3-4 of ' + spilled.length + ']\n' + spilled[2] + '\n' + spilled[3])
   expect(spilled[2]).toContain('row-')
 })
+
+test('D2 (M4): an endpoints_file entry without context_tokens still lowers its window on HTTP 400 when settings.contextTokens is -1', async () => {
+  clearDiscoveredContextTokens()
+  const FILE = '/cfg/ep-400.json'
+  const f = mk()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [{ name: 'second', base_url: 'https://two.example.invalid/v1', model: 'm-two' }],
+  }))
+  f.files.set('/data/conversations/m4-400.json', JSON.stringify({
+    endpoint: 'second', model: 'm-two', cwd: '/work', write_root: '/work', mode: 'write', files_read: [], files_created: [],
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'init' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'follow' },
+      { role: 'assistant', content: 'a2' },
+    ],
+  }))
+  f.replies.push(
+    status(400, {}, "This model's maximum context length is 8192 tokens. However, your messages resulted in 9100 tokens."),
+    reply({ content: '# Handoff\nsummary' }),
+    reply({ content: 'recovered after 400' }),
+  )
+  const r = parse(await runAgent({ prompt: 'go', mutualist_id: 'm4-400' }, { ...CFG, contextTokens: -1, endpointsFile: FILE }, f.deps))
+  expect(r.status).toBe('done')
+  expect(r.result).toBe('recovered after 400')
+  expect(r.context_window).toEqual({ tokens: 8192, source: 'server_limit' })
+  clearDiscoveredContextTokens()
+})
+
+test('D2 (M5): runCompaction on an endpoints_file entry without context_tokens ignores settings.contextTokens (-1 compacts at 32768 default; 32768 does not override 131072 discovery)', async () => {
+  clearDiscoveredContextTokens()
+  const FILE = '/cfg/ep-compact.json'
+  const seedHistory = () => JSON.stringify({
+    endpoint: 'second', model: 'm-two', cwd: '/work', write_root: '/work', mode: 'write', files_read: [], files_created: [],
+    last_prompt_tokens: 30_000,
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'init' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'follow' },
+      { role: 'assistant', content: 'a2' },
+    ],
+  })
+
+  // 1. settings.contextTokens: -1, no discovery -> compacts using default 32768
+  const f1 = mk()
+  f1.files.set(FILE, JSON.stringify({
+    endpoints: [{ name: 'second', base_url: 'https://two.example.invalid/v1', model: 'm-two' }],
+  }))
+  f1.files.set('/data/conversations/m5-neg.json', seedHistory())
+  f1.replies.push(reply({ content: '# Handoff\nsummary' }), reply({ content: 'compacted on default' }))
+  const r1 = parse(await runAgent({ prompt: 'go', mutualist_id: 'm5-neg' }, { ...CFG, contextTokens: -1, endpointsFile: FILE }, f1.deps))
+  expect(r1.status).toBe('done')
+  expect(r1.compacted).toBe(true)
+  expect(r1.context_window).toEqual({ tokens: 32768, source: 'default' })
+  expect(r1.result).toBe('compacted on default')
+  expect(f1.requests).toHaveLength(2)
+
+  // 2. settings.contextTokens: 32768, own discovery returns 131072 -> does NOT compact
+  clearDiscoveredContextTokens()
+  const f2 = mk()
+  f2.files.set(FILE, JSON.stringify({
+    endpoints: [{ name: 'second', base_url: 'https://two.example.invalid/v1', model: 'm-two' }],
+  }))
+  f2.files.set('/data/conversations/m5-pos.json', seedHistory())
+  f2.deps.discoverContextTokens = async ep => {
+    setDiscoveredContextTokens(ep.baseUrl, ep.model, 131072)
+    return 131072
+  }
+  f2.replies.push(reply({ content: 'no compaction needed' }), reply({ content: 'unexpected second reply' }))
+  const r2 = parse(await runAgent({ prompt: 'go', mutualist_id: 'm5-pos' }, { ...CFG, contextTokens: 32768, endpointsFile: FILE }, f2.deps))
+  expect(r2.status).toBe('done')
+  expect(r2.compacted).toBeUndefined()
+  expect(r2.context_window).toEqual({ tokens: 131072, source: 'discovered' })
+  expect(r2.result).toBe('no compaction needed')
+  expect(f2.requests).toHaveLength(1)
+  clearDiscoveredContextTokens()
+})

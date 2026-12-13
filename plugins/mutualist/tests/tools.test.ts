@@ -1994,3 +1994,18 @@ test('host Read with offset/limit then Write keeps the host partial-read refusal
   const refused2 = await runToolDetailed(call('Write', { file_path: '/work/h.txt', content: 'x' }), '/work', viaExec, 'write', ctx2)
   expect(refused2.text).toBe('Error: refusing to overwrite existing file /work/h.txt after a partial or truncated Read. Read the full file without offset/limit first, or use Edit.')
 })
+
+test('portable read_file: limit: 1 reads exactly one line rather than falling back to unlimited', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/r.txt', FIVE)
+  const r = await runToolDetailed(call('read_file', { path: 'r.txt', offset: 2, limit: 1 }), '/work', f.deps, 'write', rfCtx())
+  expect([r.ok, r.toolName, r.text]).toEqual([true, 'read_file', '[file /work/r.txt: lines 2-2 of 5]\nl2'])
+})
+
+test('host Read: reading a spill file in host mode reports toolName Read', async () => {
+  const f = fakeDeps()
+  f.files.set('/data/outputs/c1/1.txt', 's1\ns2\ns3')
+  const deps: Deps = { ...f.deps, execHostTool: async () => ({ text: 'unused', ok: true }) }
+  const r = await runToolDetailed(call('Read', { file_path: '/data/outputs/c1/1.txt', offset: 1, limit: 1 }), '/work', deps, 'read_only', rfCtx())
+  expect([r.ok, r.toolName, r.text]).toEqual([true, 'Read', '[spill file /data/outputs/c1/1.txt: lines 1-1 of 3]\ns1'])
+})
