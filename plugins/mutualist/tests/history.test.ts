@@ -599,3 +599,56 @@ test('AC6 (F11 / R5-3): partitionForHandoff ALWAYS preserves initial user task p
   expect(p2.oldMessages.map(m => m.role)).toEqual(['user', 'assistant', 'tool'])
   expect(p2.recentMessages).toHaveLength(2)
 })
+
+test('truncateToolOutput names the reader of the spill note: read_file when asked, Read by default and with readTool Read, no tool without a spill', () => {
+  const text = 'x'.repeat(100)
+  const base = '\n[output truncated: 100 characters, first 20 and last 20 kept'
+  const spill = { path: '/data/outputs/id1/1.txt', lines: 7 }
+  const note = (reader: string) => base + '; full output saved to /data/outputs/id1/1.txt (7 lines); use ' + reader + ' with offset/limit to inspect]\n'
+  expect(truncateToolOutput(text, 40, { ...spill, readTool: 'read_file' })).toBe('x'.repeat(20) + note('read_file') + 'x'.repeat(20))
+  expect(truncateToolOutput(text, 40, { ...spill, readTool: 'Read' })).toBe('x'.repeat(20) + note('Read') + 'x'.repeat(20))
+  expect(truncateToolOutput(text, 40, spill)).toBe('x'.repeat(20) + note('Read') + 'x'.repeat(20))
+  const bare = truncateToolOutput(text, 40)
+  expect(bare).toBe('x'.repeat(20) + base + ']\n' + 'x'.repeat(20))
+  expect(bare).not.toContain('Read')
+  expect(bare).not.toContain('read_file')
+})
+
+test('applyStep1ContextReduction names read_file in its marker without a host tool runner, and Read with execHostTool or callHostTool', async () => {
+  const bigOut = 'line1\nline2\n' + 'Z'.repeat(2000)
+  const mkHistory = (): History => ({
+    endpoint: 'default',
+    model: 'm',
+    cwd: '/work',
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'u1' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'shell', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: bigOut },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'u2' },
+    ],
+  })
+  const marker = (h: History) => (h.messages[3] as { content: string }).content
+  const portable = spy()
+  const hPortable = mkHistory()
+  await applyStep1ContextReduction(portable.deps, 'id1', hPortable, [])
+  expect(marker(hPortable)).toBe('[output saved to /data/outputs/id1/1.txt (3 lines); use read_file with offset/limit if needed]')
+
+  const viaExec = spy()
+  viaExec.deps.execHostTool = async () => ({ text: 'ok', ok: true })
+  const hExec = mkHistory()
+  await applyStep1ContextReduction(viaExec.deps, 'id1', hExec, [])
+  expect(marker(hExec)).toBe('[output saved to /data/outputs/id1/1.txt (3 lines); use Read with offset/limit if needed]')
+
+  const viaCall = spy()
+  viaCall.deps.callHostTool = async () => 'ok'
+  const hCall = mkHistory()
+  await applyStep1ContextReduction(viaCall.deps, 'id1', hCall, [])
+  expect(marker(hCall)).toBe('[output saved to /data/outputs/id1/1.txt (3 lines); use Read with offset/limit if needed]')
+
+  // a marker already in place keeps its prefix and is not rewritten, whatever the mode
+  const again = await applyStep1ContextReduction(portable.deps, 'id1', hPortable, [])
+  expect(again.modified).toBe(false)
+  expect(marker(hPortable)).toBe('[output saved to /data/outputs/id1/1.txt (3 lines); use read_file with offset/limit if needed]')
+})

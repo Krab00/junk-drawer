@@ -1832,3 +1832,165 @@ test('AC6 + AC7 (G9 / G10 / G15-R6-8): everReadPaths prevents repeat unread_over
   expect(w8.ok).toBe(false)
   expect(w8.text).toContain('truncated')
 })
+
+// Portable read_file ranges: offset/limit have the host Read meaning (1-based), null counts as absent.
+const rfCtx = (): ToolRunContext => ({ conversationId: 'c1', writeRoot: '/work', filesRead: new Map(), filesCreated: new Set(), filesChanged: new Map() })
+const FIVE = 'l1\nl2\nl3\nl4\nl5'
+const PARTIAL_PORTABLE = 'Error: refusing to overwrite existing file /work/r.txt after a partial or truncated read_file. Read the full file with read_file (no offset/limit) first, or use edit_file.'
+
+test('portable read_file: the schema lists optional number offset and limit and the range description', () => {
+  const rf = TOOL_SCHEMAS.find(s => s.function.name === 'read_file')!.function
+  expect(rf.description).toBe('Read a text file and return its content; pass offset and limit to read a line range.')
+  const params = rf.parameters as { properties: Record<string, { type: string; description: string }>; required: string[] }
+  expect(params.properties.offset).toEqual({ type: 'number', description: 'Line number to start reading from' })
+  expect(params.properties.limit).toEqual({ type: 'number', description: 'Number of lines to read' })
+  expect(params.required).toEqual(['path'])
+})
+
+test('portable read_file: offset and limit return a 1-based line range with a header; the result is ok and carries the whole-file line count', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/r.txt', FIVE)
+  const ctx = rfCtx()
+  const r = await runToolDetailed(call('read_file', { path: 'r.txt', offset: 2, limit: 2 }), '/work', f.deps, 'write', ctx)
+  expect([r.ok, r.executed, r.toolName, r.text]).toEqual([true, true, 'read_file', '[file /work/r.txt: lines 2-3 of 5]\nl2\nl3'])
+  expect(r.readMeta).toEqual({ filePath: '/work/r.txt', sourceLines: 5 })
+  const only = await runToolDetailed(call('read_file', { path: 'r.txt', offset: 4 }), '/work', f.deps, 'write', rfCtx())
+  expect(only.text).toBe('[file /work/r.txt: lines 4-5 of 5]\nl4\nl5')
+  const limitOnly = await runToolDetailed(call('read_file', { path: 'r.txt', limit: 2 }), '/work', f.deps, 'write', rfCtx())
+  expect(limitOnly.text).toBe('[file /work/r.txt: lines 1-2 of 5]\nl1\nl2')
+  const past = await runToolDetailed(call('read_file', { path: 'r.txt', offset: 5, limit: 99 }), '/work', f.deps, 'write', rfCtx())
+  expect(past.text).toBe('[file /work/r.txt: lines 5-5 of 5]\nl5')
+  const floored = await runToolDetailed(call('read_file', { path: 'r.txt', offset: 2.9, limit: 1.9 }), '/work', f.deps, 'write', rfCtx())
+  expect(floored.text).toBe('[file /work/r.txt: lines 2-2 of 5]\nl2')
+})
+
+test('portable read_file: a value that is not a number >= 1 falls back to offset 1 / no limit but the read still counts as ranged', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/r.txt', FIVE)
+  const whole = '[file /work/r.txt: lines 1-5 of 5]\n' + FIVE
+  for (const args of [{ offset: 0 }, { offset: -3 }, { offset: '2' }, { limit: 0 }, { limit: -1 }, { limit: '2' }, { offset: 0, limit: 0 }]) {
+    const ctx = rfCtx()
+    const r = await runToolDetailed(call('read_file', { path: 'r.txt', ...args }), '/work', f.deps, 'write', ctx)
+    expect([JSON.stringify(args), r.text]).toEqual([JSON.stringify(args), whole])
+    const w = await runToolDetailed(call('write_file', { path: 'r.txt', content: 'new' }), '/work', f.deps, 'write', ctx)
+    expect([JSON.stringify(args), w.ok, w.text]).toEqual([JSON.stringify(args), false, PARTIAL_PORTABLE])
+  }
+})
+
+test('portable read_file: null offset and limit count as absent, so the raw text comes back and a later write_file is allowed', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/r.txt', FIVE)
+  for (const args of [{ offset: null, limit: null }, { offset: null }, { limit: null }, {}]) {
+    const ctx = rfCtx()
+    const r = await runToolDetailed(call('read_file', { path: 'r.txt', ...args }), '/work', f.deps, 'write', ctx)
+    expect([JSON.stringify(args), r.text]).toEqual([JSON.stringify(args), FIVE])
+    const w = await runToolDetailed(call('write_file', { path: 'r.txt', content: 'new' }), '/work', f.deps, 'write', ctx)
+    expect([JSON.stringify(args), w.ok]).toEqual([JSON.stringify(args), true])
+    f.files.set('/work/r.txt', FIVE)
+  }
+  // null on one side with a real value on the other is still ranged
+  const mixed = await runToolDetailed(call('read_file', { path: 'r.txt', offset: null, limit: 2 }), '/work', f.deps, 'write', rfCtx())
+  expect(mixed.text).toBe('[file /work/r.txt: lines 1-2 of 5]\nl1\nl2')
+})
+
+test('portable read_file: an empty file and an offset past the end are successful results; a trailing newline gives the same N as readMeta.sourceLines', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/empty.txt', '')
+  f.files.set('/work/nl.txt', 'a\nb\nc\n')
+  f.files.set('/work/crlf.txt', 'a\r\nb\r\n')
+  const empty = await runToolDetailed(call('read_file', { path: 'empty.txt', offset: 1 }), '/work', f.deps, 'write', rfCtx())
+  expect([empty.ok, empty.text]).toEqual([true, '[file /work/empty.txt is empty (0 lines)]'])
+  const emptyAhead = await runToolDetailed(call('read_file', { path: 'empty.txt', offset: 7, limit: 1 }), '/work', f.deps, 'write', rfCtx())
+  expect([emptyAhead.ok, emptyAhead.text]).toEqual([true, '[file /work/empty.txt is empty (0 lines)]'])
+  const past = await runToolDetailed(call('read_file', { path: 'nl.txt', offset: 4 }), '/work', f.deps, 'write', rfCtx())
+  expect([past.ok, past.text, past.readMeta?.sourceLines]).toEqual([true, '[offset 4 is past end of file /work/nl.txt (3 lines)]', 3])
+  const last = await runToolDetailed(call('read_file', { path: 'nl.txt', offset: 3 }), '/work', f.deps, 'write', rfCtx())
+  expect([last.text, last.readMeta?.sourceLines]).toEqual(['[file /work/nl.txt: lines 3-3 of 3]\nc', 3])
+  const crlf = await runToolDetailed(call('read_file', { path: 'crlf.txt', offset: 1 }), '/work', f.deps, 'write', rfCtx())
+  expect([crlf.text, crlf.readMeta?.sourceLines]).toEqual(['[file /work/crlf.txt: lines 1-2 of 2]\na\nb', 2])
+})
+
+test('portable read_file: a ranged read is recorded as partial, so write_file is refused with the portable text; a full read allows it; a missing file is an error', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/r.txt', FIVE)
+  const ctx = rfCtx()
+  await runToolDetailed(call('read_file', { path: 'r.txt', offset: 1, limit: 2 }), '/work', f.deps, 'write', ctx)
+  const refused = await runToolDetailed(call('write_file', { path: 'r.txt', content: 'x' }), '/work', f.deps, 'write', ctx)
+  expect([refused.ok, refused.executed, refused.text]).toEqual([false, false, PARTIAL_PORTABLE])
+  expect(f.files.get('/work/r.txt')).toBe(FIVE)
+  await runToolDetailed(call('read_file', { path: 'r.txt' }), '/work', f.deps, 'write', ctx)
+  const allowed = await runToolDetailed(call('write_file', { path: 'r.txt', content: 'x' }), '/work', f.deps, 'write', ctx)
+  expect(allowed.ok).toBe(true)
+  const missing = await runToolDetailed(call('read_file', { path: 'nope.txt', offset: 1 }), '/work', f.deps, 'write', rfCtx())
+  expect([missing.ok, missing.text.startsWith('Error: cannot read /work/nope.txt')]).toEqual([false, true])
+})
+
+test('portable read_file: a spill path of the conversation goes to the spill reader, ranged or not, and reports toolName read_file', async () => {
+  const f = fakeDeps()
+  const spill = Array.from({ length: 10 }, (_, i) => 'row-' + (i + 1)).join('\n')
+  f.files.set('/data/outputs/c1/1.txt', spill)
+  f.files.set('/data/outputs/c1/2.txt', '')
+  const ranged = await runToolDetailed(call('read_file', { path: '/data/outputs/c1/1.txt', offset: 3, limit: 2 }), '/work', f.deps, 'write', rfCtx())
+  expect([ranged.ok, ranged.toolName, ranged.text]).toEqual([true, 'read_file', '[spill file /data/outputs/c1/1.txt: lines 3-4 of 10]\nrow-3\nrow-4'])
+  expect(ranged.readMeta).toEqual({ filePath: '/data/outputs/c1/1.txt', sourceLines: 10, isSpill: true })
+  const whole = await runToolDetailed(call('read_file', { path: '/data/outputs/c1/1.txt' }), '/work', f.deps, 'write', rfCtx())
+  expect([whole.toolName, whole.text]).toEqual(['read_file', '[spill file /data/outputs/c1/1.txt: lines 1-10 of 10]\n' + spill])
+  const past = await runToolDetailed(call('read_file', { path: '/data/outputs/c1/1.txt', offset: 11 }), '/work', f.deps, 'write', rfCtx())
+  expect([past.toolName, past.text]).toEqual(['read_file', '[offset 11 is past end of spill file /data/outputs/c1/1.txt (10 lines)]'])
+  const empty = await runToolDetailed(call('read_file', { path: '/data/outputs/c1/2.txt' }), '/work', f.deps, 'write', rfCtx())
+  expect([empty.toolName, empty.text]).toEqual(['read_file', '[spill file /data/outputs/c1/2.txt is empty (0 lines)]'])
+  const gone = await runToolDetailed(call('read_file', { path: '/data/outputs/c1/9.txt' }), '/work', f.deps, 'write', rfCtx())
+  expect([gone.ok, gone.toolName, gone.text.startsWith('Error: cannot read spill file /data/outputs/c1/9.txt')]).toEqual([false, 'read_file', true])
+  // the spill reader keeps its own cap: 600 long lines are cut with its footer
+  f.files.set('/data/outputs/c1/3.txt', Array.from({ length: 600 }, (_, i) => 'r' + i).join('\n'))
+  const capped = await runToolDetailed(call('read_file', { path: '/data/outputs/c1/3.txt' }), '/work', f.deps, 'write', rfCtx())
+  expect(capped.text).toContain('[spill file /data/outputs/c1/3.txt: lines 1-400 of 600]')
+  expect(capped.text).toContain('[spill file truncated to fit (lines 1-400 of 600); pass offset/limit to read further lines]')
+})
+
+test('portable read_file: only a path strictly inside the conversation\'s spill folder is a spill read (another conversation, a sibling folder, the folder itself and a ".." path are normal files)', async () => {
+  const f = fakeDeps()
+  f.files.set('/data/outputs/c2/1.txt', 'other\nconv')
+  f.files.set('/data/outputs/c1x/1.txt', 'sibling\nfolder')
+  f.files.set('/data/outputs/c1/1.txt', 'own\nspill')
+  f.files.set('/data/outputs/c1', 'folder as file')
+  for (const [path, expected] of [
+    ['/data/outputs/c2/1.txt', 'other\nconv'],
+    ['/data/outputs/c1x/1.txt', 'sibling\nfolder'],
+    ['/data/outputs/c1', 'folder as file'],
+    ['/data/outputs/c1/../c2/1.txt', undefined],
+  ] as const) {
+    const r = await runToolDetailed(call('read_file', { path }), '/work', f.deps, 'write', rfCtx())
+    if (expected !== undefined) expect([path, r.text]).toEqual([path, expected])
+    else expect([path, r.text.startsWith('[spill file')]).toEqual([path, false])
+  }
+  // without a conversation id the spill path is read as a normal file (a direct runTool call)
+  const noConv = await runToolDetailed(call('read_file', { path: '/data/outputs/c1/1.txt' }), '/work', f.deps, 'write', { ...rfCtx(), conversationId: undefined })
+  expect(noConv.text).toBe('own\nspill')
+})
+
+test('portable read_file: a symlink escaping the spill folder is refused by the spill reader', async () => {
+  const f = fakeDeps()
+  f.files.set('/data/outputs/c1/1.txt', 'secret')
+  const deps: Deps = { ...f.deps, realPath: async p => (p === '/data/outputs/c1/1.txt' ? '/etc/secret' : p) }
+  const r = await runToolDetailed(call('read_file', { path: '/data/outputs/c1/1.txt' }), '/work', deps, 'write', rfCtx())
+  expect([r.ok, r.executed, r.toolName]).toEqual([false, false, 'read_file'])
+  expect(r.text).toBe('Error: refusing to read symlink escaping spill outputs directory: /data/outputs/c1/1.txt')
+})
+
+test('host Read with offset/limit then Write keeps the host partial-read refusal text verbatim', async () => {
+  const f = fakeDeps()
+  f.files.set('/work/h.txt', 'one\ntwo\nthree')
+  const deps: Deps = { ...f.deps, callHostTool: async () => 'two' }
+  const ctx = rfCtx()
+  const read = await runToolDetailed(call('Read', { file_path: '/work/h.txt', offset: 2, limit: 1 }), '/work', deps, 'write', ctx)
+  expect(read.ok).toBe(true)
+  const refused = await runToolDetailed(call('Write', { file_path: '/work/h.txt', content: 'x' }), '/work', deps, 'write', ctx)
+  expect([refused.ok, refused.text]).toEqual([false, 'Error: refusing to overwrite existing file /work/h.txt after a partial or truncated Read. Read the full file without offset/limit first, or use Edit.'])
+  // execHostTool alone selects host mode too
+  const viaExec: Deps = { ...f.deps, execHostTool: async () => ({ text: 'two', ok: true }) }
+  const ctx2 = rfCtx()
+  await runToolDetailed(call('Read', { file_path: '/work/h.txt', offset: 2, limit: 1 }), '/work', viaExec, 'write', ctx2)
+  const refused2 = await runToolDetailed(call('Write', { file_path: '/work/h.txt', content: 'x' }), '/work', viaExec, 'write', ctx2)
+  expect(refused2.text).toBe('Error: refusing to overwrite existing file /work/h.txt after a partial or truncated Read. Read the full file without offset/limit first, or use Edit.')
+})

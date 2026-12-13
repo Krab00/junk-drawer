@@ -1,7 +1,7 @@
 {
   "name": "mutualist",
   "description": "Agent tool (mcp__mutualist__Agent) that runs its own agent loop on a non-Anthropic model through an OpenAI-format chat/completions endpoint. The mutualist agent can read and write files and run shell commands; prompts and file content go to the configured endpoint.",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "author": {
     "name": "Krab00"
   },
@@ -85,7 +85,7 @@
     "snapshot_ignore": {
       "type": "string",
       "title": "Snapshot ignore",
-      "description": "Comma-separated extra directory/file names or relative glob patterns to ignore during write_root snapshots (in addition to .git, node_modules, .remember; inherited by endpoints_file entries unless overridden)",
+      "description": "Comma-separated extra directory/file names or relative glob patterns to ignore during write_root snapshots (in addition to .git, node_modules, .remember; endpoints_file entries add their own list to this one)",
       "default": ""
     }
   }

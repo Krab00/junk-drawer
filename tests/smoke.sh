@@ -222,6 +222,11 @@ hits=$(mutualist_leak_hits "$mutualist")
 [ "$(awk -F': *' '$1 == "name" { print $2; exit }' "$mutualist/skills/mutualist/SKILL.md")" = mutualist ] &&
     rg -q '^description: .+' "$mutualist/skills/mutualist/SKILL.md" ||
     { echo "mutualist: skills/mutualist/SKILL.md is missing or lacks its name or description"; exit 1; }
+guard=$(awk 'f >= 2 && NF { print; exit } /^---$/ { f++ }' "$mutualist/skills/mutualist/SKILL.md")
+case $guard in
+    '**Host check:** If no mutualist Agent tool is available in this session'*'mutualist is not available on this host'*) ;;
+    *) echo "mutualist: skills/mutualist/SKILL.md does not start with the host guard"; exit 1 ;;
+esac
 
 # Every command is a skill of junkd's (/junkd:<name>); no plugin-root commands/ (it would add /junkd:init and a
 # second /junkd:orch from skills/orch/commands).

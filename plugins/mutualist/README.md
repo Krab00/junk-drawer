@@ -1,4 +1,4 @@
-# mutualist (0.6.2)
+# mutualist (0.6.3)
 
 A Claude Code mod that registers two model-callable tools: `mcp__mutualist__Agent` (eager) and `mcp__mutualist__Doctor`
 (deferred; contacts configured endpoints and permission-gates `<runner> --version` spawns). `Agent` delegates
@@ -97,22 +97,22 @@ leaves your saved marketplace options empty and triggers `"no endpoint configure
 
 Set when you enable the plugin (`/plugin` or `/config`):
 
-| Field | Type | Default | Meaning |
-|-------|------|---------|---------|
-| `base_url` | string | `""` | OpenAI-format API base of the `default` endpoint (`http://` or `https://`); POSTs to `<base_url>/chat/completions`. Required when `runner` is `builtin`; optional for `opencode` / `pi` |
-| `api_key` | string, sensitive | `""` | Sent as `Authorization: Bearer <api_key>` for `builtin` endpoints (`api_key` is unused by `opencode` and `pi` CLI runners, which use their own credentials and never receive `ep.apiKey`); empty = no header. Kept in secure storage and redacted everywhere |
-| `model` | string | `""` | Model id of the `default` endpoint (a call can override it with `model`) |
-| `runner` | string (`builtin \| opencode \| pi`) | `"builtin"` | Runner for the `default` endpoint |
-| `endpoints_file` | file | `""` | Absolute path of a JSON file with endpoints in preference order (top-level `snapshot_ignore` supported; global plugin settings below inherit into entries unless overridden per endpoint) |
-| `context_tokens` | number | `0` | Context window size in tokens (`0`/unset discovers from `/models` and `/models/<id>` prioritizing active/slot fields over `n_ctx_train` with a 3-minute retry TTL on failure, or uses `32768` fallback; `-1` disables token-based compaction). Discovery also runs on the first call of a session, beside the first request, not only when compaction is due |
-| `compact_at_pct` | number (`1..100`) | `85` | Percentage of `context_tokens` at which mutualist trims older outputs and runs `# Handoff` compaction |
-| `retention_days` | number (`>= 0`) | `30` | Days to retain `conversations/` and `outputs/` files before pruning on `session.start` (`0` disables pruning) |
-| `send_chat_template_kwargs` | boolean | `true` | Send `chat_template_kwargs.enable_thinking` on compatible endpoints (`false` omits it on normal and compaction requests; inherits into `endpoints_file`) |
-| `reasoning_off_mode` | string | `"chat_template_kwargs"` | How `reasoning: "off"` is serialized (`chat_template_kwargs \| reasoning_effort_none \| map_to_low \| omit`; inherits into `endpoints_file`) |
-| `allow_unsandboxed_runners` | boolean | `false` | Allow `opencode`/`pi` (and `Doctor`) to fall back to unsandboxed execution when session sandbox is off (adds `[UNSANDBOXED]` tag under `ask` whenever the opt-in is set, also when the sandbox works; sole gate under `allow`; emits a `warnings` entry; inherits into `endpoints_file`) |
-| `strip_think_tags` | boolean | `true` | Strip a leading `<think>...</think>` block into `reasoning_content` when separate `reasoning_content` is absent (unclosed leading `<think>` is treated as reasoning only on `finish_reason: "length"`; inherits into `endpoints_file`) |
-| `prefilled_think_tag` | boolean | `false` | For endpoints whose chat template pre-fills `<think>` without returning `reasoning_content`: move leading text up to the first `</think>` into `reasoning_content` (unless `strip_think_tags: false`; not applied to requests sent with reasoning off, where the template pre-fills nothing; inherits into `endpoints_file`) |
-| `snapshot_ignore` | string | `""` | Comma-separated extra directory/file names or relative globs to ignore in `write_root` snapshots (added to `.git`, `node_modules`, `.remember`; inherits into `endpoints_file`) |
+| Field | Type | Default | Meaning | Inherited by `endpoints_file` entries |
+|-------|------|---------|---------|---|
+| `base_url` | string | `""` | OpenAI-format API base of the `default` endpoint (`http://` or `https://`); POSTs to `<base_url>/chat/completions`. Required when `runner` is `builtin`; optional for `opencode` / `pi` | no |
+| `api_key` | string, sensitive | `""` | Sent as `Authorization: Bearer <api_key>` for `builtin` endpoints (`api_key` is unused by `opencode` and `pi` CLI runners, which use their own credentials and never receive `ep.apiKey`); empty = no header. Kept in secure storage and redacted everywhere | no |
+| `model` | string | `""` | Model id of the `default` endpoint (a call can override it with `model`) | no |
+| `runner` | string (`builtin \| opencode \| pi`) | `"builtin"` | Runner for the `default` endpoint | no (an entry without `runner` is `builtin`) |
+| `endpoints_file` | file | `""` | Absolute path of a JSON file with endpoints in preference order (top-level `snapshot_ignore` supported; the last column says which settings below inherit into entries) | n/a |
+| `context_tokens` | number | `0` | Context window size in tokens for the `default` endpoint (`0`/unset discovers from `/models` and `/models/<id>` prioritizing active/slot fields over `n_ctx_train` with a 3-minute retry TTL on failure, or uses `32768` fallback; `-1` disables token-based compaction). Discovery also runs on the first call of a session, beside the first request, not only when compaction is due | no, default endpoint only (an entry without it discovers its own window, else 32768) |
+| `compact_at_pct` | number (`1..100`) | `85` | Percentage of `context_tokens` at which mutualist trims older outputs and runs `# Handoff` compaction | yes (entry value, else this value, else 85) |
+| `retention_days` | number (`>= 0`) | `30` | Days to retain `conversations/` and `outputs/` files before pruning on `session.start` (`0` disables pruning) | n/a (one setting for all conversations) |
+| `send_chat_template_kwargs` | boolean | `true` | Send `chat_template_kwargs.enable_thinking` on compatible endpoints (`false` omits it on normal and compaction requests; inherits into `endpoints_file`) | yes |
+| `reasoning_off_mode` | string | `"chat_template_kwargs"` | How `reasoning: "off"` is serialized (`chat_template_kwargs \| reasoning_effort_none \| map_to_low \| omit`; inherits into `endpoints_file`) | yes |
+| `allow_unsandboxed_runners` | boolean | `false` | Allow `opencode`/`pi` (and `Doctor`) to fall back to unsandboxed execution when session sandbox is off (adds `[UNSANDBOXED]` tag under `ask` whenever the opt-in is set, also when the sandbox works; sole gate under `allow`; emits a `warnings` entry; inherits into `endpoints_file`) | yes |
+| `strip_think_tags` | boolean | `true` | Strip a leading `<think>...</think>` block into `reasoning_content` when separate `reasoning_content` is absent (unclosed leading `<think>` is treated as reasoning only on `finish_reason: "length"`; inherits into `endpoints_file`) | yes |
+| `prefilled_think_tag` | boolean | `false` | For endpoints whose chat template pre-fills `<think>` without returning `reasoning_content`: move leading text up to the first `</think>` into `reasoning_content` (unless `strip_think_tags: false`; not applied to requests sent with reasoning off, where the template pre-fills nothing; inherits into `endpoints_file`) | yes |
+| `snapshot_ignore` | string | `""` | Comma-separated extra directory/file names or relative globs to ignore in `write_root` snapshots (added to `.git`, `node_modules`, `.remember`; inherits into `endpoints_file`) | yes (added to the entry's own list) |
 
 Setting `mutualist.base_url` via `/config` rejects non-empty URLs lacking `http://` or `https://` immediately.
 
@@ -143,14 +143,16 @@ when `runner` is `builtin` (default). Optional entry fields:
 - `api_key`: `builtin` only (unused by `opencode` and `pi`)
 - `command`: custom binary path for `opencode` / `pi`
 - `args`: array of extra CLI flags
-- `context_tokens`: token window override (`-1` disables)
-- `compact_at_pct`: `1..100`
+- `context_tokens`: token window of this entry (`-1` disables compaction). Not inherited: an entry without it discovers its own window from its server, else 32768. Set it when the server reports no window or to disable compaction.
+- `compact_at_pct`: `1..100` (inherits the global `compact_at_pct` unless overridden)
 - `send_chat_template_kwargs`: boolean (default `true`; inherits global plugin setting unless overridden)
 - `reasoning_off_mode`: `"chat_template_kwargs" | "reasoning_effort_none" | "map_to_low" | "omit"` (default `"chat_template_kwargs"`; inherits global plugin setting unless overridden)
 - `allow_unsandboxed_runners`: boolean (default `false`; opt in globally or per endpoint to allow unsandboxed fallback with `[UNSANDBOXED]` dialog under `ask` (shown whenever the opt-in is set) or warning under `allow`; inherits global plugin setting)
 - `strip_think_tags`: boolean (default `true`; inherits global plugin setting unless overridden)
 - `prefilled_think_tag`: boolean (default `false`; move leading `...</think>` into reasoning for endpoints that pre-fill `<think>`; not applied to requests sent with reasoning off; inherits global plugin setting unless overridden)
-- `snapshot_ignore`: string or string array of extra snapshot ignore names/globs (also supported at top level of `endpoints_file`; inherits global plugin setting unless overridden)
+- `snapshot_ignore`: string or string array of extra snapshot ignore names/globs (also supported at top level of `endpoints_file`; added to the global `snapshot_ignore`, not replacing it)
+
+**Upgrading from 0.6.2:** an `endpoints_file` entry no longer takes the `context_tokens` setting. This changes three setups: a positive `context_tokens` (entries used to get that window; now each entry discovers its own, else 32768), `context_tokens: -1` (compaction used to be off for every entry; now it is on for entries), and a `context_tokens` set without a `default` endpoint (it used to reach every entry; now it has no effect). To keep the old behaviour, set `context_tokens` on each file entry that needs it.
 
 Names are unique (`default` is taken by the `/config` endpoint). The file is read on `session.start` (for the dynamic tool
 description) and at every tool call.
