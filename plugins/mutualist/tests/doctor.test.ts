@@ -303,3 +303,32 @@ test('F7 (r8 A3): probe_model: true on an unreachable endpoint says the probe wa
     { pluginId: 'mutualist@mutualist-local', pluginRoot: '/plugins/mutualist' }, { version: '0.6.0', availableTools: ['Read'], permissionSample: {} })
   expect(rg.endpoints[0]!.reachable_note).toContain('pass probe_model: true')
 })
+
+test('D2: an endpoints_file entry without context_tokens discovers its own window, never the default endpoint\'s configured one', async () => {
+  clearDiscoveredContextTokens()
+  const f = fakeDeps()
+  const FILE = '/home/u/ep-doc-win.json'
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'second', base_url: 'https://two.example.invalid/v1', model: 'm-two' },
+      { name: 'own', base_url: 'https://own.example.invalid/v1', model: 'm-own', context_tokens: 65536 },
+      { name: 'none', base_url: 'https://none.example.invalid/v1', model: 'm-none' },
+    ],
+  }))
+  const settings: Settings = { baseUrl: 'https://one.example.invalid/v1', apiKey: '', model: 'm-one', contextTokens: 32768, endpointsFile: FILE }
+  const ok = (data: unknown) => ({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data }) })
+  f.replies.push(
+    ok([{ id: 'm-one', context_length: 32768 }]),
+    ok([{ id: 'm-two', context_length: 131072 }]),
+    ok([{ id: 'm-own', context_length: 262144 }]),
+    ok([{ id: 'm-none' }]),
+    { status: 404, ok: false, headers: {}, text: 'not found' },
+  )
+  const report = await runDoctor({}, settings, f.deps, { pluginId: 'p', pluginRoot: '/p' }, { version: 'x', availableTools: [], permissionSample: {} })
+  expect(report.endpoints.map(e => e.name)).toEqual(['default', 'second', 'own', 'none'])
+  expect(report.endpoints[0]).toMatchObject({ context_tokens: 32768, context_tokens_source: 'configured' })
+  expect(report.endpoints[1]).toMatchObject({ context_tokens: 131072, context_tokens_source: 'discovered' })
+  expect(report.endpoints[2]).toMatchObject({ context_tokens: 65536, context_tokens_source: 'configured' })
+  expect(report.endpoints[3]).toMatchObject({ context_tokens: 32768, context_tokens_source: 'default' })
+  clearDiscoveredContextTokens()
+})

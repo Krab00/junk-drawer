@@ -68,7 +68,7 @@ export async function runDoctor(
         const base = ep.baseUrl.replace(/\/+$/, '')
         const headers: Record<string, string> = {}
         if (ep.apiKey) headers.authorization = 'Bearer ' + ep.apiKey
-        const explicit = ep.contextTokens ?? settings.contextTokens
+        const explicit = ep.contextTokens
         const applyDoctorContextWindow = (discovered?: number) => {
           const lowered = ep.baseUrl ? getLoweredContextTokens(ep.baseUrl, ep.model) : undefined
           if (explicit === -1) {

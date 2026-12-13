@@ -166,13 +166,13 @@ export async function saveTranscript(
 export function truncateToolOutput(
   text: string,
   max: number = MAX_TOOL_OUTPUT_CHARS,
-  spill?: { path: string; lines: number },
+  spill?: { path: string; lines: number; readTool?: 'Read' | 'read_file' },
 ): string {
   if (text.length <= max) return text
   const head = Math.floor(max / 2)
   const tail = max - head
   const spillNote = spill
-    ? `; full output saved to ${spill.path} (${spill.lines} lines); use Read with offset/limit to inspect`
+    ? `; full output saved to ${spill.path} (${spill.lines} lines); use ${spill.readTool ?? 'Read'} with offset/limit to inspect`
     : ''
   const marker = '\n[output truncated: ' + text.length + ' characters, first ' + head + ' and last ' + tail + ' kept' + spillNote + ']\n'
   return text.slice(0, head) + marker + (tail > 0 ? text.slice(text.length - tail) : '')
@@ -246,6 +246,7 @@ export async function applyStep1ContextReduction(
   opts?: { minToolChars?: number },
 ): Promise<{ removedBytes: number; modified: boolean }> {
   const minChars = opts?.minToolChars ?? 500
+  const readTool = deps.execHostTool || deps.callHostTool ? 'Read' : 'read_file'
   let removedBytes = 0
   let modified = false
 
@@ -288,7 +289,7 @@ export async function applyStep1ContextReduction(
       history.tool_output_refs ??= {}
       history.tool_output_refs[msg.tool_call_id] = ref
     }
-    const marker = `[output saved to ${ref.path} (${ref.lines} lines); use Read with offset/limit if needed]`
+    const marker = `[output saved to ${ref.path} (${ref.lines} lines); use ${readTool} with offset/limit if needed]`
     if (marker.length >= msg.content.length) return
     const updated: Message = { ...msg, content: marker }
     removedBytes += Math.max(0, messageJsonBytes(msg) - messageJsonBytes(updated))

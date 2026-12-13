@@ -17,7 +17,11 @@ const ASK_CALLER_SCHEMA = schema(
 
 // Portable fallback tool schemas when no host tool runner is injected (read_file, write_file, edit_file, shell, ask_caller).
 export const TOOL_SCHEMAS: ToolSchema[] = [
-  schema('read_file', 'Read a text file and return its content.', { path: str('File path, absolute or relative to the working directory') }, ['path']),
+  schema('read_file', 'Read a text file and return its content; pass offset and limit to read a line range.', {
+    path: str('File path, absolute or relative to the working directory'),
+    offset: num('Line number to start reading from'),
+    limit: num('Number of lines to read'),
+  }, ['path']),
   schema('write_file', 'Write a text file (created or replaced), creating missing folders.', {
     path: str('File path, absolute or relative to the working directory'),
     content: str('The whole new content'),
@@ -1812,7 +1816,9 @@ async function checkWritableTarget(
       }
       if (action === 'write' && !isCreated && !readEntry?.full) {
         return {
-          error: 'Error: refusing to overwrite existing file ' + normPath + ' after a partial or truncated Read. Read the full file without offset/limit first, or use Edit.',
+          error: deps.execHostTool || deps.callHostTool
+            ? 'Error: refusing to overwrite existing file ' + normPath + ' after a partial or truncated Read. Read the full file without offset/limit first, or use Edit.'
+            : 'Error: refusing to overwrite existing file ' + normPath + ' after a partial or truncated read_file. Read the full file with read_file (no offset/limit) first, or use edit_file.',
         }
       }
       const recordedMtime = readEntry?.mtimeMs ?? ctx.createdMtimes?.get(normPath) ?? (realTarget !== undefined ? ctx.createdMtimes?.get(realTarget) : undefined)
@@ -1861,6 +1867,7 @@ async function readSpillInPlugin(
   spillDir: string,
   resolved: Record<string, unknown>,
   deps: Deps,
+  toolName: 'Read' | 'read_file' = 'Read',
 ): Promise<ToolRunDetailedResult> {
   if (deps.realPath) {
     const [realSpillDir, realTarget] = await Promise.all([deps.realPath(spillDir), deps.realPath(filePath)])
@@ -1869,14 +1876,14 @@ async function readSpillInPlugin(
         text: 'Error: refusing to read symlink escaping spill outputs directory: ' + filePath,
         executed: false,
         ok: false,
-        toolName: 'Read',
+        toolName,
       }
     }
   }
   try {
     const raw = await deps.readFile(filePath)
     if (raw === '') {
-      return { text: `[spill file ${filePath} is empty (0 lines)]`, executed: true, ok: true, toolName: 'Read', readMeta: { filePath, isSpill: true } }
+      return { text: `[spill file ${filePath} is empty (0 lines)]`, executed: true, ok: true, toolName, readMeta: { filePath, isSpill: true } }
     }
     const lines = raw.split('\n')
     const totalLines = lines.length
@@ -1887,7 +1894,7 @@ async function readSpillInPlugin(
         text: `[offset ${startLine} is past end of spill file ${filePath} (${totalLines} lines)]`,
         executed: true,
         ok: true,
-        toolName: 'Read',
+        toolName,
         readMeta: { filePath, sourceLines: totalLines, isSpill: true },
       }
     }
@@ -1922,7 +1929,7 @@ async function readSpillInPlugin(
       text: `[spill file ${filePath}: lines ${startLine}-${endLine} of ${totalLines}]\n${slice}${footer}`,
       executed: true,
       ok: true,
-      toolName: 'Read',
+      toolName,
       readMeta: { filePath, sourceLines: totalLines, isSpill: true },
     }
   } catch (e) {
@@ -1930,7 +1937,7 @@ async function readSpillInPlugin(
       text: 'Error: cannot read spill file ' + filePath + ': ' + message(e),
       executed: true,
       ok: false,
-      toolName: 'Read',
+      toolName,
     }
   }
 }
@@ -2173,6 +2180,10 @@ async function runDetailed(
     case 'read_file': {
       if (need('path')) return { text: 'Error: read_file needs a string path', executed: false, ok: false, toolName: name }
       const path = resolvePath(cwd, s('path'))
+      const spillCheck = isConvSpillPath(path, cwd, deps, ctx?.conversationId)
+      if (spillCheck.inside) return await readSpillInPlugin(path, spillCheck.spillDir, args, deps, 'read_file')
+      // null counts as absent: OpenAI-format models often send null for an unused optional parameter.
+      const ranged = (args.offset !== undefined && args.offset !== null) || (args.limit !== undefined && args.limit !== null)
       try {
         const text = await deps.readFile(path)
         const realTarget = deps.realPath ? await deps.realPath(path) : path
@@ -2181,9 +2192,26 @@ async function runDetailed(
           try { mtimeMs = (await deps.statFile(path, { resolve: true })).mtimeMs } catch { /* ignore */ }
         }
         const sourceLines = countFileLines(text)
-        const isFull = text.length <= MAX_TOOL_OUTPUT_CHARS
+        const isFull = !ranged && text.length <= MAX_TOOL_OUTPUT_CHARS
         recordRead(path, realTarget, isFull, mtimeMs, ctx)
-        return { text, executed: true, ok: true, toolName: name, readMeta: { filePath: path, sourceLines } }
+        if (!ranged) return { text, executed: true, ok: true, toolName: name, readMeta: { filePath: path, sourceLines } }
+        const lines = splitOutputLines(text)
+        const total = lines.length
+        const startLine = typeof args.offset === 'number' && args.offset >= 1 ? Math.floor(args.offset) : 1
+        const limit = typeof args.limit === 'number' && args.limit >= 1 ? Math.floor(args.limit) : undefined
+        const readMeta = { filePath: path, sourceLines }
+        if (total === 0) return { text: `[file ${path} is empty (0 lines)]`, executed: true, ok: true, toolName: name, readMeta }
+        if (startLine > total) {
+          return { text: `[offset ${startLine} is past end of file ${path} (${total} lines)]`, executed: true, ok: true, toolName: name, readMeta }
+        }
+        const endLine = limit !== undefined ? Math.min(total, startLine - 1 + limit) : total
+        return {
+          text: `[file ${path}: lines ${startLine}-${endLine} of ${total}]\n${lines.slice(startLine - 1, endLine).join('\n')}`,
+          executed: true,
+          ok: true,
+          toolName: name,
+          readMeta,
+        }
       } catch (e) {
         return { text: 'Error: cannot read ' + path + ': ' + message(e), executed: true, ok: false, toolName: name }
       }

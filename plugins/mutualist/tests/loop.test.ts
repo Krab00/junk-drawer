@@ -3295,3 +3295,39 @@ test('r13 r4 L2: the read set is never empty through runAgent (host write mode n
   expect(toolNames(body(g, 1))).toEqual(['read_file'])
   expect(splitEntry(g, rg.mutualist_id).retry_tools).toBe('read_tools')
 })
+
+test('D2: a file entry without context_tokens gets its own discovered window, not the default endpoint\'s configured one; an entry with its own value keeps it', async () => {
+  clearDiscoveredContextTokens()
+  const FILE = '/home/u/ep-win.json'
+  const f = mk()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'second', base_url: 'https://two.example.invalid/v1', model: 'm-two' },
+      { name: 'own', base_url: 'https://own.example.invalid/v1', model: 'm-own', context_tokens: 65536 },
+    ],
+  }))
+  const seed = (id: string, endpoint: string, model: string) => f.files.set('/data/conversations/' + id + '.json', JSON.stringify({
+    endpoint, model, cwd: '/work', write_root: '/work', mode: 'write', files_read: [], files_created: [],
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'init' }, { role: 'assistant', content: 'a1' }],
+  }))
+  seed('win-second', 'second', 'm-two')
+  seed('win-own', 'own', 'm-own')
+  const seen: { baseUrl: string; model: string }[] = []
+  f.deps.discoverContextTokens = async ep => {
+    seen.push({ baseUrl: ep.baseUrl, model: ep.model })
+    setDiscoveredContextTokens(ep.baseUrl, ep.model, 131072)
+    return 131072
+  }
+  const settings = { ...CFG, contextTokens: 32768, endpointsFile: FILE }
+  f.replies.push(reply({ content: 'from second' }))
+  const rSecond = parse(await runAgent({ prompt: 'go', mutualist_id: 'win-second' }, settings, f.deps))
+  expect(rSecond.endpoint).toBe('second')
+  expect(rSecond.context_window).toEqual({ tokens: 131072, source: 'discovered' })
+  expect(seen).toEqual([{ baseUrl: 'https://two.example.invalid/v1', model: 'm-two' }])
+  f.replies.push(reply({ content: 'from own' }))
+  const rOwn = parse(await runAgent({ prompt: 'go', mutualist_id: 'win-own' }, settings, f.deps))
+  expect(rOwn.endpoint).toBe('own')
+  expect(rOwn.context_window).toEqual({ tokens: 65536, source: 'configured' })
+  expect(seen).toHaveLength(1)
+  clearDiscoveredContextTokens()
+})
