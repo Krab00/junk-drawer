@@ -1,0 +1,25 @@
+{
+  "name": "qwen4-gguf",
+  "title": "Qwen4-35B-A3B (GGUF · llama.cpp)",
+  "description": "Fallback Qwen4 recipe via llama-server with GGUF quantization and host-RAM mmap/offload for PLE embeddings, suitable for smaller GPUs (L4 22.5 GB / T4 15 GB) with --high-mem.",
+  "backend": "llamacpp",
+  "default_model": "unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M",
+  "recommended_gpus": ["L4", "G4", "T4"],
+  "default_gpu": "L4",
+  "default_high_mem": true,
+  "remote_port": 8000,
+  "api_path": "/v1",
+  "health_path": "/v1/models",
+  "min_vram_gb": 16,
+  "packages": ["huggingface-hub"],
+  "extra_args": [
+    "--jinja",
+    "--ctx-size",
+    "65536",
+    "--flash-attn",
+    "on",
+    "-ngl",
+    "99"
+  ],
+  "notes": "Uses llama-server -hf <repo:quant>. Override --model with any HF GGUF repo:quant if needed."
+}

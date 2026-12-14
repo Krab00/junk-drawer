@@ -1,0 +1,30 @@
+{
+  "name": "colab-gpu",
+  "description": "Provision Google Colab GPUs (G4 96GB, H100, A100, L4, T4), deploy OpenAI-compatible models (priority Qwen4-35B-A3B FP8/BF16/GGUF, vLLM, SGLang, llama.cpp, custom) over a private SSH tunnel via google-colab-cli, replay past deployments from history or presets, open an interactive panel (/colab-gpu pane on Claude Code, TUI + offline localhost web panel elsewhere), and auto-sync url, model, and api_key into mutualist or any OpenAI-compatible plugin.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Krab00"
+  },
+  "userConfig": {
+    "default_gpu": {
+      "type": "string",
+      "title": "Default Colab GPU",
+      "description": "Default accelerator for new deployments (G4 = 96GB RTX PRO 6000 Blackwell, ideal for Qwen4-35B-A3B FP8/BF16).",
+      "options": ["G4", "H100", "A100", "L4", "T4"],
+      "default": "G4"
+    },
+    "api_key_mode": {
+      "type": "string",
+      "title": "API key mode",
+      "description": "fixed: reuse one auto-generated sk-colab-* key across restarts; ephemeral: generate a fresh key per deployment.",
+      "options": ["fixed", "ephemeral"],
+      "default": "fixed"
+    },
+    "mutualist_endpoints_file": {
+      "type": "string",
+      "title": "Mutualist endpoints_file path",
+      "description": "Optional path to a mutualist endpoints.json file to keep live colab-* endpoints synced ahead of fallback endpoints.",
+      "default": ""
+    }
+  }
+}

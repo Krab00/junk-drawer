@@ -3,6 +3,7 @@
   "interface": { "displayName": "Junk Drawer" },
   "plugins": [
     { "name": "junk-drawer", "source": { "source": "local", "path": "./plugins/junk-drawer" }, "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" }, "category": "Developer Tools" },
-    { "name": "junkd", "source": { "source": "local", "path": "./plugins/junkd" }, "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" }, "category": "Developer Tools" }
+    { "name": "junkd", "source": { "source": "local", "path": "./plugins/junkd" }, "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" }, "category": "Developer Tools" },
+    { "name": "colab-gpu", "source": { "source": "local", "path": "./plugins/colab-gpu" }, "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" }, "category": "Developer Tools" }
   ]
 }

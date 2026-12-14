@@ -125,23 +125,27 @@ handoff_result=$(CODEX_THREAD_ID=codex-id CLAUDE_CODE_SESSION_ID=claude-id CLAUD
     JUNK_DRAWER_RUNTIME=claude "$junkd/bin/handoff-path")
 [ "$(printf '%s\n' "$handoff_result" | tail -1)" = claude-i ]
 
-# Two plugins: plugins/ holds junkd and junk-drawer (the cheatsheet); every host's marketplace lists those two and
-# nothing else, no plugin that moved into junkd (handoff, orch, tldr, ctx-limit, ctx-tokens, statusline) among them,
-# and junkd depends on no plugin: egm (/junkd:task-draft) is optional, so the root marketplace allowlists nothing.
-[ "$(ls -1 "$root/plugins" | LC_ALL=C sort | tr '\n' ' ')" = "junk-drawer junkd " ] ||
-    { echo "plugins/ holds $(ls -1 "$root/plugins" | tr '\n' ' '), expected junk-drawer junkd"; exit 1; }
+# Three plugins: plugins/ holds colab-gpu, junkd and junk-drawer (the cheatsheet); every host's marketplace lists those
+# three and nothing else, no plugin that moved into junkd (handoff, orch, tldr, ctx-limit, ctx-tokens, statusline) among
+# them, and junkd depends on no plugin: egm (/junkd:task-draft) is optional, so the root marketplace allowlists nothing.
+[ "$(ls -1 "$root/plugins" | LC_ALL=C sort | tr '\n' ' ')" = "colab-gpu junk-drawer junkd " ] ||
+    { echo "plugins/ holds $(ls -1 "$root/plugins" | tr '\n' ' '), expected colab-gpu junk-drawer junkd"; exit 1; }
 for gone in ctx-limit ctx-tokens statusline; do
     [ ! -e "$root/plugins/$gone" ] || { echo "plugins/$gone is back"; exit 1; }
 done
-[ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.claude-plugin/marketplace.json")" = "junk-drawer junkd" ] &&
-    [ "$(jq -r '[.plugins[].id] | sort | join(" ")' "$root/kimi-marketplace.json")" = "junk-drawer junkd" ] &&
-    [ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.agents/plugins/marketplace.json")" = "junk-drawer junkd" ] ||
-    { echo "a marketplace lists more or less than junk-drawer and junkd"; exit 1; }
+[ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.claude-plugin/marketplace.json")" = "colab-gpu junk-drawer junkd" ] &&
+    [ "$(jq -r '[.plugins[].id] | sort | join(" ")' "$root/kimi-marketplace.json")" = "colab-gpu junk-drawer junkd" ] &&
+    [ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.agents/plugins/marketplace.json")" = "colab-gpu junk-drawer junkd" ] ||
+    { echo "a marketplace lists more or less than colab-gpu, junk-drawer and junkd"; exit 1; }
 for gone in handoff orch tldr ctx-limit ctx-tokens statusline; do
     jq -e --arg n "$gone" '[.plugins[] | select(.name == $n)] | length == 0' "$root/.claude-plugin/marketplace.json" >/dev/null &&
         jq -e --arg n "$gone" '[.plugins[] | select(.id == $n)] | length == 0' "$root/kimi-marketplace.json" >/dev/null &&
         jq -e --arg n "$gone" '[.plugins[] | select(.name == $n)] | length == 0' "$root/.agents/plugins/marketplace.json" >/dev/null ||
         { echo "a marketplace still lists $gone"; exit 1; }
+done
+colab_manifest="$root/plugins/colab-gpu/.claude-plugin/plugin.json"
+for f in .kimi-plugin/plugin.json .codex-plugin/plugin.json; do
+    [ "$(jq -r .version "$root/plugins/colab-gpu/$f")" = "$(jq -r .version "$colab_manifest")" ] || { echo "colab-gpu: $f version differs from the Claude manifest's"; exit 1; }
 done
 junkd_manifest="$junkd/.claude-plugin/plugin.json"
 jq -e 'has("dependencies") | not' "$junkd_manifest" >/dev/null ||
@@ -583,12 +587,15 @@ for skill in "$root"/plugins/*/skills/*/; do
     cp -RL "$skill" "$installed/$(basename "$skill")"
 done
 
-# Eighteen skills: junk-drawer's one and junkd's seventeen (junkd, tldr, handoff, handon, ahandoff, orch, orch-init,
+# Nineteen skills: junk-drawer's one, colab-gpu's one, and junkd's seventeen (junkd, tldr, handoff, handon, ahandoff, orch, orch-init,
 # ctx-limit, ctx-tokens, statusline, tools, explain, dashboard, direction, task-draft, deep-research, security-audit). skills/junkd also holds the real home of the plugin-root bin/
 # and scripts/ links, as the layout invariant above asks.
-[ "$(ls -1 "$installed" | wc -l | tr -d ' ')" = 18 ] || { echo "the skills-only install holds $(ls -1 "$installed" | wc -l | tr -d ' ') skills, expected 18"; exit 1; }
+[ "$(ls -1 "$installed" | wc -l | tr -d ' ')" = 19 ] || { echo "the skills-only install holds $(ls -1 "$installed" | wc -l | tr -d ' ') skills, expected 19"; exit 1; }
 for f in SKILL.md commands/direction.md agents/openai.yaml; do
     [ -f "$installed/direction/$f" ] || { echo "the skills-only install of direction lacks $f"; exit 1; }
+done
+for f in SKILL.md bin/colab-gpu bin/colab-gpu-web scripts/install.sh recipes/qwen4-fp8.json; do
+    [ -f "$installed/colab-gpu/$f" ] || { echo "the skills-only install of colab-gpu lacks $f"; exit 1; }
 done
 
 for skill_md in "$installed"/*/SKILL.md; do
@@ -705,6 +712,7 @@ bash "$root/tests/junkd-web.sh" >/dev/null 2>&1 || { echo "tests/junkd-web.sh fa
 bash "$root/tests/ahandoff-codex.sh" || exit 1
 python3 "$root/tests/codex-factory.py" || exit 1
 bash "$root/tests/ahandoff-agy.sh" >/dev/null 2>&1 || { echo "tests/ahandoff-agy.sh failed; run it alone for the reason"; exit 1; }
+bash "$root/tests/colab-gpu.sh" >/dev/null 2>&1 || { echo "tests/colab-gpu.sh failed; run it alone for the reason"; exit 1; }
 
 # Ported behaviour is written in junk-drawer's own words: the name of the code it was ported from appears in no file
 # of the repo (tracked or new; .git, the local plans and the orchestrator's store aside). The name is spelled here by
