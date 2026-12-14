@@ -2000,7 +2000,7 @@ async function turn(
           history.next_output_seq = seq
           const spillPath = spilledOutputPath(deps.dataDir, id, seq)
           const lines = clean === '' ? 0 : clean.split('\n').length
-          await deps.writeFile(spillPath, clean)
+          await deps.writeFile(spillPath, clean, { mode: 0o600 })
           history.tool_output_refs ??= {}
           history.tool_output_refs[call.id] = { path: spillPath, lines }
           toolCtx.historyDirty = true

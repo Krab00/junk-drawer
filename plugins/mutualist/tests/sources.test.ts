@@ -733,3 +733,23 @@ test('MUT-04: readSourceEntries, sourcesTarget, resolveEndpointsFile agreement, 
   expect(writesNoop).toBe(0)
   expect(renamesOf(fMissing)).toEqual([])
 })
+
+test('SA-3: mutateSources passes explicit mode 0o600 to deps.writeFile for .tmp and .bak', async () => {
+  const f = makeWorld()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'model-a' }],
+  }))
+  const seenModes: Array<{ path: string; mode: number | undefined }> = []
+  const origWrite = f.deps.writeFile
+  f.deps.writeFile = async (p, t, opts) => {
+    seenModes.push({ path: p, mode: opts?.mode })
+    return origWrite(p, t, opts)
+  }
+
+  expect(await setSourcePriority(FILE, f.deps, 'a', 9)).toEqual({ ok: true })
+  expect(seenModes.length).toBe(2)
+  expect(seenModes[0]!.path.endsWith('.tmp')).toBe(true)
+  expect(seenModes[0]!.mode).toBe(0o600)
+  expect(seenModes[1]!.path).toBe(FILE + '.bak')
+  expect(seenModes[1]!.mode).toBe(0o600)
+})

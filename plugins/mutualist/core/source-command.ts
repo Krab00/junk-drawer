@@ -280,7 +280,7 @@ function parseCommandTokens(tokens: string[], usageMap: UsageMap): ParsedCommand
   if (tokens.length === 0) return usageError('a subcommand is needed', all)
 
   const rawSub = tokens[0]!
-  if (!(rawSub in usageMap)) return usageError('unknown subcommand', all)
+  if (!Object.prototype.hasOwnProperty.call(usageMap, rawSub)) return usageError('unknown subcommand', all)
   const sub = rawSub as Subcommand
   const usage = usageMap[sub]
 
@@ -337,10 +337,13 @@ function parseCommandTokens(tokens: string[], usageMap: UsageMap): ParsedCommand
     return { sub: 'priority', name, priority }
   }
 
-  const parsedOpts = parseOptions(tokens, 2, sub, usageMap)
-  if ('error' in parsedOpts) return parsedOpts
-  if (sub === 'edit' && parsedOpts.count === 0) return usageError('edit needs at least one option', usage)
-  return { sub, name, fields: parsedOpts.fields }
+  if (sub === 'add' || sub === 'edit') {
+    const parsedOpts = parseOptions(tokens, 2, sub, usageMap)
+    if ('error' in parsedOpts) return parsedOpts
+    if (sub === 'edit' && parsedOpts.count === 0) return usageError('edit needs at least one option', usage)
+    return { sub, name, fields: parsedOpts.fields }
+  }
+  return usageError('unknown subcommand', all)
 }
 
 async function readTargetText(path: string, deps: Deps): Promise<string | undefined> {
@@ -533,11 +536,13 @@ export async function runSourceCommandTokens(
     const clearingConfig = hasConfigEp && parsed.name === DEFAULT_ENDPOINT
     res = await setDefaultSource(target.path, env.deps, clearingConfig ? null : parsed.name, passedOpts)
     what = clearingConfig ? `the ${settingsName} endpoint is the default` : `${parsed.name} is the default`
-  } else {
+  } else if (parsed.sub === 'priority') {
     res = await setSourcePriority(target.path, env.deps, parsed.name, parsed.priority, passedOpts)
     what = parsed.priority === null
       ? `${parsed.name} has no priority`
       : `priority of ${parsed.name} is ${parsed.priority}`
+  } else {
+    return { text: usageError('unknown subcommand', allUsage(usageMap)).error, failed: true, usage: true }
   }
 
   if ('error' in res) {

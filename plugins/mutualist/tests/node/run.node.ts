@@ -3,8 +3,9 @@ import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
-import type { Deps, Settings } from '../../core/contract'
+import type { AgentInput, Deps, Settings } from '../../core/contract'
 import { runAgent } from '../../core/loop'
+import { prepareSession, runOnce } from '../../hosts/node/session'
 import { BIN_PATH, cleanEnv, filesHoldingSecret, msgReply, runCli, startStub, STUB_KEY, tempHome } from './helpers'
 
 function setupEndpoint(home: string, baseUrl: string, extraEp?: Record<string, unknown>, extraCfg?: Record<string, unknown>) {
@@ -328,4 +329,80 @@ test('CLI usage checks return exit 0 for help and exit 2 for bad argv or bad inp
     stdin: JSON.stringify({ prompt: 'p', mutualist_id: 'id-b' }),
   })
   assert.equal(mismatch.exitCode, 2)
+})
+
+test('SA-1: traversal or non-string mutualist_id in JSON input without --mutualist-id denies without touching locks or dataDir', async () => {
+  const stub = await startStub()
+  const th = tempHome()
+  try {
+    setupEndpoint(th.home, stub.baseUrl)
+    const dataDir = join(th.home, '.local', 'share', 'mutualist')
+    // From <dataDir>/conversations, "../../../../victim" -> <home>/victim.lock and "../../victim" -> <home>/.local/victim.lock
+    const localDir = join(th.home, '.local')
+    mkdirSync(localDir, { recursive: true })
+    const victimLock = join(localDir, 'victim.lock')
+    const freshLock = join(localDir, 'fresh-victim.lock')
+    writeFileSync(victimLock, 'non-pid-sentinel-keep-me\n')
+
+    // 1. CLI run without --mutualist-id (default read_only / allow_write: false) with pre-existing outside *.lock
+    const cliExisting = await runCli(['run'], {
+      home: th.home,
+      stdin: JSON.stringify({ prompt: 'hi', mutualist_id: '../../victim' }),
+    })
+    assert.equal(cliExisting.exitCode, 1, cliExisting.stderr + cliExisting.stdout)
+    assert.deepEqual(JSON.parse(cliExisting.stdout), {
+      kind: 'validation',
+      retryable: false,
+      message: 'invalid mutualist_id',
+    })
+    assert.equal(existsSync(victimLock), true, 'pre-existing outside *.lock must not be deleted')
+    assert.equal(readFileSync(victimLock, 'utf8'), 'non-pid-sentinel-keep-me\n')
+    assert.equal(existsSync(dataDir), false, 'dataDir must not be created on invalid mutualist_id')
+    assert.equal(stub.chatRequests.length, 0)
+
+    // 2. CLI run with non-existent traversal target must not create *.lock outside dataDir
+    const cliFresh = await runCli(['run'], {
+      home: th.home,
+      stdin: JSON.stringify({ prompt: 'hi', mutualist_id: '../../fresh-victim' }),
+    })
+    assert.equal(cliFresh.exitCode, 1)
+    assert.equal((JSON.parse(cliFresh.stdout) as { kind: string }).kind, 'validation')
+    assert.equal(existsSync(freshLock), false, 'outside *.lock must not be created')
+    assert.equal(existsSync(dataDir), false)
+
+    // 3. Direct runOnce with traversal, empty, and non-string mutualist_id
+    const session = await prepareSession({ env: { HOME: th.home }, selfPath: BIN_PATH })
+    if ('error' in session || 'configError' in session) {
+      throw new Error('unexpected session error')
+    }
+    assert.equal(session.policy.allowWrite, false)
+
+    const rTrav = await runOnce({ prompt: 'hi', mutualist_id: '../../victim' }, session, { cwd: th.home })
+    assert.equal(rTrav.exitCode, 1)
+    assert.deepEqual(JSON.parse(rTrav.stdout), {
+      kind: 'validation',
+      retryable: false,
+      message: 'invalid mutualist_id',
+    })
+    assert.equal(existsSync(victimLock), true)
+    assert.equal(readFileSync(victimLock, 'utf8'), 'non-pid-sentinel-keep-me\n')
+    assert.equal(existsSync(dataDir), false)
+
+    const rNonStr = await runOnce(
+      { prompt: 'hi', mutualist_id: 123 as unknown as AgentInput['mutualist_id'] },
+      session,
+      { cwd: th.home },
+    )
+    assert.equal(rNonStr.exitCode, 1)
+    assert.deepEqual(JSON.parse(rNonStr.stdout), {
+      kind: 'validation',
+      retryable: false,
+      message: 'mutualist_id must be a string',
+    })
+    assert.equal(existsSync(dataDir), false)
+    assert.equal(stub.chatRequests.length, 0)
+  } finally {
+    th.cleanup()
+    await stub.close()
+  }
 })

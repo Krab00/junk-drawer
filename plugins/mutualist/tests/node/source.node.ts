@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { byPerson, main } from '../../hosts/node/cli'
+import { makeNodeDeps } from '../../hosts/node/deps'
 import type { CliIo } from '../../hosts/node/session'
 import { runCli, STUB_KEY, tempHome } from './helpers'
 
@@ -165,6 +166,16 @@ test('D14: byPerson is false when any host agent signal is set; write subcommand
     const listRes = await runCli(['source', 'list'], { home: th.home, env: { CODEX_THREAD_ID: 't' } })
     assert.equal(listRes.exitCode, 0)
     assert.ok(listRes.stdout.includes('lab'))
+
+    // SA-2: prototype subcommands under agent env (byPerson: false) are rejected without altering priority
+    await runCli(['source', 'priority', 'lab', '5'], { home: th.home })
+    const epWithPrio = readFileSync(epPath, 'utf8')
+    for (const protoSub of ['constructor', 'toString', '__proto__']) {
+      const rProto = await runCli(['source', protoSub, 'lab'], { home: th.home, env: { CODEX_THREAD_ID: 't' } })
+      assert.equal(rProto.exitCode, 2, `${protoSub}: ${rProto.stdout}`)
+      assert.ok(rProto.stdout.includes('unknown subcommand'), rProto.stdout)
+      assert.equal(readFileSync(epPath, 'utf8'), epWithPrio)
+    }
   } finally {
     th.cleanup()
   }
@@ -264,6 +275,69 @@ test('D31 + TTY + D16: refuses pre-existing unused key file, handles TTY prompt 
         chmodSync(cfgDir, 0o700)
       }
     }
+  } finally {
+    th.cleanup()
+  }
+})
+
+test('SA-3: symlinked endpoints.json targeting outside configDir and external endpoints_file enforce 0600 on target and .bak', async () => {
+  const th = tempHome()
+  try {
+    const cfgDir = join(th.home, '.config', 'mutualist')
+    mkdirSync(cfgDir, { recursive: true, mode: 0o700 })
+    const outsideDir = join(th.root, 'outside-store')
+    mkdirSync(outsideDir, { recursive: true, mode: 0o755 })
+
+    // 1. Symlinked <configDir>/endpoints.json -> outside target
+    const realTarget = join(outsideDir, 'real-endpoints.json')
+    writeFileSync(
+      realTarget,
+      JSON.stringify({ endpoints: [{ name: 'lab', base_url: 'http://localhost:1/v1', model: 'm', api_key: STUB_KEY }] }, null, 2) + '\n',
+      { mode: 0o600 },
+    )
+    const linkPath = join(cfgDir, 'endpoints.json')
+    symlinkSync(realTarget, linkPath)
+
+    const symRes = await runCli(['source', 'priority', 'lab', '3'], { home: th.home })
+    assert.equal(symRes.exitCode, 0, symRes.stdout + symRes.stderr)
+    assert.equal(lstatSync(linkPath).isSymbolicLink(), true, 'symlink itself must remain a symlink')
+    assert.equal(statSync(realTarget).mode & 0o777, 0o600, 'symlink target must keep 0600 mode')
+    assert.equal(statSync(linkPath + '.bak').mode & 0o777, 0o600, 'symlink .bak must have 0600 mode')
+
+    // 2. External endpoints_file outside configDir (starts at 0644 + pre-existing 0644 .bak)
+    const extEp = join(outsideDir, 'ext-endpoints.json')
+    writeFileSync(
+      extEp,
+      JSON.stringify({ endpoints: [{ name: 'ext', base_url: 'http://localhost:2/v1', model: 'm2', api_key: STUB_KEY }] }, null, 2) + '\n',
+      { mode: 0o644 },
+    )
+    chmodSync(extEp, 0o644)
+    writeFileSync(extEp + '.bak', '{}', { mode: 0o644 })
+    chmodSync(extEp + '.bak', 0o644)
+
+    const extRes = await runCli(['source', 'priority', 'ext', '4'], {
+      home: th.home,
+      env: { MUTUALIST_ENDPOINTS_FILE: extEp },
+    })
+    assert.equal(extRes.exitCode, 0, extRes.stdout + extRes.stderr)
+    assert.equal(statSync(extEp).mode & 0o777, 0o600, 'external endpoints_file must have 0600 mode')
+    assert.equal(statSync(extEp + '.bak').mode & 0o777, 0o600, 'external .bak must have 0600 mode')
+
+    // 3. Direct makeNodeDeps.writeFile with explicit { mode: 0o600 } tightens a pre-existing 0644 file outside dataDir/configDir
+    const existingOutside = join(outsideDir, 'preexisting.txt')
+    writeFileSync(existingOutside, 'old', { mode: 0o644 })
+    chmodSync(existingOutside, 0o644)
+    const deps = makeNodeDeps({
+      dataDir: join(th.home, '.local', 'share', 'mutualist'),
+      configDir: cfgDir,
+      readDenyRoots: [],
+      sessionCwd: th.home,
+      policy: { allowWrite: false, allowShell: false, allowRunners: false, configPath: join(cfgDir, 'config.json') },
+      newId: () => 'id1',
+      signal: new AbortController().signal,
+    })
+    await deps.writeFile(existingOutside, 'secret', { mode: 0o600 })
+    assert.equal(statSync(existingOutside).mode & 0o777, 0o600, 'overwriting existing file with private mode must chmod to 0600')
   } finally {
     th.cleanup()
   }

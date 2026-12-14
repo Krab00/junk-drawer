@@ -289,7 +289,7 @@ async function handleSourceKey(subArgs: string[], io: CliIo): Promise<number> {
   const tmpKeyPath = `${targetKeyPath}.${randomUUID()}.tmp`
 
   try {
-    await deps.writeFile(tmpKeyPath, key + '\n')
+    await deps.writeFile(tmpKeyPath, key + '\n', { mode: 0o600 })
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     process.stderr.write(redact(`mutualist: cannot write key file: ${msg}\n`, [key]))

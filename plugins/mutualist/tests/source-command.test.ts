@@ -891,3 +891,31 @@ test('MUT-06 (D15 / D30): hostText commandName/reloadHint, runSourceCommandToken
   expect(rHookUndef.failed).toBe(false)
   expect(rHookUndef.text).toContain('Warning: saved conversations could not be counted;')
 })
+
+test('SA-2: prototype property subcommands are rejected with byPerson: false and leave endpoints.json and priority untouched', async () => {
+  const seed = JSON.stringify({
+    endpoints: [{ name: 'fast', base_url: 'https://api.example.invalid/v1', model: 'm1', priority: 7 }],
+  }, null, 2) + '\n'
+
+  for (const protoSub of ['constructor', 'toString', '__proto__', 'valueOf', 'hasOwnProperty']) {
+    for (const byPerson of [false, true]) {
+      const { f, env, calls } = makeEnv({ byPerson, hostText: CC_HOST_TEXT })
+      f.files.set(SHARED_FILE, seed)
+
+      const res = await runSourceCommand(`${protoSub} fast`, env)
+      expect(res.failed).toBe(true)
+      expect(res.text).toContain('unknown subcommand')
+      expect(f.files.get(SHARED_FILE)).toBe(seed)
+      expect(JSON.parse(f.files.get(SHARED_FILE)!).endpoints[0].priority).toBe(7)
+      expect(f.files.has(SHARED_FILE + '.bak')).toBe(false)
+      expect(calls).toEqual([])
+
+      const tokRes = await runSourceCommandTokens([protoSub, 'fast'], env)
+      expect(tokRes.failed).toBe(true)
+      expect(tokRes.usage).toBe(true)
+      expect(tokRes.text).toContain('unknown subcommand')
+      expect(f.files.get(SHARED_FILE)).toBe(seed)
+      expect(calls).toEqual([])
+    }
+  }
+})

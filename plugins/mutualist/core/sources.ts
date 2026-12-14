@@ -240,7 +240,7 @@ async function mutateSources(
   const outText = JSON.stringify(docCopy, null, 2) + '\n'
   const tmpPath = `${filePath}.${deps.newId()}.tmp`
   try {
-    await deps.writeFile(tmpPath, outText)
+    await deps.writeFile(tmpPath, outText, { mode: 0o600 })
   } catch {
     return { error: `${tmpPath} could not be written; not changed` }
   }
@@ -270,7 +270,7 @@ async function mutateSources(
       }
     }
     try {
-      await deps.writeFile(bakPath, read.text)
+      await deps.writeFile(bakPath, read.text, { mode: 0o600 })
     } catch {
       await cleanupTemp(deps, tmpPath)
       return { error: `${bakPath} could not be written; not changed` }

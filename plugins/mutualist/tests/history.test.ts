@@ -777,3 +777,31 @@ test('MUT-04 (AC6): countPinnedConversations enforces the 2000 conversation file
   expect(await countPinnedConversations(fExact.deps, 'fast')).toBe(3)
   expect(readsExact).toBe(2000)
 })
+
+test('SA-3: saveHistory, saveTranscript, and spilled tool outputs pass explicit mode 0o600 to deps.writeFile', async () => {
+  const f = fakeDeps()
+  const modes: Array<{ path: string; mode: number | undefined }> = []
+  const origWrite = f.deps.writeFile
+  f.deps.writeFile = async (p, t, opts) => {
+    modes.push({ path: p, mode: opts?.mode })
+    return origWrite(p, t, opts)
+  }
+
+  await saveHistory(f.deps, 'm1', H, [])
+  await saveTranscript(f.deps, 'm1', { id: 'm1', endpoint: 'default', model: 'test-model', cwd: '/work', messages: H.messages }, [])
+  const histWithBigTool: History = {
+    ...H,
+    messages: [
+      { role: 'user', content: 'turn 1' },
+      { role: 'tool', tool_call_id: 'tc1', content: 'x'.repeat(800) },
+      { role: 'user', content: 'turn 2' },
+    ],
+  }
+  await applyStep1ContextReduction(f.deps, 'm1', histWithBigTool, [])
+
+  expect(modes).toEqual([
+    { path: '/data/conversations/m1.json', mode: 0o600 },
+    { path: '/data/conversations/m1.transcript.json', mode: 0o600 },
+    { path: '/data/outputs/m1/1.txt', mode: 0o600 },
+  ])
+})

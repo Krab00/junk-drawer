@@ -159,7 +159,17 @@ export async function runOnce(
   io: Pick<CliIo, 'cwd'>,
 ): Promise<CliResult> {
   const rawId = (input as { mutualist_id?: unknown }).mutualist_id
-  const validId = typeof rawId === 'string' && ID_PATTERN.test(rawId) ? rawId : undefined
+  if (rawId !== undefined && (typeof rawId !== 'string' || !ID_PATTERN.test(rawId))) {
+    return {
+      stdout: JSON.stringify({
+        kind: 'validation',
+        retryable: false,
+        message: typeof rawId !== 'string' ? 'mutualist_id must be a string' : 'invalid mutualist_id',
+      }) + '\n',
+      exitCode: 1,
+    }
+  }
+  const validId = typeof rawId === 'string' ? rawId : undefined
 
   if ('configError' in session) {
     return {

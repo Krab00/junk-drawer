@@ -185,7 +185,7 @@ export interface Deps {
   fetchStream?: (url: string, init: FetchInit) => FetchStreamResult
   sleep(ms: number): Promise<void>
   readFile(path: string): Promise<string> // absolute path; rejects when missing or unreadable
-  writeFile(path: string, text: string): Promise<void> // absolute path; creates missing parent folders
+  writeFile(path: string, text: string, opts?: { mode?: number }): Promise<void> // absolute path; creates missing parent folders
   fileExists?: (path: string) => Promise<boolean>
   endpointsFileExists?: (path: string) => Promise<boolean> // whether the shared endpoints file exists; a refusal is false
   statFile?: (path: string, opts?: { resolve?: boolean }) => Promise<FsStat>

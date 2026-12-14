@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import type { Stats } from 'node:fs'
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Deps, ExecResult, FetchInit, FetchStreamResult, FsDirEntry, FsStat, HttpResponse } from '../../core/contract'
 import { discoverContextTokens } from '../../core/endpoints'
@@ -274,11 +274,13 @@ export function makeNodeDeps(opts: {
       })
     },
     readFile: p => readFile(p, 'utf8'),
-    async writeFile(p: string, text: string) {
+    async writeFile(p: string, text: string, writeOpts?: { mode?: number }) {
       const isHostOwned = isWithinRoot(p, opts.dataDir) || (opts.configDir !== undefined && isWithinRoot(p, opts.configDir))
-      if (isHostOwned) {
+      const mode = isHostOwned ? 0o600 : writeOpts?.mode
+      if (mode !== undefined) {
         await mkdir(dirname(p), { recursive: true, mode: 0o700 })
-        await writeFile(p, text, { encoding: 'utf8', mode: 0o600 })
+        await writeFile(p, text, { encoding: 'utf8', mode })
+        await chmod(p, mode)
       } else {
         await mkdir(dirname(p), { recursive: true })
         await writeFile(p, text, 'utf8')

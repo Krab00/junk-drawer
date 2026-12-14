@@ -132,7 +132,7 @@ export async function saveHistory(
   const safeMeta = opts?.alreadyRedacted ? redactHistoryMetadata(history, secrets) : history
   const raw = JSON.stringify(safeMeta)
   const text = opts?.alreadyRedacted ? raw : redact(raw, secrets)
-  await deps.writeFile(historyPath(deps.dataDir, id), text)
+  await deps.writeFile(historyPath(deps.dataDir, id), text, { mode: 0o600 })
 }
 
 export async function loadTranscript(deps: Deps, id: string, fallbackMessages: Message[]): Promise<Message[]> {
@@ -158,7 +158,7 @@ export async function saveTranscript(
   const safeMeta = opts?.alreadyRedacted ? redactTranscriptMetadata(transcript, secrets) : transcript
   const raw = JSON.stringify(safeMeta)
   const text = opts?.alreadyRedacted ? raw : redact(raw, secrets)
-  await deps.writeFile(transcriptPath(deps.dataDir, id), text)
+  await deps.writeFile(transcriptPath(deps.dataDir, id), text, { mode: 0o600 })
 }
 
 // Text longer than max is cut to head + marker + tail (first max/2 + marker + last max/2).
@@ -284,7 +284,7 @@ export async function applyStep1ContextReduction(
       history.next_output_seq = seq
       const path = spilledOutputPath(deps.dataDir, id, seq)
       const lines = clean === '' ? 0 : clean.split('\n').length
-      await deps.writeFile(path, clean)
+      await deps.writeFile(path, clean, { mode: 0o600 })
       ref = { path, lines }
       history.tool_output_refs ??= {}
       history.tool_output_refs[msg.tool_call_id] = ref
