@@ -346,6 +346,9 @@ done <<'EOF'
 ## 3. One pass per spec file|- UNVERIFIABLE is for prose with no checkable claim, never for "did not look".
 ## 3. One pass per spec file|A claim the agent could not find evidence for after searching is `MISSING`.
 ## 3. One pass per spec file|- Evidence is one or more of: `path:line` at `<head>`, a test name (`path::test name`), a task id. `MET`, `PARTIAL` and `CONTRADICTED` rows carry at least one; `MISSING` rows name where the agent looked.
+## 3. One pass per spec file|Never assign `MET` if any clause of the requirement is uncovered, unexercised, or backed only by a mock/stub without a real code path — those are `PARTIAL`.
+### Completeness check|After each spec pass returns, check the spec file against the returned table to verify whether any requirement in the spec was omitted or multiple multi-part requirements were merged into a single row.
+### Completeness check|Only when gaps or merges are detected, spawn one fresh read-only agent (the same class/model as the first pass) scoped strictly to the omitted or merged items, and merge its rows back into the spec's table in file order before §4.
 ## 3. One pass per spec file|- The agent reads and runs read-only commands only (`git log`, `git show`, `git grep`, file reads). It edits nothing, creates nothing and runs no test that writes.
 ## 3. One pass per spec file|| # | Requirement | Verdict | Evidence | Reasoning |
 ## 4. One pass for undocumented work|Brief it with `git diff --stat <since>..<head>`, the done tasks, and the merged requirement rows (their evidence column above all).
@@ -354,8 +357,8 @@ done <<'EOF'
 ## 5. The report|A report of the same name already exists → add `-2`, `-3`… before `.md`; never overwrite a report.
 ## 5. The report|Nothing is written anywhere else.
 ## 5. The report|- `<total>` counts every requirement row except `UNVERIFIABLE`: a sentence with no checkable claim is neither met nor missed.
-## 5. The report|- Every `MISSING`, `CONTRADICTED` and undocumented row is one decision, one checkbox, with the two options "change code" and "update spec".
-## 5. The report|`PARTIAL` and `UNVERIFIABLE` rows are no decision; the scorecard shows them.
+## 5. The report|- Every `PARTIAL`, `MISSING`, `CONTRADICTED` and undocumented row is one decision, one checkbox, with the two options "change code" and "update spec".
+## 5. The report|Only `UNVERIFIABLE` rows are excluded from decisions; the scorecard shows them.
 ## 5. The report|The last line of the reply is `DIRECTION: <met>/<total> MET — <n> decisions in <path>`, with the counts of the "All" row and the report's path.
 ## 5. The report|| Spec | MET | PARTIAL | MISSING | CONTRADICTED | UNVERIFIABLE | MET % |
 ## 6. Decisions: nothing happens without the user|Inside an orch run, do not ask: leave every decision open and let the run's summary quote the `DIRECTION:` line.
@@ -376,6 +379,17 @@ EOF
 for verdict in MET PARTIAL MISSING CONTRADICTED UNVERIFIABLE; do
     in_section "$direction_md" '## 3. One pass per spec file' "  - \`$verdict\`: " || { echo "junkd: direction.md section 3 does not define $verdict"; exit 1; }
 done
+# FREE-1 AC2/AC3: top-level headings ## 1.-## 6. preserved, ### Completeness check sits inside ## 3., and old PARTIAL exclusion is gone
+dir_h3=$(rg -n -m1 '^## 3\. One pass per spec file$' "$direction_md" | cut -d: -f1)
+dir_cc=$(rg -n -m1 '^### Completeness check$' "$direction_md" | cut -d: -f1)
+dir_h4=$(rg -n -m1 '^## 4\. One pass for undocumented work$' "$direction_md" | cut -d: -f1)
+dir_h5=$(rg -n -m1 '^## 5\. The report$' "$direction_md" | cut -d: -f1)
+dir_h6=$(rg -n -m1 '^## 6\. Decisions: nothing happens without the user$' "$direction_md" | cut -d: -f1)
+[ -n "$dir_h3" ] && [ -n "$dir_cc" ] && [ -n "$dir_h4" ] && [ -n "$dir_h5" ] && [ -n "$dir_h6" ] &&
+    [ "$dir_h3" -lt "$dir_cc" ] && [ "$dir_cc" -lt "$dir_h4" ] && [ "$dir_h4" -lt "$dir_h5" ] && [ "$dir_h5" -lt "$dir_h6" ] ||
+    { echo "junkd: direction.md headings 3..6 or ### Completeness check out of order"; exit 1; }
+! rg -qF '`PARTIAL` and `UNVERIFIABLE` rows are no decision' "$direction_md" ||
+    { echo "junkd: direction.md still excludes PARTIAL from decisions"; exit 1; }
 rg -qF 'The only file it writes is the report under `.orch/direction/`; a task file is written only after the user confirms a "change code" decision (§6).' "$direction_md" ||
     { echo "junkd: direction.md lacks the read-only rule"; exit 1; }
 rg -qF -e '- Claude Code: `${CLAUDE_PLUGIN_ROOT}/bin/orch-state` as the spec spells it. Each pass is a fresh `Explore` agent with `model: sonnet`, never `junkd:implementer` or another junkd role.' "$direction/SKILL.md" ||
@@ -417,6 +431,10 @@ for readme in "$root/README.md" "$junkd/README.md"; do
 done
 in_section "$junkd/README.md" '## direction' 'line of the reply is `DIRECTION: <met>/<total> MET — <n> decisions in <path>`.' ||
     { echo "junkd: README's direction section lacks the DIRECTION: line"; exit 1; }
+in_section "$junkd/README.md" '## direction' 'Decisions list with one checkbox per `PARTIAL`, `MISSING`, `CONTRADICTED` or undocumented row: change code or update spec (only `UNVERIFIABLE` is excluded).' ||
+    { echo "junkd: README's direction section does not include PARTIAL in Decisions"; exit 1; }
+rg -qF 'one checkbox per `PARTIAL`, `MISSING`, `CONTRADICTED` or undocumented row' "$junkd/docs/orch-guide.md" ||
+    { echo "junkd: docs/orch-guide.md does not include PARTIAL in Decisions"; exit 1; }
 rg -qF '### The direction check: the sum of the tasks against the specs' "$junkd/docs/orch-guide.md" || { echo "junkd: docs/orch-guide.md lacks the direction check"; exit 1; }
 rg -qF 'all nineteen skills' "$root/README.md" || { echo "README.md does not count nineteen skills"; exit 1; }
 

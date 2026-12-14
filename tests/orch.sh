@@ -655,14 +655,14 @@ lacks "orch-guide.md" "$guide" 'security-review'
 # ---------------------------------------------------------------- test quality is the coordinator's own step (T31)
 # There is no test reviewer agent: the verify-coordinator audits the shipped tests itself, and test-planner is spawned
 # only on a critical task or on request. Whole-sentence needles, so a deleted mutant count or a spawn line put back fails.
-needs "verify-coordinator step 3" "$(flat "$(section "$vc_md" '^3[.] [*][*]Test gate' '^4[.] [*][*]Verdict rules')")" \
+needs "verify-coordinator step 4" "$(flat "$(section "$vc_md" '^4[.] [*][*]Test gate' '^5[.] [*][*]Verdict rules')")" \
     '**Test quality (when the change added/touched tests):** you audit the shipped tests yourself, as the independent reader of the change.' \
     "- Real assertions: the tests assert observable behaviour and exact values, not tautologies, \"it didn't throw\", or snapshots that lock in nothing; mocks stand in for true externals, never for the logic under test." \
     '- Modified behaviour re-pinned: for changed logic the existing tests assert the NEW behaviour, not deleted, `.skip`-ped, loosened, or still asserting the old behaviour;' \
     "- Apply ≥ 5 own mutants of your choosing, taken from the diff's branches (guard, validation, fallback, boundary, error mapping): flip the condition, remove the branch, shift the bound, run the targeted suite, and require a RED kill; revert each and confirm a clean \`git status\`." \
     '- GAPS: every gap (a surviving mutant, a branch with no test, a test that proves nothing, a modification that was not re-pinned) is its own `FAIL` row `test quality: <gap>`' \
     'none → one `PASS` row `test quality: OK`.'
-needs "verify-coordinator step 0" "$(flat "$(section "$vc_md" '^0[.] [*][*]Plan the matrix' '^1[.] [*][*]Build the verify env')")" \
+needs "verify-coordinator step 3" "$(flat "$(section "$vc_md" '^3[.] [*][*]Plan the matrix' '^4[.] [*][*]Test gate')")" \
     '**Spawn `test-planner` only when the task file says `critical: true`, or when the orchestrator asked for one**'
 needs "orch.md §4" "$s4" \
     'The coordinator spawns `test-planner` only for a task with `critical: true`, or when you ask for one in its brief; every other task gets a matrix the coordinator derives itself. There is no separate test reviewer.'
@@ -2084,5 +2084,213 @@ needs "ui-reviewer.md (SEC-02 F7)" "$ui_md" \
 # F9: --source auto decisions scoped to originating task only
 needs "orch.md §1b (SEC-02 F9)" "$s1b" \
     'Auto-answered decisions (`--source auto`) are scoped to the originating task only (`.orch/taskdraft/<id>/decisions.md`) and are never persisted into or matched from repo-wide `.orch/decisions.md` across other tasks'
+
+# ---------------------------------------------------------------- FREE-1: blind verify-coordinator, free-mode gaps, orch-state lock
+# AC4: verify-coordinator splits into Phase A (blind acceptance) before Phase B (diff matrix & test audit) and never reads/appends implementer report or ## Plan
+vc_pa=$(rg -n -m1 '^### Phase A — Blind acceptance' "$vc_md" | cut -d: -f1)
+vc_pb=$(rg -n -m1 '^### Phase B — White-box diff matrix & test audit' "$vc_md" | cut -d: -f1)
+vc_env=$(rg -n -m1 '^1\. \*\*Build the verify env\*\*' "$vc_md" | cut -d: -f1)
+vc_acc=$(rg -n -m1 '^2\. \*\*Blind black-box acceptance by modality\*\*' "$vc_md" | cut -d: -f1)
+vc_mat=$(rg -n -m1 '^3\. \*\*Plan the matrix from the DIFF\.\*\*' "$vc_md" | cut -d: -f1)
+[ -n "$vc_pa" ] && [ -n "$vc_pb" ] && [ -n "$vc_env" ] && [ -n "$vc_acc" ] && [ -n "$vc_mat" ] &&
+    [ "$vc_pa" -lt "$vc_env" ] && [ "$vc_env" -lt "$vc_acc" ] && [ "$vc_acc" -lt "$vc_pb" ] && [ "$vc_pb" -lt "$vc_mat" ] ||
+    fail "verify-coordinator.md: Phase A (env + blind acceptance) must precede Phase B (diff matrix)"
+needs "verify-coordinator.md (FREE-1 AC4)" "$vc_sec2" \
+    "**Blindness rule:** never receive or read the implementer's 5-section report, a \`free\` run's \`## Plan\`, or \`git log\` commit messages before recording your verdict." \
+    'Do **not** run `git diff`, read branch source files, or read `git log` commit messages during Phase A.' \
+    'Judge the running verify environment solely against the frozen `## Acceptance criteria` (and `## Description` / visual spec references — never `## Plan` in a `free` run) and the black-box standing checks below.' \
+    'Record all Phase A acceptance verdicts before proceeding to Phase B.' \
+    "Only after Phase A black-box acceptance verdicts are recorded may you inspect \`git diff <base>...<branch>\` and branch source/test files (still never the implementer's 5-section report, a \`free\` run's \`## Plan\`, or \`git log\` commit messages)." \
+    "Do **not** append the implementer's 5-section report — you never receive it; the orchestrator / \`orch-ops\` archives implementer reports separately after verification."
+lacks "verify-coordinator.md (FREE-1 AC4)" "$vc_sec2" \
+    "Append the implementer's 5-section report to the same file if the orchestrator passed it."
+needs "orch.md §4 (FREE-1 AC4)" "$s4_sec2" \
+    "Never pass the implementer's 5-section report (or a \`free\` run's \`## Plan\`) to \`verify-coordinator\`"
+
+# AC5(a,b,c,d): free-mode security FAIL, report filename alignment, ui-reviewer free-run paths, handoff active check
+needs "orch.md Security gate (FREE-1 AC5a)" "$sgate" \
+    'rewrite its `## Run state` with `stage: fix` and `security: <run dir> <finding ids>` before spawning the security fix round' \
+    '(for a `free` run, `orch-state --run set <id> blocked` with the reason `security`)'
+needs "orch.md Free mode (FREE-1 AC5b)" "$sfree" \
+    "Save each agent's returned report as \`.orch/runs/<id>.evidence/<id>-<agent>[-r<n>].md\` (matching the role files) and list it under \`reports\`." \
+    'handed the plan file `.orch/runs/<id>.md` as the task file and `.orch/runs/<id>.evidence/` as the evidence dir'
+lacks "orch.md Free mode (FREE-1 AC5b)" "$sfree" '<stage>-r<n>.md'
+needs "verify-coordinator.md (FREE-1 AC5c)" "$vc_sec2" \
+    'the **task file path** (`<tasks_dir>/<id>.md`, or `.orch/runs/<id>.md` for a `free` run), the **evidence dir** (`<tasks_dir>/<id>.evidence/`, or `.orch/runs/<id>.evidence/` for a `free` run)'
+needs "ui-reviewer.md (FREE-1 AC5c)" "$ui_md" \
+    'The **task file path** (`<tasks_dir>/<id>.md`; for a `free` run it is `.orch/runs/<id>.md`) and the **evidence dir** (`<tasks_dir>/<id>.evidence/`; for a `free` run it is `.orch/runs/<id>.evidence/`).' \
+    'Read the handed task file path (`<tasks_dir>/<id>.md`, or `.orch/runs/<id>.md` for a `free` run)' \
+    '**For a `free` run, never read `## Plan`** — verify solely against the frozen `## Acceptance criteria` and visual spec.' \
+    'Save one screenshot per criterion under the handed evidence dir (`<tasks_dir>/<id>.evidence/`, or `.orch/runs/<id>.evidence/` for a `free` run)'
+needs "handoff SKILL.md (FREE-1 AC5d)" "$(cat "$plugin/skills/handoff/SKILL.md")" \
+    'Before writing the handoff, actively check for live `free` runs via `orch-state --run list` (or by inspecting `.orch/runs/`) so no active `free` run is missed.'
+
+# AC6: orch.md lock documentation + orch-state lock/unlock functional tests + --run reset-stale --blocked + .gitignore symlink guard
+needs "orch.md §0 (FREE-1 AC6)" "$s0" \
+    'lock <owner> | unlock [owner]' \
+    'acquire the repo-wide run lock with `${CLAUDE_PLUGIN_ROOT}/bin/orch-state lock <session-id>`' \
+    'If the lock is refused because another run holds it, STOP cleanly without modifying any task or run state and report the current holder.' \
+    'While `.orch/.lock` is held, `orch-state reset-stale` (and `--run reset-stale`) refuses to run so a second session cannot reset live work.' \
+    'Release the lock at End (including on early stop or error) with `${CLAUDE_PLUGIN_ROOT}/bin/orch-state unlock <session-id>`.'
+needs "orch.md §6 (FREE-1 AC6)" "$s6" \
+    'releases the run lock with `orch-state unlock <session-id>`.' \
+    'stop early, release the run lock (`orch-state unlock <session-id>`)'
+needs "orch.md Free mode (FREE-1 AC6)" "$sfree" \
+    'Acquire the run lock with `orch-state lock <session-id>` before spawning (if refused → stop cleanly without modifying the plan file)' \
+    'release the run lock with `orch-state unlock <session-id>`'
+help_out=$("$bin/orch-state" --help)
+rg -qF 'orch-state lock <owner>' <<<"$help_out" || fail "orch-state --help: missing lock <owner>"
+rg -qF 'orch-state unlock [owner]' <<<"$help_out" || fail "orch-state --help: missing unlock [owner]"
+
+# Functional tests for lock/unlock, lock-respecting reset-stale / --run reset-stale, --run reset-stale --blocked, and .gitignore symlink guard
+lock_repo="$tmp/lock-repo"
+mkdir -p "$lock_repo/.orch/tasks"
+lock_repo=$(cd -P "$lock_repo" && pwd)
+git -C "$lock_repo" init -q
+printf -- '---\nbackend: adhoc\ntasks_dir: .orch/tasks\n---\n' > "$lock_repo/.orch/config.md"
+(
+    cd "$lock_repo"
+    "$bin/orch-state" new L-1 "Task 1" >/dev/null
+    "$bin/orch-state" set L-1 in_progress >/dev/null
+    "$bin/orch-state" new L-2 "Task 2" >/dev/null
+    "$bin/orch-state" set L-2 blocked >/dev/null
+    "$bin/orch-state" --run new FREE-10 "Run 10" >/dev/null
+    "$bin/orch-state" --run set FREE-10 in_progress >/dev/null
+    "$bin/orch-state" --run new FREE-11 "Run 11" >/dev/null
+    "$bin/orch-state" --run set FREE-11 blocked >/dev/null
+
+    # Bad owner inputs are refused without creating .orch/.lock
+    if "$bin/orch-state" lock 2>/dev/null; then fail "lock: missing owner accepted"; fi
+    if "$bin/orch-state" lock a b 2>/dev/null; then fail "lock: extra arg accepted"; fi
+    for bad_owner in '' '   ' 'a/b' 'a\b' $'a\nb' $'a\rb' $'a\tb' $'a\001b' $'a\177b'; do
+        if "$bin/orch-state" lock "$bad_owner" 2>/dev/null; then fail "lock: bad owner accepted"; fi
+    done
+    [ ! -e .orch/.lock ] || fail "lock: bad owner created .orch/.lock"
+
+    # Acquire lock + idempotent re-lock (default and --run)
+    out=$("$bin/orch-state" lock sess-1) || fail "lock sess-1 failed: $out"
+    [ "$out" = "locked (sess-1)" ] || fail "lock sess-1 output: $out"
+    [ -d .orch/.lock ] && [ "$(cat .orch/.lock/owner)" = "sess-1" ] || fail "lock sess-1: owner file wrong"
+    out=$("$bin/orch-state" lock sess-1) || fail "idempotent lock sess-1 failed: $out"
+    [ "$out" = "locked (sess-1)" ] || fail "idempotent lock output: $out"
+    out=$("$bin/orch-state" --run lock sess-1) || fail "idempotent --run lock sess-1 failed: $out"
+    [ "$out" = "locked (sess-1)" ] || fail "idempotent --run lock output: $out"
+
+    # Second owner refused (both default and --run), original owner preserved
+    err=$("$bin/orch-state" lock sess-2 2>&1 && echo ACCEPTED || true)
+    rg -q "lock held by 'sess-1'" <<<"$err" || fail "lock sess-2 not refused with holder: $err"
+    err=$("$bin/orch-state" --run lock sess-2 2>&1 && echo ACCEPTED || true)
+    rg -q "lock held by 'sess-1'" <<<"$err" || fail "--run lock sess-2 not refused with holder: $err"
+    [ "$(cat .orch/.lock/owner)" = "sess-1" ] || fail "refused lock overwrote owner"
+
+    # reset-stale and --run reset-stale (with and without --blocked) refuse while locked and touch no files
+    for rs in "reset-stale" "reset-stale --blocked" "--run reset-stale" "--run reset-stale --blocked"; do
+        rc=0; err=$("$bin/orch-state" $rs 2>&1) || rc=$?
+        [ "$rc" -ne 0 ] || fail "$rs succeeded while locked: $err"
+        rg -q "reset-stale refused.*sess-1" <<<"$err" || fail "$rs wrong stderr while locked: $err"
+    done
+    rg -q '^status: in_progress$' .orch/tasks/L-1.md || fail "locked reset-stale modified L-1"
+    rg -q '^status: blocked$' .orch/tasks/L-2.md || fail "locked reset-stale modified L-2"
+    rg -q '^status: in_progress$' .orch/runs/FREE-10.md || fail "locked --run reset-stale modified FREE-10"
+    rg -q '^status: blocked$' .orch/runs/FREE-11.md || fail "locked --run reset-stale modified FREE-11"
+
+    # unlock with mismatched or invalid owner refuses and preserves lock
+    err=$("$bin/orch-state" unlock sess-2 2>&1 && echo ACCEPTED || true)
+    rg -q "lock held by 'sess-1', not 'sess-2'" <<<"$err" || fail "unlock mismatch wrong stderr: $err"
+    err=$("$bin/orch-state" --run unlock sess-2 2>&1 && echo ACCEPTED || true)
+    rg -q "lock held by 'sess-1', not 'sess-2'" <<<"$err" || fail "--run unlock mismatch wrong stderr: $err"
+    if "$bin/orch-state" unlock 'a/b' 2>/dev/null; then fail "unlock bad owner accepted"; fi
+    if "$bin/orch-state" unlock a b 2>/dev/null; then fail "unlock extra arg accepted"; fi
+    [ -d .orch/.lock ] && [ "$(cat .orch/.lock/owner)" = "sess-1" ] || fail "refused unlock dropped lock"
+
+    # unlock with matching owner succeeds; idempotent when absent
+    out=$("$bin/orch-state" unlock sess-1) || fail "unlock sess-1 failed: $out"
+    [ "$out" = "unlocked" ] && [ ! -e .orch/.lock ] || fail "unlock sess-1 did not remove .orch/.lock"
+    [ "$("$bin/orch-state" unlock sess-1)" = "unlocked" ] || fail "idempotent unlock with owner failed"
+    [ "$("$bin/orch-state" unlock)" = "unlocked" ] || fail "idempotent unlock without owner failed"
+
+    # --run lock + unlock without owner
+    "$bin/orch-state" --run lock sess-2 >/dev/null
+    [ "$(cat .orch/.lock/owner)" = "sess-2" ] || fail "--run lock did not record sess-2"
+    "$bin/orch-state" --run unlock >/dev/null
+    [ ! -e .orch/.lock ] || fail "--run unlock without owner left lock"
+
+    # Orphan lock dir (no owner file): lock and owner-scoped unlock refuse naming unknown; bare unlock clears
+    mkdir .orch/.lock
+    err=$("$bin/orch-state" lock sess-1 2>&1 && echo ACCEPTED || true)
+    rg -q "lock held by 'unknown'" <<<"$err" || fail "orphan lock: lock wrong stderr: $err"
+    err=$("$bin/orch-state" unlock sess-1 2>&1 && echo ACCEPTED || true)
+    rg -q "lock held by 'unknown', not 'sess-1'" <<<"$err" || fail "orphan lock: unlock mismatch wrong stderr: $err"
+    "$bin/orch-state" unlock >/dev/null && [ ! -e .orch/.lock ] || fail "orphan lock: bare unlock did not clear"
+
+    # Unlocked: reset-stale and --run reset-stale (--blocked vs without --blocked)
+    out=$("$bin/orch-state" --run reset-stale) || fail "unlocked --run reset-stale failed: $out"
+    [ "$out" = "reset FREE-10 (in_progress -> todo)" ] || fail "unlocked --run reset-stale output: $out"
+    rg -q '^status: todo$' .orch/runs/FREE-10.md || fail "--run reset-stale did not reset FREE-10"
+    rg -q '^status: blocked$' .orch/runs/FREE-11.md || fail "--run reset-stale reset blocked FREE-11 without --blocked"
+    out=$("$bin/orch-state" --run reset-stale --blocked) || fail "--run reset-stale --blocked failed: $out"
+    [ "$out" = "reset FREE-11 (blocked -> todo)" ] || fail "--run reset-stale --blocked output: $out"
+    rg -q '^status: todo$' .orch/runs/FREE-11.md || fail "--run reset-stale --blocked did not reset FREE-11"
+    [ "$("$bin/orch-state" --run reset-stale)" = "no stale tasks" ] || fail "--run reset-stale second run: expected no stale tasks"
+
+    out=$("$bin/orch-state" reset-stale) || fail "unlocked reset-stale failed: $out"
+    [ "$out" = "reset L-1 (in_progress -> todo)" ] || fail "unlocked reset-stale output: $out"
+    rg -q '^status: todo$' .orch/tasks/L-1.md || fail "unlocked reset-stale did not reset L-1"
+    rg -q '^status: blocked$' .orch/tasks/L-2.md || fail "unlocked reset-stale touched blocked L-2"
+
+    # Symlink / non-dir escape probes on .orch/.lock and .orch/.lock/owner
+    mkdir -p "$tmp/lock-ext"
+    printf 'sentinel\n' > "$tmp/lock-ext/keep"
+    ln -s "$tmp/lock-ext" .orch/.lock
+    for cmd in "lock sess-1" "unlock sess-1" "unlock" "reset-stale" "--run reset-stale"; do
+        if "$bin/orch-state" $cmd >/dev/null 2>&1; then fail "symlink .orch/.lock: $cmd accepted"; fi
+    done
+    [ -f "$tmp/lock-ext/keep" ] && [ -L .orch/.lock ] || fail "symlink .orch/.lock touched external target or removed link"
+    rm .orch/.lock
+
+    ln -s "$tmp/lock-dangling-target" .orch/.lock
+    for cmd in "lock sess-1" "unlock" "reset-stale"; do
+        if "$bin/orch-state" $cmd >/dev/null 2>&1; then fail "dangling symlink .orch/.lock: $cmd accepted"; fi
+    done
+    [ ! -e "$tmp/lock-dangling-target" ] || fail "dangling symlink .orch/.lock created external target"
+    rm .orch/.lock
+
+    printf 'not-a-dir\n' > .orch/.lock
+    if "$bin/orch-state" lock sess-1 >/dev/null 2>&1; then fail "file .orch/.lock: lock accepted"; fi
+    if "$bin/orch-state" unlock >/dev/null 2>&1; then fail "file .orch/.lock: unlock accepted"; fi
+    rm .orch/.lock
+
+    mkdir .orch/.lock
+    ln -s "$tmp/lock-ext/keep" .orch/.lock/owner
+    for cmd in "lock sess-1" "unlock sess-1" "unlock" "reset-stale"; do
+        if "$bin/orch-state" $cmd >/dev/null 2>&1; then fail "symlink .orch/.lock/owner: $cmd accepted"; fi
+    done
+    [ "$(cat "$tmp/lock-ext/keep")" = "sentinel" ] || fail "symlink .orch/.lock/owner modified target"
+    rm -rf .orch/.lock
+
+    # .orch/runs/.gitignore symlink guard (existing target and dangling target)
+    printf 'keep-me\n' > "$tmp/gi-target"
+    rm -f .orch/runs/.gitignore
+    ln -s "$tmp/gi-target" .orch/runs/.gitignore
+    "$bin/orch-state" --run new FREE-12 "Symlink guard" >/dev/null || fail "--run new failed with symlinked .gitignore"
+    [ "$(cat "$tmp/gi-target")" = "keep-me" ] || fail "--run new clobbered symlinked .gitignore target"
+    [ -L .orch/runs/.gitignore ] || fail "--run new replaced .gitignore symlink"
+    rm .orch/runs/.gitignore
+    ln -s "$tmp/gi-dangling" .orch/runs/.gitignore
+    "$bin/orch-state" --run new FREE-13 "Dangling guard" >/dev/null || fail "--run new failed with dangling .gitignore symlink"
+    [ ! -e "$tmp/gi-dangling" ] || fail "--run new created dangling .gitignore symlink target"
+    rm .orch/runs/.gitignore
+)
+
+# .orch itself a symlink to external dir: lock/unlock refuse
+sym_repo="$tmp/sym-orch-repo"
+mkdir -p "$sym_repo" "$tmp/sym-orch-ext/tasks"
+sym_repo=$(cd -P "$sym_repo" && pwd)
+git -C "$sym_repo" init -q
+printf -- '---\nbackend: adhoc\ntasks_dir: .orch/tasks\n---\n' > "$tmp/sym-orch-ext/config.md"
+ln -s "$tmp/sym-orch-ext" "$sym_repo/.orch"
+if (cd "$sym_repo" && "$bin/orch-state" lock sess-1 >/dev/null 2>&1); then fail "symlink .orch: lock accepted"; fi
+if (cd "$sym_repo" && "$bin/orch-state" unlock >/dev/null 2>&1); then fail "symlink .orch: unlock accepted"; fi
+[ ! -e "$tmp/sym-orch-ext/.lock" ] || fail "symlink .orch: wrote lock into external dir"
 
 echo "orch tests passed"

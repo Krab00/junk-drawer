@@ -1665,16 +1665,16 @@ test name or a task id) and one line of reasoning:
 
 | Verdict | Means |
 |---|---|
-| `MET` | The code does what the sentence says, with evidence |
+| `MET` | The code satisfies every clause of the sentence with real code-path evidence (never partial or mock/stub-only) |
 | `PARTIAL` | Part of it holds; the reasoning names the rest |
 | `MISSING` | Nothing in the code does it |
 | `CONTRADICTED` | The code does the opposite |
 | `UNVERIFIABLE` | Prose with no checkable claim, never "did not look" |
 
 One more agent reads `git diff --stat <since>..<head>` and the done tasks for **undocumented work**: changes no spec
-row claims. The report lands in `.orch/direction/<YYYY-MM-DD>-<short-sha>.md`: a scorecard per spec (counts per
+row claims (after a conditional completeness check that re-runs a fresh read-only pass only if any spec requirement was omitted or multiple multi-part requirements were merged). The report lands in `.orch/direction/<YYYY-MM-DD>-<short-sha>.md`: a scorecard per spec (counts per
 verdict, MET over the rows that are not `UNVERIFIABLE`), the merged table, the undocumented-work table, and a
-Decisions list with one checkbox per `MISSING`, `CONTRADICTED` or undocumented row: change code or update spec.
+Decisions list with one checkbox per `PARTIAL`, `MISSING`, `CONTRADICTED` or undocumented row: change code or update spec (only `UNVERIFIABLE` is excluded).
 Nothing else is written. A confirmed "change code" becomes an `orch-state new` task (`DIR-<n>`) whose criterion
 quotes the spec sentence verbatim; "update spec" is left to you; nothing happens without your confirmation. The last
 line of the reply is `DIRECTION: <met>/<total> MET — <n> decisions in <path>`.

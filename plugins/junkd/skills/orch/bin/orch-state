@@ -7,7 +7,10 @@
 #                                   # Files starting with `_` (_notes.md) are not tasks: hidden
 #   orch-state set <id> <status>    # status in: todo|in_progress|done|blocked (a CRLF file is rewritten LF)
 #   orch-state reset-stale [--blocked]
-#                                   # in_progress -> todo (a crashed run); --blocked: blocked -> todo too
+#                                   # in_progress -> todo (a crashed run); --blocked: blocked -> todo too;
+#                                   # refuses while .orch/.lock is held
+#   orch-state lock <owner>         # acquire atomic repo-wide run lock (.orch/.lock); idempotent for same owner
+#   orch-state unlock [owner]       # release .orch/.lock (idempotent when absent; refuses mismatched owner)
 #   orch-state new <id> [title...]  # write a skeleton task file (spec layout)
 #   orch-state cfg <key>            # print a top-level key of the config's frontmatter
 #   orch-state tasks-dir            # print the task dir (tasks_dir, checked to be a folder under .orch/)
@@ -196,6 +199,49 @@ tasks_dir=$(_tasks_dir "${tasks_dir:-.orch/tasks}")
 [ -z "$run" ] || tasks_dir=$(_tasks_dir .orch/runs)
 file_for(){ echo "$tasks_dir/$1.md"; }
 
+# _lock_owner <owner>: validate lock owner (non-empty single line; no / \ or control chars).
+_lock_owner() {
+  local o="${1:-}"
+  case "$o" in
+    ""|*/*|*\\*|*$'\n'*|*$'\r'*|*$'\t'*)
+      echo "orch: bad lock owner (non-empty single line; no / \\ or control chars)" >&2
+      exit 1
+      ;;
+  esac
+  if LC_ALL=C awk -v s="$o" 'BEGIN { exit (s ~ /[\001-\037\177]/ ? 0 : 1) }'; then
+    echo "orch: bad lock owner (non-empty single line; no / \\ or control chars)" >&2
+    exit 1
+  fi
+  if [ -z "$(printf '%s' "$o" | tr -d '[:space:]')" ]; then
+    echo "orch: bad lock owner (non-empty single line; no / \\ or control chars)" >&2
+    exit 1
+  fi
+  printf '%s\n' "$o"
+}
+
+# _lock_dir: return $root/.orch/.lock after checking .orch, .lock and .lock/owner are not symlinks and stay under $root/.orch.
+_lock_dir() {
+  local top real_orch ld
+  top=$(cd -P "$root" && pwd)
+  if [ -L "$root/.orch" ]; then
+    echo "orch: .orch is a symlink; refusing lock" >&2; exit 1
+  fi
+  mkdir -p "$root/.orch"
+  real_orch=$(cd -P "$root/.orch" && pwd)
+  [ "$real_orch" = "$top/.orch" ] || { echo "orch: .orch resolves outside project ($real_orch)" >&2; exit 1; }
+  ld="$root/.orch/.lock"
+  if [ -L "$ld" ]; then
+    echo "orch: lock path '$ld' is a symlink" >&2; exit 1
+  fi
+  if [ -e "$ld" ] && [ ! -d "$ld" ]; then
+    echo "orch: lock path '$ld' is not a directory" >&2; exit 1
+  fi
+  if [ -L "$ld/owner" ]; then
+    echo "orch: lock owner path '$ld/owner' is a symlink" >&2; exit 1
+  fi
+  echo "$ld"
+}
+
 # _task_files -> the task files of tasks_dir: *.md minus the `_`-prefixed ones (_notes.md).
 _task_files() {
   shopt -s nullglob
@@ -238,11 +284,59 @@ case "$cmd" in
     mv "$tmp" "$f"
     echo "$id -> $st"
     ;;
+  lock)
+    [ $# -eq 1 ] || { echo "usage: orch-state lock <owner>" >&2; exit 1; }
+    owner=$(_lock_owner "$1")
+    ld=$(_lock_dir)
+    if mkdir "$ld" 2>/dev/null; then
+      tmp_own=$(mktemp "$ld/.owner.XXXXXX")
+      printf '%s\n' "$owner" > "$tmp_own"
+      mv "$tmp_own" "$ld/owner"
+      echo "locked ($owner)"
+    else
+      [ ! -L "$ld" ] && [ -d "$ld" ] && [ ! -L "$ld/owner" ] || { echo "orch: lock path '$ld' is invalid" >&2; exit 1; }
+      holder=""
+      [ -f "$ld/owner" ] && holder=$(cat "$ld/owner" 2>/dev/null || true)
+      if [ -n "$holder" ] && [ "$holder" = "$owner" ]; then
+        echo "locked ($owner)"
+      else
+        echo "orch: lock held by '${holder:-unknown}' ($ld)" >&2
+        exit 1
+      fi
+    fi
+    ;;
+  unlock)
+    [ $# -le 1 ] || { echo "usage: orch-state unlock [owner]" >&2; exit 1; }
+    owner=""
+    if [ $# -eq 1 ]; then
+      owner=$(_lock_owner "$1")
+    fi
+    ld=$(_lock_dir)
+    if [ ! -e "$ld" ]; then
+      echo "unlocked"
+      exit 0
+    fi
+    holder=""
+    [ -f "$ld/owner" ] && holder=$(cat "$ld/owner" 2>/dev/null || true)
+    if [ -n "$owner" ] && [ "$holder" != "$owner" ]; then
+      echo "orch: lock held by '${holder:-unknown}', not '$owner' ($ld)" >&2
+      exit 1
+    fi
+    rm -rf "$ld"
+    echo "unlocked"
+    ;;
   reset-stale)
     blocked=""
     for a in "$@"; do
       case "$a" in --blocked) blocked=1 ;; *) echo "orch: reset-stale: unknown flag '$a'" >&2; exit 1 ;; esac
     done
+    ld="$root/.orch/.lock"
+    if [ -e "$ld" ] || [ -L "$ld" ]; then
+      holder=""
+      [ ! -L "$ld" ] && [ -d "$ld" ] && [ ! -L "$ld/owner" ] && [ -f "$ld/owner" ] && holder=$(cat "$ld/owner" 2>/dev/null || true)
+      echo "orch: reset-stale refused — run lock held by '${holder:-unknown}' ($ld); unlock first" >&2
+      exit 1
+    fi
     n=0
     while IFS= read -r f; do
       [ -n "$f" ] || continue
