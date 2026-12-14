@@ -1,0 +1,12 @@
+{
+  "extends": "./.claude-plugin/types/tsconfig.json",
+  "compilerOptions": {
+    "allowImportingTsExtensions": true
+  },
+  "exclude": [
+    "hosts/node/**",
+    "tests/node/**",
+    "bin/**",
+    "skills/mutualist/bin/**"
+  ]
+}

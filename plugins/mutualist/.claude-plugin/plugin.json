@@ -1,0 +1,92 @@
+{
+  "name": "mutualist",
+  "description": "Agent tool (mcp__mutualist__Agent) that runs its own agent loop on a non-Anthropic model through an OpenAI-format chat/completions endpoint. The mutualist agent can read and write files and run shell commands; prompts and file content go to the configured endpoint.",
+  "version": "0.8.0",
+  "author": {
+    "name": "Krab00"
+  },
+  "userConfig": {
+    "base_url": {
+      "type": "string",
+      "title": "Base URL",
+      "description": "OpenAI-format API base of the endpoint named default; the tool POSTs to <base_url>/chat/completions (e.g. https://openrouter.ai/api/v1). Required when runner is builtin"
+    },
+    "api_key": {
+      "type": "string",
+      "title": "API key",
+      "description": "API key of the endpoint named default, sent as Authorization: Bearer <api_key>; leave empty for an endpoint without auth",
+      "sensitive": true
+    },
+    "model": {
+      "type": "string",
+      "title": "Default model",
+      "description": "Model id of the endpoint named default (a call may give its own model)"
+    },
+    "runner": {
+      "type": "string",
+      "title": "Default runner",
+      "description": "How the default endpoint runs: builtin (OpenAI chat/completions loop via host tools), opencode (opencode run CLI), or pi (pi -p CLI)",
+      "default": "builtin",
+      "options": ["builtin", "opencode", "pi"]
+    },
+    "endpoints_file": {
+      "type": "file",
+      "title": "Endpoints file",
+      "description": "Absolute path of a JSON file { \"endpoints\": [ { \"name\", \"model\", \"base_url\"?, \"api_key\"?, \"api_key_file\"?, \"priority\"?, \"default\"?, \"models\"?, \"runner\"?, \"command\"?, \"args\"?, \"context_tokens\"?, \"compact_at_pct\"?, \"send_chat_template_kwargs\"?, \"reasoning_off_mode\"?, \"allow_unsandboxed_runners\"?, \"strip_think_tags\"?, \"prefilled_think_tag\"?, \"snapshot_ignore\"? } ] }, tried in this order: the entry with default: true first, then ascending priority, then file order; the /config endpoint (named default) first when no entry is the default, else last. It holds keys in plain text: keep it outside any repository; empty: <config home>/mutualist/endpoints.json when it exists"
+    },
+    "context_tokens": {
+      "type": "number",
+      "title": "Context window (tokens)",
+      "description": "Optional context window size in tokens for the default endpoint (0 or unset uses /models discovery, also on the first call, or 32768 default; -1 disables token-based compaction). Triggers Handoff-compact at compact_at_pct%",
+      "default": 0
+    },
+    "compact_at_pct": {
+      "type": "number",
+      "title": "Compaction threshold (%)",
+      "description": "Percentage of context_tokens (1-100, default 85) at which mutualist trims older outputs and runs Handoff-compact",
+      "default": 85
+    },
+    "retention_days": {
+      "type": "number",
+      "title": "History retention (days)",
+      "description": "Days to keep conversation transcripts and spilled tool outputs before pruning on session start (0 disables pruning; default 30)",
+      "default": 30
+    },
+    "send_chat_template_kwargs": {
+      "type": "boolean",
+      "title": "Send chat_template_kwargs",
+      "description": "Send chat_template_kwargs.enable_thinking on compatible endpoints (default true; inherited by endpoints_file entries unless overridden; set false on strict OpenAI servers)",
+      "default": true
+    },
+    "reasoning_off_mode": {
+      "type": "string",
+      "title": "Reasoning off mode",
+      "description": "How reasoning=\"off\" is serialized: chat_template_kwargs, reasoning_effort_none, map_to_low, or omit (default chat_template_kwargs; inherited by endpoints_file entries unless overridden)",
+      "default": "chat_template_kwargs"
+    },
+    "allow_unsandboxed_runners": {
+      "type": "boolean",
+      "title": "Allow unsandboxed CLI runners",
+      "description": "Allow opencode/pi CLI runners (and Doctor --version checks) to run without a sandbox when the session sandbox is off or unavailable. Under ask, a single [UNSANDBOXED] approval dialog is shown; the tag means the run may be unsandboxed and is shown whenever the opt-in is set, also when the sandbox works; under allow (or bypass mode), this setting is the sole gate and emits a warning (default false; inherited by endpoints_file entries unless overridden)",
+      "default": false
+    },
+    "strip_think_tags": {
+      "type": "boolean",
+      "title": "Strip leading <think> tags",
+      "description": "Strip a leading <think>...</think> block into reasoning_content when the endpoint does not return separate reasoning_content; false also disables the retry at a literal </think> in the answer (default true; inherited by endpoints_file entries unless overridden)",
+      "default": true
+    },
+    "prefilled_think_tag": {
+      "type": "boolean",
+      "title": "Pre-filled <think> tag",
+      "description": "Treat text up to the first </think> as reasoning when an endpoint template pre-fills <think> without returning separate reasoning_content (requires strip_think_tags enabled; not applied to requests sent with reasoning off; default false; inherited by endpoints_file entries unless overridden)",
+      "default": false
+    },
+    "snapshot_ignore": {
+      "type": "string",
+      "title": "Snapshot ignore",
+      "description": "Comma-separated extra directory/file names or relative glob patterns to ignore during write_root snapshots (in addition to .git, node_modules, .remember; endpoints_file entries add their own list to this one)",
+      "default": ""
+    }
+  }
+}

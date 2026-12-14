@@ -6,9 +6,13 @@ tmp=$(cd "$(mktemp -d)" && pwd -P) # the physical path: a TMPDIR ending in `/` g
 trap 'rm -rf "$tmp"' EXIT
 
 for file in $(rg --files "$root/plugins" | rg '/(bin/|[^/]+\.sh$)'); do
-    # A python3 helper (skills/task-draft/bin) is parsed by python, every other one by bash.
+    # A python3 helper (skills/task-draft/bin) is parsed by python, a node helper by node, every other one by bash.
     if head -1 "$file" | rg -q '^#!/usr/bin/env python3$'; then
         python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$file"
+    elif head -1 "$file" | rg -q '^#!/usr/bin/env node$'; then
+        if command -v node >/dev/null 2>&1; then
+            node --check "$file"
+        fi
     else
         bash -n "$file"
     fi
@@ -101,7 +105,7 @@ bash "$root/tests/ctx.sh" >/dev/null 2>&1 || { echo "tests/ctx.sh failed; run it
 bash "$root/tests/statusline.sh" >/dev/null 2>&1 || { echo "tests/statusline.sh failed; run it alone for the reason"; exit 1; }
 # Again with a TMPDIR that ends in `/`, as stock macOS sets it: no path a test derives may carry a `//`.
 mkdir -p "$tmp/slash"
-for t in ctx statusline doctor junkd-web; do
+for t in ctx statusline doctor junkd-web mutualist-verify; do
     TMPDIR="$tmp/slash/" bash "$root/tests/$t.sh" >/dev/null 2>&1 ||
         { echo "tests/$t.sh failed with TMPDIR ending in /; run it alone with TMPDIR=\$TMPDIR/ for the reason"; exit 1; }
 done
@@ -125,18 +129,20 @@ handoff_result=$(CODEX_THREAD_ID=codex-id CLAUDE_CODE_SESSION_ID=claude-id CLAUD
     JUNK_DRAWER_RUNTIME=claude "$junkd/bin/handoff-path")
 [ "$(printf '%s\n' "$handoff_result" | tail -1)" = claude-i ]
 
-# Two plugins: plugins/ holds junkd and junk-drawer (the cheatsheet); every host's marketplace lists those two and
-# nothing else, no plugin that moved into junkd (handoff, orch, tldr, ctx-limit, ctx-tokens, statusline) among them,
-# and junkd depends on no plugin: egm (/junkd:task-draft) is optional, so the root marketplace allowlists nothing.
-[ "$(ls -1 "$root/plugins" | LC_ALL=C sort | tr '\n' ' ')" = "junk-drawer junkd " ] ||
-    { echo "plugins/ holds $(ls -1 "$root/plugins" | tr '\n' ' '), expected junk-drawer junkd"; exit 1; }
+# Three plugins: plugins/ holds junkd, junk-drawer (the cheatsheet) and mutualist (a Claude Code mod). The Claude
+# marketplace lists those three; Kimi's and Codex's list junkd and junk-drawer only (they have no mods). No plugin that
+# moved into junkd (handoff, orch, tldr, ctx-limit, ctx-tokens, statusline) is listed, and junkd depends on no plugin:
+# egm (/junkd:task-draft) is optional, so the root marketplace allowlists nothing.
+[ "$(ls -1 "$root/plugins" | LC_ALL=C sort | tr '\n' ' ')" = "junk-drawer junkd mutualist " ] ||
+    { echo "plugins/ holds $(ls -1 "$root/plugins" | tr '\n' ' '), expected junk-drawer junkd mutualist"; exit 1; }
 for gone in ctx-limit ctx-tokens statusline; do
     [ ! -e "$root/plugins/$gone" ] || { echo "plugins/$gone is back"; exit 1; }
 done
-[ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.claude-plugin/marketplace.json")" = "junk-drawer junkd" ] &&
-    [ "$(jq -r '[.plugins[].id] | sort | join(" ")' "$root/kimi-marketplace.json")" = "junk-drawer junkd" ] &&
+[ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.claude-plugin/marketplace.json")" = "junk-drawer junkd mutualist" ] ||
+    { echo "the Claude marketplace lists more or less than junk-drawer, junkd and mutualist"; exit 1; }
+[ "$(jq -r '[.plugins[].id] | sort | join(" ")' "$root/kimi-marketplace.json")" = "junk-drawer junkd" ] &&
     [ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.agents/plugins/marketplace.json")" = "junk-drawer junkd" ] ||
-    { echo "a marketplace lists more or less than junk-drawer and junkd"; exit 1; }
+    { echo "the Kimi or Codex marketplace lists more or less than junk-drawer and junkd"; exit 1; }
 for gone in handoff orch tldr ctx-limit ctx-tokens statusline; do
     jq -e --arg n "$gone" '[.plugins[] | select(.name == $n)] | length == 0' "$root/.claude-plugin/marketplace.json" >/dev/null &&
         jq -e --arg n "$gone" '[.plugins[] | select(.id == $n)] | length == 0' "$root/kimi-marketplace.json" >/dev/null &&
@@ -150,9 +156,115 @@ jq -e 'has("allowCrossMarketplaceDependenciesOn") | not' "$root/.claude-plugin/m
     { echo "marketplace.json still allowlists cross-marketplace dependencies"; exit 1; }
 jq -e '.plugins[] | select(.name == "junkd" and .source == "./plugins/junkd")' "$root/.claude-plugin/marketplace.json" >/dev/null ||
     { echo "marketplace.json does not list junkd at ./plugins/junkd"; exit 1; }
+jq -e '.plugins[] | select(.name == "mutualist" and .source == "./plugins/mutualist")' "$root/.claude-plugin/marketplace.json" >/dev/null ||
+    { echo "marketplace.json does not list mutualist at ./plugins/mutualist"; exit 1; }
 for f in .kimi-plugin/plugin.json .codex-plugin/plugin.json; do
     [ "$(jq -r .version "$junkd/$f")" = "$(jq -r .version "$junkd_manifest")" ] || { echo "junkd: $f version differs from the Claude manifest's"; exit 1; }
 done
+
+# mutualist, a Claude Code mod. Its core (core/) is plain TypeScript another host can reuse: no `$.`, no claude-code
+# import and no Node module import (fetch, sleep, the files and exec come in as functions). Only the Claude Code adapter
+# (hosts/claude-code/), the hooks entry and the tests use `$.`. The repo is public, so no file of the plugin holds a
+# private (RFC 1918) address, the port of one of the local services the task names, a token or a Claude session link, and
+# every URL host is example.invalid, localhost or openrouter.ai. Each check first runs over fixtures (one per pattern
+# kind that must hit, one that must not), so a pattern that stops matching fails here instead of passing everything.
+mutualist="$root/plugins/mutualist"
+q='[\x22\x27]' # a quote mark: " or '
+node_mods='assert|buffer|child_process|crypto|dns|events|fs|http|https|module|net|os|path|process|readline|stream|timers|tls|url|util|vm|worker_threads|zlib'
+core_import="\\b(from|import)\\s*\\(?\\s*$q(claude-code(/[^\\x22\\x27]*)?|node:[^\\x22\\x27]+|($node_mods)(/[^\\x22\\x27]*)?)$q"
+mutualist_core_hits() { rg -n -e '\$\.' -e "$core_import" -e '\brequire\s*\(' "$1" || true; }
+local_ports="$((8000 + 80))|$((5000 + 180))|$((18000 + 80))" # summed, so this file does not hold the numbers either
+leak_re='\b(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}|192\.168\.[0-9]{1,3})\b'
+leak_re+="|\\b($local_ports)\\b"
+leak_re+='|\bsk-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bBearer +[A-Za-z0-9._~+/=-]{16,}|\bxox[abp]-[A-Za-z0-9-]{10,}|\bhf_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|claude\.ai/'
+url_re='https?://[^/[:space:]\x22\x27`)<>]+'
+host_ok='localhost|openrouter\.ai|([A-Za-z0-9-]+\.)*example\.invalid'
+mutualist_leak_hits() {
+    rg -n -uu -e "$leak_re" "$1" || true
+    rg -o -N -uu --no-filename -e "$url_re" "$1" | sed -E 's#^https?://##; s#^[^@]*@##; s#:[0-9]+$##' | rg -v -x -e "$host_ok" || true
+}
+fix="$tmp/mutualist-fixtures"
+mkdir -p "$fix"
+tok=abcdefghijklmnopqrstuvwxyz0123456789
+n=0
+while IFS= read -r line; do
+    n=$((n + 1))
+    printf '%s\n' "$line" >"$fix/core-$n.ts"
+    [ -n "$(mutualist_core_hits "$fix/core-$n.ts")" ] || { echo "mutualist: the core check misses: $line"; exit 1; }
+done <<'EOF'
+const text = await $.fs.read(path)
+import type { Register } from 'claude-code'
+import { readFile } from 'node:fs/promises'
+import * as path from "path"
+import { readFileSync } from 'fs'
+import { spawn } from 'child_process'
+import 'os'
+const crypto = await import('crypto')
+const fs = require('fs')
+EOF
+printf '%s\n' '// an fs call and a path check go through deps, never a Node module' "import type { Deps } from './contract'" \
+    'const reply = await deps.fetch(url, init)' 'export const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/' >"$fix/core-ok.ts"
+[ -z "$(mutualist_core_hits "$fix/core-ok.ts")" ] || { echo "mutualist: the core check hits clean code:"; mutualist_core_hits "$fix/core-ok.ts"; exit 1; }
+n=0
+for line in "base $(printf '%s.%s' 10 1).2.3" "base $(printf '%s.%s' 172 20).0.5" "base $(printf '%s.%s' 192 168).0.10" "port $((8000 + 80))" \
+    "port $((5000 + 180))" "base http://localhost:$((18000 + 80))/v1" \
+    "key sk-$tok" "key $(printf '%s' ghp)_$tok" "Authorization: Bearer $tok" "key hf_$tok" \
+    "see $(printf '%s.%s' claude ai)/code/session_x" 'base https://gateway.internal.lan/v1' "base http://user@$(printf '%s.%s' 10 0).0.1/v1"; do
+    n=$((n + 1))
+    printf '%s\n' "$line" >"$fix/leak-$n.md"
+    [ -n "$(mutualist_leak_hits "$fix/leak-$n.md")" ] || { echo "mutualist: the leak check misses: $line"; exit 1; }
+done
+printf '%s\n' 'base http://localhost:4000/v1' 'base https://openrouter.ai/api/v1' 'host https://api.example.invalid/v1/chat' \
+    'Authorization: Bearer <api_key>' 'Bearer ${apiKey}' 'timeout 600000 ms, version 10.5, 30000 chars, 1000000 bytes' >"$fix/leak-ok.md"
+[ -z "$(mutualist_leak_hits "$fix/leak-ok.md")" ] || { echo "mutualist: the leak check hits clean text:"; mutualist_leak_hits "$fix/leak-ok.md"; exit 1; }
+hits=$(mutualist_core_hits "$mutualist/core")
+[ -z "$hits" ] || { echo "mutualist: core/ uses \$., claude-code or a Node module:"; printf '%s\n' "$hits"; exit 1; }
+node_import_ok="(from|import|require)\\s*\\(?\\s*$q(node:[a-z_/]+|\\./[A-Za-z0-9._-]+|\\.\\./\\.\\./core/[A-Za-z0-9._-]+)$q"
+node_import_any="(from|import|require)\\s*\\(?\\s*$q[^\\x22\\x27]+$q"
+mutualist_node_hits() {
+    rg -n -e '\$\.' -e 'claude-code' "$@" || true
+    { rg -n -e "$node_import_any" "$@" || true; } | rg -v -e "$node_import_ok" || true
+}
+n=0
+while IFS= read -r line; do
+    n=$((n + 1))
+    printf '%s\n' "$line" >"$fix/node-bad-$n.ts"
+    [ -n "$(mutualist_node_hits "$fix/node-bad-$n.ts")" ] || { echo "mutualist: the node check misses: $line"; exit 1; }
+done <<'EOF'
+import x from 'claude-code/x'
+const text = await $.fs.read(path)
+import 'lodash'
+import z from '../claude-code/register'
+const fs = require('fs')
+EOF
+printf '%s\n' "import { x } from 'node:fs'" "import { y } from '../../core/loop'" "import { z } from './policy'" \
+    "const { readFileSync } = require('node:fs')" 'await import(pathToFileURL(loaderPath).href)' >"$fix/node-ok.ts"
+[ -z "$(mutualist_node_hits "$fix/node-ok.ts")" ] || { echo "mutualist: the node check hits clean code:"; mutualist_node_hits "$fix/node-ok.ts"; exit 1; }
+hits=$(mutualist_node_hits "$mutualist/hosts/node" "$mutualist/bin/mutualist" "$mutualist/skills/mutualist/bin")
+[ -z "$hits" ] || { echo "mutualist: hosts/node/ or bin/ uses forbidden imports or \$.:"; printf '%s\n' "$hits"; exit 1; }
+hits=$(rg -l -e '\$\.' -g '*.ts' -g '*.tsx' -g '*.js' -g '*.mjs' "$mutualist" | rg -v -e '/hosts/claude-code/|/hooks/|/tests/|\.test\.tsx?$' || true)
+[ -z "$hits" ] || { echo "mutualist: \$. outside hosts/claude-code/, hooks/ and the tests:"; printf '%s\n' "$hits"; exit 1; }
+hits=$(mutualist_leak_hits "$mutualist")
+[ -z "$hits" ] || { echo "mutualist: a private address, a local port, a token, a session link or a host other than example.invalid, localhost or openrouter.ai:"; printf '%s\n' "$hits"; exit 1; }
+[ "$(awk -F': *' '$1 == "name" { print $2; exit }' "$mutualist/skills/mutualist/SKILL.md")" = mutualist ] &&
+    rg -q '^description: .+' "$mutualist/skills/mutualist/SKILL.md" ||
+    { echo "mutualist: skills/mutualist/SKILL.md is missing or lacks its name or description"; exit 1; }
+guard=$(awk 'f >= 2 && NF { print; exit } /^---$/ { f++ }' "$mutualist/skills/mutualist/SKILL.md")
+case $guard in
+    '**Host check:** If no mutualist Agent tool is available in this session'*'mutualist is not available on this host'*) ;;
+    *) echo "mutualist: skills/mutualist/SKILL.md does not start with the host guard"; exit 1 ;;
+esac
+v=$(sed -n "s/^export const MUTUALIST_VERSION = '\(.*\)'.*/\1/p" "$mutualist/core/version.ts")
+[ -n "$v" ] || { echo "mutualist: core/version.ts has no MUTUALIST_VERSION"; exit 1; }
+for f in "$mutualist"/.*-plugin/plugin.json; do
+    [ -f "$f" ] || continue
+    x=$(jq -r .version "$f")
+    [ "$x" = "$v" ] || { echo "mutualist: ${f#"$root"/} version $x differs from core/version.ts $v"; exit 1; }
+done
+[ "$(head -1 "$mutualist/README.md")" = "# mutualist ($v)" ] ||
+    { echo "mutualist: plugins/mutualist/README.md title does not name version $v"; exit 1; }
+[ "$(awk '/^# / { print; exit }' "$mutualist/skills/mutualist/SKILL.md")" = "# mutualist ($v)" ] ||
+    { echo "mutualist: plugins/mutualist/skills/mutualist/SKILL.md title does not name version $v"; exit 1; }
 
 # Every command is a skill of junkd's (/junkd:<name>); no plugin-root commands/ (it would add /junkd:init and a
 # second /junkd:orch from skills/orch/commands).
@@ -306,7 +418,7 @@ done
 in_section "$junkd/README.md" '## direction' 'line of the reply is `DIRECTION: <met>/<total> MET — <n> decisions in <path>`.' ||
     { echo "junkd: README's direction section lacks the DIRECTION: line"; exit 1; }
 rg -qF '### The direction check: the sum of the tasks against the specs' "$junkd/docs/orch-guide.md" || { echo "junkd: docs/orch-guide.md lacks the direction check"; exit 1; }
-rg -qF 'all eighteen skills' "$root/README.md" || { echo "junkd: README.md does not count eighteen skills"; exit 1; }
+rg -qF 'all nineteen skills' "$root/README.md" || { echo "README.md does not count nineteen skills"; exit 1; }
 
 # $.junkd.schema() is a mirror of the manifest's userConfig (a hooks module cannot import JSON): every row's key,
 # type, title and default appear together on one SCHEMA line of settings.ts, a choice row's options too, the group
@@ -583,10 +695,10 @@ for skill in "$root"/plugins/*/skills/*/; do
     cp -RL "$skill" "$installed/$(basename "$skill")"
 done
 
-# Eighteen skills: junk-drawer's one and junkd's seventeen (junkd, tldr, handoff, handon, ahandoff, orch, orch-init,
+# Nineteen skills: junk-drawer's one, mutualist's one and junkd's seventeen (junkd, tldr, handoff, handon, ahandoff, orch, orch-init,
 # ctx-limit, ctx-tokens, statusline, tools, explain, dashboard, direction, task-draft, deep-research, security-audit). skills/junkd also holds the real home of the plugin-root bin/
 # and scripts/ links, as the layout invariant above asks.
-[ "$(ls -1 "$installed" | wc -l | tr -d ' ')" = 18 ] || { echo "the skills-only install holds $(ls -1 "$installed" | wc -l | tr -d ' ') skills, expected 18"; exit 1; }
+[ "$(ls -1 "$installed" | wc -l | tr -d ' ')" = 19 ] || { echo "the skills-only install holds $(ls -1 "$installed" | wc -l | tr -d ' ') skills, expected 19"; exit 1; }
 for f in SKILL.md commands/direction.md agents/openai.yaml; do
     [ -f "$installed/direction/$f" ] || { echo "the skills-only install of direction lacks $f"; exit 1; }
 done
@@ -598,8 +710,8 @@ for skill_md in "$installed"/*/SKILL.md; do
     if rg -q '\.\./' "$skill_md"; then
         echo "escapes skill dir with ../ : $skill_md"; exit 1
     fi
-    # explain and deep-research run no helper (their text only tells the model how to answer), so they have no ./bin to resolve.
-    case "$(basename "$skill_dir")" in explain|deep-research) continue ;; esac
+    # explain, deep-research and mutualist run no helper (their text only tells the model how to answer), so they have no ./bin to resolve.
+    case "$(basename "$skill_dir")" in explain|deep-research|mutualist) continue ;; esac
     # Every skill-local path it does reference must exist after the copy. No look-around
     # here -- ripgrep's default engine rejects it and would exit 2, silently checking
     # nothing. A `../../bin/x` would also match this pattern, but the ../ check above
@@ -705,6 +817,25 @@ bash "$root/tests/junkd-web.sh" >/dev/null 2>&1 || { echo "tests/junkd-web.sh fa
 bash "$root/tests/ahandoff-codex.sh" || exit 1
 python3 "$root/tests/codex-factory.py" || exit 1
 bash "$root/tests/ahandoff-agy.sh" >/dev/null 2>&1 || { echo "tests/ahandoff-agy.sh failed; run it alone for the reason"; exit 1; }
+bash "$root/tests/mutualist-verify.sh" >/dev/null 2>&1 || { echo "tests/mutualist-verify.sh failed; run it alone for the reason"; exit 1; }
+core_tests_out=$(bash "$root/plugins/mutualist/tests/run-core-tests.sh" 2>&1) ||
+    { echo "plugins/mutualist/tests/run-core-tests.sh failed; run it alone for the reason"; exit 1; }
+printf '%s\n' "$core_tests_out" | rg '^(SKIP|run-core-tests:)' || true
+if command -v node >/dev/null 2>&1; then
+    node_ver=$(node -p 'process.versions.node')
+    node_maj=${node_ver%%.*}
+    node_rest=${node_ver#*.}
+    node_min=${node_rest%%.*}
+    if [ "$node_maj" -gt 22 ] || { [ "$node_maj" -eq 22 ] && [ "$node_min" -ge 15 ]; }; then
+        node_tests_out=$(node "$root/plugins/mutualist/tests/node/run-node-tests.mjs" 2>&1) ||
+            { echo "plugins/mutualist/tests/node/run-node-tests.mjs failed; run it alone for the reason"; printf '%s\n' "$node_tests_out"; exit 1; }
+        printf '%s\n' "$node_tests_out" | rg '^node tests:' || true
+    else
+        echo "SKIP run-node-tests.mjs: node $node_ver (< 22.15)"
+    fi
+else
+    echo "SKIP run-node-tests.mjs: node not installed"
+fi
 
 # Ported behaviour is written in junk-drawer's own words: the name of the code it was ported from appears in no file
 # of the repo (tracked or new; .git, the local plans and the orchestrator's store aside). The name is spelled here by

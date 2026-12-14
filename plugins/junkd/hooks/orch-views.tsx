@@ -4,7 +4,7 @@
 import type { ElementTable, RenderInput } from 'claude-code'
 import type { JunkdOrchField as OrchField } from '../types'
 import type { OrchSchemaEntry } from './orch-lib'
-import { ORCH_RANGE, SCHEMA, type OrchValues } from './orch-lib'
+import { ORCH_RANGE, SCHEMA, coerce, type OrchValues } from './orch-lib'
 import { DASH_RANGE, isDashField } from './orch-lib'
 import { CLAMPED } from './orch-lib'
 import type { StageId, StageRow } from './orch-stages'
@@ -42,6 +42,7 @@ const HINTS: Record<OrchField, string> = {
   auto_merge: 'ready: pre-ready gate; merge: post-ready read; off: draft',
   merge_method: 'gh pr merge --<method>; the task branch is kept',
   auto_merge_allow_pm_review: 'PM-REVIEW rows may pass an auto-merge; off: draft',
+  delegate_tools: 'exact external tool names the main loop may call (comma-separated; empty = none)',
 }
 
 // The engine empties a field on Enter and only puts `value` back when it changed, so every Enter draws the field
@@ -220,6 +221,19 @@ export function orchView(els: Els, props: RenderInput<'Pane'>['props'], values: 
           <Switch c={c} k={id} hotkey={hotkey} on={current === true} flip={() => act.set(s.key, current !== true)} />
           <Text color={P.secondary}>{HINTS[s.key]}</Text>
         </Row>
+      )
+    }
+    if (s.type === 'string') {
+      return (
+        <Box paddingLeft={2} flexDirection="column">
+          <Field c={c} k={id} label={s.title} hotkey={hotkey} hint={HINTS[s.key]} value={draft[id] ?? String(current)}
+            onLabel={() => act.focus(fieldKey(id))}
+            onSubmit={v => {
+              const c_ = coerce(s.key, v)
+              if (c_.error === undefined) return act.set(s.key, c_.value)
+              act.refuse(`✗ ${c_.error}`)
+            }} />
+        </Box>
       )
     }
     if (isDashField(s.key)) {

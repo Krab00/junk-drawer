@@ -4,13 +4,15 @@
 # Never into a subagent: skipped when CLAUDE_AGENT_ID is set or the hook input carries an
 # agent_id. Off entirely with ORCH_INJECT_RULES=0, or when the orch_enabled or the orch_inject_rules
 # setting is off. The settings are read from ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json
-# itself (pluginConfigs["junkd@<marketplace>"].options.orch_enabled / .orch_inject_rules, the
-# jd-rule entry: a shell hook reads no plugin setting, and this hook runs before the hooks
-# module does at a session start): true goes on, any other value skips. Only for a setting that is
-# not there (or when jq is missing, or the file does not parse) its flag file decides, which the
-# hooks module writes while the setting is off: .../junkd/orch-off (orch_enabled) and
-# .../junkd/orch-rules-off (orch_inject_rules). Always exits 0: a hook failure would block the
-# session for a sheet of advice.
+# itself (pluginConfigs["junkd@<marketplace>"].options.orch_enabled / .orch_inject_rules /
+# .orch_delegate_tools, the jd-rule entry: a shell hook reads no plugin setting, and this hook runs
+# before the hooks module does at a session start): true goes on, any other value skips. Only for
+# a setting that is not there (or when jq is missing, or the file does not parse) its flag file
+# decides, which the hooks module writes while the setting is off: .../junkd/orch-off (orch_enabled)
+# and .../junkd/orch-rules-off (orch_inject_rules). orch_delegate_tools defaults to
+# mcp__mutualist__Agent,mcp__mutualist__Doctor; when empty or omitting a mutualist tool, its
+# mention is omitted from the emitted sheet (equally on startup, resume, clear and compact). Always exits 0:
+# a hook failure would block the session for a sheet of advice.
 set -u
 
 input=""
@@ -51,14 +53,42 @@ jd_warn() {
 # <<< jd-rule
 
 cfg="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
-# "<orch_enabled> <orch_inject_rules>", each true, false or unset.
+# "<orch_enabled> <orch_inject_rules> <delegate_mode>", switches true|false|unset and
+# delegate_mode both|agent|doctor|other|none (unset or invalid orch_delegate_tools defaults to both).
 jd_warn "$cfg/settings.json"
 settings=$(jq -rs --arg mk "$jd_mk" "$jd_rule"'(if length == 1 then .[0] else error end).pluginConfigs
     | jd_opts($mk)
     | def sw($k): if has($k) then .[$k] == true else "unset" end;
-      "\(sw("orch_enabled")) \(sw("orch_inject_rules"))"' \
-    "$cfg/settings.json" 2>/dev/null) || settings="unset unset"
-read -r s_enabled s_rules _ <<<"$settings"
+      def trim: gsub("^\\s+|\\s+$"; "");
+      def dt_list:
+        if (type == "array") then
+          if all(.[]; (type == "string") and (trim | test("^[A-Za-z0-9_.-]+$"))) then map(trim) else null end
+        elif (type == "string") then
+          (trim) as $t
+          | if $t == "" then []
+            elif ($t | startswith("[")) then
+              (($t | fromjson?) // null) as $p
+              | if ($p | type) == "array" and all($p[]; (type == "string") and (trim | test("^[A-Za-z0-9_.-]+$"))) then ($p | map(trim)) else null end
+            else
+              ($t | split(",") | map(trim) | map(select(. != ""))) as $items
+              | if ($items | length) > 0 and all($items[]; test("^[A-Za-z0-9_.-]+$")) then $items else null end
+            end
+        else null end;
+      def delegate_mode:
+        (if has("orch_delegate_tools") then (.orch_delegate_tools | dt_list) else null end) as $list
+        | if $list == null then "both"
+          elif ($list | length) == 0 then "none"
+          else
+            (any($list[]; . == "mcp__mutualist__Agent")) as $a
+            | (any($list[]; . == "mcp__mutualist__Doctor")) as $d
+            | if $a and $d then "both"
+              elif $a then "agent"
+              elif $d then "doctor"
+              else "other" end
+          end;
+      "\(sw("orch_enabled")) \(sw("orch_inject_rules")) \(delegate_mode)"' \
+    "$cfg/settings.json" 2>/dev/null) || settings="unset unset both"
+read -r s_enabled s_rules s_delegate _ <<<"$settings"
 # on <setting> <flag>: whether the switch is on; a file only is a flag (a directory of that name is none)
 on() {
     case "$1" in
@@ -80,5 +110,58 @@ while [ -L "$src" ]; do
     case "$to" in /*) src=$to ;; *) src="$dir/$to" ;; esac
 done
 sheet="$(cd -P "$(dirname "$src")" && cd .. && pwd)/ORCHESTRATOR.md"
-[ -f "$sheet" ] && cat "$sheet"
+[ -f "$sheet" ] || exit 0
+if [ "${s_delegate:-both}" = both ]; then
+    cat "$sheet"
+    exit 0
+fi
+
+# Filter out mutualist tool mentions omitted from orch_delegate_tools.
+has_agent=0
+has_doctor=0
+case "${s_delegate:-both}" in
+    agent) has_agent=1 ;;
+    doctor) has_doctor=1 ;;
+esac
+
+skip_bullet=0
+while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$skip_bullet" = 1 ]; then
+        case "$line" in
+            "  "*) continue ;;
+            *) skip_bullet=0 ;;
+        esac
+    fi
+    case "$line" in
+        "- Local worker ("*)
+            if [ "$has_agent" = 0 ]; then
+                skip_bullet=1
+                continue
+            fi
+            ;;
+        "- Local diagnostics ("*)
+            if [ "$has_doctor" = 0 ]; then
+                skip_bullet=1
+                continue
+            fi
+            ;;
+        '- Everything that needs a tool goes to a subagent (the Agent tool, or a configured `orch_delegate_tools`')
+            if [ "$has_agent" = 0 ]; then
+                continue
+            fi
+            ;;
+        '  worker such as `mcp__mutualist__Agent`):'*)
+            if [ "$has_agent" = 0 ]; then
+                rest=${line#'  worker such as `mcp__mutualist__Agent`):'}
+                if [ "$s_delegate" = none ]; then
+                    printf '%s%s\n' '- Everything that needs a tool goes to a subagent (the Agent tool):' "$rest"
+                else
+                    printf '%s%s\n' '- Everything that needs a tool goes to a subagent (the Agent tool, or a configured `orch_delegate_tools` worker):' "$rest"
+                fi
+                continue
+            fi
+            ;;
+    esac
+    printf '%s\n' "$line"
+done < "$sheet"
 exit 0
