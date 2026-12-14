@@ -5,6 +5,7 @@ import {
   isWithinRoot,
   OPTIONAL_HOST_TOOLS,
   pickHostToolArgs,
+  realPathOf,
   recordSnapshotDiff,
   REQUIRED_HOST_TOOLS_READ_ONLY,
   REQUIRED_HOST_TOOLS_WRITE,
@@ -17,8 +18,9 @@ import {
   wrapBashCommand,
 } from '../core/tools'
 import type { ToolRunContext, WriteRootSnapshot } from '../core/tools'
-import type { Deps, FileChange, FsDirEntry, FsStat, ToolCall } from '../core/contract'
-import { fakeDeps, fakeTree } from './fake-deps'
+import type { Deps, FileChange, FsDirEntry, FsStat, Settings, ToolCall } from '../core/contract'
+import { runAgent } from '../core/loop'
+import { fakeDeps, fakeTree, reply, toolReply } from './fake-deps'
 
 const call = (name: string, args: unknown): ToolCall =>
   ({ id: 'c1', type: 'function', function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args) } })
@@ -2352,4 +2354,166 @@ test('AC1 (MUT-05): portable grep/glob output caps, closing-line order, skipped 
   const res32 = await runTool(call('grep', { pattern: 'ZZZ' }), '/work', f32.deps, 'read_only')
   expect(reads32).toBe(32)
   expect(res32).toBe('No matches\n[search stopped after reading 32 MiB; give a narrower path or glob]')
+})
+
+test('MUT-06 (D10): shellRefusal omits shell from portable schemas and refuses shell calls without exec or possible_outside_write', async () => {
+  const f = fakeTree()
+  const refusal = 'mutualist: shell commands are off'
+  f.deps.shellRefusal = refusal
+  expect(toolSchemas(f.deps, 'read_only').map(s => s.function.name)).not.toContain('shell')
+  expect(toolSchemas(f.deps, 'write').map(s => s.function.name)).not.toContain('shell')
+
+  const res = await runToolDetailed(call('shell', { command: 'rm -rf /etc/x' }), '/work', f.deps, 'write', { writeRoot: '/work' })
+  expect(res).toEqual({ text: refusal, ok: false, executed: false, toolName: 'shell' })
+  expect(f.execs).toEqual([])
+
+  // Checked before need('command')
+  const resNoCmd = await runToolDetailed(call('shell', {}), '/work', f.deps, 'write')
+  expect(resNoCmd).toEqual({ text: refusal, ok: false, executed: false, toolName: 'shell' })
+
+  // End-to-end runAgent with shellRefusal: no exec, no possible_outside_write
+  f.replies.push(
+    toolReply([['shell', { command: 'echo x > /etc/outside' }]]),
+    reply({ content: 'done without shell' }),
+  )
+  const settings: Settings = { baseUrl: 'https://a.example.invalid/v1', apiKey: '', model: 'm' }
+  const out = await runAgent({ prompt: 'try shell', mode: 'write' }, settings, f.deps)
+  expect('result' in out).toBe(true)
+  if ('result' in out) {
+    const parsed = JSON.parse(out.result) as { result: string; possible_outside_write?: boolean }
+    expect(parsed.result).toBe('done without shell')
+    expect(parsed.possible_outside_write).toBeUndefined()
+  }
+  expect(f.execs).toEqual([])
+  const sentReq = JSON.parse(JSON.stringify(f.requests[0]!.init.body)) as string
+  expect(sentReq).not.toContain('"name":"shell"')
+
+  // Host-tool mode ignores shellRefusal
+  const hostDeps: Deps = {
+    ...f.deps,
+    execHostTool: async () => ({ text: 'ok', ok: true }),
+  }
+  expect(toolSchemas(hostDeps, 'write').map(s => s.function.name)).toContain('Bash')
+})
+
+test('MUT-06 (D26): readDenyRoots blocks portable read_file, grep, glob including symlinks while allowing spill files', async () => {
+  const f = fakeTree({
+    links: new Map([
+      ['/link', '/cfg'],
+      ['/alias', '/real'],
+    ]),
+  })
+  f.files.set('/cfg/keys/a.key', 'SECRET-KEY-TOKEN')
+  f.files.set('/cfg-other/ok.txt', 'SECRET-KEY-TOKEN')
+  f.files.set('/work/ok.txt', 'SECRET-KEY-TOKEN')
+  f.files.set('/real/protected/secret.txt', 'SECRET-KEY-TOKEN')
+  f.files.set('/data/outputs/c1/1.txt', 'spill line 1\nspill line 2')
+  f.files.set('/data/outputs/c2/1.txt', 'other conv secret')
+  f.files.set('/data/conversations/c1.json', '{"endpoint":"lab"}')
+
+  const deps: Deps = { ...f.deps, readDenyRoots: ['/cfg'] }
+  // Direct read_file, grep, glob targeting /cfg are refused
+  const rf = await runToolDetailed(call('read_file', { path: '/cfg/keys/a.key' }), '/work', deps, 'read_only')
+  expect(rf).toEqual({
+    text: 'Error: refusing to read inside a protected folder (/cfg)',
+    executed: false,
+    ok: false,
+    toolName: 'read_file',
+  })
+  const gp = await runToolDetailed(call('grep', { pattern: 'SECRET', path: '/cfg' }), '/work', deps, 'read_only', { writeRoot: '/' })
+  expect(gp).toEqual({
+    text: 'Error: refusing to read inside a protected folder (/cfg)',
+    executed: false,
+    ok: false,
+    toolName: 'grep',
+  })
+  const gl = await runToolDetailed(call('glob', { pattern: '**/*.key', path: '/cfg' }), '/work', deps, 'read_only', { writeRoot: '/' })
+  expect(gl).toEqual({
+    text: 'Error: refusing to read inside a protected folder (/cfg)',
+    executed: false,
+    ok: false,
+    toolName: 'glob',
+  })
+
+  // Prefix sibling /cfg-other and /work/ok.txt are still readable
+  expect(await runTool(call('read_file', { path: '/cfg-other/ok.txt' }), '/work', deps, 'read_only')).toBe('SECRET-KEY-TOKEN')
+  expect(await runTool(call('read_file', { path: '/work/ok.txt' }), '/work', deps, 'read_only')).toBe('SECRET-KEY-TOKEN')
+
+  // grep and glob from '/' list nothing under /cfg and never read /cfg/keys/a.key
+  const readHits: string[] = []
+  const origRead = deps.readFile
+  const trackedDeps: Deps = {
+    ...deps,
+    readFile: async p => { readHits.push(p); return origRead(p) },
+  }
+  const rootGrep = await runTool(call('grep', { pattern: 'SECRET', path: '/' }), '/work', trackedDeps, 'read_only', { writeRoot: '/' })
+  expect(rootGrep).not.toContain('/cfg/')
+  expect(rootGrep).toContain('/work/ok.txt')
+  expect(rootGrep).toContain('/cfg-other/ok.txt')
+  expect(readHits).not.toContain('/cfg/keys/a.key')
+
+  const rootGlob = await runTool(call('glob', { pattern: '**/*.key', path: '/' }), '/work', trackedDeps, 'read_only', { writeRoot: '/' })
+  expect(rootGlob).toBe('No files')
+
+  // Symlink /link -> /cfg with readDenyRoots: ['/link'] blocks /cfg/keys/a.key
+  const linkRootDeps: Deps = { ...f.deps, readDenyRoots: ['/link'] }
+  const viaLink = await runToolDetailed(call('read_file', { path: '/cfg/keys/a.key' }), '/work', linkRootDeps, 'read_only')
+  expect(viaLink.ok).toBe(false)
+  expect(viaLink.text).toBe('Error: refusing to read inside a protected folder (/link)')
+
+  // Symlinked path /link/keys/a.key with readDenyRoots: ['/cfg'] is blocked too
+  const targetViaLink = await runToolDetailed(call('read_file', { path: '/link/keys/a.key' }), '/work', deps, 'read_only')
+  expect(targetViaLink.ok).toBe(false)
+  expect(targetViaLink.text).toBe('Error: refusing to read inside a protected folder (/cfg)')
+
+  // Symlinked ancestor /alias -> /real: walk starting at /real skips /real/protected
+  const aliasDeps: Deps = { ...f.deps, readDenyRoots: ['/alias/protected'] }
+  const walkReal = await runTool(call('grep', { pattern: 'SECRET', path: '/real' }), '/real', aliasDeps, 'read_only', { writeRoot: '/real' })
+  expect(walkReal).toBe('No matches')
+
+  // readDenyRoots: ['/data'] still allows active conversation's spill file under /data/outputs/c1/
+  const dataDenyDeps: Deps = { ...f.deps, readDenyRoots: ['/data'] }
+  const spillRead = await runToolDetailed(
+    call('read_file', { path: '/data/outputs/c1/1.txt', offset: 1, limit: 1 }),
+    '/work',
+    dataDenyDeps,
+    'read_only',
+    { conversationId: 'c1' },
+  )
+  expect(spillRead.ok).toBe(true)
+  expect(spillRead.text).toContain('spill line 1')
+
+  // Other conversation's spill file and conversation history under /data are refused
+  const otherConv = await runToolDetailed(
+    call('read_file', { path: '/data/outputs/c2/1.txt' }),
+    '/work',
+    dataDenyDeps,
+    'read_only',
+    { conversationId: 'c1' },
+  )
+  expect(otherConv.ok).toBe(false)
+  expect(otherConv.text).toBe('Error: refusing to read inside a protected folder (/data)')
+
+  const histRead = await runToolDetailed(
+    call('read_file', { path: '/data/conversations/c1.json' }),
+    '/work',
+    dataDenyDeps,
+    'read_only',
+    { conversationId: 'c1' },
+  )
+  expect(histRead.ok).toBe(false)
+  expect(histRead.text).toBe('Error: refusing to read inside a protected folder (/data)')
+})
+
+test('MUT-06 (D21): realPathOf resolves existing ancestor symlinks and appends missing segments', async () => {
+  const f = fakeTree({ links: new Map([['/work/sub', '/real/target']]) })
+  f.files.set('/real/target/exists.txt', 'hi')
+  const stat = f.deps.statFile!
+  expect(await realPathOf(stat, '/work', 'sub/missing/file.txt')).toBe('/real/target/missing/file.txt')
+  expect(await realPathOf(stat, '/work', '/work/sub/exists.txt')).toBe('/real/target/exists.txt')
+
+  const failingStat: NonNullable<Deps['statFile']> = async () => {
+    throw new Error('EACCES: permission denied')
+  }
+  expect(await realPathOf(failingStat, '/work', '/work/sub')).toBeUndefined()
 })

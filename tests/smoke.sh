@@ -6,9 +6,13 @@ tmp=$(cd "$(mktemp -d)" && pwd -P) # the physical path: a TMPDIR ending in `/` g
 trap 'rm -rf "$tmp"' EXIT
 
 for file in $(rg --files "$root/plugins" | rg '/(bin/|[^/]+\.sh$)'); do
-    # A python3 helper (skills/task-draft/bin) is parsed by python, every other one by bash.
+    # A python3 helper (skills/task-draft/bin) is parsed by python, a node helper by node, every other one by bash.
     if head -1 "$file" | rg -q '^#!/usr/bin/env python3$'; then
         python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$file"
+    elif head -1 "$file" | rg -q '^#!/usr/bin/env node$'; then
+        if command -v node >/dev/null 2>&1; then
+            node --check "$file"
+        fi
     else
         bash -n "$file"
     fi
@@ -215,6 +219,29 @@ printf '%s\n' 'base http://localhost:4000/v1' 'base https://openrouter.ai/api/v1
 [ -z "$(mutualist_leak_hits "$fix/leak-ok.md")" ] || { echo "mutualist: the leak check hits clean text:"; mutualist_leak_hits "$fix/leak-ok.md"; exit 1; }
 hits=$(mutualist_core_hits "$mutualist/core")
 [ -z "$hits" ] || { echo "mutualist: core/ uses \$., claude-code or a Node module:"; printf '%s\n' "$hits"; exit 1; }
+node_import_ok="(from|import|require)\\s*\\(?\\s*$q(node:[a-z_/]+|\\./[A-Za-z0-9._-]+|\\.\\./\\.\\./core/[A-Za-z0-9._-]+)$q"
+node_import_any="(from|import|require)\\s*\\(?\\s*$q[^\\x22\\x27]+$q"
+mutualist_node_hits() {
+    rg -n -e '\$\.' -e 'claude-code' "$@" || true
+    { rg -n -e "$node_import_any" "$@" || true; } | rg -v -e "$node_import_ok" || true
+}
+n=0
+while IFS= read -r line; do
+    n=$((n + 1))
+    printf '%s\n' "$line" >"$fix/node-bad-$n.ts"
+    [ -n "$(mutualist_node_hits "$fix/node-bad-$n.ts")" ] || { echo "mutualist: the node check misses: $line"; exit 1; }
+done <<'EOF'
+import x from 'claude-code/x'
+const text = await $.fs.read(path)
+import 'lodash'
+import z from '../claude-code/register'
+const fs = require('fs')
+EOF
+printf '%s\n' "import { x } from 'node:fs'" "import { y } from '../../core/loop'" "import { z } from './policy'" \
+    "const { readFileSync } = require('node:fs')" 'await import(pathToFileURL(loaderPath).href)' >"$fix/node-ok.ts"
+[ -z "$(mutualist_node_hits "$fix/node-ok.ts")" ] || { echo "mutualist: the node check hits clean code:"; mutualist_node_hits "$fix/node-ok.ts"; exit 1; }
+hits=$(mutualist_node_hits "$mutualist/hosts/node" "$mutualist/bin/mutualist" "$mutualist/skills/mutualist/bin")
+[ -z "$hits" ] || { echo "mutualist: hosts/node/ or bin/ uses forbidden imports or \$.:"; printf '%s\n' "$hits"; exit 1; }
 hits=$(rg -l -e '\$\.' -g '*.ts' -g '*.tsx' -g '*.js' -g '*.mjs' "$mutualist" | rg -v -e '/hosts/claude-code/|/hooks/|/tests/|\.test\.tsx?$' || true)
 [ -z "$hits" ] || { echo "mutualist: \$. outside hosts/claude-code/, hooks/ and the tests:"; printf '%s\n' "$hits"; exit 1; }
 hits=$(mutualist_leak_hits "$mutualist")
@@ -794,6 +821,21 @@ bash "$root/tests/mutualist-verify.sh" >/dev/null 2>&1 || { echo "tests/mutualis
 core_tests_out=$(bash "$root/plugins/mutualist/tests/run-core-tests.sh" 2>&1) ||
     { echo "plugins/mutualist/tests/run-core-tests.sh failed; run it alone for the reason"; exit 1; }
 printf '%s\n' "$core_tests_out" | rg '^(SKIP|run-core-tests:)' || true
+if command -v node >/dev/null 2>&1; then
+    node_ver=$(node -p 'process.versions.node')
+    node_maj=${node_ver%%.*}
+    node_rest=${node_ver#*.}
+    node_min=${node_rest%%.*}
+    if [ "$node_maj" -gt 22 ] || { [ "$node_maj" -eq 22 ] && [ "$node_min" -ge 15 ]; }; then
+        node_tests_out=$(node "$root/plugins/mutualist/tests/node/run-node-tests.mjs" 2>&1) ||
+            { echo "plugins/mutualist/tests/node/run-node-tests.mjs failed; run it alone for the reason"; printf '%s\n' "$node_tests_out"; exit 1; }
+        printf '%s\n' "$node_tests_out" | rg '^node tests:' || true
+    else
+        echo "SKIP run-node-tests.mjs: node $node_ver (< 22.15)"
+    fi
+else
+    echo "SKIP run-node-tests.mjs: node not installed"
+fi
 
 # Ported behaviour is written in junk-drawer's own words: the name of the code it was ported from appears in no file
 # of the repo (tracked or new; .git, the local plans and the orchestrator's store aside). The name is spelled here by

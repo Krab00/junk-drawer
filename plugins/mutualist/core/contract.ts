@@ -196,6 +196,8 @@ export interface Deps {
   snapshotMaxEntries?: number
   snapshotIgnore?: readonly string[]
   exec(command: string, opts: { cwd: string; timeoutMs: number }): Promise<ExecResult> // bash -c; rejects on timeout
+  shellRefusal?: string // when set, portable mode offers no shell tool; a shell call returns this text and runs nothing
+  readDenyRoots?: readonly string[] // protected roots that portable read_file, grep, and glob refuse to read inside
   execArgv?: (
     argv: string[],
     opts: {

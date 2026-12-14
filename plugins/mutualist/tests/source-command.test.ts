@@ -6,6 +6,7 @@ import {
   hasKeyOption,
   maskKeyOptions,
   runSourceCommand,
+  runSourceCommandTokens,
 } from '../core/source-command'
 import type { SourceCommandEnv } from '../core/source-command'
 import { fakeDeps, noHostWords } from './fake-deps'
@@ -13,6 +14,11 @@ import type { Fake } from './fake-deps'
 
 const CONFIG_DIR = '/home/u/.config/mutualist'
 const SHARED_FILE = CONFIG_DIR + '/endpoints.json'
+const CC_HOST_TEXT: NonNullable<SourceCommandEnv['hostText']> = {
+  settingsName: '/config',
+  commandName: '/mutualist:source',
+  reloadHint: 'The next Agent call uses it; the Agent tool description shows it after /reload-plugins or in a new session.',
+}
 const SETTINGS: Settings = {
   baseUrl: 'https://api.example.invalid/v1',
   apiKey: 'CONF-KEY-1',
@@ -28,6 +34,7 @@ function makeEnv(opts?: {
   removeFile?: boolean
   listDir?: boolean
   statFile?: Fake['deps']['statFile']
+  countPinned?: SourceCommandEnv['countPinned']
 }) {
   const f = fakeDeps()
   const calls: string[] = []
@@ -112,6 +119,7 @@ function makeEnv(opts?: {
       doctorInputs.push(input)
       return defaultReport
     },
+    ...(opts?.countPinned ? { countPinned: opts.countPinned } : {}),
   }
 
   return { f, env, calls, doctorInputs }
@@ -184,7 +192,7 @@ test('AC2: list prints try order, hosts, models, priorities, default choice, key
   ].join('\n'))
 
   // No file and no Configure endpoint -> header + No sources line
-  const emptyNone = makeEnv({ settings: { baseUrl: '', apiKey: '', model: '' } })
+  const emptyNone = makeEnv({ settings: { baseUrl: '', apiKey: '', model: '' }, hostText: CC_HOST_TEXT })
   const resNone = await runSourceCommand('list', emptyNone.env)
   expect(resNone.failed).toBe(false)
   expect(resNone.text).toBe([
@@ -220,7 +228,7 @@ test('AC2: list prints try order, hosts, models, priorities, default choice, key
 })
 
 test('AC3: add, edit, remove, default, and priority change JSON via core/sources.ts and print T6/T6n/T7', async () => {
-  const { f, env } = makeEnv({ hostText: { settingsName: '/config' } })
+  const { f, env } = makeEnv({ hostText: CC_HOST_TEXT })
   const k1 = CONFIG_DIR + '/k1.key'
   f.files.set(k1, 'FILE-KEY-1')
 
@@ -548,7 +556,7 @@ test('AC6: remove warns with pinned conversation count (T8), unknown count (T9),
   const seed = JSON.stringify({ endpoints: [{ name: 'fast', base_url: 'https://api.example.invalid/v1', model: 'm' }] })
 
   // 2 pinned -> T6 + T8
-  const w2 = makeEnv()
+  const w2 = makeEnv({ hostText: CC_HOST_TEXT })
   w2.f.files.set(SHARED_FILE, seed)
   w2.f.files.set('/data/conversations/a.json', JSON.stringify({ endpoint: 'fast' }))
   w2.f.files.set('/data/conversations/b.json', JSON.stringify({ endpoint: 'fast' }))
@@ -561,7 +569,7 @@ test('AC6: remove warns with pinned conversation count (T8), unknown count (T9),
   ].join('\n'))
 
   // 0 pinned -> T6 only
-  const w0 = makeEnv()
+  const w0 = makeEnv({ hostText: CC_HOST_TEXT })
   w0.f.files.set(SHARED_FILE, seed)
   w0.f.files.set('/data/conversations/c.json', JSON.stringify({ endpoint: 'other' }))
   const r0 = await runSourceCommand('remove fast', w0.env)
@@ -569,7 +577,7 @@ test('AC6: remove warns with pinned conversation count (T8), unknown count (T9),
   expect(r0.text).not.toContain('Warning:')
 
   // listDir absent -> T6 + T9
-  const wUnk = makeEnv({ listDir: false })
+  const wUnk = makeEnv({ listDir: false, hostText: CC_HOST_TEXT })
   wUnk.f.files.set(SHARED_FILE, seed)
   const rUnk = await runSourceCommand('remove fast', wUnk.env)
   expect(rUnk.failed).toBe(false)
@@ -610,7 +618,7 @@ test('D18, target errors (T3/T4), no-change (T6n), and symlink before/after dete
   const noTargetNoCfg = makeEnv({
     settings: { baseUrl: '', apiKey: '', model: '', endpointsFile: '' },
     configDir: undefined,
-    hostText: { settingsName: '/config' },
+    hostText: CC_HOST_TEXT,
   })
   const rListT3Empty = await runSourceCommand('list', noTargetNoCfg.env)
   expect(rListT3Empty.failed).toBe(false)
@@ -634,14 +642,14 @@ test('D18, target errors (T3/T4), no-change (T6n), and symlink before/after dete
     'default a',
     'priority a 1',
   ]) {
-    const wBot = makeEnv({ byPerson: false })
+    const wBot = makeEnv({ byPerson: false, hostText: CC_HOST_TEXT })
     wBot.f.files.set(SHARED_FILE, JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'm' }] }))
     const r = await runSourceCommand(writeCmd, wBot.env)
     expect(r.failed).toBe(true)
     expect(r.text).toBe('mutualist: /mutualist:source changes sources only when you type it; nothing was changed.')
     expect(wBot.calls).toEqual([])
   }
-  const wBotRead = makeEnv({ byPerson: false })
+  const wBotRead = makeEnv({ byPerson: false, hostText: CC_HOST_TEXT })
   expect((await runSourceCommand('list', wBotRead.env)).failed).toBe(false)
   expect((await runSourceCommand('test', wBotRead.env)).failed).toBe(false)
 
@@ -656,6 +664,7 @@ test('D18, target errors (T3/T4), no-change (T6n), and symlink before/after dete
 
   // Symlink target resolved by readTargetText gives T6, not T6n
   const wLink = makeEnv({
+    hostText: CC_HOST_TEXT,
     statFile: async p => {
       if (p === SHARED_FILE) return { kind: 'file', size: 1, mtimeMs: 0, isLink: true, realPath: '/dot/ep.json' }
       throw new Error('ENOENT')
@@ -700,7 +709,7 @@ test('D17: hasKeyOption, maskKeyOptions, and tokenizing handle quotes, unclosed 
 })
 
 test('T2: every parse error reason and usage line matches the spec verbatim', async () => {
-  const { env } = makeEnv()
+  const { env } = makeEnv({ hostText: CC_HOST_TEXT })
   const allUsage = [
     '/mutualist:source list',
     '/mutualist:source add <name> [--base-url <url>] [--model <id>] [--models a,b] [--runner builtin|opencode|pi] [--priority N] [--default] [--key-file <path>] [--context-tokens N]',
@@ -799,8 +808,86 @@ test('AC2 (MUT-05): source command without hostText uses neutral settings wordin
   }))
   const rT6 = await runSourceCommand('default default', t6Env.env)
   expect(rT6.failed).toBe(false)
-  expect(rT6.text).toBe(
-    'Saved /home/u/e.json: the settings endpoint is the default. The next Agent call uses it; the Agent tool description shows it after /reload-plugins or in a new session.',
-  )
+  expect(rT6.text).toBe('Saved /home/u/e.json: the settings endpoint is the default. The next call uses it.')
   noHostWords(rT6.text)
+})
+
+test('MUT-06 (D15 / D30): hostText commandName/reloadHint, runSourceCommandTokens, usage flag, and countPinned hook', async () => {
+  // Custom hostText commandName & reloadHint
+  const custom = makeEnv({ hostText: { commandName: 'mutualist source', reloadHint: 'X.' } })
+  const rCustomAdd = await runSourceCommand('add fast --base-url https://a.example.invalid/v1 --model m', custom.env)
+  expect(rCustomAdd).toEqual({
+    failed: false,
+    text: `Saved ${SHARED_FILE}: added fast. X.\nNew file: keep its folder readable by you only (chmod 700 ${CONFIG_DIR}).`,
+  })
+  const rCustomUsage = await runSourceCommandTokens(['bogus'], custom.env)
+  expect(rCustomUsage.failed).toBe(true)
+  expect(rCustomUsage.usage).toBe(true)
+  expect(rCustomUsage.text).toContain('mutualist source list;')
+
+  const nonPerson = makeEnv({ byPerson: false, hostText: { commandName: 'mutualist source', reloadHint: 'X.' } })
+  const rCustomT15 = await runSourceCommandTokens(['add', 'x', '--base-url', 'https://x.example.invalid/v1', '--model', 'm'], nonPerson.env)
+  expect(rCustomT15).toEqual({
+    failed: true,
+    usage: false,
+    text: 'mutualist: mutualist source changes sources only when you type it; nothing was changed.',
+  })
+
+  // Claude Code hostText produces exact MUT-04 wording
+  const cc = makeEnv({ hostText: CC_HOST_TEXT })
+  const rCc = await runSourceCommandTokens(['add', 'fast', '--base-url', 'https://a.example.invalid/v1', '--model', 'm'], cc.env)
+  expect(rCc).toEqual({
+    failed: false,
+    usage: false,
+    text: `Saved ${SHARED_FILE}: added fast. The next Agent call uses it; the Agent tool description shows it after /reload-plugins or in a new session.\nNew file: keep its folder readable by you only (chmod 700 ${CONFIG_DIR}).`,
+  })
+
+  // Empty token value is preserved (not treated as missing option value)
+  const emptyVal = makeEnv()
+  const rEmptyModel = await runSourceCommandTokens(['add', 'x', '--base-url', 'https://x.example.invalid/v1', '--model', ''], emptyVal.env)
+  expect(rEmptyModel.failed).toBe(true)
+  expect(rEmptyModel.usage).toBe(false)
+  expect(rEmptyModel.text).toContain('needs a non-empty string model')
+
+  // Token key scan -> T1, usage: false
+  for (const toks of [['--api-key=v'], ['add', 'x', '--api-key', 'v'], ['edit', 'x', '--key=v'], ['add', 'x', '--api_key', 'v']]) {
+    const rKey = await runSourceCommandTokens(toks, emptyVal.env)
+    expect(rKey).toEqual({ text: KEY_ARGUMENT_REFUSAL, failed: true, usage: false })
+  }
+
+  // usage flag: true for T2, false for T1, T6, and T13
+  const rT2 = await runSourceCommandTokens(['list', '--probe'], emptyVal.env)
+  expect(rT2.usage).toBe(true)
+  expect(rT2.failed).toBe(true)
+
+  const t13Env = makeEnv()
+  t13Env.f.files.set(SHARED_FILE, JSON.stringify({ endpoints: [{ name: 'fast', base_url: 'https://a.example.invalid/v1', model: 'm' }] }))
+  const origRead = t13Env.f.deps.readFile
+  let readN = 0
+  t13Env.f.deps.readFile = async p => {
+    const txt = await origRead(p)
+    if (p === SHARED_FILE && ++readN === 2) return JSON.stringify({ endpoints: [{ name: 'fast', base_url: 'https://a.example.invalid/v1', model: 'other' }] })
+    return txt
+  }
+  const rT13 = await runSourceCommandTokens(['priority', 'fast', '2'], t13Env.env)
+  expect(rT13.failed).toBe(true)
+  expect(rT13.usage).toBe(false)
+  expect(rT13.text).toContain('was changed by another writer')
+
+  // countPinned hook overrides default conversation counting
+  const pinnedSeen: string[] = []
+  const wHook = makeEnv({
+    countPinned: async name => { pinnedSeen.push(name); return 3 },
+  })
+  wHook.f.files.set(SHARED_FILE, JSON.stringify({ endpoints: [{ name: 'fast', base_url: 'https://a.example.invalid/v1', model: 'm' }] }))
+  const rHook = await runSourceCommandTokens(['remove', 'fast'], wHook.env)
+  expect(pinnedSeen).toEqual(['fast'])
+  expect(rHook.failed).toBe(false)
+  expect(rHook.text).toContain('Warning: 3 saved conversation(s) are pinned to fast;')
+
+  const wHookUndef = makeEnv({ countPinned: async () => undefined })
+  wHookUndef.f.files.set(SHARED_FILE, JSON.stringify({ endpoints: [{ name: 'fast', base_url: 'https://a.example.invalid/v1', model: 'm' }] }))
+  const rHookUndef = await runSourceCommandTokens(['remove', 'fast'], wHookUndef.env)
+  expect(rHookUndef.failed).toBe(false)
+  expect(rHookUndef.text).toContain('Warning: saved conversations could not be counted;')
 })

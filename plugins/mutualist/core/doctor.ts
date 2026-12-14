@@ -20,11 +20,12 @@ import {
   unknownEndpointText,
 } from './endpoints'
 import type { PluginContext } from './endpoints'
-import { OPTIONAL_HOST_TOOLS, REQUIRED_HOST_TOOLS_READ_ONLY, REQUIRED_HOST_TOOLS_WRITE } from './tools'
+import { OPTIONAL_HOST_TOOLS, REQUIRED_HOST_TOOLS_READ_ONLY, REQUIRED_HOST_TOOLS_WRITE, toolSchemas } from './tools'
 
 export interface DoctorHostState {
   version: string
   availableTools: string[]
+  portable?: boolean
   permissionSample: {
     Read: DoctorPermissionVerdict
     Edit: DoctorPermissionVerdict
@@ -252,6 +253,9 @@ export async function runDoctor(
       endpointReports.push(entry)
   }
 
+  const availableTools = hostState.portable
+    ? toolSchemas(deps, 'write').map(s => s.function.name)
+    : hostState.availableTools
   const configError = 'deny' in listed ? listed.deny : filterError
   const report: DoctorReport = {
     plugin_id: pluginCtx.pluginId ?? 'mutualist',
@@ -261,12 +265,16 @@ export async function runDoctor(
     endpoints_file: listed.endpointsFile,
     ...(configError !== undefined ? { config_error: scrub(configError) } : {}),
     endpoints: endpointReports,
-    available_tools: hostState.availableTools,
-    missing_required_tools: {
-      read_only: REQUIRED_HOST_TOOLS_READ_ONLY.filter(t => !hostState.availableTools.includes(t)),
-      write: REQUIRED_HOST_TOOLS_WRITE.filter(t => !hostState.availableTools.includes(t)),
-    },
-    missing_optional_tools: OPTIONAL_HOST_TOOLS.filter(t => !hostState.availableTools.includes(t)),
+    available_tools: availableTools,
+    missing_required_tools: hostState.portable
+      ? { read_only: [], write: [] }
+      : {
+          read_only: REQUIRED_HOST_TOOLS_READ_ONLY.filter(t => !availableTools.includes(t)),
+          write: REQUIRED_HOST_TOOLS_WRITE.filter(t => !availableTools.includes(t)),
+        },
+    missing_optional_tools: hostState.portable
+      ? []
+      : OPTIONAL_HOST_TOOLS.filter(t => !availableTools.includes(t)),
     permission_sample: hostState.permissionSample,
   }
   return JSON.parse(scrub(JSON.stringify(report))) as DoctorReport

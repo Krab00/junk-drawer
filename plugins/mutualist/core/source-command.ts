@@ -1,6 +1,13 @@
 import { DEFAULT_ENDPOINT } from './contract'
 import type { Deps, DoctorReport, Endpoint, Settings } from './contract'
-import { endpointHost, hasConfigureEndpoint, NEUTRAL_SETTINGS_NAME, orderEndpoints } from './endpoints'
+import {
+  endpointHost,
+  hasConfigureEndpoint,
+  NEUTRAL_COMMAND_NAME,
+  NEUTRAL_RELOAD_HINT,
+  NEUTRAL_SETTINGS_NAME,
+  orderEndpoints,
+} from './endpoints'
 import type { HostText } from './endpoints'
 import { countPinnedConversations } from './history'
 import {
@@ -21,6 +28,7 @@ export interface SourceCommandEnv {
   byPerson: boolean // true only for origin.kind composer or bridge (D18)
   deps: Deps
   doctor(input: { endpoint?: string; probe_model: boolean }): Promise<DoctorReport>
+  countPinned?: (name: string) => Promise<number | undefined>
 }
 
 export const KEY_ARGUMENT_REFUSAL =
@@ -42,27 +50,32 @@ const KNOWN_OPTIONS = new Set([...Object.keys(OPTION_FIELDS), '--probe'])
 const WRITE_OPTION_NAMES = new Set(Object.keys(OPTION_FIELDS))
 const EDIT_NONE_OPTIONS = new Set(['--models', '--priority', '--key-file', '--context-tokens'])
 
-const USAGE = {
-  list: '/mutualist:source list',
-  add: '/mutualist:source add <name> [--base-url <url>] [--model <id>] [--models a,b] [--runner builtin|opencode|pi] [--priority N] [--default] [--key-file <path>] [--context-tokens N]',
-  edit: '/mutualist:source edit <name> [the add options; none removes --models, --priority, --key-file, --context-tokens]',
-  remove: '/mutualist:source remove <name>',
-  default: '/mutualist:source default <name>',
-  priority: '/mutualist:source priority <name> <N|none>',
-  test: '/mutualist:source test [<name>] [--probe]',
-} as const
+function makeUsage(commandName: string) {
+  return {
+    list: `${commandName} list`,
+    add: `${commandName} add <name> [--base-url <url>] [--model <id>] [--models a,b] [--runner builtin|opencode|pi] [--priority N] [--default] [--key-file <path>] [--context-tokens N]`,
+    edit: `${commandName} edit <name> [the add options; none removes --models, --priority, --key-file, --context-tokens]`,
+    remove: `${commandName} remove <name>`,
+    default: `${commandName} default <name>`,
+    priority: `${commandName} priority <name> <N|none>`,
+    test: `${commandName} test [<name>] [--probe]`,
+  } as const
+}
 
-type Subcommand = keyof typeof USAGE
+type UsageMap = ReturnType<typeof makeUsage>
+type Subcommand = keyof UsageMap
 
-const ALL_USAGE = [
-  USAGE.list,
-  USAGE.add,
-  USAGE.edit,
-  USAGE.remove,
-  USAGE.default,
-  USAGE.priority,
-  USAGE.test,
-].join('; ')
+function allUsage(usage: UsageMap): string {
+  return [
+    usage.list,
+    usage.add,
+    usage.edit,
+    usage.remove,
+    usage.default,
+    usage.priority,
+    usage.test,
+  ].join('; ')
+}
 
 const isWs = (ch: string): boolean => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r'
 const isQuote = (ch: string): boolean => ch === '"' || ch === "'"
@@ -81,6 +94,12 @@ function findKeyOptionAt(
     }
   }
   return undefined
+}
+
+export function hasKeyOptionToken(tokens: readonly string[]): boolean {
+  return tokens.some(tok =>
+    KEY_OPTION_NAMES.some(opt => tok === opt || tok.startsWith(opt + '=')),
+  )
 }
 
 export function hasKeyOption(args: string): boolean {
@@ -186,8 +205,9 @@ function parseOptions(
   tokens: string[],
   startIdx: number,
   sub: 'add' | 'edit' | 'test',
+  usageMap: UsageMap,
 ): { fields: Record<string, unknown>; probe: boolean; count: number } | { error: string } {
-  const usage = USAGE[sub]
+  const usage = usageMap[sub]
   const fields: Record<string, unknown> = {}
   const seen = new Set<string>()
   let probe = false
@@ -255,16 +275,14 @@ function parseOptions(
   return { fields, probe, count }
 }
 
-function parseCommand(args: string): ParsedCommand | { error: string } {
-  const tokRes = tokenize(args)
-  if ('error' in tokRes) return usageError(tokRes.error, ALL_USAGE)
-  const { tokens } = tokRes
-  if (tokens.length === 0) return usageError('a subcommand is needed', ALL_USAGE)
+function parseCommandTokens(tokens: string[], usageMap: UsageMap): ParsedCommand | { error: string } {
+  const all = allUsage(usageMap)
+  if (tokens.length === 0) return usageError('a subcommand is needed', all)
 
   const rawSub = tokens[0]!
-  if (!(rawSub in USAGE)) return usageError('unknown subcommand', ALL_USAGE)
+  if (!(rawSub in usageMap)) return usageError('unknown subcommand', all)
   const sub = rawSub as Subcommand
-  const usage = USAGE[sub]
+  const usage = usageMap[sub]
 
   if (sub === 'list') {
     if (tokens.length > 1) {
@@ -281,7 +299,7 @@ function parseCommand(args: string): ParsedCommand | { error: string } {
     if (idx < tokens.length && !tokens[idx]!.startsWith('--')) {
       name = tokens[idx++]!
     }
-    const parsedOpts = parseOptions(tokens, idx, 'test')
+    const parsedOpts = parseOptions(tokens, idx, 'test', usageMap)
     if ('error' in parsedOpts) return parsedOpts
     return { sub: 'test', ...(name !== undefined ? { name } : {}), probe: parsedOpts.probe }
   }
@@ -319,7 +337,7 @@ function parseCommand(args: string): ParsedCommand | { error: string } {
     return { sub: 'priority', name, priority }
   }
 
-  const parsedOpts = parseOptions(tokens, 2, sub)
+  const parsedOpts = parseOptions(tokens, 2, sub, usageMap)
   if ('error' in parsedOpts) return parsedOpts
   if (sub === 'edit' && parsedOpts.count === 0) return usageError('edit needs at least one option', usage)
   return { sub, name, fields: parsedOpts.fields }
@@ -402,19 +420,22 @@ function formatTestReport(report: DoctorReport, probe: boolean): { text: string;
 const isWriteSub = (sub: Subcommand): boolean =>
   sub === 'add' || sub === 'edit' || sub === 'remove' || sub === 'default' || sub === 'priority'
 
-export async function runSourceCommand(
-  args: string,
+export async function runSourceCommandTokens(
+  tokens: string[],
   env: SourceCommandEnv,
-): Promise<{ text: string; failed: boolean }> {
-  if (hasKeyOption(args)) return { text: KEY_ARGUMENT_REFUSAL, failed: true }
+): Promise<{ text: string; failed: boolean; usage: boolean }> {
+  if (hasKeyOptionToken(tokens)) return { text: KEY_ARGUMENT_REFUSAL, failed: true, usage: false }
 
-  const parsed = parseCommand(args)
-  if ('error' in parsed) return { text: parsed.error, failed: true }
+  const commandName = env.hostText?.commandName ?? NEUTRAL_COMMAND_NAME
+  const usageMap = makeUsage(commandName)
+  const parsed = parseCommandTokens(tokens, usageMap)
+  if ('error' in parsed) return { text: parsed.error, failed: true, usage: true }
 
   if (isWriteSub(parsed.sub) && !env.byPerson) {
     return {
-      text: 'mutualist: /mutualist:source changes sources only when you type it; nothing was changed.',
+      text: `mutualist: ${commandName} changes sources only when you type it; nothing was changed.`,
       failed: true,
+      usage: false,
     }
   }
 
@@ -423,10 +444,12 @@ export async function runSourceCommand(
       ...(parsed.name !== undefined ? { endpoint: parsed.name } : {}),
       probe_model: parsed.probe,
     })
-    return formatTestReport(report, parsed.probe)
+    const formatted = formatTestReport(report, parsed.probe)
+    return { ...formatted, usage: false }
   }
 
   const settingsName = env.hostText?.settingsName ?? NEUTRAL_SETTINGS_NAME
+  const reloadHint = env.hostText?.reloadHint ?? NEUTRAL_RELOAD_HINT
   const target = sourcesTarget(env.settings, env.configDir, settingsName)
   const hasConfigEp = hasConfigureEndpoint(env.settings)
   const configure: Endpoint | undefined = hasConfigEp
@@ -436,12 +459,12 @@ export async function runSourceCommand(
   if (parsed.sub === 'list') {
     if ('error' in target) {
       if (env.settings.endpointsFile) {
-        return { text: `mutualist: ${target.error}`, failed: true }
+        return { text: `mutualist: ${target.error}`, failed: true, usage: false }
       }
       const lines = ['Endpoints file: none', `mutualist: ${target.error}`]
       if (configure) lines.push(...(await formatListRows([], configure, env.settings, env.deps, settingsName)))
-      else lines.push('No sources. Add one with /mutualist:source add <name> --base-url <url> --model <id>.')
-      return { text: lines.join('\n'), failed: false }
+      else lines.push(`No sources. Add one with ${commandName} add <name> --base-url <url> --model <id>.`)
+      return { text: lines.join('\n'), failed: false, usage: false }
     }
 
     const header = target.opts?.sharedDir
@@ -457,20 +480,21 @@ export async function runSourceCommand(
       Object.keys(sourceOpts).length > 0 ? sourceOpts : undefined,
     )
     if ('error' in entriesRes) {
-      return { text: `${header}\nmutualist: ${entriesRes.error}`, failed: true }
+      return { text: `${header}\nmutualist: ${entriesRes.error}`, failed: true, usage: false }
     }
     if (!configure && entriesRes.entries.length === 0) {
       return {
-        text: `${header}\nNo sources. Add one with /mutualist:source add <name> --base-url <url> --model <id>.`,
+        text: `${header}\nNo sources. Add one with ${commandName} add <name> --base-url <url> --model <id>.`,
         failed: false,
+        usage: false,
       }
     }
     const rows = await formatListRows(entriesRes.entries, configure, env.settings, env.deps, settingsName)
-    return { text: [header, ...rows].join('\n'), failed: false }
+    return { text: [header, ...rows].join('\n'), failed: false, usage: false }
   }
 
   if ('error' in target) {
-    return { text: `mutualist: ${target.error}`, failed: true }
+    return { text: `mutualist: ${target.error}`, failed: true, usage: false }
   }
 
   if (
@@ -478,7 +502,7 @@ export async function runSourceCommand(
     (parsed.sub === 'edit' || parsed.sub === 'remove' || parsed.sub === 'priority') &&
     parsed.name === DEFAULT_ENDPOINT
   ) {
-    return { text: `mutualist: default is the ${settingsName} endpoint; change it in ${settingsName}`, failed: true }
+    return { text: `mutualist: default is the ${settingsName} endpoint; change it in ${settingsName}`, failed: true, usage: false }
   }
 
   const sourceOpts: SourceOpts = {
@@ -500,7 +524,9 @@ export async function runSourceCommand(
     res = await editSource(target.path, env.deps, parsed.name, parsed.fields, passedOpts)
     what = `changed ${parsed.name}`
   } else if (parsed.sub === 'remove') {
-    pinnedCount = await countPinnedConversations(env.deps, parsed.name)
+    pinnedCount = env.countPinned
+      ? await env.countPinned(parsed.name)
+      : await countPinnedConversations(env.deps, parsed.name)
     res = await removeSource(target.path, env.deps, parsed.name, passedOpts)
     what = `removed ${parsed.name}`
   } else if (parsed.sub === 'default') {
@@ -519,18 +545,19 @@ export async function runSourceCommand(
       return {
         text: 'mutualist: the --key-file path does not exist (not shown); nothing was changed',
         failed: true,
+        usage: false,
       }
     }
-    return { text: `mutualist: ${res.error}`, failed: true }
+    return { text: `mutualist: ${res.error}`, failed: true, usage: false }
   }
 
   const afterText = await readTargetText(target.path, env.deps)
   if (beforeText === afterText) {
-    return { text: `No change: ${target.path} already says so.`, failed: false }
+    return { text: `No change: ${target.path} already says so.`, failed: false, usage: false }
   }
 
   const lines = [
-    `Saved ${target.path}: ${what}. The next Agent call uses it; the Agent tool description shows it after /reload-plugins or in a new session.`,
+    `Saved ${target.path}: ${what}. ${reloadHint}`,
   ]
   if (beforeText === undefined && afterText !== undefined && target.opts?.sharedDir) {
     lines.push(`New file: keep its folder readable by you only (chmod 700 ${target.opts.sharedDir}).`)
@@ -546,5 +573,21 @@ export async function runSourceCommand(
       )
     }
   }
-  return { text: lines.join('\n'), failed: false }
+  return { text: lines.join('\n'), failed: false, usage: false }
+}
+
+export async function runSourceCommand(
+  args: string,
+  env: SourceCommandEnv,
+): Promise<{ text: string; failed: boolean }> {
+  if (hasKeyOption(args)) return { text: KEY_ARGUMENT_REFUSAL, failed: true }
+
+  const tokRes = tokenize(args)
+  if ('error' in tokRes) {
+    const commandName = env.hostText?.commandName ?? NEUTRAL_COMMAND_NAME
+    return { text: usageError(tokRes.error, allUsage(makeUsage(commandName))).error, failed: true }
+  }
+
+  const res = await runSourceCommandTokens(tokRes.tokens, env)
+  return { text: res.text, failed: res.failed }
 }

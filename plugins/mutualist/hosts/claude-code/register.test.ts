@@ -372,16 +372,23 @@ test('AC2 (MUT-05): Claude Code adapter delivers exact 0.7.1 empty-list deny for
 })
 
 test('AC2 (MUT-05): claudeCodeHostText returns /config and exact hints for @inline, marketplace, and undefined pluginId', () => {
+  const ccExtra = {
+    commandName: '/mutualist:source',
+    reloadHint: 'The next Agent call uses it; the Agent tool description shows it after /reload-plugins or in a new session.',
+  }
   expect(claudeCodeHostText('mutualist@inline')).toEqual({
     settingsName: '/config',
     noEndpointHint: ' (loaded via --plugin-dir; options live under pluginConfigs["mutualist@inline"] separately from installed marketplace plugins such as mutualist@mutualist-local or mutualist@junk-drawer)',
+    ...ccExtra,
   })
   expect(claudeCodeHostText('mutualist@mutualist-local')).toEqual({
     settingsName: '/config',
     noEndpointHint: ' (options live under pluginConfigs["mutualist@mutualist-local"] via /plugin or /config; --plugin-dir loads as mutualist@inline with separate empty options)',
+    ...ccExtra,
   })
   expect(claudeCodeHostText(undefined)).toEqual({
     settingsName: '/config',
     noEndpointHint: '',
+    ...ccExtra,
   })
 })

@@ -1,4 +1,4 @@
-# mutualist (0.7.2)
+# mutualist (0.8.0)
 
 A Claude Code mod that registers two model-callable tools: `mcp__mutualist__Agent` (eager) and `mcp__mutualist__Doctor`
 (deferred; contacts configured endpoints and permission-gates `<runner> --version` spawns). `Agent` delegates
@@ -546,6 +546,121 @@ uses core's portable tool set instead of `Read`/`Edit`/`Write`/`Grep`/`Glob`/`Ba
   `warnings` entry, `Other endpoints failed (not busy): <endpoint>: <kind>[ HTTP <status>]; ...`, for the endpoints that failed for other reasons
   (for example an auth error or a dead node). When no endpoint is busy, the call is an error (for example `network` or `model_unavailable`). A network error before the first byte (connection refused, DNS, fetch failed, timeout) is a `network` error with `retryable: true`, whatever the error text. On a continuation pinned to one endpoint, a network error whose retry backoff exceeds the remaining inline wait budget (for example after an earlier busy wait in the same call) returns `incomplete` with `retry_after_s` instead.
 - 600 s timeout per HTTP request or CLI runner invocation.
+
+## Outside Claude Code
+
+Outside Claude Code (Codex CLI, Antigravity CLI / agy, or any plain shell), mutualist runs the same core agent loop and
+reads the same shared sources file (`<config home>/mutualist/endpoints.json`) through a standalone CLI on **Node 22.15 or
+newer** (`plugins/mutualist/bin/mutualist`), with no build step and zero npm dependencies (TypeScript modules load
+directly via Node's `registerHooks` and `stripTypeScriptTypes`).
+
+### Install
+
+Symlink the CLI entrypoint into a directory on your `PATH`:
+
+```bash
+ln -s /abs/path/to/junk-drawer/plugins/mutualist/bin/mutualist ~/.local/bin/
+mutualist help
+```
+
+Requires **Node >= 22.15** (older versions exit `2`).
+
+### Commands & exit codes
+
+- `mutualist run [--input <file>] [--mutualist-id <id>]`: reads an `Agent` JSON object from `--input <file>` or stdin,
+  runs one turn, and writes the `Agent` result JSON on stdout. Pass `--mutualist-id <id>` to continue a saved
+  conversation.
+- `mutualist doctor [--probe-model] [--endpoint <name>]`: inspects configured endpoints, portable tool availability,
+  active policy, host detection, and data folder without creating the data folder.
+- `mutualist source <list|add|edit|remove|default|priority|test> ...`: inspects or edits endpoints in the shared
+  sources file (or `MUTUALIST_ENDPOINTS_FILE`).
+- `mutualist source key <name>`: stores an endpoint's API key securely in `<config home>/mutualist/keys/<name>.key`
+  (mode `0600`) without accepting keys in argv.
+
+Exit codes: `0` on success / turn result (including `doctor` reports with `config_error`), `1` on a deny or operational
+error, and `2` on invalid usage / host error / missing absolute `HOME`.
+
+```bash
+# 1. Add a shared source and store its API key from the terminal prompt (no echo)
+mutualist source add local --base-url http://localhost:4000/v1 --model qwen3-coder
+mutualist source key local
+
+# 2. Or pipe a key in automation (never pass a key in argv)
+printf '%s\n' '<api_key>' | mutualist source key local
+
+# 3. Check configuration and endpoint health
+mutualist doctor --probe-model
+
+# 4. Run a read-only task (default) and continue the same conversation
+mutualist run <<< '{"prompt":"Summarize README.md"}'
+mutualist run --mutualist-id <id> <<< '{"prompt":"Check the config table too"}'
+```
+
+### Data folder & host detection
+
+Files created under the Node data folder and `<config home>/mutualist` (`configDir`) use owner-only permissions
+(`0700` for folders, `0600` for files; `write_file`/`edit_file` inside a project `write_root` use the process umask).
+Nothing is written under `~/.claude` unless a Claude Code signal is present:
+
+| Host signal (`detectHost` order) | Host | Data folder |
+|---|---|---|
+| `CLAUDECODE`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_CONFIG_DIR` | `claude` | `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/junk-drawer/mutualist` |
+| `CODEX_THREAD_ID`, `PLUGIN_ROOT` under `.codex`/`$CODEX_HOME`, `CODEX_HOME` | `codex` | `${CODEX_HOME:-$HOME/.codex}/junk-drawer/mutualist` |
+| `ANTIGRAVITY_*`, `PLUGIN_DATA`, `PLUGIN_ROOT`/path under agy install dirs, `ANTIGRAVITY_APP_DATA_DIR` | `agy` | `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/mutualist` |
+| None (`plain shell`, `kimi`, `opencode`) | `none` | `${XDG_DATA_HOME:-$HOME/.local/share}/mutualist` |
+
+Override detection explicitly with `JUNK_DRAWER_RUNTIME=claude|codex|agy|kimi|opencode`. `doctor` and `source` do not
+create the data folder; `run` creates (`0700`) and write-probes it before sending any request.
+
+### Policy & `config.json`
+
+Settings and permissions live in `<config home>/mutualist/config.json` (`$XDG_CONFIG_HOME/mutualist/config.json`, else
+`$HOME/.config/mutualist/config.json`). A missing `config.json` defaults to strict read-only settings:
+
+- **All `plugin.json` `userConfig` keys** are supported (`base_url`, `api_key`, `model`, `runner`, `endpoints_file`,
+  `context_tokens`, `compact_at_pct`, `retention_days`, `send_chat_template_kwargs`, `reasoning_off_mode`,
+  `strip_think_tags`, `prefilled_think_tag`, `snapshot_ignore`, plus `allow_unsandboxed_runners` which has **no effect on
+  Node**). You can also set `MUTUALIST_ENDPOINTS_FILE` in the environment to override `endpoints_file`. Use `source key`
+  instead of `api_key` in `config.json` whenever possible.
+- **Policy keys** (default `false` / unset; every call defaults to `mode: "read_only"`, including continuations that omit
+  `mode`):
+  - `allow_write` (`boolean`): must be `true` to allow `mode: "write"`.
+  - `write_root` (`string`, single absolute path): required in `write` mode; an input `write_root` may only narrow inside
+    this folder after symlink resolution. Choose a narrow folder (for example the parent directory of your projects) and
+    never one that contains or lies inside `configDir`, any Node data folder, the active `endpoints_file`, any
+    `api_key_file`, or the mutualist plugin root (overlaps are refused).
+  - `allow_shell` (`boolean`): required for portable `shell` tool calls and `verify` commands (`shell` is omitted from
+    tool schemas unless `true`).
+  - `allow_runners` (`boolean`): sole gate required for external CLI runners (`opencode`, `pi`) on Node.
+
+### Key handling (`source key`)
+
+- Keys are read either from the terminal with echo off (`Key for <name> (not shown): `) or from stdin when non-interactive,
+  written atomically (`0600` under `0700` `keys/`), linked via `api_key_file`, and cleared from `api_key`. Keys in argv
+  are refused and keys are redacted from CLI output, transcripts, and histories.
+- Write subcommands (`source add|edit|remove|default|priority|key`) are refused when a host agent signal is set
+  (`byPerson` guard against accidental/casual model writes).
+
+### Limits & accepted risks outside Claude Code
+
+- **No OS sandbox for `allow_shell` or `allow_runners`:** When enabled, shell commands, `verify`, and CLI runners can
+  read and write anywhere the OS user can; CLI runners always execute unsandboxed on Node (`allow_unsandboxed_runners`
+  has no effect). With `allow_runners: true`, a `read_only` call relies on the runner's own flags (`--agent plan` for
+  `opencode`, `--tools read,grep,find,ls` for `pi`).
+- **Read blocking scope:** Portable `read_file`, `grep`, and `glob` block reads inside `configDir` and Node data folders
+  (while keeping the current conversation's own `<dataDir>/outputs/<id>/` spill directory readable). Other files readable
+  by the OS user (such as `~/.ssh` or other tools' credentials) remain readable in both `read_only` and `write` mode.
+- **Narrow `write_root` risk:** Write calls confined inside `write_root` can still create files that trigger execution
+  later (such as `.git/hooks`, `.envrc`, `package.json` scripts, or host configs); keep `write_root` narrowly scoped.
+- **Host sandboxes:** Under sandboxed hosts (such as Codex or agy), allow network access to your endpoint and writes to
+  that host's Node data folder (`run` checks data folder write access before any network call).
+- **Threat model:** The policy gates protect against the inner model and callers sending `Agent` inputs; they do not
+  stop an outer host model or user that already has shell access as the same OS user (which can edit files directly or
+  override `HOME`/`XDG_CONFIG_HOME`/`MUTUALIST_ENDPOINTS_FILE`).
+- **Shared sources coordination:** Every host sharing `endpoints.json` should run the same mutualist version, keeping
+  the file and folder owner-only (`0600`/`0700`). `mutualist source remove` counts pinned conversations across all
+  existing Node data folders, excluding Claude Code's `CLAUDE_PLUGIN_DATA` folder (whose path is only known inside
+  Claude Code).
 
 ## Tests & live baseline
 

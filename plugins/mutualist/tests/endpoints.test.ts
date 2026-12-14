@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import {
   buildToolDescription,
   clearDiscoveredContextTokens,
+  discoverContextTokens,
   parsePromptTokensFrom400,
   DISCOVERY_RETRY_TTL_MS,
   endpointHost,
@@ -882,4 +883,48 @@ test('AC2 (MUT-05): neutral PluginContext and buildToolDescription contain no Cl
   const portableDesc = buildToolDescription(CFG, listed, false)
   expect(portableDesc).toContain('plus grep and glob when the host can list folders, stat files and resolve real paths')
   expect(portableDesc).toContain('grep and glob search only inside write_root')
+})
+
+test('MUT-06 (D21): discoverContextTokens probes /models, falls back to /models/<id>, respects TTL, and skips non-builtin', async () => {
+  clearDiscoveredContextTokens()
+  const f = fakeDeps()
+  let now = 1000
+  const clock = async () => now
+  const ep: Endpoint = { name: 'a', baseUrl: 'https://a.example.invalid/v1/', apiKey: 'key-1', model: 'vendor/m1' }
+
+  // Non-builtin and missing baseUrl return undefined without fetch
+  expect(await discoverContextTokens(f.deps, clock, { ...ep, runner: 'opencode' })).toBeUndefined()
+  expect(await discoverContextTokens(f.deps, clock, { ...ep, baseUrl: '' })).toBeUndefined()
+  expect(f.requests).toHaveLength(0)
+
+  // /models lacks vendor/m1 -> falls back to /models/vendor%2Fm1
+  f.replies.push(
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: 'other', context_length: 4096 }] }) },
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ id: 'vendor/m1', n_ctx: 16384 }) },
+  )
+  expect(await discoverContextTokens(f.deps, clock, ep)).toBe(16384)
+  expect(f.requests.map(r => r.url)).toEqual([
+    'https://a.example.invalid/v1/models',
+    'https://a.example.invalid/v1/models/vendor%2Fm1',
+  ])
+  expect(f.requests[0]!.init.headers.authorization).toBe('Bearer key-1')
+
+  // Within TTL returns cached value without refetch
+  now += 1000
+  expect(await discoverContextTokens(f.deps, clock, ep)).toBe(16384)
+  expect(f.requests).toHaveLength(2)
+
+  // Failed attempt respects TTL then retries after DISCOVERY_RETRY_TTL_MS
+  const ep2: Endpoint = { name: 'b', baseUrl: 'https://b.example.invalid/v1', apiKey: '', model: 'm2' }
+  f.replies.push({ status: 500, ok: false, headers: {}, text: 'err' })
+  expect(await discoverContextTokens(f.deps, clock, ep2)).toBeUndefined()
+  expect(f.requests).toHaveLength(3)
+  now += 60_000
+  expect(await discoverContextTokens(f.deps, clock, ep2)).toBeUndefined()
+  expect(f.requests).toHaveLength(3)
+  now += DISCOVERY_RETRY_TTL_MS
+  f.replies.push({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: 'm2', context_length: 32768 }] }) })
+  expect(await discoverContextTokens(f.deps, clock, ep2)).toBe(32768)
+  expect(f.requests).toHaveLength(4)
+  clearDiscoveredContextTokens()
 })

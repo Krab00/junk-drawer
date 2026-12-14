@@ -441,3 +441,59 @@ test('AC7: runDoctor reports order, is_default, key_configured, model_listed, en
   expect(noneErrDoc.endpoints_file).toEqual({ source: 'none' })
   clearDiscoveredContextTokens()
 })
+
+test('MUT-06 (D22): runDoctor with portable: true uses portable toolSchemas and leaves missing tool lists empty', async () => {
+  const f = fakeDeps()
+  f.deps.listDir = async () => []
+  f.deps.statFile = async () => ({ kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/work' })
+  f.deps.realPath = async p => p
+  f.deps.shellRefusal = 'mutualist: shell commands are off'
+  f.replies.push({ status: 404, ok: false, headers: {}, text: '' })
+
+  const settings: Settings = { baseUrl: 'https://a.example.invalid/v1', apiKey: '', model: 'model-a' }
+  const report = await runDoctor(
+    {},
+    settings,
+    f.deps,
+    { pluginId: 'mutualist', pluginRoot: '/plugins/mutualist' },
+    {
+      version: '0.8.0',
+      availableTools: [],
+      portable: true,
+      permissionSample: {
+        Read: { decision: 'allow' },
+        Edit: { decision: 'deny', reason: 'allow_write' },
+        Bash: { decision: 'deny', reason: 'allow_shell' },
+      },
+    },
+  )
+
+  expect(report.available_tools.slice().sort()).toEqual([
+    'ask_caller', 'edit_file', 'glob', 'grep', 'read_file', 'write_file',
+  ])
+  expect(report.missing_required_tools).toEqual({ read_only: [], write: [] })
+  expect(report.missing_optional_tools).toEqual([])
+
+  // Without shellRefusal, shell is included
+  delete f.deps.shellRefusal
+  f.replies.push({ status: 404, ok: false, headers: {}, text: '' })
+  const withShell = await runDoctor(
+    {},
+    settings,
+    f.deps,
+    { pluginId: 'mutualist', pluginRoot: '/plugins/mutualist' },
+    {
+      version: '0.8.0',
+      availableTools: [],
+      portable: true,
+      permissionSample: {
+        Read: { decision: 'allow' },
+        Edit: { decision: 'allow' },
+        Bash: { decision: 'allow' },
+      },
+    },
+  )
+  expect(withShell.available_tools).toContain('shell')
+  expect(withShell.missing_required_tools).toEqual({ read_only: [], write: [] })
+  expect(withShell.missing_optional_tools).toEqual([])
+})

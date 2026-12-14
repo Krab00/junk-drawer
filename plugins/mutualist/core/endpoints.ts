@@ -44,9 +44,13 @@ export function endpointHost(baseUrl: string): string | undefined {
 export interface HostText {
   settingsName?: string // where the user sets base_url, model, endpoints_file; neutral: 'settings'
   noEndpointHint?: string // appended to the empty-list deny after "endpoints_file"; neutral: ''
+  commandName?: string // how the source command is invoked; neutral: 'mutualist source'
+  reloadHint?: string // appended to T6 Saved lines; neutral: 'The next call uses it.'
 }
 
 export const NEUTRAL_SETTINGS_NAME = 'settings'
+export const NEUTRAL_COMMAND_NAME = 'mutualist source'
+export const NEUTRAL_RELOAD_HINT = 'The next call uses it.'
 
 export interface PluginContext {
   pluginId?: string
@@ -645,6 +649,59 @@ export function clearDiscoveredContextTokens(): void {
   discoveredContextCache.clear()
   loweredContextCache.clear()
   discoveredContextAttemptedAt.clear()
+}
+
+export async function discoverContextTokens(
+  deps: Pick<Deps, 'fetch'>,
+  clock: () => Promise<number>,
+  ep: Endpoint,
+): Promise<number | undefined> {
+  if (effectiveRunner(ep) !== 'builtin' || !ep.baseUrl) return undefined
+  const nowMs = await clock()
+  if (hasAttemptedContextDiscovery(ep.baseUrl, ep.model, nowMs)) {
+    return getDiscoveredContextTokens(ep.baseUrl, ep.model)
+  }
+  try {
+    const base = ep.baseUrl.replace(/\/+$/, '')
+    const headers: Record<string, string> = {}
+    if (ep.apiKey) headers.authorization = 'Bearer ' + ep.apiKey
+    const r = await deps.fetch(base + '/models', {
+      method: 'GET',
+      headers,
+      body: '',
+      timeoutMs: 2000,
+    })
+    if (r.ok) {
+      const { contexts } = parseModelsList(r.text)
+      const cacheMs = await clock()
+      for (const [mId, ctxTok] of contexts) {
+        setDiscoveredContextTokens(ep.baseUrl, mId, ctxTok, cacheMs)
+      }
+      if (getDiscoveredContextTokens(ep.baseUrl, ep.model) === undefined && ep.model) {
+        try {
+          const sr = await deps.fetch(`${base}/models/${encodeURIComponent(ep.model)}`, {
+            method: 'GET',
+            headers,
+            body: '',
+            timeoutMs: 2000,
+          })
+          if (sr.ok) {
+            const singleCtx = parseSingleModelContext(sr.text)
+            if (singleCtx !== undefined) {
+              const singleCacheMs = await clock()
+              setDiscoveredContextTokens(ep.baseUrl, ep.model, singleCtx, singleCacheMs)
+            }
+          }
+        } catch { /* silent catch on /models/<id> probe */ }
+      }
+    }
+    return getDiscoveredContextTokens(ep.baseUrl, ep.model)
+  } catch {
+    return undefined
+  } finally {
+    const finishMs = await clock()
+    markContextDiscoveryAttempted(ep.baseUrl, ep.model, finishMs)
+  }
 }
 
 export function parseSingleModelContext(text: string): number | undefined {

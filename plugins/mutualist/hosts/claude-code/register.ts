@@ -6,31 +6,24 @@ import type {
   DoctorPermissionVerdict,
   EnvContext,
   FileChange,
-  ReasoningOffMode,
-  RunnerKind,
   Settings,
 } from '../../core/contract'
 import { runDoctor } from '../../core/doctor'
 import {
   buildToolDescription,
-  effectiveRunner,
-  getDiscoveredContextTokens,
-  hasAttemptedContextDiscovery,
+  discoverContextTokens,
   loadEndpointList,
-  markContextDiscoveryAttempted,
-  parseModelsList,
-  parseSingleModelContext,
   parseSnapshotIgnore,
   redact,
-  setDiscoveredContextTokens,
   validateBaseUrl,
 } from '../../core/endpoints'
 import type { HostText, PluginContext } from '../../core/endpoints'
 import { pruneExpiredData } from '../../core/history'
 import { runAgent } from '../../core/loop'
+import { settingsFromOptions } from '../../core/settings'
 import { hasKeyOption, maskKeyOptions, runSourceCommand } from '../../core/source-command'
 import type { SourceCommandEnv } from '../../core/source-command'
-import { pickHostToolArgs, resolvePath } from '../../core/tools'
+import { pickHostToolArgs, realPathOf, resolvePath } from '../../core/tools'
 import { MUTUALIST_VERSION } from '../../core/version'
 
 // Claude Code adapter: registers Agent and deferred Doctor tools and serves calls with the core over $.
@@ -94,7 +87,12 @@ export function claudeCodeHostText(pluginId: string | undefined): HostText {
     : pluginId
       ? ` (options live under pluginConfigs["${pluginId}"] via /plugin or /config; --plugin-dir loads as mutualist@inline with separate empty options)`
       : ''
-  return { settingsName: '/config', noEndpointHint }
+  return {
+    settingsName: '/config',
+    noEndpointHint,
+    commandName: '/mutualist:source',
+    reloadHint: 'The next Agent call uses it; the Agent tool description shows it after /reload-plugins or in a new session.',
+  }
 }
 
 function resolvePluginId(pluginName: string, pluginRoot: string | undefined, dataDir: string | undefined): string {
@@ -330,68 +328,8 @@ function doctorDeps(
 }
 
 export const register: Register = (on, options) => {
-  const str = (v: unknown) => (v ? String(v) : '')
-  const numOpt = (v: unknown): number | undefined => {
-    if (typeof v === 'number' && Number.isFinite(v)) return v
-    if (typeof v === 'string' && v.trim() !== '') {
-      const n = Number(v)
-      if (Number.isFinite(n)) return n
-    }
-    return undefined
-  }
-  const boolOpt = (v: unknown): boolean | undefined => {
-    if (typeof v === 'boolean') return v
-    if (typeof v === 'string') {
-      if (v === 'true') return true
-      if (v === 'false') return false
-    }
-    return undefined
-  }
-  const rawOpts = options as Record<string, unknown>
-  const runnerOpt = str(options.runner)
-  const ctxTok = numOpt(options.context_tokens)
-  const pctOpt = numOpt(options.compact_at_pct)
-  const retOpt = numOpt(options.retention_days)
-  const retentionDays = retOpt !== undefined && retOpt >= 0 ? retOpt : DEFAULT_RETENTION_DAYS
-  const parseBoolSetting = (val: unknown): boolean | undefined => {
-    if (val === undefined) return undefined
-    const parsed = boolOpt(val)
-    return parsed !== undefined ? parsed : (val as boolean)
-  }
-  const sendKwargsOpt = parseBoolSetting(rawOpts.send_chat_template_kwargs)
-  const allowUnsandboxedOpt = parseBoolSetting(rawOpts.allow_unsandboxed_runners)
-  const stripThinkOpt = parseBoolSetting(rawOpts.strip_think_tags)
-  const prefilledThinkOpt = parseBoolSetting(rawOpts.prefilled_think_tag)
-  const offModeRaw = rawOpts.reasoning_off_mode
-  const reasoningOffMode = typeof offModeRaw === 'string'
-    ? (offModeRaw === '' ? undefined : offModeRaw as ReasoningOffMode)
-    : (offModeRaw !== undefined ? (offModeRaw as ReasoningOffMode) : undefined)
-  const snapIgnoreRaw = rawOpts.snapshot_ignore
-  const snapshotIgnoreOpt = typeof snapIgnoreRaw === 'string'
-    ? (snapIgnoreRaw.trim() === '' ? undefined : snapIgnoreRaw)
-    : (snapIgnoreRaw !== undefined ? (snapIgnoreRaw as string | string[]) : undefined)
-  const contextTokensOpt = options.context_tokens !== undefined && options.context_tokens !== ''
-    ? (ctxTok === 0 ? undefined : (ctxTok !== undefined ? ctxTok : (options.context_tokens as number)))
-    : undefined
-  const compactAtPctOpt = options.compact_at_pct !== undefined && options.compact_at_pct !== ''
-    ? (pctOpt !== undefined ? pctOpt : (options.compact_at_pct as number))
-    : undefined
-  const config: Settings = {
-    baseUrl: str(options.base_url),
-    apiKey: str(options.api_key).trim(),
-    model: str(options.model),
-    endpointsFile: str(options.endpoints_file),
-    retentionDays,
-    ...(runnerOpt ? { runner: runnerOpt as RunnerKind } : {}),
-    ...(contextTokensOpt !== undefined ? { contextTokens: contextTokensOpt } : {}),
-    ...(compactAtPctOpt !== undefined ? { compactAtPct: compactAtPctOpt } : {}),
-    ...(sendKwargsOpt !== undefined ? { sendChatTemplateKwargs: sendKwargsOpt } : {}),
-    ...(reasoningOffMode !== undefined ? { reasoningOffMode } : {}),
-    ...(allowUnsandboxedOpt !== undefined ? { allowUnsandboxedRunners: allowUnsandboxedOpt } : {}),
-    ...(stripThinkOpt !== undefined ? { stripThinkTags: stripThinkOpt } : {}),
-    ...(prefilledThinkOpt !== undefined ? { prefilledThinkTag: prefilledThinkOpt } : {}),
-    ...(snapshotIgnoreOpt !== undefined ? { snapshotIgnore: snapshotIgnoreOpt } : {}),
-  }
+  const config = settingsFromOptions(options as Record<string, unknown>)
+  const retentionDays = config.retentionDays ?? DEFAULT_RETENTION_DAYS
 
   // Per-conversation in-memory approvals for 'ask' verdicts and per-session sandbox state.
   let sandboxKnownOff = false
@@ -637,28 +575,8 @@ export const register: Register = (on, options) => {
 
       const envContext = await readEnvContext($, effectiveCwd)
 
-      const realPath = async (targetPath: string): Promise<string | undefined> => {
-        const norm = resolvePath(sessionCwd, targetPath)
-        const segments: string[] = []
-        let cur = norm
-        while (true) {
-          try {
-            const st = await $.fs.stat(cur, { resolve: true })
-            if (!st.realPath) return undefined
-            const base = st.realPath === '/' ? '' : st.realPath.replace(/\/+$/, '')
-            return segments.length ? `${base}/${segments.join('/')}` : (st.realPath || '/')
-          } catch (err) {
-            const msg = message(err)
-            if (!/ENOENT|not found|no such file/i.test(msg)) return undefined
-            if (cur === '/') return undefined
-            const slash = cur.lastIndexOf('/')
-            const seg = cur.slice(slash + 1)
-            if (!seg || seg === '.' || seg === '..') return undefined
-            segments.unshift(seg)
-            cur = slash <= 0 ? '/' : cur.slice(0, slash)
-          }
-        }
-      }
+      const realPath = (targetPath: string) =>
+        realPathOf((p, o) => (o?.resolve !== undefined ? $.fs.stat(p, { resolve: o.resolve }) : $.fs.stat(p)), sessionCwd, targetPath)
 
       const fileExists = async (targetPath: string): Promise<boolean> => {
         const norm = resolvePath(sessionCwd, targetPath)
@@ -840,52 +758,22 @@ export const register: Register = (on, options) => {
         execHostTool,
         callHostTool: async (name, input) => (await execHostTool(name, input)).text,
         checkRunnerPermission,
-        discoverContextTokens: async ep => {
-          if (effectiveRunner(ep) !== 'builtin' || !ep.baseUrl) return undefined
-          const nowMs = await $.clock.now().catch(() => Date.now())
-          if (hasAttemptedContextDiscovery(ep.baseUrl, ep.model, nowMs)) {
-            return getDiscoveredContextTokens(ep.baseUrl, ep.model)
-          }
-          try {
-            const base = ep.baseUrl.replace(/\/+$/, '')
-            const headers: Record<string, string> = {}
-            if (ep.apiKey) headers.authorization = 'Bearer ' + ep.apiKey
-            const r = await $.http.fetch(base + '/models', {
-              method: 'GET',
-              headers,
-              timeoutMs: 2000,
-            })
-            if (r.ok) {
-              const { contexts } = parseModelsList(r.text)
-              const cacheMs = await $.clock.now().catch(() => Date.now())
-              for (const [mId, ctxTok] of contexts) {
-                setDiscoveredContextTokens(ep.baseUrl, mId, ctxTok, cacheMs)
-              }
-              if (getDiscoveredContextTokens(ep.baseUrl, ep.model) === undefined && ep.model) {
-                try {
-                  const sr = await $.http.fetch(`${base}/models/${encodeURIComponent(ep.model)}`, {
-                    method: 'GET',
-                    headers,
-                    timeoutMs: 2000,
-                  })
-                  if (sr.ok) {
-                    const singleCtx = parseSingleModelContext(sr.text)
-                    if (singleCtx !== undefined) {
-                      const singleCacheMs = await $.clock.now().catch(() => Date.now())
-                      setDiscoveredContextTokens(ep.baseUrl, ep.model, singleCtx, singleCacheMs)
-                    }
-                  }
-                } catch { /* silent catch on /models/<id> probe */ }
-              }
-            }
-            return getDiscoveredContextTokens(ep.baseUrl, ep.model)
-          } catch {
-            return undefined
-          } finally {
-            const finishMs = await $.clock.now().catch(() => Date.now())
-            markContextDiscoveryAttempted(ep.baseUrl, ep.model, finishMs)
-          }
-        },
+        discoverContextTokens: ep =>
+          discoverContextTokens(
+            {
+              fetch: async (url, init) => {
+                const r = await $.http.fetch(url, {
+                  method: init.method,
+                  headers: init.headers,
+                  ...(init.method !== 'GET' && init.body !== undefined ? { body: init.body } : {}),
+                  timeoutMs: init.timeoutMs,
+                })
+                return { status: r.status, ok: r.ok, headers: r.headers, text: r.text }
+              },
+            },
+            () => $.clock.now().catch(() => Date.now()),
+            ep,
+          ),
         envContext,
         onConversationUpdate: info => {
           if (!tuKey) return

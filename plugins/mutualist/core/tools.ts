@@ -218,6 +218,7 @@ export function toolSchemas(
     const name = s.function.name
     if (name === 'ask_caller' && !allowQuestions) return false
     if ((name === 'grep' || name === 'glob') && !hasSearch) return false
+    if (name === 'shell' && deps.shellRefusal) return false
     if (mode === 'read_only' && !READ_ONLY_PORTABLE_TOOLS.has(name)) return false
     return true
   })
@@ -262,6 +263,88 @@ export function isWithinRoot(target: string, root: string): boolean {
   const normRoot = normalizePosix(root)
   if (normRoot === '/') return normTarget.startsWith('/')
   return normTarget === normRoot || normTarget.startsWith(normRoot + '/')
+}
+
+export async function realPathOf(
+  statFile: NonNullable<Deps['statFile']>,
+  sessionCwd: string,
+  targetPath: string,
+): Promise<string | undefined> {
+  const norm = resolvePath(sessionCwd, targetPath)
+  const segments: string[] = []
+  let cur = norm
+  while (true) {
+    try {
+      const st = await statFile(cur, { resolve: true })
+      if (!st.realPath) return undefined
+      const base = st.realPath === '/' ? '' : st.realPath.replace(/\/+$/, '')
+      return segments.length ? `${base}/${segments.join('/')}` : (st.realPath || '/')
+    } catch (err) {
+      const msg = message(err)
+      if (!/ENOENT|not found|no such file/i.test(msg)) return undefined
+      if (cur === '/') return undefined
+      const slash = cur.lastIndexOf('/')
+      const seg = cur.slice(slash + 1)
+      if (!seg || seg === '.' || seg === '..') return undefined
+      segments.unshift(seg)
+      cur = slash <= 0 ? '/' : cur.slice(0, slash)
+    }
+  }
+}
+
+type ResolvedDenyRoot = { raw: string; norm: string; real?: string }
+
+async function resolveDenyRoots(deps: Deps): Promise<ResolvedDenyRoot[]> {
+  if (!deps.readDenyRoots?.length) return []
+  const out: ResolvedDenyRoot[] = []
+  for (const raw of deps.readDenyRoots) {
+    if (!raw) continue
+    const norm = normalizePosix(raw)
+    let real: string | undefined
+    if (deps.realPath) {
+      try {
+        real = await deps.realPath(norm)
+      } catch {
+        real = undefined
+      }
+    }
+    out.push({ raw, norm, ...(real !== undefined ? { real: normalizePosix(real) } : {}) })
+  }
+  return out
+}
+
+function matchDenyRoot(
+  roots: readonly ResolvedDenyRoot[],
+  lexPath: string,
+  realPath?: string,
+): string | undefined {
+  const normLex = normalizePosix(lexPath)
+  const normReal = realPath !== undefined ? normalizePosix(realPath) : undefined
+  for (const r of roots) {
+    if (
+      isWithinRoot(normLex, r.norm) ||
+      (r.real !== undefined && isWithinRoot(normLex, r.real)) ||
+      (normReal !== undefined && (isWithinRoot(normReal, r.norm) || (r.real !== undefined && isWithinRoot(normReal, r.real))))
+    ) {
+      return r.raw
+    }
+  }
+  return undefined
+}
+
+async function checkReadDeny(target: string, deps: Deps, roots?: readonly ResolvedDenyRoot[]): Promise<string | undefined> {
+  const resolvedRoots = roots ?? (await resolveDenyRoots(deps))
+  if (resolvedRoots.length === 0) return undefined
+  let realTarget: string | undefined
+  if (deps.realPath) {
+    try {
+      realTarget = await deps.realPath(target)
+    } catch {
+      realTarget = undefined
+    }
+  }
+  const hit = matchDenyRoot(resolvedRoots, target, realTarget)
+  return hit !== undefined ? `Error: refusing to read inside a protected folder (${hit})` : undefined
 }
 
 export function isRefusedStatSentinel(st: FsStat): boolean {
@@ -2260,6 +2343,10 @@ async function runPortableSearch(
     return fail(`Error: ${tool} searches only inside write_root ${root}; ${target} is outside`)
   }
 
+  const denyRoots = await resolveDenyRoots(deps)
+  const targetDeny = await checkReadDeny(target, deps, denyRoots)
+  if (targetDeny) return fail(targetDeny)
+
   let targetStat: FsStat
   try {
     targetStat = await deps.statFile!(target)
@@ -2385,6 +2472,17 @@ async function runPortableSearch(
         break
       }
       const { dir, relTarget, relRoot } = queue.shift()!
+      let realDir: string | undefined
+      if (denyRoots.length > 0 && deps.realPath) {
+        try {
+          realDir = await deps.realPath(dir)
+        } catch {
+          realDir = undefined
+        }
+      }
+      if (denyRoots.length > 0 && matchDenyRoot(denyRoots, dir, realDir) !== undefined) {
+        continue
+      }
       let entries: FsDirEntry[]
       try {
         entries = await deps.listDir!(dir)
@@ -2400,6 +2498,10 @@ async function runPortableSearch(
         const childRelRoot = relRoot ? relRoot + '/' + ent.name : ent.name
         if (applyIgnore && isIgnored(childRelRoot, ent.name)) continue
         const childPath = dir === '/' ? '/' + ent.name : dir + '/' + ent.name
+        if (denyRoots.length > 0) {
+          const realChild = realDir !== undefined ? (realDir === '/' ? '/' + ent.name : realDir + '/' + ent.name) : undefined
+          if (matchDenyRoot(denyRoots, childPath, realChild) !== undefined) continue
+        }
         const childRelTarget = relTarget ? relTarget + '/' + ent.name : ent.name
         kept.push({ ent, childPath, childRelTarget, childRelRoot })
       }
@@ -2491,6 +2593,8 @@ async function runDetailed(
       const path = resolvePath(cwd, s('path'))
       const spillCheck = isConvSpillPath(path, cwd, deps, ctx?.conversationId)
       if (spillCheck.inside) return await readSpillInPlugin(path, spillCheck.spillDir, args, deps, 'read_file')
+      const denyErr = await checkReadDeny(path, deps)
+      if (denyErr) return { text: denyErr, executed: false, ok: false, toolName: name }
       // null counts as absent: OpenAI-format models often send null for an unused optional parameter.
       const ranged = (args.offset !== undefined && args.offset !== null) || (args.limit !== undefined && args.limit !== null)
       try {
@@ -2560,6 +2664,9 @@ async function runDetailed(
       return { text: 'Edited ' + path, executed: true, ok: true, toolName: name }
     }
     case 'shell': {
+      if (deps.shellRefusal) {
+        return { text: deps.shellRefusal, executed: false, ok: false, toolName: name }
+      }
       if (need('command')) return { text: 'Error: shell needs a string command', executed: false, ok: false, toolName: name }
       let seconds = SHELL_DEFAULT_TIMEOUT_S
       if (args.timeout_s !== undefined) {
