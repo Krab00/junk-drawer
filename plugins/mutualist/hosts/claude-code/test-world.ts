@@ -1,6 +1,7 @@
 // Test helpers for the adapter tests: a world beneath the plugin answered from memory (no network, no process, no disk).
 import type { HttpResponse, On } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
+import { mock } from 'claude-code/testing'
 import { HOST_TOOL_SCHEMAS, resolvePath } from '../../core/tools'
 
 export const KEY = 'test-key-123'
@@ -54,7 +55,7 @@ const DEFAULT_HOST_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash']
 
 export function world(
   on: On,
-  o: { dataDir?: string; hookEnvDeny?: string; hostTools?: string[]; availableHostTools?: string[]; platform?: 'linux' | 'macos' | 'windows' | 'wsl' | 'unknown'; git?: { branch: string | null; dirtyCount?: number } | null } = {},
+  o: { dataDir?: string; hookEnvDeny?: string; env?: Record<string, string>; envDeny?: string; hostTools?: string[]; availableHostTools?: string[]; platform?: 'linux' | 'macos' | 'windows' | 'wsl' | 'unknown'; git?: { branch: string | null; dirtyCount?: number } | null } = {},
 ): World {
   const w: World = {
     files: new Map(),
@@ -129,6 +130,11 @@ export function world(
   on('session.cwd', () => ({ value: SESSION_CWD }))
   on('config.set', (_$, e) => ({ value: e.value }))
   on('process.hookEnv', () => (o.hookEnvDeny ? { deny: o.hookEnvDeny } : { value: { CLAUDE_PLUGIN_DATA: o.dataDir ?? DATA } }))
+  if (o.envDeny !== undefined) {
+    on('env.get', () => ({ deny: o.envDeny! }))
+  } else {
+    mock.env(on, o.env ?? { HOME: '/home/u' })
+  }
   on('fs.exists', (_$, e) => {
     const r = resolveSymlinks(e.path)
     if (r.dangling) return { value: false }

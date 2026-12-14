@@ -16,7 +16,7 @@ import {
   effectiveRunner,
   getDiscoveredContextTokens,
   hasAttemptedContextDiscovery,
-  loadEndpoints,
+  loadEndpointList,
   markContextDiscoveryAttempted,
   parseModelsList,
   parseSingleModelContext,
@@ -32,6 +32,41 @@ import { pickHostToolArgs, resolvePath } from '../../core/tools'
 
 // Claude Code adapter: registers Agent and deferred Doctor tools and serves calls with the core over $.
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+async function readConfigDir($: EngineInterface): Promise<string | undefined> {
+  try {
+    const xdg = await $.env.get("XDG_CONFIG_HOME")
+    if (typeof xdg === 'string' && xdg.startsWith('/')) {
+      const base = xdg.replace(/\/+$/, '') || '/'
+      return (base === '/' ? '' : base) + '/mutualist'
+    }
+    const home = await $.env.get("HOME")
+    if (typeof home === 'string' && home.startsWith('/')) {
+      const base = home.replace(/\/+$/, '') || '/'
+      return (base === '/' ? '' : base) + '/.config/mutualist'
+    }
+  } catch { /* missing $.env or denied env.get -> no shared file */ }
+  return undefined
+}
+
+async function listEndpoints(
+  $: EngineInterface,
+  config: Settings,
+  pluginCtx: PluginContext,
+) {
+  try {
+    return await loadEndpointList(
+      config,
+      {
+        readFile: (p: string) => $.fs.read(p),
+        endpointsFileExists: (p: string) => $.fs.exists(p).catch(() => false),
+      } as Deps,
+      pluginCtx,
+    )
+  } catch (err) {
+    return { deny: message(err), endpointsFile: { source: 'none' as const } }
+  }
+}
 const ALL_HOST_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash'] as const
 const DOCTOR_BASH_SAMPLE_CMD = "python3 -c 'print(1)'"
 const isSpawnErrMsg = (msg: string) => /\b(ENOENT|EACCES|EPERM|EISDIR|ENOEXEC|ENOTDIR|spawn)\b|cannot start|not found/i.test(msg)
@@ -359,17 +394,18 @@ export const register: Register = (on, options) => {
         retentionDays,
       ).catch(() => undefined)
     }
+    const configDir = await readConfigDir($)
     const pluginCtx: PluginContext = {
       pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir),
       pluginRoot: $.plugin.root,
+      ...(configDir !== undefined ? { configDir } : {}),
     }
-    const listed = await loadEndpoints(config, { readFile: (p: string) => $.fs.read(p) } as Deps, pluginCtx)
-      .catch((err: unknown) => ({ deny: message(err) }))
+    const listed = await listEndpoints($, config, pluginCtx)
     const cwd = (await $.session.cwd().catch(() => undefined)) || e.cwd || '/'
     const availableHostTools = await probeAvailableHostTools($, ALL_HOST_TOOLS, cwd)
     await $.tool.register({
       name: 'Agent', // TOOL_NAME, spelled as a literal for validate
-      description: buildToolDescription(config, listed, { usesHostTools: true, availableHostTools }),
+      description: buildToolDescription(config, listed, { usesHostTools: true, availableHostTools }, listed),
       isDeferred: false,
       isDestructive: true,
       runsCode: true,
@@ -377,7 +413,7 @@ export const register: Register = (on, options) => {
     })
     await $.tool.register({
       name: 'Doctor', // DOCTOR_TOOL_NAME, spelled as a literal for validate
-      description: 'Inspect mutualist configuration, endpoint reachability (GET /models, optional 1-token POST), gated CLI runner --version checks, available host tools, missing required/optional tools, and sample permission verdicts (Read, Edit, Bash). Never exposes API keys.',
+      description: 'Inspect mutualist configuration (all endpoints, or one with the endpoint input), endpoint reachability (GET /models, optional 1-token POST), gated CLI runner --version checks, available host tools, missing required/optional tools, and sample permission verdicts (Read, Edit, Bash). Never exposes API keys.',
       isDeferred: true,
       inputSchema: DOCTOR_INPUT_SCHEMA,
     })
@@ -385,20 +421,23 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.run', { tool: 'mcp__mutualist__Doctor' }, async ($, e) => {
-    const ev = e as unknown as { probe_model?: unknown }
+    const ev = e as unknown as { probe_model?: unknown; endpoint?: unknown }
     const probeModel = ev.probe_model === true
+    const endpointFilter = typeof ev.endpoint === 'string' ? ev.endpoint : undefined
     const env = await $.process.hookEnv().catch(() => undefined)
     const dataDir = env?.CLAUDE_PLUGIN_DATA ?? ''
     const cwd = (await $.session.cwd().catch(() => undefined)) || '/'
+    const configDir = await readConfigDir($)
     const pluginCtx: PluginContext = {
       pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir),
       pluginRoot: $.plugin.root,
+      ...(configDir !== undefined ? { configDir } : {}),
     }
     const version = await readPluginVersion($)
     const availHost = await probeAvailableHostTools($, ALL_HOST_TOOLS, cwd)
     const doctorKnownKeys = [config.apiKey]
-    const listedKeys = await loadEndpoints(config, { readFile: (p: string) => $.fs.read(p) } as Deps, pluginCtx).catch(() => undefined)
-    if (listedKeys && 'endpoints' in listedKeys) doctorKnownKeys.push(...listedKeys.endpoints.map(x => x.apiKey))
+    const listedKeys = await listEndpoints($, config, pluginCtx)
+    if ('endpoints' in listedKeys) doctorKnownKeys.push(...listedKeys.endpoints.map(x => x.apiKey))
 
     const sampleVerdict = async (tool: 'Read' | 'Edit' | 'Bash'): Promise<DoctorPermissionVerdict> => {
       const probeInput = tool === 'Bash' ? { command: DOCTOR_BASH_SAMPLE_CMD } : minimalProbeInput(tool, cwd)
@@ -428,6 +467,7 @@ export const register: Register = (on, options) => {
       sleep: ms => $.clock.sleep(ms),
       readFile: p => $.fs.read(p),
       writeFile: (p, t) => $.fs.write(p, t),
+      endpointsFileExists: p => $.fs.exists(p).catch(() => false),
       exec: async () => ({ exitCode: 1, stdout: '', stderr: 'disabled' }),
       execArgv: createExecArgv($, config, sandboxState),
       checkRunnerPermission: createCheckRunnerPermission($, doctorKnownKeys),
@@ -435,7 +475,7 @@ export const register: Register = (on, options) => {
       dataDir,
       sessionCwd: cwd,
     }
-    const report = await runDoctor({ probe_model: probeModel }, config, deps, pluginCtx, {
+    const report = await runDoctor({ probe_model: probeModel, ...(endpointFilter !== undefined ? { endpoint: endpointFilter } : {}) }, config, deps, pluginCtx, {
       version,
       availableTools: [...availHost, 'ask_caller'],
       permissionSample: { Read: readV, Edit: editV, Bash: bashV },
@@ -449,6 +489,7 @@ export const register: Register = (on, options) => {
       prompt?: unknown
       mutualist_id?: unknown
       continue?: unknown
+      endpoint?: unknown
       model?: unknown
       cwd?: unknown
       write_root?: unknown
@@ -473,9 +514,11 @@ export const register: Register = (on, options) => {
         if (tuKey) activeCalls.delete(tuKey)
         return { deny: 'mutualist: CLAUDE_PLUGIN_DATA is not set' }
       }
+      const configDir = await readConfigDir($)
       const pluginCtx: PluginContext = {
         pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir),
         pluginRoot: $.plugin.root,
+        ...(configDir !== undefined ? { configDir } : {}),
       }
       const signal = next.signal
       const sessionCwd = await $.session.cwd()
@@ -483,6 +526,7 @@ export const register: Register = (on, options) => {
         prompt,
         mutualist_id,
         continue: cont,
+        endpoint,
         model,
         cwd,
         write_root,
@@ -500,8 +544,8 @@ export const register: Register = (on, options) => {
 
       const knownKeys = [config.apiKey]
       if (mutualist_id === undefined || validInputId !== undefined) {
-        const listedForKeys = await loadEndpoints(config, { readFile: (p: string) => $.fs.read(p) } as Deps, pluginCtx).catch(() => undefined)
-        if (listedForKeys && 'endpoints' in listedForKeys) knownKeys.push(...listedForKeys.endpoints.map(x => x.apiKey))
+        const listedForKeys = await listEndpoints($, config, pluginCtx)
+        if ('endpoints' in listedForKeys) knownKeys.push(...listedForKeys.endpoints.map(x => x.apiKey))
       }
 
       const envContext = await readEnvContext($, effectiveCwd)
@@ -695,6 +739,7 @@ export const register: Register = (on, options) => {
         readFile: path => $.fs.read(path),
         writeFile: (path, text) => $.fs.write(path, text), // creates missing folders
         fileExists,
+        endpointsFileExists: p => $.fs.exists(p).catch(() => false),
         statFile: (path, opts) => (opts?.resolve !== undefined ? $.fs.stat(path, { resolve: opts.resolve }) : $.fs.stat(path)),
         realPath,
         listDir: path => $.fs.list(path),
@@ -774,6 +819,7 @@ export const register: Register = (on, options) => {
           prompt,
           mutualist_id,
           continue: cont,
+          endpoint,
           model,
           cwd,
           write_root,
@@ -796,8 +842,14 @@ export const register: Register = (on, options) => {
       const state = tuKey ? activeCalls.get(tuKey) : undefined
       if (tuKey) activeCalls.delete(tuKey)
       const keys = [config.apiKey]
-      const listed = await loadEndpoints(config, { readFile: (p: string) => $.fs.read(p) } as Deps).catch(() => undefined)
-      if (listed && 'endpoints' in listed) keys.push(...listed.endpoints.map(x => x.apiKey))
+      const configDir = await readConfigDir($)
+      const catchCtx: PluginContext = {
+        pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, undefined),
+        pluginRoot: $.plugin.root,
+        ...(configDir !== undefined ? { configDir } : {}),
+      }
+      const listed = await listEndpoints($, config, catchCtx)
+      if ('endpoints' in listed) keys.push(...listed.endpoints.map(x => x.apiKey))
       return { deny: redact('mutualist: ' + String(err) + formatCallSuffix(state), keys) }
     }
   }).catch((_$, e) => {

@@ -332,3 +332,112 @@ test('D2: an endpoints_file entry without context_tokens discovers its own windo
   expect(report.endpoints[3]).toMatchObject({ context_tokens: 32768, context_tokens_source: 'default' })
   clearDiscoveredContextTokens()
 })
+
+test('AC7: runDoctor reports order, is_default, key_configured, model_listed, endpoints_file, and handles endpoint filter', async () => {
+  clearDiscoveredContextTokens()
+  const f = fakeDeps()
+  const FILE = '/home/u/doc-order.json'
+  const KEY_FILE = '/home/u/keys/b'
+  f.files.set(KEY_FILE, '  key-b-doc\n')
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'b', base_url: 'https://b.example.invalid/v1', model: 'model-b', default: true, api_key_file: KEY_FILE },
+      { name: 'c', base_url: 'https://c.example.invalid/v1', model: 'model-c' },
+    ],
+  }))
+  const settings: Settings = { baseUrl: 'https://a.example.invalid/v1', apiKey: KEY_A, model: 'model-a', endpointsFile: FILE }
+  // Try order: b, c, default
+  f.replies.push(
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: 'model-b' }] }) },
+    { status: 404, ok: false, headers: {}, text: 'no single' },
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: 'other' }] }) },
+    { status: 404, ok: false, headers: {}, text: 'no single' },
+    { status: 404, ok: false, headers: {}, text: 'down' },
+  )
+  const report = await runDoctor(
+    {},
+    settings,
+    f.deps,
+    { pluginId: 'mutualist@local' },
+    { version: '0.7.0', availableTools: ['Read'], permissionSample: { Read: { decision: 'allow' }, Edit: { decision: 'allow' }, Bash: { decision: 'allow' } } },
+  )
+  const raw = JSON.stringify(report)
+  expect(raw).not.toContain(KEY_A)
+  expect(raw).not.toContain('key-b-doc')
+  expect(report.endpoints_file).toEqual({ path: FILE, source: 'setting' })
+  expect(report.endpoints.map(e => e.name)).toEqual(['b', 'c', 'default'])
+  expect(report.endpoints[0]).toMatchObject({ name: 'b', order: 1, is_default: true, key_configured: true, model_listed: true })
+  expect(report.endpoints[1]).toMatchObject({ name: 'c', order: 2, is_default: false, key_configured: false, model_listed: false })
+  expect(report.endpoints[2]).toMatchObject({ name: 'default', order: 3, is_default: false, key_configured: true, model_listed: null })
+
+  // Filter endpoint: 'c' probes only c and preserves order: 2
+  f.requests.length = 0
+  f.replies.push(
+    { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: 'other' }] }) },
+    { status: 404, ok: false, headers: {}, text: 'no single' },
+  )
+  const onlyC = await runDoctor(
+    { endpoint: 'c' },
+    settings,
+    f.deps,
+    { pluginId: 'mutualist@local' },
+    { version: '0.7.0', availableTools: ['Read'], permissionSample: { Read: { decision: 'allow' }, Edit: { decision: 'allow' }, Bash: { decision: 'allow' } } },
+  )
+  expect(onlyC.config_error).toBeUndefined()
+  expect(onlyC.endpoints).toHaveLength(1)
+  expect(onlyC.endpoints[0]).toMatchObject({ name: 'c', order: 2, is_default: false, key_configured: false, model_listed: false })
+  expect(f.requests.map(q => q.url)).toEqual(['https://c.example.invalid/v1/models', 'https://c.example.invalid/v1/models/model-c'])
+
+  // Filter unknown endpoint: config_error with no probe
+  f.requests.length = 0
+  const unk = await runDoctor(
+    { endpoint: 'zzz' },
+    settings,
+    f.deps,
+    { pluginId: 'mutualist@local' },
+    { version: '0.7.0', availableTools: ['Read'], permissionSample: { Read: { decision: 'allow' }, Edit: { decision: 'allow' }, Bash: { decision: 'allow' } } },
+  )
+  expect(unk.config_error).toBe('endpoint zzz is not configured; configured endpoints: b, c, default')
+  expect(unk.endpoints).toEqual([])
+  expect(unk.endpoints_file).toEqual({ path: FILE, source: 'setting' })
+  expect(f.requests).toHaveLength(0)
+
+  // Shared file and none source, including on config_error; CLI runner keeps model_listed: null
+  const sharedPath = '/home/u/.config/mutualist/endpoints.json'
+  const g = fakeDeps()
+  g.files.set(sharedPath, JSON.stringify({ endpoints: [{ name: 'oc', runner: 'opencode', model: 'oc-m' }] }))
+  g.deps.endpointsFileExists = async p => p === sharedPath
+  g.deps.checkRunnerPermission = async () => ({ allowed: false, reason: 'denied' })
+  const sharedDoc = await runDoctor(
+    {},
+    { baseUrl: '', apiKey: '', model: '' },
+    g.deps,
+    { pluginId: 'mutualist@local', configDir: '/home/u/.config/mutualist' },
+    { version: '0.7.0', availableTools: ['Read'], permissionSample: { Read: { decision: 'allow' }, Edit: { decision: 'allow' }, Bash: { decision: 'allow' } } },
+  )
+  expect(sharedDoc.endpoints_file).toEqual({ path: sharedPath, source: 'shared' })
+  expect(sharedDoc.endpoints[0]).toMatchObject({ name: 'oc', order: 1, is_default: false, key_configured: false, model_listed: null })
+
+  // Load deny wins over endpoint filter and still includes endpoints_file
+  g.files.set(sharedPath, '{bad json')
+  const badSharedDoc = await runDoctor(
+    { endpoint: 'zzz' },
+    { baseUrl: '', apiKey: '', model: '' },
+    g.deps,
+    { pluginId: 'mutualist@local', configDir: '/home/u/.config/mutualist' },
+    { version: '0.7.0', availableTools: ['Read'], permissionSample: { Read: { decision: 'allow' }, Edit: { decision: 'allow' }, Bash: { decision: 'allow' } } },
+  )
+  expect(badSharedDoc.config_error).toContain('not valid JSON')
+  expect(badSharedDoc.endpoints_file).toEqual({ path: sharedPath, source: 'shared' })
+
+  const noneErrDoc = await runDoctor(
+    {},
+    { baseUrl: '', apiKey: '', model: '' },
+    fakeDeps().deps,
+    { pluginId: 'mutualist@local' },
+    { version: '0.7.0', availableTools: ['Read'], permissionSample: { Read: { decision: 'allow' }, Edit: { decision: 'allow' }, Bash: { decision: 'allow' } } },
+  )
+  expect(noneErrDoc.config_error).toContain('no endpoint configured')
+  expect(noneErrDoc.endpoints_file).toEqual({ source: 'none' })
+  clearDiscoveredContextTokens()
+})

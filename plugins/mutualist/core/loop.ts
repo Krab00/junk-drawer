@@ -41,13 +41,15 @@ import {
   getDiscoveredContextTokens,
   getLoweredContextTokens,
   keysFingerprint,
-  loadEndpoints,
+  loadEndpointList,
   parseContextLimitFrom400,
   parsePromptTokensFrom400,
   parseSnapshotIgnore,
   redact,
   redactMessage,
+  selectEndpoints,
   setDiscoveredContextTokens,
+  unknownEndpointText,
 } from './endpoints'
 import type { PluginContext } from './endpoints'
 import {
@@ -285,7 +287,7 @@ export async function runAgent(
   if (i.continue !== undefined && typeof i.continue !== 'boolean') {
     return makeDeny('validation', false, 'continue must be a boolean', idExtra)
   }
-  for (const k of ['mutualist_id', 'model', 'cwd']) {
+  for (const k of ['mutualist_id', 'endpoint', 'model', 'cwd']) {
     if (i[k] !== undefined && typeof i[k] !== 'string') {
       return makeDeny('validation', false, k + ' must be a string', idExtra)
     }
@@ -362,11 +364,20 @@ export async function runAgent(
     return parts.length ? ' (' + parts.join('; ') + ')' : ''
   }
   try {
-    const listed = await loadEndpoints(settings, deps, pluginContext)
+    const listed = await loadEndpointList(settings, deps, pluginContext)
     if ('endpoints' in listed) keys.push(...listed.endpoints.map(e => e.apiKey))
-    const out = 'deny' in listed
-      ? makeDeny('config', false, listed.deny, idExtra)
-      : await turn(input, id, validInputId !== undefined, listed.endpoints, keys, settings, deps, state, listed.snapshotIgnore)
+    let out: ToolOutcome
+    if ('deny' in listed) {
+      out = makeDeny('config', false, listed.deny, idExtra)
+    } else if (
+      input.mutualist_id === undefined &&
+      input.endpoint !== undefined &&
+      !listed.endpoints.some(e => e.name === input.endpoint)
+    ) {
+      out = makeDeny('validation', false, unknownEndpointText(input.endpoint, listed.endpoints))
+    } else {
+      out = await turn(input, id, validInputId !== undefined, listed.endpoints, keys, settings, deps, state, listed.snapshotIgnore)
+    }
     return 'deny' in out ? { deny: redact(out.deny, keys) } : { result: redact(out.result, keys) }
   } catch (err) {
     const fc = buildFilesChanged(state)
@@ -579,6 +590,14 @@ async function turn(
     effectiveReasoning = input.reasoning ?? history.reasoning
     if (effectiveReasoning !== undefined) history.reasoning = effectiveReasoning
 
+    if (input.endpoint !== undefined && input.endpoint !== history.endpoint) {
+      return makeDeny(
+        'validation',
+        false,
+        `endpoint ${input.endpoint} does not match endpoint ${history.endpoint} of mutualist_id ${id}; omit endpoint, or start a new conversation`,
+        { endpoint: history.endpoint, mutualist_id: id },
+      )
+    }
     endpoint = endpoints.find(e => e.name === history.endpoint)
     if (!endpoint) {
       return makeDeny('config', false, 'endpoint ' + history.endpoint + ' of mutualist_id ' + id + ' is no longer configured', {
@@ -1338,6 +1357,7 @@ async function turn(
   let lengthToolRetried = false
   if (endpoint && history.model) void startDiscovery(endpoint, history.model) // D1: runs beside the first request
 
+  const tryList = input.mutualist_id !== undefined ? endpoints : selectEndpoints(endpoints, input)
   for (let n = 0; n < maxSteps; n++) {
     if (deps.signal?.aborted) {
       if (endpoint && dirty) await save('incomplete', 'aborted')
@@ -1348,9 +1368,9 @@ async function turn(
       return done({
         status: 'incomplete',
         mutualist_id: id,
-        endpoint: history.endpoint || endpoints[0]?.name || '',
+        endpoint: history.endpoint || tryList[0]?.name || '',
         result: `[incomplete: whole-call timeout_s (${input.timeout_s}s) exceeded; call again with this mutualist_id to continue]`,
-        ...meta('builtin', history.model || endpoints[0]?.model || '', history.endpoint || endpoints[0]?.name || '', endpoint),
+        ...meta('builtin', history.model || tryList[0]?.model || '', history.endpoint || tryList[0]?.name || '', endpoint),
       })
     }
 
@@ -1413,7 +1433,7 @@ async function turn(
         return fail(cls.kind, cls.retryable, pinnedFailText(endpoint.name, r.error) + note, endpoint.name, { httpStatus: r.httpStatus, serverCode: r.serverCode })
       }
     } else {
-      // A new conversation: the first endpoint that answers serves it; the model input replaces each one's model.
+      // A new conversation: the first endpoint that answers serves it; the endpoints of selectEndpoints in try order; the model input replaces each one's model.
       const failures: string[] = []
       let retryFallback: { endpoint: Endpoint; model: string; retryAfterS: number; httpStatus?: number; serverCode?: string; serverMessage?: string } | undefined
       let lastErrCls: { kind: ErrorKind; retryable: boolean } = { kind: 'http', retryable: false }
@@ -1422,7 +1442,7 @@ async function turn(
       // A-3: the non-busy failures of the other endpoints, named in a warning when the call still ends incomplete (busy).
       const otherFailures: string[] = []
       r = { error: '' }
-      for (const e of endpoints) {
+      for (const e of tryList) {
         const epRunner = effectiveRunner(e)
         const model = input.model ?? e.model
         if (epRunner !== 'builtin') {
@@ -1572,7 +1592,7 @@ async function turn(
           lastErrCls.kind,
           lastErrCls.retryable,
           'every endpoint failed: ' + failures.join('; ') + (lastErrCls.kind === 'context_too_large' ? overflowFailNote : ''),
-          endpoints.length === 1 ? endpoints[0]!.name : undefined,
+          tryList.length === 1 ? tryList[0]!.name : undefined,
           lastErrMeta,
         )
       }

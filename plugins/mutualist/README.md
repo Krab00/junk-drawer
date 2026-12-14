@@ -1,4 +1,4 @@
-# mutualist (0.6.3)
+# mutualist (0.7.0)
 
 A Claude Code mod that registers two model-callable tools: `mcp__mutualist__Agent` (eager) and `mcp__mutualist__Doctor`
 (deferred; contacts configured endpoints and permission-gates `<runner> --version` spawns). `Agent` delegates
@@ -103,7 +103,7 @@ Set when you enable the plugin (`/plugin` or `/config`):
 | `api_key` | string, sensitive | `""` | Sent as `Authorization: Bearer <api_key>` for `builtin` endpoints (`api_key` is unused by `opencode` and `pi` CLI runners, which use their own credentials and never receive `ep.apiKey`); empty = no header. Kept in secure storage and redacted everywhere | no |
 | `model` | string | `""` | Model id of the `default` endpoint (a call can override it with `model`) | no |
 | `runner` | string (`builtin \| opencode \| pi`) | `"builtin"` | Runner for the `default` endpoint | no (an entry without `runner` is `builtin`) |
-| `endpoints_file` | file | `""` | Absolute path of a JSON file with endpoints in preference order (top-level `snapshot_ignore` supported; the last column says which settings below inherit into entries) | n/a |
+| `endpoints_file` | file | `""` | Absolute path of a JSON file with endpoints tried in try order (default mark, then priority, then file order) (top-level `snapshot_ignore` supported; the last column says which settings below inherit into entries); empty: `<config home>/mutualist/endpoints.json` when it exists (`$XDG_CONFIG_HOME`, else `~/.config`) | n/a |
 | `context_tokens` | number | `0` | Context window size in tokens for the `default` endpoint (`0`/unset discovers from `/models` and `/models/<id>` prioritizing active/slot fields over `n_ctx_train` with a 3-minute retry TTL on failure, or uses `32768` fallback; `-1` disables token-based compaction). Discovery also runs on the first call of a session, beside the first request, not only when compaction is due | no, default endpoint only (an entry without it discovers its own window, else 32768) |
 | `compact_at_pct` | number (`1..100`) | `85` | Percentage of `context_tokens` at which mutualist trims older outputs and runs `# Handoff` compaction | yes (entry value, else this value, else 85) |
 | `retention_days` | number (`>= 0`) | `30` | Days to retain `conversations/` and `outputs/` files before pruning on `session.start` (`0` disables pruning) | n/a (one setting for all conversations) |
@@ -136,11 +136,13 @@ runner   = builtin
 
 ## Several endpoints & pluggable runners
 
-`endpoints_file` names a JSON file. The endpoint list is the `default` endpoint first (when configured), then the
-file's endpoints in file order. Each entry requires `name` and `model`, plus `base_url` (`http://` or `https://`)
-when `runner` is `builtin` (default). Optional entry fields:
+`endpoints_file` names a JSON file (or when empty, `<config home>/mutualist/endpoints.json` where `<config home>` is `$XDG_CONFIG_HOME` or `~/.config`, when that file exists). The **try order** is: the entry with `"default": true` first, then entries with `priority` in ascending integer order (ties keep file order), then entries without `priority` in file order; the `/config` endpoint (named `default`, when configured) is first when no file entry has `"default": true`, else last. For example, for entries `a` (`priority: 5`), `b` (`"default": true`), `c` (no priority), and `d` (`priority: 1`), the try order is `b`, `d`, `a`, `c` (plus `default` last if configured; without the default mark on `b`, `default`, `d`, `a`, `c`). Each entry requires `name` and `model`, plus `base_url` (`http://` or `https://`) when `runner` is `builtin` (default). Optional entry fields:
 - `runner`: `"builtin" | "opencode" | "pi"`
-- `api_key`: `builtin` only (unused by `opencode` and `pi`)
+- `api_key`: `builtin` only (unused by `opencode` and `pi`; cannot be set together with `api_key_file`)
+- `api_key_file`: `builtin` only (mutually exclusive with `api_key`; absolute path of a file read at call time whose trimmed single-line printable ASCII content, up to 4096 chars, is used as the Bearer token and redacted everywhere)
+- `priority`: integer (any sign; lower numbers are tried earlier in try order)
+- `default`: boolean (`"default": true`, at most one entry, marks that entry as the default choice tried first)
+- `models`: array of non-empty model id strings that the endpoint also serves (in addition to `model`) for model routing
 - `command`: custom binary path for `opencode` / `pi`
 - `args`: array of extra CLI flags
 - `context_tokens`: token window of this entry (`-1` disables compaction). Not inherited: an entry without it discovers its own window from its server, else 32768. Set it when the server reports no window or to disable compaction.
@@ -154,20 +156,23 @@ when `runner` is `builtin` (default). Optional entry fields:
 
 **Upgrading from 0.6.2:** an `endpoints_file` entry no longer takes the `context_tokens` setting. This changes three setups: a positive `context_tokens` (entries used to get that window; now each entry discovers its own, else 32768), `context_tokens: -1` (compaction used to be off for every entry; now it is on for entries), and a `context_tokens` set without a `default` endpoint (it used to reach every entry; now it has no effect). To keep the old behaviour, set `context_tokens` on each file entry that needs it.
 
+**Upgrading from 0.6.3:** a `model` input equal to an endpoint's `model` now goes only to the endpoints that list it (`model routing`); other model ids the `/config` endpoint (named `default`)'s server serves must be listed on a file entry (`models`) to route there; on Claude Code the shared file `<config home>/mutualist/endpoints.json` is used only while `endpoints_file` is empty.
+
 Names are unique (`default` is taken by the `/config` endpoint). The file is read on `session.start` (for the dynamic tool
 description) and at every tool call.
 
 ```json
 {
   "endpoints": [
-    { "name": "preferred", "runner": "builtin", "base_url": "https://preferred.example.invalid/v1", "model": "vendor/model-a", "api_key": "<key>", "context_tokens": 131072, "compact_at_pct": 85, "send_chat_template_kwargs": true, "reasoning_off_mode": "chat_template_kwargs" },
+    { "name": "preferred", "runner": "builtin", "base_url": "https://preferred.example.invalid/v1", "model": "vendor/model-a", "models": ["vendor/model-alt"], "default": true, "priority": 1, "api_key_file": "/home/u/.config/mutualist/keys/preferred", "context_tokens": 131072, "compact_at_pct": 85, "send_chat_template_kwargs": true, "reasoning_off_mode": "chat_template_kwargs" },
     { "name": "oc", "runner": "opencode", "model": "openai/gpt-4o", "args": ["--variant", "high"] },
     { "name": "pi", "runner": "pi", "model": "sonnet" }
   ]
 }
 ```
 
-**The file holds tokens in plain text.** Keep it outside any repository and readable only by you (`chmod 600`).
+**The file holds tokens in plain text.** Keep the endpoints file, `endpoints.json.bak` (one backup kept by atomic writes), `endpoints.json.*.tmp`, key files, and the folder outside any repository and readable and writable by the owner only (`chmod 700` on the folder, `chmod 600` on the files). A leftover `endpoints.json.*.tmp` file from an interrupted write can be deleted.
+- **Shared file rules (`<config home>/mutualist/endpoints.json`):** `api_key_file` paths in the shared file must lie inside `<config home>/mutualist/`; shared-file entries may not set `command`, `args`, or `allow_unsandboxed_runners: true` (and do not inherit `allow_unsandboxed_runners`); all hosts sharing `endpoints.json` must run the same mutualist version.
 
 - **CLI runner argument safety (`opencode`, `pi`):** Mode flags (`--agent plan` / `--auto` for `opencode`, `--tools read,grep,find,ls` for `pi`)
   are placed **after** `ep.args` so custom flags cannot override read-only mode, `--` always precedes `prompt` for both
@@ -175,7 +180,7 @@ description) and at every tool call.
   rejected before spawning in `read_only` mode. Exit codes `!= 0`, truncated stdout (`> 4 MiB`), and empty output return errors (never `done`).
   *Caveat:* whether `opencode --agent plan` or `pi --tools read,grep,find,ls` blocks all writes internally depends on those
   external CLIs' own built-in agent/tool definitions; always verify with your installed CLI version.
-- **Failover (new conversation):** a call without `mutualist_id` tries endpoints in order. `builtin` endpoints
+- **Failover (new conversation):** a call without `mutualist_id` tries the endpoints chosen for the call (the single named `endpoint`, the endpoints model routing selects, or all endpoints) in try order. `builtin` endpoints
   stream SSE (`stream: true`, `stream_options: { include_usage: true }`) and handle retries; `opencode` and `pi` run via
   `$.process.run(argv, { cwd, timeoutMs, sandbox: true })` (never `bash -c`, with optional unsandboxed fallback only when
   `allow_unsandboxed_runners: true`). **Post-start CLI runner errors never fail over**
@@ -190,7 +195,7 @@ description) and at every tool call.
 ### `mcp__mutualist__Agent`
 
 At `session.start`, `Agent` is registered with a dynamic description (<= 4096 chars, zero keys) listing configured
-endpoints in preference order and the host tools available via `$.tool.check` probing. (Note: `$.tool.check` probing
+endpoints in try order (with `models`, `[default]` on the default choice, and the shared file path when used) and the host tools available via `$.tool.check` probing. (Note: `$.tool.check` probing
 is designed for standard sessions, Code Mode, and subagents, and is tested against the mock Claude Code test harness;
 headless runs using `--tools` must include at least `--tools Bash,Read,Edit,Write,Grep,Glob,ToolSearch` when write
 tools are needed.) Before the first `builtin` model request:
@@ -207,7 +212,8 @@ Input:
 | `prompt` | yes | The task, or the answer to a `needs_input` question (`""` allowed when `continue: true` on an `incomplete` conversation) |
 | `mutualist_id` | no | Continue this conversation |
 | `continue` | no | Boolean; continue an `incomplete` conversation cleanly without pushing a spurious user turn (rejected with `validation` if the conversation's last status is `done`) |
-| `model` | no | Model id for this call (default: endpoint's `model`) |
+| `endpoint` | no | Name of one configured endpoint: only that endpoint, no failover; on a continuation it must equal the endpoint of `mutualist_id` (default: all endpoints in try order, or the ones model routing selects) |
+| `model` | no | Model id for this call (default: endpoint's `model`); without `endpoint`, a new conversation goes only to the endpoints that list it, when any does (model routing) |
 | `cwd` | no | Working directory for relative paths and commands (default: session directory; validated before first request) |
 | `write_root` | no | Directory tree that `Edit` and `Write` are confined to and where `Read`/`Grep`/`Glob` allow `ask` refusal (default: `cwd`) |
 | `mode` | no | `"write"` (default on new conversation) or `"read_only"` (`Read` + optional `Grep`/`Glob` + `ask_caller` for `builtin`; `--agent plan` for `opencode`; `--tools read,grep,find,ls` for `pi`). Persisted in history |
@@ -217,6 +223,8 @@ Input:
 | `max_steps` | no | Integer `1..100` (default `50`) model requests per call |
 | `timeout_s` | no | Number `1..600`; whole-call soft deadline checked before each model request (`incomplete` if exceeded) |
 | `verify` | no | Shell command run once by the plugin after `done`, in a fresh non-interactive `bash` (P0.3 permission-gated, 60-line head+tail `__MUTUALIST_RC__` wrapper; aliases and shell functions of the caller's shell are not available; `write` mode only — refused with `validation` in `read_only`) |
+
+**model routing:** When `model` is passed without `endpoint` on a new conversation, mutualist checks each endpoint's `model` and `models` list; if at least one endpoint lists that id, only those endpoints are tried (in try order), otherwise every endpoint is tried in try order as in 0.6.3. Model routing does not apply to continuations (`mutualist_id` stays pinned to its recorded endpoint).
 
 The concise system prompt sent to the `builtin` model includes `cwd`, `write_root` (in write mode, with an explicit rule
 to try file tools rather than self-refusing), OS/date (`$.session.info()`), short Git branch and dirty file count
@@ -418,10 +426,10 @@ Result (JSON text):
 ### `mcp__mutualist__Doctor` (deferred)
 
 Registered at `session.start` with `isDeferred: true` (omits `isReadOnly` because it contacts configured endpoints and
-runs permission-gated `--version` probes). Accepts `{ probe_model?: boolean }` and returns JSON (never including any API key):
+runs permission-gated `--version` probes). Accepts `{ probe_model?: boolean, endpoint?: string }` (passing `endpoint` checks only that endpoint while keeping its full-list `order`, or returns `config_error` when unknown) and returns JSON (never including any API key or key file content):
 
-- `plugin_id`, `version` (manifest version or `"unknown"` if unreadable), `plugin_root`, `data_dir`, `config_error?`
-- `endpoints`: each endpoint's `name`, `runner`, `model`, `base_url_host?`, `reachable` (`GET /models` for `builtin` or
+- `plugin_id`, `version` (manifest version or `"unknown"` if unreadable), `plugin_root`, `data_dir`, `endpoints_file` (`{ path?, source: "setting" | "shared" | "none" }`), `config_error?`
+- `endpoints`: reported in try order, each endpoint's `name`, `order` (1-based position in the full try order), `is_default` (boolean), `key_configured` (boolean), `model_listed` (`true | false | null`: whether `GET /models` listed `ep.model`, or `null` when `GET /models` failed or runner is not `builtin`), `runner`, `model`, `base_url_host?`, `reachable` (`GET /models` for `builtin` or
   permission-gated `--version` for CLI runners), `model_probed` (`true` only when `probe_model: true` actually sent `POST /chat/completions`),
   `reachable_note` (one-line explanation of what `reachable` measured; with `probe_model: true`, an endpoint whose `GET /models` fails is not probed and the note says "the model probe (probe_model: true) was skipped because GET /models failed"), `models_count?`, `context_tokens?`, `context_tokens_source`
   (`configured | discovered | server_limit | default | disabled`), `sample_models?` (up to 10), `runner_version?`, `warnings?` (when unsandboxed),

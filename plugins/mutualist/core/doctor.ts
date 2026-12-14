@@ -4,6 +4,7 @@ import type {
   DoctorEndpointReport,
   DoctorPermissionVerdict,
   DoctorReport,
+  Endpoint,
   Settings,
 } from './contract'
 import {
@@ -11,11 +12,12 @@ import {
   endpointHost,
   getDiscoveredContextTokens,
   getLoweredContextTokens,
-  loadEndpoints,
+  loadEndpointList,
   parseModelsList,
   parseSingleModelContext,
   redact,
   setDiscoveredContextTokens,
+  unknownEndpointText,
 } from './endpoints'
 import type { PluginContext } from './endpoints'
 import { OPTIONAL_HOST_TOOLS, REQUIRED_HOST_TOOLS_READ_ONLY, REQUIRED_HOST_TOOLS_WRITE } from './tools'
@@ -32,6 +34,7 @@ export interface DoctorHostState {
 
 export interface DoctorInput {
   probe_model?: boolean
+  endpoint?: string
 }
 
 const PROBE_TIMEOUT_MS = 5000
@@ -48,17 +51,36 @@ export async function runDoctor(
 ): Promise<DoctorReport> {
   const now = deps.now ?? Date.now
   const keys = [settings.apiKey.trim()]
-  const listed = await loadEndpoints(settings, deps, pluginCtx)
+  const listed = await loadEndpointList(settings, deps, pluginCtx)
   if ('endpoints' in listed) keys.push(...listed.endpoints.map(e => e.apiKey))
   const scrub = (s: string) => redact(s, keys)
 
   const endpointReports: DoctorEndpointReport[] = []
+  let targets: Array<{ ep: Endpoint; order: number }> = []
+  let filterError: string | undefined
+  let defaultName: string | undefined
   if ('endpoints' in listed) {
-    for (const ep of listed.endpoints) {
+    defaultName = listed.defaultName
+    if (input.endpoint !== undefined) {
+      const idx = listed.endpoints.findIndex(e => e.name === input.endpoint)
+      if (idx === -1) {
+        filterError = unknownEndpointText(input.endpoint, listed.endpoints)
+      } else {
+        targets = [{ ep: listed.endpoints[idx]!, order: idx + 1 }]
+      }
+    } else {
+      targets = listed.endpoints.map((ep, idx) => ({ ep, order: idx + 1 }))
+    }
+  }
+  for (const { ep, order } of targets) {
       const runner = effectiveRunner(ep)
       const host = endpointHost(ep.baseUrl)
       const entry: DoctorEndpointReport = {
         name: ep.name,
+        order,
+        is_default: ep.name === defaultName,
+        key_configured: ep.apiKey !== '',
+        model_listed: null,
         runner,
         model: ep.model,
         ...(host ? { base_url_host: host } : {}),
@@ -106,6 +128,7 @@ export async function runDoctor(
           entry.reachable = res.ok
           if (res.ok) {
             const { ids, contexts } = parseModelsList(res.text)
+            entry.model_listed = ids.includes(ep.model)
             entry.models_count = ids.length
             entry.sample_models = ids.slice(0, MAX_SAMPLE_MODELS)
             const nowMs = now()
@@ -227,15 +250,16 @@ export async function runDoctor(
         }
       }
       endpointReports.push(entry)
-    }
   }
 
+  const configError = 'deny' in listed ? listed.deny : filterError
   const report: DoctorReport = {
     plugin_id: pluginCtx.pluginId ?? 'mutualist',
     version: hostState.version,
     ...(pluginCtx.pluginRoot ? { plugin_root: pluginCtx.pluginRoot } : {}),
     ...(deps.dataDir ? { data_dir: deps.dataDir } : {}),
-    ...('deny' in listed ? { config_error: scrub(listed.deny) } : {}),
+    endpoints_file: listed.endpointsFile,
+    ...(configError !== undefined ? { config_error: scrub(configError) } : {}),
     endpoints: endpointReports,
     available_tools: hostState.availableTools,
     missing_required_tools: {

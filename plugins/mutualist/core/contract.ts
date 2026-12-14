@@ -38,7 +38,8 @@ export const INPUT_SCHEMA = {
     prompt: { type: 'string', description: 'The task, or the answer to a needs_input question (may be "" when continue is true or continuing an incomplete conversation)' },
     mutualist_id: { type: 'string', description: 'Continue this conversation (from an earlier result)' },
     continue: { type: 'boolean', description: 'Continue an incomplete conversation without pushing a new user turn' },
-    model: { type: 'string', description: 'Model id for this call (default: the configured model)' },
+    endpoint: { type: 'string', description: 'Name of one configured endpoint: only it is tried, with no failover. On a continuation it must equal the endpoint of mutualist_id.' },
+    model: { type: 'string', description: 'Model id for this call (default: the endpoint\'s model). Without endpoint, a new conversation tries only the endpoints that list this id in model or models, if at least one endpoint lists it; otherwise all endpoints.' },
     cwd: { type: 'string', description: 'Working directory for relative paths and the shell (default: the session directory)' },
     write_root: { type: 'string', description: 'Directory tree that Edit and Write are confined to (default: cwd)' },
     mode: { type: 'string', enum: ['read_only', 'write'], description: 'Tool access mode: read_only allows only read/search/ask_caller; write (default) allows edits and commands too (persisted across continuations)' },
@@ -56,6 +57,7 @@ export const DOCTOR_INPUT_SCHEMA = {
   type: 'object',
   properties: {
     probe_model: { type: 'boolean', description: 'When true, also send a 1-token chat/completions probe to reachable builtin endpoints' },
+    endpoint: { type: 'string', description: 'Report only this endpoint' },
   },
   additionalProperties: false,
 } as const
@@ -65,6 +67,7 @@ export interface AgentInput {
   prompt?: string
   mutualist_id?: string
   continue?: boolean
+  endpoint?: string
   model?: string
   cwd?: string
   write_root?: string
@@ -99,10 +102,16 @@ export const DEFAULT_ENDPOINT = 'default' // the name of the /config endpoint
 
 export interface Endpoint extends Config {
   name: string
+  priority?: number
+  models?: string[]
+  apiKeyFile?: string
+  isDefault?: boolean
 }
 
-// What the host hands over: the /config endpoint (fields '' when unset) and the endpoints file path ('' or absent = none).
-// The file holds { "endpoints": [ { "name", "model", "base_url"?, "api_key"?, "runner"?, "command"?, "args"?, "context_tokens"?, "compact_at_pct"?, "send_chat_template_kwargs"?, "reasoning_off_mode"?, "allow_unsandboxed_runners"?, "strip_think_tags"?, "prefilled_think_tag"?, "snapshot_ignore"? } ] } and is read through Deps.readFile.
+export type EndpointsFileInfo = { path?: string; source: 'setting' | 'shared' | 'none' }
+
+// What the host hands over: the /config endpoint (fields '' when unset) and the endpoints file path ('' or absent = none; empty falls back to <configDir>/endpoints.json).
+// The file holds { "endpoints": [ { "name", "model", "base_url"?, "api_key"?, "api_key_file"?, "priority"?, "default"?, "models"?, "runner"?, "command"?, "args"?, "context_tokens"?, "compact_at_pct"?, "send_chat_template_kwargs"?, "reasoning_off_mode"?, "allow_unsandboxed_runners"?, "strip_think_tags"?, "prefilled_think_tag"?, "snapshot_ignore"? } ] } and is read through Deps.readFile.
 export interface Settings extends Omit<Config, 'snapshotIgnore'> {
   endpointsFile?: string
   retentionDays?: number
@@ -173,10 +182,12 @@ export interface Deps {
   readFile(path: string): Promise<string> // absolute path; rejects when missing or unreadable
   writeFile(path: string, text: string): Promise<void> // absolute path; creates missing parent folders
   fileExists?: (path: string) => Promise<boolean>
+  endpointsFileExists?: (path: string) => Promise<boolean> // whether the shared endpoints file exists; a refusal is false
   statFile?: (path: string, opts?: { resolve?: boolean }) => Promise<FsStat>
   realPath?: (path: string) => Promise<string | undefined>
   listDir?: (path: string) => Promise<FsDirEntry[]>
   removeFile?: (path: string) => Promise<void>
+  renameFile?: (from: string, to: string) => Promise<void> // absolute paths; replaces `to`; used by core/sources.ts
   snapshotMaxEntries?: number
   snapshotIgnore?: readonly string[]
   exec(command: string, opts: { cwd: string; timeoutMs: number }): Promise<ExecResult> // bash -c; rejects on timeout
@@ -414,6 +425,10 @@ export interface DoctorPermissionVerdict {
 
 export interface DoctorEndpointReport {
   name: string
+  order?: number
+  is_default?: boolean
+  key_configured?: boolean
+  model_listed?: boolean | null
   runner: RunnerKind
   model: string
   base_url_host?: string
@@ -436,6 +451,7 @@ export interface DoctorReport {
   version: string
   plugin_root?: string
   data_dir?: string
+  endpoints_file: EndpointsFileInfo
   config_error?: string
   endpoints: DoctorEndpointReport[]
   available_tools: string[]

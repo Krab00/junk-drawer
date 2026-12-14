@@ -11,6 +11,9 @@ export interface Fake {
   abort(): void
 }
 
+const renamesMap = new WeakMap<Deps, { from: string; to: string }[]>()
+export const renamesOf = (f: Fake): { from: string; to: string }[] => renamesMap.get(f.deps) ?? []
+
 export function fakeDeps(exec?: (command: string, cwd: string, timeoutMs: number) => ExecResult | Error): Fake {
   const files = new Map<string, string>()
   const requests: Fake['requests'] = []
@@ -19,6 +22,7 @@ export function fakeDeps(exec?: (command: string, cwd: string, timeoutMs: number
   const sleeps: number[] = []
   const signal = { aborted: false }
   let ids = 0
+  const renames: { from: string; to: string }[] = []
   const deps: Deps = {
     async fetch(url, init) {
       requests.push({ url, init })
@@ -34,6 +38,13 @@ export function fakeDeps(exec?: (command: string, cwd: string, timeoutMs: number
       return t
     },
     async writeFile(path, text) { files.set(path, text) },
+    async renameFile(from, to) {
+      const t = files.get(from)
+      if (t === undefined) throw new Error('ENOENT: ' + from)
+      files.delete(from)
+      files.set(to, t)
+      renames.push({ from, to })
+    },
     async exec(command, opts) {
       execs.push({ command, cwd: opts.cwd, timeoutMs: opts.timeoutMs })
       const r = exec ? exec(command, opts.cwd, opts.timeoutMs) : { exitCode: 0, stdout: '', stderr: '' }
@@ -45,6 +56,7 @@ export function fakeDeps(exec?: (command: string, cwd: string, timeoutMs: number
     sessionCwd: '/work',
     signal,
   }
+  renamesMap.set(deps, renames)
   return { deps, files, requests, replies, execs, sleeps, abort: () => { signal.aborted = true } }
 }
 

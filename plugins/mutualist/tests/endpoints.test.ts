@@ -20,6 +20,8 @@ import {
 } from '../core/endpoints'
 import type { Message, Settings } from '../core/contract'
 import { fakeDeps } from './fake-deps'
+import { loadEndpointList, resolveEndpointsFile, selectEndpoints } from '../core/endpoints'
+import type { Endpoint } from '../core/contract'
 
 const FILE = '/home/u/endpoints.json'
 const CFG: Settings = { baseUrl: 'https://a.example.invalid/v1', apiKey: 'test-key-a', model: 'model-a' }
@@ -482,4 +484,349 @@ test('D3 (r8 A2): parsePromptTokensFrom400 reads the prompt size of OpenAI, vLLM
   expect(parsePromptTokensFrom400('you requested 2000 output tokens and your prompt contains at least 7000 input tokens, for a total of at least 9000 tokens')).toBe(7000)
   expect(parsePromptTokensFrom400('request (9100 tokens) exceeds the available context size (8192 tokens), try increasing it')).toBe(9100)
   expect(parsePromptTokensFrom400('This model maximum context length is 4096 tokens')).toBeUndefined()
+})
+
+test('AC5: resolveEndpointsFile prefers setting, falls back to shared configDir/endpoints.json, and handles rejections', async () => {
+  const f = fakeDeps()
+  const sharedPath = '/home/u/.config/mutualist/endpoints.json'
+  f.deps.endpointsFileExists = async p => p === sharedPath
+
+  expect(await resolveEndpointsFile({ ...CFG, endpointsFile: FILE }, f.deps, { configDir: '/home/u/.config/mutualist' }))
+    .toEqual({ path: FILE, source: 'setting' })
+  expect(await resolveEndpointsFile({ ...CFG, endpointsFile: '' }, f.deps, { configDir: '/home/u/.config/mutualist' }))
+    .toEqual({ path: sharedPath, source: 'shared' })
+  expect(await resolveEndpointsFile({ ...CFG, endpointsFile: '' }, f.deps, { configDir: '/home/u/.config/mutualist/' }))
+    .toEqual({ path: sharedPath, source: 'shared' })
+  expect(await resolveEndpointsFile({ ...CFG, endpointsFile: '' }, f.deps, { configDir: '/' }))
+    .toEqual({ source: 'none' })
+  expect(await resolveEndpointsFile({ ...CFG, endpointsFile: '' }, f.deps, undefined))
+    .toEqual({ source: 'none' })
+
+  f.deps.endpointsFileExists = async () => false
+  expect(await resolveEndpointsFile({ ...CFG, endpointsFile: '' }, f.deps, { configDir: '/home/u/.config/mutualist' }))
+    .toEqual({ source: 'none' })
+
+  f.deps.endpointsFileExists = async () => { throw new Error('EACCES') }
+  expect(await resolveEndpointsFile({ ...CFG, endpointsFile: '' }, f.deps, { configDir: '/home/u/.config/mutualist' }))
+    .toEqual({ source: 'none' })
+
+  delete f.deps.endpointsFileExists
+  expect(await resolveEndpointsFile({ ...CFG, endpointsFile: '' }, f.deps, { configDir: '/home/u/.config/mutualist' }))
+    .toEqual({ source: 'none' })
+})
+
+test('AC1: loadEndpointList orders by default mark, ascending priority, file order, and Configure endpoint placement', async () => {
+  const baseEntries = [
+    { name: 'a', base_url: 'https://a1.example.invalid/v1', model: 'ma', priority: 5, api_key: 'test-key-x' },
+    { name: 'b', base_url: 'https://b1.example.invalid/v1', model: 'mb', default: true },
+    { name: 'c', base_url: 'https://c1.example.invalid/v1', model: 'mc' },
+    { name: 'd', base_url: 'https://d1.example.invalid/v1', model: 'md', priority: 1 },
+  ]
+  const f = fakeDeps()
+  f.files.set(FILE, JSON.stringify({ endpoints: baseEntries }))
+
+  // 1. Configure not set, b marked default
+  const r1 = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect('endpoints' in r1).toBe(true)
+  if ('endpoints' in r1) {
+    expect(r1.endpoints.map(e => e.name)).toEqual(['b', 'd', 'a', 'c'])
+    expect(r1.defaultName).toBe('b')
+    expect(r1.endpoints.map(e => e.isDefault)).toEqual([true, undefined, undefined, undefined])
+  }
+
+  // 2. Configure set, b marked default -> Configure is last
+  const r2 = await loadEndpointList({ ...CFG, endpointsFile: FILE }, f.deps)
+  expect('endpoints' in r2).toBe(true)
+  if ('endpoints' in r2) {
+    expect(r2.endpoints.map(e => e.name)).toEqual(['b', 'd', 'a', 'c', 'default'])
+    expect(r2.defaultName).toBe('b')
+    expect(r2.endpoints.map(e => e.isDefault)).toEqual([true, undefined, undefined, undefined, undefined])
+  }
+
+  // 3. Configure set, b removed -> Configure is first
+  const noB = baseEntries.filter(e => e.name !== 'b')
+  f.files.set(FILE, JSON.stringify({ endpoints: noB }))
+  const r3 = await loadEndpointList({ ...CFG, endpointsFile: FILE }, f.deps)
+  expect('endpoints' in r3).toBe(true)
+  if ('endpoints' in r3) {
+    expect(r3.endpoints.map(e => e.name)).toEqual(['default', 'd', 'a', 'c'])
+    expect(r3.defaultName).toBe('default')
+    expect(r3.endpoints.every(e => e.isDefault === undefined)).toBe(true)
+  }
+
+  // 4. Configure not set, b removed -> no defaultName
+  const r4 = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect('endpoints' in r4).toBe(true)
+  if ('endpoints' in r4) {
+    expect(r4.endpoints.map(e => e.name)).toEqual(['d', 'a', 'c'])
+    expect(r4.defaultName).toBeUndefined()
+  }
+
+  // b with default: false is an entry without priority; negative priority does not precede Configure default
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'a', base_url: 'https://a1.example.invalid/v1', model: 'ma', priority: 5 },
+      { name: 'b', base_url: 'https://b1.example.invalid/v1', model: 'mb', default: false },
+      { name: 'c', base_url: 'https://c1.example.invalid/v1', model: 'mc' },
+      { name: 'd', base_url: 'https://d1.example.invalid/v1', model: 'md', priority: -10 },
+    ],
+  }))
+  const r5 = await loadEndpointList({ ...CFG, endpointsFile: FILE }, f.deps)
+  expect('endpoints' in r5).toBe(true)
+  if ('endpoints' in r5) {
+    expect(r5.endpoints.map(e => e.name)).toEqual(['default', 'd', 'a', 'b', 'c'])
+    expect(r5.defaultName).toBe('default')
+  }
+
+  // Equal priorities keep file order; marked entry with priority still appears first once
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'p1', base_url: 'https://p1.example.invalid/v1', model: 'm', priority: 2 },
+      { name: 'mk', base_url: 'https://mk.example.invalid/v1', model: 'm', priority: 99, default: true },
+      { name: 'p2', base_url: 'https://p2.example.invalid/v1', model: 'm', priority: 2 },
+      { name: 'p0', base_url: 'https://p0.example.invalid/v1', model: 'm', priority: 1 },
+    ],
+  }))
+  const r6 = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect('endpoints' in r6 && r6.endpoints.map(e => e.name)).toEqual(['mk', 'p0', 'p1', 'p2'])
+})
+
+test('AC1: two default marks and invalid priority/default/models/api_key_file field checks', async () => {
+  const f = fakeDeps()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'a', base_url: 'https://a1.example.invalid/v1', model: 'm', api_key: 'test-key-x' },
+      { name: 'b', base_url: 'https://b1.example.invalid/v1', model: 'm', default: true, api_key: 'test-key-y' },
+      { name: 'c', base_url: 'https://c1.example.invalid/v1', model: 'm', default: true },
+    ],
+  }))
+  const dupDef = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect('deny' in dupDef).toBe(true)
+  if ('deny' in dupDef) {
+    expect(dupDef.deny).toBe(`endpoints_file ${FILE}: entries b, c have default: true; only one entry may`)
+    expect(dupDef.deny).not.toContain('test-key-x')
+    expect(dupDef.deny).not.toContain('test-key-y')
+  }
+
+  const badEntries: [unknown, string][] = [
+    [{ name: 'p', base_url: 'https://p.example.invalid/v1', model: 'm', priority: 1.5, api_key: 'test-key-x' }, 'entry 1 (p): priority must be an integer'],
+    [{ name: 'p', base_url: 'https://p.example.invalid/v1', model: 'm', priority: '1' }, 'entry 1 (p): priority must be an integer'],
+    [{ name: 'p', base_url: 'https://p.example.invalid/v1', model: 'm', priority: Number.POSITIVE_INFINITY }, 'entry 1 (p): priority must be an integer'],
+    [{ name: 'd', base_url: 'https://p.example.invalid/v1', model: 'm', default: 'yes' }, 'entry 1 (d): default must be a boolean'],
+    [{ name: 'm', base_url: 'https://p.example.invalid/v1', model: 'm', models: [''] }, 'entry 1 (m): models must be an array of non-empty strings'],
+    [{ name: 'm', base_url: 'https://p.example.invalid/v1', model: 'm', models: 'other' }, 'entry 1 (m): models must be an array of non-empty strings'],
+    [{ name: 'm', base_url: 'https://p.example.invalid/v1', model: 'm', models: [42] }, 'entry 1 (m): models must be an array of non-empty strings'],
+    [{ name: 'oc', runner: 'opencode', model: 'm', api_key_file: 'rel.key' }, 'entry 1 (oc): api_key_file is only for runner builtin'],
+    [{ name: 'pi', runner: 'pi', model: 'm', api_key_file: '/home/u/k' }, 'entry 1 (pi): api_key_file is only for runner builtin'],
+    [{ name: 'k', base_url: 'https://p.example.invalid/v1', model: 'm', api_key: '', api_key_file: 'rel' }, 'entry 1 (k): set api_key or api_key_file, not both'],
+    [{ name: 'k', base_url: 'https://p.example.invalid/v1', model: 'm', api_key_file: 'rel.key' }, 'entry 1 (k): api_key_file must be an absolute path'],
+    [{ name: 'k', base_url: 'https://p.example.invalid/v1', model: 'm', api_key_file: '' }, 'entry 1 (k): api_key_file must be an absolute path'],
+    [{ name: 'k', base_url: 'https://p.example.invalid/v1', model: 'm', api_key_file: 123 }, 'entry 1 (k): api_key_file must be an absolute path'],
+  ]
+  for (const [entry, expected] of badEntries) {
+    f.files.set(FILE, JSON.stringify({ endpoints: [entry] }))
+    const r = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+    expect('deny' in r).toBe(true)
+    if ('deny' in r) {
+      expect(r.deny).toBe(`endpoints_file ${FILE}: ${expected}`)
+      expect(r.deny).not.toContain('test-key-x')
+    }
+  }
+
+  // Empty models array is allowed
+  f.files.set(FILE, JSON.stringify({ endpoints: [{ name: 'ok', base_url: 'https://p.example.invalid/v1', model: 'm', models: [] }] }))
+  const emptyModels = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect('endpoints' in emptyModels && emptyModels.endpoints[0]?.models).toEqual([])
+})
+
+test('AC4: api_key_file reads trimmed single-line ASCII key, checks bounds/missing/empty, skips read on CLI runner error', async () => {
+  const keyPath = '/home/u/keys/k1'
+  const f = fakeDeps()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [{ name: 'kf', base_url: 'https://p.example.invalid/v1', model: 'm', api_key_file: keyPath }],
+  }))
+  f.files.set(keyPath, '  !~key-val-123  \n')
+  const ok = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect('endpoints' in ok).toBe(true)
+  if ('endpoints' in ok) {
+    expect(ok.endpoints[0]!.apiKey).toBe('!~key-val-123')
+    expect(ok.endpoints[0]!.apiKeyFile).toBe(keyPath)
+  }
+
+  // Max length boundary: 4096 visible ASCII passes, 4097 fails
+  f.files.set(keyPath, '!'.repeat(4096) + '\n')
+  const ok4096 = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect('endpoints' in ok4096).toBe(true)
+
+  for (const badContent of ['!'.repeat(4097), 'line1\nline2', 'has space', 'has\ttab', 'non-ascii-\u00e9']) {
+    f.files.set(keyPath, badContent)
+    const bad = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+    expect('deny' in bad).toBe(true)
+    if ('deny' in bad) {
+      expect(bad.deny).toBe(`endpoints_file ${FILE}: entry 1 (kf): api_key_file ${keyPath} does not hold a single-line key`)
+      expect(bad.deny).not.toContain('line1')
+      expect(bad.deny).not.toContain('has space')
+    }
+  }
+
+  f.files.set(keyPath, '  \n\t ')
+  const empty = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect('deny' in empty && empty.deny).toBe(`endpoints_file ${FILE}: entry 1 (kf): api_key_file ${keyPath} is empty`)
+
+  f.files.delete(keyPath)
+  const missing = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect('deny' in missing && missing.deny).toBe(`endpoints_file ${FILE}: entry 1 (kf): api_key_file ${keyPath} cannot be read`)
+
+  // CLI runner with api_key_file rejects before reading the key file
+  const reads: string[] = []
+  const origRead = f.deps.readFile
+  f.deps.readFile = async p => { reads.push(p); return origRead(p) }
+  f.files.set(FILE, JSON.stringify({ endpoints: [{ name: 'oc', runner: 'opencode', model: 'm', api_key_file: keyPath }] }))
+  const ocErr = await loadEndpointList({ ...NONE, endpointsFile: FILE }, f.deps)
+  expect('deny' in ocErr && ocErr.deny).toContain('api_key_file is only for runner builtin')
+  expect(reads).toEqual([FILE])
+})
+
+test('AC5 + D10 + D11: shared file loading, containment, forbidden fields, and explicit allowUnsandboxedRunners=false', async () => {
+  const sharedDir = '/home/u/.config/mutualist'
+  const sharedFile = sharedDir + '/endpoints.json'
+  const insideKey = sharedDir + '/keys/a'
+  const outsideKey = '/home/u/.ssh/token'
+  const f = fakeDeps()
+  f.deps.endpointsFileExists = async p => p === sharedFile
+  f.files.set(insideKey, 'shared-k')
+  f.files.set(outsideKey, 'ssh-tok')
+  f.files.set(sharedFile, JSON.stringify({
+    endpoints: [{ name: 'sh', base_url: 'https://p.example.invalid/v1', model: 'm', api_key_file: insideKey }],
+  }))
+
+  const loaded = await loadEndpointList({ ...CFG, allowUnsandboxedRunners: true, endpointsFile: '' }, f.deps, { configDir: sharedDir })
+  expect('endpoints' in loaded).toBe(true)
+  if ('endpoints' in loaded) {
+    expect(loaded.endpointsFile).toEqual({ path: sharedFile, source: 'shared' })
+    expect(loaded.endpoints[0]!.name).toBe('default')
+    expect(loaded.endpoints[1]!.name).toBe('sh')
+    expect(loaded.endpoints[1]!.apiKey).toBe('shared-k')
+    expect(loaded.endpoints[1]!.allowUnsandboxedRunners).toBe(false)
+  }
+
+  // Setting endpointsFile overrides shared file and inherits allowUnsandboxedRunners=true + allows outside key file
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [{ name: 'ext', base_url: 'https://q.example.invalid/v1', model: 'm', api_key_file: outsideKey }],
+  }))
+  const fromSetting = await loadEndpointList({ ...CFG, allowUnsandboxedRunners: true, endpointsFile: FILE }, f.deps, { configDir: sharedDir })
+  expect('endpoints' in fromSetting).toBe(true)
+  if ('endpoints' in fromSetting) {
+    expect(fromSetting.endpointsFile).toEqual({ path: FILE, source: 'setting' })
+    expect(fromSetting.endpoints[1]!.allowUnsandboxedRunners).toBe(true)
+    expect(fromSetting.endpoints[1]!.apiKey).toBe('ssh-tok')
+  }
+
+  // Without configDir / endpointsFileExists / when false or rejecting -> Configure endpoint alone, source none
+  for (const [ctx, existsFn] of [
+    [undefined, async () => true],
+    [{ configDir: sharedDir }, undefined],
+    [{ configDir: sharedDir }, async () => false],
+    [{ configDir: sharedDir }, async () => { throw new Error('EPERM') }],
+  ] as const) {
+    const g = fakeDeps()
+    g.files.set(sharedFile, JSON.stringify({ endpoints: [{ name: 'sh', base_url: 'https://p.example.invalid/v1', model: 'm' }] }))
+    if (existsFn) g.deps.endpointsFileExists = existsFn
+    const res = await loadEndpointList({ ...CFG, endpointsFile: '' }, g.deps, ctx)
+    expect('endpoints' in res).toBe(true)
+    if ('endpoints' in res) {
+      expect(res.endpointsFile).toEqual({ source: 'none' })
+      expect(res.endpoints.map(e => e.name)).toEqual(['default'])
+    }
+  }
+
+  // D10 outside / traversal / prefix collision; D11 command, args, allow_unsandboxed_runners: true
+  const sharedBad: [Record<string, unknown>, string][] = [
+    [{ name: 'sh', base_url: 'https://p.example.invalid/v1', model: 'm', api_key_file: outsideKey }, `api_key_file of the shared file must be inside ${sharedDir}`],
+    [{ name: 'sh', base_url: 'https://p.example.invalid/v1', model: 'm', api_key_file: sharedDir + '/../.ssh/token' }, `api_key_file of the shared file must be inside ${sharedDir}`],
+    [{ name: 'sh', base_url: 'https://p.example.invalid/v1', model: 'm', api_key_file: sharedDir + '-evil/k' }, `api_key_file of the shared file must be inside ${sharedDir}`],
+    [{ name: 'sh', runner: 'opencode', model: 'm', command: '/usr/bin/oc' }, 'the shared file may not set command'],
+    [{ name: 'sh', runner: 'opencode', model: 'm', args: ['--x'] }, 'the shared file may not set args'],
+    [{ name: 'sh', runner: 'opencode', model: 'm', allow_unsandboxed_runners: true }, 'the shared file may not set allow_unsandboxed_runners'],
+  ]
+  for (const [entry, msg] of sharedBad) {
+    f.files.set(sharedFile, JSON.stringify({ endpoints: [entry] }))
+    const bad = await loadEndpointList({ ...NONE, endpointsFile: '' }, f.deps, { configDir: sharedDir + '/' })
+    expect('deny' in bad && bad.deny).toBe(`endpoints_file ${sharedFile}: entry 1 (sh): ${msg}`)
+  }
+
+  // allow_unsandboxed_runners: false in shared file is permitted and stays false even with global true
+  f.files.set(sharedFile, JSON.stringify({
+    endpoints: [{ name: 'oc', runner: 'opencode', model: 'm', allow_unsandboxed_runners: false }],
+  }))
+  const okFalse = await loadEndpointList({ ...CFG, allowUnsandboxedRunners: true, endpointsFile: '' }, f.deps, { configDir: sharedDir })
+  expect('endpoints' in okFalse).toBe(true)
+  if ('endpoints' in okFalse) {
+    expect(okFalse.endpoints[1]!.allowUnsandboxedRunners).toBe(false)
+  }
+})
+
+test('AC2 + AC3: selectEndpoints picks named endpoint, model-matched endpoints in try order, or all', () => {
+  const p: Endpoint = { name: 'p', baseUrl: 'https://p.example.invalid/v1', apiKey: '', model: 'm-p' }
+  const q: Endpoint = { name: 'q', baseUrl: 'https://q.example.invalid/v1', apiKey: '', model: 'm-q', models: ['shared'] }
+  const r: Endpoint = { name: 'r', baseUrl: 'https://r.example.invalid/v1', apiKey: '', model: 'shared' }
+  const all = [p, q, r]
+  expect(selectEndpoints(all, { endpoint: 'q', model: 'shared' })).toEqual([q])
+  expect(selectEndpoints(all, { model: 'shared' })).toEqual([q, r])
+  expect(selectEndpoints(all, { model: 'm-x' })).toEqual([p, q, r])
+  expect(selectEndpoints(all, {})).toEqual([p, q, r])
+})
+
+test('AC7: buildToolDescription shows try order, models, [default], shared-file prefix, and preserves prefix on truncation', () => {
+  const b: Endpoint = { name: 'b', baseUrl: 'https://b.example.invalid/v1', apiKey: 'sec-b', model: 'model-b', isDefault: true }
+  const c: Endpoint = { name: 'c', baseUrl: 'https://c.example.invalid/v1', apiKey: '', model: 'model-c', models: ['x1', 'x2'], apiKeyFile: '/home/u/.config/mutualist/keys/c' }
+  const desc = buildToolDescription(
+    { ...NONE, apiKey: 'sec-cfg' },
+    { endpoints: [b, c] },
+    true,
+    { defaultName: 'b', endpointsFile: { source: 'none' } },
+  )
+  const bStr = 'b (builtin, model-b) [default]'
+  const cStr = 'c (builtin, model-c; also: x1, x2)'
+  expect(desc).toContain('Configured endpoints (try order): ' + bStr + ', ' + cStr + '.')
+  expect(desc.indexOf(bStr)).toBeLessThan(desc.indexOf(cStr))
+  expect(desc).toContain('only that endpoint, no failover')
+  expect(desc).not.toContain('sec-b')
+  expect(desc).not.toContain('sec-cfg')
+  expect(desc).not.toContain('/home/u/.config/mutualist/keys/c')
+
+  const sharedP = '/home/u/.config/mutualist/endpoints.json'
+  const sharedDesc = buildToolDescription(
+    NONE,
+    { endpoints: [b, c] },
+    true,
+    { defaultName: 'b', endpointsFile: { path: sharedP, source: 'shared' } },
+  )
+  expect(sharedDesc.startsWith(`Configured endpoints (try order; from the shared file ${sharedP}): `)).toBe(true)
+
+  // Long shared list cut keeps prefix intact and cuts items with ...
+  const many = Array.from({ length: 180 }, (_, i) => ({
+    name: 'ep-' + i + '-long-name',
+    baseUrl: 'https://p.example.invalid/v1',
+    apiKey: '',
+    model: 'vendor/model-' + i,
+  }))
+  const cutDesc = buildToolDescription(
+    NONE,
+    { endpoints: many },
+    true,
+    { endpointsFile: { path: sharedP, source: 'shared' } },
+  )
+  expect(cutDesc.length).toBeLessThanOrEqual(4096)
+  expect(cutDesc.startsWith(`Configured endpoints (try order; from the shared file ${sharedP}): `)).toBe(true)
+  expect(cutDesc.split(' Builtin runner tools')[0]!.endsWith('...')).toBe(true)
+
+  // Shared deny keeps prefix and ends with ). (or ... when long)
+  const denyDesc = buildToolDescription(
+    NONE,
+    { deny: 'bad file' },
+    true,
+    { endpointsFile: { path: sharedP, source: 'shared' } },
+  )
+  expect(denyDesc.startsWith(`Configured endpoints: none ready (from the shared file ${sharedP}: bad file).`)).toBe(true)
 })

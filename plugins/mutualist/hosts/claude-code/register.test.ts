@@ -24,7 +24,7 @@ test('AC3 + AC6: session.start registers Agent (not deferred) and Doctor (deferr
   expect(schema.properties.max_steps!.type).toBe('integer')
   expect(schema.properties.timeout_s!.type).toBe('number')
   expect(Object.keys(schema.properties).sort()).toEqual([
-    'allow_questions', 'continue', 'cwd', 'max_output_tokens', 'max_steps', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning', 'timeout_s', 'verify', 'write_root',
+    'allow_questions', 'continue', 'cwd', 'endpoint', 'max_output_tokens', 'max_steps', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning', 'timeout_s', 'verify', 'write_root',
   ])
   expect(r.description as string).toContain('default (builtin, ' + MODEL + ')')
   expect(r.description as string).toContain('Read, Edit, Write, Grep, Glob, Bash, ask_caller')
@@ -328,4 +328,27 @@ test('AC5 (G5 / R6-2): fresh session with allow_unsandboxed_runners=true under a
   expect(w.runs).toHaveLength(1)
   expect(w.runs[0]!.sandbox).toBeUndefined()
   expect(d2.endpoints[0].reachable).toBe(true)
+})
+
+test('AC7: Doctor forwards endpoint filter and reports config_error with no GET /models for unknown endpoint', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL, endpoints_file: '/home/u/doc-filter.json' },
+}, async ($, on) => {
+  const w = world(on)
+  w.files.set('/home/u/doc-filter.json', JSON.stringify({
+    endpoints: [{ name: 'second', base_url: 'https://b.example.invalid/v1', model: 'model-b' }],
+  }))
+  await start($)
+
+  w.modelsReplies.push({ status: 404, ok: false, headers: {}, text: 'not found' })
+  const one = JSON.parse((await runDoctorTool($, { endpoint: 'second' })).result!)
+  expect(one.config_error).toBeUndefined()
+  expect(one.endpoints).toHaveLength(1)
+  expect(one.endpoints[0]).toMatchObject({ name: 'second', order: 2, is_default: false, key_configured: false })
+  expect(w.modelGets).toEqual(['https://b.example.invalid/v1/models'])
+
+  w.modelGets.length = 0
+  const unk = JSON.parse((await runDoctorTool($, { endpoint: 'zzz' })).result!)
+  expect(unk.config_error).toBe('endpoint zzz is not configured; configured endpoints: default, second')
+  expect(unk.endpoints).toEqual([])
+  expect(w.modelGets).toEqual([])
 })

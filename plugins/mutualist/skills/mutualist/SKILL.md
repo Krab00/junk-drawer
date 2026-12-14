@@ -5,12 +5,12 @@ description: When and how to call mcp__mutualist__Agent (delegate self-contained
 
 **Host check:** If no mutualist Agent tool is available in this session, mutualist is not available on this host. Say so in one sentence and call no mutualist tool. On Claude Code the tool is `mcp__mutualist__Agent` and can be deferred behind tool search; search for it before you decide.
 
-# mutualist (0.6.3)
+# mutualist (0.7.0)
 
 `mcp__mutualist__Agent` delegates a subtask to the configured endpoint (`builtin` OpenAI-compatible loop, `opencode`, or
 `pi`). `mcp__mutualist__Doctor` (deferred; contacts endpoints and permission-gates `<runner> --version`) inspects plugin
-id, version, endpoint reachability, discovered context windows, missing/available tools, and sample permission verdicts
-without exposing API keys. `probe_model: true` probes only endpoints whose `GET /models` succeeded.
+id, version, `endpoints_file`, endpoint try order/reachability (`order`, `is_default`, `key_configured`, `model_listed`), discovered context windows, missing/available tools, and sample permission verdicts
+without exposing API keys (`endpoint` filters to one endpoint). `probe_model: true` probes only endpoints whose `GET /models` succeeded.
 
 On Claude Code, `builtin` runs these inner tools via Claude Code's built-in tools:
 - `write` mode: required `Read`, `Edit`, `Write`, `Bash`; optional `Grep`, `Glob` (when enabled); plus `ask_caller`.
@@ -53,7 +53,14 @@ Permission & containment gates:
   endpoints can set `send_chat_template_kwargs: false` / `reasoning_off_mode`), `max_output_tokens`, `max_steps` (`1..100`,
   default `50`), `timeout_s` (`1..600` whole-call soft deadline), `continue` (`true` to resume an `incomplete`
   conversation without a user turn; rejected on `done`), and `verify` (shell check run once in a fresh non-interactive `bash` (no caller aliases/functions) after `done` with
-  head+tail `__MUTUALIST_RC__` capture in `write` mode; `read_only` denies early with `validation`). Pass `model` only to override.
+  head+tail `__MUTUALIST_RC__` capture in `write` mode; `read_only` denies early with `validation`).
+- **Source selection, order, routing, and key files:**
+  - Endpoints follow **try order**: the entry with `"default": true` first, then ascending integer `priority`, then entries without `priority` in file order (with the `/config` endpoint `default` first when no entry has `"default": true`, else last).
+  - Pass `endpoint` to choose one named source (`only that endpoint, no failover`; on a continuation it must equal the pinned `endpoint`; `endpoint: "default"` picks the `/config` endpoint; omit `endpoint` for the `[default]` choice and failover).
+  - Pass `model` only to override; without `endpoint`, **model routing** tries only endpoints listing that id in `model` or `"models"` (in try order), or all endpoints if none lists it.
+  - Keys can live in `api_key_file` (trimmed single-line ASCII, read at call time); with an empty `endpoints_file` setting, mutualist loads `<config home>/mutualist/endpoints.json` (`$XDG_CONFIG_HOME`, else `~/.config`) when present (shared-file `api_key_file` must stay inside `<config home>/mutualist/`, with no `command`/`args`/`allow_unsandboxed_runners: true`).
+  - Example entry: `{ "name": "preferred", "runner": "builtin", "base_url": "https://preferred.example.invalid/v1", "model": "vendor/m1", "models": ["vendor/m2"], "default": true, "priority": 1, "api_key_file": "/home/u/.config/mutualist/keys/preferred" }`
+  - `mcp__mutualist__Doctor` accepts `{ probe_model?: boolean, endpoint?: string }` to filter to one endpoint and reports `order`, `is_default`, `key_configured`, `model_listed`, and `endpoints_file`.
 
 ## Writing a good brief
 
