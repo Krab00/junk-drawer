@@ -1,6 +1,8 @@
 // Test helpers for the adapter tests: a world beneath the plugin answered from memory (no network, no process, no disk).
 import type { HttpResponse, On } from 'claude-code'
+import type { PromptOrigin } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
+import { mock } from 'claude-code/testing'
 import { HOST_TOOL_SCHEMAS, resolvePath } from '../../core/tools'
 
 export const KEY = 'test-key-123'
@@ -28,6 +30,7 @@ export interface World {
   modelsReplies: HttpResponse[] // answers for GET /models and GET /models/<id>
   modelGets: string[] // every GET /models URL, answered or not
   runs: Run[]
+  commandRuns: { command: string; args: string }[]
   registered: Record<string, unknown>[]
   toolChecks: { tool: string; input: unknown; tool_use_id?: string | null }[]
   toolCalls: { tool: string; input: Record<string, unknown> }[]
@@ -54,7 +57,7 @@ const DEFAULT_HOST_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash']
 
 export function world(
   on: On,
-  o: { dataDir?: string; hookEnvDeny?: string; hostTools?: string[]; availableHostTools?: string[]; platform?: 'linux' | 'macos' | 'windows' | 'wsl' | 'unknown'; git?: { branch: string | null; dirtyCount?: number } | null } = {},
+  o: { dataDir?: string; hookEnvDeny?: string; env?: Record<string, string>; envDeny?: string; hostTools?: string[]; availableHostTools?: string[]; platform?: 'linux' | 'macos' | 'windows' | 'wsl' | 'unknown'; git?: { branch: string | null; dirtyCount?: number } | null } = {},
 ): World {
   const w: World = {
     files: new Map(),
@@ -67,6 +70,7 @@ export function world(
     modelsReplies: [],
     modelGets: [],
     runs: [],
+    commandRuns: [],
     registered: [],
     toolChecks: [],
     toolCalls: [],
@@ -122,6 +126,7 @@ export function world(
   }
 
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('command.run', (_$, e) => { w.commandRuns.push({ command: e.command, args: e.args }); return {} })
   on('tool.register', (_$, e) => { w.registered.push(e as never); return { value: { tool: 'mcp__mutualist__' + e.name } } })
   if (o.hostTools !== undefined) {
     on('tool.list', () => ({ value: o.hostTools!.map(name => ({ name, description: name })) as never }))
@@ -129,6 +134,11 @@ export function world(
   on('session.cwd', () => ({ value: SESSION_CWD }))
   on('config.set', (_$, e) => ({ value: e.value }))
   on('process.hookEnv', () => (o.hookEnvDeny ? { deny: o.hookEnvDeny } : { value: { CLAUDE_PLUGIN_DATA: o.dataDir ?? DATA } }))
+  if (o.envDeny !== undefined) {
+    on('env.get', () => ({ deny: o.envDeny! }))
+  } else {
+    mock.env(on, o.env ?? { HOME: '/home/u' })
+  }
   on('fs.exists', (_$, e) => {
     const r = resolveSymlinks(e.path)
     if (r.dangling) return { value: false }
@@ -215,6 +225,20 @@ export function world(
     }
     if (w.dirs.delete(norm)) return { value: undefined }
     return { deny: 'ENOENT ' + norm }
+  })
+  on('fs.rename', (_$, e) => {
+    const from = resolvePath(SESSION_CWD, e.from)
+    const to = resolvePath(SESSION_CWD, e.to)
+    if (!w.files.has(from) || w.symlinks.has(from)) return { deny: 'ENOENT ' + from }
+    const text = w.files.get(from)!
+    const mtime = w.fileMtimes.get(from)
+    w.files.set(to, text)
+    if (mtime !== undefined) w.fileMtimes.set(to, mtime)
+    else w.fileMtimes.delete(to)
+    w.files.delete(from)
+    w.fileMtimes.delete(from)
+    w.fsCalls.push('rename ' + from + ' -> ' + to)
+    return { value: undefined }
   })
   on('session.info', () => ({ value: { transcriptPath: '', platform: w.platform, isHosted: false } }))
   on('vcs.detect', (_$, e) => {
@@ -373,6 +397,14 @@ export const run = ($: Engine, args: Record<string, unknown>) =>
 
 export const runDoctorTool = ($: Engine, args: Record<string, unknown> = {}) =>
   $.tool.run({ tool: DOCTOR_TOOL, tool_use_id: 'tu_doc', ...args } as never) as Promise<{ result?: string; deny?: string }>
+
+export const sourceCommand = ($: Engine, args: string, o?: { origin?: PromptOrigin }) =>
+  $.command.run({
+    command: 'mutualist:source',
+    args,
+    origin: o?.origin ?? { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 80 },
+  }) as Promise<{ text?: string; isTextDisplayOnly?: true; exitCode?: number }>
 
 // Moves a mocked clock on until the call settles (backoff waits of any length).
 export async function drain<T>(clock: MockClock, p: Promise<T>): Promise<T> {

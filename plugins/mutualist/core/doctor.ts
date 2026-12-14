@@ -4,6 +4,7 @@ import type {
   DoctorEndpointReport,
   DoctorPermissionVerdict,
   DoctorReport,
+  Endpoint,
   Settings,
 } from './contract'
 import {
@@ -11,18 +12,20 @@ import {
   endpointHost,
   getDiscoveredContextTokens,
   getLoweredContextTokens,
-  loadEndpoints,
+  loadEndpointList,
   parseModelsList,
   parseSingleModelContext,
   redact,
   setDiscoveredContextTokens,
+  unknownEndpointText,
 } from './endpoints'
 import type { PluginContext } from './endpoints'
-import { OPTIONAL_HOST_TOOLS, REQUIRED_HOST_TOOLS_READ_ONLY, REQUIRED_HOST_TOOLS_WRITE } from './tools'
+import { OPTIONAL_HOST_TOOLS, REQUIRED_HOST_TOOLS_READ_ONLY, REQUIRED_HOST_TOOLS_WRITE, toolSchemas } from './tools'
 
 export interface DoctorHostState {
   version: string
   availableTools: string[]
+  portable?: boolean
   permissionSample: {
     Read: DoctorPermissionVerdict
     Edit: DoctorPermissionVerdict
@@ -32,6 +35,7 @@ export interface DoctorHostState {
 
 export interface DoctorInput {
   probe_model?: boolean
+  endpoint?: string
 }
 
 const PROBE_TIMEOUT_MS = 5000
@@ -48,17 +52,36 @@ export async function runDoctor(
 ): Promise<DoctorReport> {
   const now = deps.now ?? Date.now
   const keys = [settings.apiKey.trim()]
-  const listed = await loadEndpoints(settings, deps, pluginCtx)
+  const listed = await loadEndpointList(settings, deps, pluginCtx)
   if ('endpoints' in listed) keys.push(...listed.endpoints.map(e => e.apiKey))
   const scrub = (s: string) => redact(s, keys)
 
   const endpointReports: DoctorEndpointReport[] = []
+  let targets: Array<{ ep: Endpoint; order: number }> = []
+  let filterError: string | undefined
+  let defaultName: string | undefined
   if ('endpoints' in listed) {
-    for (const ep of listed.endpoints) {
+    defaultName = listed.defaultName
+    if (input.endpoint !== undefined) {
+      const idx = listed.endpoints.findIndex(e => e.name === input.endpoint)
+      if (idx === -1) {
+        filterError = unknownEndpointText(input.endpoint, listed.endpoints)
+      } else {
+        targets = [{ ep: listed.endpoints[idx]!, order: idx + 1 }]
+      }
+    } else {
+      targets = listed.endpoints.map((ep, idx) => ({ ep, order: idx + 1 }))
+    }
+  }
+  for (const { ep, order } of targets) {
       const runner = effectiveRunner(ep)
       const host = endpointHost(ep.baseUrl)
       const entry: DoctorEndpointReport = {
         name: ep.name,
+        order,
+        is_default: ep.name === defaultName,
+        key_configured: ep.apiKey !== '',
+        model_listed: null,
         runner,
         model: ep.model,
         ...(host ? { base_url_host: host } : {}),
@@ -68,7 +91,7 @@ export async function runDoctor(
         const base = ep.baseUrl.replace(/\/+$/, '')
         const headers: Record<string, string> = {}
         if (ep.apiKey) headers.authorization = 'Bearer ' + ep.apiKey
-        const explicit = ep.contextTokens ?? settings.contextTokens
+        const explicit = ep.contextTokens
         const applyDoctorContextWindow = (discovered?: number) => {
           const lowered = ep.baseUrl ? getLoweredContextTokens(ep.baseUrl, ep.model) : undefined
           if (explicit === -1) {
@@ -106,6 +129,7 @@ export async function runDoctor(
           entry.reachable = res.ok
           if (res.ok) {
             const { ids, contexts } = parseModelsList(res.text)
+            entry.model_listed = ids.includes(ep.model)
             entry.models_count = ids.length
             entry.sample_models = ids.slice(0, MAX_SAMPLE_MODELS)
             const nowMs = now()
@@ -227,22 +251,30 @@ export async function runDoctor(
         }
       }
       endpointReports.push(entry)
-    }
   }
 
+  const availableTools = hostState.portable
+    ? toolSchemas(deps, 'write').map(s => s.function.name)
+    : hostState.availableTools
+  const configError = 'deny' in listed ? listed.deny : filterError
   const report: DoctorReport = {
     plugin_id: pluginCtx.pluginId ?? 'mutualist',
     version: hostState.version,
     ...(pluginCtx.pluginRoot ? { plugin_root: pluginCtx.pluginRoot } : {}),
     ...(deps.dataDir ? { data_dir: deps.dataDir } : {}),
-    ...('deny' in listed ? { config_error: scrub(listed.deny) } : {}),
+    endpoints_file: listed.endpointsFile,
+    ...(configError !== undefined ? { config_error: scrub(configError) } : {}),
     endpoints: endpointReports,
-    available_tools: hostState.availableTools,
-    missing_required_tools: {
-      read_only: REQUIRED_HOST_TOOLS_READ_ONLY.filter(t => !hostState.availableTools.includes(t)),
-      write: REQUIRED_HOST_TOOLS_WRITE.filter(t => !hostState.availableTools.includes(t)),
-    },
-    missing_optional_tools: OPTIONAL_HOST_TOOLS.filter(t => !hostState.availableTools.includes(t)),
+    available_tools: availableTools,
+    missing_required_tools: hostState.portable
+      ? { read_only: [], write: [] }
+      : {
+          read_only: REQUIRED_HOST_TOOLS_READ_ONLY.filter(t => !availableTools.includes(t)),
+          write: REQUIRED_HOST_TOOLS_WRITE.filter(t => !availableTools.includes(t)),
+        },
+    missing_optional_tools: hostState.portable
+      ? []
+      : OPTIONAL_HOST_TOOLS.filter(t => !availableTools.includes(t)),
     permission_sample: hostState.permissionSample,
   }
   return JSON.parse(scrub(JSON.stringify(report))) as DoctorReport

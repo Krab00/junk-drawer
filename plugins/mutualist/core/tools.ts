@@ -1,4 +1,16 @@
-import { DEFAULT_SNAPSHOT_IGNORES, DEFAULT_SNAPSHOT_MAX_ENTRIES, ID_PATTERN, MAX_TOOL_OUTPUT_CHARS, SHELL_DEFAULT_TIMEOUT_S, SHELL_MAX_TIMEOUT_S } from './contract'
+import {
+  DEFAULT_SNAPSHOT_IGNORES,
+  DEFAULT_SNAPSHOT_MAX_ENTRIES,
+  ID_PATTERN,
+  MAX_TOOL_OUTPUT_CHARS,
+  PORTABLE_GREP_MATCH_WINDOW_CHARS,
+  PORTABLE_GREP_MAX_FILE_BYTES,
+  PORTABLE_GREP_MAX_LINE_CHARS,
+  PORTABLE_GREP_MAX_TOTAL_BYTES,
+  PORTABLE_SEARCH_MAX_RESULTS,
+  SHELL_DEFAULT_TIMEOUT_S,
+  SHELL_MAX_TIMEOUT_S,
+} from './contract'
 import type { AgentMode, Deps, FileChange, FsDirEntry, FsStat, ToolCall, ToolSchema } from './contract'
 
 function schema(name: string, description: string, properties: Record<string, unknown>, required: string[]): ToolSchema {
@@ -15,9 +27,24 @@ const ASK_CALLER_SCHEMA = schema(
   ['question'],
 )
 
-// Portable fallback tool schemas when no host tool runner is injected (read_file, write_file, edit_file, shell, ask_caller).
+// Portable fallback tool schemas when no host tool runner is injected (read_file, grep, glob, write_file, edit_file, shell, ask_caller).
 export const TOOL_SCHEMAS: ToolSchema[] = [
-  schema('read_file', 'Read a text file and return its content.', { path: str('File path, absolute or relative to the working directory') }, ['path']),
+  schema('read_file', 'Read a text file and return its content; pass offset and limit to read a line range.', {
+    path: str('File path, absolute or relative to the working directory'),
+    offset: num('Line number to start reading from'),
+    limit: num('Number of lines to read'),
+  }, ['path']),
+  schema('grep', 'Search file contents with a JavaScript regular expression, inside write_root. Each line is matched on its first 4096 characters; files over 1 MiB are skipped. Links are not followed; files and folders excluded from the write_root snapshot are skipped.', {
+    pattern: str('JavaScript regular expression'),
+    path: str('File or folder to search, absolute or relative to the working directory (default: write_root)'),
+    glob: str('Only files whose path relative to the searched folder matches this glob pattern (* and ? within a name, **/ across folders)'),
+    ignore_case: bool('Case-insensitive match (default false)'),
+    output_mode: { type: 'string', enum: ['files_with_matches', 'content', 'count'], description: 'Output mode (default files_with_matches)' },
+  }, ['pattern']),
+  schema('glob', 'Find files whose path relative to the searched folder matches a glob pattern (* and ? within a name, **/ across folders), inside write_root.', {
+    pattern: str('Glob pattern, for example **/*.ts'),
+    path: str('Folder to search, absolute or relative to the working directory (default: write_root)'),
+  }, ['pattern']),
   schema('write_file', 'Write a text file (created or replaced), creating missing folders.', {
     path: str('File path, absolute or relative to the working directory'),
     content: str('The whole new content'),
@@ -164,7 +191,11 @@ const utf8ByteLength = (s: string) => utf8Encoder.encode(s).length
 
 const HOST_TOOL_NAMES = new Set(HOST_TOOL_PROPS.keys())
 const READ_ONLY_HOST_TOOLS = new Set(['Read', 'Grep', 'Glob', 'ask_caller'])
-const READ_ONLY_PORTABLE_TOOLS = new Set(['read_file', 'ask_caller'])
+const READ_ONLY_PORTABLE_TOOLS = new Set(['read_file', 'grep', 'glob', 'ask_caller'])
+
+export function portableSearchAvailable(deps: Deps): boolean {
+  return Boolean(deps.listDir && deps.realPath && deps.statFile)
+}
 
 export function toolSchemas(
   deps: Deps,
@@ -182,9 +213,12 @@ export function toolSchemas(
       return true
     })
   }
+  const hasSearch = portableSearchAvailable(deps)
   return TOOL_SCHEMAS.filter(s => {
     const name = s.function.name
     if (name === 'ask_caller' && !allowQuestions) return false
+    if ((name === 'grep' || name === 'glob') && !hasSearch) return false
+    if (name === 'shell' && deps.shellRefusal) return false
     if (mode === 'read_only' && !READ_ONLY_PORTABLE_TOOLS.has(name)) return false
     return true
   })
@@ -229,6 +263,88 @@ export function isWithinRoot(target: string, root: string): boolean {
   const normRoot = normalizePosix(root)
   if (normRoot === '/') return normTarget.startsWith('/')
   return normTarget === normRoot || normTarget.startsWith(normRoot + '/')
+}
+
+export async function realPathOf(
+  statFile: NonNullable<Deps['statFile']>,
+  sessionCwd: string,
+  targetPath: string,
+): Promise<string | undefined> {
+  const norm = resolvePath(sessionCwd, targetPath)
+  const segments: string[] = []
+  let cur = norm
+  while (true) {
+    try {
+      const st = await statFile(cur, { resolve: true })
+      if (!st.realPath) return undefined
+      const base = st.realPath === '/' ? '' : st.realPath.replace(/\/+$/, '')
+      return segments.length ? `${base}/${segments.join('/')}` : (st.realPath || '/')
+    } catch (err) {
+      const msg = message(err)
+      if (!/ENOENT|not found|no such file/i.test(msg)) return undefined
+      if (cur === '/') return undefined
+      const slash = cur.lastIndexOf('/')
+      const seg = cur.slice(slash + 1)
+      if (!seg || seg === '.' || seg === '..') return undefined
+      segments.unshift(seg)
+      cur = slash <= 0 ? '/' : cur.slice(0, slash)
+    }
+  }
+}
+
+type ResolvedDenyRoot = { raw: string; norm: string; real?: string }
+
+async function resolveDenyRoots(deps: Deps): Promise<ResolvedDenyRoot[]> {
+  if (!deps.readDenyRoots?.length) return []
+  const out: ResolvedDenyRoot[] = []
+  for (const raw of deps.readDenyRoots) {
+    if (!raw) continue
+    const norm = normalizePosix(raw)
+    let real: string | undefined
+    if (deps.realPath) {
+      try {
+        real = await deps.realPath(norm)
+      } catch {
+        real = undefined
+      }
+    }
+    out.push({ raw, norm, ...(real !== undefined ? { real: normalizePosix(real) } : {}) })
+  }
+  return out
+}
+
+function matchDenyRoot(
+  roots: readonly ResolvedDenyRoot[],
+  lexPath: string,
+  realPath?: string,
+): string | undefined {
+  const normLex = normalizePosix(lexPath)
+  const normReal = realPath !== undefined ? normalizePosix(realPath) : undefined
+  for (const r of roots) {
+    if (
+      isWithinRoot(normLex, r.norm) ||
+      (r.real !== undefined && isWithinRoot(normLex, r.real)) ||
+      (normReal !== undefined && (isWithinRoot(normReal, r.norm) || (r.real !== undefined && isWithinRoot(normReal, r.real))))
+    ) {
+      return r.raw
+    }
+  }
+  return undefined
+}
+
+async function checkReadDeny(target: string, deps: Deps, roots?: readonly ResolvedDenyRoot[]): Promise<string | undefined> {
+  const resolvedRoots = roots ?? (await resolveDenyRoots(deps))
+  if (resolvedRoots.length === 0) return undefined
+  let realTarget: string | undefined
+  if (deps.realPath) {
+    try {
+      realTarget = await deps.realPath(target)
+    } catch {
+      realTarget = undefined
+    }
+  }
+  const hit = matchDenyRoot(resolvedRoots, target, realTarget)
+  return hit !== undefined ? `Error: refusing to read inside a protected folder (${hit})` : undefined
 }
 
 export function isRefusedStatSentinel(st: FsStat): boolean {
@@ -1812,7 +1928,9 @@ async function checkWritableTarget(
       }
       if (action === 'write' && !isCreated && !readEntry?.full) {
         return {
-          error: 'Error: refusing to overwrite existing file ' + normPath + ' after a partial or truncated Read. Read the full file without offset/limit first, or use Edit.',
+          error: deps.execHostTool || deps.callHostTool
+            ? 'Error: refusing to overwrite existing file ' + normPath + ' after a partial or truncated Read. Read the full file without offset/limit first, or use Edit.'
+            : 'Error: refusing to overwrite existing file ' + normPath + ' after a partial or truncated read_file. Read the full file with read_file (no offset/limit) first, or use edit_file.',
         }
       }
       const recordedMtime = readEntry?.mtimeMs ?? ctx.createdMtimes?.get(normPath) ?? (realTarget !== undefined ? ctx.createdMtimes?.get(realTarget) : undefined)
@@ -1861,6 +1979,7 @@ async function readSpillInPlugin(
   spillDir: string,
   resolved: Record<string, unknown>,
   deps: Deps,
+  toolName: 'Read' | 'read_file' = 'Read',
 ): Promise<ToolRunDetailedResult> {
   if (deps.realPath) {
     const [realSpillDir, realTarget] = await Promise.all([deps.realPath(spillDir), deps.realPath(filePath)])
@@ -1869,14 +1988,14 @@ async function readSpillInPlugin(
         text: 'Error: refusing to read symlink escaping spill outputs directory: ' + filePath,
         executed: false,
         ok: false,
-        toolName: 'Read',
+        toolName,
       }
     }
   }
   try {
     const raw = await deps.readFile(filePath)
     if (raw === '') {
-      return { text: `[spill file ${filePath} is empty (0 lines)]`, executed: true, ok: true, toolName: 'Read', readMeta: { filePath, isSpill: true } }
+      return { text: `[spill file ${filePath} is empty (0 lines)]`, executed: true, ok: true, toolName, readMeta: { filePath, isSpill: true } }
     }
     const lines = raw.split('\n')
     const totalLines = lines.length
@@ -1887,7 +2006,7 @@ async function readSpillInPlugin(
         text: `[offset ${startLine} is past end of spill file ${filePath} (${totalLines} lines)]`,
         executed: true,
         ok: true,
-        toolName: 'Read',
+        toolName,
         readMeta: { filePath, sourceLines: totalLines, isSpill: true },
       }
     }
@@ -1922,7 +2041,7 @@ async function readSpillInPlugin(
       text: `[spill file ${filePath}: lines ${startLine}-${endLine} of ${totalLines}]\n${slice}${footer}`,
       executed: true,
       ok: true,
-      toolName: 'Read',
+      toolName,
       readMeta: { filePath, sourceLines: totalLines, isSpill: true },
     }
   } catch (e) {
@@ -1930,7 +2049,7 @@ async function readSpillInPlugin(
       text: 'Error: cannot read spill file ' + filePath + ': ' + message(e),
       executed: true,
       ok: false,
-      toolName: 'Read',
+      toolName,
     }
   }
 }
@@ -2144,6 +2263,305 @@ async function runHost(
   return { text: r.text, executed: !r.denied, ok: r.ok, toolName: name }
 }
 
+function validatePortableGlobPattern(tool: 'grep' | 'glob', pattern: string): string | undefined {
+  if (/[{}\[\]]/.test(pattern)) {
+    return `Error: ${tool}: { } and [ ] are not supported in glob patterns; use *, ? and **/ (one call per alternative)`
+  }
+  if (pattern.startsWith('/')) {
+    return `Error: ${tool}: the glob pattern is relative to the searched folder; put the folder in path`
+  }
+  return undefined
+}
+
+async function runPortableSearch(
+  tool: 'grep' | 'glob',
+  args: Record<string, unknown>,
+  cwd: string,
+  deps: Deps,
+  ctx?: ToolRunContext,
+): Promise<ToolRunDetailedResult> {
+  const fail = (text: string): ToolRunDetailedResult => ({ text, executed: false, ok: false, toolName: tool })
+
+  if (typeof args.pattern !== 'string' || args.pattern === '') {
+    return fail(`Error: ${tool} needs a string pattern`)
+  }
+  const pattern = args.pattern
+
+  if (args.path !== undefined && typeof args.path !== 'string') {
+    return fail(`Error: ${tool}: path must be a string`)
+  }
+  const rawPath = typeof args.path === 'string' && args.path !== '' ? args.path : undefined
+
+  let grepGlob: string | undefined
+  let ignoreCase = false
+  let outputMode: 'files_with_matches' | 'content' | 'count' = 'files_with_matches'
+
+  if (tool === 'grep') {
+    if (args.glob !== undefined && typeof args.glob !== 'string') {
+      return fail('Error: grep: glob must be a string')
+    }
+    if (typeof args.glob === 'string' && args.glob !== '') {
+      grepGlob = args.glob
+    }
+    if (args.ignore_case !== undefined && typeof args.ignore_case !== 'boolean') {
+      return fail('Error: grep: ignore_case must be a boolean')
+    }
+    ignoreCase = args.ignore_case === true
+    if (
+      args.output_mode !== undefined &&
+      args.output_mode !== 'files_with_matches' &&
+      args.output_mode !== 'content' &&
+      args.output_mode !== 'count'
+    ) {
+      return fail('Error: grep: output_mode must be files_with_matches, content or count')
+    }
+    if (args.output_mode !== undefined) {
+      outputMode = args.output_mode
+    }
+  }
+
+  const globToValidate = tool === 'glob' ? pattern : grepGlob
+  if (globToValidate !== undefined) {
+    const globErr = validatePortableGlobPattern(tool, globToValidate)
+    if (globErr) return fail(globErr)
+  }
+
+  let regex: RegExp | undefined
+  if (tool === 'grep') {
+    try {
+      regex = new RegExp(pattern, ignoreCase ? 'i' : '')
+    } catch (e) {
+      return fail(`Error: grep: invalid regular expression: ${message(e)}`)
+    }
+  }
+
+  const globRegex = globToValidate !== undefined ? globToRegex(globToValidate) : undefined
+  const root = normalizePosix(ctx?.writeRoot ?? cwd)
+  const target = rawPath !== undefined ? resolvePath(cwd, rawPath) : root
+
+  if (!isWithinRoot(target, root)) {
+    return fail(`Error: ${tool} searches only inside write_root ${root}; ${target} is outside`)
+  }
+
+  const denyRoots = await resolveDenyRoots(deps)
+  const targetDeny = await checkReadDeny(target, deps, denyRoots)
+  if (targetDeny) return fail(targetDeny)
+
+  let targetStat: FsStat
+  try {
+    targetStat = await deps.statFile!(target)
+  } catch {
+    return fail(`Error: ${tool}: ${target} does not exist`)
+  }
+  if (isRefusedStatSentinel(targetStat)) {
+    return fail(`Error: ${tool}: ${target} could not be read`)
+  }
+
+  if ((await checkReadOutsideRoot(target, root, deps)).outside) {
+    return fail(`Error: ${tool} searches only inside write_root ${root}; ${target} is outside`)
+  }
+
+  if (targetStat.kind === 'file') {
+    if (tool === 'glob') {
+      return fail(`Error: glob: ${target} is not a folder`)
+    }
+  } else if (targetStat.kind !== 'dir') {
+    return fail(`Error: ${tool}: ${target} is not a file or folder`)
+  }
+
+  const ignorePatterns = [
+    ...DEFAULT_SNAPSHOT_IGNORES,
+    ...(deps.snapshotIgnore ?? []),
+    ...(ctx?.snapshotIgnore ?? []),
+  ]
+  const isIgnored = buildSnapshotIgnoreMatcher(ignorePatterns)
+  const targetRelFromRoot = target === root
+    ? ''
+    : root === '/'
+      ? target.slice(1)
+      : target.slice(root.length + 1)
+  const targetName = target === '/' ? '' : target.slice(target.lastIndexOf('/') + 1)
+  const applyIgnore = !(target !== root && isIgnored(targetRelFromRoot, targetName))
+
+  const maxEntries = deps.snapshotMaxEntries ?? DEFAULT_SNAPSHOT_MAX_ENTRIES
+  let seenEntries = 0
+  let stopLine: string | undefined
+  let unreadableDirs = 0
+  let skippedFiles = 0
+  let totalBytesRead = 0
+
+  const grepResults: string[] = []
+  let grepExtra = 0
+  const globMatches: string[] = []
+
+  const processGrepFile = async (filePath: string, relFromTarget: string, listedSize: number): Promise<boolean> => {
+    if (globRegex && !globRegex.test(relFromTarget)) return true
+    if (deps.signal?.aborted) {
+      stopLine = '[search aborted]'
+      return false
+    }
+    if (totalBytesRead >= PORTABLE_GREP_MAX_TOTAL_BYTES) {
+      stopLine = '[search stopped after reading 32 MiB; give a narrower path or glob]'
+      return false
+    }
+    if (listedSize > PORTABLE_GREP_MAX_FILE_BYTES) {
+      skippedFiles++
+      return true
+    }
+    let text: string
+    try {
+      text = await deps.readFile(filePath)
+    } catch {
+      skippedFiles++
+      return true
+    }
+    const bytes = utf8ByteLength(text)
+    totalBytesRead += bytes
+    if (bytes > PORTABLE_GREP_MAX_FILE_BYTES || text.includes('\0')) {
+      skippedFiles++
+      return true
+    }
+    const lines = text === ''
+      ? []
+      : (text.endsWith('\n') ? text.slice(0, -1) : text)
+          .split('\n')
+          .map(l => (l.endsWith('\r') ? l.slice(0, -1) : l))
+
+    let fileMatches = 0
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!
+      const matchSlice = line.length > PORTABLE_GREP_MATCH_WINDOW_CHARS
+        ? line.slice(0, PORTABLE_GREP_MATCH_WINDOW_CHARS)
+        : line
+      if (!regex!.test(matchSlice)) continue
+
+      if (outputMode === 'files_with_matches') {
+        if (grepResults.length < PORTABLE_SEARCH_MAX_RESULTS) grepResults.push(filePath)
+        else grepExtra++
+        break
+      }
+      if (outputMode === 'content') {
+        if (grepResults.length < PORTABLE_SEARCH_MAX_RESULTS) {
+          const shown = line.length > PORTABLE_GREP_MAX_LINE_CHARS
+            ? line.slice(0, PORTABLE_GREP_MAX_LINE_CHARS) + '...'
+            : line
+          grepResults.push(`${filePath}:${i + 1}:${shown}`)
+        } else {
+          grepExtra++
+        }
+      } else {
+        fileMatches++
+      }
+    }
+    if (outputMode === 'count' && fileMatches > 0) {
+      if (grepResults.length < PORTABLE_SEARCH_MAX_RESULTS) grepResults.push(`${filePath}:${fileMatches}`)
+      else grepExtra++
+    }
+    return true
+  }
+
+  if (targetStat.kind === 'file') {
+    await processGrepFile(target, targetName, targetStat.size)
+  } else {
+    const queue: { dir: string; relTarget: string; relRoot: string }[] = [
+      { dir: target, relTarget: '', relRoot: targetRelFromRoot },
+    ]
+    outer: while (queue.length > 0) {
+      if (deps.signal?.aborted) {
+        stopLine = '[search aborted]'
+        break
+      }
+      const { dir, relTarget, relRoot } = queue.shift()!
+      let realDir: string | undefined
+      if (denyRoots.length > 0 && deps.realPath) {
+        try {
+          realDir = await deps.realPath(dir)
+        } catch {
+          realDir = undefined
+        }
+      }
+      if (denyRoots.length > 0 && matchDenyRoot(denyRoots, dir, realDir) !== undefined) {
+        continue
+      }
+      let entries: FsDirEntry[]
+      try {
+        entries = await deps.listDir!(dir)
+      } catch {
+        unreadableDirs++
+        continue
+      }
+      const kept: { ent: FsDirEntry; childPath: string; childRelTarget: string; childRelRoot: string }[] = []
+      const sorted = entries
+        .filter(ent => ent.name !== '.' && ent.name !== '..')
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      for (const ent of sorted) {
+        const childRelRoot = relRoot ? relRoot + '/' + ent.name : ent.name
+        if (applyIgnore && isIgnored(childRelRoot, ent.name)) continue
+        const childPath = dir === '/' ? '/' + ent.name : dir + '/' + ent.name
+        if (denyRoots.length > 0) {
+          const realChild = realDir !== undefined ? (realDir === '/' ? '/' + ent.name : realDir + '/' + ent.name) : undefined
+          if (matchDenyRoot(denyRoots, childPath, realChild) !== undefined) continue
+        }
+        const childRelTarget = relTarget ? relTarget + '/' + ent.name : ent.name
+        kept.push({ ent, childPath, childRelTarget, childRelRoot })
+      }
+      if (seenEntries + kept.length > maxEntries) {
+        stopLine = `[search stopped after ${seenEntries} entries; give a narrower path]`
+        queue.length = 0
+        break
+      }
+      seenEntries += kept.length
+      const plainDirs: { dir: string; relTarget: string; relRoot: string }[] = []
+      const hiddenDirs: { dir: string; relTarget: string; relRoot: string }[] = []
+      for (const { ent, childPath, childRelTarget, childRelRoot } of kept) {
+        if (ent.isLink) continue
+        if (ent.kind === 'dir') {
+          ;(ent.name.startsWith('.') ? hiddenDirs : plainDirs).push({
+            dir: childPath,
+            relTarget: childRelTarget,
+            relRoot: childRelRoot,
+          })
+        } else if (ent.kind === 'file') {
+          if (tool === 'glob') {
+            if (globRegex!.test(childRelTarget)) globMatches.push(childPath)
+          } else {
+            const cont = await processGrepFile(childPath, childRelTarget, ent.size)
+            if (!cont) break outer
+          }
+        }
+      }
+      queue.push(...plainDirs, ...hiddenDirs)
+    }
+  }
+
+  let outLines: string[]
+  let extra = 0
+  if (tool === 'glob') {
+    globMatches.sort()
+    const shown = globMatches.slice(0, PORTABLE_SEARCH_MAX_RESULTS)
+    extra = globMatches.length - shown.length
+    outLines = shown.length > 0 ? shown : ['No files']
+  } else {
+    extra = grepExtra
+    outLines = grepResults.length > 0 ? grepResults : ['No matches']
+  }
+
+  if (extra > 0) {
+    outLines.push(
+      tool === 'grep'
+        ? `[${extra} more not shown; give a narrower path, glob or pattern]`
+        : `[${extra} more not shown; give a narrower path or pattern]`,
+    )
+  }
+  if (stopLine) outLines.push(stopLine)
+  if (unreadableDirs > 0) outLines.push(`[${unreadableDirs} folder(s) could not be read]`)
+  if (tool === 'grep' && skippedFiles > 0) {
+    outLines.push(`[${skippedFiles} file(s) skipped: larger than 1 MiB, binary or unreadable]`)
+  }
+
+  return { text: outLines.join('\n'), executed: true, ok: true, toolName: tool }
+}
+
 async function runDetailed(
   call: ToolCall,
   cwd: string,
@@ -2173,6 +2591,12 @@ async function runDetailed(
     case 'read_file': {
       if (need('path')) return { text: 'Error: read_file needs a string path', executed: false, ok: false, toolName: name }
       const path = resolvePath(cwd, s('path'))
+      const spillCheck = isConvSpillPath(path, cwd, deps, ctx?.conversationId)
+      if (spillCheck.inside) return await readSpillInPlugin(path, spillCheck.spillDir, args, deps, 'read_file')
+      const denyErr = await checkReadDeny(path, deps)
+      if (denyErr) return { text: denyErr, executed: false, ok: false, toolName: name }
+      // null counts as absent: OpenAI-format models often send null for an unused optional parameter.
+      const ranged = (args.offset !== undefined && args.offset !== null) || (args.limit !== undefined && args.limit !== null)
       try {
         const text = await deps.readFile(path)
         const realTarget = deps.realPath ? await deps.realPath(path) : path
@@ -2181,13 +2605,34 @@ async function runDetailed(
           try { mtimeMs = (await deps.statFile(path, { resolve: true })).mtimeMs } catch { /* ignore */ }
         }
         const sourceLines = countFileLines(text)
-        const isFull = text.length <= MAX_TOOL_OUTPUT_CHARS
+        const isFull = !ranged && text.length <= MAX_TOOL_OUTPUT_CHARS
         recordRead(path, realTarget, isFull, mtimeMs, ctx)
-        return { text, executed: true, ok: true, toolName: name, readMeta: { filePath: path, sourceLines } }
+        if (!ranged) return { text, executed: true, ok: true, toolName: name, readMeta: { filePath: path, sourceLines } }
+        const lines = splitOutputLines(text)
+        const total = lines.length
+        const startLine = typeof args.offset === 'number' && args.offset >= 1 ? Math.floor(args.offset) : 1
+        const limit = typeof args.limit === 'number' && args.limit >= 1 ? Math.floor(args.limit) : undefined
+        const readMeta = { filePath: path, sourceLines }
+        if (total === 0) return { text: `[file ${path} is empty (0 lines)]`, executed: true, ok: true, toolName: name, readMeta }
+        if (startLine > total) {
+          return { text: `[offset ${startLine} is past end of file ${path} (${total} lines)]`, executed: true, ok: true, toolName: name, readMeta }
+        }
+        const endLine = limit !== undefined ? Math.min(total, startLine - 1 + limit) : total
+        return {
+          text: `[file ${path}: lines ${startLine}-${endLine} of ${total}]\n${lines.slice(startLine - 1, endLine).join('\n')}`,
+          executed: true,
+          ok: true,
+          toolName: name,
+          readMeta,
+        }
       } catch (e) {
         return { text: 'Error: cannot read ' + path + ': ' + message(e), executed: true, ok: false, toolName: name }
       }
     }
+    case 'grep':
+    case 'glob':
+      if (!portableSearchAvailable(deps)) return { text: 'Error: unknown tool ' + name, executed: false, ok: false, toolName: name }
+      return await runPortableSearch(name, args, cwd, deps, ctx)
     case 'write_file': {
       const missing = need('path', 'content')
       if (missing) return { text: 'Error: write_file needs a string ' + missing, executed: false, ok: false, toolName: name }
@@ -2219,6 +2664,9 @@ async function runDetailed(
       return { text: 'Edited ' + path, executed: true, ok: true, toolName: name }
     }
     case 'shell': {
+      if (deps.shellRefusal) {
+        return { text: deps.shellRefusal, executed: false, ok: false, toolName: name }
+      }
       if (need('command')) return { text: 'Error: shell needs a string command', executed: false, ok: false, toolName: name }
       let seconds = SHELL_DEFAULT_TIMEOUT_S
       if (args.timeout_s !== undefined) {

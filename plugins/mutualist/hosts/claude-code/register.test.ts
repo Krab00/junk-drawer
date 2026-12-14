@@ -1,6 +1,8 @@
 // Adapter tests that need no model loop: registration (AC3), option loading (AC1), and the adapter's own denies.
 import { expect, test } from 'claude-code/testing'
 import { DOCTOR_INPUT_SCHEMA, DOCTOR_TOOL_NAME, INPUT_SCHEMA, TOOL_NAME } from '../../core/contract'
+import { MUTUALIST_VERSION } from '../../core/version'
+import { claudeCodeHostText } from './register'
 import { BASE, DATA, KEY, MODEL, OPTS, run, runDoctorTool, start, world } from './test-world'
 
 test('AC3 + AC6: session.start registers Agent (not deferred) and Doctor (deferred, read-only) with exact schemas', OPTS, async ($, on) => {
@@ -24,7 +26,7 @@ test('AC3 + AC6: session.start registers Agent (not deferred) and Doctor (deferr
   expect(schema.properties.max_steps!.type).toBe('integer')
   expect(schema.properties.timeout_s!.type).toBe('number')
   expect(Object.keys(schema.properties).sort()).toEqual([
-    'allow_questions', 'continue', 'cwd', 'max_output_tokens', 'max_steps', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning', 'timeout_s', 'verify', 'write_root',
+    'allow_questions', 'continue', 'cwd', 'endpoint', 'max_output_tokens', 'max_steps', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning', 'timeout_s', 'verify', 'write_root',
   ])
   expect(r.description as string).toContain('default (builtin, ' + MODEL + ')')
   expect(r.description as string).toContain('Read, Edit, Write, Grep, Glob, Bash, ask_caller')
@@ -158,7 +160,7 @@ test('AC8 (P2.3): no endpoint configured names mutualist@mutualist-local when lo
   expect(err.message).toContain('pluginConfigs["mutualist@mutualist-local"]')
 })
 
-test('AC6 (P2.2 / P2.4 / N12 / N18): Doctor reports plugin_id, version (unknown fallback or manifest), missing tools, permission_sample details, and gates runner --version', OPTS, async ($, on) => {
+test('AC6 (P2.2 / P2.4 / N12 / N18): Doctor reports plugin_id, version (MUTUALIST_VERSION), missing tools, permission_sample details, and gates runner --version', OPTS, async ($, on) => {
   const w = world(on, { dataDir: '/home/u/.claude/plugins/data/mutualist-mutualist-local', availableHostTools: ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash'] })
   w.checkTool = (tool) => (tool === 'Bash' ? { decision: 'ask', reason: 'confirm shell' } : { decision: 'allow' })
   w.replies.push(
@@ -171,7 +173,7 @@ test('AC6 (P2.2 / P2.4 / N12 / N18): Doctor reports plugin_id, version (unknown 
   expect(res.result).not.toContain(KEY)
   const doc = JSON.parse(res.result!)
   expect(doc.plugin_id).toBe('mutualist@mutualist-local')
-  expect(doc.version).toBe('unknown')
+  expect(doc.version).toBe(MUTUALIST_VERSION)
   expect(doc.data_dir).toBe('/home/u/.claude/plugins/data/mutualist-mutualist-local')
   expect(doc.endpoints[0]).toMatchObject({
     name: 'default',
@@ -189,14 +191,6 @@ test('AC6 (P2.2 / P2.4 / N12 / N18): Doctor reports plugin_id, version (unknown 
   expect(doc.permission_sample.Read).toEqual({ decision: 'allow', sample: '/work/.mutualist-probe' })
   expect(doc.permission_sample.Edit).toEqual({ decision: 'allow', sample: '/work/.mutualist-probe' })
   expect(doc.permission_sample.Bash).toEqual({ decision: 'ask', reason: 'confirm shell', sample: "python3 -c 'print(1)'" })
-
-  // When manifest exists in plugin_root, Doctor reads 0.5.0 instead of 'unknown' fallback
-  if (doc.plugin_root) {
-    w.files.set(String(doc.plugin_root).replace(/\/+$/, '') + '/.claude-plugin/plugin.json', JSON.stringify({ version: '0.5.0' }))
-    w.replies.push({ status: 200, ok: true, headers: {}, text: JSON.stringify({ data: [{ id: MODEL, context_length: 65536 }] }) })
-    const doc2 = JSON.parse((await runDoctorTool($)).result!)
-    expect(doc2.version).toBe('0.5.0')
-  }
 })
 
 test('AC6: invalid reasoning_off_mode in plugin options fails closed with config deny instead of silently dropping', {
@@ -328,4 +322,73 @@ test('AC5 (G5 / R6-2): fresh session with allow_unsandboxed_runners=true under a
   expect(w.runs).toHaveLength(1)
   expect(w.runs[0]!.sandbox).toBeUndefined()
   expect(d2.endpoints[0].reachable).toBe(true)
+})
+
+test('AC7: Doctor forwards endpoint filter and reports config_error with no GET /models for unknown endpoint', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL, endpoints_file: '/home/u/doc-filter.json' },
+}, async ($, on) => {
+  const w = world(on)
+  w.files.set('/home/u/doc-filter.json', JSON.stringify({
+    endpoints: [{ name: 'second', base_url: 'https://b.example.invalid/v1', model: 'model-b' }],
+  }))
+  await start($)
+
+  w.modelsReplies.push({ status: 404, ok: false, headers: {}, text: 'not found' })
+  const one = JSON.parse((await runDoctorTool($, { endpoint: 'second' })).result!)
+  expect(one.config_error).toBeUndefined()
+  expect(one.endpoints).toHaveLength(1)
+  expect(one.endpoints[0]).toMatchObject({ name: 'second', order: 2, is_default: false, key_configured: false })
+  expect(w.modelGets).toEqual(['https://b.example.invalid/v1/models'])
+
+  w.modelGets.length = 0
+  const unk = JSON.parse((await runDoctorTool($, { endpoint: 'zzz' })).result!)
+  expect(unk.config_error).toBe('endpoint zzz is not configured; configured endpoints: default, second')
+  expect(unk.endpoints).toEqual([])
+  expect(w.modelGets).toEqual([])
+})
+
+test('AC2 (MUT-05): Claude Code adapter delivers exact 0.7.1 empty-list deny for mutualist@inline on Agent run and description', { options: {} }, async ($, on) => {
+  const w = world(on, { dataDir: '/home/u/.claude/plugins/data/mutualist-inline' })
+  await start($)
+  const expected = 'no endpoint configured for mutualist@inline: set base_url and model in /config, or endpoints_file (loaded via --plugin-dir; options live under pluginConfigs["mutualist@inline"] separately from installed marketplace plugins such as mutualist@mutualist-local or mutualist@junk-drawer)'
+  const r = await run($, { prompt: 'p' })
+  const msg = (JSON.parse(r.deny!) as { message: string }).message
+  expect(msg.startsWith(expected)).toBe(true)
+  expect(msg.slice(expected.length)).toMatch(/^$|^ \[root: /)
+  const desc = w.registered[0]!.description as string
+  expect(desc).toContain(expected)
+})
+
+test('AC2 (MUT-05): Claude Code adapter delivers exact 0.7.1 empty-list deny for mutualist@mutualist-local on Agent run and description', { options: {} }, async ($, on) => {
+  const w = world(on, { dataDir: '/home/u/.claude/plugins/data/mutualist-mutualist-local' })
+  await start($)
+  const expected = 'no endpoint configured for mutualist@mutualist-local: set base_url and model in /config, or endpoints_file (options live under pluginConfigs["mutualist@mutualist-local"] via /plugin or /config; --plugin-dir loads as mutualist@inline with separate empty options)'
+  const r = await run($, { prompt: 'p' })
+  const msg = (JSON.parse(r.deny!) as { message: string }).message
+  expect(msg.startsWith(expected)).toBe(true)
+  expect(msg.slice(expected.length)).toMatch(/^$|^ \[root: /)
+  const desc = w.registered[0]!.description as string
+  expect(desc).toContain(expected)
+})
+
+test('AC2 (MUT-05): claudeCodeHostText returns /config and exact hints for @inline, marketplace, and undefined pluginId', () => {
+  const ccExtra = {
+    commandName: '/mutualist:source',
+    reloadHint: 'The next Agent call uses it; the Agent tool description shows it after /reload-plugins or in a new session.',
+  }
+  expect(claudeCodeHostText('mutualist@inline')).toEqual({
+    settingsName: '/config',
+    noEndpointHint: ' (loaded via --plugin-dir; options live under pluginConfigs["mutualist@inline"] separately from installed marketplace plugins such as mutualist@mutualist-local or mutualist@junk-drawer)',
+    ...ccExtra,
+  })
+  expect(claudeCodeHostText('mutualist@mutualist-local')).toEqual({
+    settingsName: '/config',
+    noEndpointHint: ' (options live under pluginConfigs["mutualist@mutualist-local"] via /plugin or /config; --plugin-dir loads as mutualist@inline with separate empty options)',
+    ...ccExtra,
+  })
+  expect(claudeCodeHostText(undefined)).toEqual({
+    settingsName: '/config',
+    noEndpointHint: '',
+    ...ccExtra,
+  })
 })

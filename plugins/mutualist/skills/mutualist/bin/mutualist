@@ -1,0 +1,28 @@
+#!/usr/bin/env node
+'use strict';
+
+const [majStr, minStr] = process.versions.node.split('.');
+const maj = Number(majStr);
+const min = Number(minStr);
+if (!Number.isFinite(maj) || !Number.isFinite(min) || maj < 22 || (maj === 22 && min < 15)) {
+  process.stderr.write(`mutualist: Node 22.15 or newer is needed (found ${process.versions.node})\n`);
+  process.exit(2);
+}
+
+const { existsSync, realpathSync } = require('node:fs');
+const { dirname, join, resolve } = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+(async () => {
+  const binDir = dirname(realpathSync(__filename));
+  const root = existsSync(join(binDir, '..', 'hosts', 'node', 'loader.mjs'))
+    ? resolve(binDir, '..')
+    : resolve(binDir, '..', '..', '..');
+  await import(pathToFileURL(join(root, 'hosts', 'node', 'loader.mjs')).href);
+  const { main, nodeIo } = await import(pathToFileURL(join(root, 'hosts', 'node', 'cli.ts')).href);
+  process.exitCode = await main(process.argv.slice(2), nodeIo(dirname(process.argv[1] || __filename)));
+})().catch(err => {
+  const msg = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`mutualist: ${msg}\n`);
+  process.exitCode = 1;
+});

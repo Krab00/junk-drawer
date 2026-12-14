@@ -1,5 +1,6 @@
 import { DEFAULT_ENDPOINT, MAX_DESCRIPTION_CHARS, REASONING_OFF_MODES, RUNNER_KINDS } from './contract'
-import type { AssistantMessage, Deps, Endpoint, Message, ReasoningOffMode, RunnerKind, Settings } from './contract'
+import type { AgentInput, AssistantMessage, Deps, Endpoint, EndpointsFileInfo, Message, ReasoningOffMode, RunnerKind, Settings } from './contract'
+import { ALL_HOST_TOOLS, isWithinRoot } from './tools'
 
 export function isRunnerKind(v: unknown): v is RunnerKind {
   return typeof v === 'string' && (RUNNER_KINDS as readonly string[]).includes(v)
@@ -40,55 +41,295 @@ export function endpointHost(baseUrl: string): string | undefined {
   }
 }
 
+export interface HostText {
+  settingsName?: string // where the user sets base_url, model, endpoints_file; neutral: 'settings'
+  noEndpointHint?: string // appended to the empty-list deny after "endpoints_file"; neutral: ''
+  commandName?: string // how the source command is invoked; neutral: 'mutualist source'
+  reloadHint?: string // appended to T6 Saved lines; neutral: 'The next call uses it.'
+}
+
+export const NEUTRAL_SETTINGS_NAME = 'settings'
+export const NEUTRAL_COMMAND_NAME = 'mutualist source'
+export const NEUTRAL_RELOAD_HINT = 'The next call uses it.'
+
 export interface PluginContext {
   pluginId?: string
   pluginRoot?: string
+  configDir?: string
+  hostText?: HostText
 }
 
-// The ordered endpoint list: the /config endpoint (when configured), then the endpoints file in
-// file order. The file is read at every call. A deny never quotes the file's content (it holds keys).
-export async function loadEndpoints(
+const normConfigDir = (dir: string): string => (dir.length > 1 ? dir.replace(/\/+$/, '') : dir)
+
+export function validateEntry(
+  raw: unknown,
+  i: number,
+  where: string,
+  settings: Settings,
+  parsedDefIgnore: string[],
+): { ep: Endpoint } | { deny: string } {
+  const at = where + ': entry ' + (i + 1)
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { deny: at + ' is not an object' }
+  const e = raw as Record<string, unknown>
+  if (typeof e.name !== 'string' || e.name === '') return { deny: at + ' needs a non-empty string name' }
+  if (e.runner !== undefined && !isRunnerKind(e.runner)) {
+    return { deny: at + ': runner must be builtin, opencode, or pi' }
+  }
+  const runner: RunnerKind = (e.runner as RunnerKind | undefined) ?? 'builtin'
+  if (typeof e.model !== 'string' || e.model === '') return { deny: at + ' needs a non-empty string model' }
+  if (runner === 'builtin') {
+    if (typeof e.base_url !== 'string' || e.base_url === '') return { deny: at + ' needs a non-empty string base_url' }
+    if (!validateBaseUrl(e.base_url)) return { deny: at + ': base_url must start with http:// or https://' }
+  } else if (e.base_url !== undefined) {
+    if (typeof e.base_url !== 'string') return { deny: at + ': base_url must be a string' }
+    if (e.base_url !== '' && !validateBaseUrl(e.base_url)) return { deny: at + ': base_url must start with http:// or https://' }
+  }
+  if (e.api_key !== undefined && typeof e.api_key !== 'string') return { deny: at + ': api_key must be a string' }
+  if (e.command !== undefined && (typeof e.command !== 'string' || e.command.trim() === '')) {
+    return { deny: at + ': command must be a non-empty string' }
+  }
+  if (e.args !== undefined && (!Array.isArray(e.args) || !e.args.every(a => typeof a === 'string'))) {
+    return { deny: at + ': args must be an array of strings' }
+  }
+  if (e.context_tokens !== undefined && (typeof e.context_tokens !== 'number' || !Number.isFinite(e.context_tokens) || (e.context_tokens < 0 && e.context_tokens !== -1))) {
+    return { deny: at + ': context_tokens must be -1 (disable), 0 (auto/default), or a positive number' }
+  }
+  if (e.compact_at_pct !== undefined && (typeof e.compact_at_pct !== 'number' || !Number.isFinite(e.compact_at_pct) || e.compact_at_pct <= 0 || e.compact_at_pct > 100)) {
+    return { deny: at + ': compact_at_pct must be a number between 1 and 100' }
+  }
+  if (e.send_chat_template_kwargs !== undefined && typeof e.send_chat_template_kwargs !== 'boolean') {
+    return { deny: at + ': send_chat_template_kwargs must be a boolean' }
+  }
+  if (e.reasoning_off_mode !== undefined && !isReasoningOffMode(e.reasoning_off_mode)) {
+    return { deny: at + ': reasoning_off_mode must be chat_template_kwargs, reasoning_effort_none, map_to_low, or omit' }
+  }
+  if (e.allow_unsandboxed_runners !== undefined && typeof e.allow_unsandboxed_runners !== 'boolean') {
+    return { deny: at + ': allow_unsandboxed_runners must be a boolean' }
+  }
+  if (e.strip_think_tags !== undefined && typeof e.strip_think_tags !== 'boolean') {
+    return { deny: at + ': strip_think_tags must be a boolean' }
+  }
+  if (e.prefilled_think_tag !== undefined && typeof e.prefilled_think_tag !== 'boolean') {
+    return { deny: at + ': prefilled_think_tag must be a boolean' }
+  }
+  if (e.snapshot_ignore !== undefined && !isValidSnapshotIgnore(e.snapshot_ignore)) {
+    return { deny: at + ': snapshot_ignore must be a string or array of strings' }
+  }
+  const atNamed = at + ' (' + e.name + ')'
+  if (e.api_key !== undefined && e.api_key_file !== undefined) {
+    return { deny: atNamed + ': set api_key or api_key_file, not both' }
+  }
+  if (e.api_key_file !== undefined && runner !== 'builtin') {
+    return { deny: atNamed + ': api_key_file is only for runner builtin' }
+  }
+  if (e.api_key_file !== undefined && (typeof e.api_key_file !== 'string' || !e.api_key_file.startsWith('/'))) {
+    return { deny: atNamed + ': api_key_file must be an absolute path' }
+  }
+  if (e.priority !== undefined && (typeof e.priority !== 'number' || !Number.isInteger(e.priority))) {
+    return { deny: atNamed + ': priority must be an integer' }
+  }
+  if (e.default !== undefined && typeof e.default !== 'boolean') {
+    return { deny: atNamed + ': default must be a boolean' }
+  }
+  if (e.models !== undefined && (!Array.isArray(e.models) || !e.models.every(m => typeof m === 'string' && m !== ''))) {
+    return { deny: atNamed + ': models must be an array of non-empty strings' }
+  }
+  const ep: Endpoint = {
+    name: e.name,
+    baseUrl: typeof e.base_url === 'string' ? e.base_url : '',
+    model: e.model,
+    apiKey: ((e.api_key as string | undefined) ?? '').trim(),
+  }
+  if (e.runner !== undefined) ep.runner = runner
+  if (typeof e.command === 'string') ep.command = e.command
+  if (e.args !== undefined) ep.args = e.args as string[]
+  if (typeof e.context_tokens === 'number' && (e.context_tokens === -1 || e.context_tokens > 0)) ep.contextTokens = e.context_tokens
+  if (typeof e.compact_at_pct === 'number') ep.compactAtPct = e.compact_at_pct
+  if (typeof e.send_chat_template_kwargs === 'boolean') ep.sendChatTemplateKwargs = e.send_chat_template_kwargs
+  else if (settings.sendChatTemplateKwargs !== undefined) ep.sendChatTemplateKwargs = settings.sendChatTemplateKwargs
+  if (isReasoningOffMode(e.reasoning_off_mode)) ep.reasoningOffMode = e.reasoning_off_mode
+  else if (settings.reasoningOffMode !== undefined) ep.reasoningOffMode = settings.reasoningOffMode
+  if (typeof e.allow_unsandboxed_runners === 'boolean') ep.allowUnsandboxedRunners = e.allow_unsandboxed_runners
+  else if (settings.allowUnsandboxedRunners !== undefined) ep.allowUnsandboxedRunners = settings.allowUnsandboxedRunners
+  if (typeof e.strip_think_tags === 'boolean') ep.stripThinkTags = e.strip_think_tags
+  else if (settings.stripThinkTags !== undefined) ep.stripThinkTags = settings.stripThinkTags
+  if (typeof e.prefilled_think_tag === 'boolean') ep.prefilledThinkTag = e.prefilled_think_tag
+  else if (settings.prefilledThinkTag !== undefined) ep.prefilledThinkTag = settings.prefilledThinkTag
+  if (e.snapshot_ignore !== undefined) {
+    const parsedEpIgnore = parseSnapshotIgnore(e.snapshot_ignore)
+    if (parsedEpIgnore.length > 0) ep.snapshotIgnore = parsedEpIgnore
+  } else if (parsedDefIgnore.length > 0) {
+    ep.snapshotIgnore = parsedDefIgnore
+  }
+  if (typeof e.api_key_file === 'string') ep.apiKeyFile = e.api_key_file
+  if (typeof e.priority === 'number') ep.priority = e.priority
+  if (e.models !== undefined) ep.models = [...(e.models as string[])]
+  if (e.default === true) ep.isDefault = true
+  return { ep }
+}
+
+export function validateEndpointsDocument(
+  data: unknown,
+  where: string,
+  settings: Settings,
+  opts?: { configureName?: string; sharedDir?: string },
+): { entries: Endpoint[]; snapshotIgnore?: string[] } | { deny: string } {
+  const rawEntries = (data as { endpoints?: unknown } | null)?.endpoints
+  if (typeof data !== 'object' || data === null || Array.isArray(data) || !Array.isArray(rawEntries)) {
+    return { deny: where + ': expected { "endpoints": [ ... ] }' }
+  }
+  let fileSnapshotIgnore: string[] | undefined
+  const topSnapIgnore = (data as { snapshot_ignore?: unknown }).snapshot_ignore
+  if (topSnapIgnore !== undefined) {
+    if (!isValidSnapshotIgnore(topSnapIgnore)) {
+      return { deny: where + ': snapshot_ignore must be a string or array of strings' }
+    }
+    const parsed = parseSnapshotIgnore(topSnapIgnore)
+    if (parsed.length > 0) fileSnapshotIgnore = parsed
+  }
+  const parsedDefIgnore = parseSnapshotIgnore(settings.snapshotIgnore)
+  const entries: Endpoint[] = []
+  for (const [i, raw] of rawEntries.entries()) {
+    const r = validateEntry(raw, i, where, settings, parsedDefIgnore)
+    if ('deny' in r) return r
+    entries.push(r.ep)
+  }
+  const names = [...(opts?.configureName ? [opts.configureName] : []), ...entries.map(e => e.name)]
+  const dup = names.find((n, idx) => names.indexOf(n) !== idx)
+  if (dup !== undefined) return { deny: 'two endpoints are named ' + dup }
+  if (opts?.sharedDir) {
+    const sharedDir = normConfigDir(opts.sharedDir)
+    for (const [i, ep] of entries.entries()) {
+      const rawRec = rawEntries[i] as Record<string, unknown>
+      const atNamed = where + ': entry ' + (i + 1) + ' (' + ep.name + ')'
+      if (ep.apiKeyFile !== undefined && !isWithinRoot(ep.apiKeyFile, sharedDir)) {
+        return { deny: atNamed + ': api_key_file of the shared file must be inside ' + sharedDir }
+      }
+      if (rawRec.command !== undefined) {
+        return { deny: atNamed + ': the shared file may not set command' }
+      }
+      if (rawRec.args !== undefined) {
+        return { deny: atNamed + ': the shared file may not set args' }
+      }
+      if (rawRec.allow_unsandboxed_runners === true) {
+        return { deny: atNamed + ': the shared file may not set allow_unsandboxed_runners' }
+      }
+    }
+    for (const ep of entries) ep.allowUnsandboxedRunners = false
+  }
+  const marked = entries.filter(e => e.isDefault === true)
+  if (marked.length > 1) {
+    return {
+      deny: `${where}: entries ${marked.map(e => e.name).join(', ')} have default: true; only one entry may`,
+    }
+  }
+  return {
+    entries,
+    ...(fileSnapshotIgnore !== undefined ? { snapshotIgnore: fileSnapshotIgnore } : {}),
+  }
+}
+
+export async function resolveEndpointsFile(
+  settings: Settings,
+  deps: Deps,
+  ctx?: PluginContext,
+): Promise<EndpointsFileInfo> {
+  if (settings.endpointsFile) return { path: settings.endpointsFile, source: 'setting' }
+  if (ctx?.configDir && deps.endpointsFileExists) {
+    const dir = normConfigDir(ctx.configDir)
+    const sharedPath = (dir === '/' ? '' : dir) + '/endpoints.json'
+    let exists = false
+    try {
+      exists = await deps.endpointsFileExists(sharedPath)
+    } catch {
+      exists = false
+    }
+    if (exists) return { path: sharedPath, source: 'shared' }
+  }
+  return { source: 'none' }
+}
+
+export function orderEndpoints(configure: Endpoint | undefined, entries: Endpoint[]): Endpoint[] {
+  const marked = entries.find(e => e.isDefault === true)
+  const rest = marked ? entries.filter(e => e !== marked) : entries
+  const withPriority = rest.filter(e => e.priority !== undefined).sort((a, b) => a.priority! - b.priority!)
+  const withoutPriority = rest.filter(e => e.priority === undefined)
+  return [
+    ...(marked ? [marked] : configure ? [configure] : []),
+    ...withPriority,
+    ...withoutPriority,
+    ...(marked && configure ? [configure] : []),
+  ]
+}
+
+export function selectEndpoints(endpoints: Endpoint[], input: Pick<AgentInput, 'endpoint' | 'model'>): Endpoint[] {
+  if (input.endpoint !== undefined) {
+    const one = endpoints.find(e => e.name === input.endpoint)
+    return one ? [one] : []
+  }
+  if (input.model !== undefined) {
+    const matched = endpoints.filter(e => e.model === input.model || (e.models?.includes(input.model!) ?? false))
+    if (matched.length > 0) return matched
+  }
+  return endpoints
+}
+
+export function unknownEndpointText(name: string, endpoints: Endpoint[]): string {
+  return `endpoint ${name} is not configured; configured endpoints: ${endpoints.map(e => e.name).join(', ')}`
+}
+
+// The ordered endpoint list in try order: default mark first, then ascending priority, then entries without
+// priority in file order (with the /config endpoint first when no entry has default: true, else last).
+// The file is read at every call. A deny never quotes the file's content (it holds keys).
+export function hasConfigureEndpoint(settings: Settings): boolean {
+  const defaultRunner = settings.runner ?? 'builtin'
+  return defaultRunner === 'builtin'
+    ? Boolean(settings.baseUrl && settings.model)
+    : Boolean(settings.model)
+}
+
+export async function loadEndpointList(
   settings: Settings,
   deps: Deps,
   pluginContext?: PluginContext,
-): Promise<{ endpoints: Endpoint[]; snapshotIgnore?: string[] } | { deny: string }> {
+): Promise<
+  | { endpoints: Endpoint[]; snapshotIgnore?: string[]; endpointsFile: EndpointsFileInfo; defaultName?: string }
+  | { deny: string; endpointsFile: EndpointsFileInfo }
+> {
+  const endpointsFile = await resolveEndpointsFile(settings, deps, pluginContext)
   if (settings.runner !== undefined && !isRunnerKind(settings.runner)) {
-    return { deny: 'runner must be builtin, opencode, or pi' }
+    return { deny: 'runner must be builtin, opencode, or pi', endpointsFile }
   }
   if (settings.baseUrl !== '' && !validateBaseUrl(settings.baseUrl)) {
-    return { deny: 'default: base_url must start with http:// or https://' }
+    return { deny: 'default: base_url must start with http:// or https://', endpointsFile }
   }
   if (settings.contextTokens !== undefined && (typeof settings.contextTokens !== 'number' || !Number.isFinite(settings.contextTokens) || (settings.contextTokens < 0 && settings.contextTokens !== -1))) {
-    return { deny: 'default: context_tokens must be -1 (disable), 0 (auto/default), or a positive number' }
+    return { deny: 'default: context_tokens must be -1 (disable), 0 (auto/default), or a positive number', endpointsFile }
   }
   if (settings.compactAtPct !== undefined && (typeof settings.compactAtPct !== 'number' || !Number.isFinite(settings.compactAtPct) || settings.compactAtPct <= 0 || settings.compactAtPct > 100)) {
-    return { deny: 'default: compact_at_pct must be a number between 1 and 100' }
+    return { deny: 'default: compact_at_pct must be a number between 1 and 100', endpointsFile }
   }
   if (settings.sendChatTemplateKwargs !== undefined && typeof settings.sendChatTemplateKwargs !== 'boolean') {
-    return { deny: 'default: send_chat_template_kwargs must be a boolean' }
+    return { deny: 'default: send_chat_template_kwargs must be a boolean', endpointsFile }
   }
   if (settings.reasoningOffMode !== undefined && !isReasoningOffMode(settings.reasoningOffMode)) {
-    return { deny: 'default: reasoning_off_mode must be chat_template_kwargs, reasoning_effort_none, map_to_low, or omit' }
+    return { deny: 'default: reasoning_off_mode must be chat_template_kwargs, reasoning_effort_none, map_to_low, or omit', endpointsFile }
   }
   if (settings.allowUnsandboxedRunners !== undefined && typeof settings.allowUnsandboxedRunners !== 'boolean') {
-    return { deny: 'default: allow_unsandboxed_runners must be a boolean' }
+    return { deny: 'default: allow_unsandboxed_runners must be a boolean', endpointsFile }
   }
   if (settings.stripThinkTags !== undefined && typeof settings.stripThinkTags !== 'boolean') {
-    return { deny: 'default: strip_think_tags must be a boolean' }
+    return { deny: 'default: strip_think_tags must be a boolean', endpointsFile }
   }
   if (settings.prefilledThinkTag !== undefined && typeof settings.prefilledThinkTag !== 'boolean') {
-    return { deny: 'default: prefilled_think_tag must be a boolean' }
+    return { deny: 'default: prefilled_think_tag must be a boolean', endpointsFile }
   }
   if (settings.snapshotIgnore !== undefined && !isValidSnapshotIgnore(settings.snapshotIgnore)) {
-    return { deny: 'default: snapshot_ignore must be a string or array of strings' }
+    return { deny: 'default: snapshot_ignore must be a string or array of strings', endpointsFile }
   }
-  const defaultRunner = settings.runner ?? 'builtin'
   const parsedDefIgnore = parseSnapshotIgnore(settings.snapshotIgnore)
-  const list: Endpoint[] = []
-  const hasDefault = defaultRunner === 'builtin'
-    ? Boolean(settings.baseUrl && settings.model)
-    : Boolean(settings.model)
-  if (hasDefault) {
+  let configure: Endpoint | undefined
+  if (hasConfigureEndpoint(settings)) {
     const def: Endpoint = {
       name: DEFAULT_ENDPOINT,
       baseUrl: settings.baseUrl ?? '',
@@ -106,132 +347,86 @@ export async function loadEndpoints(
     if (settings.stripThinkTags !== undefined) def.stripThinkTags = settings.stripThinkTags
     if (settings.prefilledThinkTag !== undefined) def.prefilledThinkTag = settings.prefilledThinkTag
     if (parsedDefIgnore.length > 0) def.snapshotIgnore = parsedDefIgnore
-    list.push(def)
+    configure = def
   }
-  const path = settings.endpointsFile
+  const path = endpointsFile.path
+  let where = ''
+  let fileEntries: Endpoint[] = []
   let fileSnapshotIgnore: string[] | undefined
   if (path) {
-    const where = 'endpoints_file ' + path
-    if (!path.startsWith('/')) return { deny: where + ': the path must be absolute' }
+    where = 'endpoints_file ' + path
+    if (!path.startsWith('/')) return { deny: where + ': the path must be absolute', endpointsFile }
     let text: string
     try {
       text = await deps.readFile(path)
     } catch {
-      return { deny: where + ' cannot be read' }
+      return { deny: where + ' cannot be read', endpointsFile }
     }
     let data: unknown
     try {
       data = JSON.parse(text)
     } catch {
-      return { deny: where + ' is not valid JSON' }
+      return { deny: where + ' is not valid JSON', endpointsFile }
     }
-    const entries = (data as { endpoints?: unknown } | null)?.endpoints
-    if (typeof data !== 'object' || data === null || !Array.isArray(entries)) {
-      return { deny: where + ': expected { "endpoints": [ ... ] }' }
-    }
-    const topSnapIgnore = (data as { snapshot_ignore?: unknown }).snapshot_ignore
-    if (topSnapIgnore !== undefined) {
-      if (!isValidSnapshotIgnore(topSnapIgnore)) {
-        return { deny: where + ': snapshot_ignore must be a string or array of strings' }
-      }
-      const parsed = parseSnapshotIgnore(topSnapIgnore)
-      if (parsed.length > 0) fileSnapshotIgnore = parsed
-    }
-    for (const [i, raw] of entries.entries()) {
-      const at = where + ': entry ' + (i + 1)
-      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { deny: at + ' is not an object' }
-      const e = raw as Record<string, unknown>
-      if (typeof e.name !== 'string' || e.name === '') return { deny: at + ' needs a non-empty string name' }
-      if (e.runner !== undefined && !isRunnerKind(e.runner)) {
-        return { deny: at + ': runner must be builtin, opencode, or pi' }
-      }
-      const runner: RunnerKind = (e.runner as RunnerKind | undefined) ?? 'builtin'
-      if (typeof e.model !== 'string' || e.model === '') return { deny: at + ' needs a non-empty string model' }
-      if (runner === 'builtin') {
-        if (typeof e.base_url !== 'string' || e.base_url === '') return { deny: at + ' needs a non-empty string base_url' }
-        if (!validateBaseUrl(e.base_url)) return { deny: at + ': base_url must start with http:// or https://' }
-      } else if (e.base_url !== undefined) {
-        if (typeof e.base_url !== 'string') return { deny: at + ': base_url must be a string' }
-        if (e.base_url !== '' && !validateBaseUrl(e.base_url)) return { deny: at + ': base_url must start with http:// or https://' }
-      }
-      if (e.api_key !== undefined && typeof e.api_key !== 'string') return { deny: at + ': api_key must be a string' }
-      if (e.command !== undefined && (typeof e.command !== 'string' || e.command.trim() === '')) {
-        return { deny: at + ': command must be a non-empty string' }
-      }
-      if (e.args !== undefined && (!Array.isArray(e.args) || !e.args.every(a => typeof a === 'string'))) {
-        return { deny: at + ': args must be an array of strings' }
-      }
-      if (e.context_tokens !== undefined && (typeof e.context_tokens !== 'number' || !Number.isFinite(e.context_tokens) || (e.context_tokens < 0 && e.context_tokens !== -1))) {
-        return { deny: at + ': context_tokens must be -1 (disable), 0 (auto/default), or a positive number' }
-      }
-      if (e.compact_at_pct !== undefined && (typeof e.compact_at_pct !== 'number' || !Number.isFinite(e.compact_at_pct) || e.compact_at_pct <= 0 || e.compact_at_pct > 100)) {
-        return { deny: at + ': compact_at_pct must be a number between 1 and 100' }
-      }
-      if (e.send_chat_template_kwargs !== undefined && typeof e.send_chat_template_kwargs !== 'boolean') {
-        return { deny: at + ': send_chat_template_kwargs must be a boolean' }
-      }
-      if (e.reasoning_off_mode !== undefined && !isReasoningOffMode(e.reasoning_off_mode)) {
-        return { deny: at + ': reasoning_off_mode must be chat_template_kwargs, reasoning_effort_none, map_to_low, or omit' }
-      }
-      if (e.allow_unsandboxed_runners !== undefined && typeof e.allow_unsandboxed_runners !== 'boolean') {
-        return { deny: at + ': allow_unsandboxed_runners must be a boolean' }
-      }
-      if (e.strip_think_tags !== undefined && typeof e.strip_think_tags !== 'boolean') {
-        return { deny: at + ': strip_think_tags must be a boolean' }
-      }
-      if (e.prefilled_think_tag !== undefined && typeof e.prefilled_think_tag !== 'boolean') {
-        return { deny: at + ': prefilled_think_tag must be a boolean' }
-      }
-      if (e.snapshot_ignore !== undefined && !isValidSnapshotIgnore(e.snapshot_ignore)) {
-        return { deny: at + ': snapshot_ignore must be a string or array of strings' }
-      }
-      const ep: Endpoint = {
-        name: e.name,
-        baseUrl: typeof e.base_url === 'string' ? e.base_url : '',
-        model: e.model,
-        apiKey: ((e.api_key as string | undefined) ?? '').trim(),
-      }
-      if (e.runner !== undefined) ep.runner = runner
-      if (typeof e.command === 'string') ep.command = e.command
-      if (e.args !== undefined) ep.args = e.args as string[]
-      if (typeof e.context_tokens === 'number' && (e.context_tokens === -1 || e.context_tokens > 0)) ep.contextTokens = e.context_tokens
-      if (typeof e.compact_at_pct === 'number') ep.compactAtPct = e.compact_at_pct
-      if (typeof e.send_chat_template_kwargs === 'boolean') ep.sendChatTemplateKwargs = e.send_chat_template_kwargs
-      else if (settings.sendChatTemplateKwargs !== undefined) ep.sendChatTemplateKwargs = settings.sendChatTemplateKwargs
-      if (isReasoningOffMode(e.reasoning_off_mode)) ep.reasoningOffMode = e.reasoning_off_mode
-      else if (settings.reasoningOffMode !== undefined) ep.reasoningOffMode = settings.reasoningOffMode
-      if (typeof e.allow_unsandboxed_runners === 'boolean') ep.allowUnsandboxedRunners = e.allow_unsandboxed_runners
-      else if (settings.allowUnsandboxedRunners !== undefined) ep.allowUnsandboxedRunners = settings.allowUnsandboxedRunners
-      if (typeof e.strip_think_tags === 'boolean') ep.stripThinkTags = e.strip_think_tags
-      else if (settings.stripThinkTags !== undefined) ep.stripThinkTags = settings.stripThinkTags
-      if (typeof e.prefilled_think_tag === 'boolean') ep.prefilledThinkTag = e.prefilled_think_tag
-      else if (settings.prefilledThinkTag !== undefined) ep.prefilledThinkTag = settings.prefilledThinkTag
-      if (e.snapshot_ignore !== undefined) {
-        const parsedEpIgnore = parseSnapshotIgnore(e.snapshot_ignore)
-        if (parsedEpIgnore.length > 0) ep.snapshotIgnore = parsedEpIgnore
-      } else if (parsedDefIgnore.length > 0) {
-        ep.snapshotIgnore = parsedDefIgnore
-      }
-      list.push(ep)
-    }
+    const doc = validateEndpointsDocument(data, where, settings, {
+      ...(configure ? { configureName: configure.name } : {}),
+      ...(endpointsFile.source === 'shared' && pluginContext?.configDir
+        ? { sharedDir: normConfigDir(pluginContext.configDir) }
+        : {}),
+    })
+    if ('deny' in doc) return { deny: doc.deny, endpointsFile }
+    fileEntries = doc.entries
+    fileSnapshotIgnore = doc.snapshotIgnore
   }
-  if (!list.length) {
+  if (!configure && fileEntries.length === 0) {
     const who = pluginContext?.pluginId ? ` for ${pluginContext.pluginId}` : ''
-    const isInline = pluginContext?.pluginId?.endsWith('@inline')
-    const hint = isInline
-      ? ` (loaded via --plugin-dir; options live under pluginConfigs["${pluginContext!.pluginId}"] separately from installed marketplace plugins such as mutualist@mutualist-local or mutualist@junk-drawer)`
-      : pluginContext?.pluginId
-        ? ` (options live under pluginConfigs["${pluginContext.pluginId}"] via /plugin or /config; --plugin-dir loads as mutualist@inline with separate empty options)`
-        : ''
+    const settingsName = pluginContext?.hostText?.settingsName ?? NEUTRAL_SETTINGS_NAME
+    const hint = pluginContext?.hostText?.noEndpointHint ?? ''
     const rootHint = pluginContext?.pluginRoot ? ` [root: ${pluginContext.pluginRoot}]` : ''
-    return { deny: `no endpoint configured${who}: set base_url and model in /config, or endpoints_file${hint}${rootHint}` }
+    return {
+      deny: `no endpoint configured${who}: set base_url and model in ${settingsName}, or endpoints_file${hint}${rootHint}`,
+      endpointsFile,
+    }
   }
-  const names = list.map(e => e.name)
-  const dup = names.find((n, i) => names.indexOf(n) !== i)
-  if (dup !== undefined) return { deny: 'two endpoints are named ' + dup }
+  for (const [i, ep] of fileEntries.entries()) {
+    if (ep.apiKeyFile === undefined) continue
+    const atNamed = where + ': entry ' + (i + 1) + ' (' + ep.name + ')'
+    let rawKey: string
+    try {
+      rawKey = await deps.readFile(ep.apiKeyFile)
+    } catch {
+      return { deny: `${atNamed}: api_key_file ${ep.apiKeyFile} cannot be read`, endpointsFile }
+    }
+    const trimmed = rawKey.trim()
+    if (trimmed.length === 0) {
+      return { deny: `${atNamed}: api_key_file ${ep.apiKeyFile} is empty`, endpointsFile }
+    }
+    if (trimmed.length > 4096 || !/^[\x21-\x7e]+$/.test(trimmed)) {
+      return { deny: `${atNamed}: api_key_file ${ep.apiKeyFile} does not hold a single-line key`, endpointsFile }
+    }
+    ep.apiKey = trimmed
+  }
+  const endpoints = orderEndpoints(configure, fileEntries)
+  const marked = fileEntries.find(e => e.isDefault === true)
+  const defaultName = marked ? marked.name : (configure ? configure.name : undefined)
   return {
-    endpoints: list,
+    endpoints,
     ...(fileSnapshotIgnore !== undefined ? { snapshotIgnore: fileSnapshotIgnore } : {}),
+    endpointsFile,
+    ...(defaultName !== undefined ? { defaultName } : {}),
+  }
+}
+
+export async function loadEndpoints(
+  settings: Settings,
+  deps: Deps,
+  pluginContext?: PluginContext,
+): Promise<{ endpoints: Endpoint[]; snapshotIgnore?: string[] } | { deny: string }> {
+  const r = await loadEndpointList(settings, deps, pluginContext)
+  if ('deny' in r) return { deny: r.deny }
+  return {
+    endpoints: r.endpoints,
+    ...(r.snapshotIgnore !== undefined ? { snapshotIgnore: r.snapshotIgnore } : {}),
   }
 }
 
@@ -240,21 +435,36 @@ export type HostToolsInfo = boolean | { usesHostTools: boolean; availableHostToo
 // Concise tool description built at session.start; never contains any api_key and stays <= 4096 chars.
 export function buildToolDescription(
   settings: Settings,
-  listed: { endpoints: Endpoint[] } | { deny: string },
+  listed: { endpoints: Endpoint[]; defaultName?: string; endpointsFile?: EndpointsFileInfo } | { deny: string; endpointsFile?: EndpointsFileInfo },
   hostToolsInfo: HostToolsInfo,
+  listInfo?: { defaultName?: string; endpointsFile?: EndpointsFileInfo },
 ): string {
   const usesHostTools = typeof hostToolsInfo === 'boolean' ? hostToolsInfo : hostToolsInfo.usesHostTools
   const availableHostTools = typeof hostToolsInfo === 'boolean' ? undefined : hostToolsInfo.availableHostTools
   const keys = [settings.apiKey.trim()]
-  let epLine: string
+  const ef = listInfo?.endpointsFile ?? ('endpointsFile' in listed ? listed.endpointsFile : undefined)
+  const defName = listInfo?.defaultName ?? ('defaultName' in listed ? listed.defaultName : undefined)
+  const isShared = ef?.source === 'shared' && ef.path
+  let prefix: string
+  let rest: string
   if ('endpoints' in listed) {
     keys.push(...listed.endpoints.map(e => e.apiKey))
-    epLine = 'Configured endpoints (in order): ' +
-      listed.endpoints.map(e => `${e.name} (${effectiveRunner(e)}, ${e.model})`).join(', ') + '.'
+    prefix = isShared
+      ? `Configured endpoints (try order; from the shared file ${ef.path}): `
+      : 'Configured endpoints (try order): '
+    const items = listed.endpoints.map(e => {
+      const also = e.models && e.models.length > 0 ? `; also: ${e.models.join(', ')}` : ''
+      const defTag = defName !== undefined && e.name === defName ? ' [default]' : ''
+      return `${e.name} (${effectiveRunner(e)}, ${e.model}${also})${defTag}`
+    }).join(', ')
+    rest = items + '.'
   } else {
-    epLine = 'Configured endpoints: none ready (' + listed.deny + ').'
+    prefix = isShared
+      ? `Configured endpoints: none ready (from the shared file ${ef.path}: `
+      : 'Configured endpoints: none ready ('
+    rest = listed.deny + ').'
   }
-  const allHost = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash']
+  const allHost: readonly string[] = ALL_HOST_TOOLS
   const presentHost = availableHostTools ? allHost.filter(t => availableHostTools.includes(t)) : allHost
   const readOnlyHost = ['Read', 'Grep', 'Glob'].filter(t => presentHost.includes(t))
   const missingWrite = allHost.filter(t => !presentHost.includes(t))
@@ -262,15 +472,18 @@ export function buildToolDescription(
     ? missingWrite.length === 0
       ? 'Builtin runner tools: Read, Edit, Write, Grep, Glob, Bash, ask_caller (mode="read_only" allows only Read, Grep, Glob, ask_caller; Grep and Glob are optional). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).'
       : `Builtin runner tools available: ${[...presentHost, 'ask_caller'].join(', ')} (mode="read_only": ${[...readOnlyHost, 'ask_caller'].join(', ')}; unavailable for write: ${missingWrite.join(', ')}). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).`
-    : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller (mode="read_only" allows only read_file, ask_caller).'
+    : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller, plus grep and glob when the host can list folders, stat files and resolve real paths (mode="read_only" allows read_file, grep, glob, ask_caller; grep and glob search only inside write_root).'
   const tail = [
-    'Inputs: prompt (required; "" allowed with continue=true or incomplete mutualist_id), mutualist_id, continue, model, cwd, write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), allow_questions (boolean; omitted = allowed with the read_only first-question guard, true = always deliver questions, false = no ask_caller), max_output_tokens, max_steps (1..100), timeout_s (1..600), verify (shell check after done in write mode).',
+    'Inputs: prompt (required; "" allowed with continue=true or incomplete mutualist_id), mutualist_id, continue, model (without endpoint, a new conversation tries only the endpoints that list this id in model or models, when any does), cwd, write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), allow_questions (boolean; omitted = allowed with the read_only first-question guard, true = always deliver questions, false = no ask_caller), max_output_tokens, max_steps (1..100), timeout_s (1..600), verify (shell check after done in write mode). endpoint (optional): the name of one endpoint; only that endpoint, no failover; on a continuation it must equal the endpoint of mutualist_id; endpoint: "default" names the endpoint named default; leave endpoint out to use the [default] choice.',
     'Returns JSON { status, mutualist_id, endpoint, endpoint_info, mode, files_changed, files_changed_scope, files_changed_complete?, possible_outside_write?, context_window?, warnings?, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s?, compacted?, verify? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
   ].join(' ')
   const fixed = toolsLine + ' ' + tail
   const maxEp = Math.max(40, MAX_DESCRIPTION_CHARS - fixed.length - 1)
-  let safeEp = redact(epLine, keys)
-  if (safeEp.length > maxEp) safeEp = safeEp.slice(0, Math.max(0, maxEp - 3)) + '...'
+  const safePrefix = redact(prefix, keys)
+  let safeRest = redact(rest, keys)
+  const room = maxEp - safePrefix.length
+  if (safeRest.length > room) safeRest = safeRest.slice(0, Math.max(0, room - 3)) + '...'
+  const safeEp = safePrefix + safeRest
   const out = redact(safeEp + ' ' + fixed, keys)
   return out.length <= MAX_DESCRIPTION_CHARS ? out : out.slice(0, MAX_DESCRIPTION_CHARS)
 }
@@ -436,6 +649,59 @@ export function clearDiscoveredContextTokens(): void {
   discoveredContextCache.clear()
   loweredContextCache.clear()
   discoveredContextAttemptedAt.clear()
+}
+
+export async function discoverContextTokens(
+  deps: Pick<Deps, 'fetch'>,
+  clock: () => Promise<number>,
+  ep: Endpoint,
+): Promise<number | undefined> {
+  if (effectiveRunner(ep) !== 'builtin' || !ep.baseUrl) return undefined
+  const nowMs = await clock()
+  if (hasAttemptedContextDiscovery(ep.baseUrl, ep.model, nowMs)) {
+    return getDiscoveredContextTokens(ep.baseUrl, ep.model)
+  }
+  try {
+    const base = ep.baseUrl.replace(/\/+$/, '')
+    const headers: Record<string, string> = {}
+    if (ep.apiKey) headers.authorization = 'Bearer ' + ep.apiKey
+    const r = await deps.fetch(base + '/models', {
+      method: 'GET',
+      headers,
+      body: '',
+      timeoutMs: 2000,
+    })
+    if (r.ok) {
+      const { contexts } = parseModelsList(r.text)
+      const cacheMs = await clock()
+      for (const [mId, ctxTok] of contexts) {
+        setDiscoveredContextTokens(ep.baseUrl, mId, ctxTok, cacheMs)
+      }
+      if (getDiscoveredContextTokens(ep.baseUrl, ep.model) === undefined && ep.model) {
+        try {
+          const sr = await deps.fetch(`${base}/models/${encodeURIComponent(ep.model)}`, {
+            method: 'GET',
+            headers,
+            body: '',
+            timeoutMs: 2000,
+          })
+          if (sr.ok) {
+            const singleCtx = parseSingleModelContext(sr.text)
+            if (singleCtx !== undefined) {
+              const singleCacheMs = await clock()
+              setDiscoveredContextTokens(ep.baseUrl, ep.model, singleCtx, singleCacheMs)
+            }
+          }
+        } catch { /* silent catch on /models/<id> probe */ }
+      }
+    }
+    return getDiscoveredContextTokens(ep.baseUrl, ep.model)
+  } catch {
+    return undefined
+  } finally {
+    const finishMs = await clock()
+    markContextDiscoveryAttempted(ep.baseUrl, ep.model, finishMs)
+  }
 }
 
 export function parseSingleModelContext(text: string): number | undefined {

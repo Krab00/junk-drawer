@@ -1,8 +1,9 @@
 import { expect, test } from 'claude-code/testing'
 import { buildVerifyWrapperCommand, promptInvitesQuestion, runAgent, SYSTEM_PROMPT, THINK_SPLIT_RETRY_TOOLS_DEFAULT } from '../core/loop'
+import { spilledOutputPath } from '../core/history'
 import { clearDiscoveredContextTokens, getDiscoveredContextTokens, setDiscoveredContextTokens } from '../core/endpoints'
 import type { Config, FsDirEntry, FsStat, History, Message } from '../core/contract'
-import { fakeDeps, reply, status, toolReply } from './fake-deps'
+import { fakeDeps, fakeTree, reply, status, toolReply } from './fake-deps'
 
 const KEY = 'test-key-123'
 const CFG: Config = { baseUrl: 'https://api.example.invalid/v1/', apiKey: KEY, model: 'test-model' }
@@ -3294,4 +3295,336 @@ test('r13 r4 L2: the read set is never empty through runAgent (host write mode n
   const rg = parse(await runAgent({ prompt: 'p', mode: 'write', reasoning: 'low', allow_questions: false }, CFG, g.deps))
   expect(toolNames(body(g, 1))).toEqual(['read_file'])
   expect(splitEntry(g, rg.mutualist_id).retry_tools).toBe('read_tools')
+})
+
+test('D2: a file entry without context_tokens gets its own discovered window, not the default endpoint\'s configured one; an entry with its own value keeps it', async () => {
+  clearDiscoveredContextTokens()
+  const FILE = '/cfg/ep-win.json'
+  const f = mk()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'second', base_url: 'https://two.example.invalid/v1', model: 'm-two' },
+      { name: 'own', base_url: 'https://own.example.invalid/v1', model: 'm-own', context_tokens: 65536 },
+    ],
+  }))
+  const seed = (id: string, endpoint: string, model: string) => f.files.set('/data/conversations/' + id + '.json', JSON.stringify({
+    endpoint, model, cwd: '/work', write_root: '/work', mode: 'write', files_read: [], files_created: [],
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'init' }, { role: 'assistant', content: 'a1' }],
+  }))
+  seed('win-second', 'second', 'm-two')
+  seed('win-own', 'own', 'm-own')
+  const seen: { baseUrl: string; model: string }[] = []
+  f.deps.discoverContextTokens = async ep => {
+    seen.push({ baseUrl: ep.baseUrl, model: ep.model })
+    setDiscoveredContextTokens(ep.baseUrl, ep.model, 131072)
+    return 131072
+  }
+  const settings = { ...CFG, contextTokens: 32768, endpointsFile: FILE }
+  f.replies.push(reply({ content: 'from second' }))
+  const rSecond = parse(await runAgent({ prompt: 'go', mutualist_id: 'win-second' }, settings, f.deps))
+  expect(rSecond.endpoint).toBe('second')
+  expect(rSecond.context_window).toEqual({ tokens: 131072, source: 'discovered' })
+  expect(seen).toEqual([{ baseUrl: 'https://two.example.invalid/v1', model: 'm-two' }])
+  f.replies.push(reply({ content: 'from own' }))
+  const rOwn = parse(await runAgent({ prompt: 'go', mutualist_id: 'win-own' }, settings, f.deps))
+  expect(rOwn.endpoint).toBe('own')
+  expect(rOwn.context_window).toEqual({ tokens: 65536, source: 'configured' })
+  expect(seen).toHaveLength(1)
+  clearDiscoveredContextTokens()
+})
+
+// AC1 check: a host-only tool name is a hit unless it starts a sentence (the text before it, without trailing spaces, is empty or ends with a line break, ".", "!" or "?").
+function hostToolNameHits(text: string): string[] {
+  const hits: string[] = []
+  for (const m of text.matchAll(/\b(Read|Edit|Write|Grep|Glob|Bash)\b/g)) {
+    const before = text.slice(0, m.index).replace(/ +$/, '')
+    if (before === '' || /[\n.!?]$/.test(before)) continue
+    hits.push(m[0] + ' @' + m.index + ': ' + text.slice(Math.max(0, m.index! - 40), m.index! + 40))
+  }
+  return hits
+}
+
+test('AC1 check helper: flags a host tool name unless it starts a sentence', () => {
+  expect(hostToolNameHits('Read a file before editing; Read in full before overwriting; never rewrite an unread file.')).toHaveLength(1)
+  expect(hostToolNameHits('Lines 1-400; use Read with offset/limit to inspect')).toHaveLength(1)
+  expect(hostToolNameHits('Edit it first, or use Edit.')).toHaveLength(1)
+  expect(hostToolNameHits('Read it first.')).toEqual([])
+  expect(hostToolNameHits('Read the task literally')).toEqual([])
+  expect(hostToolNameHits('- Read it first')).toHaveLength(1) // a word after a list marker is a hit
+  expect(hostToolNameHits('Done. Write root: /work')).toEqual([])
+  expect(hostToolNameHits('Done.\nBash is here')).toEqual([])
+  expect(hostToolNameHits('wait: Grep')).toHaveLength(1)
+  expect(hostToolNameHits('read_file and edit_file and Reading')).toEqual([]) // case-sensitive whole words only
+})
+
+// The strings the model gets in one request body: each message content and each tool and parameter description, scanned on their own.
+function modelStrings(requestBody: string): string[] {
+  const b = JSON.parse(requestBody) as { messages: { content?: unknown }[]; tools?: { function: { description?: string; parameters?: { properties?: Record<string, { description?: string }> } } }[] }
+  const out: string[] = []
+  for (const m of b.messages) if (typeof m.content === 'string') out.push(m.content)
+  for (const t of b.tools ?? []) {
+    if (t.function.description) out.push(t.function.description)
+    for (const p of Object.values(t.function.parameters?.properties ?? {})) if (p.description) out.push(p.description)
+  }
+  return out
+}
+
+test('AC1: in portable mode no text that mutualist sends to the model names a host-only tool, whatever the mode, question setting or marker', async () => {
+  clearDiscoveredContextTokens()
+  const long = (n: number) => Array.from({ length: n }, (_, i) => 'line-' + i + '-abcdefghij').join('\n')
+  const runs: ReturnType<typeof mk>[] = []
+
+  // 1: write mode - read-truncation marker, spill marker, spill header, partial-read refusal, unread refusal
+  const f1 = mk(() => ({ exitCode: 0, stdout: long(2500), stderr: '' }))
+  runs.push(f1)
+  f1.files.set('/work/big.txt', long(2500))
+  f1.files.set('/work/small.txt', 'one\ntwo\nthree')
+  f1.files.set('/work/unread.txt', 'untouched')
+  const spill1 = spilledOutputPath('/data', f1.tag + '1', 1)
+  f1.replies.push(
+    toolReply([['read_file', { path: 'big.txt' }]]),
+    toolReply([['shell', { command: 'echo hi' }]]),
+    toolReply([['read_file', { path: spill1, offset: 1, limit: 2 }]]),
+    toolReply([['read_file', { path: 'small.txt', offset: 1, limit: 1 }]]),
+    toolReply([['write_file', { path: 'small.txt', content: 'replaced' }]]),
+    toolReply([['edit_file', { path: 'unread.txt', old_string: 'untouched', new_string: 'changed' }]]),
+    reply({ content: 'finished' }),
+  )
+  const r1 = parse(await runAgent({ prompt: 'work on the files', mode: 'write' }, CFG, f1.deps))
+  expect(r1.status).toBe('done')
+  expect(f1.files.get(spill1)).toBeDefined()
+
+  // 2: read_only mode - read-truncation marker
+  const f2 = mk()
+  runs.push(f2)
+  f2.files.set('/work/big.txt', long(2500))
+  f2.replies.push(toolReply([['read_file', { path: 'big.txt' }]]), reply({ content: 'finished' }))
+  expect(parse(await runAgent({ prompt: 'look at the file', mode: 'read_only' }, CFG, f2.deps)).status).toBe('done')
+
+  // 3: write mode, questions off
+  const f3 = mk()
+  runs.push(f3)
+  f3.replies.push(reply({ content: 'finished' }))
+  expect(parse(await runAgent({ prompt: 'answer', mode: 'write', allow_questions: false }, CFG, f3.deps)).status).toBe('done')
+
+  // 4: compaction above the threshold - the step-1 marker
+  const f4 = mk()
+  runs.push(f4)
+  f4.files.set('/data/conversations/scan-compact.json', JSON.stringify({
+    endpoint: 'default',
+    model: CFG.model,
+    cwd: '/work',
+    write_root: '/work',
+    mode: 'write',
+    files_read: [],
+    files_created: [],
+    last_prompt_tokens: 30_000,
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'init' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"x.txt"}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'x'.repeat(1000) },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'follow' },
+      { role: 'assistant', content: 'a2' },
+    ],
+  }))
+  f4.replies.push(reply({ content: '# Handoff\nsummary' }), reply({ content: 'after compaction' }))
+  const r4 = parse(await runAgent({ prompt: 'next', mutualist_id: 'scan-compact' }, CFG, f4.deps))
+  expect(r4.compacted).toBe(true)
+
+  const all: string[] = []
+  const hits: string[] = []
+  for (const f of runs) {
+    expect(f.requests.length).toBeGreaterThan(0)
+    for (const r of f.requests) {
+      for (const s of modelStrings(r.init.body)) {
+        all.push(s)
+        hits.push(...hostToolNameHits(s))
+      }
+    }
+  }
+  expect(hits).toEqual([])
+  // every scenario reached the model
+  const seen = all.join('\n\u0000\n')
+  for (const needle of [
+    'use read_file with offset/limit on',
+    'use read_file with offset/limit to inspect',
+    'use read_file with offset/limit if needed]',
+    '[spill file ',
+    'after a partial or truncated read_file',
+    'refusing to modify existing unread file',
+    'Questions are disabled',
+    'Use read_file with offset/limit on large files; never claim you read an entire file after a truncated or partial read_file.',
+    'Read a file with read_file before editing; read it in full before overwriting; never rewrite an unread file.',
+  ]) expect([needle, seen.includes(needle)]).toEqual([needle, true])
+  clearDiscoveredContextTokens()
+})
+
+test('AC1: host-tool mode keeps the host texts byte for byte (system prompt rules, read-truncation marker, spill marker)', async () => {
+  clearDiscoveredContextTokens()
+  const f = mk()
+  f.deps.hostTools = ['Read', 'Edit', 'Write', 'Bash']
+  const big = Array.from({ length: 2500 }, (_, i) => 'line-' + i + '-abcdefghij').join('\n')
+  f.files.set('/work/big.txt', big)
+  f.deps.execHostTool = async () => ({ text: big, ok: true })
+  f.replies.push(
+    toolReply([['Read', { file_path: '/work/big.txt' }]]),
+    toolReply([['Bash', { command: 'echo hi' }]]),
+    reply({ content: 'finished' }),
+  )
+  const r = parse(await runAgent({ prompt: 'work', mode: 'write' }, CFG, f.deps))
+  expect(r.status).toBe('done')
+  const system = body(f, 0).messages[0].content as string
+  expect(system).toContain('Read a file before editing; Read in full before overwriting; never rewrite an unread file. Use Read with offset/limit on large files; never claim you read an entire file after a truncated/partial Read.')
+  const tools = (body(f, 2).messages as { role: string; content: string }[]).filter(m => m.role === 'tool').map(m => m.content)
+  expect(tools[0]).toContain('use Read with offset/limit on /work/big.txt]')
+  expect(tools[0]).not.toContain('read_file')
+  expect(tools[1]).toContain('; use Read with offset/limit to inspect]')
+  expect(tools[1]).not.toContain('read_file')
+  // with Grep available the large-file rule is the Grep text
+  const g = mk()
+  g.deps.execHostTool = async () => ({ text: 'ok', ok: true })
+  g.replies.push(reply({ content: 'finished' }))
+  await runAgent({ prompt: 'work', mode: 'write' }, CFG, g.deps)
+  expect(body(g, 0).messages[0].content).toContain('Use Grep to search large files; never claim you read an entire file after a truncated/partial Read.')
+  expect(body(g, 0).messages[0].content).not.toContain('read_file')
+})
+
+test('AC2: in portable mode the inner model reads a spilled shell output through read_file with offset and limit', async () => {
+  clearDiscoveredContextTokens()
+  const rows = Array.from({ length: 2500 }, (_, i) => 'row-' + (i + 1) + '-abcdefghij').join('\n')
+  const f = mk(() => ({ exitCode: 0, stdout: rows, stderr: '' }))
+  const spill = spilledOutputPath('/data', f.tag + '1', 1)
+  f.replies.push(
+    toolReply([['shell', { command: 'echo hi' }]]),
+    toolReply([['read_file', { path: spill, offset: 3, limit: 2 }]]),
+    reply({ content: 'finished' }),
+  )
+  const r = parse(await runAgent({ prompt: 'run it', mode: 'write' }, CFG, f.deps))
+  expect(r.status).toBe('done')
+  const toolMsgs = (body(f, 2).messages as { role: string; content: string }[]).filter(m => m.role === 'tool').map(m => m.content)
+  expect(toolMsgs[0]).toContain('; use read_file with offset/limit to inspect]')
+  const spilled = f.files.get(spill)!.split('\n')
+  expect(toolMsgs[1]).toBe('[spill file ' + spill + ': lines 3-4 of ' + spilled.length + ']\n' + spilled[2] + '\n' + spilled[3])
+  expect(spilled[2]).toContain('row-')
+})
+
+test('D2 (M4): an endpoints_file entry without context_tokens still lowers its window on HTTP 400 when settings.contextTokens is -1', async () => {
+  clearDiscoveredContextTokens()
+  const FILE = '/cfg/ep-400.json'
+  const f = mk()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [{ name: 'second', base_url: 'https://two.example.invalid/v1', model: 'm-two' }],
+  }))
+  f.files.set('/data/conversations/m4-400.json', JSON.stringify({
+    endpoint: 'second', model: 'm-two', cwd: '/work', write_root: '/work', mode: 'write', files_read: [], files_created: [],
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'init' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'follow' },
+      { role: 'assistant', content: 'a2' },
+    ],
+  }))
+  f.replies.push(
+    status(400, {}, "This model's maximum context length is 8192 tokens. However, your messages resulted in 9100 tokens."),
+    reply({ content: '# Handoff\nsummary' }),
+    reply({ content: 'recovered after 400' }),
+  )
+  const r = parse(await runAgent({ prompt: 'go', mutualist_id: 'm4-400' }, { ...CFG, contextTokens: -1, endpointsFile: FILE }, f.deps))
+  expect(r.status).toBe('done')
+  expect(r.result).toBe('recovered after 400')
+  expect(r.context_window).toEqual({ tokens: 8192, source: 'server_limit' })
+  clearDiscoveredContextTokens()
+})
+
+test('D2 (M5): runCompaction on an endpoints_file entry without context_tokens ignores settings.contextTokens (-1 compacts at 32768 default; 32768 does not override 131072 discovery)', async () => {
+  clearDiscoveredContextTokens()
+  const FILE = '/cfg/ep-compact.json'
+  const seedHistory = () => JSON.stringify({
+    endpoint: 'second', model: 'm-two', cwd: '/work', write_root: '/work', mode: 'write', files_read: [], files_created: [],
+    last_prompt_tokens: 30_000,
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'init' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'follow' },
+      { role: 'assistant', content: 'a2' },
+    ],
+  })
+
+  // 1. settings.contextTokens: -1, no discovery -> compacts using default 32768
+  const f1 = mk()
+  f1.files.set(FILE, JSON.stringify({
+    endpoints: [{ name: 'second', base_url: 'https://two.example.invalid/v1', model: 'm-two' }],
+  }))
+  f1.files.set('/data/conversations/m5-neg.json', seedHistory())
+  f1.replies.push(reply({ content: '# Handoff\nsummary' }), reply({ content: 'compacted on default' }))
+  const r1 = parse(await runAgent({ prompt: 'go', mutualist_id: 'm5-neg' }, { ...CFG, contextTokens: -1, endpointsFile: FILE }, f1.deps))
+  expect(r1.status).toBe('done')
+  expect(r1.compacted).toBe(true)
+  expect(r1.context_window).toEqual({ tokens: 32768, source: 'default' })
+  expect(r1.result).toBe('compacted on default')
+  expect(f1.requests).toHaveLength(2)
+
+  // 2. settings.contextTokens: 32768, own discovery returns 131072 -> does NOT compact
+  clearDiscoveredContextTokens()
+  const f2 = mk()
+  f2.files.set(FILE, JSON.stringify({
+    endpoints: [{ name: 'second', base_url: 'https://two.example.invalid/v1', model: 'm-two' }],
+  }))
+  f2.files.set('/data/conversations/m5-pos.json', seedHistory())
+  f2.deps.discoverContextTokens = async ep => {
+    setDiscoveredContextTokens(ep.baseUrl, ep.model, 131072)
+    return 131072
+  }
+  f2.replies.push(reply({ content: 'no compaction needed' }), reply({ content: 'unexpected second reply' }))
+  const r2 = parse(await runAgent({ prompt: 'go', mutualist_id: 'm5-pos' }, { ...CFG, contextTokens: 32768, endpointsFile: FILE }, f2.deps))
+  expect(r2.status).toBe('done')
+  expect(r2.compacted).toBeUndefined()
+  expect(r2.context_window).toEqual({ tokens: 131072, source: 'discovered' })
+  expect(r2.result).toBe('no compaction needed')
+  expect(f2.requests).toHaveLength(1)
+  clearDiscoveredContextTokens()
+})
+
+test('AC1 (MUT-05): portable read_only with fakeTree offers read_file, grep, glob, ask_caller, names write_root, and runs grep', async () => {
+  clearDiscoveredContextTokens()
+  const f = fakeTree()
+  const tag = 'mut05x'
+  let n = 0
+  f.deps.newId = () => tag + ++n
+  f.files.set('/work/a.ts', 'const x = 1')
+  f.replies.push(
+    toolReply([['grep', { pattern: 'const', output_mode: 'content' }]]),
+    reply({ content: 'found it' }),
+  )
+  const r = parse(await runAgent({ prompt: 'find const', mode: 'read_only' }, CFG, f.deps))
+  expect([r.status, r.result, r.steps]).toEqual(['done', 'found it', 1])
+  const req0 = JSON.parse(f.requests[0]!.init.body)
+  expect(req0.tools.map((t: { function: { name: string } }) => t.function.name).sort()).toEqual([
+    'ask_caller', 'glob', 'grep', 'read_file',
+  ])
+  const sysPrompt = req0.messages[0].content as string
+  expect(sysPrompt).toContain('Tools: read_file, grep, glob, ask_caller.')
+  expect(sysPrompt).toContain('grep and glob search only inside /work.')
+  const req1 = JSON.parse(f.requests[1]!.init.body)
+  const toolMsgs = (req1.messages as { role: string; content: string }[]).filter(m => m.role === 'tool')
+  expect(toolMsgs).toHaveLength(1)
+  expect(toolMsgs[0]!.content).toBe('/work/a.ts:1:const x = 1')
+
+  // allow_questions: false omits ask_caller; write mode offers all 7 tools without duplicating the read_only sentence
+  f.replies.push(reply({ content: 'ok' }), reply({ content: 'ok' }))
+  await runAgent({ prompt: 'find', mode: 'read_only', allow_questions: false }, CFG, f.deps)
+  const reqNoQ = JSON.parse(f.requests[2]!.init.body)
+  expect(reqNoQ.tools.map((t: { function: { name: string } }) => t.function.name).sort()).toEqual(['glob', 'grep', 'read_file'])
+  expect(reqNoQ.messages[0].content).toContain('Tools: read_file, grep, glob. grep and glob search only inside /work.')
+
+  await runAgent({ prompt: 'edit', mode: 'write' }, CFG, f.deps)
+  const reqWr = JSON.parse(f.requests[3]!.init.body)
+  expect(reqWr.tools.map((t: { function: { name: string } }) => t.function.name).sort()).toEqual([
+    'ask_caller', 'edit_file', 'glob', 'grep', 'read_file', 'shell', 'write_file',
+  ])
+  expect(reqWr.messages[0].content).toContain('Tools: read_file, grep, glob, write_file, edit_file, shell, ask_caller. Write root: /work.')
 })

@@ -66,11 +66,12 @@ test('AC17: every failure kind moves on: exhausted retries, other status, networ
   expect(f.requests.length).toBe(10)
 })
 
-test('AC17: the model input replaces the model on every endpoint tried', async () => {
+test('AC3: a model no endpoint lists replaces the model on every endpoint tried, in try order', async () => {
   const f = mk()
   f.replies.push(status(400), reply({ content: 'ok' }))
   await runAgent({ prompt: 'p', model: 'my-model' }, S, f.deps)
   expect(f.requests.map(q => JSON.parse(q.init.body).model)).toEqual(['my-model', 'my-model'])
+  expect(f.requests.length).toBe(2)
   expect(hist(f, f.tag + 1).model).toBe('my-model')
 })
 
@@ -617,4 +618,156 @@ test('F5 (r8 A3, review N-4): a pre-first-byte network error is kind network, re
     const eg = JSON.parse((await runAgent({ prompt: 'hello' }, { baseUrl: 'https://a.example.invalid/v1', apiKey: 'test-key-a', model: 'model-a' }, g.deps) as { deny: string }).deny)
     expect([text, eg.kind, eg.retryable]).toEqual([text, 'network', true])
   }
+})
+
+test('AC2: endpoint input routes only to that source, skips failover, denies unknown names and continuation mismatches', async () => {
+  // Valid endpoint: only c.example.invalid receives the request
+  const f = mk()
+  f.replies.push(reply({ content: 'from c' }))
+  const ok = parse(await runAgent({ prompt: 'p', endpoint: 'third' }, S, f.deps))
+  expect(ok.endpoint).toBe('third')
+  expect(ok.result).toBe('from c')
+  expect(f.requests.map(q => host(q.url))).toEqual(['c.example.invalid'])
+
+  // Failure of named endpoint does NOT fail over
+  const f2 = mk()
+  f2.replies.push(status(500, {}, 'c down'), reply({ content: 'must not reach default' }))
+  const failRes = await runAgent({ prompt: 'p', endpoint: 'third' }, S, f2.deps)
+  expect('deny' in failRes).toBe(true)
+  expect(JSON.parse((failRes as { deny: string }).deny)).toMatchObject({ kind: 'http', endpoint: 'third' })
+  expect((failRes as { deny: string }).deny).toContain('third')
+  expect(f2.requests.map(q => host(q.url))).toEqual(['c.example.invalid'])
+
+  // Unknown endpoint denies with valid names in try order, zero requests, zero history files
+  const f3 = mk()
+  const unk = await runAgent({ prompt: 'p', endpoint: 'zzz' }, S, f3.deps)
+  expect('deny' in unk).toBe(true)
+  const unkErr = JSON.parse((unk as { deny: string }).deny)
+  expect(unkErr.kind).toBe('validation')
+  expect(unkErr.message).toBe('endpoint zzz is not configured; configured endpoints: default, second, third')
+  expect(f3.requests).toHaveLength(0)
+  expect([...f3.files.keys()].filter(p => p.startsWith('/data/'))).toEqual([])
+
+  // Non-string endpoint is rejected by validation
+  const nonStr = await runAgent({ prompt: 'p', endpoint: 42 as never }, S, f3.deps)
+  expect('deny' in nonStr).toBe(true)
+  expect(JSON.parse((nonStr as { deny: string }).deny)).toMatchObject({ kind: 'validation', message: 'endpoint must be a string' })
+
+  // Continuation pinned to second
+  const f4 = mk()
+  f4.replies.push(status(500), reply({ content: 'turn 1' }))
+  const id = parse(await runAgent({ prompt: 'p' }, S, f4.deps)).mutualist_id
+  const reqsBefore = f4.requests.length
+
+  for (const badEp of ['third', 'zzz']) {
+    const mis = await runAgent({ prompt: 'again', mutualist_id: id, endpoint: badEp }, S, f4.deps)
+    expect('deny' in mis).toBe(true)
+    const err = JSON.parse((mis as { deny: string }).deny)
+    expect(err.kind).toBe('validation')
+    expect(err.endpoint).toBe('second')
+    expect(err.mutualist_id).toBe(id)
+    expect(err.message).toBe(`endpoint ${badEp} does not match endpoint second of mutualist_id ${id}; omit endpoint, or start a new conversation`)
+    expect(f4.requests.length).toBe(reqsBefore)
+  }
+
+  // Continuation matching pinned endpoint succeeds
+  f4.replies.push(reply({ content: 'turn 2' }))
+  const matched = parse(await runAgent({ prompt: 'again', mutualist_id: id, endpoint: 'second' }, S, f4.deps))
+  expect(matched.endpoint).toBe('second')
+  expect(matched.result).toBe('turn 2')
+  expect(f4.requests.length).toBe(reqsBefore + 1)
+
+  // Mismatch check runs before pinned endpoint lookup (even if pinned endpoint was removed from config)
+  f4.files.set(FILE, JSON.stringify({ endpoints: [ENDPOINTS.endpoints[1]] }))
+  const misMissing = await runAgent({ prompt: 'again', mutualist_id: id, endpoint: 'third' }, S, f4.deps)
+  expect('deny' in misMissing && JSON.parse((misMissing as { deny: string }).deny).message).toContain('does not match endpoint second')
+
+  // Whole-call timeout before first request names tryList[0] (endpoint: 'third' -> third / model-c)
+  const f5 = mk()
+  let nowCalls = 0
+  f5.deps.now = () => (nowCalls++ === 0 ? 0 : 2000)
+  const to = parse(await runAgent({ prompt: 'p', endpoint: 'third', timeout_s: 1 }, S, f5.deps))
+  expect(to.status).toBe('incomplete')
+  expect(to.endpoint).toBe('third')
+  expect(to.model).toBe('model-c')
+  expect(to.endpoint_info).toMatchObject({ name: 'third', model: 'model-c' })
+  expect(f5.requests).toHaveLength(0)
+})
+
+test('AC3: model routing sends only to endpoints listing the model in model or models, in try order', async () => {
+  const f = mk()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'second', base_url: 'https://b.example.invalid/v1', model: 'shared', api_key: 'test-key-b' },
+      { name: 'third', base_url: 'https://c.example.invalid/v1', model: 'model-c', models: ['shared'] },
+    ],
+  }))
+  f.replies.push(status(500, {}, 'b fail'), reply({ content: 'from c' }))
+  const r = parse(await runAgent({ prompt: 'p', model: 'shared' }, S, f.deps))
+  expect(r.endpoint).toBe('third')
+  expect(r.model).toBe('shared')
+  expect(f.requests.map(q => host(q.url))).toEqual(['b.example.invalid', 'c.example.invalid'])
+  expect(f.requests.map(q => JSON.parse(q.init.body).model)).toEqual(['shared', 'shared'])
+
+  // Unchanged fixture: model: 'model-b' routes only to second (zero requests to default or third)
+  const g = mk()
+  g.replies.push(reply({ content: 'only b' }))
+  const rb = parse(await runAgent({ prompt: 'p', model: 'model-b' }, S, g.deps))
+  expect(rb.endpoint).toBe('second')
+  expect(g.requests.map(q => host(q.url))).toEqual(['b.example.invalid'])
+})
+
+test('AC4: api_key_file sends trimmed Bearer token for its source only, redacts it, and updates redaction on key change', async () => {
+  const keyFile = '/home/u/keys/second.key'
+  const f = mk()
+  f.files.set(keyFile, '  test-key-f\n')
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'second', base_url: 'https://b.example.invalid/v1', model: 'model-b', api_key_file: keyFile },
+      { name: 'third', base_url: 'https://c.example.invalid/v1', model: 'model-c' },
+    ],
+  }))
+  f.replies.push(status(500), reply({ content: 'leaked test-key-f here' }))
+  const r = await runAgent({ prompt: 'p' }, S, f.deps)
+  expect(f.requests.map(q => q.init.headers.authorization)).toEqual(['Bearer test-key-a', 'Bearer test-key-f'])
+  expect(JSON.stringify(r)).not.toContain('test-key-f')
+  expect(JSON.stringify(r)).toContain('[redacted]')
+  const id = parse(r).mutualist_id
+  expect(f.files.get('/data/conversations/' + id + '.json')!).not.toContain('test-key-f')
+
+  // Missing key file denies before any request and names only the path
+  f.files.delete(keyFile)
+  const missing = await runAgent({ prompt: 'p' }, S, f.deps)
+  expect('deny' in missing).toBe(true)
+  const mErr = JSON.parse((missing as { deny: string }).deny)
+  expect(mErr.kind).toBe('config')
+  expect(mErr.message).toContain(keyFile)
+  expect(f.requests).toHaveLength(2)
+
+  // Key rotation / fingerprint: turn 1 echoes test-key-g (not a key yet), then key file rotates to test-key-g
+  const g = mk()
+  g.files.set(keyFile, 'test-key-f')
+  g.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'second', base_url: 'https://b.example.invalid/v1', model: 'model-b', api_key_file: keyFile },
+    ],
+  }))
+  g.replies.push(reply({ content: 'next secret test-key-g' }))
+  const r1 = parse(await runAgent({ prompt: 'turn 1', endpoint: 'second' }, S, g.deps))
+  const h1 = hist(g, r1.mutualist_id)
+  const fp1 = h1.redacted_fp
+  expect(JSON.stringify(h1)).toContain('test-key-g')
+
+  g.files.set(keyFile, 'test-key-g')
+  g.replies.push(reply({ content: 'turn 2 ok' }))
+  const r2 = parse(await runAgent({ prompt: 'turn 2', mutualist_id: r1.mutualist_id }, S, g.deps))
+  expect(r2.result).toBe('turn 2 ok')
+  expect(g.requests[1]!.init.headers.authorization).toBe('Bearer test-key-g')
+  const req2Body = g.requests[1]!.init.body
+  expect(req2Body).toContain('[redacted]')
+  expect(req2Body).not.toContain('test-key-g')
+  const h2Text = g.files.get('/data/conversations/' + r1.mutualist_id + '.json')!
+  expect(h2Text).toContain('[redacted]')
+  expect(h2Text).not.toContain('test-key-g')
+  expect((JSON.parse(h2Text) as History).redacted_fp).not.toBe(fp1)
 })

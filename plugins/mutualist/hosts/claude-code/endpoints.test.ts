@@ -2,6 +2,7 @@
 import { expect, test } from 'claude-code/testing'
 import { DATA, KEY, run, start, world } from './test-world'
 import { reply, status } from '../../tests/fake-deps'
+import { BASE, MODEL, runDoctorTool } from './test-world'
 
 const FILE = '/home/u/mutualist-endpoints.json'
 const OPTS = { options: { base_url: 'https://a.example.invalid/v1', api_key: KEY, model: 'model-a', endpoints_file: FILE } }
@@ -91,4 +92,117 @@ test('AC19: a padded api_key option is trimmed before the adapter catch redacts 
   await start($)
   const r = await run($, { prompt: 'p' })
   expect(r.deny!.endsWith(': boom [redacted]')).toBe(true)
+})
+
+test('AC5: empty endpoints_file loads shared configDir/endpoints.json via HOME and XDG_CONFIG_HOME', {
+  options: { base_url: 'https://a.example.invalid/v1', api_key: KEY, model: 'model-a' },
+}, async ($, on) => {
+  const sharedHome = '/home/u/.config/mutualist/endpoints.json'
+  const w = world(on, { env: { HOME: '/home/u' } })
+  w.files.set(sharedHome, JSON.stringify(LIST))
+  await start($)
+  expect(w.registered[0]!.description as string).toContain(`from the shared file ${sharedHome}`)
+  w.replies.push(fail(500), reply({ content: 'from shared backup' }))
+  const r = await run($, { prompt: 'p' })
+  expect(JSON.parse(r.result!).endpoint).toBe('backup')
+  expect(w.sent.map(s => s.url)).toEqual([
+    'https://a.example.invalid/v1/chat/completions',
+    'https://b.example.invalid/v1/chat/completions',
+  ])
+  const doc = JSON.parse((await runDoctorTool($)).result!)
+  expect(doc.endpoints_file).toEqual({ path: sharedHome, source: 'shared' })
+})
+
+test('AC5 + AC2: XDG_CONFIG_HOME overrides HOME, adapter catch redacts shared file keys, and endpoint input reaches core', {
+  options: { base_url: 'https://a.example.invalid/v1', api_key: KEY, model: 'model-a' },
+}, async ($, on) => {
+  const sharedXdg = '/xdg/mutualist/endpoints.json'
+  const xdgKeyFile = '/xdg/mutualist/keys/k'
+  const w = world(on, { env: { XDG_CONFIG_HOME: '/xdg', HOME: '/home/u' } })
+  w.files.set(xdgKeyFile, 'xdg-secret-key')
+  w.files.set(sharedXdg, JSON.stringify({
+    endpoints: [
+      { name: 'backup', base_url: 'https://b.example.invalid/v1', model: 'model-b', api_key_file: xdgKeyFile },
+    ],
+  }))
+  await start($)
+  w.replies.push(reply({ content: 'only backup' }))
+  const r = await run($, { prompt: 'p', endpoint: 'backup' })
+  expect(JSON.parse(r.result!).endpoint).toBe('backup')
+  expect(w.sent.map(s => s.url)).toEqual(['https://b.example.invalid/v1/chat/completions'])
+  expect(w.sent[0]!.init.headers.authorization).toBe('Bearer xdg-secret-key')
+  w.sent.length = 0
+  w.replies.push(fail(500), reply({ content: 'must not fail over to default' }))
+  const noFo = await run($, { prompt: 'p', endpoint: 'backup' })
+  expect(noFo.deny).toContain('backup')
+  expect(w.sent.map(s => s.url)).toEqual(['https://b.example.invalid/v1/chat/completions'])
+})
+
+test('AC5 + AC19: adapter error catch redacts keys from shared endpoints.json and api_key_file', {
+  options: { base_url: 'https://a.example.invalid/v1', api_key: KEY, model: 'model-a' },
+}, async ($, on) => {
+  const sharedXdg = '/xdg/mutualist/endpoints.json'
+  const xdgKeyFile = '/xdg/mutualist/keys/k'
+  const w = world(on, { env: { XDG_CONFIG_HOME: '/xdg' }, hookEnvDeny: 'boom xdg-secret-key and ' + KEY })
+  w.files.set(xdgKeyFile, 'xdg-secret-key')
+  w.files.set(sharedXdg, JSON.stringify({
+    endpoints: [
+      { name: 'backup', base_url: 'https://b.example.invalid/v1', model: 'model-b', api_key_file: xdgKeyFile },
+    ],
+  }))
+  await start($)
+  const r = await run($, { prompt: 'p' })
+  expect(r.deny).toContain('[redacted]')
+  expect(r.deny).not.toContain('xdg-secret-key')
+  expect(r.deny).not.toContain(KEY)
+})
+
+test('AC5: relative XDG_CONFIG_HOME falls back to HOME', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL },
+}, async ($, on) => {
+  const homeShared = '/home/u/.config/mutualist/endpoints.json'
+  const w = world(on, { env: { XDG_CONFIG_HOME: 'xdg', HOME: '/home/u' } })
+  w.files.set(homeShared, JSON.stringify(LIST))
+  await start($)
+  const doc = JSON.parse((await runDoctorTool($)).result!)
+  expect(doc.endpoints_file).toEqual({ path: homeShared, source: 'shared' })
+  expect(doc.endpoints.map((e: { name: string }) => e.name)).toEqual(['default', 'backup'])
+})
+
+test('AC5: trailing slash on XDG_CONFIG_HOME produces normalized path without doubled slash', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL },
+}, async ($, on) => {
+  const homeShared = '/home/u/.config/mutualist/endpoints.json'
+  const xdgShared = '/xdg/mutualist/endpoints.json'
+  const w = world(on, { env: { XDG_CONFIG_HOME: '/xdg/', HOME: '/home/u' } })
+  w.files.set(homeShared, JSON.stringify({ endpoints: [{ name: 'home-only', base_url: 'https://h.example.invalid/v1', model: 'mh' }] }))
+  w.files.set(xdgShared, JSON.stringify(LIST))
+  await start($)
+  const doc = JSON.parse((await runDoctorTool($)).result!)
+  expect(doc.endpoints_file).toEqual({ path: xdgShared, source: 'shared' })
+  expect(doc.endpoints.map((e: { name: string }) => e.name)).toEqual(['default', 'backup'])
+})
+
+test('AC5: empty env uses no shared file', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL },
+}, async ($, on) => {
+  const homeShared = '/home/u/.config/mutualist/endpoints.json'
+  const w = world(on, { env: {} })
+  w.files.set(homeShared, JSON.stringify(LIST))
+  await start($)
+  const doc = JSON.parse((await runDoctorTool($)).result!)
+  expect(doc.endpoints_file).toEqual({ source: 'none' })
+  expect(doc.endpoints.map((e: { name: string }) => e.name)).toEqual(['default'])
+})
+
+test('AC5: env.get rejection uses no shared file', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL },
+}, async ($, on) => {
+  const homeShared = '/home/u/.config/mutualist/endpoints.json'
+  const w = world(on, { envDeny: 'env permission denied' })
+  w.files.set(homeShared, JSON.stringify(LIST))
+  await start($)
+  const doc = JSON.parse((await runDoctorTool($)).result!)
+  expect(doc.endpoints_file).toEqual({ source: 'none' })
+  expect(doc.endpoints.map((e: { name: string }) => e.name)).toEqual(['default'])
 })

@@ -1,5 +1,5 @@
 import { AGENT_MODES, ID_PATTERN, MAX_BODY_BYTES, MAX_TOOL_OUTPUT_CHARS, REASONING_LEVELS } from './contract'
-import type { AssistantMessage, ChatRequest, Deps, FileReadEntry, History, Message, Transcript } from './contract'
+import type { AssistantMessage, ChatRequest, Deps, FileReadEntry, FsDirEntry, History, Message, Transcript } from './contract'
 import { isRunnerKind, redact, redactMessage } from './endpoints'
 
 const ROLES = ['system', 'user', 'assistant', 'tool']
@@ -132,7 +132,7 @@ export async function saveHistory(
   const safeMeta = opts?.alreadyRedacted ? redactHistoryMetadata(history, secrets) : history
   const raw = JSON.stringify(safeMeta)
   const text = opts?.alreadyRedacted ? raw : redact(raw, secrets)
-  await deps.writeFile(historyPath(deps.dataDir, id), text)
+  await deps.writeFile(historyPath(deps.dataDir, id), text, { mode: 0o600 })
 }
 
 export async function loadTranscript(deps: Deps, id: string, fallbackMessages: Message[]): Promise<Message[]> {
@@ -158,7 +158,7 @@ export async function saveTranscript(
   const safeMeta = opts?.alreadyRedacted ? redactTranscriptMetadata(transcript, secrets) : transcript
   const raw = JSON.stringify(safeMeta)
   const text = opts?.alreadyRedacted ? raw : redact(raw, secrets)
-  await deps.writeFile(transcriptPath(deps.dataDir, id), text)
+  await deps.writeFile(transcriptPath(deps.dataDir, id), text, { mode: 0o600 })
 }
 
 // Text longer than max is cut to head + marker + tail (first max/2 + marker + last max/2).
@@ -166,13 +166,13 @@ export async function saveTranscript(
 export function truncateToolOutput(
   text: string,
   max: number = MAX_TOOL_OUTPUT_CHARS,
-  spill?: { path: string; lines: number },
+  spill?: { path: string; lines: number; readTool?: 'Read' | 'read_file' },
 ): string {
   if (text.length <= max) return text
   const head = Math.floor(max / 2)
   const tail = max - head
   const spillNote = spill
-    ? `; full output saved to ${spill.path} (${spill.lines} lines); use Read with offset/limit to inspect`
+    ? `; full output saved to ${spill.path} (${spill.lines} lines); use ${spill.readTool ?? 'Read'} with offset/limit to inspect`
     : ''
   const marker = '\n[output truncated: ' + text.length + ' characters, first ' + head + ' and last ' + tail + ' kept' + spillNote + ']\n'
   return text.slice(0, head) + marker + (tail > 0 ? text.slice(text.length - tail) : '')
@@ -246,6 +246,7 @@ export async function applyStep1ContextReduction(
   opts?: { minToolChars?: number },
 ): Promise<{ removedBytes: number; modified: boolean }> {
   const minChars = opts?.minToolChars ?? 500
+  const readTool = deps.execHostTool || deps.callHostTool ? 'Read' : 'read_file'
   let removedBytes = 0
   let modified = false
 
@@ -283,12 +284,12 @@ export async function applyStep1ContextReduction(
       history.next_output_seq = seq
       const path = spilledOutputPath(deps.dataDir, id, seq)
       const lines = clean === '' ? 0 : clean.split('\n').length
-      await deps.writeFile(path, clean)
+      await deps.writeFile(path, clean, { mode: 0o600 })
       ref = { path, lines }
       history.tool_output_refs ??= {}
       history.tool_output_refs[msg.tool_call_id] = ref
     }
-    const marker = `[output saved to ${ref.path} (${ref.lines} lines); use Read with offset/limit if needed]`
+    const marker = `[output saved to ${ref.path} (${ref.lines} lines); use ${readTool} with offset/limit if needed]`
     if (marker.length >= msg.content.length) return
     const updated: Message = { ...msg, content: marker }
     removedBytes += Math.max(0, messageJsonBytes(msg) - messageJsonBytes(updated))
@@ -487,4 +488,45 @@ export async function pruneExpiredData(
   } catch { /* missing dir or unavailable listDir */ }
 
   return { removedFiles, removedDirs }
+}
+
+export async function countPinnedConversations(
+  deps: Pick<Deps, 'dataDir' | 'listDir' | 'readFile' | 'fileExists'>,
+  name: string,
+): Promise<number | undefined> {
+  if (!deps.dataDir || !deps.listDir) return undefined
+  const convDir = deps.dataDir + '/conversations'
+  if (deps.fileExists) {
+    try {
+      if (!(await deps.fileExists(convDir))) return 0
+    } catch {
+      return undefined
+    }
+  }
+  let entries: FsDirEntry[]
+  try {
+    entries = await deps.listDir(convDir)
+  } catch {
+    return undefined
+  }
+  const convFiles = entries.filter(
+    e => e.kind === 'file' && e.name.endsWith('.json') && !e.name.endsWith('.transcript.json'),
+  )
+  if (convFiles.length > 2000) return undefined
+  let count = 0
+  for (const ent of convFiles) {
+    try {
+      const text = await deps.readFile(convDir + '/' + ent.name)
+      const v: unknown = JSON.parse(text)
+      if (
+        typeof v === 'object' &&
+        v !== null &&
+        Object.prototype.hasOwnProperty.call(v, 'endpoint') &&
+        (v as { endpoint?: unknown }).endpoint === name
+      ) {
+        count++
+      }
+    } catch { /* skip unreadable or unparsable file */ }
+  }
+  return count
 }
