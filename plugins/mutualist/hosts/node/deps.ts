@@ -244,7 +244,8 @@ async function runWithSandbox(
     const preErr = await checkExecutableForExecArgv(cmd, opts.cwd, baseEnv.PATH)
     if (preErr) return preErr
   }
-  const tmpDir = await mkdtemp(join(tmpdir(), 'mutualist-sbx-'))
+  const rawTmpDir = await mkdtemp(join(tmpdir(), 'mutualist-sbx-'))
+  const tmpDir = await realpath(rawTmpDir).catch(() => rawTmpDir)
   try {
     const wrapped = buildSandboxCommand(opts.backend, {
       cmd,

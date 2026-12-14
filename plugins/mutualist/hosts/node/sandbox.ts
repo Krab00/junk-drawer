@@ -159,12 +159,40 @@ function assertSafeCommand(cmd: string): void {
   }
 }
 
+function isProtectedSystemPath(p: string): boolean {
+  return (
+    p === '/' ||
+    isWithinRoot(p, '/proc') ||
+    isWithinRoot(p, '/dev') ||
+    isWithinRoot(p, '/sys')
+  )
+}
+
+function isForbiddenBwrapBindTarget(p: string): boolean {
+  return p === '/tmp' || isProtectedSystemPath(p)
+}
+
 export function buildBwrapArgs(spec: SandboxBuildSpec): string[] {
   assertSafeCommand(spec.cmd)
   const inspect = spec.inspectPath ?? defaultInspectPath
   const cwd = assertSafeSandboxPath(spec.cwd, 'cwd')
   const tmpDir = assertSafeSandboxPath(spec.tmpDir, 'tmpDir')
   const writeRoot = spec.writeRoot !== undefined ? assertSafeSandboxPath(spec.writeRoot, 'writeRoot') : undefined
+
+  const cwdInfo = inspect(cwd)
+  const canonicalCwd = cwdInfo?.realPath ? assertSafeSandboxPath(cwdInfo.realPath, 'cwd realPath') : cwd
+
+  const tmpInfo = inspect(tmpDir)
+  const canonicalTmpDir = tmpInfo?.realPath ? assertSafeSandboxPath(tmpInfo.realPath, 'tmpDir realPath') : tmpDir
+
+  let canonicalWriteRoot: string | undefined
+  if (writeRoot !== undefined) {
+    const wrInfo = inspect(writeRoot)
+    canonicalWriteRoot = wrInfo?.realPath ? assertSafeSandboxPath(wrInfo.realPath, 'writeRoot realPath') : writeRoot
+    if (isProtectedSystemPath(canonicalWriteRoot)) {
+      throw new Error(`sandbox: refusing to mount protected system path as writeRoot: ${canonicalWriteRoot}`)
+    }
+  }
 
   const args: string[] = [
     '--unshare-net',
@@ -179,37 +207,22 @@ export function buildBwrapArgs(spec: SandboxBuildSpec): string[] {
     '--tmpfs', '/tmp',
   ]
 
-  // Bind cwd RO AFTER --tmpfs /tmp so repos under /tmp remain accessible,
-  // while never re-binding '/' or '/tmp' (which would override --tmpfs /tmp and expose host /tmp).
-  const cwdInfo = inspect(cwd)
-  const realCwd = cwdInfo?.realPath ? assertSafeSandboxPath(cwdInfo.realPath, 'cwd realPath') : undefined
-  if (cwd !== '/' && cwd !== '/tmp') {
-    args.push('--ro-bind', cwd, cwd)
-  }
-  if (realCwd && realCwd !== cwd && realCwd !== '/' && realCwd !== '/tmp') {
-    args.push('--ro-bind', realCwd, realCwd)
+  // Only emit an extra RO bind for canonicalCwd when it lives strictly inside /tmp
+  // (everything outside /tmp, /proc, /dev is already exposed RO via `--ro-bind / /`).
+  // Canonicalizing prevents symlinked /tmp aliases from bypassing secret masks, and
+  // skipping /proc, /dev, /sys, /, and /tmp preserves --dev /dev, --proc /proc, and --tmpfs /tmp.
+  if (isWithinRoot(canonicalCwd, '/tmp') && canonicalCwd !== '/tmp') {
+    args.push('--ro-bind', canonicalCwd, canonicalCwd)
   }
 
-  // In write mode, bind writeRoot RW AFTER cwd RO bind (never exposing '/' or host '/tmp')
-  if (writeRoot !== undefined) {
-    const wrInfo = inspect(writeRoot)
-    const realWriteRoot = wrInfo?.realPath ? assertSafeSandboxPath(wrInfo.realPath, 'writeRoot realPath') : undefined
-    if (writeRoot !== '/' && writeRoot !== '/tmp') {
-      args.push('--bind', writeRoot, writeRoot)
-    }
-    if (realWriteRoot && realWriteRoot !== writeRoot && realWriteRoot !== '/' && realWriteRoot !== '/tmp') {
-      args.push('--bind', realWriteRoot, realWriteRoot)
-    }
+  // In write mode, bind only canonicalWriteRoot RW AFTER cwd RO bind (never exposing host /tmp or system paths)
+  if (canonicalWriteRoot !== undefined && !isForbiddenBwrapBindTarget(canonicalWriteRoot)) {
+    args.push('--bind', canonicalWriteRoot, canonicalWriteRoot)
   }
 
   // Private RW temp dir AFTER cwd/writeRoot binds so an ancestor cwd never shadows tmpDir RO
-  const tmpInfo = inspect(tmpDir)
-  const realTmpDir = tmpInfo?.realPath ? assertSafeSandboxPath(tmpInfo.realPath, 'tmpDir realPath') : undefined
-  if (tmpDir !== '/' && tmpDir !== '/tmp') {
-    args.push('--bind', tmpDir, tmpDir)
-  }
-  if (realTmpDir && realTmpDir !== tmpDir && realTmpDir !== '/' && realTmpDir !== '/tmp') {
-    args.push('--bind', realTmpDir, realTmpDir)
+  if (!isForbiddenBwrapBindTarget(canonicalTmpDir)) {
+    args.push('--bind', canonicalTmpDir, canonicalTmpDir)
   }
 
   // Collect sensitive paths AFTER cwd/writeRoot binds so secret masks ALWAYS win
@@ -258,7 +271,7 @@ export function buildBwrapArgs(spec: SandboxBuildSpec): string[] {
     args.push('--ro-bind', '/dev/null', file)
   }
 
-  args.push('--chdir', cwd, '--', spec.cmd, ...spec.args)
+  args.push('--chdir', canonicalCwd, '--', spec.cmd, ...spec.args)
   return args
 }
 
@@ -378,6 +391,7 @@ export function isSandboxWrapperExecError(
 function defaultRunProbe(cmd: string, args: readonly string[]): ProbeRunnerResult {
   const res = spawnSync(cmd, [...args], {
     encoding: 'utf8',
+    env: scrubEnv(process.env),
     timeout: PROBE_TIMEOUT_MS,
     stdio: ['ignore', 'pipe', 'pipe'],
   })

@@ -170,6 +170,172 @@ test('AC1: buildBwrapArgs builds offline RO/RW mounts, /tmp-safe cwd order, and 
   }
 })
 
+test('MUT13-F1 & MUT13-F2: bwrap canonicalizes symlinked cwd/writeRoot and never re-binds /proc, /dev, /sys, /, or unmasked /tmp aliases', () => {
+  const idxOfPair = (a: string[], f: string, v: string): number => {
+    for (let i = 0; i < a.length - 1; i++) {
+      if (a[i] === f && a[i + 1] === v) return i
+    }
+    return -1
+  }
+  const idxOfTriple = (a: string[], f: string, v1: string, v2: string): number => {
+    for (let i = 0; i < a.length - 2; i++) {
+      if (a[i] === f && a[i + 1] === v1 && a[i + 2] === v2) return i
+    }
+    return -1
+  }
+
+  const mockInspect = (p: string) => {
+    const table: Record<string, { kind: 'dir' | 'file'; realPath: string }> = {
+      '/tmp/sbx-tmp': { kind: 'dir', realPath: '/tmp/sbx-tmp' },
+      '/tmp/work/h': { kind: 'dir', realPath: '/home/victim' },
+      '/tmp/work/s': { kind: 'dir', realPath: '/home/victim/.ssh' },
+      '/tmp/work/rootlink': { kind: 'dir', realPath: '/' },
+      '/tmp/work/proclink': { kind: 'dir', realPath: '/proc' },
+      '/tmp/work/shmlink': { kind: 'dir', realPath: '/dev/shm' },
+      '/tmp/work/wr-link': { kind: 'dir', realPath: '/home/victim/proj' },
+      '/tmp/work/sub': { kind: 'dir', realPath: '/tmp/work/sub' },
+      '/home/victim': { kind: 'dir', realPath: '/home/victim' },
+      '/home/victim/proj': { kind: 'dir', realPath: '/home/victim/proj' },
+      '/home/victim/proj/endpoints.json': { kind: 'file', realPath: '/home/victim/proj/endpoints.json' },
+      '/home/victim/.ssh': { kind: 'dir', realPath: '/home/victim/.ssh' },
+      '/home/victim/.aws': { kind: 'dir', realPath: '/home/victim/.aws' },
+      '/home/victim/.config/mutualist': { kind: 'dir', realPath: '/home/victim/.config/mutualist' },
+      '/': { kind: 'dir', realPath: '/' },
+      '/proc': { kind: 'dir', realPath: '/proc' },
+      '/proc/self': { kind: 'dir', realPath: '/proc/1234' },
+      '/dev': { kind: 'dir', realPath: '/dev' },
+      '/dev/shm': { kind: 'dir', realPath: '/dev/shm' },
+      '/sys': { kind: 'dir', realPath: '/sys' },
+    }
+    return table[p]
+  }
+
+  // MUT13-F1: symlinked cwd under /tmp pointing to $HOME must NOT create an unmasked alias mount
+  const symHomeArgs = buildBwrapArgs({
+    cmd: 'bash',
+    args: ['-c', 'ls -la'],
+    cwd: '/tmp/work/h',
+    tmpDir: '/tmp/sbx-tmp',
+    writeRoot: '/tmp/work/sub',
+    home: '/home/victim',
+    inspectPath: mockInspect,
+  })
+  assert.equal(idxOfTriple(symHomeArgs, '--ro-bind', '/tmp/work/h', '/tmp/work/h'), -1)
+  assert.equal(idxOfTriple(symHomeArgs, '--ro-bind', '/home/victim', '/home/victim'), -1)
+  assert.ok(idxOfPair(symHomeArgs, '--tmpfs', '/home/victim/.ssh') > 0)
+  assert.ok(idxOfPair(symHomeArgs, '--tmpfs', '/home/victim/.aws') > 0)
+  assert.ok(idxOfPair(symHomeArgs, '--tmpfs', '/home/victim/.config/mutualist') > 0)
+  assert.deepEqual(symHomeArgs.slice(-6), ['--chdir', '/home/victim', '--', 'bash', '-c', 'ls -la'])
+
+  // MUT13-F1: symlinked cwd under /tmp pointing directly to ~/.ssh
+  const symSshArgs = buildBwrapArgs({
+    cmd: 'bash',
+    args: ['-c', 'ls'],
+    cwd: '/tmp/work/s',
+    tmpDir: '/tmp/sbx-tmp',
+    home: '/home/victim',
+    inspectPath: mockInspect,
+  })
+  assert.equal(idxOfTriple(symSshArgs, '--ro-bind', '/tmp/work/s', '/tmp/work/s'), -1)
+  assert.equal(idxOfTriple(symSshArgs, '--ro-bind', '/home/victim/.ssh', '/home/victim/.ssh'), -1)
+  assert.ok(idxOfPair(symSshArgs, '--tmpfs', '/home/victim/.ssh') > 0)
+  assert.deepEqual(symSshArgs.slice(-6), ['--chdir', '/home/victim/.ssh', '--', 'bash', '-c', 'ls'])
+
+  // MUT13-F1: symlinked cwd under /tmp pointing to /
+  const symRootArgs = buildBwrapArgs({
+    cmd: 'bash',
+    args: ['-c', 'pwd'],
+    cwd: '/tmp/work/rootlink',
+    tmpDir: '/tmp/sbx-tmp',
+    home: '/home/victim',
+    inspectPath: mockInspect,
+  })
+  assert.equal(idxOfTriple(symRootArgs, '--ro-bind', '/tmp/work/rootlink', '/tmp/work/rootlink'), -1)
+  assert.deepEqual(symRootArgs.slice(-6), ['--chdir', '/', '--', 'bash', '-c', 'pwd'])
+
+  // MUT13-F1: symlinked writeRoot under /tmp binds ONLY canonical path so secret mask applies
+  const symWrArgs = buildBwrapArgs({
+    cmd: 'bash',
+    args: ['-c', 'true'],
+    cwd: '/tmp/work/wr-link',
+    writeRoot: '/tmp/work/wr-link',
+    tmpDir: '/tmp/sbx-tmp',
+    home: '/home/victim',
+    secretPaths: ['/home/victim/proj/endpoints.json'],
+    inspectPath: mockInspect,
+  })
+  assert.equal(idxOfTriple(symWrArgs, '--bind', '/tmp/work/wr-link', '/tmp/work/wr-link'), -1)
+  assert.equal(idxOfTriple(symWrArgs, '--ro-bind', '/tmp/work/wr-link', '/tmp/work/wr-link'), -1)
+  const wrIdx = idxOfTriple(symWrArgs, '--bind', '/home/victim/proj', '/home/victim/proj')
+  const epIdx = idxOfTriple(symWrArgs, '--ro-bind', '/dev/null', '/home/victim/proj/endpoints.json')
+  assert.ok(wrIdx > 0)
+  assert.ok(epIdx > wrIdx)
+  assert.deepEqual(symWrArgs.slice(-6), ['--chdir', '/home/victim/proj', '--', 'bash', '-c', 'true'])
+
+  // MUT13-F1 / F2: protected system paths (and symlinks to them) are refused as writeRoot
+  for (const badWr of ['/', '/proc', '/proc/self', '/dev', '/dev/shm', '/sys', '/tmp/work/rootlink', '/tmp/work/proclink', '/tmp/work/shmlink']) {
+    assert.throws(
+      () =>
+        buildBwrapArgs({
+          cmd: 'bash',
+          args: ['-c', 'true'],
+          cwd: '/home/victim/proj',
+          writeRoot: badWr,
+          tmpDir: '/tmp/sbx-tmp',
+          inspectPath: mockInspect,
+        }),
+      /protected system path/,
+      `expected writeRoot ${badWr} to be rejected`,
+    )
+  }
+
+  // MUT13-F2: cwd = /, /proc, /proc/self, /dev, /dev/shm, /sys (or symlinks to them) NEVER re-binds over --proc /proc or --dev /dev
+  for (const specialCwd of ['/', '/proc', '/proc/self', '/dev', '/dev/shm', '/sys', '/tmp/work/proclink', '/tmp/work/shmlink']) {
+    const a = buildBwrapArgs({
+      cmd: 'bash',
+      args: ['-c', 'pwd'],
+      cwd: specialCwd,
+      tmpDir: '/tmp/sbx-tmp',
+      home: '/home/victim',
+      inspectPath: mockInspect,
+    })
+    const idxDev = idxOfPair(a, '--dev', '/dev')
+    const idxProc = idxOfPair(a, '--proc', '/proc')
+    const idxTmpfs = idxOfPair(a, '--tmpfs', '/tmp')
+    assert.ok(idxDev > 0 && idxProc > idxDev && idxTmpfs > idxProc)
+    const afterBase = a.slice(idxTmpfs + 2)
+    assert.equal(idxOfTriple(afterBase, '--ro-bind', specialCwd, specialCwd), -1, `must not re-bind ${specialCwd} after base mounts`)
+    assert.equal(idxOfTriple(afterBase, '--ro-bind', '/', '/'), -1)
+    assert.equal(idxOfTriple(a, '--ro-bind', '/proc', '/proc'), -1)
+    assert.equal(idxOfTriple(a, '--ro-bind', '/proc/1234', '/proc/1234'), -1)
+    assert.equal(idxOfTriple(a, '--ro-bind', '/dev', '/dev'), -1)
+    assert.equal(idxOfTriple(a, '--ro-bind', '/dev/shm', '/dev/shm'), -1)
+    assert.equal(idxOfTriple(a, '--ro-bind', '/sys', '/sys'), -1)
+  }
+
+  // Real filesystem symlink under /tmp pointing to real tempHome
+  const th = tempHome()
+  try {
+    mkdirSync(join(th.home, '.ssh'), { recursive: true })
+    const tmpAlias = join(th.root, 'alias-to-home')
+    symlinkSync(th.home, tmpAlias)
+    const tmpDir = join(th.root, 'sbx-tmp')
+    mkdirSync(tmpDir, { recursive: true })
+    const realArgs = buildBwrapArgs({
+      cmd: 'bash',
+      args: ['-c', 'pwd'],
+      cwd: tmpAlias,
+      tmpDir,
+      home: th.home,
+    })
+    assert.equal(idxOfTriple(realArgs, '--ro-bind', tmpAlias, tmpAlias), -1)
+    assert.ok(idxOfPair(realArgs, '--tmpfs', join(th.home, '.ssh')) > 0)
+    assert.equal(realArgs[realArgs.indexOf('--chdir') + 1], th.home)
+  } finally {
+    th.cleanup()
+  }
+})
+
 test('AC1: buildSeatbeltProfile & buildSeatbeltArgs generate valid SBPL with escaping, realpaths, and strict rule ordering', () => {
   const mockInspect = (p: string) => {
     if (p === '/var/folders/tmp-sbx') return { kind: 'dir' as const, realPath: '/private/var/folders/tmp-sbx' }
