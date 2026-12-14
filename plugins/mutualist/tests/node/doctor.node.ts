@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { MUTUALIST_VERSION } from '../../core/version'
+import { probeSandbox } from '../../hosts/node/sandbox'
 import { msgReply, runCli, startStub, STUB_KEY, tempHome } from './helpers'
 
 test('AC7 + D22: mutualist doctor reports policy, endpoints, permission sample, portable tools, probe, and skips creating dataDir', async () => {
@@ -73,6 +74,10 @@ test('AC7 + D22: mutualist doctor reports policy, endpoints, permission sample, 
         write_root: string | null
         allow_shell: boolean
         allow_runners: boolean
+        sandbox_backend: 'bwrap' | 'seatbelt' | 'none'
+        sandbox_available: boolean
+        sandbox_reason: string | null
+        shell_sandboxed: boolean
         runners_sandboxed: boolean
         host: string
         data_dir: string
@@ -106,13 +111,18 @@ test('AC7 + D22: mutualist doctor reports policy, endpoints, permission sample, 
       Bash: { decision: 'deny', reason: 'allow_shell' },
     })
 
+    const liveProbe = probeSandbox()
     assert.deepEqual(report.policy, {
       config_file: cfgPath,
       allow_write: true,
       write_root: projDir,
       allow_shell: false,
       allow_runners: true,
-      runners_sandboxed: false,
+      sandbox_backend: liveProbe.backend,
+      sandbox_available: liveProbe.available,
+      sandbox_reason: liveProbe.reason ?? null,
+      shell_sandboxed: liveProbe.available,
+      runners_sandboxed: liveProbe.available,
       host: 'codex',
       data_dir: expectedDataDir,
     })

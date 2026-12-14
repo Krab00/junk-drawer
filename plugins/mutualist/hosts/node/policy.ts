@@ -6,6 +6,8 @@ export interface Policy {
   writeRoot?: string
   allowShell: boolean
   allowRunners: boolean
+  allowUnsandboxedShell?: boolean
+  allowUnsandboxedRunners?: boolean
   configPath: string
 }
 

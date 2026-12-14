@@ -19,6 +19,7 @@ import { allDataDirs, dataDirFor, detectHost } from './host'
 import type { HostName } from './host'
 import { checkPolicy, checkWriteRootOverlap, permissionSample, policyDenyJson } from './policy'
 import type { Policy } from './policy'
+import { defaultHomeSecretPaths, probeSandbox } from './sandbox'
 
 export interface CliIo {
   env: Record<string, string | undefined>
@@ -39,6 +40,7 @@ export interface PreparedSession {
   host: HostName
   dataDir: string
   configDir?: string
+  home?: string
   dataDirs: string[]
   pluginRoot: string
   settings: Settings
@@ -73,6 +75,7 @@ export async function prepareSession(io: Pick<CliIo, 'env' | 'selfPath'>): Promi
   if ('error' in d) return { error: d.error, exitCode: 2 }
 
   const configDir = readConfigDir(io.env)
+  const home = typeof io.env.HOME === 'string' && io.env.HOME.startsWith('/') ? io.env.HOME : undefined
   const dataDirs = allDataDirs(io.env)
 
   const cfg = await loadNodeConfig(
@@ -102,6 +105,7 @@ export async function prepareSession(io: Pick<CliIo, 'env' | 'selfPath'>): Promi
     host: h.host,
     dataDir: d.dataDir,
     ...(configDir !== undefined ? { configDir } : {}),
+    ...(home !== undefined ? { home } : {}),
     dataDirs,
     pluginRoot: PLUGIN_ROOT,
     settings: cfg.settings,
@@ -183,7 +187,7 @@ export async function runOnce(
     }
   }
 
-  const { dataDir, configDir, dataDirs, settings, policy, pluginCtx } = session
+  const { dataDir, configDir, home, dataDirs, settings, policy, pluginCtx } = session
   const keys = [settings.apiKey.trim()]
   const scrub = (s: string) => redact(s, keys)
 
@@ -310,7 +314,11 @@ export async function runOnce(
         }
       }
 
-      const denySet = new Set<string>([...(configDir ? [configDir] : []), ...dataDirs])
+      const denySet = new Set<string>([
+        ...(configDir ? [configDir] : []),
+        ...dataDirs,
+        ...defaultHomeSecretPaths(home),
+      ])
       if (listed.endpointsFile.path) {
         denySet.add(listed.endpointsFile.path)
         denySet.add(`${listed.endpointsFile.path}.bak`)
@@ -327,8 +335,13 @@ export async function runOnce(
       const deps = makeNodeDeps({
         dataDir,
         ...(configDir !== undefined ? { configDir } : {}),
+        ...(home !== undefined ? { home } : {}),
         readDenyRoots,
         sessionCwd: io.cwd,
+        ...(decision.input.mode !== undefined ? { mode: decision.input.mode } : {}),
+        ...(decision.input.mode === 'write' && decision.input.write_root !== undefined
+          ? { writeRoot: decision.input.write_root }
+          : {}),
         policy,
         newId: () => convId,
         signal: ac.signal,
@@ -370,13 +383,14 @@ export async function doctorOnce(
     }
   }
 
-  const { host, dataDir, configDir, dataDirs, settings, policy, pluginCtx } = session
+  const { host, dataDir, configDir, home, dataDirs, settings, policy, pluginCtx } = session
   const keys = [settings.apiKey.trim()]
   const ac = new AbortController()
-  const readDenyRoots = [...(configDir ? [configDir] : []), ...dataDirs]
+  const readDenyRoots = [...new Set([...(configDir ? [configDir] : []), ...dataDirs, ...defaultHomeSecretPaths(home)])]
   const deps = makeNodeDeps({
     dataDir,
     ...(configDir !== undefined ? { configDir } : {}),
+    ...(home !== undefined ? { home } : {}),
     readDenyRoots,
     sessionCwd: io.cwd,
     policy,
@@ -402,6 +416,7 @@ export async function doctorOnce(
     },
   )
 
+  const probe = probeSandbox()
   const fullReport = {
     ...report,
     policy: {
@@ -410,7 +425,11 @@ export async function doctorOnce(
       write_root: policy.writeRoot ?? null,
       allow_shell: policy.allowShell,
       allow_runners: policy.allowRunners,
-      runners_sandboxed: false,
+      sandbox_backend: probe.backend,
+      sandbox_available: probe.available,
+      sandbox_reason: probe.reason ?? null,
+      shell_sandboxed: probe.available,
+      runners_sandboxed: probe.available,
       host,
       data_dir: dataDir,
     },
@@ -435,11 +454,12 @@ export async function sourceOnce(
     }
   }
 
-  const { dataDir, configDir, dataDirs, settings, policy } = session
+  const { dataDir, configDir, home, dataDirs, settings, policy } = session
   const deps = makeNodeDeps({
     dataDir,
     ...(configDir !== undefined ? { configDir } : {}),
-    readDenyRoots: [...(configDir ? [configDir] : []), ...dataDirs],
+    ...(home !== undefined ? { home } : {}),
+    readDenyRoots: [...new Set([...(configDir ? [configDir] : []), ...dataDirs, ...defaultHomeSecretPaths(home)])],
     sessionCwd: io.cwd,
     policy,
     newId: () => randomUUID(),

@@ -1,12 +1,16 @@
 import { spawn } from 'node:child_process'
+import { constants as fsConstants } from 'node:fs'
 import type { Stats } from 'node:fs'
-import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import type { Deps, ExecResult, FetchInit, FetchStreamResult, FsDirEntry, FsStat, HttpResponse } from '../../core/contract'
+import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import type { AgentMode, Deps, ExecResult, FetchInit, FetchStreamResult, FsDirEntry, FsStat, HttpResponse } from '../../core/contract'
 import { discoverContextTokens } from '../../core/endpoints'
 import { isWithinRoot, realPathOf } from '../../core/tools'
 import { runnerRefusal, shellRefusal } from './policy'
 import type { Policy } from './policy'
+import { buildSandboxCommand, isSandboxWrapperExecError, probeSandbox, scrubEnv } from './sandbox'
+import type { SandboxProbeResult } from './sandbox'
 
 const MAX_EXEC_STREAM_BYTES = 4 * 1024 * 1024 // 4 MiB per stream (core/runners.ts limit)
 
@@ -106,7 +110,13 @@ function collectBounded(
 function spawnBounded(
   cmd: string,
   args: string[],
-  opts: { cwd: string; timeoutMs: number; signal: AbortSignal; rejectOnSpawnError: boolean },
+  opts: {
+    cwd: string
+    timeoutMs: number
+    signal: AbortSignal
+    rejectOnSpawnError: boolean
+    env?: Record<string, string>
+  },
 ): Promise<ExecResult> {
   if (opts.signal.aborted) {
     return opts.rejectOnSpawnError
@@ -116,6 +126,7 @@ function spawnBounded(
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       cwd: opts.cwd,
+      env: opts.env ?? scrubEnv(process.env),
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
     })
@@ -176,14 +187,114 @@ function spawnBounded(
   })
 }
 
+async function checkExecutableForExecArgv(
+  cmd: string,
+  cwd: string,
+  pathEnv: string | undefined,
+): Promise<ExecResult | undefined> {
+  if (!cmd || cmd.includes('\0')) {
+    return { exitCode: -1, stdout: '', stderr: `spawn ${cmd} ENOENT`, spawnError: true }
+  }
+  const inspectCandidate = async (candidate: string): Promise<'ok' | 'ENOENT' | 'EACCES' | 'EISDIR' | 'ENOTDIR'> => {
+    try {
+      const st = await stat(candidate)
+      if (st.isDirectory()) return 'EISDIR'
+      await access(candidate, fsConstants.X_OK)
+      return 'ok'
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code === 'EACCES') return 'EACCES'
+      if (code === 'ENOTDIR') return 'ENOTDIR'
+      return 'ENOENT'
+    }
+  }
+  if (cmd.includes('/')) {
+    const status = await inspectCandidate(resolve(cwd, cmd))
+    if (status === 'ok') return undefined
+    return { exitCode: -1, stdout: '', stderr: `spawn ${cmd} ${status}`, spawnError: true }
+  }
+  const dirs = (pathEnv !== undefined ? pathEnv : '/usr/bin:/bin').split(':')
+  let sawAccessErr = false
+  for (const dir of dirs) {
+    const candidate = resolve(dir || cwd, cmd)
+    const status = await inspectCandidate(candidate)
+    if (status === 'ok') return undefined
+    if (status === 'EACCES') sawAccessErr = true
+  }
+  const code = sawAccessErr ? 'EACCES' : 'ENOENT'
+  return { exitCode: -1, stdout: '', stderr: `spawn ${cmd} ${code}`, spawnError: true }
+}
+
+async function runWithSandbox(
+  cmd: string,
+  args: readonly string[],
+  opts: {
+    cwd: string
+    timeoutMs: number
+    signal: AbortSignal
+    rejectOnSpawnError: boolean
+    backend: 'bwrap' | 'seatbelt'
+    writeRoot?: string
+    home?: string
+    secretPaths: readonly string[]
+  },
+): Promise<ExecResult> {
+  const baseEnv = scrubEnv(process.env)
+  if (!opts.rejectOnSpawnError) {
+    const preErr = await checkExecutableForExecArgv(cmd, opts.cwd, baseEnv.PATH)
+    if (preErr) return preErr
+  }
+  const rawTmpDir = await mkdtemp(join(tmpdir(), 'mutualist-sbx-'))
+  const tmpDir = await realpath(rawTmpDir).catch(() => rawTmpDir)
+  try {
+    const wrapped = buildSandboxCommand(opts.backend, {
+      cmd,
+      args,
+      cwd: opts.cwd,
+      tmpDir,
+      ...(opts.writeRoot !== undefined ? { writeRoot: opts.writeRoot } : {}),
+      ...(opts.home !== undefined ? { home: opts.home } : {}),
+      secretPaths: opts.secretPaths,
+    })
+    const env: Record<string, string> = {
+      ...baseEnv,
+      TMPDIR: tmpDir,
+      TMP: tmpDir,
+      TEMP: tmpDir,
+    }
+    const res = await spawnBounded(wrapped.cmd, wrapped.args, {
+      cwd: opts.cwd,
+      timeoutMs: opts.timeoutMs,
+      signal: opts.signal,
+      rejectOnSpawnError: opts.rejectOnSpawnError,
+      env,
+    })
+    if (!opts.rejectOnSpawnError && !res.spawnError && isSandboxWrapperExecError(opts.backend, res)) {
+      return {
+        exitCode: -1,
+        stdout: '',
+        stderr: res.stderr,
+        spawnError: true,
+      }
+    }
+    return res
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
 export function makeNodeDeps(opts: {
   dataDir: string
   configDir?: string
+  home?: string
   readDenyRoots: string[]
   sessionCwd: string
+  writeRoot?: string
+  mode?: AgentMode
   policy: Policy
   newId: () => string
   signal: AbortSignal
+  sandboxProbe?: () => SandboxProbeResult
 }): Deps {
   const headersToObject = (h: Headers): Record<string, string> => {
     const headers: Record<string, string> = {}
@@ -255,6 +366,10 @@ export function makeNodeDeps(opts: {
   }
 
   const refusal = shellRefusal(opts.policy)
+  const getProbe = opts.sandboxProbe ?? (() => probeSandbox())
+  const effectiveWriteRoot = opts.writeRoot ?? (opts.mode === 'write' ? opts.policy.writeRoot : undefined)
+  const sandboxHome =
+    opts.home ?? (typeof process.env.HOME === 'string' && process.env.HOME.startsWith('/') ? process.env.HOME : undefined)
 
   return {
     fetch: nodeFetch,
@@ -293,24 +408,75 @@ export function makeNodeDeps(opts: {
     listDir: listDirNode,
     removeFile: removeFileNode,
     renameFile: (from, to) => rename(from, to),
-    exec: (cmd, execOpts) =>
-      spawnBounded('bash', ['-c', cmd], {
+    async exec(cmd, execOpts) {
+      const probe = getProbe()
+      if (probe.available && probe.backend !== 'none') {
+        return await runWithSandbox('bash', ['-c', cmd], {
+          cwd: execOpts.cwd,
+          timeoutMs: execOpts.timeoutMs,
+          signal: opts.signal,
+          rejectOnSpawnError: true,
+          backend: probe.backend,
+          ...(effectiveWriteRoot !== undefined ? { writeRoot: effectiveWriteRoot } : {}),
+          ...(sandboxHome !== undefined ? { home: sandboxHome } : {}),
+          secretPaths: opts.readDenyRoots,
+        })
+      }
+      if (opts.policy.allowUnsandboxedShell !== true) {
+        const reason = probe.reason ?? 'OS sandbox is unavailable'
+        const hint = probe.backend === 'seatbelt' ? 'enable sandbox-exec' : 'install/enable bwrap'
+        throw new Error(
+          `sandbox_unavailable: ${reason} (${hint} or set "allow_unsandboxed_shell": true in ${opts.policy.configPath})`,
+        )
+      }
+      const res = await spawnBounded('bash', ['-c', cmd], {
         cwd: execOpts.cwd,
         timeoutMs: execOpts.timeoutMs,
         signal: opts.signal,
         rejectOnSpawnError: true,
-      }),
+        env: scrubEnv(process.env),
+      })
+      return { ...res, ranUnsandboxed: true }
+    },
     ...(refusal !== undefined ? { shellRefusal: refusal } : {}),
-    execArgv: (argv, execOpts) => {
+    async execArgv(argv, execOpts) {
       if (argv.length === 0) {
-        return Promise.resolve({ exitCode: -1, stdout: '', stderr: 'empty argv', spawnError: true })
+        return { exitCode: -1, stdout: '', stderr: 'empty argv', spawnError: true }
       }
-      return spawnBounded(argv[0]!, argv.slice(1), {
+      const probe = getProbe()
+      if (probe.available && probe.backend !== 'none') {
+        const runnerWriteRoot = execOpts.mode === 'write' ? (opts.writeRoot ?? opts.policy.writeRoot) : undefined
+        return await runWithSandbox(argv[0]!, argv.slice(1), {
+          cwd: execOpts.cwd,
+          timeoutMs: execOpts.timeoutMs,
+          signal: opts.signal,
+          rejectOnSpawnError: false,
+          backend: probe.backend,
+          ...(runnerWriteRoot !== undefined ? { writeRoot: runnerWriteRoot } : {}),
+          ...(sandboxHome !== undefined ? { home: sandboxHome } : {}),
+          secretPaths: opts.readDenyRoots,
+        })
+      }
+      const allowUnsandboxed = opts.policy.allowUnsandboxedRunners === true || execOpts.allowUnsandboxed === true
+      if (!allowUnsandboxed) {
+        const reason = probe.reason ?? 'OS sandbox is unavailable'
+        const hint = probe.backend === 'seatbelt' ? 'enable sandbox-exec' : 'install/enable bwrap'
+        return {
+          exitCode: -1,
+          stdout: '',
+          stderr: `sandbox_unavailable: ${reason} (${hint} or set "allow_unsandboxed_runners": true in ${opts.policy.configPath})`,
+          spawnError: true,
+          sandboxUnavailable: true,
+        }
+      }
+      const res = await spawnBounded(argv[0]!, argv.slice(1), {
         cwd: execOpts.cwd,
         timeoutMs: execOpts.timeoutMs,
         signal: opts.signal,
         rejectOnSpawnError: false,
+        env: scrubEnv(process.env),
       })
+      return { ...res, ranUnsandboxed: true }
     },
     readDenyRoots: opts.readDenyRoots,
     checkRunnerPermission: async runner => runnerRefusal(opts.policy, runner),
