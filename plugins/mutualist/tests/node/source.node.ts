@@ -103,12 +103,22 @@ test('AC5: argv key arguments and invalid key inputs are refused without modifyi
     assert.ok(rRunner.stderr.includes('api_key_file is only for runner builtin'))
     assert.equal(existsSync(join(cfgDir, 'keys', 'oc.key')), false)
 
-    // Empty or multi-line key content -> exit 1, no key file created
-    for (const badKey of ['', '   \n', 'line1\nline2', 'has space']) {
+    // Empty, oversized (> 4096), non-ASCII, or multi-line key content -> exit 1, no key file created; exact 4096 succeeds
+    for (const badKey of ['', '   \n', 'line1\nline2', 'has space', 'a'.repeat(4097), 'secret-\u00e9']) {
       const rBad = await runCli(['source', 'key', 'lab'], { home: th.home, stdin: badKey })
       assert.equal(rBad.exitCode, 1)
       assert.equal(existsSync(join(cfgDir, 'keys', 'lab.key')), false)
     }
+    const rMax = await runCli(['source', 'key', 'lab'], { home: th.home, stdin: 'k'.repeat(4096) })
+    assert.equal(rMax.exitCode, 0, rMax.stderr)
+    assert.equal(readFileSync(join(cfgDir, 'keys', 'lab.key'), 'utf8'), 'k'.repeat(4096) + '\n')
+
+    // M21: Configure endpoint ("default" in config.json) is refused by source key default
+    writeFileSync(join(cfgDir, 'config.json'), JSON.stringify({ base_url: 'http://localhost:1/v1', model: 'm-cfg' }))
+    const rDefault = await runCli(['source', 'key', 'default'], { home: th.home, stdin: STUB_KEY })
+    assert.equal(rDefault.exitCode, 1)
+    assert.ok(rDefault.stderr.includes('mutualist: default is the config.json endpoint; change it in config.json'), rDefault.stderr)
+    assert.equal(existsSync(join(cfgDir, 'keys', 'default.key')), false)
   } finally {
     th.cleanup()
   }
@@ -219,6 +229,21 @@ test('D31 + TTY + D16: refuses pre-existing unused key file, handles TTY prompt 
     const rem = await runCli(['source', 'remove', 'lab'], { home: th.home })
     assert.equal(rem.exitCode, 0, rem.stdout + rem.stderr)
     assert.ok(rem.stdout.includes('Warning: 2 saved conversation(s) are pinned to lab;'), rem.stdout)
+
+    // M20: non-ENOENT error checking a Node data dir returns undefined -> T9 unknown pinned count warning
+    const thT9 = tempHome()
+    try {
+      await runCli(['source', 'add', 'labt9', '--base-url', 'http://localhost:4/v1', '--model', 'm4'], { home: thT9.home })
+      const cxParent = join(thT9.home, '.codex')
+      mkdirSync(cxParent, { recursive: true })
+      // Regular file at .codex/junk-drawer causes stat(.codex/junk-drawer/mutualist) to fail with ENOTDIR (!== ENOENT)
+      writeFileSync(join(cxParent, 'junk-drawer'), 'blocker')
+      const remT9 = await runCli(['source', 'remove', 'labt9'], { home: thT9.home })
+      assert.equal(remT9.exitCode, 0, remT9.stdout + remT9.stderr)
+      assert.ok(remT9.stdout.includes('Warning: saved conversations could not be counted;'), remT9.stdout)
+    } finally {
+      thT9.cleanup()
+    }
 
     // Bad source subcommand exits 2 (usage: true); empty source list exits 0
     const badSrc = await runCli(['source', 'nope'], { home: th.home })

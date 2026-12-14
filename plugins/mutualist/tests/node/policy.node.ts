@@ -112,20 +112,38 @@ test('D24: write_root overlapping configDir, dataDirs, endpoints_file, api_key_f
     const linkToCfg = join(th.root, 'link-to-cfg')
     symlinkSync(cfgDir, linkToCfg)
 
-    const cases: Array<{ name: string; writeRoot: string; extraEnv?: Record<string, string> }> = [
+    mkdirSync(join(cfgDir, 'keys'), { recursive: true })
+    const linkInsideCfgKeys = join(th.root, 'sym-to-keys')
+    symlinkSync(join(cfgDir, 'keys'), linkInsideCfgKeys)
+    const linkXdg = join(th.root, 'xdg-link')
+    const projForContainment = join(th.root, 'proj-contain')
+    mkdirSync(join(projForContainment, 'hidden-cfg', 'mutualist'), { recursive: true })
+    symlinkSync(join(projForContainment, 'hidden-cfg'), linkXdg)
+
+    const cases: Array<{ name: string; writeRoot: string; extraEnv?: Record<string, string>; seedAt?: string }> = [
       { name: 'contains configDir (HOME)', writeRoot: th.home },
       { name: 'inside data folder', writeRoot: join(th.home, '.codex', 'junk-drawer', 'mutualist', 'sub') },
       { name: 'contains MUTUALIST_ENDPOINTS_FILE', writeRoot: th.root, extraEnv: { MUTUALIST_ENDPOINTS_FILE: customEp } },
       { name: 'contains api_key_file', writeRoot: join(th.root, 'ext-keys'), extraEnv: { MUTUALIST_ENDPOINTS_FILE: customEp } },
       { name: 'contains PLUGIN_ROOT', writeRoot: join(PLUGIN_ROOT, '..') },
       { name: 'symlink pointing to configDir', writeRoot: linkToCfg },
+      // M03: realRoot strictly inside realP while lexical paths are disjoint
+      { name: 'symlink write_root resolves strictly inside configDir', writeRoot: linkInsideCfgKeys },
+      // M17: realP strictly inside realRoot via symlinked XDG_CONFIG_HOME while lexical paths are disjoint
+      {
+        name: 'write_root strictly contains symlinked XDG configDir',
+        writeRoot: projForContainment,
+        extraEnv: { XDG_CONFIG_HOME: linkXdg },
+        seedAt: join(projForContainment, 'hidden-cfg', 'mutualist'),
+      },
     ]
 
     for (const c of cases) {
-      writeFileSync(join(cfgDir, 'config.json'), JSON.stringify({ allow_write: true, write_root: c.writeRoot }))
-      if (!existsSync(join(cfgDir, 'endpoints.json'))) {
+      const targetCfgDir = c.seedAt ?? cfgDir
+      writeFileSync(join(targetCfgDir, 'config.json'), JSON.stringify({ allow_write: true, write_root: c.writeRoot }))
+      if (!existsSync(join(targetCfgDir, 'endpoints.json'))) {
         writeFileSync(
-          join(cfgDir, 'endpoints.json'),
+          join(targetCfgDir, 'endpoints.json'),
           JSON.stringify({ endpoints: [{ name: 'lab', base_url: stub.baseUrl, model: 'm', api_key: STUB_KEY }] }),
         )
       }
@@ -526,5 +544,44 @@ test('loadNodeConfig validates JSON, keys, types, runner, write_root, redacts ap
     assert.ok(docJson.config_error.includes('is not valid JSON'))
   } finally {
     th2.cleanup()
+  }
+})
+
+test('Node Deps statFileNode dangling symlink fallback (M18) and fileExistsNode vs endpointsFileExists (M19)', async () => {
+  const th = tempHome()
+  try {
+    const dir = join(th.root, 'deps-fs')
+    mkdirSync(dir, { recursive: true })
+    const dangling = join(dir, 'dangling-link')
+    symlinkSync(join(dir, 'missing-target'), dangling)
+
+    const regFile = join(dir, 'regular.txt')
+    writeFileSync(regFile, 'hello')
+
+    const deps = makeNodeDeps({
+      dataDir: join(th.home, '.local', 'share', 'mutualist'),
+      readDenyRoots: [],
+      sessionCwd: dir,
+      policy: { allowWrite: false, allowShell: false, allowRunners: false, configPath: join(th.home, '.config', 'mutualist', 'config.json') },
+      newId: () => 'deps-fs-id',
+      signal: new AbortController().signal,
+    })
+
+    // M18: statFile on dangling symlink resolves with lstat metadata (isLink: true) and no realPath
+    const st = await deps.statFile!(dangling, { resolve: true })
+    assert.equal(st.isLink, true)
+    assert.equal('realPath' in st, false)
+    assert.equal(typeof st.mtimeMs, 'number')
+
+    // M19: ENOENT returns false; non-ENOENT (ENOTDIR via regularFile/child) rejects on fileExists and returns false on endpointsFileExists
+    assert.equal(await deps.fileExists!(join(dir, 'nope')), false)
+    assert.equal(await deps.fileExists!(regFile), true)
+    await assert.rejects(
+      () => deps.fileExists!(join(regFile, 'child')),
+      (err: NodeJS.ErrnoException) => err.code === 'ENOTDIR',
+    )
+    assert.equal(await deps.endpointsFileExists!(join(regFile, 'child')), false)
+  } finally {
+    th.cleanup()
   }
 })
