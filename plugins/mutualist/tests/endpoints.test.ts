@@ -829,4 +829,15 @@ test('AC7: buildToolDescription shows try order, models, [default], shared-file 
     { endpointsFile: { path: sharedP, source: 'shared' } },
   )
   expect(denyDesc.startsWith(`Configured endpoints: none ready (from the shared file ${sharedP}: bad file).`)).toBe(true)
+
+  // Very long shared path (> maxEp) still keeps safePrefix intact without cutting inside the shared file path
+  const longSharedP = '/' + 'a'.repeat(2750) + '/endpoints.json'
+  const longPrefixDesc = buildToolDescription(
+    NONE,
+    { endpoints: [{ name: 'b', baseUrl: 'https://b.example.invalid/v1', apiKey: '', model: 'm' }] },
+    true,
+    { endpointsFile: { path: longSharedP, source: 'shared' } },
+  )
+  expect(longPrefixDesc.length).toBeLessThanOrEqual(4096)
+  expect(longPrefixDesc.startsWith(`Configured endpoints (try order; from the shared file ${longSharedP}): ...`)).toBe(true)
 })
