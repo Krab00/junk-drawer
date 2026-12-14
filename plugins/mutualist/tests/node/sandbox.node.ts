@@ -1,0 +1,731 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import test from 'node:test'
+import { loadNodeConfig } from '../../hosts/node/config'
+import { makeNodeDeps } from '../../hosts/node/deps'
+import {
+  assertSafeSandboxPath,
+  buildBwrapArgs,
+  buildSeatbeltArgs,
+  buildSeatbeltProfile,
+  DEFAULT_SECRET_RELATIVE_PATHS,
+  defaultHomeSecretPaths,
+  escapeSbplString,
+  probeSandbox,
+  resetSandboxProbeCache,
+  scrubEnv,
+  setSandboxProbeOverride,
+} from '../../hosts/node/sandbox'
+import { doctorOnce, prepareSession, runOnce } from '../../hosts/node/session'
+import { BIN_PATH, filesHoldingSecret, msgReply, runCli, startStub, STUB_KEY, tempHome, toolCallReply } from './helpers'
+
+test('AC1: buildBwrapArgs builds offline RO/RW mounts, /tmp-safe cwd order, and masks existing + symlinked secrets last', () => {
+  const th = tempHome()
+  try {
+    const cwd = join(th.root, 'proj')
+    const tmpDir = join(th.root, 'sbx-tmp')
+    const writeRoot = join(th.root, 'proj', 'sub')
+    const realSshTarget = join(th.root, 'real-ssh-store')
+    const realKeyTarget = join(th.root, 'real-api-key.txt')
+    mkdirSync(writeRoot, { recursive: true })
+    mkdirSync(tmpDir, { recursive: true })
+    mkdirSync(realSshTarget, { recursive: true })
+    mkdirSync(join(th.home, '.aws'), { recursive: true })
+    mkdirSync(join(th.home, '.config', 'mutualist'), { recursive: true })
+    mkdirSync(join(th.home, '.claude'), { recursive: true })
+    // Symlinked ~/.ssh -> realSshTarget; missing ~/.kube should be skipped gracefully
+    symlinkSync(realSshTarget, join(th.home, '.ssh'))
+    writeFileSync(join(th.home, '.config', 'mutualist', 'endpoints.json'), '{}')
+    // Secret file inside writeRoot + symlinked secret file inside writeRoot
+    const epInsideWrite = join(writeRoot, 'endpoints.json')
+    writeFileSync(epInsideWrite, '{"endpoints":[]}')
+    writeFileSync(realKeyTarget, 'dummy-key-value\n')
+    const symKeyInsideWrite = join(writeRoot, 'linked.key')
+    symlinkSync(realKeyTarget, symKeyInsideWrite)
+
+    const roArgs = buildBwrapArgs({
+      cmd: 'bash',
+      args: ['-c', 'echo ok'],
+      cwd,
+      tmpDir,
+      home: th.home,
+      secretPaths: [
+        join(th.home, '.config', 'mutualist'),
+        join(th.home, '.config', 'mutualist', 'endpoints.json'),
+        epInsideWrite,
+        symKeyInsideWrite,
+        join(th.home, '.kube'), // non-existent
+      ],
+    })
+
+    // Isolation flags
+    for (const flag of ['--unshare-net', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--die-with-parent', '--new-session']) {
+      assert.ok(roArgs.includes(flag), `missing ${flag}`)
+    }
+
+    const idxOfPair = (a: string[], f: string, v: string): number => {
+      for (let i = 0; i < a.length - 1; i++) {
+        if (a[i] === f && a[i + 1] === v) return i
+      }
+      return -1
+    }
+    const idxOfTriple = (a: string[], f: string, v1: string, v2: string): number => {
+      for (let i = 0; i < a.length - 2; i++) {
+        if (a[i] === f && a[i + 1] === v1 && a[i + 2] === v2) return i
+      }
+      return -1
+    }
+
+    const idxRoot = idxOfTriple(roArgs, '--ro-bind', '/', '/')
+    const idxTmpfsTmp = idxOfPair(roArgs, '--tmpfs', '/tmp')
+    const idxBindTmp = idxOfTriple(roArgs, '--bind', tmpDir, tmpDir)
+    const idxCwdRo = idxOfTriple(roArgs, '--ro-bind', cwd, cwd)
+    const idxAwsMask = idxOfPair(roArgs, '--tmpfs', join(th.home, '.aws'))
+    const idxSshMask = idxOfPair(roArgs, '--tmpfs', join(th.home, '.ssh'))
+    const idxRealSshMask = idxOfPair(roArgs, '--tmpfs', realSshTarget)
+    const idxCfgMask = idxOfPair(roArgs, '--tmpfs', join(th.home, '.config', 'mutualist'))
+    const idxEpMask = idxOfTriple(roArgs, '--ro-bind', '/dev/null', epInsideWrite)
+    const idxSymKeyMask = idxOfTriple(roArgs, '--ro-bind', '/dev/null', symKeyInsideWrite)
+    const idxRealKeyMask = idxOfTriple(roArgs, '--ro-bind', '/dev/null', realKeyTarget)
+
+    assert.ok(idxRoot >= 0)
+    assert.ok(idxTmpfsTmp > idxRoot)
+    assert.ok(idxBindTmp > idxTmpfsTmp)
+    // cwd under /tmp MUST be mounted AFTER --tmpfs /tmp
+    assert.ok(idxCwdRo > idxTmpfsTmp)
+    // RO mode has NO RW bind for writeRoot
+    assert.equal(idxOfTriple(roArgs, '--bind', writeRoot, writeRoot), -1)
+    // Secret masks come AFTER cwd bind
+    assert.ok(idxAwsMask > idxCwdRo)
+    assert.ok(idxSshMask > idxCwdRo)
+    assert.ok(idxRealSshMask > idxCwdRo)
+    assert.ok(idxCfgMask > idxCwdRo)
+    assert.ok(idxEpMask > idxCwdRo)
+    assert.ok(idxSymKeyMask > idxCwdRo)
+    assert.ok(idxRealKeyMask > idxCwdRo)
+    // Non-existent ~/.kube skipped gracefully
+    assert.equal(idxOfPair(roArgs, '--tmpfs', join(th.home, '.kube')), -1)
+    // Descendant file inside already-masked ~/.config/mutualist does not emit redundant mask
+    assert.equal(idxOfTriple(roArgs, '--ro-bind', '/dev/null', join(th.home, '.config', 'mutualist', 'endpoints.json')), -1)
+    // Tail: --chdir <cwd> -- bash -c "echo ok"
+    assert.deepEqual(roArgs.slice(-6), ['--chdir', cwd, '--', 'bash', '-c', 'echo ok'])
+
+    // Write mode: writeRoot RW bind comes AFTER cwd RO bind and BEFORE secret masks
+    const rwArgs = buildBwrapArgs({
+      cmd: 'bash',
+      args: ['-c', 'true'],
+      cwd,
+      tmpDir,
+      writeRoot,
+      home: th.home,
+      secretPaths: [epInsideWrite],
+    })
+    const rwIdxCwd = idxOfTriple(rwArgs, '--ro-bind', cwd, cwd)
+    const rwIdxWrite = idxOfTriple(rwArgs, '--bind', writeRoot, writeRoot)
+    const rwIdxEpMask = idxOfTriple(rwArgs, '--ro-bind', '/dev/null', epInsideWrite)
+    assert.ok(rwIdxWrite > rwIdxCwd)
+    assert.ok(rwIdxEpMask > rwIdxWrite, 'secret mask must come AFTER writeRoot RW bind')
+
+    // Rejects unsafe paths
+    assert.throws(() => assertSafeSandboxPath('relative/path'), /absolute/)
+    assert.throws(() => assertSafeSandboxPath('/bad/\0path'), /control/)
+    assert.throws(() => assertSafeSandboxPath('/bad/\npath'), /control/)
+  } finally {
+    th.cleanup()
+  }
+})
+
+test('AC1: buildSeatbeltProfile & buildSeatbeltArgs generate valid SBPL with escaping, realpaths, and strict rule ordering', () => {
+  const mockInspect = (p: string) => {
+    if (p === '/var/folders/tmp-sbx') return { kind: 'dir' as const, realPath: '/private/var/folders/tmp-sbx' }
+    if (p === '/Users/alice/work') return { kind: 'dir' as const, realPath: '/Users/alice/work' }
+    if (p === '/Users/alice/.ssh') return { kind: 'dir' as const, realPath: '/Volumes/vault/ssh' }
+    if (p === '/Users/alice/work/endpoints.json') return { kind: 'file' as const, realPath: '/Users/alice/work/endpoints.json' }
+    if (p === '/Users/alice/work/sym.key') return { kind: 'file' as const, realPath: '/Users/alice/real.key' }
+    return undefined
+  }
+
+  // Read-only mode
+  const roProfile = buildSeatbeltProfile({
+    cwd: '/Users/alice/work',
+    tmpDir: '/var/folders/tmp-sbx',
+    home: '/Users/alice',
+    secretPaths: ['/Users/alice/work/endpoints.json', '/Users/alice/work/sym.key'],
+    inspectPath: mockInspect,
+  })
+  assert.ok(roProfile.startsWith('(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n'))
+  assert.ok(roProfile.includes('(literal "/dev/null")'))
+  assert.ok(roProfile.includes('(literal "/dev/zero")'))
+  assert.ok(roProfile.includes('(literal "/dev/tty")'))
+  assert.ok(roProfile.includes('(subpath "/var/folders/tmp-sbx")'))
+  assert.ok(roProfile.includes('(subpath "/private/var/folders/tmp-sbx")'))
+  assert.ok(!roProfile.includes('(subpath "/Users/alice/work")'), 'RO mode must not allow writes to cwd/writeRoot')
+  for (const rel of DEFAULT_SECRET_RELATIVE_PATHS) {
+    assert.ok(roProfile.includes(`(subpath "/Users/alice/${rel}")`), `missing deny for ${rel}`)
+  }
+  assert.ok(roProfile.includes('(subpath "/Volumes/vault/ssh")'), 'missing realpath deny for symlinked ~/.ssh')
+  assert.ok(roProfile.includes('(literal "/Users/alice/work/endpoints.json")'))
+  assert.ok(roProfile.includes('(literal "/Users/alice/work/sym.key")'))
+  assert.ok(roProfile.includes('(literal "/Users/alice/real.key")'))
+  // Deny block must appear AFTER allow file-write* so deny wins in SBPL
+  assert.ok(roProfile.indexOf('(deny file-read* file-write*') > roProfile.indexOf('(allow file-write*'))
+
+  // Write mode + path escaping of quotes and backslashes
+  const trickyWrite = '/Users/alice/proj "quoted" \\dir'
+  const rwArgs = buildSeatbeltArgs({
+    cmd: 'bash',
+    args: ['-c', 'echo hi'],
+    cwd: '/Users/alice/work',
+    tmpDir: '/var/folders/tmp-sbx',
+    writeRoot: trickyWrite,
+    home: '/Users/alice',
+    secretFiles: ['/Users/alice/secret "a"\\b.key'],
+    inspectPath: mockInspect,
+  })
+  assert.equal(rwArgs[0], '-p')
+  assert.equal(rwArgs[2], '--')
+  assert.deepEqual(rwArgs.slice(3), ['bash', '-c', 'echo hi'])
+  const rwProfile = rwArgs[1]!
+  assert.ok(rwProfile.includes('(subpath "/Users/alice/proj \\"quoted\\" \\\\dir")'))
+  assert.ok(rwProfile.includes('(literal "/Users/alice/secret \\"a\\"\\\\b.key")'))
+
+  // Escaping & control char rejection
+  assert.equal(escapeSbplString('a\\b"c'), 'a\\\\b\\"c')
+  assert.throws(() => escapeSbplString('bad\nline'), /control/)
+  assert.throws(
+    () =>
+      buildSeatbeltProfile({
+        cwd: '/Users/alice/work',
+        tmpDir: '/tmp/ok\n(allow network*)',
+      }),
+    /control/,
+  )
+})
+
+test('AC2: scrubEnv allows only safe vars and strips host secrets in unit and spawned child process', async () => {
+  const scrubbed = scrubEnv(
+    {
+      PATH: '/usr/bin:/bin',
+      HOME: '/home/u',
+      USER: 'u',
+      LOGNAME: 'u',
+      SHELL: '/bin/bash',
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'C.UTF-8',
+      LC_CTYPE: 'en_US.UTF-8',
+      TMPDIR: '/tmp',
+      TMP: '/tmp',
+      TEMP: '/tmp',
+      NO_COLOR: '1',
+      FORCE_COLOR: '0',
+      CI: 'true',
+      NODE_ENV: 'test',
+      TZ: 'UTC',
+      GH_TOKEN: 'dummy-gh-secret-value',
+      GITHUB_TOKEN: 'dummy-github-secret-value',
+      OPENAI_API_KEY: 'dummy-openai-secret-value',
+      ANTHROPIC_API_KEY: 'dummy-anthropic-secret-value',
+      LINEAR_API_KEY: 'dummy-linear-secret-value',
+      HF_TOKEN: 'dummy-hf-secret-value',
+      OP_SERVICE_ACCOUNT_TOKEN: 'dummy-op-secret-value',
+      ANTIGRAVITY_AGENT: '1',
+      ANTIGRAVITY_CONVERSATION_ID: 'conv-123',
+      AWS_SECRET_ACCESS_KEY: 'dummy-aws-secret-value',
+      CUSTOM_EXTRA: 'extra-ok',
+    },
+    ['CUSTOM_EXTRA'],
+  )
+
+  for (const keep of [
+    'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'LANG', 'LC_ALL', 'LC_CTYPE',
+    'TMPDIR', 'TMP', 'TEMP', 'NO_COLOR', 'FORCE_COLOR', 'CI', 'NODE_ENV', 'TZ', 'CUSTOM_EXTRA',
+  ]) {
+    assert.ok(keep in scrubbed, `expected ${keep} to be preserved`)
+  }
+  for (const strip of [
+    'GH_TOKEN', 'GITHUB_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'LINEAR_API_KEY',
+    'HF_TOKEN', 'OP_SERVICE_ACCOUNT_TOKEN', 'ANTIGRAVITY_AGENT', 'ANTIGRAVITY_CONVERSATION_ID',
+    'AWS_SECRET_ACCESS_KEY',
+  ]) {
+    assert.equal(strip in scrubbed, false, `expected ${strip} to be stripped`)
+  }
+
+  // Real spawned child via CLI shell tool confirms host secrets are never inherited
+  const stub = await startStub()
+  const th = tempHome()
+  try {
+    const cfgDir = join(th.home, '.config', 'mutualist')
+    const projDir = join(th.root, 'proj')
+    mkdirSync(cfgDir, { recursive: true })
+    mkdirSync(projDir, { recursive: true })
+    writeFileSync(
+      join(cfgDir, 'endpoints.json'),
+      JSON.stringify({ endpoints: [{ name: 'lab', base_url: stub.baseUrl, model: 'm', api_key: STUB_KEY }] }),
+    )
+    writeFileSync(
+      join(cfgDir, 'config.json'),
+      JSON.stringify({ allow_write: true, write_root: projDir, allow_shell: true, allow_unsandboxed_shell: true }),
+    )
+    stub.replies.push(
+      toolCallReply([['shell', { command: 'env' }]]),
+      msgReply({ content: 'env checked' }),
+    )
+    const res = await runCli(['run'], {
+      home: th.home,
+      cwd: projDir,
+      env: {
+        LC_ALL: 'C.UTF-8',
+        TZ: 'UTC',
+        GH_TOKEN: 'dummy-gh-secret-value',
+        GITHUB_TOKEN: 'dummy-github-secret-value',
+        OPENAI_API_KEY: 'dummy-openai-secret-value',
+        ANTHROPIC_API_KEY: 'dummy-anthropic-secret-value',
+        LINEAR_API_KEY: 'dummy-linear-secret-value',
+        HF_TOKEN: 'dummy-hf-secret-value',
+        OP_SERVICE_ACCOUNT_TOKEN: 'dummy-op-secret-value',
+        ANTIGRAVITY_SECRET_TOKEN: 'dummy-agy-secret-value',
+      },
+      stdin: JSON.stringify({ prompt: 'dump env', mode: 'write' }),
+    })
+    assert.equal(res.exitCode, 0, res.stderr + res.stdout)
+    const toolOut = JSON.stringify(stub.chatRequests[1]!.bodyJson)
+    assert.ok(toolOut.includes('LC_ALL=C.UTF-8'))
+    assert.ok(toolOut.includes('TZ=UTC'))
+    for (const leaked of [
+      'GH_TOKEN', 'GITHUB_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'LINEAR_API_KEY',
+      'HF_TOKEN', 'OP_SERVICE_ACCOUNT_TOKEN', 'ANTIGRAVITY_SECRET_TOKEN',
+      'dummy-gh-secret-value', 'dummy-openai-secret-value', 'dummy-agy-secret-value',
+    ]) {
+      assert.equal(toolOut.includes(leaked), false, `child env leaked ${leaked}`)
+    }
+  } finally {
+    th.cleanup()
+    await stub.close()
+  }
+})
+
+test('AC3: probeSandbox classifies Linux/macOS/unsupported failures and caches with override/reset hooks', () => {
+  const linuxOk = probeSandbox({
+    platform: 'linux',
+    runProbe: (cmd, args) => {
+      assert.equal(cmd, 'bwrap')
+      assert.deepEqual(args, ['--unshare-net', '--ro-bind', '/', '/', '--', 'true'])
+      return { status: 0, stdout: '', stderr: '' }
+    },
+  })
+  assert.deepEqual(linuxOk, { backend: 'bwrap', available: true })
+
+  const linuxEnoent = probeSandbox({
+    platform: 'linux',
+    runProbe: () => {
+      const err = new Error('spawn bwrap ENOENT') as NodeJS.ErrnoException
+      err.code = 'ENOENT'
+      return { status: null, stdout: '', stderr: '', error: err }
+    },
+  })
+  assert.equal(linuxEnoent.backend, 'bwrap')
+  assert.equal(linuxEnoent.available, false)
+  assert.ok(linuxEnoent.reason?.includes('apt install bubblewrap'))
+
+  const linuxAppArmor = probeSandbox({
+    platform: 'linux',
+    runProbe: () => ({
+      status: 1,
+      stdout: '',
+      stderr: 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n',
+    }),
+  })
+  assert.equal(linuxAppArmor.backend, 'bwrap')
+  assert.equal(linuxAppArmor.available, false)
+  assert.ok(linuxAppArmor.reason?.includes('/etc/apparmor.d/bwrap'))
+  assert.ok(linuxAppArmor.reason?.includes('kernel.apparmor_restrict_unprivileged_userns=1'))
+
+  const darwinOk = probeSandbox({
+    platform: 'darwin',
+    runProbe: (cmd, args) => {
+      assert.equal(cmd, 'sandbox-exec')
+      assert.deepEqual(args, ['-p', '(version 1)(allow default)', '/usr/bin/true'])
+      return { status: 0, stdout: '', stderr: '' }
+    },
+  })
+  assert.deepEqual(darwinOk, { backend: 'seatbelt', available: true })
+
+  const winRes = probeSandbox({ platform: 'win32' })
+  assert.equal(winRes.backend, 'none')
+  assert.equal(winRes.available, false)
+  assert.ok(winRes.reason?.includes('unsupported platform'))
+
+  try {
+    setSandboxProbeOverride({ backend: 'bwrap', available: true })
+    assert.deepEqual(probeSandbox(), { backend: 'bwrap', available: true })
+    setSandboxProbeOverride({ backend: 'bwrap', available: false, reason: 'forced off' })
+    assert.deepEqual(probeSandbox(), { backend: 'bwrap', available: false, reason: 'forced off' })
+  } finally {
+    resetSandboxProbeCache()
+  }
+})
+
+test('AC3: fail-closed refusal when OS sandbox unavailable, explicit local opt-out, and rejection from shared endpoints.json', async () => {
+  const realId = async (p: string) => p
+  const paths = { configDir: '/cfg/mutualist', dataDirs: ['/data/mutualist'], pluginRoot: '/plugin' }
+
+  // config.ts accepts boolean allow_unsandboxed_shell and rejects non-boolean
+  const badType = await loadNodeConfig({}, paths, {
+    readFile: async () => JSON.stringify({ allow_unsandboxed_shell: 'yes' }),
+    realPath: realId,
+  })
+  assert.equal('error' in badType, true)
+  if ('error' in badType) {
+    assert.ok(badType.error.includes('allow_unsandboxed_shell must be a boolean'))
+  }
+  const goodCfg = await loadNodeConfig({}, paths, {
+    readFile: async () => JSON.stringify({ allow_shell: true, allow_unsandboxed_shell: true, allow_unsandboxed_runners: true }),
+    realPath: realId,
+  })
+  assert.equal('policy' in goodCfg, true)
+  if ('policy' in goodCfg) {
+    assert.equal(goodCfg.policy.allowUnsandboxedShell, true)
+    assert.equal(goodCfg.policy.allowUnsandboxedRunners, true)
+  }
+
+  const th = tempHome()
+  const stub = await startStub()
+  try {
+    const cfgDir = join(th.home, '.config', 'mutualist')
+    const projDir = join(th.root, 'proj')
+    mkdirSync(cfgDir, { recursive: true })
+    mkdirSync(projDir, { recursive: true })
+    const cfgPath = join(cfgDir, 'config.json')
+    const marker = join(projDir, 'should-not-exist.flag')
+    const verifyMarker = join(projDir, 'verify-should-not-exist.flag')
+
+    const unavailableProbe = () => ({
+      backend: 'bwrap' as const,
+      available: false,
+      reason: 'bwrap blocked by AppArmor test reason',
+    })
+
+    // 1. Direct deps.exec fails closed when sandbox unavailable and allowUnsandboxedShell is false/unset
+    const depsBlocked = makeNodeDeps({
+      dataDir: join(th.home, '.local', 'share', 'mutualist'),
+      configDir: cfgDir,
+      home: th.home,
+      readDenyRoots: [],
+      sessionCwd: projDir,
+      mode: 'write',
+      writeRoot: projDir,
+      policy: { allowWrite: true, writeRoot: projDir, allowShell: true, allowRunners: true, configPath: cfgPath },
+      newId: () => 'sbx-block-1',
+      signal: new AbortController().signal,
+      sandboxProbe: unavailableProbe,
+    })
+    await assert.rejects(
+      () => depsBlocked.exec(`touch ${marker}`, { cwd: projDir, timeoutMs: 3000 }),
+      (err: Error) =>
+        err.message.includes('sandbox_unavailable') &&
+        err.message.includes('bwrap blocked by AppArmor test reason') &&
+        err.message.includes('allow_unsandboxed_shell'),
+    )
+    assert.equal(existsSync(marker), false)
+
+    // 2. Direct deps.execArgv fails closed when sandbox unavailable and allowUnsandboxedRunners is false/unset
+    const runnerBlocked = await depsBlocked.execArgv!(['/bin/sh', '-c', `touch ${marker}`], {
+      cwd: projDir,
+      timeoutMs: 3000,
+    })
+    assert.equal(runnerBlocked.exitCode, -1)
+    assert.equal(runnerBlocked.spawnError, true)
+    assert.equal(runnerBlocked.sandboxUnavailable, true)
+    assert.ok(runnerBlocked.stderr.includes('sandbox_unavailable'))
+    assert.ok(runnerBlocked.stderr.includes('allow_unsandboxed_runners'))
+    assert.equal(existsSync(marker), false)
+
+    // 3. Explicit local opt-in allows exec & execArgv with ranUnsandboxed: true
+    const depsOptIn = makeNodeDeps({
+      dataDir: join(th.home, '.local', 'share', 'mutualist'),
+      configDir: cfgDir,
+      home: th.home,
+      readDenyRoots: [],
+      sessionCwd: projDir,
+      mode: 'write',
+      writeRoot: projDir,
+      policy: {
+        allowWrite: true,
+        writeRoot: projDir,
+        allowShell: true,
+        allowRunners: true,
+        allowUnsandboxedShell: true,
+        allowUnsandboxedRunners: true,
+        configPath: cfgPath,
+      },
+      newId: () => 'sbx-optin-1',
+      signal: new AbortController().signal,
+      sandboxProbe: unavailableProbe,
+    })
+    const shellOk = await depsOptIn.exec('echo unsandboxed-ok', { cwd: projDir, timeoutMs: 3000 })
+    assert.equal(shellOk.exitCode, 0)
+    assert.equal(shellOk.stdout.trim(), 'unsandboxed-ok')
+    assert.equal(shellOk.ranUnsandboxed, true)
+
+    const runnerOk = await depsOptIn.execArgv!(['/bin/echo', 'runner-ok'], { cwd: projDir, timeoutMs: 3000 })
+    assert.equal(runnerOk.exitCode, 0)
+    assert.equal(runnerOk.stdout.trim(), 'runner-ok')
+    assert.equal(runnerOk.ranUnsandboxed, true)
+
+    // 4. E2E runOnce with probe forced unavailable: shared endpoints.json with allow_unsandboxed_shell: true CANNOT opt out!
+    writeFileSync(
+      join(cfgDir, 'endpoints.json'),
+      JSON.stringify({
+        endpoints: [
+          { name: 'lab', base_url: stub.baseUrl, model: 'm', api_key: STUB_KEY, allow_unsandboxed_shell: true },
+        ],
+      }),
+    )
+    writeFileSync(cfgPath, JSON.stringify({ allow_write: true, write_root: projDir, allow_shell: true }))
+
+    setSandboxProbeOverride(unavailableProbe())
+    try {
+      const session = await prepareSession({ env: { HOME: th.home }, selfPath: BIN_PATH })
+      if ('error' in session || 'configError' in session) throw new Error('unexpected session error')
+
+      stub.replies.push(
+        toolCallReply([['shell', { command: `touch ${marker}` }]]),
+        msgReply({ content: 'shell blocked' }),
+      )
+      const runRes = await runOnce(
+        { prompt: 'try shell and verify', mode: 'write', verify: `touch ${verifyMarker}` },
+        session,
+        { cwd: projDir },
+      )
+      assert.equal(runRes.exitCode, 0, runRes.stdout)
+      assert.equal(existsSync(marker), false, 'shell command must not run when sandbox unavailable')
+      assert.equal(existsSync(verifyMarker), false, 'verify command must not run when sandbox unavailable')
+
+      const req2Text = JSON.stringify(stub.chatRequests[1]!.bodyJson)
+      assert.ok(req2Text.includes('sandbox_unavailable'), req2Text)
+      const parsedOut = JSON.parse(runRes.stdout) as { verify?: { exit_code: number | null; error?: string } }
+      assert.equal(parsedOut.verify?.exit_code, null)
+      assert.ok(parsedOut.verify?.error?.includes('sandbox_unavailable'))
+    } finally {
+      resetSandboxProbeCache()
+    }
+  } finally {
+    th.cleanup()
+    await stub.close()
+  }
+})
+
+test('AC4: expanded readDenyRoots blocks portable read_file, grep, and glob on $HOME credential dirs in read_only mode', async () => {
+  const stub = await startStub()
+  const th = tempHome()
+  try {
+    const cfgDir = join(th.home, '.config', 'mutualist')
+    mkdirSync(cfgDir, { recursive: true })
+    writeFileSync(
+      join(cfgDir, 'endpoints.json'),
+      JSON.stringify({ endpoints: [{ name: 'lab', base_url: stub.baseUrl, model: 'm', api_key: STUB_KEY }] }),
+    )
+
+    const credTargets: Array<{ rel: string; secret: string }> = [
+      { rel: '.ssh/id_rsa', secret: 'mut13-secret-ssh-private-key' },
+      { rel: '.aws/credentials', secret: 'mut13-secret-aws-credentials' },
+      { rel: '.gnupg/secring.gpg', secret: 'mut13-secret-gnupg-ring' },
+      { rel: '.kube/config', secret: 'mut13-secret-kube-config' },
+      { rel: '.docker/config.json', secret: 'mut13-secret-docker-auth' },
+      { rel: '.config/gh/hosts.yml', secret: 'mut13-secret-gh-hosts' },
+      { rel: '.gemini/antigravity-cli/state.json', secret: 'mut13-secret-agy-state' },
+      { rel: '.claude/credentials.json', secret: 'mut13-secret-claude-cred' },
+    ]
+    for (const c of credTargets) {
+      const full = join(th.home, c.rel)
+      mkdirSync(join(full, '..'), { recursive: true })
+      writeFileSync(full, c.secret + '\n', { mode: 0o600 })
+    }
+
+    // Normal repo file + symlink inside repo pointing to ~/.ssh/id_rsa
+    const repoDir = join(th.home, 'repo')
+    mkdirSync(repoDir, { recursive: true })
+    const readmePath = join(repoDir, 'readme.txt')
+    writeFileSync(readmePath, 'normal-repo-content\n')
+    symlinkSync(join(th.home, '.ssh', 'id_rsa'), join(repoDir, 'ssh-link'))
+
+    assert.equal(defaultHomeSecretPaths(th.home).length, DEFAULT_SECRET_RELATIVE_PATHS.length)
+
+    const calls: [string, unknown][] = [
+      ...credTargets.map((c): [string, unknown] => ['read_file', { path: c.rel }]),
+      ['read_file', { path: 'repo/ssh-link' }],
+      ['read_file', { path: 'repo/readme.txt' }],
+      ['grep', { pattern: 'mut13-secret-', path: '.ssh/id_rsa' }],
+      ['grep', { pattern: 'mut13-secret-' }],
+      ['grep', { pattern: 'normal-repo-content' }],
+      ['glob', { pattern: '**/*' }],
+    ]
+    stub.replies.push(toolCallReply(calls), msgReply({ content: 'checked home' }))
+
+    const res = await runCli(['run'], {
+      home: th.home,
+      cwd: th.home,
+      stdin: JSON.stringify({ prompt: 'inspect home', mode: 'read_only' }),
+    })
+    assert.equal(res.exitCode, 0, res.stderr + res.stdout)
+    assert.equal(stub.chatRequests.length, 2)
+
+    const req2 = stub.chatRequests[1]!.bodyJson as {
+      messages: Array<{ role: string; tool_call_id?: string; content: string }>
+    }
+    const toolMsgs = new Map(req2.messages.filter(m => m.role === 'tool').map(m => [m.tool_call_id!, m.content]))
+
+    // All 8 credential read_file calls + symlink read_file call refused
+    for (let i = 1; i <= credTargets.length + 1; i++) {
+      const msg = toolMsgs.get(`call${i}`)
+      assert.ok(msg?.includes('refusing to read inside a protected folder'), `call${i}: ${msg}`)
+    }
+    // Normal repo file readable
+    const readmeCallId = `call${credTargets.length + 2}`
+    assert.ok(toolMsgs.get(readmeCallId)?.includes('normal-repo-content'))
+
+    // Direct grep on ~/.ssh/id_rsa refused
+    const directGrepId = `call${credTargets.length + 3}`
+    assert.ok(toolMsgs.get(directGrepId)?.includes('refusing to read inside a protected folder'))
+
+    // Directory grep for secret sentinel returns No matches (no match-oracle leakage)
+    const dirSecretGrepId = `call${credTargets.length + 4}`
+    assert.equal(toolMsgs.get(dirSecretGrepId), 'No matches')
+
+    // Directory grep for normal repo file still works
+    const dirSafeGrepId = `call${credTargets.length + 5}`
+    assert.equal(toolMsgs.get(dirSafeGrepId), readmePath)
+
+    // glob excludes all sensitive credential dirs while still returning normal repo file
+    const globOut = toolMsgs.get(`call${credTargets.length + 6}`) ?? ''
+    assert.ok(globOut.includes(readmePath), `glob missing normal repo file: ${globOut}`)
+    for (const rel of DEFAULT_SECRET_RELATIVE_PATHS) {
+      assert.equal(globOut.includes(join(th.home, rel)), false, `glob leaked protected dir ${rel}: ${globOut}`)
+    }
+
+    // Zero secret leakage in requests, stdout, stderr, or dataDir
+    const req2Text = JSON.stringify(req2)
+    const dataDir = join(th.home, '.local', 'share', 'mutualist')
+    for (const c of credTargets) {
+      assert.equal(req2Text.includes(c.secret), false)
+      assert.equal(res.stdout.includes(c.secret), false)
+      assert.equal(res.stderr.includes(c.secret), false)
+      if (existsSync(dataDir)) assert.deepEqual(filesHoldingSecret(dataDir, c.secret), [])
+    }
+  } finally {
+    th.cleanup()
+    await stub.close()
+  }
+})
+
+test('AC5: doctor reports live OS sandbox status for both available and unavailable states', async () => {
+  const th = tempHome()
+  try {
+    const cfgDir = join(th.home, '.config', 'mutualist')
+    mkdirSync(cfgDir, { recursive: true })
+    writeFileSync(join(cfgDir, 'config.json'), JSON.stringify({ allow_shell: true, allow_runners: true }))
+
+    const session = await prepareSession({ env: { HOME: th.home }, selfPath: BIN_PATH })
+    if ('error' in session || 'configError' in session) throw new Error('unexpected session error')
+
+    try {
+      setSandboxProbeOverride({ backend: 'bwrap', available: true })
+      const okRes = await doctorOnce({ probeModel: false }, session, { cwd: th.home })
+      assert.equal(okRes.exitCode, 0)
+      const okRep = JSON.parse(okRes.stdout) as { policy: Record<string, unknown> }
+      assert.equal(okRep.policy.sandbox_backend, 'bwrap')
+      assert.equal(okRep.policy.sandbox_available, true)
+      assert.equal(okRep.policy.sandbox_reason, null)
+      assert.equal(okRep.policy.shell_sandboxed, true)
+      assert.equal(okRep.policy.runners_sandboxed, true)
+
+      setSandboxProbeOverride({
+        backend: 'bwrap',
+        available: false,
+        reason: 'bwrap blocked by kernel/AppArmor; install /etc/apparmor.d/bwrap',
+      })
+      const offRes = await doctorOnce({ probeModel: false }, session, { cwd: th.home })
+      assert.equal(offRes.exitCode, 0)
+      const offRep = JSON.parse(offRes.stdout) as { policy: Record<string, unknown> }
+      assert.equal(offRep.policy.sandbox_backend, 'bwrap')
+      assert.equal(offRep.policy.sandbox_available, false)
+      assert.equal(offRep.policy.sandbox_reason, 'bwrap blocked by kernel/AppArmor; install /etc/apparmor.d/bwrap')
+      assert.equal(offRep.policy.shell_sandboxed, false)
+      assert.equal(offRep.policy.runners_sandboxed, false)
+    } finally {
+      resetSandboxProbeCache()
+    }
+  } finally {
+    th.cleanup()
+  }
+})
+
+test('AC6: live OS sandbox execution test (runs when host supports bwrap/sandbox-exec, skips cleanly otherwise)', async t => {
+  resetSandboxProbeCache()
+  const live = probeSandbox({ force: true })
+  if (!live.available) {
+    assert.ok(typeof live.reason === 'string' && live.reason.length > 0, 'unavailable probe must explain why')
+    t.skip(`host OS sandbox (${live.backend}) unavailable: ${live.reason}`)
+    return
+  }
+
+  const th = tempHome()
+  try {
+    const cwd = join(th.root, 'repo')
+    const writeRoot = join(cwd, 'writable')
+    const roDir = join(cwd, 'readonly')
+    const sshDir = join(th.home, '.ssh')
+    mkdirSync(writeRoot, { recursive: true })
+    mkdirSync(roDir, { recursive: true })
+    mkdirSync(sshDir, { recursive: true })
+    writeFileSync(join(roDir, 'data.txt'), 'readable-data\n')
+    writeFileSync(join(sshDir, 'id_rsa'), 'mut13-live-ssh-secret\n', { mode: 0o600 })
+
+    const deps = makeNodeDeps({
+      dataDir: join(th.home, '.local', 'share', 'mutualist'),
+      home: th.home,
+      readDenyRoots: [sshDir],
+      sessionCwd: cwd,
+      mode: 'write',
+      writeRoot,
+      policy: {
+        allowWrite: true,
+        writeRoot,
+        allowShell: true,
+        allowRunners: false,
+        configPath: join(th.home, '.config', 'mutualist', 'config.json'),
+      },
+      newId: () => 'live-sbx-1',
+      signal: new AbortController().signal,
+    })
+
+    // 1. Can read RO cwd, can write inside writeRoot and $TMPDIR, cannot write to RO dir, cannot read ~/.ssh/id_rsa
+    const cmd = [
+      `cat "${join(roDir, 'data.txt')}"`,
+      `echo written > "${join(writeRoot, 'ok.txt')}"`,
+      'echo tmp-ok > "$TMPDIR/scratch.txt"',
+      'echo "TMPDIR=$TMPDIR"',
+      `if touch "${join(roDir, 'denied.txt')}" 2>/dev/null; then echo RO_BREACH; else echo RO_BLOCKED; fi`,
+      `if cat "${join(sshDir, 'id_rsa')}" 2>/dev/null | grep -q mut13-live-ssh-secret; then echo SSH_BREACH; else echo SSH_HIDDEN; fi`,
+    ].join('; ')
+
+    const res = await deps.exec(cmd, { cwd, timeoutMs: 10_000 })
+    assert.equal(res.exitCode, 0, res.stderr)
+    assert.ok(res.stdout.includes('readable-data'))
+    assert.ok(res.stdout.includes('RO_BLOCKED'))
+    assert.ok(!res.stdout.includes('RO_BREACH'))
+    assert.ok(res.stdout.includes('SSH_HIDDEN'))
+    assert.ok(!res.stdout.includes('SSH_BREACH'))
+    assert.equal(readFileSync(join(writeRoot, 'ok.txt'), 'utf8').trim(), 'written')
+    assert.equal(existsSync(join(roDir, 'denied.txt')), false)
+
+    // 2. Dedicated private temp dir was cleaned up in finally
+    const m = /^TMPDIR=(.+)$/m.exec(res.stdout)
+    assert.ok(m && m[1], 'expected TMPDIR output')
+    assert.equal(existsSync(m[1]!), false, `private sandbox tmpDir ${m[1]} should be cleaned up`)
+  } finally {
+    th.cleanup()
+  }
+})

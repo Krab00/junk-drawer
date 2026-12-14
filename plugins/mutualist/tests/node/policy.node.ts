@@ -311,11 +311,15 @@ test('AC3 + D8 + D26 + listDir 2MiB: e2e policy, containment, symlinks, readDeny
     const contJson = JSON.parse(contRun.stdout) as { mode_changed?: string }
     assert.equal(contJson.mode_changed, 'write->read_only')
 
-    // With allow_shell: true, shell tool is offered and runs
-    writeFileSync(join(cfgDir, 'config.json'), JSON.stringify({ allow_write: true, write_root: projDir, allow_shell: true }))
+    // With allow_shell: true (and allow_unsandboxed_shell when host lacks OS sandbox), shell tool is offered and runs
+    const inRootMarker = join(projDir, 'shell-ran.flag')
+    writeFileSync(
+      join(cfgDir, 'config.json'),
+      JSON.stringify({ allow_write: true, write_root: projDir, allow_shell: true, allow_unsandboxed_shell: true }),
+    )
     stub.chatRequests.length = 0
     stub.replies.push(
-      toolCallReply([['shell', { command: `touch ${shellMarker}` }]]),
+      toolCallReply([['shell', { command: `touch ${inRootMarker}` }]]),
       msgReply({ content: 'shell done' }),
     )
     const shellRun = await runCli(['run'], {
@@ -328,7 +332,7 @@ test('AC3 + D8 + D26 + listDir 2MiB: e2e policy, containment, symlinks, readDeny
       t => t.function.name,
     )
     assert.ok(shellTools.includes('shell'))
-    assert.equal(existsSync(shellMarker), true)
+    assert.equal(existsSync(inRootMarker), true)
 
     // listDir real byte sizes & portable grep skipping > 1 MiB file
     const sizeDir = join(projDir, 'grep-sizes')
@@ -414,7 +418,14 @@ test('AC3: CLI runner is refused unless allow_runners is true without calling ex
       dataDir: join(th.home, '.local', 'share', 'mutualist'),
       readDenyRoots: [],
       sessionCwd: th.home,
-      policy: { allowWrite: false, allowShell: false, allowRunners: true, configPath: cfgPath },
+      policy: {
+        allowWrite: false,
+        allowShell: false,
+        allowRunners: true,
+        allowUnsandboxedShell: true,
+        allowUnsandboxedRunners: true,
+        configPath: cfgPath,
+      },
       newId: () => 'runner-real',
       signal: new AbortController().signal,
     })

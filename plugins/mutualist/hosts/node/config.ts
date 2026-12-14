@@ -24,6 +24,7 @@ export const CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { name: 'send_chat_template_kwargs', type: 'boolean', target: 'settings' },
   { name: 'reasoning_off_mode', type: 'string', target: 'settings' },
   { name: 'allow_unsandboxed_runners', type: 'boolean', target: 'settings' },
+  { name: 'allow_unsandboxed_shell', type: 'boolean', target: 'settings' },
   { name: 'strip_think_tags', type: 'boolean', target: 'settings' },
   { name: 'prefilled_think_tag', type: 'boolean', target: 'settings' },
   { name: 'snapshot_ignore', type: 'string', target: 'settings' },
@@ -133,6 +134,8 @@ export async function loadNodeConfig(
     ...(writeRoot !== undefined ? { writeRoot } : {}),
     allowShell: rawObj.allow_shell === true,
     allowRunners: rawObj.allow_runners === true,
+    ...(rawObj.allow_unsandboxed_shell === true ? { allowUnsandboxedShell: true } : {}),
+    ...(rawObj.allow_unsandboxed_runners === true ? { allowUnsandboxedRunners: true } : {}),
     configPath,
   }
 
