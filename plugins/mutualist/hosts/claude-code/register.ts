@@ -1,4 +1,4 @@
-import type { EngineInterface, Register, ToolCallArgs } from 'claude-code'
+import type { CommandRunResult, EngineInterface, Register, ToolCallArgs } from 'claude-code'
 import { DEFAULT_RETENTION_DAYS, DOCTOR_INPUT_SCHEMA, ID_PATTERN, INPUT_SCHEMA, MAX_ASK_PREVIEW_CHARS } from '../../core/contract'
 import type {
   AgentInput,
@@ -28,10 +28,17 @@ import {
 import type { PluginContext } from '../../core/endpoints'
 import { pruneExpiredData } from '../../core/history'
 import { runAgent } from '../../core/loop'
+import { hasKeyOption, maskKeyOptions, runSourceCommand } from '../../core/source-command'
+import type { SourceCommandEnv } from '../../core/source-command'
 import { pickHostToolArgs, resolvePath } from '../../core/tools'
 
 // Claude Code adapter: registers Agent and deferred Doctor tools and serves calls with the core over $.
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+const T14_ANSWER: CommandRunResult = {
+  text: 'mutualist: /mutualist:source failed',
+  isTextDisplayOnly: true,
+  exitCode: 1,
+}
 
 async function readConfigDir($: EngineInterface): Promise<string | undefined> {
   try {
@@ -291,6 +298,37 @@ function createExecArgv(
   }
 }
 
+function doctorDeps(
+  $: EngineInterface,
+  config: Settings,
+  sandboxState: SandboxState,
+  cwd: string,
+  dataDir: string,
+  knownKeys: readonly string[],
+): Deps {
+  return {
+    fetch: async (url, init) => {
+      const r = await $.http.fetch(url, {
+        method: init.method,
+        headers: init.headers,
+        ...(init.method !== 'GET' && init.body !== undefined ? { body: init.body } : {}),
+        timeoutMs: init.timeoutMs,
+      })
+      return { status: r.status, ok: r.ok, headers: r.headers, text: r.text }
+    },
+    sleep: ms => $.clock.sleep(ms),
+    readFile: p => $.fs.read(p),
+    writeFile: (p, t) => $.fs.write(p, t),
+    endpointsFileExists: p => $.fs.exists(p).catch(() => false),
+    exec: async () => ({ exitCode: 1, stdout: '', stderr: 'disabled' }),
+    execArgv: createExecArgv($, config, sandboxState),
+    checkRunnerPermission: createCheckRunnerPermission($, knownKeys),
+    newId: () => crypto.randomUUID(),
+    dataDir,
+    sessionCwd: cwd,
+  }
+}
+
 export const register: Register = (on, options) => {
   const str = (v: unknown) => (v ? String(v) : '')
   const numOpt = (v: unknown): number | undefined => {
@@ -454,27 +492,7 @@ export const register: Register = (on, options) => {
       sampleVerdict('Edit'),
       sampleVerdict('Bash'),
     ])
-    const deps: Deps = {
-      fetch: async (url, init) => {
-        const r = await $.http.fetch(url, {
-          method: init.method,
-          headers: init.headers,
-          ...(init.method !== 'GET' && init.body !== undefined ? { body: init.body } : {}),
-          timeoutMs: init.timeoutMs,
-        })
-        return { status: r.status, ok: r.ok, headers: r.headers, text: r.text }
-      },
-      sleep: ms => $.clock.sleep(ms),
-      readFile: p => $.fs.read(p),
-      writeFile: (p, t) => $.fs.write(p, t),
-      endpointsFileExists: p => $.fs.exists(p).catch(() => false),
-      exec: async () => ({ exitCode: 1, stdout: '', stderr: 'disabled' }),
-      execArgv: createExecArgv($, config, sandboxState),
-      checkRunnerPermission: createCheckRunnerPermission($, doctorKnownKeys),
-      newId: () => crypto.randomUUID(),
-      dataDir,
-      sessionCwd: cwd,
-    }
+    const deps = doctorDeps($, config, sandboxState, cwd, dataDir, doctorKnownKeys)
     const report = await runDoctor({ probe_model: probeModel, ...(endpointFilter !== undefined ? { endpoint: endpointFilter } : {}) }, config, deps, pluginCtx, {
       version,
       availableTools: [...availHost, 'ask_caller'],
@@ -482,6 +500,66 @@ export const register: Register = (on, options) => {
     })
     return { result: JSON.stringify(report) }
   }).catch(() => ({ deny: 'mutualist: Doctor check failed or ran past its time budget' }))
+
+  on('command.run', ($, e, next) =>
+    next(e.command === 'mutualist:source' && hasKeyOption(e.args)
+      ? { ...e, args: maskKeyOptions(e.args) }
+      : e),
+  ).catch(($, e, next) =>
+    e.command !== 'mutualist:source' || next.called ? next(e) : T14_ANSWER)
+
+  on('command.run', { command: 'mutualist:source' }, async ($, e) => {
+    const configDir = await readConfigDir($)
+    const env = await $.process.hookEnv().catch(() => undefined)
+    const dataDir = env?.CLAUDE_PLUGIN_DATA ?? ''
+    const cwd = (await $.session.cwd().catch(() => undefined)) || '/'
+    const pluginCtx: PluginContext = {
+      pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir),
+      pluginRoot: $.plugin.root,
+      ...(configDir !== undefined ? { configDir } : {}),
+    }
+    const deps: Deps = {
+      dataDir,
+      sessionCwd: cwd,
+      readFile: p => $.fs.read(p),
+      writeFile: (p, t) => $.fs.write(p, t),
+      renameFile: (a, b) => $.fs.rename(a, b),
+      removeFile: p => $.fs.remove(p),
+      fileExists: p => $.fs.exists(p),
+      statFile: (path, o) =>
+        (o?.resolve !== undefined ? $.fs.stat(path, { resolve: o.resolve }) : $.fs.stat(path)),
+      listDir: p => $.fs.list(p),
+      newId: () => crypto.randomUUID(),
+      fetch: () => Promise.reject(new Error('no network in /mutualist:source')),
+      sleep: ms => $.clock.sleep(ms),
+      exec: () => Promise.reject(new Error('no exec in /mutualist:source')),
+    }
+    const commandEnv: SourceCommandEnv = {
+      settings: config,
+      ...(configDir !== undefined ? { configDir } : {}),
+      byPerson: e.origin?.kind === 'composer' || e.origin?.kind === 'bridge',
+      deps,
+      doctor: async input => {
+        const version = await readPluginVersion($)
+        const keys = [config.apiKey]
+        const listed = await listEndpoints($, config, pluginCtx)
+        if ('endpoints' in listed) keys.push(...listed.endpoints.map(x => x.apiKey))
+        const docDeps = doctorDeps($, config, sandboxState, cwd, dataDir, keys)
+        const u: DoctorPermissionVerdict = { decision: 'unavailable', reason: 'not checked by /mutualist:source test' }
+        return runDoctor(input, config, docDeps, pluginCtx, {
+          version,
+          availableTools: [],
+          permissionSample: { Read: u, Edit: u, Bash: u },
+        })
+      },
+    }
+    const res = await runSourceCommand(e.args, commandEnv)
+    return {
+      text: res.text,
+      isTextDisplayOnly: true,
+      ...(res.failed ? { exitCode: 1 } : {}),
+    }
+  }).catch(() => T14_ANSWER)
 
   on('tool.run', { tool: 'mcp__mutualist__Agent' }, async ($, e, next) => {
     const ev = e as unknown as {

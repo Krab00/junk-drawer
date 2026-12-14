@@ -9,6 +9,9 @@ import {
   setDefaultSource,
   setSourcePriority,
 } from '../core/sources'
+import type { FsStat } from '../core/contract'
+import { resolveEndpointsFile } from '../core/endpoints'
+import { readSourceEntries, sourcesTarget } from '../core/sources'
 import { fakeDeps, renamesOf } from './fake-deps'
 import type { Fake } from './fake-deps'
 
@@ -354,4 +357,374 @@ test('AC6: unparsable/wrong-shape files stay byte-identical and write/rename/rea
     error: `${FILE} could not be replaced; the earlier content is unchanged`,
   })
   expect(tmpKeysOf(fRmRen, FILE)).toEqual([`${FILE}.id1.tmp`])
+})
+
+const hasDirOrFile = (f: Fake, p: string): boolean => {
+  if (f.files.has(p)) return true
+  const prefix = p === '/' ? '/' : p + '/'
+  for (const k of f.files.keys()) {
+    if (k.startsWith(prefix)) return true
+  }
+  return false
+}
+
+test('MUT-04: sharedDir rules reject disallowed api_key_file, command, args, allow_unsandboxed_runners on add/edit/list while leaving file unchanged', async () => {
+  const sharedPath = '/c/mutualist/endpoints.json'
+  const initial = JSON.stringify({
+    endpoints: [{ name: 'ok', base_url: 'https://a.example.invalid/v1', model: 'm1' }],
+  }, null, 2) + '\n'
+
+  for (const [entry, expectedSub] of [
+    [{ name: 'bad-key', base_url: 'https://b.example.invalid/v1', model: 'm', api_key_file: '/etc/k' }, 'api_key_file of the shared file must be inside /c/mutualist'],
+    [{ name: 'sib-key', base_url: 'https://b.example.invalid/v1', model: 'm', api_key_file: '/c/mutualist-other/k' }, 'api_key_file of the shared file must be inside /c/mutualist'],
+    [{ name: 'bad-cmd', runner: 'opencode' as const, model: 'm', command: 'x' }, 'the shared file may not set command'],
+    [{ name: 'bad-args', runner: 'pi' as const, model: 'm', args: ['--a'] }, 'the shared file may not set args'],
+    [{ name: 'bad-unsand', runner: 'opencode' as const, model: 'm', allow_unsandboxed_runners: true }, 'the shared file may not set allow_unsandboxed_runners'],
+  ] as const) {
+    const f = makeWorld()
+    f.deps.fileExists = async p => hasDirOrFile(f, p)
+    f.files.set(sharedPath, initial)
+    f.files.set('/etc/k', 'k')
+    f.files.set('/c/mutualist-other/k', 'k')
+    const r = await addSource(sharedPath, f.deps, entry, { sharedDir: '/c/mutualist/' })
+    expect('error' in r && r.error).toContain(expectedSub)
+    expect(f.files.get(sharedPath)).toBe(initial)
+    expect(f.files.has(sharedPath + '.bak')).toBe(false)
+    expect(tmpKeysOf(f, sharedPath)).toEqual([])
+  }
+
+  // Without opts, /etc/k is allowed (MUT-03 behaviour)
+  const fNoOpts = makeWorld()
+  fNoOpts.deps.fileExists = async p => hasDirOrFile(fNoOpts, p)
+  fNoOpts.files.set('/etc/k', 'k')
+  expect(await addSource(sharedPath, fNoOpts.deps, {
+    name: 'ext-key',
+    base_url: 'https://b.example.invalid/v1',
+    model: 'm',
+    api_key_file: '/etc/k',
+  })).toEqual({ ok: true })
+
+  // Inside sharedDir succeeds with opts.sharedDir
+  const fIn = makeWorld()
+  fIn.deps.fileExists = async p => hasDirOrFile(fIn, p)
+  fIn.files.set('/c/mutualist/keys/k1', 'secret-k')
+  expect(await addSource(sharedPath, fIn.deps, {
+    name: 'in-key',
+    base_url: 'https://b.example.invalid/v1',
+    model: 'm',
+    api_key_file: '/c/mutualist/keys/k1',
+  }, { sharedDir: '/c/mutualist' })).toEqual({ ok: true })
+
+  // listSources and readSourceEntries with opts.sharedDir fail on a violating file
+  const fList = makeWorld()
+  fList.files.set(sharedPath, JSON.stringify({
+    endpoints: [{ name: 'bad', base_url: 'https://b.example.invalid/v1', model: 'm', api_key_file: '/etc/k' }],
+  }))
+  const listed = await listSources(sharedPath, fList.deps, { sharedDir: '/c/mutualist' })
+  expect('error' in listed && listed.error).toContain('api_key_file of the shared file must be inside /c/mutualist')
+  const readEntries = await readSourceEntries(sharedPath, fList.deps, { sharedDir: '/c/mutualist' })
+  expect('error' in readEntries && readEntries.error).toContain('api_key_file of the shared file must be inside /c/mutualist')
+})
+
+test('MUT-04 (D9): addSource and editSource with default: true move the default mark and editSource with default: null clears it', async () => {
+  const f = makeWorld()
+  expect(await addSource(FILE, f.deps, {
+    name: 'a',
+    base_url: 'https://a.example.invalid/v1',
+    model: 'ma',
+    default: true,
+  })).toEqual({ ok: true })
+
+  expect(await addSource(FILE, f.deps, {
+    name: 'b',
+    base_url: 'https://b.example.invalid/v1',
+    model: 'mb',
+    default: true,
+  })).toEqual({ ok: true })
+  const afterAddB = JSON.parse(f.files.get(FILE)!) as { endpoints: { name: string; default?: boolean }[] }
+  expect(afterAddB.endpoints.map(e => [e.name, e.default])).toEqual([['a', undefined], ['b', true]])
+
+  // default: false does not clear b's mark
+  expect(await addSource(FILE, f.deps, {
+    name: 'c',
+    base_url: 'https://c.example.invalid/v1',
+    model: 'mc',
+    default: false,
+  })).toEqual({ ok: true })
+  const afterAddC = JSON.parse(f.files.get(FILE)!) as { endpoints: { name: string; default?: boolean }[] }
+  expect(afterAddC.endpoints.map(e => [e.name, e.default])).toEqual([['a', undefined], ['b', true], ['c', false]])
+
+  // editSource(a, { default: true }) moves the mark back to a
+  expect(await editSource(FILE, f.deps, 'a', { default: true })).toEqual({ ok: true })
+  const afterEditA = JSON.parse(f.files.get(FILE)!) as { endpoints: { name: string; default?: boolean }[] }
+  expect(afterEditA.endpoints.map(e => [e.name, e.default])).toEqual([['a', true], ['b', undefined], ['c', undefined]])
+
+  // editSource(a, { default: null }) clears the mark
+  expect(await editSource(FILE, f.deps, 'a', { default: null })).toEqual({ ok: true })
+  const afterClear = JSON.parse(f.files.get(FILE)!) as { endpoints: { name: string; default?: boolean }[] }
+  expect(afterClear.endpoints.some(e => e.default === true)).toBe(false)
+})
+
+test('MUT-04 (D10): concurrent write change check detects content change, re-read rejection, create race, and link replacement with T13', async () => {
+  const initial = JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'm1' }] }, null, 2) + '\n'
+  const other = JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'changed-elsewhere' }] }, null, 2) + '\n'
+  const expectedT13 = `${FILE} was changed by another writer while this change was prepared; not changed. Run the command again.`
+
+  // 1. Existing file changed between initial read and pre-rename re-read
+  const f1 = makeWorld()
+  f1.files.set(FILE, initial)
+  let reads1 = 0
+  const origRead1 = f1.deps.readFile
+  f1.deps.readFile = async p => {
+    if (p === FILE) {
+      reads1++
+      if (reads1 >= 2) {
+        f1.files.set(FILE, other)
+        return other
+      }
+    }
+    return origRead1(p)
+  }
+  expect(await editSource(FILE, f1.deps, 'a', { model: 'm2' })).toEqual({ error: expectedT13 })
+  expect(f1.files.get(FILE)).toBe(other)
+  expect(f1.files.get(FILE + '.bak')).toBe(initial)
+  expect(tmpKeysOf(f1, FILE)).toEqual([])
+  expect(renamesOf(f1)).toEqual([])
+
+  // 2. Create race: missing file exists (or fileExists rejects) at pre-rename check
+  for (const secondCheck of [true, new Error('EACCES')] as const) {
+    const f2 = makeWorld()
+    let existsCalls = 0
+    f2.deps.fileExists = async p => {
+      if (p === FILE) {
+        existsCalls++
+        if (existsCalls === 1) return false
+        if (secondCheck instanceof Error) throw secondCheck
+        return secondCheck
+      }
+      return f2.files.has(p)
+    }
+    expect(await addSource(FILE, f2.deps, { name: 'a', base_url: 'https://a.example.invalid/v1', model: 'm1' }))
+      .toEqual({ error: expectedT13 })
+    expect(tmpKeysOf(f2, FILE)).toEqual([])
+    expect(renamesOf(f2)).toEqual([])
+  }
+
+  // 3. Re-read of existing file rejects at step 8
+  const f3 = makeWorld()
+  f3.files.set(FILE, initial)
+  let reads3 = 0
+  f3.deps.readFile = async p => {
+    if (p === FILE) {
+      reads3++
+      if (reads3 === 1) return initial
+      throw new Error('ENOENT')
+    }
+    throw new Error('ENOENT')
+  }
+  expect(await editSource(FILE, f3.deps, 'a', { model: 'm2' })).toEqual({ error: expectedT13 })
+  expect(tmpKeysOf(f3, FILE)).toEqual([])
+  expect(renamesOf(f3)).toEqual([])
+
+  // 4. Link replaced by regular file between step 2 and step 8
+  const f4 = makeWorld()
+  f4.files.set('/dot/endpoints.json', initial)
+  let statCalls4 = 0
+  f4.deps.statFile = async () => {
+    statCalls4++
+    if (statCalls4 === 1) return { kind: 'file', size: 1, mtimeMs: 0, isLink: true, realPath: '/dot/endpoints.json' }
+    return { kind: 'file', size: 1, mtimeMs: 0, isLink: false }
+  }
+  expect(await setSourcePriority(FILE, f4.deps, 'a', 2)).toEqual({ error: expectedT13 })
+  expect(renamesOf(f4)).toEqual([])
+  expect(tmpKeysOf(f4, '/dot/endpoints.json')).toEqual([])
+
+  // 5. Link retargeted between step 2 and step 8
+  const f5 = makeWorld()
+  f5.files.set('/dot/endpoints.json', initial)
+  let statCalls5 = 0
+  f5.deps.statFile = async () => {
+    statCalls5++
+    if (statCalls5 === 1) return { kind: 'file', size: 1, mtimeMs: 0, isLink: true, realPath: '/dot/endpoints.json' }
+    return { kind: 'file', size: 1, mtimeMs: 0, isLink: true, realPath: '/dot/other.json' }
+  }
+  expect(await setSourcePriority(FILE, f5.deps, 'a', 2)).toEqual({ error: expectedT13 })
+  expect(renamesOf(f5)).toEqual([])
+
+  // 6. Stat resolves at step 8 where it rejected at step 2
+  const f6 = makeWorld()
+  let statCalls6 = 0
+  f6.deps.statFile = async () => {
+    statCalls6++
+    if (statCalls6 === 1) throw new Error('ENOENT')
+    return { kind: 'other', size: 0, mtimeMs: 0, isLink: true }
+  }
+  expect(await addSource(FILE, f6.deps, { name: 'a', base_url: 'https://a.example.invalid/v1', model: 'm1' }))
+    .toEqual({ error: expectedT13 })
+  expect(renamesOf(f6)).toEqual([])
+})
+
+test('MUT-04 (D11): symlinked endpoints file writes through realPath and keeps .bak beside the link; unresolvable link returns T12', async () => {
+  const linkPath = '/c/mutualist/endpoints.json'
+  const realPath = '/dot/endpoints.json'
+  const initial = JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'm1' }] }, null, 2) + '\n'
+
+  const f = makeWorld()
+  f.files.set(realPath, initial)
+  const statCalls: { path: string; opts?: { resolve?: boolean } }[] = []
+  f.deps.statFile = async (path, opts): Promise<FsStat> => {
+    statCalls.push({ path, opts })
+    return { kind: 'file', size: 1, mtimeMs: 0, isLink: true, realPath }
+  }
+
+  expect(await setSourcePriority(linkPath, f.deps, 'a', 3)).toEqual({ ok: true })
+  expect(statCalls.every(c => c.path === linkPath && c.opts?.resolve === true)).toBe(true)
+  expect(JSON.parse(f.files.get(realPath)!).endpoints[0].priority).toBe(3)
+  expect(f.files.get(linkPath + '.bak')).toBe(initial)
+  expect(f.files.has(realPath + '.bak')).toBe(false)
+  expect(f.files.has(linkPath)).toBe(false)
+  expect(renamesOf(f)).toEqual([{ from: `${realPath}.id1.tmp`, to: realPath }])
+  expect(tmpKeysOf(f, realPath)).toEqual([])
+
+  // Unresolvable link (isLink: true, no realPath) -> T12, no writes
+  const fBad = makeWorld()
+  fBad.deps.statFile = async () => ({ kind: 'other', size: 0, mtimeMs: 0, isLink: true })
+  expect(await setSourcePriority(linkPath, fBad.deps, 'a', 3)).toEqual({
+    error: `${linkPath} is a symbolic link whose target cannot be resolved, or the host refused to check it; not changed`,
+  })
+  expect(fBad.files.size).toBe(0)
+
+  // Step 6 write failure on a link names <realPath>.<id>.tmp, while step 2/3/9 failures name <path>
+  const fStep6 = makeWorld()
+  fStep6.files.set(realPath, initial)
+  fStep6.deps.statFile = async () => ({ kind: 'file', size: 1, mtimeMs: 0, isLink: true, realPath })
+  fStep6.deps.writeFile = async () => { throw new Error('ENOSPC') }
+  expect(await setSourcePriority(linkPath, fStep6.deps, 'a', 4)).toEqual({
+    error: `${realPath}.id1.tmp could not be written; not changed`,
+  })
+
+  // statFile rejecting when fileExists is true, rejects, or absent -> <path> cannot be read
+  const fStatErr = makeWorld()
+  fStatErr.deps.statFile = async () => { throw new Error('EACCES') }
+  fStatErr.deps.fileExists = async () => true
+  expect(await addSource(linkPath, fStatErr.deps, { name: 'a', base_url: 'https://a.example.invalid/v1', model: 'm1' }))
+    .toEqual({ error: `${linkPath} cannot be read` })
+  fStatErr.deps.fileExists = async () => { throw new Error('EIO') }
+  expect(await addSource(linkPath, fStatErr.deps, { name: 'a', base_url: 'https://a.example.invalid/v1', model: 'm1' }))
+    .toEqual({ error: `${linkPath} cannot be read` })
+  delete fStatErr.deps.fileExists
+  expect(await addSource(linkPath, fStatErr.deps, { name: 'a', base_url: 'https://a.example.invalid/v1', model: 'm1' }))
+    .toEqual({ error: `${linkPath} cannot be read` })
+})
+
+test('MUT-04 (D12): old .bak is removed before new .bak is written, refusal on unremovable .bak, and no direct write to target path', async () => {
+  const initial = JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'm1' }] }, null, 2) + '\n'
+  const f = makeWorld()
+  f.files.set(FILE, initial)
+  f.files.set(FILE + '.bak', 'older-bak')
+  const ops: string[] = []
+  const origRm = f.deps.removeFile!
+  const origWr = f.deps.writeFile
+  f.deps.removeFile = async p => { ops.push('remove ' + p); return origRm(p) }
+  f.deps.writeFile = async (p, t) => { ops.push('write ' + p); return origWr(p, t) }
+
+  expect(await setSourcePriority(FILE, f.deps, 'a', 2)).toEqual({ ok: true })
+  const rmIdx = ops.indexOf('remove ' + FILE + '.bak')
+  const wrBakIdx = ops.indexOf('write ' + FILE + '.bak')
+  expect(rmIdx).toBeGreaterThanOrEqual(0)
+  expect(wrBakIdx).toBeGreaterThan(rmIdx)
+  expect(ops.some(op => op === 'write ' + FILE)).toBe(false)
+
+  // If removeFile(.bak) rejects while .bak still exists (or fileExists rejects/absent), refuse and keep old .bak
+  for (const existsMode of ['true', 'reject', 'absent'] as const) {
+    const fKeep = makeWorld()
+    fKeep.files.set(FILE, initial)
+    fKeep.files.set(FILE + '.bak', 'old-bak')
+    fKeep.deps.removeFile = async p => {
+      if (p.endsWith('.bak')) throw new Error('EPERM')
+      fKeep.files.delete(p)
+    }
+    if (existsMode === 'reject') fKeep.deps.fileExists = async () => { throw new Error('EPERM') }
+    else if (existsMode === 'absent') delete fKeep.deps.fileExists
+    expect(await setSourcePriority(FILE, fKeep.deps, 'a', 9)).toEqual({
+      error: `${FILE}.bak could not be written; not changed`,
+    })
+    expect(fKeep.files.get(FILE + '.bak')).toBe('old-bak')
+    expect(tmpKeysOf(fKeep, FILE)).toEqual([])
+  }
+
+  // A refused write on a file with an old .bak leaves that .bak byte-identical
+  const fRefused = makeWorld()
+  fRefused.files.set(FILE, initial)
+  fRefused.files.set(FILE + '.bak', 'keep-bak-bytes')
+  const badRes = await editSource(FILE, fRefused.deps, 'a', { base_url: 'ftp://bad' })
+  expect('error' in badRes && badRes.error).toContain('base_url')
+  expect(fRefused.files.get(FILE)).toBe(initial)
+  expect(fRefused.files.get(FILE + '.bak')).toBe('keep-bak-bytes')
+})
+
+test('MUT-04: readSourceEntries, sourcesTarget, resolveEndpointsFile agreement, configureName duplicate check, and no-op writes', async () => {
+  const f = makeWorld()
+  f.files.set(FILE, JSON.stringify({
+    endpoints: [
+      { name: 'default', base_url: 'https://d.example.invalid/v1', model: 'md' },
+      { name: 'second', base_url: 'https://s.example.invalid/v1', model: 'ms', priority: 2 },
+    ],
+  }))
+
+  const entries = await readSourceEntries(FILE, f.deps)
+  expect('ok' in entries && entries.entries.map(e => e.name)).toEqual(['default', 'second'])
+
+  const dupDefault = await readSourceEntries(FILE, f.deps, { configureName: 'default' })
+  expect(dupDefault).toEqual({ error: 'two endpoints are named default' })
+
+  f.files.set(FILE, '{ not json')
+  expect(await readSourceEntries(FILE, f.deps)).toEqual(await listSources(FILE, f.deps))
+
+  // sourcesTarget cases
+  expect(sourcesTarget({ ...CFG, endpointsFile: '/abs/ep.json' }, '/c/mutualist/')).toEqual({ path: '/abs/ep.json' })
+  expect(sourcesTarget({ ...CFG, endpointsFile: '' }, '/c/mutualist/')).toEqual({
+    path: '/c/mutualist/endpoints.json',
+    opts: { sharedDir: '/c/mutualist' },
+  })
+  expect(sourcesTarget({ ...CFG, endpointsFile: 'rel/ep.json' }, '/c/mutualist/')).toEqual({
+    error: 'endpoints_file rel/ep.json: the path must be absolute',
+  })
+  expect(sourcesTarget({ ...CFG, endpointsFile: '' })).toEqual({
+    error: 'no endpoints file: set endpoints_file in /config, or set HOME so that the shared file can be used',
+  })
+
+  // Agreement with resolveEndpointsFile
+  const ag = makeWorld()
+  const sharedPath = '/c/mutualist/endpoints.json'
+  ag.files.set(sharedPath, JSON.stringify({ endpoints: [] }))
+  ag.deps.endpointsFileExists = async p => ag.files.has(p)
+  for (const s of [
+    { ...CFG, endpointsFile: '/custom/ep.json' },
+    { ...CFG, endpointsFile: '' },
+  ]) {
+    const tgt = sourcesTarget(s, '/c/mutualist')
+    const resolved = await resolveEndpointsFile(s, ag.deps, { configDir: '/c/mutualist' })
+    expect('path' in tgt).toBe(true)
+    if ('path' in tgt) {
+      expect(tgt.path).toBe(resolved.path)
+      expect(Boolean(tgt.opts?.sharedDir)).toBe(resolved.source === 'shared')
+    }
+  }
+
+  // No-op writes do not write, .bak, or rename
+  const fNoop = makeWorld()
+  const noopContent = JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'm1', priority: 5 }] }, null, 2) + '\n'
+  fNoop.files.set(FILE, noopContent)
+  let writesNoop = 0
+  fNoop.deps.writeFile = async () => { writesNoop++ }
+  expect(await setSourcePriority(FILE, fNoop.deps, 'a', 5)).toEqual({ ok: true })
+  expect(writesNoop).toBe(0)
+  expect(renamesOf(fNoop)).toEqual([])
+
+  const fMissing = makeWorld()
+  fMissing.deps.writeFile = async () => { writesNoop++ }
+  expect(await setDefaultSource(FILE, fMissing.deps, null)).toEqual({ ok: true })
+  expect(writesNoop).toBe(0)
+  expect(renamesOf(fMissing)).toEqual([])
 })

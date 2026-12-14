@@ -5,7 +5,7 @@ description: When and how to call mcp__mutualist__Agent (delegate self-contained
 
 **Host check:** If no mutualist Agent tool is available in this session, mutualist is not available on this host. Say so in one sentence and call no mutualist tool. On Claude Code the tool is `mcp__mutualist__Agent` and can be deferred behind tool search; search for it before you decide.
 
-# mutualist (0.7.0)
+# mutualist (0.7.1)
 
 `mcp__mutualist__Agent` delegates a subtask to the configured endpoint (`builtin` OpenAI-compatible loop, `opencode`, or
 `pi`). `mcp__mutualist__Doctor` (deferred; contacts endpoints and permission-gates `<runner> --version`) inspects plugin
@@ -61,6 +61,7 @@ Permission & containment gates:
   - Keys can live in `api_key_file` (trimmed single-line ASCII, read at call time); with an empty `endpoints_file` setting, mutualist loads `<config home>/mutualist/endpoints.json` (`$XDG_CONFIG_HOME`, else `~/.config`) when present (shared-file `api_key_file` must stay inside `<config home>/mutualist/`, with no `command`/`args`/`allow_unsandboxed_runners: true`).
   - Example entry: `{ "name": "preferred", "runner": "builtin", "base_url": "https://preferred.example.invalid/v1", "model": "vendor/m1", "models": ["vendor/m2"], "default": true, "priority": 1, "api_key_file": "/home/u/.config/mutualist/keys/preferred" }`
   - `mcp__mutualist__Doctor` accepts `{ probe_model?: boolean, endpoint?: string }` to filter to one endpoint and reports `order`, `is_default`, `key_configured`, `model_listed`, and `endpoints_file`.
+  - To add, edit, remove, default, prioritize, or test sources, tell the user to run `/mutualist:source` (`list`, `add`, `edit`, `remove`, `default`, `priority`, `test`). Never ask the user to type an API key in chat or in a command; keys belong in a file passed with `--key-file`.
 
 ## Writing a good brief
 

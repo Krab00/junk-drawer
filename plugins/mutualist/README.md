@@ -1,4 +1,4 @@
-# mutualist (0.7.0)
+# mutualist (0.7.1)
 
 A Claude Code mod that registers two model-callable tools: `mcp__mutualist__Agent` (eager) and `mcp__mutualist__Doctor`
 (deferred; contacts configured endpoints and permission-gates `<runner> --version` spawns). `Agent` delegates
@@ -171,7 +171,7 @@ description) and at every tool call.
 }
 ```
 
-**The file holds tokens in plain text.** Keep the endpoints file, `endpoints.json.bak` (one backup kept by atomic writes), `endpoints.json.*.tmp`, key files, and the folder outside any repository and readable and writable by the owner only (`chmod 700` on the folder, `chmod 600` on the files). A leftover `endpoints.json.*.tmp` file from an interrupted write can be deleted.
+**The file holds tokens in plain text.** Never type a key in a command; write the key to a file and pass `--key-file`. Keep the endpoints file, `endpoints.json.bak` (one backup kept by atomic writes), `endpoints.json.*.tmp`, key files, and the shared file's folder outside any repository and readable and writable by the owner only (`chmod 700` on the folder, `chmod 600` on the files). A leftover `endpoints.json.*.tmp` file from an interrupted write can be deleted.
 - **Shared file rules (`<config home>/mutualist/endpoints.json`):** `api_key_file` paths in the shared file must lie inside `<config home>/mutualist/`; shared-file entries may not set `command`, `args`, or `allow_unsandboxed_runners: true` (and do not inherit `allow_unsandboxed_runners`); all hosts sharing `endpoints.json` must run the same mutualist version.
 
 - **CLI runner argument safety (`opencode`, `pi`):** Mode flags (`--agent plan` / `--auto` for `opencode`, `--tools read,grep,find,ls` for `pi`)
@@ -189,6 +189,33 @@ description) and at every tool call.
   Permission denials also stop immediately. The first endpoint that answers is recorded (by name) and serves the rest of the conversation.
 - **Pinning (later turns):** a call with `mutualist_id` stays on its recorded endpoint (and `runner_session_id` for
   `opencode` / `pi`). Failures return a typed error naming the endpoint without moving the conversation.
+
+## /mutualist:source command
+
+Manage sources directly without a model turn (needs Claude Code mods; if mods are off, Claude Code passes a fixed fallback line and no hook runs).
+
+Subcommands:
+- `/mutualist:source list` — print sources in try order (`name | host | model | priority | default | key status`) without reading key files.
+- `/mutualist:source add <name> [--base-url <url>] [--model <id>] [--models a,b] [--runner builtin|opencode|pi] [--priority N] [--default] [--key-file <path>] [--context-tokens N]`
+- `/mutualist:source edit <name> [the add options; none removes --models, --priority, --key-file, --context-tokens]`
+- `/mutualist:source remove <name>`
+- `/mutualist:source default <name>` — move the default mark (`default default` clears marks when a `/config` endpoint exists).
+- `/mutualist:source priority <name> <N|none>`
+- `/mutualist:source test [<name>] [--probe]`
+
+Rules and behaviour:
+- **Keys:** a key is never accepted as an argument (`--api-key`, `--api_key`, `--key`), because typed arguments can reach prompt history and model context. Write the key to a file (`chmod 600`) and pass `--key-file` with an absolute path (for the shared file, inside `<config home>/mutualist/`). With Claude Code mods on, an accidental key option value is masked to `***` and the command is refused with no file change.
+- **Target file and origin:** when `endpoints_file` is set, writes update that file; when it is empty, writes update the shared file `<config home>/mutualist/endpoints.json` (`add` creates it and its folder if missing, and reminds you to run `chmod 700` on the folder). Write subcommands (`add`, `edit`, `remove`, `default`, `priority`) run only when typed by the user (`composer` or `bridge` origin).
+- **When changes take effect:** every `Agent` call reads the endpoints file fresh, so the next `Agent` call uses the change immediately; the `Agent` tool description shows the updated list after `/reload-plugins` or in a new session.
+- **Checks (`test` and `--probe`):** reports `reachable`, `models_count`, `model_listed`, and `key_configured` for each source using `GET /models` (and `GET /models/<id>` when needed) with no chat completion call; pass `--probe` to add a 1-token chat completion probe.
+- **Pinned conversations warning (`remove`):** removing a source counts saved conversations pinned to that source and prints a warning with the count (or notes that they could not be counted), because their next turn is denied until a source with that name is added again.
+
+Example:
+
+```text
+/mutualist:source add fast --base-url https://api.example.invalid/v1 --model m-fast --key-file /home/u/.config/mutualist/fast.key --priority 1
+/mutualist:source test fast --probe
+```
 
 ## Tools
 

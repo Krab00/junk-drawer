@@ -21,6 +21,8 @@ import {
 } from '../core/history'
 import type { ChatRequest, Deps, History, Message, Transcript } from '../core/contract'
 import { fakeDeps } from './fake-deps'
+import { countPinnedConversations } from '../core/history'
+import type { FsDirEntry } from '../core/contract'
 
 const H: History = { endpoint: 'default', model: 'test-model', cwd: '/work', messages: [{ role: 'system', content: 's' }, { role: 'user', content: 'hi' }] }
 
@@ -651,4 +653,127 @@ test('applyStep1ContextReduction names read_file in its marker without a host to
   const again = await applyStep1ContextReduction(portable.deps, 'id1', hPortable, [])
   expect(again.modified).toBe(false)
   expect(marker(hPortable)).toBe('[output saved to /data/outputs/id1/1.txt (3 lines); use read_file with offset/limit if needed]')
+})
+
+function attachLocalListDir(f: ReturnType<typeof fakeDeps>) {
+  f.deps.fileExists = async p => {
+    if (f.files.has(p)) return true
+    const prefix = p === '/' ? '/' : p + '/'
+    for (const k of f.files.keys()) {
+      if (k.startsWith(prefix)) return true
+    }
+    return false
+  }
+  f.deps.listDir = async p => {
+    const prefix = p === '/' ? '/' : p + '/'
+    const out: FsDirEntry[] = []
+    for (const [k, text] of f.files.entries()) {
+      if (!k.startsWith(prefix)) continue
+      const name = k.slice(prefix.length)
+      if (!name || name.includes('/')) continue
+      out.push({ name, kind: 'file', size: text.length, mtimeMs: 0, isLink: false })
+    }
+    if (out.length === 0) throw new Error('ENOENT ' + p)
+    return out
+  }
+}
+
+test('MUT-04 (AC6): countPinnedConversations counts pinned conversation files, skips transcripts/bad JSON/unreadable, and handles missing/failing deps', async () => {
+  const f = fakeDeps()
+  attachLocalListDir(f)
+  f.files.set('/data/conversations/a.json', JSON.stringify({ endpoint: 'fast' }))
+  f.files.set('/data/conversations/b.json', JSON.stringify({ endpoint: 'fast', extra: 'older-schema' }))
+  f.files.set('/data/conversations/c.json', JSON.stringify({ endpoint: 'slow' }))
+  f.files.set('/data/conversations/a.transcript.json', JSON.stringify({ endpoint: 'fast' }))
+  f.files.set('/data/conversations/d.json', '{ not json')
+  f.files.set('/data/conversations/e.json', 'null')
+  f.files.set('/data/conversations/notes.txt', JSON.stringify({ endpoint: 'fast' }))
+
+  expect(await countPinnedConversations(f.deps, 'fast')).toBe(2)
+  expect(await countPinnedConversations(f.deps, 'slow')).toBe(1)
+  expect(await countPinnedConversations(f.deps, 'zzz')).toBe(0)
+
+  // Missing folder -> 0
+  const fMissing = fakeDeps()
+  attachLocalListDir(fMissing)
+  expect(await countPinnedConversations(fMissing.deps, 'fast')).toBe(0)
+
+  // Empty dataDir -> undefined
+  expect(await countPinnedConversations({ ...f.deps, dataDir: '' }, 'fast')).toBeUndefined()
+
+  // Missing listDir -> undefined
+  const fNoList = fakeDeps()
+  attachLocalListDir(fNoList)
+  delete fNoList.deps.listDir
+  expect(await countPinnedConversations(fNoList.deps, 'fast')).toBeUndefined()
+
+  // listDir rejecting -> undefined
+  const fListErr = fakeDeps()
+  fListErr.deps.fileExists = async () => true
+  fListErr.deps.listDir = async () => { throw new Error('EACCES') }
+  expect(await countPinnedConversations(fListErr.deps, 'fast')).toBeUndefined()
+
+  // fileExists rejecting -> undefined
+  const fExistsErr = fakeDeps()
+  attachLocalListDir(fExistsErr)
+  fExistsErr.deps.fileExists = async () => { throw new Error('EPERM') }
+  expect(await countPinnedConversations(fExistsErr.deps, 'fast')).toBeUndefined()
+
+  // Unreadable single file is skipped while others still count
+  const fSkipRead = fakeDeps()
+  attachLocalListDir(fSkipRead)
+  fSkipRead.files.set('/data/conversations/ok.json', JSON.stringify({ endpoint: 'fast' }))
+  fSkipRead.files.set('/data/conversations/badread.json', JSON.stringify({ endpoint: 'fast' }))
+  const origRead = fSkipRead.deps.readFile
+  fSkipRead.deps.readFile = async p => {
+    if (p.endsWith('/badread.json')) throw new Error('EACCES')
+    return origRead(p)
+  }
+  expect(await countPinnedConversations(fSkipRead.deps, 'fast')).toBe(1)
+
+  // Non-file entries (dir/other) named *.json are ignored
+  const fKinds = fakeDeps()
+  fKinds.deps.fileExists = async () => true
+  fKinds.deps.listDir = async () => [
+    { name: 'dir.json', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
+    { name: 'link.json', kind: 'other', size: 0, mtimeMs: 0, isLink: true },
+    { name: 'real.json', kind: 'file', size: 20, mtimeMs: 0, isLink: false },
+  ]
+  fKinds.files.set('/data/conversations/real.json', JSON.stringify({ endpoint: 'fast' }))
+  expect(await countPinnedConversations(fKinds.deps, 'fast')).toBe(1)
+})
+
+test('MUT-04 (AC6): countPinnedConversations enforces the 2000 conversation file cap excluding transcripts', async () => {
+  // 2001 conversation files + 5 transcript files -> undefined and 0 reads
+  const fOver = fakeDeps()
+  attachLocalListDir(fOver)
+  for (let i = 0; i < 2001; i++) {
+    fOver.files.set(`/data/conversations/c${i}.json`, JSON.stringify({ endpoint: 'fast' }))
+  }
+  for (let i = 0; i < 5; i++) {
+    fOver.files.set(`/data/conversations/t${i}.transcript.json`, JSON.stringify({ endpoint: 'fast' }))
+  }
+  let readsOver = 0
+  const origReadOver = fOver.deps.readFile
+  fOver.deps.readFile = async p => { readsOver++; return origReadOver(p) }
+  expect(await countPinnedConversations(fOver.deps, 'fast')).toBeUndefined()
+  expect(readsOver).toBe(0)
+
+  // Exactly 2000 conversation files (3 pinned to fast) + 5 transcripts pinned to fast -> 3
+  const fExact = fakeDeps()
+  attachLocalListDir(fExact)
+  for (let i = 0; i < 2000; i++) {
+    fExact.files.set(
+      `/data/conversations/c${i}.json`,
+      JSON.stringify({ endpoint: i < 3 ? 'fast' : 'other' }),
+    )
+  }
+  for (let i = 0; i < 5; i++) {
+    fExact.files.set(`/data/conversations/t${i}.transcript.json`, JSON.stringify({ endpoint: 'fast' }))
+  }
+  let readsExact = 0
+  const origReadExact = fExact.deps.readFile
+  fExact.deps.readFile = async p => { readsExact++; return origReadExact(p) }
+  expect(await countPinnedConversations(fExact.deps, 'fast')).toBe(3)
+  expect(readsExact).toBe(2000)
 })

@@ -269,6 +269,13 @@ export function unknownEndpointText(name: string, endpoints: Endpoint[]): string
 // The ordered endpoint list in try order: default mark first, then ascending priority, then entries without
 // priority in file order (with the /config endpoint first when no entry has default: true, else last).
 // The file is read at every call. A deny never quotes the file's content (it holds keys).
+export function hasConfigureEndpoint(settings: Settings): boolean {
+  const defaultRunner = settings.runner ?? 'builtin'
+  return defaultRunner === 'builtin'
+    ? Boolean(settings.baseUrl && settings.model)
+    : Boolean(settings.model)
+}
+
 export async function loadEndpointList(
   settings: Settings,
   deps: Deps,
@@ -308,13 +315,9 @@ export async function loadEndpointList(
   if (settings.snapshotIgnore !== undefined && !isValidSnapshotIgnore(settings.snapshotIgnore)) {
     return { deny: 'default: snapshot_ignore must be a string or array of strings', endpointsFile }
   }
-  const defaultRunner = settings.runner ?? 'builtin'
   const parsedDefIgnore = parseSnapshotIgnore(settings.snapshotIgnore)
   let configure: Endpoint | undefined
-  const hasDefault = defaultRunner === 'builtin'
-    ? Boolean(settings.baseUrl && settings.model)
-    : Boolean(settings.model)
-  if (hasDefault) {
+  if (hasConfigureEndpoint(settings)) {
     const def: Endpoint = {
       name: DEFAULT_ENDPOINT,
       baseUrl: settings.baseUrl ?? '',

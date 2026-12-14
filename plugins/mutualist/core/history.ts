@@ -1,5 +1,5 @@
 import { AGENT_MODES, ID_PATTERN, MAX_BODY_BYTES, MAX_TOOL_OUTPUT_CHARS, REASONING_LEVELS } from './contract'
-import type { AssistantMessage, ChatRequest, Deps, FileReadEntry, History, Message, Transcript } from './contract'
+import type { AssistantMessage, ChatRequest, Deps, FileReadEntry, FsDirEntry, History, Message, Transcript } from './contract'
 import { isRunnerKind, redact, redactMessage } from './endpoints'
 
 const ROLES = ['system', 'user', 'assistant', 'tool']
@@ -488,4 +488,45 @@ export async function pruneExpiredData(
   } catch { /* missing dir or unavailable listDir */ }
 
   return { removedFiles, removedDirs }
+}
+
+export async function countPinnedConversations(
+  deps: Pick<Deps, 'dataDir' | 'listDir' | 'readFile' | 'fileExists'>,
+  name: string,
+): Promise<number | undefined> {
+  if (!deps.dataDir || !deps.listDir) return undefined
+  const convDir = deps.dataDir + '/conversations'
+  if (deps.fileExists) {
+    try {
+      if (!(await deps.fileExists(convDir))) return 0
+    } catch {
+      return undefined
+    }
+  }
+  let entries: FsDirEntry[]
+  try {
+    entries = await deps.listDir(convDir)
+  } catch {
+    return undefined
+  }
+  const convFiles = entries.filter(
+    e => e.kind === 'file' && e.name.endsWith('.json') && !e.name.endsWith('.transcript.json'),
+  )
+  if (convFiles.length > 2000) return undefined
+  let count = 0
+  for (const ent of convFiles) {
+    try {
+      const text = await deps.readFile(convDir + '/' + ent.name)
+      const v: unknown = JSON.parse(text)
+      if (
+        typeof v === 'object' &&
+        v !== null &&
+        Object.prototype.hasOwnProperty.call(v, 'endpoint') &&
+        (v as { endpoint?: unknown }).endpoint === name
+      ) {
+        count++
+      }
+    } catch { /* skip unreadable or unparsable file */ }
+  }
+  return count
 }

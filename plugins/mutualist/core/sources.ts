@@ -1,4 +1,4 @@
-import type { Deps, RunnerKind, Settings } from './contract'
+import type { Deps, Endpoint, FsStat, RunnerKind, Settings } from './contract'
 import { effectiveRunner, validateEndpointsDocument } from './endpoints'
 
 export type SourceView = {
@@ -29,6 +29,8 @@ export type SourcePatch = { [field: string]: unknown }
 
 export type SourceResult = { ok: true } | { error: string }
 
+export type SourceOpts = { sharedDir?: string; configureName?: string }
+
 const EMPTY_SETTINGS: Settings = { baseUrl: '', apiKey: '', model: '' }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -37,31 +39,66 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 const findEntryIndex = (entries: unknown[], name: string): number =>
   entries.findIndex(e => isRecord(e) && e.name === name)
 
+const normDir = (dir: string): string => dir.replace(/\/+$/, '') || '/'
+
+const normOpts = (opts?: SourceOpts): SourceOpts | undefined => {
+  if (!opts) return undefined
+  if (opts.sharedDir === undefined || opts.sharedDir === '') return opts
+  const sharedDir = normDir(opts.sharedDir)
+  return sharedDir === opts.sharedDir ? opts : { ...opts, sharedDir }
+}
+
+const t12Text = (path: string): string =>
+  `${path} is a symbolic link whose target cannot be resolved, or the host refused to check it; not changed`
+
+const t13Text = (path: string): string =>
+  `${path} was changed by another writer while this change was prepared; not changed. Run the command again.`
+
+export function sourcesTarget(
+  settings: Settings,
+  configDir?: string,
+): { path: string; opts?: SourceOpts } | { error: string } {
+  if (settings.endpointsFile) {
+    if (!settings.endpointsFile.startsWith('/')) {
+      return { error: `endpoints_file ${settings.endpointsFile}: the path must be absolute` }
+    }
+    return { path: settings.endpointsFile }
+  }
+  if (configDir) {
+    const dir = normDir(configDir)
+    const path = (dir === '/' ? '' : dir) + '/endpoints.json'
+    return { path, opts: { sharedDir: dir } }
+  }
+  return { error: 'no endpoints file: set endpoints_file in /config, or set HOME so that the shared file can be used' }
+}
+
 async function readSourceFile(
-  path: string,
+  filePath: string,
   deps: Deps,
+  errorPath: string = filePath,
 ): Promise<{ exists: true; text: string } | { exists: false } | { error: string }> {
   try {
-    const text = await deps.readFile(path)
+    const text = await deps.readFile(filePath)
     return { exists: true, text }
   } catch {
-    if (!deps.fileExists) return { error: `${path} cannot be read` }
+    if (!deps.fileExists) return { error: `${errorPath} cannot be read` }
     try {
-      if (!(await deps.fileExists(path))) return { exists: false }
+      if (!(await deps.fileExists(filePath))) return { exists: false }
     } catch {
-      return { error: `${path} cannot be read` }
+      return { error: `${errorPath} cannot be read` }
     }
-    return { error: `${path} cannot be read` }
+    return { error: `${errorPath} cannot be read` }
   }
 }
 
-export async function listSources(
+export async function readSourceEntries(
   path: string,
   deps: Deps,
-): Promise<{ ok: true; sources: SourceView[] } | { error: string }> {
+  opts?: SourceOpts,
+): Promise<{ ok: true; entries: Endpoint[] } | { error: string }> {
   const read = await readSourceFile(path, deps)
   if ('error' in read) return { error: read.error }
-  if (!read.exists) return { ok: true, sources: [] }
+  if (!read.exists) return { ok: true, entries: [] }
 
   let data: unknown
   try {
@@ -70,10 +107,20 @@ export async function listSources(
     return { error: `endpoints_file ${path} is not valid JSON` }
   }
 
-  const doc = validateEndpointsDocument(data, 'endpoints_file ' + path, EMPTY_SETTINGS)
+  const doc = validateEndpointsDocument(data, 'endpoints_file ' + path, EMPTY_SETTINGS, normOpts(opts))
   if ('deny' in doc) return { error: doc.deny }
+  return { ok: true, entries: doc.entries }
+}
 
-  const sources: SourceView[] = doc.entries.map(ep => ({
+export async function listSources(
+  path: string,
+  deps: Deps,
+  opts?: SourceOpts,
+): Promise<{ ok: true; sources: SourceView[] } | { error: string }> {
+  const res = await readSourceEntries(path, deps, opts)
+  if ('error' in res) return res
+
+  const sources: SourceView[] = res.entries.map(ep => ({
     name: ep.name,
     runner: effectiveRunner(ep),
     model: ep.model,
@@ -91,17 +138,58 @@ type TransformOutcome =
   | { unchanged: true }
   | { nextEntries: unknown[]; checkKeyFile?: string }
 
+function clearDefaultMarks(entries: unknown[], keepIdx = -1): unknown[] {
+  return entries.map((e, i) => {
+    if (i === keepIdx || !isRecord(e)) return e
+    if (!Object.prototype.hasOwnProperty.call(e, 'default')) return e
+    const copy = { ...e }
+    delete copy.default
+    return copy
+  })
+}
+
+async function cleanupTemp(deps: Deps, tmpPath: string): Promise<void> {
+  if (!deps.removeFile) return
+  try {
+    await deps.removeFile(tmpPath)
+  } catch { /* ignore */ }
+}
+
 async function mutateSources(
   path: string,
   deps: Deps,
   onMissing: { kind: 'init' } | { kind: 'noop' } | { kind: 'missing_entry'; name: string },
   transform: (rawList: unknown[]) => TransformOutcome,
+  opts?: SourceOpts,
 ): Promise<SourceResult> {
   if (!deps.renameFile) {
     return { error: `${path}: this host cannot replace files; not changed` }
   }
 
-  const read = await readSourceFile(path, deps)
+  let filePath = path
+  let step2Stat: FsStat | undefined
+  if (deps.statFile) {
+    try {
+      const st = await deps.statFile(path, { resolve: true })
+      if (st.isLink) {
+        if (!st.realPath) return { error: t12Text(path) }
+        filePath = st.realPath
+      }
+      step2Stat = st
+    } catch {
+      if (!deps.fileExists) return { error: `${path} cannot be read` }
+      let exists = true
+      try {
+        exists = await deps.fileExists(path)
+      } catch {
+        return { error: `${path} cannot be read` }
+      }
+      if (exists) return { error: `${path} cannot be read` }
+      filePath = path
+    }
+  }
+
+  const read = await readSourceFile(filePath, deps, path)
   if ('error' in read) return { error: read.error }
 
   let parsedDoc: Record<string, unknown>
@@ -128,7 +216,7 @@ async function mutateSources(
   if ('unchanged' in tx) return { ok: true }
 
   const docCopy: Record<string, unknown> = { ...parsedDoc, endpoints: tx.nextEntries }
-  const validated = validateEndpointsDocument(docCopy, 'endpoints_file ' + path, EMPTY_SETTINGS)
+  const validated = validateEndpointsDocument(docCopy, 'endpoints_file ' + path, EMPTY_SETTINGS, normOpts(opts))
   if ('deny' in validated) return { error: validated.deny }
 
   if (tx.checkKeyFile !== undefined) {
@@ -147,7 +235,7 @@ async function mutateSources(
   }
 
   const outText = JSON.stringify(docCopy, null, 2) + '\n'
-  const tmpPath = `${path}.${deps.newId()}.tmp`
+  const tmpPath = `${filePath}.${deps.newId()}.tmp`
   try {
     await deps.writeFile(tmpPath, outText)
   } catch {
@@ -156,22 +244,81 @@ async function mutateSources(
 
   if (read.exists) {
     const bakPath = `${path}.bak`
+    if (deps.removeFile) {
+      let removeFailed = false
+      try {
+        await deps.removeFile(bakPath)
+      } catch {
+        removeFailed = true
+      }
+      if (removeFailed) {
+        let stillThere = true
+        if (deps.fileExists) {
+          try {
+            stillThere = await deps.fileExists(bakPath)
+          } catch {
+            stillThere = true
+          }
+        }
+        if (stillThere) {
+          await cleanupTemp(deps, tmpPath)
+          return { error: `${bakPath} could not be written; not changed` }
+        }
+      }
+    }
     try {
       await deps.writeFile(bakPath, read.text)
     } catch {
-      if (deps.removeFile) {
-        try { await deps.removeFile(tmpPath) } catch { /* ignore */ }
-      }
+      await cleanupTemp(deps, tmpPath)
       return { error: `${bakPath} could not be written; not changed` }
     }
   }
 
-  try {
-    await deps.renameFile(tmpPath, path)
-  } catch {
-    if (deps.removeFile) {
-      try { await deps.removeFile(tmpPath) } catch { /* ignore */ }
+  if (deps.statFile) {
+    let stAfter: FsStat | undefined
+    try {
+      stAfter = await deps.statFile(path, { resolve: true })
+    } catch {
+      stAfter = undefined
     }
+    const statChanged = step2Stat
+      ? (!stAfter || stAfter.isLink !== step2Stat.isLink || stAfter.realPath !== step2Stat.realPath)
+      : Boolean(stAfter)
+    if (statChanged) {
+      await cleanupTemp(deps, tmpPath)
+      return { error: t13Text(path) }
+    }
+  }
+
+  if (read.exists) {
+    let reread: string | undefined
+    let rereadFailed = false
+    try {
+      reread = await deps.readFile(filePath)
+    } catch {
+      rereadFailed = true
+    }
+    if (rereadFailed || reread !== read.text) {
+      await cleanupTemp(deps, tmpPath)
+      return { error: t13Text(path) }
+    }
+  } else if (deps.fileExists) {
+    let existsNow = true
+    try {
+      existsNow = await deps.fileExists(filePath)
+    } catch {
+      existsNow = true
+    }
+    if (existsNow) {
+      await cleanupTemp(deps, tmpPath)
+      return { error: t13Text(path) }
+    }
+  }
+
+  try {
+    await deps.renameFile(tmpPath, filePath)
+  } catch {
+    await cleanupTemp(deps, tmpPath)
     return { error: `${path} could not be replaced; the earlier content is unchanged` }
   }
 
@@ -182,6 +329,7 @@ export async function addSource(
   path: string,
   deps: Deps,
   entry: SourceEntry,
+  opts?: SourceOpts,
 ): Promise<SourceResult> {
   return mutateSources(path, deps, { kind: 'init' }, rawList => {
     const isObj = isRecord(entry)
@@ -193,9 +341,10 @@ export async function addSource(
       return { error: `an entry named ${name} exists` }
     }
     const nextEntry = isObj ? { ...entry } : entry
+    const baseList = isObj && nextEntry.default === true ? clearDefaultMarks(rawList) : rawList
     const checkKeyFile = isObj && typeof nextEntry.api_key_file === 'string' ? nextEntry.api_key_file : undefined
-    return { nextEntries: [...rawList, nextEntry], checkKeyFile }
-  })
+    return { nextEntries: [...baseList, nextEntry], checkKeyFile }
+  }, opts)
 }
 
 export async function editSource(
@@ -203,6 +352,7 @@ export async function editSource(
   deps: Deps,
   name: string,
   patch: SourcePatch,
+  opts?: SourceOpts,
 ): Promise<SourceResult> {
   return mutateSources(path, deps, { kind: 'missing_entry', name }, rawList => {
     const idx = findEntryIndex(rawList, name)
@@ -216,32 +366,35 @@ export async function editSource(
       if (v === null) delete updated[k]
       else if (v !== undefined) updated[k] = v
     }
+    const baseList = patch.default === true ? clearDefaultMarks(rawList, idx) : rawList
     const oldKeyFile = current.api_key_file
     const newKeyFile = updated.api_key_file
     const checkKeyFile = typeof newKeyFile === 'string' && newKeyFile !== oldKeyFile ? newKeyFile : undefined
     return {
-      nextEntries: rawList.map((e, i) => (i === idx ? updated : e)),
+      nextEntries: baseList.map((e, i) => (i === idx ? updated : e)),
       checkKeyFile,
     }
-  })
+  }, opts)
 }
 
 export async function removeSource(
   path: string,
   deps: Deps,
   name: string,
+  opts?: SourceOpts,
 ): Promise<SourceResult> {
   return mutateSources(path, deps, { kind: 'missing_entry', name }, rawList => {
     const idx = findEntryIndex(rawList, name)
     if (idx === -1) return { error: `no entry named ${name}` }
     return { nextEntries: rawList.filter((_, i) => i !== idx) }
-  })
+  }, opts)
 }
 
 export async function setDefaultSource(
   path: string,
   deps: Deps,
   name: string | null,
+  opts?: SourceOpts,
 ): Promise<SourceResult> {
   return mutateSources(
     path,
@@ -250,14 +403,7 @@ export async function setDefaultSource(
     rawList => {
       if (name === null) {
         if (!rawList.some(e => isRecord(e) && e.default === true)) return { unchanged: true }
-        return {
-          nextEntries: rawList.map(e => {
-            if (!isRecord(e)) return e
-            const c = { ...e }
-            delete c.default
-            return c
-          }),
-        }
+        return { nextEntries: clearDefaultMarks(rawList) }
       }
       const idx = findEntryIndex(rawList, name)
       if (idx === -1) return { error: `no entry named ${name}` }
@@ -278,6 +424,7 @@ export async function setDefaultSource(
         }),
       }
     },
+    opts,
   )
 }
 
@@ -286,6 +433,7 @@ export async function setSourcePriority(
   deps: Deps,
   name: string,
   priority: number | null,
+  opts?: SourceOpts,
 ): Promise<SourceResult> {
   return mutateSources(path, deps, { kind: 'missing_entry', name }, rawList => {
     const idx = findEntryIndex(rawList, name)
@@ -299,5 +447,5 @@ export async function setSourcePriority(
     if (priority === null) delete updated.priority
     else updated.priority = priority
     return { nextEntries: rawList.map((e, i) => (i === idx ? updated : e)) }
-  })
+  }, opts)
 }
