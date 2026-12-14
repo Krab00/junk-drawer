@@ -2057,14 +2057,14 @@ test('AC1 (MUT-05): portable grep modes, ignore_case, line cuts, match window, s
   expect(await runTool(call('grep', { pattern: 'abc' }), '/work', f.deps, 'read_only')).toBe('No matches')
   expect(await runTool(call('grep', { pattern: 'abc', ignore_case: true, output_mode: 'content' }), '/work', f.deps, 'read_only')).toBe('/work/a.ts:3:ABC here')
 
-  // 300-char vs 301-char display cut and 4096-char match window
-  f.files.set('/work/long.txt', 'X'.repeat(300) + '\n' + 'Y'.repeat(301) + '\n' + 'Z'.repeat(4096) + 'LATE_TOKEN')
+  // 300-char vs 301-char display cut and 4096-char match window (exact boundary 4096 vs 4097)
+  f.files.set('/work/long.txt', 'X'.repeat(300) + '\n' + 'Y'.repeat(301) + '\n' + 'Z'.repeat(4095) + 'W\n' + 'Z'.repeat(4096) + 'Q')
   const r300 = await runTool(call('grep', { pattern: '^X', path: 'long.txt', output_mode: 'content' }), '/work', f.deps, 'read_only')
   expect(r300).toBe('/work/long.txt:1:' + 'X'.repeat(300))
   const r301 = await runTool(call('grep', { pattern: '^Y', path: 'long.txt', output_mode: 'content' }), '/work', f.deps, 'read_only')
   expect(r301).toBe('/work/long.txt:2:' + 'Y'.repeat(300) + '...')
-  expect(await runTool(call('grep', { pattern: 'LATE_TOKEN', path: 'long.txt' }), '/work', f.deps, 'read_only')).toBe('No matches')
-  expect(await runTool(call('grep', { pattern: 'Z'.repeat(4096), path: 'long.txt' }), '/work', f.deps, 'read_only')).toBe('/work/long.txt')
+  expect(await runTool(call('grep', { pattern: 'W', path: 'long.txt' }), '/work', f.deps, 'read_only')).toBe('/work/long.txt')
+  expect(await runTool(call('grep', { pattern: 'Q', path: 'long.txt' }), '/work', f.deps, 'read_only')).toBe('No matches')
 
   // Single file target with glob filter matched against file name
   expect(await runTool(call('grep', { pattern: 'alpha', path: 'a.ts', glob: '*.ts' }), '/work', f.deps, 'read_only')).toBe('/work/a.ts')
