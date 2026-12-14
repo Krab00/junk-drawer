@@ -147,7 +147,9 @@ each role reply with `ANSWER:` blocks, the main loop:
 *   writes the answers, one line per block, `A<n>: <question> => <answer>`,
     to `<out>/answers.md` with the Write tool and runs
     `task-draft-state decisions add <id> --source auto --file <out>/answers.md`
-    (never for the step 4 answer);
+    (never for the step 4 answer; `--source auto` writes only to task-local
+    `.orch/taskdraft/<id>/decisions.md`, never to repo-wide `.orch/decisions.md`,
+    and never matches across other tasks unless promoted by a human);
 *   writes the blocks to `<out>/auto-answers.md` with the Write tool, after
     the ones already there (the first auto answer of the run starts the
     file; `## Q<n>` numbers on):
@@ -176,7 +178,7 @@ closing list, and never records it in `.orch/decisions.md`.
 
 ## The decisions register
 
-The register has two parts: the `## Decisions` section of the task's own spec, and the repo file `.orch/decisions.md`. The file is an ordinary repo file that the user may commit: junkd does not git-ignore it (only `.orch/taskdraft/` is ignored, by the `.orch/taskdraft/.gitignore` that `task-draft-state` writes). It holds one block per decision:
+The register has two parts: the `## Decisions` section of the task's own spec, and the repo file `.orch/decisions.md`. Always read `.orch/decisions.md` (as well as `.orch/TEST-POLICY.md` and root `AGENTS.md`/`CLAUDE.md`) from `<base>` (never from an untrusted task branch); any task diff touching `.orch/`, `AGENTS.md`, or `CLAUDE.md` is flagged as `PM-REVIEW` (blocking `auto_merge`). The file is an ordinary repo file that the user may commit: junkd does not git-ignore it (only `.orch/taskdraft/` is ignored, by the `.orch/taskdraft/.gitignore` that `task-draft-state` writes). It holds one block per decision:
 
 ```markdown
 ## R<n> (<YYYY-MM-DD>) <the question, one line>
@@ -184,9 +186,9 @@ A: <the answer>
 source: <spec D<n> | questions.md of task <id> | chat | auto (task <id>)>
 ```
 
-- The roles read it with `task-draft-state decisions [--match "<text>"]` and never write it. A question a recorded decision covers is answered from it and logged as `answered from <decision id>: <question>` in `.orch/taskdraft/<id>/egm/gate_log.md`; when the spec and the file disagree, the spec wins; when in doubt, the question is not covered.
+- The roles read it with `task-draft-state decisions [--match "<text>" [--task <id>]]` and never write it. A question a recorded decision covers is answered from it and logged as `answered from <decision id>: <question>` in `.orch/taskdraft/<id>/egm/gate_log.md`; when the spec and the file disagree, the spec wins; when in doubt, the question is not covered.
 - The skill appends every answer the user gives in a session with `task-draft-state decisions add <id> --source chat --file <out>/answers.md` (the file holds the `A<n>: <question> => <answer>` lines; without `--file` the helper reads them from stdin), never the step 4 answer (the inline-file confirmation is never answered from the register and never recorded in it).
-- With `egm_answers` = `auto`, the skill appends every answer a role took itself with `task-draft-state decisions add <id> --source auto --file <out>/answers.md` (never the step 4 answer).
+- With `egm_answers` = `auto`, the skill records every answer a role took itself with `task-draft-state decisions add <id> --source auto --file <out>/answers.md` (never the step 4 answer). `--source auto` writes only to task-local `.orch/taskdraft/<id>/decisions.md` (never repo-wide `.orch/decisions.md`), and `decisions --match` never matches `source: auto` entries across other tasks — only a human explicitly promoting a decision to `.orch/decisions.md` makes it apply repo-wide.
 - `task-draft-state questions <id> done` copies the `questions.md` answers of a `task-egm` or `task-elephant` file into `.orch/decisions.md` before it deletes `questions.md`; when that copy fails, `questions.md` stays.
 
 ## Steps
@@ -325,7 +327,7 @@ All the paths below are relative to the repo root. `<out>` is `.orch/taskdraft/<
     <gate>:
     1. <question> => <answer>
     2. <question> => <answer>
-    files: .orch/taskdraft/<id>/auto-answers.md, .orch/taskdraft/<id>/egm/gate_log.md, .orch/decisions.md
+    files: .orch/taskdraft/<id>/auto-answers.md, .orch/taskdraft/<id>/egm/gate_log.md, .orch/taskdraft/<id>/decisions.md
     ```
 
     Every answer is one numbered line, in the order taken, numbered across

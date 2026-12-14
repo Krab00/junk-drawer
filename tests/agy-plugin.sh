@@ -148,6 +148,8 @@ EXPECTED_TOOLS = {
     "task-goldfish": "[]",
     "task-judge": "[]",
     "test-planner": "[Read, Grep, Glob, Bash]",
+    "verify-coordinator": "[Read, Grep, Glob, Bash, Write, Edit, Agent]",
+    "ui-reviewer": "[Read, Grep, Glob, Bash, mcp__chrome-devtools__*, mcp__plugin_*chrome-devtools*, mcp__playwright__*, mcp__plugin_*playwright*]",
 }
 
 FORBIDDEN_KEYS = {"isolation", "color", "permissionMode", "maxTurns", "disallowedTools"}

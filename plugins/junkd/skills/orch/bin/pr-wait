@@ -63,6 +63,13 @@ from typing import Any, NoReturn
 
 GATING_BOTS = ("greptile", "macroscope")
 ADVISORY_BOTS = ("coderabbit",)
+# Trusted GitHub App slugs for review bots. Check-run identity is bound strictly
+# to app.slug (never check-run name), and Bot account logins match the same slugs.
+BOT_APP_SLUGS: dict[str, frozenset[str]] = {
+    "greptile": frozenset({"greptile-apps", "greptile"}),
+    "macroscope": frozenset({"macroscopeapp", "macroscope-app", "macroscope"}),
+    "coderabbit": frozenset({"coderabbitai", "coderabbit"}),
+}
 # CI and deploy bots report through checks. Their PR comments are status reports.
 STATUS_BOTS = ("github-actions", "vercel", "netlify", "railway", "cloudflare")
 STATE_DIR = Path.home() / ".local" / "state" / "pr-wait"
@@ -144,10 +151,63 @@ def gh_lines(args: list[str]) -> list[str]:
     return [line for line in gh(args).stdout.splitlines() if line]
 
 
-def bot_name(text: str | None) -> str | None:
-    """Which review bot a login or check name belongs to, if any."""
-    lowered = (text or "").lower()
-    return next((bot for bot in GATING_BOTS + ADVISORY_BOTS if bot in lowered), None)
+def bot_for_app_slug(slug: str | None) -> str | None:
+    """Which trusted review bot owns a GitHub App slug or Bot login, if any."""
+    normalized = (slug or "").strip().lower()
+    if normalized.endswith("[bot]"):
+        normalized = normalized[:-5]
+    if not normalized:
+        return None
+    for bot, slugs in BOT_APP_SLUGS.items():
+        if normalized in slugs:
+            return bot
+    return None
+
+
+def check_bot(check_run: Json) -> str | None:
+    """Trusted review bot that owns a check-run, verified strictly via app.slug."""
+    app = check_run.get("app")
+    slug = app.get("slug") if isinstance(app, dict) else check_run.get("app_slug")
+    return bot_for_app_slug(slug if isinstance(slug, str) else None)
+
+
+def _check_run_bucket(run: Json) -> str:
+    """Map a GitHub REST check-run status/conclusion to gh pr checks buckets."""
+    if run.get("status") != "completed":
+        return "pending"
+    conclusion = (run.get("conclusion") or "").lower()
+    if conclusion == "success":
+        return "pass"
+    if conclusion in ("neutral", "skipped"):
+        return "skipping"
+    if conclusion == "cancelled":
+        return "cancel"
+    if conclusion in ("failure", "timed_out", "action_required", "startup_failure", "stale"):
+        return "fail"
+    return "pending"
+
+
+def _parse_check_runs_json(raw: str) -> list[Json]:
+    """Decode one or more paginated GitHub check-runs payloads into a flat list."""
+    runs: list[Json] = []
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        while idx < length and raw[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        obj, idx = decoder.raw_decode(raw, idx)
+        if isinstance(obj, dict) and isinstance(obj.get("check_runs"), list):
+            runs.extend(r for r in obj["check_runs"] if isinstance(r, dict))
+        elif isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, dict) and isinstance(item.get("check_runs"), list):
+                    runs.extend(r for r in item["check_runs"] if isinstance(r, dict))
+                elif isinstance(item, dict):
+                    runs.append(item)
+    return runs
 
 
 def who(node: Json) -> tuple[str, bool]:
@@ -156,9 +216,9 @@ def who(node: Json) -> tuple[str, bool]:
 
 
 def bot_of(node: Json) -> str | None:
-    """The review bot that wrote a comment or review: a Bot account only, so a person named greptile-x is no bot."""
+    """The review bot that wrote a comment or review: a trusted Bot account only."""
     login, is_bot = who(node)
-    return bot_name(login) if is_bot else None
+    return bot_for_app_slug(login) if is_bot else None
 
 
 def plain(body: str) -> str:
@@ -328,6 +388,33 @@ class Watcher:
                 checks[row["name"]] = row
         return checks
 
+    def fetch_check_runs(self, head: str) -> list[Json]:
+        """Fetch check-runs for head with GitHub App identity (app.slug)."""
+        proc = gh(["api", "--paginate", f"repos/{self.repo}/commits/{head}/check-runs?per_page=100"])
+        if not proc.stdout.strip():
+            return []
+        try:
+            raw_runs = _parse_check_runs_json(proc.stdout)
+        except ValueError as error:
+            raise GhError(f"could not parse check-runs JSON: {error}", False) from error
+        out: list[Json] = []
+        for run in raw_runs:
+            name = run.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            app = run.get("app")
+            slug = app.get("slug") if isinstance(app, dict) else None
+            output = run.get("output") if isinstance(run.get("output"), dict) else {}
+            out.append({
+                "name": name,
+                "bucket": _check_run_bucket(run),
+                "link": run.get("html_url") or run.get("details_url") or "",
+                "description": output.get("title") or output.get("summary") or "",
+                "app_slug": slug if isinstance(slug, str) else None,
+                "bot": check_bot(run),
+            })
+        return out
+
     def base_overlap(self, head: str, old: str, new: str) -> list[str]:
         """Files this PR touches that the new base commits also touch."""
         try:
@@ -361,8 +448,9 @@ class Watcher:
             self.required = required_checks(self.repo, base)
             gate = ", ".join(sorted(self.required)) or "none set, so every CI check gates"
             log(f"watching {self.repo}#{self.pr} until {self.until}; required checks: {gate}")
-        checks = self.fetch_checks()
         head = pr["headRefOid"]
+        checks = self.fetch_checks()
+        check_runs = self.fetch_check_runs(head)
         short = head[:7]
         mine = {who(pr)[0], pr["viewer"]}
         comments = pr["comments"]["nodes"]
@@ -370,9 +458,25 @@ class Watcher:
         threads = pr["reviewThreads"]["nodes"]
         self.events = 0
 
+        bot_own_checks: dict[str, dict[str, Json]] = {bot: {} for bot in GATING_BOTS + ADVISORY_BOTS}
+        check_run_bots_by_name: dict[str, set[str | None]] = {}
+        for run in check_runs:
+            check_run_bots_by_name.setdefault(run["name"], set()).add(run["bot"])
+            bot = run["bot"]
+            if bot in bot_own_checks:
+                current = bot_own_checks[bot].get(run["name"])
+                if current is None or RANK.get(run["bucket"], 2) > RANK.get(current["bucket"], 2):
+                    bot_own_checks[bot][run["name"]] = run
+
+        def check_only_bot(name: str) -> str | None:
+            bots = check_run_bots_by_name.get(name)
+            if bots and len(bots) == 1:
+                return next(iter(bots))
+            return None
+
         # Required checks. With no required checks configured, every CI check
-        # gates except the review bots' own checks.
-        gate = self.required or {name for name in checks if not bot_name(name)}
+        # gates except the review bots' own checks (verified by GitHub App slug).
+        gate = self.required or {name for name in checks if not check_only_bot(name)}
         label = "required check" if self.required else "check"
 
         def bucket(name: str) -> str:
@@ -384,7 +488,7 @@ class Watcher:
                 link = checks[name]["link"]
                 fail_lines.append(f"{label} failed: {name} {link}")
                 self.emit(f"fail:{head}:{name}:{link}", fail_lines[-1])
-        watched = {name: c for name, c in checks.items() if bot_name(name) not in ADVISORY_BOTS}
+        watched = {name: c for name, c in checks.items() if check_only_bot(name) not in ADVISORY_BOTS}
         gate_done = bool(gate) and all(bucket(n) != "pending" for n in gate)
         all_done = gate_done and all(c["bucket"] != "pending" for c in watched.values())
         # Checks appear a few seconds after a push. Two identical polls in a row
@@ -426,7 +530,7 @@ class Watcher:
         bot_status: dict[str, str] = {}
         reviewed: list[str] = []
         for bot in GATING_BOTS + ADVISORY_BOTS:
-            own_checks = {name: c for name, c in checks.items() if bot_name(name) == bot}
+            own_checks = bot_own_checks[bot]
             summaries = [c for c in comments if bot_of(c) == bot]
             own_reviews = [r for r in reviews if bot_of(r) == bot]
             on_head = any((r.get("commit") or {}).get("oid") == head for r in own_reviews)
