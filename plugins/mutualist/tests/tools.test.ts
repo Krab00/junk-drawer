@@ -2193,8 +2193,11 @@ test('AC1 (MUT-05): portable grep/glob ignores, hidden folders last, target-in-i
   fIg.deps.snapshotMaxEntries = 1 // only 'ok.ts' is unignored (1 <= 1), proving ignored entries don't count toward cap
   expect(await runTool(call('grep', { pattern: 'hit', path: 'sub' }), '/work', fIg.deps, 'read_only')).toBe('/work/sub/ok.ts')
 
-  // Target inside ignored folder: node_modules searched when explicitly named as path
-  expect(await runTool(call('grep', { pattern: 'hit', path: 'node_modules' }), '/work', f.deps, 'read_only')).toBe('/work/node_modules/pkg/i.ts')
+  // Target inside ignored folder: node_modules searched when explicitly named as path (and matcher is disabled below it)
+  f.files.set('/work/node_modules/node_modules/deep.ts', 'hit deep')
+  expect(await runTool(call('grep', { pattern: 'hit', path: 'node_modules' }), '/work', f.deps, 'read_only')).toBe(
+    '/work/node_modules/node_modules/deep.ts\n/work/node_modules/pkg/i.ts',
+  )
 
   // Entry cap boundary: 5 root files + folder a (6 entries) + folder a holding 6 files -> stops after 6 entries; holding 4 -> no notice
   const makeCapTree = (aCount: number) => {
