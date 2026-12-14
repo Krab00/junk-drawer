@@ -73,8 +73,14 @@ project doesn't declare is silently skipped — never invent a check for a layer
 exist. The mechanics live in three zero-dep scripts you drive (never hand-edit frontmatter
 or reinvent their logic):
 
-- `${CLAUDE_PLUGIN_ROOT}/bin/orch-state list | set <id> <status> | reset-stale [--blocked] | new <id> [title] | settings`
+- `${CLAUDE_PLUGIN_ROOT}/bin/orch-state list | set <id> <status> | reset-stale [--blocked] | new <id> [title] | lock <owner> | unlock [owner] | settings`
   — the canonical task store. Status is frontmatter; this is the only writer of it.
+
+**Run lock:** before spawning any agent (and before `reset-stale` in a new run), acquire the repo-wide run lock with
+`${CLAUDE_PLUGIN_ROOT}/bin/orch-state lock <session-id>` (through `orch-ops`). If the lock is refused because another
+run holds it, STOP cleanly without modifying any task or run state and report the current holder. While `.orch/.lock`
+is held, `orch-state reset-stale` (and `--run reset-stale`) refuses to run so a second session cannot reset live work.
+Release the lock at End (including on early stop or error) with `${CLAUDE_PLUGIN_ROOT}/bin/orch-state unlock <session-id>`.
 - `${CLAUDE_PLUGIN_ROOT}/bin/orch-worktree add <id> <branch> [base] | remove <id> | slot <id>`
   — per-task worktrees under `.worktrees/`; prints `dir=`, `slot=`, and `web_port=`/`api_port=`
   (= the config `port_base` + a stable slot) for every declared capability.
@@ -310,12 +316,17 @@ Per task:
    Keep it in your context — hand it straight to the implementer, don't push it to the backend.
 2. Say in the plan you hand over when the task is `critical: true`: the verify leg then tries every break
    kind (concurrency, ordering, replay, interrupted flow, resource exhaustion, privilege edge) against the change.
-3. Choose the implementer by whether the work splits — your judgment:
-   - **`lead-implementer`** when the plan decomposes into **≥2 non-trivial file-disjoint slices**
-     (parallelism beats the contract-freeze + merge overhead), or when `--deep` is passed. It
-     freezes the shared contract first, fans out to parallel sub-implementers per slice, merges
-     them back, and **falls back to flat** if the cut isn't truly disjoint. See **Deep mode**.
-   - **`implementer`** (default) otherwise — one agent builds the whole task.
+3. Choose the implementer by whether the work splits — **both normal `orch` and `orch free` must
+   default to parallel execution wherever possible** (parallel worktrees via `batch`/`all`,
+   optionally `--single-pr`, or `lead-implementer` with file-disjoint slice worktrees + merge at
+   the end):
+   - **`lead-implementer`** (default whenever work can split into **≥2 independent or file-disjoint
+     areas/slices**, or when `--deep` is passed): freezes the shared contract first, fans out to
+     parallel sub-implementers per slice worktree, merges them back onto the task branch, and
+     **falls back to flat** if the cut isn't truly disjoint. See **Deep mode**.
+   - **Serial `chain` / single serial `implementer`** (exception only): choose serial `chain` or a
+     single serial `implementer` ONLY when parallel execution carries genuine high risk of breaking
+     shared state, hard sequential dependencies, or severe conflicting edits.
    Spawn it (worktree isolation) with: task id, branch `<branch_prefix><id>-<slug>`, base branch
    (`<base>` in batch; **the previous task's branch** in chain), the plan, and the
    **config facts it needs** (dev-server run commands, ports from `orch-worktree`, test commands
@@ -325,12 +336,14 @@ Per task:
 ### 4. Verify — delegate the whole thing to `verify-coordinator` (never trust the implementer)
 
 Spawn one `verify-coordinator` per task (parallel in `batch`). Hand it: task id, the
-implementer's `branch`, the verify slot (`orch-worktree slot <id>`), the task file path, the
+implementer's `branch`, the verify slot (`orch-worktree slot <id>`), the task file path, the evidence dir
+(`<tasks_dir>/<ID>.evidence/`, or `.orch/runs/<ID>.evidence/` in `free` mode), the
 `ui_review` value the `ui` stage settled (§0a), the run's **skipped stages** (§0a: any of `test-audit`, `ui`, `e2e`, `test-plan`;
 and `test-plan` when `--with test-plan` turned it on), the **config capabilities** (run commands,
 ports, health paths, test commands),
-and — on a re-verify round (§5) — **only the failing criteria**. It owns the verify env end to
-end: builds the worktree, boots the declared servers, derives the test matrix from the diff itself, spawns
+and — on a re-verify round (§5) — **only the failing criteria**. Never pass the implementer's 5-section report
+(or a `free` run's `## Plan`) to `verify-coordinator` — archive implementer reports separately after verification. It owns the verify env end to
+end: builds the worktree, boots the declared servers, runs blind black-box acceptance first, then derives the test matrix from the diff itself, spawns
 `ui-reviewer`, audits the shipped tests itself, runs the inline checks, writes the `## Verification — <branch>` table into the
 task file + screenshots into `<tasks_dir>/<ID>.evidence/`, tears the env down, and returns ONE
 merged verdict table plus a `FAILING:` list. You consume the verdict; you drive no tool yourself.
@@ -523,9 +536,10 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
 - **End of run (all modes):** `orch-sync push` — reflect statuses + post the verification tables
   (no-op for `adhoc`/`manifest`; `linear-mcp` you push via MCP).
   Then `orch-ops` runs `orch-deps reap --apply` (every leftover agent worktree that is clean, pushed and
-  unlocked; the rest print as `keep`) and tears down or PRs the orch worktree per **Branch rule**.
+  unlocked; the rest print as `keep`), tears down or PRs the orch worktree per **Branch rule**, and releases the run lock
+  with `orch-state unlock <session-id>`.
 - **Context guard:** if context is getting long, finish the current task cleanly, run the **Security gate**
-  over the tasks finished so far, stop early, and print the resume command: `/junkd:orch <mode> [remaining-N] --base <last-finished-branch>` (a `free` run:
+  over the tasks finished so far, stop early, release the run lock (`orch-state unlock <session-id>`), and print the resume command: `/junkd:orch <mode> [remaining-N] --base <last-finished-branch>` (a `free` run:
   `/junkd:orch free <id>`). After an auto-merge of the last finished task its code is in `<base>`, so the resume
   command says `--base <base>` instead; with `auto_merge` on or off it carries the run's `--auto-merge` or
   `--no-auto-merge`, so a resume merges exactly when the run did. Every resume command you print ends with the run's settled stages,
@@ -626,7 +640,8 @@ outlives the orch worktree):
   task changed goes to the last task this invocation finished (in `--single-pr` `batch`, the last one merged into
   the integration branch). Each such task's verification section gets the line `security: FAIL` with, per
   finding, its severity, class and files; the task goes back to `in_progress` (`orch-state set <id> in_progress`; a free
-  run is still `in_progress` here: it only reaches `done` or `blocked` at End) to a **security fix round**:
+  run is still `in_progress` here — rewrite its `## Run state` with `stage: fix` and `security: <run dir> <finding ids>`
+  before spawning the security fix round — and it only reaches `done` or `blocked` at End) to a **security fix round**:
   - the same implementer while it is alive and under `implementer_ctx_k` (§0), else a fresh one, gets only its
     findings: their ids and the absolute run dir, where it reads each full finding (trace, scenario, fix). Its
     brief says: never copy a trace, scenario or fix into a commit message, code comment, PR or report; name a
@@ -641,7 +656,8 @@ outlives the orch worktree):
     conflict)`; `batch`: the fixed branches' ranges). With the `pr-monitor` stage on, start `pr-wait` again on
     each PR the fix pushed to.
   Security fix rounds count against the task's remaining rounds R, with at least one allowed. Still failing →
-  `orch-state set <id> blocked` with the reason `security` and the open findings' counts appended to the task
+  `orch-state set <id> blocked` with the reason `security` (for a `free` run, `orch-state --run set <id> blocked` with
+  the reason `security`) and the open findings' counts appended to the task
   file; its draft PR (in `--single-pr` the single PR) gets the line
   `Security: BLOCKED — <id>: <n> finding(s) ≥ <threshold>` (in a stack, so do the later stacked PRs that hold
   its code); the task is reported under `BACKLOG: BLOCKED` like any blocked task.
@@ -710,15 +726,16 @@ the coordinator appends `## Verification — <branch>` to it): frontmatter `id`,
 ```
 
 Rewrite `## Run state` after **every** stage transition, before the next spawn. Save each agent's returned report
-as `.orch/runs/<id>.evidence/<stage>-r<n>.md` and list it under `reports`.
+as `.orch/runs/<id>.evidence/<id>-<agent>[-r<n>].md` (matching the role files) and list it under `reports`.
 
 **Criteria.** No `/junkd:task-draft` and no egm, whatever `egm_enabled` says, and no interactive freeze ladder:
 a checklist in the source → its items verbatim (`criteria_source: verbatim`); none → derive them as §2 step 3 says
 (`criteria_source: derived`), without asking for approval; too thin → §2 step 4 on the plan file. Settle
 `critical:` as §2 says.
 
-**Loop.** `orch-state --run set <id> in_progress`, then the standard per-task loop: §3 (the plan, an implementer in
-its own worktree), §4 (a fresh `verify-coordinator`, handed the plan file as the task file), §5 (fix rounds up to R;
+**Loop.** Acquire the run lock with `orch-state lock <session-id>` before spawning (if refused → stop cleanly without
+modifying the plan file), then `orch-state --run set <id> in_progress`, then the standard per-task loop: §3 (the plan; **default to parallel execution wherever possible** — dispatch `lead-implementer` with file-disjoint slice worktrees + merge at the end whenever work can split into 2+ independent or file-disjoint areas, and choose a single serial `implementer` ONLY when parallel execution carries genuine high risk of breaking shared state, hard sequential dependencies, or severe conflicting edits), §4 (a fresh `verify-coordinator`, handed the plan file `.orch/runs/<id>.md` as the task file and
+`.orch/runs/<id>.evidence/` as the evidence dir, never the implementer's 5-section report or `## Plan`), §5 (fix rounds up to R;
 the plan's status stays `in_progress` until **End** sets `done` / `blocked` through `orch-state --run set`; the draft PR, its body led by "Criteria (derived — review these
 first)" when derived; Monitor PR with the `pr-monitor` stage on), then the **Security gate** on
 `<base>...<branch>` after verify PASS, before the outcome comment. The stages are settled as §0a says; a free run
@@ -727,7 +744,8 @@ the `.worktrees/orch` worktree and `orch/run` branch, the task-files draft PR, a
 
 **End.** Source a tracker item → post ONE comment on it with the outcome (`done` and the draft PR link, or
 `blocked` and the reason) and the §7 `SECURITY:` line (counts only), through the MCP on Linear or Jira; that MCP not connected → print the comment text for the user to post and say
-so in §7. Typed text → nothing posted. Then `orch-state --run set <id> done|blocked`. Then §7, its last line: `done` → `BACKLOG: DRAINED` (the run's one task is resolved; the
+so in §7. Typed text → nothing posted. Then `orch-state --run set <id> done|blocked` and release the run lock with
+`orch-state unlock <session-id>` (also release it on early stop / context guard). Then §7, its last line: `done` → `BACKLOG: DRAINED` (the run's one task is resolved; the
 backlog is not looked at); `blocked` → `BACKLOG: BLOCKED — <id>: <reason>`; stopped before either (context
 guard, a stop) → `BACKLOG: REMAINING — 1 (<id>); resume: /junkd:orch free <id>`.
 

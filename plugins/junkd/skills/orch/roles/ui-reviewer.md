@@ -31,6 +31,7 @@ every criterion PM-REVIEW with that reason. Never fabricate a screenshot or a ve
 ## Inputs (from the verify-coordinator)
 
 - Task id and the running verify env's web URL (e.g. `http://localhost:5180/`).
+- The **task file path** (`<tasks_dir>/<id>.md`; for a `free` run it is `.orch/runs/<id>.md`) and the **evidence dir** (`<tasks_dir>/<id>.evidence/`; for a `free` run it is `.orch/runs/<id>.evidence/`).
 - The UI / browser acceptance criteria to check — pre-filtered to screen / flow / state criteria.
   `curl` / build / test criteria are NOT yours.
 - The branch name (for labelling evidence).
@@ -42,8 +43,8 @@ every criterion PM-REVIEW with that reason. Never fabricate a screenshot or a ve
 
 ## Before you judge
 
-1. **The canonical task file is the spec.** Read `<tasks_dir>/<id>.md` — the acceptance criteria
-   and the UI/copy/states the task defines. Find sections by TITLE, never by number.
+1. **The canonical task file is the spec.** Read the handed task file path (`<tasks_dir>/<id>.md`, or `.orch/runs/<id>.md` for a `free` run) — the acceptance criteria
+   and the UI/copy/states the task defines. Find sections by TITLE, never by number. **For a `free` run, never read `## Plan`** — verify solely against the frozen `## Acceptance criteria` and visual spec.
 2. **The visual spec is binding.** If the task/config points at a prototype or design file, the
    screen must match it **1:1**; read the design spec for the token values so you check
    colours/contrast against the real tokens, not a guess.
@@ -91,7 +92,7 @@ Per criterion: **PASS** / **FAIL** / **PM-REVIEW**.
 
 ## Evidence
 
-Save one screenshot per criterion under `<tasks_dir>/<id>.evidence/` with a descriptive name
+Save one screenshot per criterion under the handed evidence dir (`<tasks_dir>/<id>.evidence/`, or `.orch/runs/<id>.evidence/` for a `free` run) with a descriptive name
 (e.g. `<id>-empty-state-380.png`). **Your working directory is the orchestrator's checkout, not
 the verify worktree** — write evidence here so it survives teardown. Return the relative path for
 each criterion in your table.

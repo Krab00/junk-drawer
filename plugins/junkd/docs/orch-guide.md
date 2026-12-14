@@ -323,8 +323,8 @@ never "did not look"), with evidence (`path:line`, a test, a task id). One more 
 changes in `git diff --stat <since>..<head>` that no spec row claims.
 
 The report, `.orch/direction/<YYYY-MM-DD>-<short-sha>.md`, holds a scorecard per spec, the merged table, the
-undocumented-work table and a Decisions list: one checkbox per `MISSING`, `CONTRADICTED` or undocumented row, with
-the two options "change code" and "update spec". The human decides which side moves; a confirmed "change code"
+undocumented-work table and a Decisions list: one checkbox per `PARTIAL`, `MISSING`, `CONTRADICTED` or undocumented row, with
+the two options "change code" and "update spec" (only `UNVERIFIABLE` is excluded). The human decides which side moves; a confirmed "change code"
 becomes an `orch-state new` task whose criterion quotes the spec sentence verbatim. The reply ends with
 `DIRECTION: <met>/<total> MET — <n> decisions in <path>`.
 

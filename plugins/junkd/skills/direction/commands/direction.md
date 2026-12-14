@@ -47,7 +47,7 @@ Brief each one with: the spec file's path, the repo root, `<since>` and `<head>`
   One row per requirement, in the file's order; a heading whose items are requirements of their own gets no row of its own.
 - The row quotes the requirement's sentence **verbatim** (the first sentence that states the claim), with its place in the file: the heading text or the item number.
 - The verdict is exactly one of:
-  - `MET`: the code at `<head>` does what the sentence says, and the evidence shows it (a test that asserts it is the best evidence).
+  - `MET`: the code at `<head>` satisfies every clause of the sentence with real code-path evidence (a test that asserts it is the best evidence). Never assign `MET` if any clause of the requirement is uncovered, unexercised, or backed only by a mock/stub without a real code path — those are `PARTIAL`.
   - `PARTIAL`: some of the sentence holds and some does not; the reasoning names the missing part.
   - `MISSING`: nothing in the code does it.
   - `CONTRADICTED`: the code does the opposite, or something the sentence rules out.
@@ -67,6 +67,10 @@ It returns only this table, and a last line `ROWS: <n>`:
 ```
 
 A row with a verdict outside the five, or a `MET`/`PARTIAL`/`CONTRADICTED` row with no evidence, goes back to its agent once, with the rule it broke.
+
+### Completeness check
+
+After each spec pass returns, check the spec file against the returned table to verify whether any requirement in the spec was omitted or multiple multi-part requirements were merged into a single row. Only when gaps or merges are detected, spawn one fresh read-only agent (the same class/model as the first pass) scoped strictly to the omitted or merged items, and merge its rows back into the spec's table in file order before §4.
 
 ## 4. One pass for undocumented work
 
@@ -125,8 +129,8 @@ Range: `<short since>..<short head>` (<since: given | last report <file> | run b
 
 - `<total>` counts every requirement row except `UNVERIFIABLE`: a sentence with no checkable claim is neither met nor missed.
   MET % is `<met>/<total>` rounded to a whole percent; with `<total>` 0 it is `0/0 = n/a`.
-- Every `MISSING`, `CONTRADICTED` and undocumented row is one decision, one checkbox, with the two options "change code" and "update spec".
-  `PARTIAL` and `UNVERIFIABLE` rows are no decision; the scorecard shows them.
+- Every `PARTIAL`, `MISSING`, `CONTRADICTED` and undocumented row is one decision, one checkbox, with the two options "change code" and "update spec".
+  Only `UNVERIFIABLE` rows are excluded from decisions; the scorecard shows them.
 - The decisions follow the order of the rows: requirement rows first, then undocumented rows.
 
 The last line of the reply is `DIRECTION: <met>/<total> MET — <n> decisions in <path>`, with the counts of the "All" row and the report's path.
