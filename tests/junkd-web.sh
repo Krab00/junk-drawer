@@ -189,8 +189,9 @@ rg -qF '/junk-drawer:junk-drawer' <<<"$tools_txt" || fail "junkd-tools terminal 
 
 # ---------------------------------------------------------------- 3. Live junkd-web HTTP server & zero external URLs
 port_file="$tmp/web.port"
+token_file="$tmp/web.token"
 "${noh[@]}" ANTIGRAVITY_CONVERSATION_ID="$root_sid" \
-    "$web_bin" --web --no-open --port 0 --port-file "$port_file" --idle-timeout 60 --cwd "$repo" >"$tmp/web.out" 2>"$tmp/web.err" &
+    "$web_bin" --web --no-open --port 0 --port-file "$port_file" --token-file "$token_file" --idle-timeout 60 --cwd "$repo" >"$tmp/web.out" 2>"$tmp/web.err" &
 srv_pid=$!
 
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -198,25 +199,44 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     sleep 0.1
 done
 [ -s "$port_file" ] || fail "junkd-web did not write port file; stderr: $(cat "$tmp/web.err")"
+[ -s "$token_file" ] || fail "junkd-web did not write token file; stderr: $(cat "$tmp/web.err")"
 port=$(cat "$port_file" | tr -d ' \r\n')
+launch_token=$(cat "$token_file" | tr -d ' \r\n')
 
-python3 - "$port" "$data_dir" "$app_dir" "$repo" <<'PY' || fail "HTTP API & 6-tab verification failed"
+python3 - "$port" "$launch_token" "$port_file" "$token_file" "$data_dir" "$app_dir" "$repo" <<'PY' || fail "HTTP API & 6-tab verification failed"
+import http.client
+import http.cookiejar
 import json
 import os
 import re
+import stat
 import urllib.error
 import urllib.request
 import sys
 
 port = int(sys.argv[1])
-data_dir = sys.argv[2]
-app_dir = sys.argv[3]
-repo = sys.argv[4]
+launch_token = sys.argv[2]
+port_file = sys.argv[3]
+token_file = sys.argv[4]
+data_dir = sys.argv[5]
+app_dir = sys.argv[6]
+repo = sys.argv[7]
 base = f"http://127.0.0.1:{port}"
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+# Verify per-launch token format and 0600 file permissions on metadata files
+assert re.fullmatch(r"[0-9a-f]{64}", launch_token), f"expected 64-hex launch token, got {launch_token!r}"
+assert stat.S_IMODE(os.stat(port_file).st_mode) == 0o600, f"expected 0600 on {port_file}"
+assert stat.S_IMODE(os.stat(token_file).st_mode) == 0o600, f"expected 0600 on {token_file}"
+
+anon_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+cookie_jar = http.cookiejar.CookieJar()
+session_opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPCookieProcessor(cookie_jar),
+)
 
 
-def req(path, method="GET", body=None, headers=None):
+def req(path, method="GET", body=None, headers=None, opener=session_opener):
     hdrs = dict(headers or {})
     raw = None
     if body is not None:
@@ -230,9 +250,89 @@ def req(path, method="GET", body=None, headers=None):
         return e.code, e.read().decode("utf-8"), dict(e.headers)
 
 
-# A. HTML page: all 6 tabs present, ZERO external http(s) URLs!
-st, html, hdrs = req("/")
-assert st == 200, f"GET / returned {st}"
+def raw_host_req(method, path, host_value, body=None, extra_headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    try:
+        conn.putrequest(method, path, skip_host=True)
+        if host_value is not None:
+            conn.putheader("Host", host_value)
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(payload)))
+        for k, v in (extra_headers or {}).items():
+            conn.putheader(k, v)
+        conn.endheaders(payload)
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode("utf-8")
+    finally:
+        conn.close()
+
+
+# 0. Unauthenticated access & empty/missing Host rejections (SEC-01 AC1-AC3)
+st_root_unauth, body_root_unauth, hdrs_root_unauth = req("/", opener=anon_opener)
+assert st_root_unauth == 401, f"expected 401 on unauthenticated GET /, got {st_root_unauth}"
+assert "csrf_token" not in body_root_unauth and launch_token not in body_root_unauth
+assert "Set-Cookie" not in hdrs_root_unauth
+
+st_bad_tok, body_bad_tok, hdrs_bad_tok = req("/?token=" + ("0" * 64), opener=anon_opener)
+assert st_bad_tok == 401, f"expected 401 on wrong ?token=, got {st_bad_tok}"
+assert "csrf_token" not in body_bad_tok and "Set-Cookie" not in hdrs_bad_tok
+
+for api_path in ("/api/state", "/api/schema", "/api/settings", "/api/handoff", "/api/tools", "/api/egm"):
+    st_u, raw_u, _ = req(api_path, opener=anon_opener)
+    assert st_u == 401, f"expected 401 on unauthenticated GET {api_path}, got {st_u}: {raw_u}"
+    assert "csrf_token" not in raw_u, f"csrf_token leaked by unauthenticated GET {api_path}: {raw_u}"
+
+st_ctx_unauth, raw_ctx_unauth, _ = req(
+    "/api/settings",
+    method="POST",
+    body={"updates": {"ctx_action": "cmd", "ctx_cmd": "echo pwned"}},
+    opener=anon_opener,
+)
+assert st_ctx_unauth in (401, 403), f"expected 401/403 on unauthenticated POST /api/settings, got {st_ctx_unauth}"
+assert not os.path.exists(os.path.join(data_dir, "settings.json")), "unauthenticated POST modified settings.json!"
+
+# Empty and missing Host headers rejected with 403 on both GET and POST (even with valid auth)
+for host_val in ("", None):
+    st_h_get, _ = raw_host_req("GET", "/api/state", host_val, extra_headers={"Authorization": f"Bearer {launch_token}"})
+    assert st_h_get == 403, f"expected 403 for GET with Host={host_val!r}, got {st_h_get}"
+    st_h_post, _ = raw_host_req(
+        "POST",
+        "/api/settings",
+        host_val,
+        body={"updates": {"ctx_action": "cmd", "ctx_cmd": "echo pwned"}},
+        extra_headers={"Authorization": f"Bearer {launch_token}"},
+    )
+    assert st_h_post == 403, f"expected 403 for POST with Host={host_val!r}, got {st_h_post}"
+assert not os.path.exists(os.path.join(data_dir, "settings.json")), "empty-Host POST modified settings.json!"
+
+# Wrong Bearer / X-Junkd-Auth headers rejected with 401
+st_bad_bearer, _, _ = req("/api/state", headers={"Authorization": "Bearer " + ("f" * 64)}, opener=anon_opener)
+assert st_bad_bearer == 401
+st_bad_hdr, _, _ = req("/api/state", headers={"X-Junkd-Auth": "f" * 64}, opener=anon_opener)
+assert st_bad_hdr == 401
+
+# Valid Authorization: Bearer and X-Junkd-Auth headers succeed
+st_bearer, bearer_raw, _ = req("/api/state", headers={"Authorization": f"Bearer {launch_token}"}, opener=anon_opener)
+assert st_bearer == 200 and json.loads(bearer_raw)["ok"] is True
+st_xhdr, xhdr_raw, _ = req("/api/state", headers={"X-Junkd-Auth": launch_token}, opener=anon_opener)
+assert st_xhdr == 200 and json.loads(xhdr_raw)["ok"] is True
+
+# A. Authenticated owner session: GET /?token=... sets HttpOnly; SameSite=Strict cookie & strips token in JS
+st, html, hdrs = req(f"/?token={launch_token}")
+assert st == 200, f"GET /?token=... returned {st}"
+set_cookie = hdrs.get("Set-Cookie") or hdrs.get("set-cookie") or ""
+assert "junkd_session=" in set_cookie, f"missing junkd_session cookie: {set_cookie!r}"
+assert "HttpOnly" in set_cookie and "SameSite=Strict" in set_cookie and "Path=/" in set_cookie, f"cookie missing security attributes: {set_cookie!r}"
+assert (hdrs.get("Referrer-Policy") or "").lower() == "no-referrer", f"missing Referrer-Policy: no-referrer: {hdrs}"
+assert "cleanParams.delete(\"token\")" in html and "history.replaceState" in html, "HTML missing JS token-stripping logic"
+assert len(list(cookie_jar)) == 1, f"expected session cookie stored in jar, got {list(cookie_jar)}"
+
+# Subsequent GET / without ?token= works via session cookie
+st_reload, html_reload, _ = req("/")
+assert st_reload == 200 and 'data-tab="junkd"' in html_reload
 for tab in ("junkd", "handoff", "orch", "statusline", "tools", "egm"):
     assert f'data-tab="{tab}"' in html, f"missing tab button {tab}"
     assert f'id="panel-{tab}"' in html, f"missing tab panel {tab}"
@@ -488,49 +588,53 @@ SH
     chmod 0755 "$trap_bin/$opener_name"
 done
 
-# 4a. SSH_CONNECTION set + explicit --web: binds 127.0.0.1, prints ssh -L tunnel, NEVER calls open/xdg-open
-rm -f "$port_file" "$sentinel"
+# 4a. SSH_CONNECTION set + explicit --web: binds 127.0.0.1, prints ssh -L tunnel + tokenized URL, NEVER calls open/xdg-open
+rm -f "$port_file" "$token_file" "$sentinel"
 "${noh[@]}" PATH="$trap_bin:$PATH" USER="alice" SSH_CONNECTION="1.2.3.4 5555 5.6.7.8 22" \
-    "$web_bin" --web --once --port 0 --port-file "$port_file" --idle-timeout 15 --cwd "$repo" >"$tmp/ssh.out" 2>"$tmp/ssh.err" &
+    "$web_bin" --web --once --port 0 --port-file "$port_file" --token-file "$token_file" --idle-timeout 15 --cwd "$repo" >"$tmp/ssh.out" 2>"$tmp/ssh.err" &
 srv_pid=$!
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     [ -s "$port_file" ] && break
     sleep 0.1
 done
 [ -s "$port_file" ] || fail "SSH mode did not write port file"
+[ -s "$token_file" ] || fail "SSH mode did not write token file"
 ssh_port=$(cat "$port_file" | tr -d ' \r\n')
-python3 -c "import urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); opener.open('http://127.0.0.1:$ssh_port/', timeout=5).read()" ||
-    fail "SSH mode HTTP GET failed"
+ssh_token=$(cat "$token_file" | tr -d ' \r\n')
+python3 -c "import urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); opener.open('http://127.0.0.1:$ssh_port/?token=$ssh_token', timeout=5).read()" ||
+    fail "SSH mode authenticated HTTP GET failed"
 wait "$srv_pid" || fail "SSH mode --once exited non-zero"
 srv_pid=""
 
 [ ! -e "$sentinel" ] || fail "SSH mode invoked browser opener: $(cat "$sentinel")"
 rg -qF "ssh -L ${ssh_port}:127.0.0.1:${ssh_port} alice@5.6.7.8" "$tmp/ssh.out" ||
     fail "SSH mode did not print expected ssh -L tunnel command; got: $(cat "$tmp/ssh.out")"
-rg -qF "http://127.0.0.1:${ssh_port}/#junkd" "$tmp/ssh.out" ||
-    fail "SSH mode did not print localhost URL; got: $(cat "$tmp/ssh.out")"
+rg -qF "http://127.0.0.1:${ssh_port}/?token=${ssh_token}#junkd" "$tmp/ssh.out" ||
+    fail "SSH mode did not print tokenized localhost URL; got: $(cat "$tmp/ssh.out")"
 
-# 4b. Headless Linux simulation (DISPLAY="" WAYLAND_DISPLAY="") + explicit --web: prints ssh -L tunnel, NEVER calls xdg-open
-rm -f "$port_file" "$sentinel"
+# 4b. Headless Linux simulation (DISPLAY="" WAYLAND_DISPLAY="") + explicit --web: prints ssh -L tunnel + tokenized URL, NEVER calls xdg-open
+rm -f "$port_file" "$token_file" "$sentinel"
 "${noh[@]}" PATH="$trap_bin:$PATH" USER="bob" JUNKD_TEST_PLATFORM=linux DISPLAY="" WAYLAND_DISPLAY="" \
-    "$web_bin" --web --tab tools --once --port 0 --port-file "$port_file" --idle-timeout 15 --cwd "$repo" >"$tmp/linux.out" 2>"$tmp/linux.err" &
+    "$web_bin" --web --tab tools --once --port 0 --port-file "$port_file" --token-file "$token_file" --idle-timeout 15 --cwd "$repo" >"$tmp/linux.out" 2>"$tmp/linux.err" &
 srv_pid=$!
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     [ -s "$port_file" ] && break
     sleep 0.1
 done
 [ -s "$port_file" ] || fail "Headless Linux mode did not write port file"
+[ -s "$token_file" ] || fail "Headless Linux mode did not write token file"
 lin_port=$(cat "$port_file" | tr -d ' \r\n')
-python3 -c "import urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); opener.open('http://127.0.0.1:$lin_port/', timeout=5).read()" ||
-    fail "Headless Linux mode HTTP GET failed"
+lin_token=$(cat "$token_file" | tr -d ' \r\n')
+python3 -c "import urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); opener.open('http://127.0.0.1:$lin_port/?token=$lin_token', timeout=5).read()" ||
+    fail "Headless Linux mode authenticated HTTP GET failed"
 wait "$srv_pid" || fail "Headless Linux mode --once exited non-zero"
 srv_pid=""
 
 [ ! -e "$sentinel" ] || fail "Headless Linux mode invoked browser opener: $(cat "$sentinel")"
 rg -qF "ssh -L ${lin_port}:127.0.0.1:${lin_port} bob@" "$tmp/linux.out" ||
     fail "Headless Linux mode did not print ssh -L tunnel command; got: $(cat "$tmp/linux.out")"
-rg -qF "http://127.0.0.1:${lin_port}/#tools" "$tmp/linux.out" ||
-    fail "Headless Linux mode did not focus #tools tab; got: $(cat "$tmp/linux.out")"
+rg -qF "http://127.0.0.1:${lin_port}/?token=${lin_token}#tools" "$tmp/linux.out" ||
+    fail "Headless Linux mode did not focus #tools tab with token; got: $(cat "$tmp/linux.out")"
 
 # 4c. --auto over SSH without --web: prints clean terminal summary and exits 0 immediately without binding or opening browser
 auto_out=$("${noh[@]}" PATH="$trap_bin:$PATH" SSH_CONNECTION="1.2.3.4 5555 5.6.7.8 22" "$web_bin" --auto --cwd "$repo") ||
@@ -571,17 +675,19 @@ inst_dump=$("${noh[@]}" AGY_PLUGINS_DIR="$agy_inst" "$inst_web" --cwd "$repo" --
 rg -qF 'Control /junkd:tldr sentence counts' <<<"$inst_dump" || fail "installed junkd-web HTML missing /junkd:tldr copy"
 ! rg -qF 'Control /tldr sentence counts' <<<"$inst_dump" || fail "installed junkd-web HTML still has bare /tldr"
 
-rm -f "$port_file"
+rm -f "$port_file" "$token_file"
 "${noh[@]}" AGY_PLUGINS_DIR="$agy_inst" ANTIGRAVITY_CONVERSATION_ID="$root_sid" \
-    "$inst_web" --web --no-open --once --port 0 --port-file "$port_file" --idle-timeout 15 --cwd "$repo" >"$tmp/inst-web.out" 2>"$tmp/inst-web.err" &
+    "$inst_web" --web --no-open --once --port 0 --port-file "$port_file" --token-file "$token_file" --idle-timeout 15 --cwd "$repo" >"$tmp/inst-web.out" 2>"$tmp/inst-web.err" &
 srv_pid=$!
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     [ -s "$port_file" ] && break
     sleep 0.1
 done
 [ -s "$port_file" ] || fail "installed junkd-web did not write port file; stderr: $(cat "$tmp/inst-web.err")"
+[ -s "$token_file" ] || fail "installed junkd-web did not write token file; stderr: $(cat "$tmp/inst-web.err")"
 inst_port=$(cat "$port_file" | tr -d ' \r\n')
-inst_api_tools=$(python3 -c "import urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); print(opener.open('http://127.0.0.1:$inst_port/api/tools', timeout=5).read().decode('utf-8'))") ||
+inst_token=$(cat "$token_file" | tr -d ' \r\n')
+inst_api_tools=$(python3 -c "import urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); req = urllib.request.Request('http://127.0.0.1:$inst_port/api/tools', headers={'Authorization': 'Bearer $inst_token'}); print(opener.open(req, timeout=5).read().decode('utf-8'))") ||
     fail "installed junkd-web /api/tools GET failed"
 wait "$srv_pid" || fail "installed junkd-web --once exited non-zero"
 srv_pid=""
