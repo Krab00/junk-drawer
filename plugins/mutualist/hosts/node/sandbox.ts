@@ -179,36 +179,37 @@ export function buildBwrapArgs(spec: SandboxBuildSpec): string[] {
     '--tmpfs', '/tmp',
   ]
 
-  // Private RW temp dir (never re-bind host /tmp directly)
-  const tmpInfo = inspect(tmpDir)
-  const realTmpDir = tmpInfo?.realPath ? assertSafeSandboxPath(tmpInfo.realPath, 'tmpDir realPath') : undefined
-  if (tmpDir !== '/tmp') {
-    args.push('--bind', tmpDir, tmpDir)
-  }
-  if (realTmpDir && realTmpDir !== tmpDir && realTmpDir !== '/tmp') {
-    args.push('--bind', realTmpDir, realTmpDir)
-  }
-
-  // Bind cwd RO AFTER --tmpfs /tmp so repos under /tmp remain accessible
+  // Bind cwd RO AFTER --tmpfs /tmp so repos under /tmp remain accessible,
+  // while never re-binding '/' or '/tmp' (which would override --tmpfs /tmp and expose host /tmp).
   const cwdInfo = inspect(cwd)
   const realCwd = cwdInfo?.realPath ? assertSafeSandboxPath(cwdInfo.realPath, 'cwd realPath') : undefined
-  if (cwd !== '/') {
+  if (cwd !== '/' && cwd !== '/tmp') {
     args.push('--ro-bind', cwd, cwd)
   }
-  if (realCwd && realCwd !== cwd && realCwd !== '/') {
+  if (realCwd && realCwd !== cwd && realCwd !== '/' && realCwd !== '/tmp') {
     args.push('--ro-bind', realCwd, realCwd)
   }
 
-  // In write mode, bind writeRoot RW AFTER cwd RO bind
+  // In write mode, bind writeRoot RW AFTER cwd RO bind (never exposing '/' or host '/tmp')
   if (writeRoot !== undefined) {
     const wrInfo = inspect(writeRoot)
     const realWriteRoot = wrInfo?.realPath ? assertSafeSandboxPath(wrInfo.realPath, 'writeRoot realPath') : undefined
-    if (writeRoot !== '/') {
+    if (writeRoot !== '/' && writeRoot !== '/tmp') {
       args.push('--bind', writeRoot, writeRoot)
     }
-    if (realWriteRoot && realWriteRoot !== writeRoot && realWriteRoot !== '/') {
+    if (realWriteRoot && realWriteRoot !== writeRoot && realWriteRoot !== '/' && realWriteRoot !== '/tmp') {
       args.push('--bind', realWriteRoot, realWriteRoot)
     }
+  }
+
+  // Private RW temp dir AFTER cwd/writeRoot binds so an ancestor cwd never shadows tmpDir RO
+  const tmpInfo = inspect(tmpDir)
+  const realTmpDir = tmpInfo?.realPath ? assertSafeSandboxPath(tmpInfo.realPath, 'tmpDir realPath') : undefined
+  if (tmpDir !== '/' && tmpDir !== '/tmp') {
+    args.push('--bind', tmpDir, tmpDir)
+  }
+  if (realTmpDir && realTmpDir !== tmpDir && realTmpDir !== '/' && realTmpDir !== '/tmp') {
+    args.push('--bind', realTmpDir, realTmpDir)
   }
 
   // Collect sensitive paths AFTER cwd/writeRoot binds so secret masks ALWAYS win
@@ -275,6 +276,7 @@ export function buildSeatbeltProfile(spec: SeatbeltProfileSpec): string {
   const seenAllowSubpaths = new Set<string>()
   const addAllowSubpath = (raw: string, label: string) => {
     const norm = assertSafeSandboxPath(raw, label)
+    if (norm === '/') return
     if (!seenAllowSubpaths.has(norm)) {
       seenAllowSubpaths.add(norm)
       allowWriteClauses.push(`(subpath "${escapeSbplString(norm)}")`)
@@ -282,7 +284,7 @@ export function buildSeatbeltProfile(spec: SeatbeltProfileSpec): string {
     const info = inspect(norm)
     if (info?.realPath) {
       const normReal = assertSafeSandboxPath(info.realPath, `${label} realPath`)
-      if (!seenAllowSubpaths.has(normReal)) {
+      if (normReal !== '/' && !seenAllowSubpaths.has(normReal)) {
         seenAllowSubpaths.add(normReal)
         allowWriteClauses.push(`(subpath "${escapeSbplString(normReal)}")`)
       }
@@ -355,6 +357,22 @@ export function buildSandboxCommand(
     return { cmd: 'bwrap', args: buildBwrapArgs(spec) }
   }
   return { cmd: 'sandbox-exec', args: buildSeatbeltArgs(spec) }
+}
+
+const WRAPPER_EXEC_ERR_RE =
+  /No such file or directory|Permission denied|Not a directory|Exec format error|Is a directory/i
+
+export function isSandboxWrapperExecError(
+  backend: 'bwrap' | 'seatbelt',
+  res: { exitCode: number; stdout: string; stderr: string },
+): boolean {
+  if (res.exitCode === 0 || res.stdout !== '') return false
+  const err = res.stderr.trim()
+  if (!err || !WRAPPER_EXEC_ERR_RE.test(err)) return false
+  if (backend === 'bwrap') {
+    return /^bwrap:\s*execvp\b/im.test(err)
+  }
+  return /^sandbox-exec:\s*/im.test(err)
 }
 
 function defaultRunProbe(cmd: string, args: readonly string[]): ProbeRunnerResult {

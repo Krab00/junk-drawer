@@ -1,14 +1,15 @@
 import { spawn } from 'node:child_process'
+import { constants as fsConstants } from 'node:fs'
 import type { Stats } from 'node:fs'
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type { AgentMode, Deps, ExecResult, FetchInit, FetchStreamResult, FsDirEntry, FsStat, HttpResponse } from '../../core/contract'
 import { discoverContextTokens } from '../../core/endpoints'
 import { isWithinRoot, realPathOf } from '../../core/tools'
 import { runnerRefusal, shellRefusal } from './policy'
 import type { Policy } from './policy'
-import { buildSandboxCommand, probeSandbox, scrubEnv } from './sandbox'
+import { buildSandboxCommand, isSandboxWrapperExecError, probeSandbox, scrubEnv } from './sandbox'
 import type { SandboxProbeResult } from './sandbox'
 
 const MAX_EXEC_STREAM_BYTES = 4 * 1024 * 1024 // 4 MiB per stream (core/runners.ts limit)
@@ -186,6 +187,44 @@ function spawnBounded(
   })
 }
 
+async function checkExecutableForExecArgv(
+  cmd: string,
+  cwd: string,
+  pathEnv: string | undefined,
+): Promise<ExecResult | undefined> {
+  if (!cmd || cmd.includes('\0')) {
+    return { exitCode: -1, stdout: '', stderr: `spawn ${cmd} ENOENT`, spawnError: true }
+  }
+  const inspectCandidate = async (candidate: string): Promise<'ok' | 'ENOENT' | 'EACCES' | 'EISDIR' | 'ENOTDIR'> => {
+    try {
+      const st = await stat(candidate)
+      if (st.isDirectory()) return 'EISDIR'
+      await access(candidate, fsConstants.X_OK)
+      return 'ok'
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code === 'EACCES') return 'EACCES'
+      if (code === 'ENOTDIR') return 'ENOTDIR'
+      return 'ENOENT'
+    }
+  }
+  if (cmd.includes('/')) {
+    const status = await inspectCandidate(resolve(cwd, cmd))
+    if (status === 'ok') return undefined
+    return { exitCode: -1, stdout: '', stderr: `spawn ${cmd} ${status}`, spawnError: true }
+  }
+  const dirs = (pathEnv !== undefined ? pathEnv : '/usr/bin:/bin').split(':')
+  let sawAccessErr = false
+  for (const dir of dirs) {
+    const candidate = resolve(dir || cwd, cmd)
+    const status = await inspectCandidate(candidate)
+    if (status === 'ok') return undefined
+    if (status === 'EACCES') sawAccessErr = true
+  }
+  const code = sawAccessErr ? 'EACCES' : 'ENOENT'
+  return { exitCode: -1, stdout: '', stderr: `spawn ${cmd} ${code}`, spawnError: true }
+}
+
 async function runWithSandbox(
   cmd: string,
   args: readonly string[],
@@ -200,6 +239,11 @@ async function runWithSandbox(
     secretPaths: readonly string[]
   },
 ): Promise<ExecResult> {
+  const baseEnv = scrubEnv(process.env)
+  if (!opts.rejectOnSpawnError) {
+    const preErr = await checkExecutableForExecArgv(cmd, opts.cwd, baseEnv.PATH)
+    if (preErr) return preErr
+  }
   const tmpDir = await mkdtemp(join(tmpdir(), 'mutualist-sbx-'))
   try {
     const wrapped = buildSandboxCommand(opts.backend, {
@@ -212,18 +256,27 @@ async function runWithSandbox(
       secretPaths: opts.secretPaths,
     })
     const env: Record<string, string> = {
-      ...scrubEnv(process.env),
+      ...baseEnv,
       TMPDIR: tmpDir,
       TMP: tmpDir,
       TEMP: tmpDir,
     }
-    return await spawnBounded(wrapped.cmd, wrapped.args, {
+    const res = await spawnBounded(wrapped.cmd, wrapped.args, {
       cwd: opts.cwd,
       timeoutMs: opts.timeoutMs,
       signal: opts.signal,
       rejectOnSpawnError: opts.rejectOnSpawnError,
       env,
     })
+    if (!opts.rejectOnSpawnError && !res.spawnError && isSandboxWrapperExecError(opts.backend, res)) {
+      return {
+        exitCode: -1,
+        stdout: '',
+        stderr: res.stderr,
+        spawnError: true,
+      }
+    }
+    return res
   } finally {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined)
   }

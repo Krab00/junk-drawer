@@ -12,6 +12,7 @@ import {
   DEFAULT_SECRET_RELATIVE_PATHS,
   defaultHomeSecretPaths,
   escapeSbplString,
+  isSandboxWrapperExecError,
   probeSandbox,
   resetSandboxProbeCache,
   scrubEnv,
@@ -91,19 +92,20 @@ test('AC1: buildBwrapArgs builds offline RO/RW mounts, /tmp-safe cwd order, and 
 
     assert.ok(idxRoot >= 0)
     assert.ok(idxTmpfsTmp > idxRoot)
-    assert.ok(idxBindTmp > idxTmpfsTmp)
     // cwd under /tmp MUST be mounted AFTER --tmpfs /tmp
     assert.ok(idxCwdRo > idxTmpfsTmp)
+    // tmpDir RW bind MUST come AFTER cwd RO bind so an ancestor cwd never shadows tmpDir RO
+    assert.ok(idxBindTmp > idxCwdRo)
     // RO mode has NO RW bind for writeRoot
     assert.equal(idxOfTriple(roArgs, '--bind', writeRoot, writeRoot), -1)
-    // Secret masks come AFTER cwd bind
-    assert.ok(idxAwsMask > idxCwdRo)
-    assert.ok(idxSshMask > idxCwdRo)
-    assert.ok(idxRealSshMask > idxCwdRo)
-    assert.ok(idxCfgMask > idxCwdRo)
-    assert.ok(idxEpMask > idxCwdRo)
-    assert.ok(idxSymKeyMask > idxCwdRo)
-    assert.ok(idxRealKeyMask > idxCwdRo)
+    // Secret masks come AFTER cwd and tmpDir binds
+    assert.ok(idxAwsMask > idxBindTmp)
+    assert.ok(idxSshMask > idxBindTmp)
+    assert.ok(idxRealSshMask > idxBindTmp)
+    assert.ok(idxCfgMask > idxBindTmp)
+    assert.ok(idxEpMask > idxBindTmp)
+    assert.ok(idxSymKeyMask > idxBindTmp)
+    assert.ok(idxRealKeyMask > idxBindTmp)
     // Non-existent ~/.kube skipped gracefully
     assert.equal(idxOfPair(roArgs, '--tmpfs', join(th.home, '.kube')), -1)
     // Descendant file inside already-masked ~/.config/mutualist does not emit redundant mask
@@ -123,9 +125,41 @@ test('AC1: buildBwrapArgs builds offline RO/RW mounts, /tmp-safe cwd order, and 
     })
     const rwIdxCwd = idxOfTriple(rwArgs, '--ro-bind', cwd, cwd)
     const rwIdxWrite = idxOfTriple(rwArgs, '--bind', writeRoot, writeRoot)
+    const rwIdxTmp = idxOfTriple(rwArgs, '--bind', tmpDir, tmpDir)
     const rwIdxEpMask = idxOfTriple(rwArgs, '--ro-bind', '/dev/null', epInsideWrite)
     assert.ok(rwIdxWrite > rwIdxCwd)
-    assert.ok(rwIdxEpMask > rwIdxWrite, 'secret mask must come AFTER writeRoot RW bind')
+    assert.ok(rwIdxTmp > rwIdxWrite)
+    assert.ok(rwIdxEpMask > rwIdxTmp, 'secret mask must come AFTER writeRoot and tmpDir RW binds')
+
+    // cwd === '/tmp' (and writeRoot === '/tmp') MUST NOT re-bind /tmp over --tmpfs /tmp or shadow tmpDir
+    const tmpCwdArgs = buildBwrapArgs({
+      cmd: 'bash',
+      args: ['-c', 'pwd'],
+      cwd: '/tmp',
+      writeRoot: '/tmp',
+      tmpDir,
+      home: th.home,
+    })
+    assert.ok(idxOfPair(tmpCwdArgs, '--tmpfs', '/tmp') >= 0)
+    assert.equal(idxOfTriple(tmpCwdArgs, '--ro-bind', '/tmp', '/tmp'), -1)
+    assert.equal(idxOfTriple(tmpCwdArgs, '--bind', '/tmp', '/tmp'), -1)
+    assert.ok(idxOfTriple(tmpCwdArgs, '--bind', tmpDir, tmpDir) > idxOfPair(tmpCwdArgs, '--tmpfs', '/tmp'))
+    assert.deepEqual(tmpCwdArgs.slice(-6), ['--chdir', '/tmp', '--', 'bash', '-c', 'pwd'])
+
+    // Ancestor cwd containing tmpDir: --bind tmpDir comes AFTER --ro-bind cwd so tmpDir remains writable
+    const nestedTmp = join(cwd, 'nested-sbx-tmp')
+    mkdirSync(nestedTmp, { recursive: true })
+    const ancestorArgs = buildBwrapArgs({
+      cmd: 'bash',
+      args: ['-c', 'true'],
+      cwd,
+      tmpDir: nestedTmp,
+      home: th.home,
+    })
+    assert.ok(
+      idxOfTriple(ancestorArgs, '--bind', nestedTmp, nestedTmp) > idxOfTriple(ancestorArgs, '--ro-bind', cwd, cwd),
+      'tmpDir RW bind must follow ancestor cwd RO bind',
+    )
 
     // Rejects unsafe paths
     assert.throws(() => assertSafeSandboxPath('relative/path'), /absolute/)
@@ -190,6 +224,15 @@ test('AC1: buildSeatbeltProfile & buildSeatbeltArgs generate valid SBPL with esc
   assert.ok(rwProfile.includes('(subpath "/Users/alice/proj \\"quoted\\" \\\\dir")'))
   assert.ok(rwProfile.includes('(literal "/Users/alice/secret \\"a\\"\\\\b.key")'))
 
+  // Never allow (subpath "/") in Seatbelt allow file-write*
+  const rootGuarded = buildSeatbeltProfile({
+    cwd: '/Users/alice/work',
+    tmpDir: '/var/folders/tmp-sbx',
+    writeRoot: '/',
+    inspectPath: mockInspect,
+  })
+  assert.equal(rootGuarded.includes('(subpath "/")'), false)
+
   // Escaping & control char rejection
   assert.equal(escapeSbplString('a\\b"c'), 'a\\\\b\\"c')
   assert.throws(() => escapeSbplString('bad\nline'), /control/)
@@ -233,6 +276,15 @@ test('AC2: scrubEnv allows only safe vars and strips host secrets in unit and sp
       ANTIGRAVITY_AGENT: '1',
       ANTIGRAVITY_CONVERSATION_ID: 'conv-123',
       AWS_SECRET_ACCESS_KEY: 'dummy-aws-secret-value',
+      LD_PRELOAD: '/tmp/evil.so',
+      LD_LIBRARY_PATH: '/tmp/evil-lib',
+      DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+      NODE_OPTIONS: '--require /tmp/evil.js',
+      BASH_ENV: '/tmp/evil.sh',
+      ENV: '/tmp/evil-sh.sh',
+      PYTHONPATH: '/tmp/evil-py',
+      PERL5OPT: '-Mevil',
+      RUBYOPT: '-revil',
       CUSTOM_EXTRA: 'extra-ok',
     },
     ['CUSTOM_EXTRA'],
@@ -247,7 +299,8 @@ test('AC2: scrubEnv allows only safe vars and strips host secrets in unit and sp
   for (const strip of [
     'GH_TOKEN', 'GITHUB_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'LINEAR_API_KEY',
     'HF_TOKEN', 'OP_SERVICE_ACCOUNT_TOKEN', 'ANTIGRAVITY_AGENT', 'ANTIGRAVITY_CONVERSATION_ID',
-    'AWS_SECRET_ACCESS_KEY',
+    'AWS_SECRET_ACCESS_KEY', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES',
+    'NODE_OPTIONS', 'BASH_ENV', 'ENV', 'PYTHONPATH', 'PERL5OPT', 'RUBYOPT',
   ]) {
     assert.equal(strip in scrubbed, false, `expected ${strip} to be stripped`)
   }
@@ -656,6 +709,124 @@ test('AC5: doctor reports live OS sandbox status for both available and unavaila
       assert.equal(offRep.policy.runners_sandboxed, false)
     } finally {
       resetSandboxProbeCache()
+    }
+  } finally {
+    th.cleanup()
+  }
+})
+
+test('AC7: sandboxed execArgv preserves spawnError: true for missing/unexecutable binaries and wrapper exec failures', async () => {
+  // 1. Wrapper exec-failure classification for both Linux bwrap and macOS seatbelt
+  assert.equal(
+    isSandboxWrapperExecError('bwrap', {
+      exitCode: 1,
+      stdout: '',
+      stderr: 'bwrap: execvp definitely-not-a-real-binary-mut06: No such file or directory\n',
+    }),
+    true,
+  )
+  assert.equal(
+    isSandboxWrapperExecError('bwrap', {
+      exitCode: 1,
+      stdout: '',
+      stderr: 'bwrap: execvp /tmp/noexec: Permission denied\n',
+    }),
+    true,
+  )
+  assert.equal(
+    isSandboxWrapperExecError('seatbelt', {
+      exitCode: 71,
+      stdout: '',
+      stderr: 'sandbox-exec: definitely-not-a-real-binary-mut06: No such file or directory\n',
+    }),
+    true,
+  )
+  assert.equal(
+    isSandboxWrapperExecError('seatbelt', {
+      exitCode: 71,
+      stdout: '',
+      stderr: 'sandbox-exec: /tmp/badfmt: Exec format error\n',
+    }),
+    true,
+  )
+  // Normal non-zero command failures or stdout output must NOT be classified as spawnError
+  assert.equal(
+    isSandboxWrapperExecError('bwrap', {
+      exitCode: 1,
+      stdout: 'some output',
+      stderr: 'bwrap: execvp foo: No such file or directory\n',
+    }),
+    false,
+  )
+  assert.equal(
+    isSandboxWrapperExecError('bwrap', {
+      exitCode: 1,
+      stdout: '',
+      stderr: 'opencode: error: model not found\n',
+    }),
+    false,
+  )
+  assert.equal(
+    isSandboxWrapperExecError('seatbelt', {
+      exitCode: 2,
+      stdout: '',
+      stderr: 'pi: invalid flag\n',
+    }),
+    false,
+  )
+
+  // 2. End-to-end deps.execArgv with mocked available sandbox (bwrap & seatbelt) on missing/unexecutable binaries
+  const th = tempHome()
+  try {
+    const projDir = join(th.root, 'proj')
+    mkdirSync(projDir, { recursive: true })
+    const nonExecFile = join(projDir, 'plain.txt')
+    writeFileSync(nonExecFile, '#!/bin/sh\necho hi\n', { mode: 0o644 })
+
+    for (const backend of ['bwrap', 'seatbelt'] as const) {
+      const deps = makeNodeDeps({
+        dataDir: join(th.home, '.local', 'share', 'mutualist'),
+        home: th.home,
+        readDenyRoots: [],
+        sessionCwd: projDir,
+        policy: {
+          allowWrite: false,
+          allowShell: false,
+          allowRunners: true,
+          configPath: join(th.home, '.config', 'mutualist', 'config.json'),
+        },
+        newId: () => `sbx-missing-${backend}`,
+        signal: new AbortController().signal,
+        sandboxProbe: () => ({ backend, available: true }),
+      })
+
+      const missingBare = await deps.execArgv!(['definitely-not-a-real-binary-mut06'], {
+        cwd: projDir,
+        timeoutMs: 2000,
+      })
+      assert.equal(missingBare.spawnError, true, `${backend}: bare missing bin must set spawnError`)
+      assert.equal(missingBare.exitCode, -1, `${backend}: bare missing bin must set exitCode -1`)
+      assert.ok(missingBare.stderr.includes('ENOENT'))
+
+      const missingAbs = await deps.execArgv!([join(projDir, 'nope-bin')], {
+        cwd: projDir,
+        timeoutMs: 2000,
+      })
+      assert.equal(missingAbs.spawnError, true)
+      assert.equal(missingAbs.exitCode, -1)
+      assert.ok(missingAbs.stderr.includes('ENOENT'))
+
+      const dirTarget = await deps.execArgv!([projDir], { cwd: projDir, timeoutMs: 2000 })
+      assert.equal(dirTarget.spawnError, true)
+      assert.equal(dirTarget.exitCode, -1)
+      assert.ok(dirTarget.stderr.includes('EISDIR'))
+
+      if (process.getuid?.() !== 0) {
+        const nonExec = await deps.execArgv!([nonExecFile], { cwd: projDir, timeoutMs: 2000 })
+        assert.equal(nonExec.spawnError, true)
+        assert.equal(nonExec.exitCode, -1)
+        assert.ok(nonExec.stderr.includes('EACCES'))
+      }
     }
   } finally {
     th.cleanup()
