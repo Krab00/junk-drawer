@@ -2169,6 +2169,43 @@ test('AC1 (MUT-05): portable grep and glob enforce write_root containment, symli
   expect(await runTool(call('grep', { pattern: '(', path: '/etc' }), '/work', f.deps)).toContain('Error: grep: invalid regular expression:')
 })
 
+test('AC1 (MUT-05): portable grep and glob refuse missing paths outside write_root lexically without calling statFile', async () => {
+  const f = fakeTree()
+  const statCalls: string[] = []
+  const realPathCalls: string[] = []
+  const listDirCalls: string[] = []
+  const origStat = f.deps.statFile!
+  const origReal = f.deps.realPath!
+  const origList = f.deps.listDir!
+  f.deps.statFile = async (p, o) => { statCalls.push(p); return origStat(p, o) }
+  f.deps.realPath = async p => { realPathCalls.push(p); return origReal(p) }
+  f.deps.listDir = async p => { listDirCalls.push(p); return origList(p) }
+
+  for (const [tool, rawPath, resolved] of [
+    ['grep', '/etc/nonexistent', '/etc/nonexistent'],
+    ['grep', '../missing-outside', '/missing-outside'],
+    ['glob', '/etc/nonexistent', '/etc/nonexistent'],
+    ['glob', '../missing-outside', '/missing-outside'],
+  ] as const) {
+    const r = await runToolDetailed(
+      call(tool, { pattern: 'x', path: rawPath }),
+      '/work',
+      f.deps,
+      'read_only',
+      { writeRoot: '/work' },
+    )
+    expect(r).toEqual({
+      ok: false,
+      executed: false,
+      toolName: tool,
+      text: `Error: ${tool} searches only inside write_root /work; ${resolved} is outside`,
+    })
+  }
+  expect(statCalls).toEqual([])
+  expect(realPathCalls).toEqual([])
+  expect(listDirCalls).toEqual([])
+})
+
 test('AC1 (MUT-05): portable grep/glob ignores, hidden folders last, target-in-ignored-folder, entry cap, and unreadable folder', async () => {
   const f = fakeTree({ badDirs: new Set(['/work/bad']) })
   f.files.set('/work/src/a.ts', 'hit 1')
