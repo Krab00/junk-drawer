@@ -28,7 +28,19 @@ export type CliRunnerOutcome =
 const SNIPPET_CHARS = 400
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
-export function validateRunnerArgs(_runner: CliRunner, ep: Endpoint, mode: AgentMode): string | undefined {
+export function validateRunnerArgs(
+  _runner: CliRunner,
+  ep: Endpoint,
+  mode: AgentMode,
+  opts?: Partial<Pick<RunnerExecOptions, 'model' | 'sessionId'>>,
+): string | undefined {
+  const model = opts && 'model' in opts ? opts.model : ep.model
+  if (model && model.startsWith('-')) {
+    return `invalid model ${model}: must not start with "-"`
+  }
+  if (opts?.sessionId && opts.sessionId.startsWith('-')) {
+    return `invalid sessionId ${opts.sessionId}: must not start with "-"`
+  }
   if (!ep.args?.length) return undefined
   if (mode === 'read_only') {
     for (const raw of ep.args) {
@@ -164,7 +176,7 @@ export function parseRunnerOutput(_runner: CliRunner, stdout: string): ParsedRun
     const sid = ev.sessionID ?? ev.session_id ?? ev.sessionId
       ?? (asRecord(ev.session)?.id)
       ?? (ev.type === 'session' ? ev.id : undefined)
-    if (typeof sid === 'string' && sid !== '') sessionId = sid
+    if (typeof sid === 'string' && sid !== '' && !sid.startsWith('-')) sessionId = sid
 
     const type = typeof ev.type === 'string' ? ev.type : undefined
     if (type === 'tool_use' || type === 'tool_execution_end' || type === 'tool_result') steps++
@@ -274,7 +286,7 @@ export async function runCliRunner(
   if (deps.signal?.aborted) {
     return { error: 'interrupted: the call was aborted before running ' + runner, spawned: false }
   }
-  const argErr = validateRunnerArgs(runner, ep, opts.mode)
+  const argErr = validateRunnerArgs(runner, ep, opts.mode, opts)
   if (argErr) {
     return { error: scrub(`${runner} ${argErr}`), spawned: false }
   }

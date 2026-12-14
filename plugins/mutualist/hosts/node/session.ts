@@ -310,7 +310,20 @@ export async function runOnce(
         }
       }
 
-      const readDenyRoots = [...(configDir ? [configDir] : []), ...dataDirs]
+      const denySet = new Set<string>([...(configDir ? [configDir] : []), ...dataDirs])
+      if (listed.endpointsFile.path) {
+        denySet.add(listed.endpointsFile.path)
+        denySet.add(`${listed.endpointsFile.path}.bak`)
+        const realEndpointsPath = await realPathOf(statFileNode, io.cwd, listed.endpointsFile.path).catch(() => undefined)
+        if (realEndpointsPath && realEndpointsPath !== listed.endpointsFile.path) {
+          denySet.add(realEndpointsPath)
+          denySet.add(`${realEndpointsPath}.bak`)
+        }
+      }
+      for (const ep of listed.endpoints) {
+        if (ep.apiKeyFile) denySet.add(ep.apiKeyFile)
+      }
+      const readDenyRoots = [...denySet]
       const deps = makeNodeDeps({
         dataDir,
         ...(configDir !== undefined ? { configDir } : {}),

@@ -143,3 +143,121 @@ test('AC4: runCliRunner gates via checkRunnerPermission, distinguishes pre-spawn
   expect(ranAfterAbort).toBe(false)
   expect('error' in aborted && aborted.error).toContain('aborted')
 })
+
+test('MUT-12 AC4: validateRunnerArgs and runCliRunner reject leading-"-" model and sessionId without spawning', async () => {
+  const runners: Array<{ runner: 'opencode' | 'pi'; ep: Endpoint }> = [
+    { runner: 'opencode', ep: OC_EP },
+    { runner: 'pi', ep: PI_EP },
+  ]
+
+  for (const { runner, ep } of runners) {
+    for (const mode of ['read_only', 'write'] as const) {
+      // Reject leading-"-" model
+      for (const badModel of ['--attach', '-m', '--auto', '-']) {
+        expect(validateRunnerArgs(runner, ep, mode, { model: badModel })).toBeDefined()
+        expect(validateRunnerArgs(runner, { ...ep, model: badModel }, mode)).toBeDefined()
+      }
+      // Reject leading-"-" sessionId
+      for (const badSid of ['--agent', '-s', '--tools=bash', '-']) {
+        expect(validateRunnerArgs(runner, ep, mode, { model: 'anthropic/claude-sonnet-4', sessionId: badSid })).toBeDefined()
+      }
+      // Accept normal model names, empty/undefined model & sessionId, and normal sessionIds
+      for (const goodModel of ['anthropic/claude-sonnet-4', 'gpt-5-mini', '', undefined]) {
+        expect(validateRunnerArgs(runner, ep, mode, { model: goodModel })).toBeUndefined()
+      }
+      for (const goodSid of ['ses_abc', 'pi_99', 'abc-123', '', undefined]) {
+        expect(validateRunnerArgs(runner, ep, mode, { model: 'gpt-5-mini', sessionId: goodSid })).toBeUndefined()
+      }
+    }
+
+    // runCliRunner refuses leading-"-" model and sessionId before checkRunnerPermission or execArgv
+    const f = fakeDeps()
+    let permCalls = 0
+    let execCalls = 0
+    f.deps.checkRunnerPermission = async () => { permCalls++; return { allowed: true } }
+    f.deps.execArgv = async () => {
+      execCalls++
+      return { exitCode: 0, stdout: JSON.stringify({ type: 'text', text: 'ok' }), stderr: '' }
+    }
+
+    for (const badModel of ['--attach', '-m']) {
+      const r = await runCliRunner(runner, ep, { prompt: 'hi', cwd: '/proj', model: badModel, mode: 'read_only' }, f.deps)
+      expect('error' in r).toBe(true)
+      if ('error' in r) {
+        expect(r.spawned).toBe(false)
+        expect(r.error).toContain('model')
+      }
+    }
+    for (const badSid of ['--agent', '-s']) {
+      const r = await runCliRunner(runner, ep, { prompt: 'hi', cwd: '/proj', model: 'anthropic/claude-sonnet-4', mode: 'write', sessionId: badSid }, f.deps)
+      expect('error' in r).toBe(true)
+      if ('error' in r) {
+        expect(r.spawned).toBe(false)
+        expect(r.error).toContain('sessionId')
+      }
+    }
+    expect(permCalls).toBe(0)
+    expect(execCalls).toBe(0)
+
+    // Normal model (and empty model) + normal sessionId proceed to spawn
+    const okNormal = await runCliRunner(
+      runner,
+      ep,
+      { prompt: 'hi', cwd: '/proj', model: 'anthropic/claude-sonnet-4', mode: 'read_only', sessionId: 'ses_valid-1' },
+      f.deps,
+    )
+    expect('text' in okNormal).toBe(true)
+    const okEmpty = await runCliRunner(
+      runner,
+      ep,
+      { prompt: 'hi', cwd: '/proj', model: '', mode: 'write' },
+      f.deps,
+    )
+    expect('text' in okEmpty).toBe(true)
+    expect(execCalls).toBe(2)
+  }
+})
+
+test('MUT-12 AC4: parseRunnerOutput drops leading-"-" session IDs', () => {
+  for (const badSid of ['--evil', '-c', '-']) {
+    const ocOut = parseRunnerOutput(
+      'opencode',
+      [
+        JSON.stringify({ type: 'step_start', sessionID: badSid }),
+        JSON.stringify({ type: 'text', sessionID: badSid, part: { text: 'hello' } }),
+      ].join('\n'),
+    )
+    expect(ocOut.text).toBe('hello')
+    expect(ocOut.sessionId).toBeUndefined()
+    expect('sessionId' in ocOut).toBe(false)
+
+    const piOut = parseRunnerOutput(
+      'pi',
+      [
+        JSON.stringify({ type: 'session', id: badSid }),
+        JSON.stringify({ type: 'result', session_id: badSid, result: 'done' }),
+      ].join('\n'),
+    )
+    expect(piOut.text).toBe('done')
+    expect(piOut.sessionId).toBeUndefined()
+    expect('sessionId' in piOut).toBe(false)
+
+    const nestedOut = parseRunnerOutput(
+      'opencode',
+      JSON.stringify({ type: 'result', session: { id: badSid }, text: 'ok' }),
+    )
+    expect(nestedOut.text).toBe('ok')
+    expect(nestedOut.sessionId).toBeUndefined()
+  }
+
+  // A later leading-"-" sessionId does not overwrite an earlier valid sessionId
+  const mixed = parseRunnerOutput(
+    'opencode',
+    [
+      JSON.stringify({ type: 'step_start', sessionID: 'ses_good-1' }),
+      JSON.stringify({ type: 'text', sessionID: '--evil', part: { text: 'kept' } }),
+    ].join('\n'),
+  )
+  expect(mixed.text).toBe('kept')
+  expect(mixed.sessionId).toBe('ses_good-1')
+})

@@ -9,7 +9,7 @@ import { makeNodeDeps } from '../../hosts/node/deps'
 import { checkPolicy, policyDenyJson } from '../../hosts/node/policy'
 import type { Policy } from '../../hosts/node/policy'
 import { MUTUALIST_VERSION } from '../../core/version'
-import { msgReply, PLUGIN_ROOT, runCli, startStub, STUB_KEY, tempHome, toolCallReply } from './helpers'
+import { filesHoldingSecret, msgReply, PLUGIN_ROOT, runCli, startStub, STUB_KEY, tempHome, toolCallReply } from './helpers'
 
 test('checkPolicy covers mode defaults, allow_write, write_root containment, symlinks, and verify', async () => {
   const basePolicy: Policy = {
@@ -583,5 +583,167 @@ test('Node Deps statFileNode dangling symlink fallback (M18) and fileExistsNode 
     assert.equal(await deps.endpointsFileExists!(join(regFile, 'child')), false)
   } finally {
     th.cleanup()
+  }
+})
+
+test('MUT-12 AC2: portable read_file, grep, and glob deny/skip endpoints.json, .bak, and api_key_file inside cwd while host loads normally', async () => {
+  const stub = await startStub()
+  const th = tempHome()
+  try {
+    const projDir = join(th.root, 'proj-secrets')
+    mkdirSync(projDir, { recursive: true })
+
+    const primaryKeyFile = join(projDir, 'primary.key')
+    const secondaryKeyFile = join(projDir, 'secondary.key')
+    const endpointsPath = join(projDir, 'endpoints.json')
+    const endpointsBakPath = `${endpointsPath}.bak`
+    const safeFile = join(projDir, 'safe.txt')
+
+    const secondarySecret = 'mut12-secondary-secret-z9y8'
+    const backupSecret = 'mut12-backup-secret-k7m3'
+    writeFileSync(primaryKeyFile, STUB_KEY + '\n', { mode: 0o600 })
+    writeFileSync(secondaryKeyFile, secondarySecret + '\n', { mode: 0o600 })
+    writeFileSync(
+      endpointsPath,
+      JSON.stringify({
+        endpoints: [
+          { name: 'primary', base_url: stub.baseUrl, model: 'm', api_key_file: primaryKeyFile },
+          { name: 'secondary', base_url: stub.baseUrl, model: 'm2', api_key_file: secondaryKeyFile },
+        ],
+      }),
+      { mode: 0o600 },
+    )
+    writeFileSync(
+      endpointsBakPath,
+      JSON.stringify({
+        endpoints: [{ name: 'old', base_url: stub.baseUrl, model: 'm', api_key: backupSecret }],
+      }),
+      { mode: 0o600 },
+    )
+    writeFileSync(safeFile, 'public-hello-world\n')
+
+    stub.replies.push(
+      toolCallReply([
+        ['read_file', { path: 'endpoints.json' }],
+        ['read_file', { path: 'endpoints.json.bak' }],
+        ['read_file', { path: 'primary.key' }],
+        ['read_file', { path: 'secondary.key' }],
+        ['read_file', { path: 'safe.txt' }],
+        ['grep', { pattern: 'mut06-stub' }],
+        ['grep', { pattern: 'mut12-secondary' }],
+        ['grep', { pattern: 'mut12-backup' }],
+        ['grep', { pattern: 'api_key_file' }],
+        ['grep', { pattern: 'public-hello' }],
+        ['grep', { pattern: '.', path: 'endpoints.json' }],
+        ['grep', { pattern: '.', path: 'endpoints.json.bak' }],
+        ['grep', { pattern: '.', path: 'primary.key' }],
+        ['grep', { pattern: '.', path: 'secondary.key' }],
+        ['glob', { pattern: '**/*' }],
+      ]),
+      msgReply({ content: 'audit done' }),
+    )
+
+    const res = await runCli(['run'], {
+      home: th.home,
+      cwd: projDir,
+      env: { MUTUALIST_ENDPOINTS_FILE: endpointsPath },
+      stdin: JSON.stringify({ prompt: 'inspect workspace', mode: 'read_only' }),
+    })
+    assert.equal(res.exitCode, 0, res.stderr + res.stdout)
+    assert.equal(stub.chatRequests.length, 2)
+    // Node host still loaded endpoints.json and primary.key normally
+    assert.equal(stub.chatRequests[0]!.headers.authorization, 'Bearer ' + STUB_KEY)
+    assert.equal((JSON.parse(res.stdout) as { result: string }).result, 'audit done')
+
+    const req2 = stub.chatRequests[1]!.bodyJson as {
+      messages: Array<{ role: string; tool_call_id?: string; content: string }>
+    }
+    const toolMsgs = new Map(
+      req2.messages.filter(m => m.role === 'tool').map(m => [m.tool_call_id!, m.content]),
+    )
+    // read_file denied for endpoints.json, .bak, primary.key, secondary.key
+    for (const id of ['call1', 'call2', 'call3', 'call4']) {
+      assert.ok(toolMsgs.get(id)?.includes('refusing to read inside a protected folder'), `${id}: ${toolMsgs.get(id)}`)
+    }
+    // read_file still works on non-secret file inside cwd
+    assert.ok(toolMsgs.get('call5')?.includes('public-hello-world'))
+    // directory grep returns No matches for secret substrings and endpoints.json contents (no match oracle)
+    for (const id of ['call6', 'call7', 'call8', 'call9']) {
+      assert.equal(toolMsgs.get(id), 'No matches', `${id}: ${toolMsgs.get(id)}`)
+    }
+    // directory grep still finds non-secret file
+    assert.equal(toolMsgs.get('call10'), safeFile)
+    // direct-path grep denied on secret files
+    for (const id of ['call11', 'call12', 'call13', 'call14']) {
+      assert.ok(toolMsgs.get(id)?.includes('refusing to read inside a protected folder'), `${id}: ${toolMsgs.get(id)}`)
+    }
+    // glob skips endpoints.json, .bak, primary.key, secondary.key and returns only safe.txt
+    assert.equal(toolMsgs.get('call15'), safeFile)
+
+    // No secret leaked in requests, stdout, stderr, or dataDir
+    const req2Text = JSON.stringify(req2)
+    const dataDir = join(th.home, '.local', 'share', 'mutualist')
+    for (const secret of [STUB_KEY, secondarySecret, backupSecret]) {
+      assert.ok(!req2Text.includes(secret))
+      assert.ok(!res.stdout.includes(secret))
+      assert.ok(!res.stderr.includes(secret))
+      if (existsSync(dataDir)) assert.deepEqual(filesHoldingSecret(dataDir, secret), [])
+    }
+
+    // Symlinked endpoints_file targeting inside cwd: both real target and ${realPath}.bak are denied/skipped
+    const symProj = join(th.root, 'proj-symlink')
+    const linkDir = join(th.root, 'link-holder')
+    mkdirSync(symProj, { recursive: true })
+    mkdirSync(linkDir, { recursive: true })
+    const realEp = join(symProj, 'real-endpoints.json')
+    const realEpBak = `${realEp}.bak`
+    const symEpLink = join(linkDir, 'endpoints-link.json')
+    const symSafe = join(symProj, 'visible.txt')
+    const symBakSecret = 'mut12-symlink-bak-secret-42'
+    writeFileSync(
+      realEp,
+      JSON.stringify({ endpoints: [{ name: 'sym', base_url: stub.baseUrl, model: 'm', api_key: STUB_KEY }] }),
+      { mode: 0o600 },
+    )
+    writeFileSync(
+      realEpBak,
+      JSON.stringify({ endpoints: [{ name: 'sym-old', base_url: stub.baseUrl, model: 'm', api_key: symBakSecret }] }),
+      { mode: 0o600 },
+    )
+    symlinkSync(realEp, symEpLink)
+    writeFileSync(symSafe, 'visible-content\n')
+
+    stub.chatRequests.length = 0
+    stub.replies.push(
+      toolCallReply([
+        ['read_file', { path: 'real-endpoints.json' }],
+        ['read_file', { path: 'real-endpoints.json.bak' }],
+        ['grep', { pattern: 'mut12-symlink-bak' }],
+        ['glob', { pattern: '**/*' }],
+      ]),
+      msgReply({ content: 'symlink audit done' }),
+    )
+    const symRes = await runCli(['run'], {
+      home: th.home,
+      cwd: symProj,
+      env: { MUTUALIST_ENDPOINTS_FILE: symEpLink },
+      stdin: JSON.stringify({ prompt: 'inspect symlinked', mode: 'read_only' }),
+    })
+    assert.equal(symRes.exitCode, 0, symRes.stderr + symRes.stdout)
+    assert.equal(stub.chatRequests[0]!.headers.authorization, 'Bearer ' + STUB_KEY)
+    const symReq2 = stub.chatRequests[1]!.bodyJson as {
+      messages: Array<{ role: string; tool_call_id?: string; content: string }>
+    }
+    const symMsgs = new Map(
+      symReq2.messages.filter(m => m.role === 'tool').map(m => [m.tool_call_id!, m.content]),
+    )
+    assert.ok(symMsgs.get('call1')?.includes('refusing to read inside a protected folder'))
+    assert.ok(symMsgs.get('call2')?.includes('refusing to read inside a protected folder'))
+    assert.equal(symMsgs.get('call3'), 'No matches')
+    assert.equal(symMsgs.get('call4'), symSafe)
+    assert.ok(!JSON.stringify(symReq2).includes(symBakSecret))
+  } finally {
+    th.cleanup()
+    await stub.close()
   }
 })
