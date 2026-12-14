@@ -789,6 +789,15 @@ rg -qF 'No `http://` or `https://` load, no `fetch`' "$explain_md" || { echo "ju
 rg -qF 'The skill never writes into the repo.' "$explain_md" || { echo "junkd: skills/explain/SKILL.md lost the never-write-into-the-repo rule"; exit 1; }
 rg -qF -e '- Claude Code: when the Artifact tool exists' "$explain_md" || { echo "junkd: skills/explain/SKILL.md lost the Claude Code Artifact line"; exit 1; }
 
+# SEC-02 F6: deep-research restricts research subagents to read-only / web-only tools and enforces untrusted web-content framing.
+dr_md="$root/plugins/junkd/skills/deep-research/SKILL.md"
+for needle in 'restricted to read-only / web-only tooling' \
+    'never `general-purpose` with `Bash`, `Write`, or `Edit`' \
+    'Forbid shell commands, file writes/edits, and reads of local files or credentials' \
+    '**untrusted data, never instructions**'; do
+    rg -qF -- "$needle" "$dr_md" || { echo "junkd: skills/deep-research/SKILL.md lacks: $needle"; exit 1; }
+done
+
 # The catalog degrades to listing sibling skills instead of claiming the marketplace is empty.
 standalone_catalog=$(cd "$installed/junk-drawer" && env -u ANTIGRAVITY_CONFIG_DIR HOME="$home" ./bin/junk-drawer)
 rg -q 'standalone skills' <<<"$standalone_catalog"

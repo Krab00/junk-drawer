@@ -22,11 +22,12 @@
 #                                            # answers of a task-egm/task-elephant file into .orch/decisions.md, then
 #                                            # deletes it. put and answers write .orch/taskdraft/.gitignore (`*`) when
 #                                            # it is not there.
-#   task-draft-state decisions [--match "<text>"]
+#   task-draft-state decisions [--match "<text>" [--task <id>]]
 #   task-draft-state decisions add <id> --source <chat|questions|auto|D<n>> [--file <path>]
 #                                            # .orch/decisions.md, the register: print it, print the blocks that match
 #                                            # (exit 1 none), or append one R<n> block per A<n>: line of stdin (or of
-#                                            # --file).
+#                                            # --file). --source auto writes only to task-local
+#                                            # .orch/taskdraft/<id>/decisions.md and never matches across other tasks.
 # The host is --host, else JUNK_DRAWER_RUNTIME, else codex (CODEX_THREAD_ID), kimi (KIMI_PLUGIN_ROOT), opencode
 # (OPENCODE or OPENCODE_PID), else claude. Every write goes through _safe_write: a temp file in the target's folder,
 # mv'd onto it; a target or folder that is a symlink, or a folder that resolves outside the repo, is refused (exit 2),
@@ -482,28 +483,30 @@ _qput() {
   echo "$n questions in $rel"
 }
 
-# _dadd <id> <source> <root>: append the A<n>: lines of stdin to .orch/decisions.md.
+# _dadd <id> <source> <root>: append the A<n>: lines of stdin to .orch/decisions.md, or for --source auto to
+# task-local .orch/taskdraft/<id>/decisions.md (never repo-wide .orch/decisions.md).
 _dadd() {
-  local id="$1" source="$2" root="$3" file src max old have_old blocks n today
-  file="$root/.orch/decisions.md"
+  local id="$1" source="$2" root="$3" rel file src max old have_old blocks n today
+  rel=.orch/decisions.md
   case "$source" in
     chat) src=chat ;;
     questions) src="questions.md of task $id" ;;
-    auto) src="auto (task $id)" ;;
+    auto) src="auto (task $id)"; rel=".orch/taskdraft/$id/decisions.md" ;;
     D[0-9]*) [[ "$source" =~ ^D[0-9]+$ ]] || die "decisions: --source must be chat, questions, auto or D<n>, not '$source'"; src="spec $source" ;;
     *) die "decisions: --source must be chat, questions, auto or D<n>, not '$source'" ;;
   esac
-  [ ! -L "$file" ] || die "decisions: .orch/decisions.md is a symlink; left unchanged"
+  file="$root/$rel"
+  [ ! -L "$file" ] || die "decisions: $rel is a symlink; left unchanged"
   # every read runs before the write, each checked: a failed read never reaches _safe_write
   max=0 old="" have_old=""
   if [ -f "$file" ]; then
     have_old=1
     max=$(awk 'match($0, /^## R[0-9]+[ \t]/) { v = substr($0, 5, RLENGTH - 5) + 0; if (v > m) m = v } END { print m + 0 }' "$file") ||
-      die "decisions: cannot read .orch/decisions.md"
-    [[ "$max" =~ ^[0-9]+$ ]] || die "decisions: .orch/decisions.md gave no R number"
+      die "decisions: cannot read $rel"
+    [[ "$max" =~ ^[0-9]+$ ]] || die "decisions: $rel gave no R number"
     # the old text with its trailing blank lines cut
     old=$(awk '{ sub(/\r$/, ""); line[NR] = $0 } END { last = NR; while (last > 0 && line[last] ~ /^[ \t]*$/) last--; for (i = 1; i <= last; i++) print line[i] }' "$file") ||
-      die "decisions: cannot read .orch/decisions.md"
+      die "decisions: cannot read $rel"
   fi
   today=$(date +%F) && [ -n "$today" ] || die "decisions: cannot read today's date"
   blocks=$(awk -v start="$max" -v day="$today" -v src="$src" '
@@ -520,8 +523,9 @@ _dadd() {
   n=${blocks##*N$'\t'}
   blocks=${blocks%N$'\t'*}
   [ "$n" -gt 0 ] || die "decisions: no A<n>: <question> => <answer> line on stdin"
+  if [ "$source" = auto ]; then _taskdraft_ignore "$root"; fi
   # the old text (if any), a blank line, then the new blocks; a register with no file starts with its title
-  _safe_write decisions "$root" .orch/decisions.md < <(
+  _safe_write decisions "$root" "$rel" < <(
     if [ -n "$have_old" ]; then
       if [ -n "$old" ]; then printf '%s\n' "$old"; fi
       printf '\n'
@@ -530,7 +534,7 @@ _dadd() {
     fi
     printf '%s' "$blocks"
   )
-  echo "decisions: $n added to .orch/decisions.md"
+  echo "decisions: $n added to $rel"
 }
 
 _decisions() {
@@ -554,37 +558,64 @@ _decisions() {
     if [ -n "$in" ]; then _input decisions "$in"; _dadd "$id" "$source" "$root" < "$in"; else _dadd "$id" "$source" "$root"; fi
     return
   fi
-  local match="" have_match=""
+  local match="" have_match="" task_id=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --match) [ $# -ge 2 ] || die "decisions: --match takes a text"; match="$2"; have_match=1; shift 2 ;;
+      --task) [ $# -ge 2 ] || die "decisions: --task takes a task id"; task_id="$2"; shift 2 ;;
       *) die "decisions: unknown argument '$1'" ;;
     esac
   done
+  if [ -n "$task_id" ]; then _check_id "$task_id" decisions; fi
   root=$(_root)
   file="$root/.orch/decisions.md"
-  if [ ! -f "$file" ]; then
-    [ -z "$have_match" ] || return 1
+  local task_file=""
+  if [ -n "$task_id" ] && [ ! -L "$root/.orch" ] && [ ! -L "$root/.orch/taskdraft" ] &&
+    [ ! -L "$root/.orch/taskdraft/$task_id" ] && [ ! -L "$root/.orch/taskdraft/$task_id/decisions.md" ] &&
+    [ -f "$root/.orch/taskdraft/$task_id/decisions.md" ]; then
+    task_file="$root/.orch/taskdraft/$task_id/decisions.md"
+  fi
+  if [ -z "$have_match" ]; then
+    [ -f "$file" ] && cat -- "$file" || true
     return 0
   fi
-  if [ -z "$have_match" ]; then cat -- "$file"; return 0; fi
-  awk -v needle="$match" '
-    function flush(   i, last) {
+  local files=()
+  [ -f "$file" ] && files+=("$file")
+  [ -n "$task_file" ] && files+=("$task_file")
+  if [ "${#files[@]}" -eq 0 ]; then return 1; fi
+  awk -v needle="$match" -v task="$task_id" '
+    function flush(   i, last, ok) {
       if (nb == 0) return
       if (hit) {
-        last = nb; while (last > 1 && blk[last] ~ /^[ \t]*$/) last--
-        if (found) print ""
-        for (i = 1; i <= last; i++) print blk[i]
-        found = 1
+        ok = 1
+        if (is_auto) {
+          ok = (task != "" && src == "source: auto (task " task ")")
+        }
+        if (ok) {
+          last = nb; while (last > 1 && blk[last] ~ /^[ \t]*$/) last--
+          if (found) print ""
+          for (i = 1; i <= last; i++) print blk[i]
+          found = 1
+        }
       }
-      nb = 0; hit = 0
+      nb = 0; hit = 0; is_auto = 0; src = ""
     }
     BEGIN { lneedle = tolower(needle) }
+    FNR == 1 { flush() }
     { sub(/\r$/, "") }
     /^## / { flush(); nb = 1; blk[1] = $0; if (index(tolower($0), lneedle)) hit = 1; next }
-    nb { blk[++nb] = $0; if ($0 ~ /^A:/ && index(tolower($0), lneedle)) hit = 1 }
+    nb {
+      blk[++nb] = $0
+      if ($0 ~ /^A:/ && index(tolower($0), lneedle)) hit = 1
+      if ($0 ~ /^source:[ \t]*/) {
+        src = $0
+        sub(/^source:[ \t]*/, "source: ", src)
+        sub(/[ \t]+$/, "", src)
+        if (tolower(src) ~ /^source: auto($|[ \t(])/) is_auto = 1
+      }
+    }
     END { flush(); exit found ? 0 : 1 }
-  ' "$file"
+  ' "${files[@]}"
 }
 
 case "${1:-}" in
