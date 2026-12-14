@@ -1,4 +1,4 @@
-# mutualist (0.7.1)
+# mutualist (0.7.2)
 
 A Claude Code mod that registers two model-callable tools: `mcp__mutualist__Agent` (eager) and `mcp__mutualist__Doctor`
 (deferred; contacts configured endpoints and permission-gates `<runner> --version` spawns). `Agent` delegates
@@ -74,7 +74,9 @@ Marketplace install:
 ### Local marketplace update (`update-local.sh`)
 
 When developing or testing a local install (`mutualist@mutualist-local` in `~/.local/share/mutualist-local`), bump
-`"version"` in `plugins/mutualist/.claude-plugin/plugin.json` and run:
+`MUTUALIST_VERSION` in `plugins/mutualist/core/version.ts`, `"version"` in `plugins/mutualist/.claude-plugin/plugin.json`,
+and the `# mutualist (<version>)` titles in `plugins/mutualist/README.md` and `plugins/mutualist/skills/mutualist/SKILL.md`
+(`tests/smoke.sh` checks that all of them match), and run:
 
 ```bash
 plugins/mutualist/scripts/update-local.sh
@@ -455,7 +457,7 @@ Result (JSON text):
 Registered at `session.start` with `isDeferred: true` (omits `isReadOnly` because it contacts configured endpoints and
 runs permission-gated `--version` probes). Accepts `{ probe_model?: boolean, endpoint?: string }` (passing `endpoint` checks only that endpoint while keeping its full-list `order`, or returns `config_error` when unknown) and returns JSON (never including any API key or key file content):
 
-- `plugin_id`, `version` (manifest version or `"unknown"` if unreadable), `plugin_root`, `data_dir`, `endpoints_file` (`{ path?, source: "setting" | "shared" | "none" }`), `config_error?`
+- `plugin_id`, `version` (the plugin version, `MUTUALIST_VERSION` in `core/version.ts`), `plugin_root`, `data_dir`, `endpoints_file` (`{ path?, source: "setting" | "shared" | "none" }`), `config_error?`
 - `endpoints`: reported in try order, each endpoint's `name`, `order` (1-based position in the full try order), `is_default` (boolean), `key_configured` (boolean), `model_listed` (`true | false | null`: whether `GET /models` listed `ep.model`, or `null` when `GET /models` failed or runner is not `builtin`), `runner`, `model`, `base_url_host?`, `reachable` (`GET /models` for `builtin` or
   permission-gated `--version` for CLI runners), `model_probed` (`true` only when `probe_model: true` actually sent `POST /chat/completions`),
   `reachable_note` (one-line explanation of what `reachable` measured; with `probe_model: true`, an endpoint whose `GET /models` fails is not probed and the note says "the model probe (probe_model: true) was skipped because GET /models failed"), `models_count?`, `context_tokens?`, `context_tokens_source`
@@ -463,6 +465,17 @@ runs permission-gated `--version` probes). Accepts `{ probe_model?: boolean, end
   `latency_ms?`, optional `probe_ok?`, and redacted `error?`
 - `available_tools`, `missing_required_tools: { read_only, write }`, `missing_optional_tools`
 - `permission_sample`: `{ Read, Edit, Bash }` verdicts in `cwd` including `{ decision, reason?, sample }` (`Bash` probes `"python3 -c 'print(1)'"`)
+
+### Portable tools (hosts without the Claude Code tools)
+
+When the host adapter injects no host tool runner (`deps.execHostTool` and `deps.callHostTool` both absent), `builtin`
+uses core's portable tool set instead of `Read`/`Edit`/`Write`/`Grep`/`Glob`/`Bash`:
+
+- `write` mode: `read_file`, `write_file`, `edit_file`, `shell`, `ask_caller` (unless `allow_questions: false`), plus `grep` and `glob` when the host supplies `listDir`, `statFile`, and `realPath`.
+- `read_only` mode: `read_file`, `ask_caller` (unless `allow_questions: false`), plus `grep` and `glob` when `listDir`, `statFile`, and `realPath` are all set (`write_file`, `edit_file`, and `shell` are hidden and refused).
+- `grep` and `glob` search only inside `write_root` (checked lexically, with `statFile`, and via `realPath`; default target is `write_root`), skip symbolic links below the target, and skip entries matched by the `write_root` snapshot ignores (`.git`, `node_modules`, `.remember`, and `snapshot_ignore`) unless the target itself is matched.
+- Both tools walk breadth-first with hidden folders queued after others, stop at `5000` non-ignored entries (`snapshotMaxEntries`), and output at most `200` results (`glob` sorts all collected matches before slicing).
+- `grep` supports `files_with_matches` (default), `content` (`<path>:<line>:<text>`, lines cut at `300` characters with `...`), `count`, `ignore_case`, and a `glob` filter (`*`, `?`, `**/`; `{ }` and `[ ]` are refused). It matches each line on its first `4096` characters, skips files over `1 MiB` (`1,048,576` bytes), binary files (NUL byte), or unreadable files, and stops at a `32 MiB` read budget or abort signal. A JavaScript regular expression with exponential backtracking can block the host's JavaScript thread: the `4096`-character match window bounds the line slice, not the matching work itself, and a blocked thread cannot observe an abort.
 
 ## History, Spill-to-file, Compaction & Retention
 
@@ -539,10 +552,12 @@ runs permission-gated `--version` probes). Accepts `{ probe_model?: boolean, end
 ```bash
 claude plugin validate plugins/mutualist
 claude plugin test plugins/mutualist
+bash plugins/mutualist/tests/run-core-tests.sh
 bash tests/smoke.sh
 bash tests/real/run-all.sh
 ```
 
+`plugins/mutualist/tests/run-core-tests.sh` runs every core test file (`plugins/mutualist/tests/*.test.ts`) using `deno` 2.0 or newer without needing `claude` (and skips when `deno` is not installed).
 `tests/real/run-all.sh` runs the checks that use a real shell and real git (verify wrapper under bash/dash/zsh, the `write_root` snapshot walk on a real file system, with git run only by the test steps); it
 needs `deno` and `git` and skips a check when one is missing.
 

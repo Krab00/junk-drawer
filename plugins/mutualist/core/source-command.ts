@@ -1,6 +1,7 @@
 import { DEFAULT_ENDPOINT } from './contract'
 import type { Deps, DoctorReport, Endpoint, Settings } from './contract'
-import { endpointHost, hasConfigureEndpoint, orderEndpoints } from './endpoints'
+import { endpointHost, hasConfigureEndpoint, NEUTRAL_SETTINGS_NAME, orderEndpoints } from './endpoints'
+import type { HostText } from './endpoints'
 import { countPinnedConversations } from './history'
 import {
   addSource,
@@ -16,6 +17,7 @@ import type { SourceEntry, SourceOpts, SourcePatch, SourceResult } from './sourc
 export interface SourceCommandEnv {
   settings: Settings
   configDir?: string
+  hostText?: HostText
   byPerson: boolean // true only for origin.kind composer or bridge (D18)
   deps: Deps
   doctor(input: { endpoint?: string; probe_model: boolean }): Promise<DoctorReport>
@@ -357,6 +359,7 @@ async function formatListRows(
   configure: Endpoint | undefined,
   settings: Settings,
   deps: Deps,
+  settingsName: string,
 ): Promise<string[]> {
   const ordered = orderEndpoints(configure, entries)
   const hasMarked = entries.some(e => e.isDefault === true)
@@ -369,7 +372,7 @@ async function formatListRows(
     const isDefaultChoice = isConfigure ? !hasMarked : ep.isDefault === true
     const defMark = isDefaultChoice ? 'default' : '-'
     const keyStatus = await keyStatusOf(ep, isConfigure, settings, deps)
-    const suffix = isConfigure ? ' | /config' : ''
+    const suffix = isConfigure ? ` | ${settingsName}` : ''
     rows.push(`${i + 1}. ${ep.name} | ${host} | ${ep.model} | ${prio} | ${defMark} | key ${keyStatus}${suffix}`)
   }
   return rows
@@ -423,7 +426,8 @@ export async function runSourceCommand(
     return formatTestReport(report, parsed.probe)
   }
 
-  const target = sourcesTarget(env.settings, env.configDir)
+  const settingsName = env.hostText?.settingsName ?? NEUTRAL_SETTINGS_NAME
+  const target = sourcesTarget(env.settings, env.configDir, settingsName)
   const hasConfigEp = hasConfigureEndpoint(env.settings)
   const configure: Endpoint | undefined = hasConfigEp
     ? { name: DEFAULT_ENDPOINT, baseUrl: env.settings.baseUrl, apiKey: '', model: env.settings.model }
@@ -435,7 +439,7 @@ export async function runSourceCommand(
         return { text: `mutualist: ${target.error}`, failed: true }
       }
       const lines = ['Endpoints file: none', `mutualist: ${target.error}`]
-      if (configure) lines.push(...(await formatListRows([], configure, env.settings, env.deps)))
+      if (configure) lines.push(...(await formatListRows([], configure, env.settings, env.deps, settingsName)))
       else lines.push('No sources. Add one with /mutualist:source add <name> --base-url <url> --model <id>.')
       return { text: lines.join('\n'), failed: false }
     }
@@ -461,7 +465,7 @@ export async function runSourceCommand(
         failed: false,
       }
     }
-    const rows = await formatListRows(entriesRes.entries, configure, env.settings, env.deps)
+    const rows = await formatListRows(entriesRes.entries, configure, env.settings, env.deps, settingsName)
     return { text: [header, ...rows].join('\n'), failed: false }
   }
 
@@ -474,7 +478,7 @@ export async function runSourceCommand(
     (parsed.sub === 'edit' || parsed.sub === 'remove' || parsed.sub === 'priority') &&
     parsed.name === DEFAULT_ENDPOINT
   ) {
-    return { text: 'mutualist: default is the /config endpoint; change it in /config', failed: true }
+    return { text: `mutualist: default is the ${settingsName} endpoint; change it in ${settingsName}`, failed: true }
   }
 
   const sourceOpts: SourceOpts = {
@@ -502,7 +506,7 @@ export async function runSourceCommand(
   } else if (parsed.sub === 'default') {
     const clearingConfig = hasConfigEp && parsed.name === DEFAULT_ENDPOINT
     res = await setDefaultSource(target.path, env.deps, clearingConfig ? null : parsed.name, passedOpts)
-    what = clearingConfig ? 'the /config endpoint is the default' : `${parsed.name} is the default`
+    what = clearingConfig ? `the ${settingsName} endpoint is the default` : `${parsed.name} is the default`
   } else {
     res = await setSourcePriority(target.path, env.deps, parsed.name, parsed.priority, passedOpts)
     what = parsed.priority === null

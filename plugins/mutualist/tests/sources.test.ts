@@ -12,7 +12,7 @@ import {
 import type { FsStat } from '../core/contract'
 import { resolveEndpointsFile } from '../core/endpoints'
 import { readSourceEntries, sourcesTarget } from '../core/sources'
-import { fakeDeps, renamesOf } from './fake-deps'
+import { fakeDeps, noHostWords, renamesOf } from './fake-deps'
 import type { Fake } from './fake-deps'
 
 const FILE = '/home/u/.config/mutualist/endpoints.json'
@@ -690,9 +690,14 @@ test('MUT-04: readSourceEntries, sourcesTarget, resolveEndpointsFile agreement, 
   expect(sourcesTarget({ ...CFG, endpointsFile: 'rel/ep.json' }, '/c/mutualist/')).toEqual({
     error: 'endpoints_file rel/ep.json: the path must be absolute',
   })
-  expect(sourcesTarget({ ...CFG, endpointsFile: '' })).toEqual({
+  expect(sourcesTarget({ ...CFG, endpointsFile: '' }, undefined, '/config')).toEqual({
     error: 'no endpoints file: set endpoints_file in /config, or set HOME so that the shared file can be used',
   })
+  const neutralTarget = sourcesTarget({ ...CFG, endpointsFile: '' })
+  expect(neutralTarget).toEqual({
+    error: 'no endpoints file: set endpoints_file in settings, or set HOME so that the shared file can be used',
+  })
+  if ('error' in neutralTarget) noHostWords(neutralTarget.error)
 
   // Agreement with resolveEndpointsFile
   const ag = makeWorld()

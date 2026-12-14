@@ -19,7 +19,7 @@ import {
   validateBaseUrl,
 } from '../core/endpoints'
 import type { Message, Settings } from '../core/contract'
-import { fakeDeps } from './fake-deps'
+import { fakeDeps, noHostWords } from './fake-deps'
 import { loadEndpointList, resolveEndpointsFile, selectEndpoints } from '../core/endpoints'
 import type { Endpoint } from '../core/contract'
 
@@ -261,16 +261,22 @@ test('AC8: buildToolDescription lists endpoints in order with runner/model, list
   expect(descPartial).toContain('unavailable for write: Edit, Write, Bash')
 })
 
-test('AC8 (P2.3): loadEndpoints includes loaded pluginId and --plugin-dir warning when no endpoint configured', async () => {
+test('AC8 (P2.3) + AC2 (MUT-05): loadEndpoints names the pluginId and root; the hint comes from hostText', async () => {
   const f = fakeDeps()
   const rInline = await loadEndpoints(NONE, f.deps, { pluginId: 'mutualist@inline', pluginRoot: '/checkout/plugins/mutualist' })
   expect('deny' in rInline).toBe(true)
   if ('deny' in rInline) {
     expect(rInline.deny).toContain('no endpoint configured')
     expect(rInline.deny).toContain('mutualist@inline')
-    expect(rInline.deny).toContain('--plugin-dir')
+    expect(rInline.deny).not.toContain('--plugin-dir')
     expect(rInline.deny).toContain('/checkout/plugins/mutualist')
   }
+  const rWithHint = await loadEndpoints(NONE, f.deps, {
+    pluginId: 'mutualist@inline',
+    pluginRoot: '/checkout/plugins/mutualist',
+    hostText: { noEndpointHint: ' (loaded via --plugin-dir; X)' },
+  })
+  expect('deny' in rWithHint && rWithHint.deny).toContain('--plugin-dir')
   const rLocal = await loadEndpoints(NONE, f.deps, { pluginId: 'mutualist@mutualist-local' })
   expect('deny' in rLocal && rLocal.deny).toContain('mutualist@mutualist-local')
 })
@@ -840,4 +846,40 @@ test('AC7: buildToolDescription shows try order, models, [default], shared-file 
   )
   expect(longPrefixDesc.length).toBeLessThanOrEqual(4096)
   expect(longPrefixDesc.startsWith(`Configured endpoints (try order; from the shared file ${longSharedP}): ...`)).toBe(true)
+})
+
+test('AC2 (MUT-05): neutral PluginContext and buildToolDescription contain no Claude Code words; hostText supplies Claude Code text', async () => {
+  const f = fakeDeps()
+  const rCtx = await loadEndpoints(NONE, f.deps, { pluginId: 'mutualist@inline', pluginRoot: '/p' })
+  expect('deny' in rCtx).toBe(true)
+  if ('deny' in rCtx) {
+    noHostWords(rCtx.deny)
+    expect(rCtx.deny).toBe('no endpoint configured for mutualist@inline: set base_url and model in settings, or endpoints_file [root: /p]')
+  }
+
+  const rNone = await loadEndpoints(NONE, f.deps)
+  expect('deny' in rNone).toBe(true)
+  if ('deny' in rNone) {
+    noHostWords(rNone.deny)
+    expect(rNone.deny).toBe('no endpoint configured: set base_url and model in settings, or endpoints_file')
+  }
+
+  const rHost = await loadEndpoints(NONE, f.deps, {
+    pluginId: 'mutualist@inline',
+    pluginRoot: '/p',
+    hostText: { settingsName: '/config', noEndpointHint: ' (X)' },
+  })
+  expect('deny' in rHost && rHost.deny).toBe(
+    'no endpoint configured for mutualist@inline: set base_url and model in /config, or endpoints_file (X) [root: /p]',
+  )
+
+  const listed = await loadEndpointList(CFG, f.deps)
+  const denied = await loadEndpointList(NONE, f.deps, { pluginId: 'mutualist@inline' })
+  for (const mode of [true, false, { usesHostTools: true, availableHostTools: ['Read', 'Bash'] }] as const) {
+    noHostWords(buildToolDescription(CFG, listed, mode))
+    noHostWords(buildToolDescription(NONE, denied, mode))
+  }
+  const portableDesc = buildToolDescription(CFG, listed, false)
+  expect(portableDesc).toContain('plus grep and glob when the host can list folders, stat files and resolve real paths')
+  expect(portableDesc).toContain('grep and glob search only inside write_root')
 })

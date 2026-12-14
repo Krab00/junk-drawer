@@ -1,5 +1,5 @@
 import type { Deps, Endpoint, FsStat, RunnerKind, Settings } from './contract'
-import { effectiveRunner, validateEndpointsDocument } from './endpoints'
+import { effectiveRunner, NEUTRAL_SETTINGS_NAME, validateEndpointsDocument } from './endpoints'
 
 export type SourceView = {
   name: string
@@ -57,6 +57,7 @@ const t13Text = (path: string): string =>
 export function sourcesTarget(
   settings: Settings,
   configDir?: string,
+  settingsName?: string,
 ): { path: string; opts?: SourceOpts } | { error: string } {
   if (settings.endpointsFile) {
     if (!settings.endpointsFile.startsWith('/')) {
@@ -69,7 +70,9 @@ export function sourcesTarget(
     const path = (dir === '/' ? '' : dir) + '/endpoints.json'
     return { path, opts: { sharedDir: dir } }
   }
-  return { error: 'no endpoints file: set endpoints_file in /config, or set HOME so that the shared file can be used' }
+  return {
+    error: `no endpoints file: set endpoints_file in ${settingsName ?? NEUTRAL_SETTINGS_NAME}, or set HOME so that the shared file can be used`,
+  }
 }
 
 async function readSourceFile(

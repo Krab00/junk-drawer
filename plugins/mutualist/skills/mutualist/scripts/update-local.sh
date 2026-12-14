@@ -97,7 +97,7 @@ fi
 
 if [ -n "$installed_ver" ] && [ "$new_ver" = "$installed_ver" ] && [ "$allow_same" -eq 0 ]; then
   echo "Refusing local update: $plugin_id is already at version $installed_ver in $installed_json." >&2
-  echo "Bump \"version\" in plugins/$plugin_name/.claude-plugin/plugin.json (or pass --allow-same-version)." >&2
+  echo "Bump MUTUALIST_VERSION in plugins/$plugin_name/core/version.ts and \"version\" in plugins/$plugin_name/.claude-plugin/plugin.json and the README and SKILL.md titles (or pass --allow-same-version)." >&2
   exit 1
 fi
 

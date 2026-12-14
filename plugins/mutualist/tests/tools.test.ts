@@ -18,17 +18,19 @@ import {
 } from '../core/tools'
 import type { ToolRunContext, WriteRootSnapshot } from '../core/tools'
 import type { Deps, FileChange, FsDirEntry, FsStat, ToolCall } from '../core/contract'
-import { fakeDeps } from './fake-deps'
+import { fakeDeps, fakeTree } from './fake-deps'
 
 const call = (name: string, args: unknown): ToolCall =>
   ({ id: 'c1', type: 'function', function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args) } })
 const isError = (t: string) => t.startsWith('Error')
 
-test('TOOL_SCHEMAS lists the five tools with their parameters', () => {
+test('TOOL_SCHEMAS lists the seven tools with their parameters', () => {
   const byName = Object.fromEntries(TOOL_SCHEMAS.map(s => [s.function.name, s]))
-  expect(Object.keys(byName).sort()).toEqual(['ask_caller', 'edit_file', 'read_file', 'shell', 'write_file'])
+  expect(Object.keys(byName).sort()).toEqual(['ask_caller', 'edit_file', 'glob', 'grep', 'read_file', 'shell', 'write_file'])
   const req = (n: string) => (byName[n]!.function.parameters as { required: string[] }).required.sort()
   expect(req('read_file')).toEqual(['path'])
+  expect(req('grep')).toEqual(['pattern'])
+  expect(req('glob')).toEqual(['pattern'])
   expect(req('write_file')).toEqual(['content', 'path'])
   expect(req('edit_file')).toEqual(['new_string', 'old_string', 'path'])
   expect(req('shell')).toEqual(['command'])
@@ -2008,4 +2010,306 @@ test('host Read: reading a spill file in host mode reports toolName Read', async
   const deps: Deps = { ...f.deps, execHostTool: async () => ({ text: 'unused', ok: true }) }
   const r = await runToolDetailed(call('Read', { file_path: '/data/outputs/c1/1.txt', offset: 1, limit: 1 }), '/work', deps, 'read_only', rfCtx())
   expect([r.ok, r.toolName, r.text]).toEqual([true, 'Read', '[spill file /data/outputs/c1/1.txt: lines 1-1 of 3]\ns1'])
+})
+
+test('AC1 (MUT-05): toolSchemas gates portable grep/glob on listDir, realPath and statFile; read_only omits write_file, edit_file, shell', async () => {
+  const f = fakeTree()
+  expect(toolSchemas(f.deps, 'read_only').map(s => s.function.name).sort()).toEqual(['ask_caller', 'glob', 'grep', 'read_file'])
+  expect(toolSchemas(f.deps, 'read_only', undefined, false).map(s => s.function.name).sort()).toEqual(['glob', 'grep', 'read_file'])
+  expect(toolSchemas(f.deps, 'write').map(s => s.function.name).sort()).toEqual([
+    'ask_caller', 'edit_file', 'glob', 'grep', 'read_file', 'shell', 'write_file',
+  ])
+
+  for (const drop of ['listDir', 'realPath', 'statFile'] as const) {
+    const partial: Deps = { ...f.deps, [drop]: undefined }
+    expect(toolSchemas(partial, 'read_only').map(s => s.function.name).sort()).toEqual(['ask_caller', 'read_file'])
+    expect(toolSchemas(partial, 'write').map(s => s.function.name).sort()).toEqual(['ask_caller', 'edit_file', 'read_file', 'shell', 'write_file'])
+    expect(await runTool(call('grep', { pattern: 'x' }), '/work', partial, 'read_only')).toBe('Error: unknown tool grep')
+    expect(await runTool(call('glob', { pattern: '*.ts' }), '/work', partial, 'read_only')).toBe('Error: unknown tool glob')
+  }
+
+  // Without listDir specifically (base fakeDeps)
+  expect(await runTool(call('grep', { pattern: 'x' }), '/work', fakeDeps().deps)).toBe('Error: unknown tool grep')
+  expect(await runTool(call('glob', { pattern: '*' }), '/work', fakeDeps().deps)).toBe('Error: unknown tool glob')
+})
+
+test('AC1 (MUT-05): portable grep modes, ignore_case, line cuts, match window, single file target, glob filter and no match', async () => {
+  const f = fakeTree()
+  f.files.set('/work/a.ts', 'const alpha = 1\r\nconst beta = 2\nABC here\n')
+  f.files.set('/work/sub/b.ts', 'const gamma = 3\nother line')
+  f.files.set('/work/sub/c.md', 'const markdown = 4')
+
+  const det = await runToolDetailed(call('grep', { pattern: 'const', output_mode: 'content' }), '/work', f.deps, 'read_only')
+  expect(det).toEqual({
+    ok: true,
+    executed: true,
+    toolName: 'grep',
+    text: '/work/a.ts:1:const alpha = 1\n/work/a.ts:2:const beta = 2\n/work/sub/b.ts:1:const gamma = 3\n/work/sub/c.md:1:const markdown = 4',
+  })
+
+  // files_with_matches (default and explicit) + count
+  expect(await runTool(call('grep', { pattern: 'const' }), '/work', f.deps, 'read_only')).toBe('/work/a.ts\n/work/sub/b.ts\n/work/sub/c.md')
+  expect(await runTool(call('grep', { pattern: 'const', output_mode: 'files_with_matches', glob: '*.ts' }), '/work', f.deps, 'read_only')).toBe('/work/a.ts')
+  expect(await runTool(call('grep', { pattern: 'const', output_mode: 'files_with_matches', glob: '**/*.ts' }), '/work', f.deps, 'read_only')).toBe('/work/a.ts\n/work/sub/b.ts')
+  expect(await runTool(call('grep', { pattern: 'const', output_mode: 'count' }), '/work', f.deps, 'read_only')).toBe('/work/a.ts:2\n/work/sub/b.ts:1\n/work/sub/c.md:1')
+
+  // ignore_case
+  expect(await runTool(call('grep', { pattern: 'abc' }), '/work', f.deps, 'read_only')).toBe('No matches')
+  expect(await runTool(call('grep', { pattern: 'abc', ignore_case: true, output_mode: 'content' }), '/work', f.deps, 'read_only')).toBe('/work/a.ts:3:ABC here')
+
+  // 300-char vs 301-char display cut and 4096-char match window
+  f.files.set('/work/long.txt', 'X'.repeat(300) + '\n' + 'Y'.repeat(301) + '\n' + 'Z'.repeat(4096) + 'LATE_TOKEN')
+  const r300 = await runTool(call('grep', { pattern: '^X', path: 'long.txt', output_mode: 'content' }), '/work', f.deps, 'read_only')
+  expect(r300).toBe('/work/long.txt:1:' + 'X'.repeat(300))
+  const r301 = await runTool(call('grep', { pattern: '^Y', path: 'long.txt', output_mode: 'content' }), '/work', f.deps, 'read_only')
+  expect(r301).toBe('/work/long.txt:2:' + 'Y'.repeat(300) + '...')
+  expect(await runTool(call('grep', { pattern: 'LATE_TOKEN', path: 'long.txt' }), '/work', f.deps, 'read_only')).toBe('No matches')
+  expect(await runTool(call('grep', { pattern: 'Z'.repeat(4096), path: 'long.txt' }), '/work', f.deps, 'read_only')).toBe('/work/long.txt')
+
+  // Single file target with glob filter matched against file name
+  expect(await runTool(call('grep', { pattern: 'alpha', path: 'a.ts', glob: '*.ts' }), '/work', f.deps, 'read_only')).toBe('/work/a.ts')
+  expect(await runTool(call('grep', { pattern: 'alpha', path: 'a.ts', glob: '*.md' }), '/work', f.deps, 'read_only')).toBe('No matches')
+
+  // No match returns ok: true, executed: true, toolName: 'grep'
+  const none = await runToolDetailed(call('grep', { pattern: 'not-anywhere' }), '/work', f.deps, 'read_only')
+  expect(none).toEqual({ ok: true, executed: true, toolName: 'grep', text: 'No matches' })
+
+  // grep never records files in ctx.filesRead; write_file after grep is still refused as unread
+  const ctx: ToolRunContext = { writeRoot: '/work', filesRead: new Map(), everReadPaths: new Set() }
+  await runToolDetailed(call('grep', { pattern: 'alpha' }), '/work', f.deps, 'write', ctx)
+  expect(ctx.filesRead!.size).toBe(0)
+  expect(ctx.everReadPaths!.size).toBe(0)
+  const writeAfterGrep = await runToolDetailed(call('write_file', { path: 'a.ts', content: 'overwrite' }), '/work', f.deps, 'write', ctx)
+  expect(writeAfterGrep.ok).toBe(false)
+  expect(writeAfterGrep.text).toContain('refusing to modify existing unread file')
+})
+
+test('AC1 (MUT-05): portable grep and glob enforce write_root containment, symlinks, refused/missing/kind targets, and validation errors', async () => {
+  const f = fakeTree({
+    links: new Map([
+      ['/work/out-link', '/etc/passwd'],
+      ['/work/in-link.ts', '/work/real.ts'],
+      ['/work/broken-link', '/etc/missing'],
+    ]),
+    refused: new Set(['/work/r']),
+  })
+  f.files.set('/etc/passwd', 'root:x:0:0')
+  f.files.set('/work-other/secret.ts', 'const s = 1')
+  f.files.set('/work/real.ts', 'const real = 1')
+  f.files.set('/work/r/inside.ts', 'const inside = 1')
+  f.files.set('/work/sub/keep.ts', 'const keep = 1')
+
+  // Outside write_root refused with exact text (lexical, .. escape, sibling prefix, realPath symlink)
+  for (const [tool, args] of [
+    ['grep', { pattern: 'root', path: '/etc' }],
+    ['grep', { pattern: 'root', path: '../etc' }],
+    ['grep', { pattern: 's', path: '/work-other' }],
+    ['grep', { pattern: 'root', path: 'out-link' }],
+    ['glob', { pattern: '*', path: '/etc' }],
+    ['glob', { pattern: '*', path: '../work-other' }],
+    ['glob', { pattern: '*', path: 'out-link' }],
+  ] as const) {
+    const r = await runToolDetailed(call(tool, args), '/work', f.deps, 'read_only', { writeRoot: '/work' })
+    const resolved = tool === 'grep' && args.path === '/etc'
+      ? '/etc'
+      : args.path === 'out-link'
+        ? '/work/out-link'
+        : args.path.startsWith('..')
+          ? '/' + args.path.slice(3)
+          : args.path
+    expect(r).toEqual({
+      ok: false,
+      executed: false,
+      toolName: tool,
+      text: `Error: ${tool} searches only inside write_root /work; ${resolved} is outside`,
+    })
+  }
+
+  // Symlink entries below target are skipped (even when pointing inside write_root)
+  expect(await runTool(call('grep', { pattern: 'real' }), '/work', f.deps, 'read_only')).toBe('/work/real.ts')
+  expect(await runTool(call('glob', { pattern: '*.ts' }), '/work', f.deps, 'read_only')).toBe('/work/real.ts')
+
+  // Missing target and broken symlink inside write_root -> does not exist
+  expect(await runTool(call('grep', { pattern: 'x', path: 'nope' }), '/work', f.deps, 'read_only')).toBe('Error: grep: /work/nope does not exist')
+  expect(await runTool(call('glob', { pattern: '*', path: 'broken-link' }), '/work', f.deps, 'read_only')).toBe('Error: glob: /work/broken-link does not exist')
+
+  // Refused stat sentinel on target -> could not be read
+  expect(await runToolDetailed(call('grep', { pattern: 'inside', path: '/work/r' }), '/work', f.deps, 'read_only')).toEqual({
+    ok: false,
+    executed: false,
+    toolName: 'grep',
+    text: 'Error: grep: /work/r could not be read',
+  })
+  expect(await runTool(call('glob', { pattern: '*', path: '/work/r' }), '/work', f.deps, 'read_only')).toBe('Error: glob: /work/r could not be read')
+
+  // File target in glob -> is not a folder; kind other -> is not a file or folder
+  expect(await runTool(call('glob', { pattern: '*', path: 'real.ts' }), '/work', f.deps, 'read_only')).toBe('Error: glob: /work/real.ts is not a folder')
+  const origStat = f.deps.statFile!
+  f.deps.statFile = async (p, o) => p === '/work/fifo' ? { kind: 'other', size: 0, mtimeMs: 1, isLink: false, realPath: p } : origStat(p, o)
+  f.deps.realPath = async p => p === '/work/fifo' ? '/work/fifo' : p
+  expect(await runTool(call('grep', { pattern: 'x', path: '/work/fifo' }), '/work', f.deps, 'read_only')).toBe('Error: grep: /work/fifo is not a file or folder')
+  expect(await runTool(call('glob', { pattern: '*', path: '/work/fifo' }), '/work', f.deps, 'read_only')).toBe('Error: glob: /work/fifo is not a file or folder')
+
+  // Empty path defaults to write_root even when write_root is narrower than cwd
+  expect(await runTool(call('glob', { pattern: '**/*.ts', path: '' }), '/work', f.deps, 'read_only', { writeRoot: '/work/sub' })).toBe('/work/sub/keep.ts')
+  expect(await runTool(call('glob', { pattern: '**/*.ts' }), '/work', f.deps, 'read_only', { writeRoot: '/work/sub' })).toBe('/work/sub/keep.ts')
+
+  // Argument & syntax errors (with exact check order before containment)
+  expect(await runTool(call('grep', {}), '/work', f.deps)).toBe('Error: grep needs a string pattern')
+  expect(await runTool(call('grep', { pattern: '' }), '/work', f.deps)).toBe('Error: grep needs a string pattern')
+  expect(await runTool(call('glob', { pattern: 42 }), '/work', f.deps)).toBe('Error: glob needs a string pattern')
+  expect(await runTool(call('grep', { pattern: 'x', path: 12 }), '/work', f.deps)).toBe('Error: grep: path must be a string')
+  expect(await runTool(call('grep', { pattern: 'x', glob: 12 }), '/work', f.deps)).toBe('Error: grep: glob must be a string')
+  expect(await runTool(call('grep', { pattern: 'x', ignore_case: 'yes' }), '/work', f.deps)).toBe('Error: grep: ignore_case must be a boolean')
+  expect(await runTool(call('grep', { pattern: 'x', output_mode: 'lines' }), '/work', f.deps)).toBe('Error: grep: output_mode must be files_with_matches, content or count')
+  expect(await runTool(call('grep', { pattern: 'x', glob: '{a,b}', path: '/etc' }), '/work', f.deps)).toBe('Error: grep: { } and [ ] are not supported in glob patterns; use *, ? and **/ (one call per alternative)')
+  expect(await runTool(call('glob', { pattern: '[ab].ts', path: '/etc' }), '/work', f.deps)).toBe('Error: glob: { } and [ ] are not supported in glob patterns; use *, ? and **/ (one call per alternative)')
+  expect(await runTool(call('glob', { pattern: '/x/*.ts' }), '/work', f.deps)).toBe('Error: glob: the glob pattern is relative to the searched folder; put the folder in path')
+  expect(await runTool(call('grep', { pattern: 'x', glob: '/x/*.ts' }), '/work', f.deps)).toBe('Error: grep: the glob pattern is relative to the searched folder; put the folder in path')
+  expect(await runTool(call('grep', { pattern: '(', path: '/etc' }), '/work', f.deps)).toContain('Error: grep: invalid regular expression:')
+})
+
+test('AC1 (MUT-05): portable grep/glob ignores, hidden folders last, target-in-ignored-folder, entry cap, and unreadable folder', async () => {
+  const f = fakeTree({ badDirs: new Set(['/work/bad']) })
+  f.files.set('/work/src/a.ts', 'hit 1')
+  f.files.set('/work/.cache/z.ts', 'hit 2')
+  f.files.set('/work/node_modules/pkg/i.ts', 'hit ignored')
+  f.files.set('/work/.git/HEAD', 'hit git')
+  f.files.set('/work/sub/ok.ts', 'hit sub')
+  f.files.set('/work/sub/build/x.ts', 'hit build')
+  f.files.set('/work/sub/a.log', 'hit log')
+
+  // Hidden folders (.cache) searched after src and sub at depth 1; BFS visits depth-2 sub/build after depth-1 .cache; DEFAULT_SNAPSHOT_IGNORES skipped
+  expect(await runTool(call('grep', { pattern: 'hit' }), '/work', f.deps, 'read_only')).toBe(
+    '/work/src/a.ts\n/work/sub/a.log\n/work/sub/ok.ts\n/work/.cache/z.ts\n/work/sub/build/x.ts\n[1 folder(s) could not be read]',
+  )
+
+  // With path 'sub' below write_root '/work' and snapshotIgnore ['sub/build', '*.log']: matcher gets write_root-relative paths
+  const fIg = fakeTree()
+  fIg.files.set('/work/sub/ok.ts', 'hit ok')
+  fIg.files.set('/work/sub/build/x.ts', 'hit build')
+  fIg.files.set('/work/sub/a.log', 'hit log')
+  fIg.deps.snapshotIgnore = ['sub/build', '*.log']
+  fIg.deps.snapshotMaxEntries = 1 // only 'ok.ts' is unignored (1 <= 1), proving ignored entries don't count toward cap
+  expect(await runTool(call('grep', { pattern: 'hit', path: 'sub' }), '/work', fIg.deps, 'read_only')).toBe('/work/sub/ok.ts')
+
+  // Target inside ignored folder: node_modules searched when explicitly named as path
+  expect(await runTool(call('grep', { pattern: 'hit', path: 'node_modules' }), '/work', f.deps, 'read_only')).toBe('/work/node_modules/pkg/i.ts')
+
+  // Entry cap boundary: 5 root files + folder a (6 entries) + folder a holding 6 files -> stops after 6 entries; holding 4 -> no notice
+  const makeCapTree = (aCount: number) => {
+    const t = fakeTree()
+    t.deps.snapshotMaxEntries = 10
+    for (let i = 1; i <= 5; i++) t.files.set(`/work/f${i}.ts`, 'hit root')
+    for (let i = 1; i <= aCount; i++) t.files.set(`/work/a/s${i}.ts`, 'hit sub')
+    return t
+  }
+  const over = makeCapTree(6)
+  expect(await runTool(call('grep', { pattern: 'hit' }), '/work', over.deps, 'read_only')).toBe(
+    '/work/f1.ts\n/work/f2.ts\n/work/f3.ts\n/work/f4.ts\n/work/f5.ts\n[search stopped after 6 entries; give a narrower path]',
+  )
+  const exact = makeCapTree(4)
+  const exactRes = await runTool(call('grep', { pattern: 'hit' }), '/work', exact.deps, 'read_only')
+  expect(exactRes).not.toContain('search stopped')
+  expect(exactRes.split('\n')).toHaveLength(9)
+})
+
+test('AC1 (MUT-05): portable grep/glob output caps, closing-line order, skipped files, abort, and 32 MiB budget', async () => {
+  // 201 matching lines + skipped files (size > 1 MiB, NUL, read error) + unreadable dir -> exact closing order
+  const fCap = fakeTree({ badDirs: new Set(['/work/bad']) })
+  fCap.files.set('/work/many.ts', Array.from({ length: 201 }, (_, i) => `match-${i + 1}`).join('\n'))
+  fCap.files.set('/work/big.ts', 'match\n' + 'a'.repeat(1_048_577))
+  fCap.files.set('/work/bin.ts', 'match\0binary')
+  fCap.files.set('/work/exact1m.ts', 'm'.repeat(1_048_576))
+  const rCap = await runTool(call('grep', { pattern: 'match', output_mode: 'content' }), '/work', fCap.deps, 'read_only')
+  const rLines = rCap.split('\n')
+  expect(rLines).toHaveLength(203)
+  expect(rLines[0]).toBe('/work/many.ts:1:match-1')
+  expect(rLines[199]).toBe('/work/many.ts:200:match-200')
+  expect(rLines[200]).toBe('[1 more not shown; give a narrower path, glob or pattern]')
+  expect(rLines[201]).toBe('[1 folder(s) could not be read]')
+  expect(rLines[202]).toBe('[2 file(s) skipped: larger than 1 MiB, binary or unreadable]')
+
+  // glob **/*.ts includes top-level and nested; *.ts only top level; ? single char; ctx.snapshotIgnore respected
+  const fGlobDepth = fakeTree()
+  fGlobDepth.files.set('/work/top.ts', '')
+  fGlobDepth.files.set('/work/a1.ts', '')
+  fGlobDepth.files.set('/work/sub/nested.ts', '')
+  fGlobDepth.files.set('/work/ign/skip.ts', '')
+  expect(await runTool(call('glob', { pattern: '**/*.ts' }), '/work', fGlobDepth.deps, 'read_only', { writeRoot: '/work', snapshotIgnore: ['ign'] })).toBe(
+    '/work/a1.ts\n/work/sub/nested.ts\n/work/top.ts',
+  )
+  expect(await runTool(call('glob', { pattern: '*.ts' }), '/work', fGlobDepth.deps, 'read_only', { writeRoot: '/work', snapshotIgnore: ['ign'] })).toBe(
+    '/work/a1.ts\n/work/top.ts',
+  )
+  expect(await runTool(call('glob', { pattern: 'a?.ts' }), '/work', fGlobDepth.deps, 'read_only')).toBe('/work/a1.ts')
+
+  // glob 201 files sorted -> 200 + closing line; 0 files -> No files
+  const fGlob = fakeTree()
+  for (let i = 1; i <= 201; i++) {
+    fGlob.files.set(`/work/d/f-${String(i).padStart(3, '0')}.ts`, '')
+  }
+  const gRes = await runTool(call('glob', { pattern: '**/*.ts' }), '/work', fGlob.deps, 'read_only')
+  const gLines = gRes.split('\n')
+  expect(gLines).toHaveLength(201)
+  expect(gLines[0]).toBe('/work/d/f-001.ts')
+  expect(gLines[199]).toBe('/work/d/f-200.ts')
+  expect(gLines[200]).toBe('[1 more not shown; give a narrower path or pattern]')
+  expect(await runTool(call('glob', { pattern: '*.ts' }), '/work', fGlob.deps, 'read_only')).toBe('No files')
+
+  // files_with_matches and count modes cap at 200 too
+  for (let i = 1; i <= 201; i++) {
+    fGlob.files.set(`/work/d/f-${String(i).padStart(3, '0')}.ts`, 'hit\n')
+  }
+  const fwLines = (await runTool(call('grep', { pattern: 'hit' }), '/work', fGlob.deps, 'read_only')).split('\n')
+  expect(fwLines).toHaveLength(201)
+  expect(fwLines[200]).toBe('[1 more not shown; give a narrower path, glob or pattern]')
+  const cntLines = (await runTool(call('grep', { pattern: 'hit', output_mode: 'count' }), '/work', fGlob.deps, 'read_only')).split('\n')
+  expect(cntLines).toHaveLength(201)
+  expect(cntLines[0]).toBe('/work/d/f-001.ts:1')
+  expect(cntLines[200]).toBe('[1 more not shown; give a narrower path, glob or pattern]')
+
+  // grep skipped file when listDir reports size 0 but read text exceeds 1 MiB, and when readFile rejects
+  const fZero = fakeTree()
+  fZero.files.set('/work/ok.ts', 'hit')
+  fZero.files.set('/work/grew.ts', 'hit' + 'b'.repeat(1_048_576))
+  fZero.files.set('/work/unreadable.ts', 'hit')
+  const origListZero = fZero.deps.listDir!
+  fZero.deps.listDir = async d => (await origListZero(d)).map(e => (e.name === 'grew.ts' ? { ...e, size: 0 } : e))
+  const origReadZero = fZero.deps.readFile
+  fZero.deps.readFile = async p => {
+    if (p === '/work/unreadable.ts') throw new Error('EACCES')
+    return origReadZero(p)
+  }
+  expect(await runTool(call('grep', { pattern: 'hit' }), '/work', fZero.deps, 'read_only')).toBe(
+    '/work/ok.ts\n[2 file(s) skipped: larger than 1 MiB, binary or unreadable]',
+  )
+
+  // Abort stops before next file
+  const fAbort = fakeTree()
+  fAbort.files.set('/work/a.ts', 'hit')
+  fAbort.files.set('/work/b.ts', 'hit')
+  const origRead = fAbort.deps.readFile
+  let readCount = 0
+  fAbort.deps.readFile = async p => {
+    readCount++
+    const t = await origRead(p)
+    if (readCount === 1) fAbort.abort()
+    return t
+  }
+  expect(await runTool(call('grep', { pattern: 'hit' }), '/work', fAbort.deps, 'read_only')).toBe('/work/a.ts\n[search aborted]')
+  expect(readCount).toBe(1)
+
+  // 33 files of 1 MiB each -> 32 read, then stops with 32 MiB notice
+  const f32 = fakeTree()
+  const oneMiB = 'A'.repeat(1_048_576)
+  for (let i = 1; i <= 33; i++) {
+    f32.files.set(`/work/f-${String(i).padStart(2, '0')}.txt`, oneMiB)
+  }
+  let reads32 = 0
+  const orig32 = f32.deps.readFile
+  f32.deps.readFile = async p => { reads32++; return orig32(p) }
+  const res32 = await runTool(call('grep', { pattern: 'ZZZ' }), '/work', f32.deps, 'read_only')
+  expect(reads32).toBe(32)
+  expect(res32).toBe('No matches\n[search stopped after reading 32 MiB; give a narrower path or glob]')
 })

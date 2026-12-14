@@ -227,6 +227,17 @@ case $guard in
     '**Host check:** If no mutualist Agent tool is available in this session'*'mutualist is not available on this host'*) ;;
     *) echo "mutualist: skills/mutualist/SKILL.md does not start with the host guard"; exit 1 ;;
 esac
+v=$(sed -n "s/^export const MUTUALIST_VERSION = '\(.*\)'.*/\1/p" "$mutualist/core/version.ts")
+[ -n "$v" ] || { echo "mutualist: core/version.ts has no MUTUALIST_VERSION"; exit 1; }
+for f in "$mutualist"/.*-plugin/plugin.json; do
+    [ -f "$f" ] || continue
+    x=$(jq -r .version "$f")
+    [ "$x" = "$v" ] || { echo "mutualist: ${f#"$root"/} version $x differs from core/version.ts $v"; exit 1; }
+done
+[ "$(head -1 "$mutualist/README.md")" = "# mutualist ($v)" ] ||
+    { echo "mutualist: plugins/mutualist/README.md title does not name version $v"; exit 1; }
+[ "$(awk '/^# / { print; exit }' "$mutualist/skills/mutualist/SKILL.md")" = "# mutualist ($v)" ] ||
+    { echo "mutualist: plugins/mutualist/skills/mutualist/SKILL.md title does not name version $v"; exit 1; }
 
 # Every command is a skill of junkd's (/junkd:<name>); no plugin-root commands/ (it would add /junkd:init and a
 # second /junkd:orch from skills/orch/commands).
@@ -780,6 +791,9 @@ bash "$root/tests/ahandoff-codex.sh" || exit 1
 python3 "$root/tests/codex-factory.py" || exit 1
 bash "$root/tests/ahandoff-agy.sh" >/dev/null 2>&1 || { echo "tests/ahandoff-agy.sh failed; run it alone for the reason"; exit 1; }
 bash "$root/tests/mutualist-verify.sh" >/dev/null 2>&1 || { echo "tests/mutualist-verify.sh failed; run it alone for the reason"; exit 1; }
+core_tests_out=$(bash "$root/plugins/mutualist/tests/run-core-tests.sh" 2>&1) ||
+    { echo "plugins/mutualist/tests/run-core-tests.sh failed; run it alone for the reason"; exit 1; }
+printf '%s\n' "$core_tests_out" | rg '^(SKIP|run-core-tests:)' || true
 
 # Ported behaviour is written in junk-drawer's own words: the name of the code it was ported from appears in no file
 # of the repo (tracked or new; .git, the local plans and the orchestrator's store aside). The name is spelled here by

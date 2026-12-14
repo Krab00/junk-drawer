@@ -75,6 +75,7 @@ import {
   ALL_HOST_TOOLS,
   commandMayWriteOutsideWriteRoot,
   isRefusedStatSentinel,
+  portableSearchAvailable,
   recordSnapshotDiff,
   requiredHostTools,
   resolvePath,
@@ -152,11 +153,13 @@ function systemPrompt(
   ]
 
   if (!usesHost) {
-    const roTools = allowQuestions ? 'read_file, ask_caller' : 'read_file'
-    const wrTools = allowQuestions ? 'read_file, write_file, edit_file, shell, ask_caller' : 'read_file, write_file, edit_file, shell'
+    const names = toolSchemas(deps, mode, undefined, allowQuestions).map(t => t.function.name).join(', ')
+    const searchNote = portableSearchAvailable(deps) && mode === 'read_only'
+      ? ` grep and glob search only inside ${writeRoot}.`
+      : ''
     const modeLine = mode === 'read_only'
-      ? `Mode: read_only — direct plain-text answers and read tools are allowed. Tools: ${roTools}. File edits and shell commands are disabled in read_only mode.`
-      : `Tools: ${wrTools}. Write root: ${writeRoot}. Always invoke file tools rather than self-refusing paths; the host enforces write_root.`
+      ? `Mode: read_only — direct plain-text answers and read tools are allowed. Tools: ${names}.${searchNote} File edits and shell commands are disabled in read_only mode.`
+      : `Tools: ${names}. Write root: ${writeRoot}. Always invoke file tools rather than self-refusing paths; the host enforces write_root.`
     const lines = [
       'Coding agent for a calling agent.',
       modeLine,

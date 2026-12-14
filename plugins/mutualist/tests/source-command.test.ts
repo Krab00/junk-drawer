@@ -8,7 +8,7 @@ import {
   runSourceCommand,
 } from '../core/source-command'
 import type { SourceCommandEnv } from '../core/source-command'
-import { fakeDeps } from './fake-deps'
+import { fakeDeps, noHostWords } from './fake-deps'
 import type { Fake } from './fake-deps'
 
 const CONFIG_DIR = '/home/u/.config/mutualist'
@@ -22,6 +22,7 @@ const SETTINGS: Settings = {
 function makeEnv(opts?: {
   settings?: Settings
   configDir?: string | undefined
+  hostText?: SourceCommandEnv['hostText']
   byPerson?: boolean
   doctorReport?: DoctorReport
   removeFile?: boolean
@@ -104,6 +105,7 @@ function makeEnv(opts?: {
   const env: SourceCommandEnv = {
     settings: opts?.settings ?? SETTINGS,
     ...('configDir' in (opts ?? {}) ? { configDir: opts!.configDir } : { configDir: CONFIG_DIR }),
+    ...(opts?.hostText !== undefined ? { hostText: opts.hostText } : {}),
     byPerson: opts?.byPerson ?? true,
     deps: f.deps,
     doctor: async input => {
@@ -116,7 +118,7 @@ function makeEnv(opts?: {
 }
 
 test('AC2: list prints try order, hosts, models, priorities, default choice, key statuses, and never reads or leaks keys', async () => {
-  const { f, env } = makeEnv()
+  const { f, env } = makeEnv({ hostText: { settingsName: '/config' } })
   const keyB = CONFIG_DIR + '/b.key'
   const keyC = CONFIG_DIR + '/c.key'
   f.files.set(keyB, 'FILE-KEY-1')
@@ -170,7 +172,10 @@ test('AC2: list prints try order, hosts, models, priorities, default choice, key
   ].join('\n'))
 
   // No file with Configure endpoint -> header + Configure row
-  const emptyWithCfg = makeEnv({ settings: { baseUrl: 'https://api.example.invalid/v1', apiKey: '', model: 'model-c' } })
+  const emptyWithCfg = makeEnv({
+    settings: { baseUrl: 'https://api.example.invalid/v1', apiKey: '', model: 'model-c' },
+    hostText: { settingsName: '/config' },
+  })
   const resCfgOnly = await runSourceCommand('list', emptyWithCfg.env)
   expect(resCfgOnly.failed).toBe(false)
   expect(resCfgOnly.text).toBe([
@@ -197,7 +202,10 @@ test('AC2: list prints try order, hosts, models, priorities, default choice, key
   )
 
   // Setting header and fileExists refusal -> file missing
-  const settingEnv = makeEnv({ settings: { ...SETTINGS, endpointsFile: '/custom/ep.json' } })
+  const settingEnv = makeEnv({
+    settings: { ...SETTINGS, endpointsFile: '/custom/ep.json' },
+    hostText: { settingsName: '/config' },
+  })
   settingEnv.f.files.set('/custom/ep.json', JSON.stringify({
     endpoints: [{ name: 'ext', base_url: 'https://api.example.invalid/v1', model: 'm', api_key_file: '/etc/k' }],
   }))
@@ -212,7 +220,7 @@ test('AC2: list prints try order, hosts, models, priorities, default choice, key
 })
 
 test('AC3: add, edit, remove, default, and priority change JSON via core/sources.ts and print T6/T6n/T7', async () => {
-  const { f, env } = makeEnv()
+  const { f, env } = makeEnv({ hostText: { settingsName: '/config' } })
   const k1 = CONFIG_DIR + '/k1.key'
   f.files.set(k1, 'FILE-KEY-1')
 
@@ -369,7 +377,7 @@ test('AC3: invalid input gives an error with reason and leaves endpoints file by
   ]
 
   for (const [cmd, expectedSub] of cases) {
-    const { f, env, calls } = makeEnv()
+    const { f, env, calls } = makeEnv({ hostText: { settingsName: '/config' } })
     f.files.set(SHARED_FILE, seed)
     f.files.set(kOutside, 'KEY')
     const res = await runSourceCommand(cmd, env)
@@ -582,7 +590,11 @@ test('AC6: remove warns with pinned conversation count (T8), unknown count (T9),
 
 test('D18, target errors (T3/T4), no-change (T6n), and symlink before/after detection', async () => {
   // Missing configDir + empty endpointsFile -> add gives T3 failed, list gives T3 non-failed with Configure row
-  const noTarget = makeEnv({ settings: { ...SETTINGS, endpointsFile: '' }, configDir: undefined })
+  const noTarget = makeEnv({
+    settings: { ...SETTINGS, endpointsFile: '' },
+    configDir: undefined,
+    hostText: { settingsName: '/config' },
+  })
   const rAddT3 = await runSourceCommand('add x --base-url https://x.example.invalid/v1 --model m', noTarget.env)
   expect(rAddT3.failed).toBe(true)
   expect(rAddT3.text).toBe('mutualist: no endpoints file: set endpoints_file in /config, or set HOME so that the shared file can be used')
@@ -595,7 +607,11 @@ test('D18, target errors (T3/T4), no-change (T6n), and symlink before/after dete
     '1. default | api.example.invalid | model-c | priority - | default | key set | /config',
   ].join('\n'))
 
-  const noTargetNoCfg = makeEnv({ settings: { baseUrl: '', apiKey: '', model: '', endpointsFile: '' }, configDir: undefined })
+  const noTargetNoCfg = makeEnv({
+    settings: { baseUrl: '', apiKey: '', model: '', endpointsFile: '' },
+    configDir: undefined,
+    hostText: { settingsName: '/config' },
+  })
   const rListT3Empty = await runSourceCommand('list', noTargetNoCfg.env)
   expect(rListT3Empty.failed).toBe(false)
   expect(rListT3Empty.text).toBe([
@@ -745,4 +761,46 @@ test('T2: every parse error reason and usage line matches the spec verbatim', as
       expect(res.text.startsWith(expectedPrefix)).toBe(true)
     }
   }
+})
+
+test('AC2 (MUT-05): source command without hostText uses neutral settings wording (T3, T5, T6, T10) and noHostWords', async () => {
+  // T3 without configDir / endpointsFile
+  const noTarget = makeEnv({ settings: { ...SETTINGS, endpointsFile: '' }, configDir: undefined })
+  const rT3 = await runSourceCommand('add x --base-url https://x.example.invalid/v1 --model m', noTarget.env)
+  expect(rT3.failed).toBe(true)
+  expect(rT3.text).toBe('mutualist: no endpoints file: set endpoints_file in settings, or set HOME so that the shared file can be used')
+  noHostWords(rT3.text)
+
+  // T10 Configure row in list
+  const withCfg = makeEnv()
+  withCfg.f.files.set(SHARED_FILE, JSON.stringify({ endpoints: [] }))
+  const rList = await runSourceCommand('list', withCfg.env)
+  expect(rList.failed).toBe(false)
+  expect(rList.text).toBe([
+    `Endpoints file: ${SHARED_FILE} (shared file)`,
+    '1. default | api.example.invalid | model-c | priority - | default | key set | settings',
+  ].join('\n'))
+  noHostWords(rList.text)
+
+  // T5 on edit/remove/priority default
+  for (const cmd of ['edit default --model m', 'remove default', 'priority default 1']) {
+    const r = await runSourceCommand(cmd, withCfg.env)
+    expect(r.failed).toBe(true)
+    expect(r.text).toBe('mutualist: default is the settings endpoint; change it in settings')
+    noHostWords(r.text)
+  }
+
+  // T6 default default
+  const t6Env = makeEnv({
+    settings: { ...SETTINGS, endpointsFile: '/home/u/e.json' },
+  })
+  t6Env.f.files.set('/home/u/e.json', JSON.stringify({
+    endpoints: [{ name: 'fast', base_url: 'https://api.example.invalid/v1', model: 'm', default: true }],
+  }))
+  const rT6 = await runSourceCommand('default default', t6Env.env)
+  expect(rT6.failed).toBe(false)
+  expect(rT6.text).toBe(
+    'Saved /home/u/e.json: the settings endpoint is the default. The next Agent call uses it; the Agent tool description shows it after /reload-plugins or in a new session.',
+  )
+  noHostWords(rT6.text)
 })

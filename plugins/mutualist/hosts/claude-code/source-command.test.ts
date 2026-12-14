@@ -276,3 +276,19 @@ test('MUT-04 (D17): direct-load tests verify two command.run registrations, mask
     exitCode: 1,
   })
 })
+
+test('AC2 (MUT-05): /mutualist:source default default prints the /config endpoint text via the Claude Code adapter', {
+  options: { base_url: 'https://api.example.invalid/v1', model: 'm-cfg', endpoints_file: '/home/u/e.json' },
+}, async ($, on) => {
+  const w = world(on, { env: { HOME: '/home/u' } })
+  w.files.set('/home/u/e.json', JSON.stringify({
+    endpoints: [{ name: 'fast', base_url: 'https://api.example.invalid/v1', model: 'm', default: true }],
+  }))
+  await start($)
+  const res = await sourceCommand($, 'default default')
+  expect(res.exitCode).toBeUndefined()
+  expect(res.isTextDisplayOnly).toBe(true)
+  expect(res.text).toBe(
+    'Saved /home/u/e.json: the /config endpoint is the default. The next Agent call uses it; the Agent tool description shows it after /reload-plugins or in a new session.',
+  )
+})

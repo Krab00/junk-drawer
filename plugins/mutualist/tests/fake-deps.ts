@@ -1,5 +1,6 @@
 // In-memory Deps for the core tests: no network, no process, no disk.
-import type { AssistantMessage, Deps, ExecResult, FetchInit, HttpResponse } from '../core/contract'
+import { expect } from 'claude-code/testing'
+import type { AssistantMessage, Deps, ExecResult, FetchInit, FsDirEntry, FsStat, HttpResponse } from '../core/contract'
 
 export interface Fake {
   deps: Deps
@@ -75,4 +76,140 @@ export function toolReply(calls: [string, unknown][]): HttpResponse {
 
 export function status(code: number, headers: Record<string, string> = {}, text = ''): HttpResponse {
   return { status: code, ok: code >= 200 && code < 300, headers, text }
+}
+
+const utf8Len = (s: string) => new TextEncoder().encode(s).length
+const normTreePath = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p)
+
+export function fakeTree(opts?: {
+  links?: Map<string, string>
+  badDirs?: Set<string>
+  refused?: Set<string>
+}): Fake {
+  const f = fakeDeps()
+  const links = opts?.links ?? new Map<string, string>()
+  const badDirs = opts?.badDirs ?? new Set<string>()
+  const refused = opts?.refused ?? new Set<string>()
+
+  const isFolder = (raw: string): boolean => {
+    const d = normTreePath(raw)
+    if (d === '/' || d === '/work') return true
+    const prefix = d + '/'
+    for (const k of f.files.keys()) if (k.startsWith(prefix)) return true
+    for (const k of links.keys()) if (k.startsWith(prefix)) return true
+    for (const k of badDirs) {
+      const nb = normTreePath(k)
+      if (nb === d || nb.startsWith(prefix)) return true
+    }
+    return false
+  }
+
+  const resolveViaLinks = (raw: string): string | undefined => {
+    let cur = normTreePath(raw)
+    for (let hop = 0; hop < 20; hop++) {
+      if (links.has(cur)) {
+        cur = normTreePath(links.get(cur)!)
+        continue
+      }
+      let replaced = false
+      for (const [lk, target] of links.entries()) {
+        const nl = normTreePath(lk)
+        if (cur.startsWith(nl + '/')) {
+          const base = normTreePath(target)
+          const rest = cur.slice(nl.length + 1)
+          cur = base === '/' ? '/' + rest : base + '/' + rest
+          replaced = true
+          break
+        }
+      }
+      if (!replaced) return cur
+    }
+    return undefined
+  }
+
+  f.deps.listDir = async dir => {
+    const d = normTreePath(dir)
+    if (badDirs.has(d) || !isFolder(d)) throw new Error('ENOENT: ' + dir)
+    const prefix = d === '/' ? '/' : d + '/'
+    const children = new Map<string, FsDirEntry>()
+    for (const [k, text] of f.files.entries()) {
+      if (!k.startsWith(prefix)) continue
+      const rest = k.slice(prefix.length)
+      if (!rest) continue
+      const slash = rest.indexOf('/')
+      if (slash === -1) {
+        if (!links.has(k)) {
+          children.set(rest, { name: rest, kind: 'file', size: utf8Len(text), mtimeMs: 1, isLink: false })
+        }
+      } else {
+        const name = rest.slice(0, slash)
+        if (!links.has(prefix + name) && !children.has(name)) {
+          children.set(name, { name, kind: 'dir', size: 0, mtimeMs: 1, isLink: false })
+        }
+      }
+    }
+    for (const [lk] of links.entries()) {
+      if (!lk.startsWith(prefix)) continue
+      const rest = lk.slice(prefix.length)
+      if (!rest) continue
+      const slash = rest.indexOf('/')
+      if (slash === -1) {
+        const resolved = resolveViaLinks(lk)
+        const kind: FsDirEntry['kind'] = resolved !== undefined && f.files.has(resolved)
+          ? 'file'
+          : resolved !== undefined && isFolder(resolved)
+            ? 'dir'
+            : 'other'
+        children.set(rest, { name: rest, kind, size: 0, mtimeMs: 1, isLink: true })
+      } else {
+        const name = rest.slice(0, slash)
+        if (!links.has(prefix + name) && !children.has(name)) {
+          children.set(name, { name, kind: 'dir', size: 0, mtimeMs: 1, isLink: false })
+        }
+      }
+    }
+    for (const bd of badDirs) {
+      const nb = normTreePath(bd)
+      if (!nb.startsWith(prefix)) continue
+      const rest = nb.slice(prefix.length)
+      if (!rest) continue
+      const name = rest.split('/')[0]!
+      if (!links.has(prefix + name) && !children.has(name)) {
+        children.set(name, { name, kind: 'dir', size: 0, mtimeMs: 1, isLink: false })
+      }
+    }
+    return [...children.values()]
+  }
+
+  f.deps.statFile = async (path, _opts) => {
+    const p = normTreePath(path)
+    if (refused.has(p)) return { kind: 'other', size: 0, mtimeMs: 0, isLink: true }
+    const target = resolveViaLinks(p)
+    if (target === undefined) throw new Error('ENOENT: ' + path)
+    if (refused.has(target)) return { kind: 'other', size: 0, mtimeMs: 0, isLink: true }
+    const text = f.files.get(target)
+    if (text !== undefined) {
+      return { kind: 'file', size: utf8Len(text), mtimeMs: 1, isLink: false, realPath: target }
+    }
+    if (isFolder(target)) {
+      return { kind: 'dir', size: 0, mtimeMs: 1, isLink: false, realPath: target }
+    }
+    throw new Error('ENOENT: ' + path)
+  }
+
+  f.deps.realPath = async path => {
+    const p = normTreePath(path)
+    const viaLink = resolveViaLinks(p)
+    if (viaLink !== undefined && viaLink !== p) return viaLink
+    if (f.files.has(p) || isFolder(p)) return p
+    return undefined
+  }
+
+  return f
+}
+
+export function noHostWords(text: string): void {
+  for (const term of ['/config', 'pluginConfigs', '--plugin-dir', 'mcp__mutualist__']) {
+    expect(text).not.toContain(term)
+  }
 }

@@ -25,12 +25,13 @@ import {
   setDiscoveredContextTokens,
   validateBaseUrl,
 } from '../../core/endpoints'
-import type { PluginContext } from '../../core/endpoints'
+import type { HostText, PluginContext } from '../../core/endpoints'
 import { pruneExpiredData } from '../../core/history'
 import { runAgent } from '../../core/loop'
 import { hasKeyOption, maskKeyOptions, runSourceCommand } from '../../core/source-command'
 import type { SourceCommandEnv } from '../../core/source-command'
 import { pickHostToolArgs, resolvePath } from '../../core/tools'
+import { MUTUALIST_VERSION } from '../../core/version'
 
 // Claude Code adapter: registers Agent and deferred Doctor tools and serves calls with the core over $.
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -84,6 +85,16 @@ function decodeBase64Utf8(b64: string): string {
   const bytes = new Uint8Array(bin.length)
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
   return new TextDecoder().decode(bytes)
+}
+
+export function claudeCodeHostText(pluginId: string | undefined): HostText {
+  const isInline = pluginId?.endsWith('@inline')
+  const noEndpointHint = isInline
+    ? ` (loaded via --plugin-dir; options live under pluginConfigs["${pluginId}"] separately from installed marketplace plugins such as mutualist@mutualist-local or mutualist@junk-drawer)`
+    : pluginId
+      ? ` (options live under pluginConfigs["${pluginId}"] via /plugin or /config; --plugin-dir loads as mutualist@inline with separate empty options)`
+      : ''
+  return { settingsName: '/config', noEndpointHint }
 }
 
 function resolvePluginId(pluginName: string, pluginRoot: string | undefined, dataDir: string | undefined): string {
@@ -175,17 +186,6 @@ async function readEnvContext($: EngineInterface, cwd: string): Promise<EnvConte
     }
   } catch { /* unavailable */ }
   return { ...(os ? { os } : {}), date, ...(git ? { git } : {}) }
-}
-
-async function readPluginVersion($: EngineInterface): Promise<string> {
-  try {
-    const root = $.plugin.root
-    if (!root) return 'unknown'
-    const raw = await $.fs.read(`${root.replace(/\/+$/, '')}/.claude-plugin/plugin.json`)
-    const parsed = JSON.parse(raw) as { version?: unknown }
-    if (typeof parsed.version === 'string' && parsed.version !== '') return parsed.version
-  } catch { /* fallback when manifest is unreadable */ }
-  return 'unknown'
 }
 
 function createCheckRunnerPermission(
@@ -433,10 +433,12 @@ export const register: Register = (on, options) => {
       ).catch(() => undefined)
     }
     const configDir = await readConfigDir($)
+    const pluginId = resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir)
     const pluginCtx: PluginContext = {
-      pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir),
+      pluginId,
       pluginRoot: $.plugin.root,
       ...(configDir !== undefined ? { configDir } : {}),
+      hostText: claudeCodeHostText(pluginId),
     }
     const listed = await listEndpoints($, config, pluginCtx)
     const cwd = (await $.session.cwd().catch(() => undefined)) || e.cwd || '/'
@@ -466,12 +468,14 @@ export const register: Register = (on, options) => {
     const dataDir = env?.CLAUDE_PLUGIN_DATA ?? ''
     const cwd = (await $.session.cwd().catch(() => undefined)) || '/'
     const configDir = await readConfigDir($)
+    const pluginId = resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir)
     const pluginCtx: PluginContext = {
-      pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir),
+      pluginId,
       pluginRoot: $.plugin.root,
       ...(configDir !== undefined ? { configDir } : {}),
+      hostText: claudeCodeHostText(pluginId),
     }
-    const version = await readPluginVersion($)
+    const version = MUTUALIST_VERSION
     const availHost = await probeAvailableHostTools($, ALL_HOST_TOOLS, cwd)
     const doctorKnownKeys = [config.apiKey]
     const listedKeys = await listEndpoints($, config, pluginCtx)
@@ -513,10 +517,12 @@ export const register: Register = (on, options) => {
     const env = await $.process.hookEnv().catch(() => undefined)
     const dataDir = env?.CLAUDE_PLUGIN_DATA ?? ''
     const cwd = (await $.session.cwd().catch(() => undefined)) || '/'
+    const pluginId = resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir)
     const pluginCtx: PluginContext = {
-      pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir),
+      pluginId,
       pluginRoot: $.plugin.root,
       ...(configDir !== undefined ? { configDir } : {}),
+      hostText: claudeCodeHostText(pluginId),
     }
     const deps: Deps = {
       dataDir,
@@ -537,10 +543,11 @@ export const register: Register = (on, options) => {
     const commandEnv: SourceCommandEnv = {
       settings: config,
       ...(configDir !== undefined ? { configDir } : {}),
+      hostText: pluginCtx.hostText,
       byPerson: e.origin?.kind === 'composer' || e.origin?.kind === 'bridge',
       deps,
       doctor: async input => {
-        const version = await readPluginVersion($)
+        const version = MUTUALIST_VERSION
         const keys = [config.apiKey]
         const listed = await listEndpoints($, config, pluginCtx)
         if ('endpoints' in listed) keys.push(...listed.endpoints.map(x => x.apiKey))
@@ -593,10 +600,12 @@ export const register: Register = (on, options) => {
         return { deny: 'mutualist: CLAUDE_PLUGIN_DATA is not set' }
       }
       const configDir = await readConfigDir($)
+      const pluginId = resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir)
       const pluginCtx: PluginContext = {
-        pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, dataDir),
+        pluginId,
         pluginRoot: $.plugin.root,
         ...(configDir !== undefined ? { configDir } : {}),
+        hostText: claudeCodeHostText(pluginId),
       }
       const signal = next.signal
       const sessionCwd = await $.session.cwd()
@@ -921,10 +930,12 @@ export const register: Register = (on, options) => {
       if (tuKey) activeCalls.delete(tuKey)
       const keys = [config.apiKey]
       const configDir = await readConfigDir($)
+      const catchPluginId = resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, undefined)
       const catchCtx: PluginContext = {
-        pluginId: resolvePluginId($.plugin.name || 'mutualist', $.plugin.root, undefined),
+        pluginId: catchPluginId,
         pluginRoot: $.plugin.root,
         ...(configDir !== undefined ? { configDir } : {}),
+        hostText: claudeCodeHostText(catchPluginId),
       }
       const listed = await listEndpoints($, config, catchCtx)
       if ('endpoints' in listed) keys.push(...listed.endpoints.map(x => x.apiKey))

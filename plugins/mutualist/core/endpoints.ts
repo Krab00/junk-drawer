@@ -1,6 +1,6 @@
 import { DEFAULT_ENDPOINT, MAX_DESCRIPTION_CHARS, REASONING_OFF_MODES, RUNNER_KINDS } from './contract'
 import type { AgentInput, AssistantMessage, Deps, Endpoint, EndpointsFileInfo, Message, ReasoningOffMode, RunnerKind, Settings } from './contract'
-import { isWithinRoot } from './tools'
+import { ALL_HOST_TOOLS, isWithinRoot } from './tools'
 
 export function isRunnerKind(v: unknown): v is RunnerKind {
   return typeof v === 'string' && (RUNNER_KINDS as readonly string[]).includes(v)
@@ -41,10 +41,18 @@ export function endpointHost(baseUrl: string): string | undefined {
   }
 }
 
+export interface HostText {
+  settingsName?: string // where the user sets base_url, model, endpoints_file; neutral: 'settings'
+  noEndpointHint?: string // appended to the empty-list deny after "endpoints_file"; neutral: ''
+}
+
+export const NEUTRAL_SETTINGS_NAME = 'settings'
+
 export interface PluginContext {
   pluginId?: string
   pluginRoot?: string
   configDir?: string
+  hostText?: HostText
 }
 
 const normConfigDir = (dir: string): string => (dir.length > 1 ? dir.replace(/\/+$/, '') : dir)
@@ -368,14 +376,13 @@ export async function loadEndpointList(
   }
   if (!configure && fileEntries.length === 0) {
     const who = pluginContext?.pluginId ? ` for ${pluginContext.pluginId}` : ''
-    const isInline = pluginContext?.pluginId?.endsWith('@inline')
-    const hint = isInline
-      ? ` (loaded via --plugin-dir; options live under pluginConfigs["${pluginContext!.pluginId}"] separately from installed marketplace plugins such as mutualist@mutualist-local or mutualist@junk-drawer)`
-      : pluginContext?.pluginId
-        ? ` (options live under pluginConfigs["${pluginContext.pluginId}"] via /plugin or /config; --plugin-dir loads as mutualist@inline with separate empty options)`
-        : ''
+    const settingsName = pluginContext?.hostText?.settingsName ?? NEUTRAL_SETTINGS_NAME
+    const hint = pluginContext?.hostText?.noEndpointHint ?? ''
     const rootHint = pluginContext?.pluginRoot ? ` [root: ${pluginContext.pluginRoot}]` : ''
-    return { deny: `no endpoint configured${who}: set base_url and model in /config, or endpoints_file${hint}${rootHint}`, endpointsFile }
+    return {
+      deny: `no endpoint configured${who}: set base_url and model in ${settingsName}, or endpoints_file${hint}${rootHint}`,
+      endpointsFile,
+    }
   }
   for (const [i, ep] of fileEntries.entries()) {
     if (ep.apiKeyFile === undefined) continue
@@ -453,7 +460,7 @@ export function buildToolDescription(
       : 'Configured endpoints: none ready ('
     rest = listed.deny + ').'
   }
-  const allHost = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash']
+  const allHost: readonly string[] = ALL_HOST_TOOLS
   const presentHost = availableHostTools ? allHost.filter(t => availableHostTools.includes(t)) : allHost
   const readOnlyHost = ['Read', 'Grep', 'Glob'].filter(t => presentHost.includes(t))
   const missingWrite = allHost.filter(t => !presentHost.includes(t))
@@ -461,7 +468,7 @@ export function buildToolDescription(
     ? missingWrite.length === 0
       ? 'Builtin runner tools: Read, Edit, Write, Grep, Glob, Bash, ask_caller (mode="read_only" allows only Read, Grep, Glob, ask_caller; Grep and Glob are optional). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).'
       : `Builtin runner tools available: ${[...presentHost, 'ask_caller'].join(', ')} (mode="read_only": ${[...readOnlyHost, 'ask_caller'].join(', ')}; unavailable for write: ${missingWrite.join(', ')}). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).`
-    : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller (mode="read_only" allows only read_file, ask_caller).'
+    : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller, plus grep and glob when the host can list folders, stat files and resolve real paths (mode="read_only" allows read_file, grep, glob, ask_caller; grep and glob search only inside write_root).'
   const tail = [
     'Inputs: prompt (required; "" allowed with continue=true or incomplete mutualist_id), mutualist_id, continue, model (without endpoint, a new conversation tries only the endpoints that list this id in model or models, when any does), cwd, write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), allow_questions (boolean; omitted = allowed with the read_only first-question guard, true = always deliver questions, false = no ask_caller), max_output_tokens, max_steps (1..100), timeout_s (1..600), verify (shell check after done in write mode). endpoint (optional): the name of one endpoint; only that endpoint, no failover; on a continuation it must equal the endpoint of mutualist_id; endpoint: "default" names the endpoint named default; leave endpoint out to use the [default] choice.',
     'Returns JSON { status, mutualist_id, endpoint, endpoint_info, mode, files_changed, files_changed_scope, files_changed_complete?, possible_outside_write?, context_window?, warnings?, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s?, compacted?, verify? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',

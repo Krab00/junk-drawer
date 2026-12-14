@@ -5,7 +5,7 @@ description: When and how to call mcp__mutualist__Agent (delegate self-contained
 
 **Host check:** If no mutualist Agent tool is available in this session, mutualist is not available on this host. Say so in one sentence and call no mutualist tool. On Claude Code the tool is `mcp__mutualist__Agent` and can be deferred behind tool search; search for it before you decide.
 
-# mutualist (0.7.1)
+# mutualist (0.7.2)
 
 `mcp__mutualist__Agent` delegates a subtask to the configured endpoint (`builtin` OpenAI-compatible loop, `opencode`, or
 `pi`). `mcp__mutualist__Doctor` (deferred; contacts endpoints and permission-gates `<runner> --version`) inspects plugin

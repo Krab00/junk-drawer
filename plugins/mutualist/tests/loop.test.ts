@@ -3,7 +3,7 @@ import { buildVerifyWrapperCommand, promptInvitesQuestion, runAgent, SYSTEM_PROM
 import { spilledOutputPath } from '../core/history'
 import { clearDiscoveredContextTokens, getDiscoveredContextTokens, setDiscoveredContextTokens } from '../core/endpoints'
 import type { Config, FsDirEntry, FsStat, History, Message } from '../core/contract'
-import { fakeDeps, reply, status, toolReply } from './fake-deps'
+import { fakeDeps, fakeTree, reply, status, toolReply } from './fake-deps'
 
 const KEY = 'test-key-123'
 const CFG: Config = { baseUrl: 'https://api.example.invalid/v1/', apiKey: KEY, model: 'test-model' }
@@ -3587,4 +3587,44 @@ test('D2 (M5): runCompaction on an endpoints_file entry without context_tokens i
   expect(r2.result).toBe('no compaction needed')
   expect(f2.requests).toHaveLength(1)
   clearDiscoveredContextTokens()
+})
+
+test('AC1 (MUT-05): portable read_only with fakeTree offers read_file, grep, glob, ask_caller, names write_root, and runs grep', async () => {
+  clearDiscoveredContextTokens()
+  const f = fakeTree()
+  const tag = 'mut05x'
+  let n = 0
+  f.deps.newId = () => tag + ++n
+  f.files.set('/work/a.ts', 'const x = 1')
+  f.replies.push(
+    toolReply([['grep', { pattern: 'const', output_mode: 'content' }]]),
+    reply({ content: 'found it' }),
+  )
+  const r = parse(await runAgent({ prompt: 'find const', mode: 'read_only' }, CFG, f.deps))
+  expect([r.status, r.result, r.steps]).toEqual(['done', 'found it', 1])
+  const req0 = JSON.parse(f.requests[0]!.init.body)
+  expect(req0.tools.map((t: { function: { name: string } }) => t.function.name).sort()).toEqual([
+    'ask_caller', 'glob', 'grep', 'read_file',
+  ])
+  const sysPrompt = req0.messages[0].content as string
+  expect(sysPrompt).toContain('Tools: read_file, grep, glob, ask_caller.')
+  expect(sysPrompt).toContain('grep and glob search only inside /work.')
+  const req1 = JSON.parse(f.requests[1]!.init.body)
+  const toolMsgs = (req1.messages as { role: string; content: string }[]).filter(m => m.role === 'tool')
+  expect(toolMsgs).toHaveLength(1)
+  expect(toolMsgs[0]!.content).toBe('/work/a.ts:1:const x = 1')
+
+  // allow_questions: false omits ask_caller; write mode offers all 7 tools without duplicating the read_only sentence
+  f.replies.push(reply({ content: 'ok' }), reply({ content: 'ok' }))
+  await runAgent({ prompt: 'find', mode: 'read_only', allow_questions: false }, CFG, f.deps)
+  const reqNoQ = JSON.parse(f.requests[2]!.init.body)
+  expect(reqNoQ.tools.map((t: { function: { name: string } }) => t.function.name).sort()).toEqual(['glob', 'grep', 'read_file'])
+  expect(reqNoQ.messages[0].content).toContain('Tools: read_file, grep, glob. grep and glob search only inside /work.')
+
+  await runAgent({ prompt: 'edit', mode: 'write' }, CFG, f.deps)
+  const reqWr = JSON.parse(f.requests[3]!.init.body)
+  expect(reqWr.tools.map((t: { function: { name: string } }) => t.function.name).sort()).toEqual([
+    'ask_caller', 'edit_file', 'glob', 'grep', 'read_file', 'shell', 'write_file',
+  ])
+  expect(reqWr.messages[0].content).toContain('Tools: read_file, grep, glob, write_file, edit_file, shell, ask_caller. Write root: /work.')
 })
