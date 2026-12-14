@@ -2293,4 +2293,14 @@ if (cd "$sym_repo" && "$bin/orch-state" lock sess-1 >/dev/null 2>&1); then fail 
 if (cd "$sym_repo" && "$bin/orch-state" unlock >/dev/null 2>&1); then fail "symlink .orch: unlock accepted"; fi
 [ ! -e "$tmp/sym-orch-ext/.lock" ] || fail "symlink .orch: wrote lock into external dir"
 
+# AC8: parallelism-first orchestration rule in ORCHESTRATOR.md and orch.md (§3 + Free mode)
+s3=$(flat "$(section "$orch_md" '^### 3[.] ' '^### 4[.] ')")
+needs "ORCHESTRATOR.md (FREE-1 AC8)" "$(flat "$(cat "$sheet")")" \
+    '**Prefer parallel execution by default (both normal `orch` and `orch free`):** wherever work can split into 2+ independent or file-disjoint areas, run in parallel worktrees (`batch`/`all`, optionally `--single-pr`) or dispatch `lead-implementer` with file-disjoint slice worktrees + merge at the end. Choose serial `chain` or a single serial `implementer` ONLY when parallel execution carries genuine high risk of breaking shared state, hard sequential dependencies, or severe conflicting edits'
+needs "orch.md §3 (FREE-1 AC8)" "$s3" \
+    '**both normal `orch` and `orch free` must default to parallel execution wherever possible** (parallel worktrees via `batch`/`all`, optionally `--single-pr`, or `lead-implementer` with file-disjoint slice worktrees + merge at the end)' \
+    'choose serial `chain` or a single serial `implementer` ONLY when parallel execution carries genuine high risk of breaking shared state, hard sequential dependencies, or severe conflicting edits.'
+needs "orch.md Free mode (FREE-1 AC8)" "$sfree" \
+    '**default to parallel execution wherever possible** — dispatch `lead-implementer` with file-disjoint slice worktrees + merge at the end whenever work can split into 2+ independent or file-disjoint areas, and choose a single serial `implementer` ONLY when parallel execution carries genuine high risk of breaking shared state, hard sequential dependencies, or severe conflicting edits'
+
 echo "orch tests passed"

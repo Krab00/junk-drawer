@@ -316,12 +316,17 @@ Per task:
    Keep it in your context — hand it straight to the implementer, don't push it to the backend.
 2. Say in the plan you hand over when the task is `critical: true`: the verify leg then tries every break
    kind (concurrency, ordering, replay, interrupted flow, resource exhaustion, privilege edge) against the change.
-3. Choose the implementer by whether the work splits — your judgment:
-   - **`lead-implementer`** when the plan decomposes into **≥2 non-trivial file-disjoint slices**
-     (parallelism beats the contract-freeze + merge overhead), or when `--deep` is passed. It
-     freezes the shared contract first, fans out to parallel sub-implementers per slice, merges
-     them back, and **falls back to flat** if the cut isn't truly disjoint. See **Deep mode**.
-   - **`implementer`** (default) otherwise — one agent builds the whole task.
+3. Choose the implementer by whether the work splits — **both normal `orch` and `orch free` must
+   default to parallel execution wherever possible** (parallel worktrees via `batch`/`all`,
+   optionally `--single-pr`, or `lead-implementer` with file-disjoint slice worktrees + merge at
+   the end):
+   - **`lead-implementer`** (default whenever work can split into **≥2 independent or file-disjoint
+     areas/slices**, or when `--deep` is passed): freezes the shared contract first, fans out to
+     parallel sub-implementers per slice worktree, merges them back onto the task branch, and
+     **falls back to flat** if the cut isn't truly disjoint. See **Deep mode**.
+   - **Serial `chain` / single serial `implementer`** (exception only): choose serial `chain` or a
+     single serial `implementer` ONLY when parallel execution carries genuine high risk of breaking
+     shared state, hard sequential dependencies, or severe conflicting edits.
    Spawn it (worktree isolation) with: task id, branch `<branch_prefix><id>-<slug>`, base branch
    (`<base>` in batch; **the previous task's branch** in chain), the plan, and the
    **config facts it needs** (dev-server run commands, ports from `orch-worktree`, test commands
@@ -729,8 +734,7 @@ a checklist in the source → its items verbatim (`criteria_source: verbatim`); 
 `critical:` as §2 says.
 
 **Loop.** Acquire the run lock with `orch-state lock <session-id>` before spawning (if refused → stop cleanly without
-modifying the plan file), then `orch-state --run set <id> in_progress`, then the standard per-task loop: §3 (the plan, an implementer in
-its own worktree), §4 (a fresh `verify-coordinator`, handed the plan file `.orch/runs/<id>.md` as the task file and
+modifying the plan file), then `orch-state --run set <id> in_progress`, then the standard per-task loop: §3 (the plan; **default to parallel execution wherever possible** — dispatch `lead-implementer` with file-disjoint slice worktrees + merge at the end whenever work can split into 2+ independent or file-disjoint areas, and choose a single serial `implementer` ONLY when parallel execution carries genuine high risk of breaking shared state, hard sequential dependencies, or severe conflicting edits), §4 (a fresh `verify-coordinator`, handed the plan file `.orch/runs/<id>.md` as the task file and
 `.orch/runs/<id>.evidence/` as the evidence dir, never the implementer's 5-section report or `## Plan`), §5 (fix rounds up to R;
 the plan's status stays `in_progress` until **End** sets `done` / `blocked` through `orch-state --run set`; the draft PR, its body led by "Criteria (derived — review these
 first)" when derived; Monitor PR with the `pr-monitor` stage on), then the **Security gate** on

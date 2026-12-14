@@ -24,8 +24,7 @@ binds Opus the same way. On any other model this sheet does not apply: work inli
 
 ### How to delegate
 
-- Match the fan-out to the work: a trivial lookup is one small agent; a feature is several
-  agents in parallel with scoped briefs. Agents are cheaper than the main loop working inline.
+- **Prefer parallel execution by default (both normal `orch` and `orch free`):** wherever work can split into 2+ independent or file-disjoint areas, run in parallel worktrees (`batch`/`all`, optionally `--single-pr`) or dispatch `lead-implementer` with file-disjoint slice worktrees + merge at the end. Choose serial `chain` or a single serial `implementer` ONLY when parallel execution carries genuine high risk of breaking shared state, hard sequential dependencies, or severe conflicting edits (trivial lookups stay one small agent).
 - Local worker (`mcp__mutualist__Agent`, free local model via `orch_delegate_tools`) vs Claude
   `Agent`: use the local worker for self-contained subtasks that fit in one written brief; use
   Claude `Agent` (`Opus`/`Sonnet`/`Haiku`) for deep review, `junkd:*` roles, or tasks needing
