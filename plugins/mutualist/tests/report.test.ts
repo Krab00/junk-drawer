@@ -140,8 +140,6 @@ test('AC16: the report holds status, endpoint, model, steps, result, files_chang
   expect(md).toContain('- command: npm test')
   expect(md).toContain('- exit code: 0')
   expect(md).toContain('ran 3 tests\n3 passed')
-  expect(md).not.toContain('## Instructions loaded')
-  expect(md).not.toContain('## Hooks run')
   // the report file itself is not listed
   expect(r.files_changed.map((c: { path: string }) => c.path)).toEqual(['/work/new.txt'])
 
@@ -152,6 +150,23 @@ test('AC16: the report holds status, endpoint, model, steps, result, files_chang
   const mg = g.files.get(REPORT)!
   expect(mg).not.toContain('## Verify')
   expect(mg).toContain('## Files changed\n\n(none)')
+})
+
+test('AC16: the sections for instructions_loaded and hooks_run are left out when the result object has neither field, and shown as (none) for an empty list', () => {
+  const base = { status: 'done', endpoint: 'default', model: 'm', steps: 0, result: 'text', files_changed: [] }
+  const without = buildReport(base, [], [])
+  expect(without).not.toContain('## Instructions loaded')
+  expect(without).not.toContain('## Hooks run')
+  const empty = buildReport({ ...base, instructions_loaded: [], hooks_run: [] }, [], [])
+  expect(empty).toContain('## Instructions loaded\n\n(none)\n')
+  expect(empty).toContain('## Hooks run\n\n(none)\n')
+  // each field alone
+  const onlyHooks = buildReport({ ...base, hooks_run: [] }, [], [])
+  expect(onlyHooks).toContain('## Hooks run')
+  expect(onlyHooks).not.toContain('## Instructions loaded')
+  const onlyInstr = buildReport({ ...base, instructions_loaded: [] }, [], [])
+  expect(onlyInstr).toContain('## Instructions loaded')
+  expect(onlyInstr).not.toContain('## Hooks run')
 })
 
 test('AC16: instructions_loaded and hooks_run are summarized when the result has them, read from the result object only', async () => {
