@@ -21,6 +21,7 @@ import { buildToolDescription, loadEndpointList } from '../core/endpoints'
 import { settingsFromOptions } from '../core/settings'
 import { INPUT_SCHEMA } from '../core/contract'
 import type { Config, History, InstructionsLoaded, Message } from '../core/contract'
+import { realPathOf } from '../core/tools'
 import { fakeTree, reply, toolReply } from './fake-deps'
 import GOLDEN_JSON from './fixtures/instructions-0.8.1-requests'
 
@@ -387,6 +388,42 @@ test('AC8: all six built-in file tools trigger it; other tools, files in cwd and
   // a file in a folder below cwd: only the folders strictly between cwd and the file are searched
   expect(await none('read_file', { path: 'x.ts' }, 'auto', '/work/pkg')).toBe('')
   expect(await none('read_file', { path: 'deep/x.ts' }, 'auto', '/work/pkg')).toContain('DEEP RULES')
+})
+
+test('AC8: the portable write_file of a new file is a first touch (Edit cannot be: it needs a read first, which is the touch)', async () => {
+  const f = world(LAZY_FILES)
+  f.deps.realPath = p => realPathOf(f.deps.statFile!, '/work', p) // the fake tree cannot resolve a path that does not exist yet
+  f.replies.push(toolReply([['write_file', { path: 'pkg/deep/new.ts', content: 'n' }]]), reply({ content: 'done' }))
+  const r = parse(await runAgent({ prompt: 'go' }, CFG, f.deps))
+  expect(r.status).toBe('done')
+  expect(toolText(body(f, 1))[0]).toContain('[instructions: pkg/AGENTS.md]\nPKG RULES\n\n[instructions: pkg/deep/CLAUDE.md]\nDEEP RULES')
+  expect(loaded(r).entries.map(e => e.when)).toEqual(['start', 'lazy', 'lazy'])
+})
+
+test('AC7: lazy text counts toward the 30000-token cap; a section that would pass it is skipped with the reason and not appended', async () => {
+  const f = world({
+    ...LAZY_FILES,
+    '/work/AGENTS.md': 'r'.repeat(4 * 29000), // 29000 tokens at the start
+    '/work/pkg/AGENTS.md': 'p'.repeat(4 * 900), // 900: fits (29900)
+    '/work/pkg/deep/CLAUDE.md': 'd'.repeat(4 * 200), // 200: 30100 > 30000
+  })
+  const res = await loadStartInstructions(f.deps, { cwd: '/work' })
+  if (!('state' in res)) throw new Error('deny')
+  const out = await lazyInstructions(f.deps, res.state, '/work', 'read_file', '{"path":"pkg/deep/x.ts"}')
+  expect(out).toContain('pppp')
+  expect(out).not.toContain('dddd')
+  expect(res.state.entries.slice(1)).toEqual([
+    { path: 'pkg/AGENTS.md', kind: 'instructions', tokens: 900, when: 'lazy' },
+    { path: 'pkg/deep/CLAUDE.md', kind: 'instructions', tokens: 200, when: 'lazy', skipped: 'over the 30000-token cap' },
+  ])
+  expect(instructionsTrace(res.state).total_tokens).toBe(29900)
+  // exactly at the cap still fits
+  const g = world({ ...LAZY_FILES, '/work/AGENTS.md': 'r'.repeat(4 * 29800), '/work/pkg/AGENTS.md': 'p'.repeat(4 * 200), '/work/pkg/deep/CLAUDE.md': 'd' })
+  const r2 = await loadStartInstructions(g.deps, { cwd: '/work' })
+  if (!('state' in r2)) throw new Error('deny')
+  const o2 = await lazyInstructions(g.deps, r2.state, '/work', 'read_file', '{"path":"pkg/deep/x.ts"}')
+  expect(o2).toContain('pppp')
+  expect(o2).not.toContain('[instructions: pkg/deep/CLAUDE.md]') // 30001 tokens: one over
 })
 
 test('AC8: a lazy file that links out of the root is listed as skipped and not appended', async () => {

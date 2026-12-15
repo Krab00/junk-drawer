@@ -574,6 +574,20 @@ export async function lazyInstructions(
     lazyEntries.push({ path: label, kind: 'rule', tokens: estimateTokens(parsed.body), when: 'lazy', matched_path: rel })
   }
 
+  // AC7: lazy text counts toward the same cap; a section that would pass it is listed as skipped, not appended.
+  let used = state.entries.reduce((n, e) => n + (e.skipped === undefined ? e.tokens : 0), 0)
+  for (let i = 0; i < secs.length; i++) {
+    if (used + secs[i]!.tokens <= INSTRUCTIONS_TOKEN_CAP) {
+      used += secs[i]!.tokens
+      continue
+    }
+    const { matched_path: _m, ...rest } = lazyEntries[i]!
+    ctx.entries.push({ ...rest, skipped: OVER_CAP })
+    secs.splice(i, 1)
+    lazyEntries.splice(i, 1)
+    i--
+  }
+
   const changed = secs.length > 0 || ctx.entries.length > 0
   if (!changed) return ''
   state.seen = [...ctx.seen]
