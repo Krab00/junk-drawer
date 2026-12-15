@@ -2,6 +2,7 @@ import {
   AGENT_MODES,
   DEFAULT_COMPACT_AT_PCT,
   DEFAULT_CONTEXT_TOKENS,
+  HOOK_MODES,
   ID_PATTERN,
   MAX_INLINE_RETRY_AFTER_S,
   MAX_REQUESTS,
@@ -53,6 +54,16 @@ import {
 } from './endpoints'
 import type { PluginContext } from './endpoints'
 import {
+  instructionsTrace,
+  lazyInstructions,
+  loadStartInstructions,
+  splitInstructionsMessage,
+  standingPromptFor,
+  systemExtraLines,
+  validateInstructionsInput,
+  validateSkillsInput,
+} from './instructions'
+import {
   applyStep1ContextReduction,
   loadHistory,
   loadTranscript,
@@ -68,6 +79,7 @@ import {
   truncateToolOutput,
   utf8Bytes,
 } from './history'
+import { createToolGuard, loadHookSnapshot } from './hooks'
 import { requestCompletion, requestHasReasoningOff, TRANSIENT_503_CODES } from './http'
 import type { CompletionResult } from './http'
 import { runCliRunner } from './runners'
@@ -79,11 +91,15 @@ import {
   recordSnapshotDiff,
   requiredHostTools,
   resolvePath,
+  checkWritableTarget,
   runToolDetailed,
   takeWriteRootSnapshot,
   toolSchemas,
 } from './tools'
 import type { FileChangeMeta, FileReadState, ToolRunContext } from './tools'
+import { DEFAULT_VERIFY_RETRIES, repairMessage, shouldRepair, verifyRetriesError, verifyStatus, withVerifyStart } from './verify-loop'
+import { captureBefore, finishReport } from './report'
+import type { ReportState } from './report'
 
 export const SYSTEM_PROMPT = [
   'You are a coding agent working for a calling agent, which gives you a task and reads your final reply.',
@@ -256,6 +272,7 @@ interface RunState {
   possibleOutsideWrite: boolean
   outsideWriteCommands: string[]
   warnings: string[]
+  report?: ReportState // set when report_path passed its check
 }
 
 function buildFilesChanged(state: Pick<RunState, 'filesChanged' | 'filesChangedMeta'>): FileChange[] {
@@ -336,6 +353,16 @@ export async function runAgent(
   if (i.verify !== undefined && (typeof i.verify !== 'string' || i.verify.trim() === '')) {
     return makeDeny('validation', false, 'verify must be a non-empty string command', idExtra)
   }
+  const retriesErr = verifyRetriesError(i.verify_retries)
+  if (retriesErr) return makeDeny('validation', false, retriesErr, idExtra)
+  if (i.report_path !== undefined && (typeof i.report_path !== 'string' || i.report_path === '')) {
+    return makeDeny('validation', false, 'report_path must be a non-empty string', idExtra)
+  }
+  if (i.hooks !== undefined && (typeof i.hooks !== 'string' || !(HOOK_MODES as readonly string[]).includes(i.hooks))) {
+    return makeDeny('validation', false, 'hooks must be off or repo', idExtra)
+  }
+  const instructionsErr = validateInstructionsInput(i.instructions) ?? validateSkillsInput(i.skills)
+  if (instructionsErr !== undefined) return makeDeny('validation', false, instructionsErr, idExtra)
 
   // Before anything reads a file (the endpoints file, the history).
   if (input.mutualist_id !== undefined && !ID_PATTERN.test(input.mutualist_id)) {
@@ -380,6 +407,7 @@ export async function runAgent(
       out = makeDeny('validation', false, unknownEndpointText(input.endpoint, listed.endpoints))
     } else {
       out = await turn(input, id, validInputId !== undefined, listed.endpoints, keys, settings, deps, state, listed.snapshotIgnore)
+      if (state.report && 'result' in out) out = { result: await finishReport(out.result, state.report, deps, keys) }
     }
     return 'deny' in out ? { deny: redact(out.deny, keys) } : { result: redact(out.result, keys) }
   } catch (err) {
@@ -627,7 +655,7 @@ async function turn(
     writeRoot = history.write_root ?? history.cwd
     history.write_root = writeRoot
 
-    if (input.continue === true && history.last_status === 'done' && !history.pending_tool_call_id) {
+    if (input.continue === true && (history.last_status === 'done' || history.last_status === 'verify_failed') && !history.pending_tool_call_id) {
       return makeDeny(
         'validation',
         false,
@@ -685,7 +713,7 @@ async function turn(
     const effectiveCwd = input.cwd !== undefined ? resolvePath(deps.sessionCwd, input.cwd) : deps.sessionCwd
     writeRoot = input.write_root !== undefined ? resolvePath(effectiveCwd, input.write_root) : effectiveCwd
     const sysMsg = redactMessage({ role: 'system', content: systemPrompt(deps, effectiveMode, effectiveCwd, writeRoot, undefined, allowQuestions) }, keys)
-    const userMsg = redactMessage({ role: 'user', content: promptText }, keys)
+    const userMsg = redactMessage({ role: 'user', content: withVerifyStart(promptText, input.verify) }, keys)
     history = {
       endpoint: '',
       model: input.model ?? '',
@@ -707,6 +735,25 @@ async function turn(
   // G7 (R6-LIVE-3): Refuse verify in read_only mode before any filesystem probe or model request.
   if (input.verify !== undefined && effectiveMode === 'read_only') {
     return makeDeny('validation', false, 'verify is not allowed in read_only mode (requires mode: "write")', idExtra)
+  }
+  // report_path: inside write_root by the Edit/Write containment check, before any model request (both modes).
+  if (input.report_path !== undefined) {
+    const reportAbs = resolvePath(history.cwd, input.report_path)
+    const checked = await checkWritableTarget(reportAbs, history.cwd, deps, 'write', { writeRoot })
+    if ('error' in checked) return makeDeny('validation', false, 'report_path: ' + checked.error, idExtra)
+    state.report = { path: reportAbs, before: new Map(), cwd: history.cwd, writeRoot, realRoot: await deps.realPath?.(writeRoot) }
+  }
+
+  // hooks: "repo" runs repo commands, so it needs what verify needs (R222): write mode here, allow_shell on the Node host
+  // (checkPolicy); it also needs a host that can run a hook. All of it is refused before any filesystem probe or request.
+  if (input.hooks === 'repo' && effectiveMode === 'read_only') {
+    return makeDeny('validation', false, 'hooks "repo" is not allowed in read_only mode (requires mode: "write")', idExtra)
+  }
+  if (input.mutualist_id !== undefined && input.hooks !== undefined && input.hooks !== (history.hooks ? 'repo' : 'off')) {
+    return makeDeny('validation', false, `hooks is fixed when a conversation starts (this one has hooks: "${history.hooks ? 'repo' : 'off'}")`, idExtra)
+  }
+  if ((input.hooks === 'repo' || history.hooks) && !deps.execHook) {
+    return makeDeny('validation', false, 'hooks "repo" is not supported by this host (it cannot run a hook command)', idExtra)
   }
 
   // P3 + R5-13: Validate cwd exists and is a directory before first LLM / CLI runner request
@@ -751,6 +798,41 @@ async function turn(
         }
       } catch {
         return makeDeny('validation', false, `write_root does not exist: ${writeRoot}`, idExtra)
+      }
+    }
+  }
+
+  // hooks: "repo", new conversation: the hook set is read once, here, and stored in History (never read again).
+  if (input.mutualist_id === undefined && input.hooks === 'repo') {
+    history.hooks = await loadHookSnapshot(deps, history.cwd, w => state.warnings.push(w))
+  }
+  const toolGuard = createToolGuard({
+    deps,
+    conversationId: id,
+    ...(history.hooks ? { snapshot: history.hooks } : {}),
+    ...(history.file_hashes ? { hashes: history.file_hashes } : {}),
+    redact: s => redact(s, keys),
+    warn: w => { if (!state.warnings.includes(w)) state.warnings.push(w) },
+    markDirty: () => { toolCtx.historyDirty = true },
+  })
+  const warnHooksNoEffect = (runner: RunnerKind) => {
+    const w = `hooks has no effect with the ${runner} runner: no hook ran`
+    if (history.hooks && !state.warnings.includes(w)) state.warnings.push(w)
+  }
+  // MUT-15: the repo's instructions, rules and skills; loaded once, at the start of a conversation on a builtin runner.
+  if (input.mutualist_id !== undefined) {
+    if (input.instructions !== undefined) state.warnings.push('instructions is ignored on a continuation: the instructions of the first call stay in effect')
+    if (input.skills !== undefined) state.warnings.push('skills is ignored on a continuation: the skills of the first call stay in effect')
+  } else {
+    const candidates = selectEndpoints(endpoints, input) // AC15 + AC35: no load (and no input error) when no candidate is a builtin runner
+    if (candidates.length === 0 || candidates.some(e => effectiveRunner(e) === 'builtin')) {
+      const loaded = await loadStartInstructions(deps, { cwd: history.cwd, instructions: input.instructions, skills: input.skills })
+      if ('deny' in loaded) return makeDeny('validation', false, redact(loaded.deny, keys))
+      history.instructions = loaded.state
+      if (loaded.message !== undefined) {
+        const instrMsg = redactMessage({ role: 'user', content: loaded.message }, keys)
+        history.messages.splice(1, 0, instrMsg)
+        transcriptMessages.splice(1, 0, instrMsg)
       }
     }
   }
@@ -932,6 +1014,7 @@ async function turn(
       ...(autoAnsweredQuestion !== undefined ? { auto_answered_question: autoAnsweredQuestion } : {}),
       ...(contextWindow ? { context_window: contextWindow } : {}),
       ...(warningsOut.length > 0 ? { warnings: warningsOut } : {}),
+      hooks_run: toolGuard.trace(),
       steps,
       requests: stats.requests,
       usage,
@@ -942,7 +1025,13 @@ async function turn(
     if (compacted) out.compacted = true
     if (compactionError !== undefined) out.compaction_error = compactionError
     if (hasCompactionMeta) out.compaction = { ...compactionInfo }
-    if (verifyResult) out.verify = verifyResult
+    if (verifyResult) {
+      out.verify = verifyResult
+      out.verify_attempts = verifyAttempts
+    }
+    out.instructions_loaded = runner === 'builtin'
+      ? instructionsTrace(history.instructions, standingPromptFor(epObj, settings))
+      : { entries: [], total_tokens: 0 }
     return out
   }
 
@@ -951,6 +1040,9 @@ async function turn(
     history.files_created = [...filesCreatedSet]
     history.files_ever_read = [...everReadPaths]
     history.redacted_fp = keyFp
+    const guardHashes = toolGuard.hashes()
+    if (Object.keys(guardHashes).length > 0) history.file_hashes = guardHashes
+    else delete history.file_hashes
     await saveHistory(deps, id, history, keys, { alreadyRedacted: true })
     state.saved = true
     toolCtx.historyDirty = false
@@ -958,7 +1050,7 @@ async function turn(
   }
 
   const save = async (
-    finalStatus?: 'done' | 'needs_input' | 'incomplete',
+    finalStatus?: 'done' | 'needs_input' | 'incomplete' | 'verify_failed',
     incompleteReason?: History['last_incomplete_reason'],
   ) => {
     if (finalStatus !== undefined) {
@@ -1049,9 +1141,22 @@ async function turn(
     if (transcriptMessages[0]?.role === 'system') transcriptMessages[0] = refreshedSys
   }
 
+  // MUT-15: the AC6 paragraph and the endpoint's standing prompt, added to the system message of each request.
+  let sysWithExtra: { plain: Message; sent: Message } | undefined
+  const withSystemExtra = (msgs: Message[], ep?: Endpoint): Message[] => {
+    const extra = systemExtraLines(history.instructions, standingPromptFor(ep, settings))
+    if (extra.length === 0 || msgs[0]?.role !== 'system') return msgs
+    const sent = redactMessage({ role: 'system', content: msgs[0].content + '\n' + extra.join('\n') }, keys)
+    sysWithExtra = { plain: msgs[0], sent }
+    return [sent, ...msgs.slice(1)]
+  }
+  // The messages of a built request go back into the history without the added lines (they are rebuilt for each request).
+  const withoutSystemExtra = (msgs: Message[]): Message[] =>
+    sysWithExtra !== undefined && msgs[0]?.role === 'system' && msgs[0].content === sysWithExtra.sent.content ? [sysWithExtra.plain, ...msgs.slice(1)] : msgs
+
   const buildReq = (model: string, ep?: Endpoint, reasoningOverride?: ReasoningLevel): ChatRequest | null => {
     const schemas = toolSchemas(deps, effectiveMode, resolvedHostTools, allowQuestions)
-    const base: ChatRequest = { model, messages: history.messages, tools: schemas }
+    const base: ChatRequest = { model, messages: withSystemExtra(history.messages, ep), tools: schemas }
     if (input.max_output_tokens !== undefined) {
       base.max_tokens = maxTokensCap !== undefined ? Math.min(input.max_output_tokens, maxTokensCap) : input.max_output_tokens
     }
@@ -1202,7 +1307,8 @@ async function turn(
     }
 
     // Step 2: Handoff-compact via local model using junkd:handoff structure (preserving initial task prompt verbatim)
-    const part = partitionForHandoff(history.messages)
+    const instrSplit = splitInstructionsMessage(history.messages, history.instructions) // MUT-15: kept out of the summary
+    const part = partitionForHandoff(instrSplit.rest)
     if (part.oldMessages.length === 0 || (!force && part.oldMessages.length < 2)) return step1.modified
 
     const serializeTurns = (msgs: Message[]) =>
@@ -1251,6 +1357,7 @@ async function turn(
     const handoffMsg = redactMessage({ role: 'user', content: '[Conversation handoff summary]\n' + summary }, keys)
     history.messages = [
       ...(part.systemMessage ? [part.systemMessage] : []),
+      ...(instrSplit.message ? [instrSplit.message] : []),
       ...(part.initialTaskMessage ? [part.initialTaskMessage] : []),
       handoffMsg,
       ...part.recentMessages,
@@ -1297,10 +1404,17 @@ async function turn(
     historyDirty: false,
     get hostTools() { return resolvedHostTools },
     get snapshotIgnore() { return snapshotIgnoreFor(endpoint) },
+    ...(state.report ? { captureBefore: (p: string) => captureBefore(state.report!, p, deps) } : {}),
+    get denyCommands() { return endpoint?.denyCommands },
+    guard: toolGuard,
   }
 
+  const verifyRetries = input.verify_retries ?? DEFAULT_VERIFY_RETRIES
+  let verifyAttempts = 0
+  let verifyAtEnd: VerifyResult | undefined // a failed run whose repair round the max_steps budget cut off
   const executeVerify = async (): Promise<VerifyResult | undefined> => {
     if (input.verify === undefined) return undefined
+    verifyAttempts++
     const v = await runVerifyCommand(input.verify, history.cwd, effectiveMode, id, deps, keys, toolCtx)
     transcriptMessages.push(formatVerifyTranscriptMessage(v, keys))
     return v
@@ -1338,6 +1452,7 @@ async function turn(
     if (cli.ranUnsandboxed) {
       state.warnings.push(`runner ${runner} executed without OS sandbox (allow_unsandboxed_runners=true)`)
     }
+    warnHooksNoEffect(runner)
     stats.generationMs += cli.generationMs
     history.runner = runner
     if (cli.sessionId) history.runner_session_id = redact(cli.sessionId, keys)
@@ -1347,9 +1462,10 @@ async function turn(
     steps += cli.steps
     addUsage(cli.usage)
     const verifyRes = await executeVerify()
-    await save('done')
+    const cliStatus = verifyStatus(verifyRes)
+    await save(cliStatus)
     return done({
-      status: 'done',
+      status: cliStatus,
       mutualist_id: id,
       endpoint: history.endpoint,
       result: cli.text,
@@ -1391,7 +1507,7 @@ async function turn(
         if (dirty) await save('incomplete', 'other')
         return fail('context_too_large', false, 'the conversation is too large to send to the model', endpoint.name)
       }
-      history.messages = body.messages
+      history.messages = withoutSystemExtra(body.messages)
       sentBody = body
       r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys, { budget, stats })
       if ('error' in r && r.httpStatus === 400 && CONTEXT_OVERFLOW_RE.test(r.error) && !overflowRetried) {
@@ -1405,7 +1521,7 @@ async function turn(
             if (dirty) await save('incomplete', 'other')
             return fail('context_too_large', false, 'the conversation is too large to send to the model', endpoint.name)
           }
-          history.messages = body.messages
+          history.messages = withoutSystemExtra(body.messages)
           sentBody = body
           r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys, { budget, stats })
         }
@@ -1469,6 +1585,7 @@ async function turn(
               state.warnings.push(`runner ${epRunner} executed without OS sandbox (allow_unsandboxed_runners=true)`)
             }
             endpoint = e
+            warnHooksNoEffect(epRunner)
             stats.generationMs += cli.generationMs
             history.endpoint = e.name
             history.model = model
@@ -1480,9 +1597,10 @@ async function turn(
             steps += cli.steps
             addUsage(cli.usage)
             const verifyRes = await executeVerify()
-            await save('done')
+            const cliStatus = verifyStatus(verifyRes)
+            await save(cliStatus)
             return done({
-              status: 'done',
+              status: cliStatus,
               mutualist_id: id,
               endpoint: history.endpoint,
               result: cli.text,
@@ -1508,7 +1626,7 @@ async function turn(
         if (missingErr) return missingErr
         let body = buildReq(model, e)
         if (!body) return fail('context_too_large', false, 'the conversation is too large to send to the model', e.name)
-        history.messages = body.messages
+        history.messages = withoutSystemExtra(body.messages)
         sentBody = body
         void startDiscovery(e, model) // D1: runs beside the first request
         r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
@@ -1518,7 +1636,7 @@ async function turn(
             overflowRetried = true
             body = buildReq(model, e)
             if (body) {
-              history.messages = body.messages
+              history.messages = withoutSystemExtra(body.messages)
               sentBody = body
               r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
             }
@@ -1528,7 +1646,7 @@ async function turn(
             if (didCompact) {
               body = buildReq(model, e)
               if (body) {
-                history.messages = body.messages
+                history.messages = withoutSystemExtra(body.messages)
                 sentBody = body
                 r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
               }
@@ -1917,9 +2035,19 @@ async function turn(
         if (!splitWarned && !state.warnings.includes(strayClose)) state.warnings.push(strayClose)
       }
       const verifyRes = await executeVerify()
-      await save('done')
+      if (verifyRes && shouldRepair(verifyRes, verifyAttempts, verifyRetries)) {
+        // A repair round: the model sees the failure as a user message; the step loop goes on with the same budget.
+        const repairMsg = redactMessage({ role: 'user', content: repairMessage(verifyRes) }, keys)
+        history.messages.push(repairMsg)
+        transcriptMessages.push(repairMsg)
+        if (n + 1 >= maxSteps) verifyAtEnd = verifyRes
+        await save()
+        continue
+      }
+      const finalStatus = verifyStatus(verifyRes)
+      await save(finalStatus)
       return done({
-        status: 'done',
+        status: finalStatus,
         mutualist_id: id,
         endpoint: history.endpoint,
         result: safeMsg.content ?? '',
@@ -1966,6 +2094,13 @@ async function turn(
         try {
           const res = await runToolDetailed(call, history.cwd, deps, effectiveMode, toolCtx)
           content = res.text
+          if (res.executed) {
+            const lazy = await lazyInstructions(deps, history.instructions, history.cwd, call.function.name, call.function.arguments)
+            if (lazy !== '') {
+              content += lazy
+              toolCtx.historyDirty = true
+            }
+          }
           if (res.executed) {
             steps++
             hadNonAskToolThisTurn = true
@@ -2037,13 +2172,14 @@ async function turn(
       await saveHistoryOnly()
     }
   }
+  const endVerify = verifyAtEnd ?? await executeVerify() // once, no repair round; the status stays incomplete
   await save('incomplete', 'max_steps')
   return done({
     status: 'incomplete',
     mutualist_id: id,
     endpoint: history.endpoint,
     result: 'stopped after ' + maxSteps + ' model requests without a final reply; call again with this mutualist_id to continue',
-    ...meta('builtin', history.model, history.endpoint, endpoint),
+    ...meta('builtin', history.model, history.endpoint, endpoint, undefined, endVerify),
   })
 }
 

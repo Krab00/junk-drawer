@@ -116,6 +116,8 @@ function spawnBounded(
     signal: AbortSignal
     rejectOnSpawnError: boolean
     env?: Record<string, string>
+    stdin?: string // written to the child's standard input, then closed (repo hooks)
+    killGroup?: boolean // run in its own process group and kill the whole group on a timeout or an abort (repo hooks)
   },
 ): Promise<ExecResult> {
   if (opts.signal.aborted) {
@@ -127,9 +129,20 @@ function spawnBounded(
     const child = spawn(cmd, args, {
       cwd: opts.cwd,
       env: opts.env ?? scrubEnv(process.env),
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [opts.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       shell: false,
+      ...(opts.killGroup ? { detached: true } : {}),
     })
+    const killChild = () => {
+      try {
+        if (opts.killGroup && child.pid !== undefined) process.kill(-child.pid, 'SIGKILL')
+        else child.kill('SIGKILL')
+      } catch { /* ignore */ }
+    }
+    if (opts.stdin !== undefined && child.stdin) {
+      child.stdin.on('error', () => { /* the hook may exit without reading its input */ })
+      child.stdin.end(opts.stdin)
+    }
     const outState = { chunks: [] as Buffer[], bytes: 0, truncated: false }
     const errState = { chunks: [] as Buffer[], bytes: 0, truncated: false }
     if (child.stdout) collectBounded(child.stdout, outState)
@@ -140,14 +153,14 @@ function spawnBounded(
       if (settled) return
       settled = true
       clearTimeout(timer)
-      try { child.kill('SIGKILL') } catch { /* ignore */ }
+      killChild()
       reject(new Error('aborted'))
     }
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
       opts.signal.removeEventListener('abort', onAbort)
-      try { child.kill('SIGKILL') } catch { /* ignore */ }
+      killChild()
       reject(new Error('timeout'))
     }, opts.timeoutMs)
 
@@ -237,6 +250,9 @@ async function runWithSandbox(
     writeRoot?: string
     home?: string
     secretPaths: readonly string[]
+    stdin?: string
+    extraEnv?: Record<string, string>
+    killGroup?: boolean
   },
 ): Promise<ExecResult> {
   const baseEnv = scrubEnv(process.env)
@@ -258,6 +274,7 @@ async function runWithSandbox(
     })
     const env: Record<string, string> = {
       ...baseEnv,
+      ...(opts.extraEnv ?? {}),
       TMPDIR: tmpDir,
       TMP: tmpDir,
       TEMP: tmpDir,
@@ -268,6 +285,8 @@ async function runWithSandbox(
       signal: opts.signal,
       rejectOnSpawnError: opts.rejectOnSpawnError,
       env,
+      ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}),
+      ...(opts.killGroup ? { killGroup: true } : {}),
     })
     if (!opts.rejectOnSpawnError && !res.spawnError && isSandboxWrapperExecError(opts.backend, res)) {
       return {
@@ -439,6 +458,55 @@ export function makeNodeDeps(opts: {
       return { ...res, ranUnsandboxed: true }
     },
     ...(refusal !== undefined ? { shellRefusal: refusal } : {}),
+    // Repo hooks: the same sandbox and fail-closed rules as exec; stdin from the core; the environment is the scrubbed
+    // allowlist plus CLAUDE_PROJECT_DIR (never an api key). A timeout kills the whole process group.
+    async execHook(cmd, hookOpts) {
+      if (refusal !== undefined) throw new Error(refusal)
+      const probe = getProbe()
+      try {
+        if (probe.available && probe.backend !== 'none') {
+          return await runWithSandbox('bash', ['-c', cmd], {
+            cwd: hookOpts.cwd,
+            timeoutMs: hookOpts.timeoutMs,
+            signal: opts.signal,
+            rejectOnSpawnError: true,
+            backend: probe.backend,
+            ...(effectiveWriteRoot !== undefined ? { writeRoot: effectiveWriteRoot } : {}),
+            ...(sandboxHome !== undefined ? { home: sandboxHome } : {}),
+            secretPaths: opts.readDenyRoots,
+            stdin: hookOpts.stdin,
+            extraEnv: hookOpts.env,
+            killGroup: true,
+          })
+        }
+        if (opts.policy.allowUnsandboxedShell !== true) {
+          const reason = probe.reason ?? 'OS sandbox is unavailable'
+          const hint = probe.backend === 'seatbelt' ? 'enable sandbox-exec' : 'install/enable bwrap'
+          throw new Error(
+            `sandbox_unavailable: ${reason} (${hint} or set "allow_unsandboxed_shell": true in ${opts.policy.configPath})`,
+          )
+        }
+        const res = await spawnBounded('bash', ['-c', cmd], {
+          cwd: hookOpts.cwd,
+          timeoutMs: hookOpts.timeoutMs,
+          signal: opts.signal,
+          rejectOnSpawnError: true,
+          env: { ...scrubEnv(process.env), ...hookOpts.env },
+          stdin: hookOpts.stdin,
+          killGroup: true,
+        })
+        return { ...res, ranUnsandboxed: true }
+      } catch (err) {
+        if (err instanceof Error && err.message === 'timeout') {
+          return { exitCode: -1, stdout: '', stderr: 'timeout', timedOut: true }
+        }
+        throw err
+      }
+    },
+    askHooksPermission: async () =>
+      opts.policy.allowShell
+        ? { allowed: true }
+        : { allowed: false, reason: `shell commands are off ("allow_shell" in ${opts.policy.configPath})` },
     async execArgv(argv, execOpts) {
       if (argv.length === 0) {
         return { exitCode: -1, stdout: '', stderr: 'empty argv', spawnError: true }
@@ -479,6 +547,7 @@ export function makeNodeDeps(opts: {
       return { ...res, ranUnsandboxed: true }
     },
     readDenyRoots: opts.readDenyRoots,
+    ...(sandboxHome ? { homeDir: sandboxHome } : {}),
     checkRunnerPermission: async runner => runnerRefusal(opts.policy, runner),
     discoverContextTokens: ep => discoverContextTokens({ fetch: nodeFetch }, async () => Date.now(), ep),
     newId: opts.newId,

@@ -64,7 +64,7 @@ test('AC5: tool_calls run, one role:tool message per call id, then a final reply
   expect(o.requests).toBe(2)
   expect(ID_PATTERN.test(o.mutualist_id as string)).toBe(true)
   expect(o.endpoint_info).toEqual({ name: 'default', base_url_host: 'api.example.invalid', model: MODEL })
-  expect(Object.keys(o).sort()).toEqual(['context_window', 'endpoint', 'endpoint_info', 'files_changed', 'files_changed_scope', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
+  expect(Object.keys(o).sort()).toEqual(['context_window', 'endpoint', 'endpoint_info', 'files_changed', 'files_changed_scope', 'hooks_run', 'instructions_loaded', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
   expect(o.files_changed_scope).toBe('write_root')
 })
 
@@ -1286,8 +1286,8 @@ test('AC5 + AC7 + AC8 (P1-5, P2-3/N3, P2-5/N15, P3/N7 E2E): verify __MUTUALIST_R
     reply({ content: 'verified exit 3' }),
   )
 
-  const r = done(await run($, { prompt: 'inspect spill & verify', mutualist_id: 'spillconv', verify: 'exit 3' })) as Record<string, unknown>
-  expect(r.status).toBe('done')
+  const r = done(await run($, { prompt: 'inspect spill & verify', mutualist_id: 'spillconv', verify: 'exit 3', verify_retries: 0 })) as Record<string, unknown>
+  expect(r.status).toBe('verify_failed')
   expect(w.askCalls).toHaveLength(0)
   expect(w.toolCalls.map(c => c.tool)).toEqual(['Read', 'Bash'])
   const tm = toolMsgs(w.body(1))
@@ -1435,7 +1435,7 @@ test('AC3 E2E (F3 / R5-4 / G11): verify seq 1 200000; exit 3 preserves head + ta
   w.exec = () => ({ exitCode: 3, stdout: hugeSeq, stderr: '' })
   w.replies.push(reply({ content: 'ran huge verify' }))
   await start($)
-  const rHuge = done(await run($, { prompt: 'verify huge', cwd: SESSION_CWD, verify: 'seq 1 200000; exit 3' })) as Record<string, unknown>
+  const rHuge = done(await run($, { prompt: 'verify huge', cwd: SESSION_CWD, verify: 'seq 1 200000; exit 3', verify_retries: 0 })) as Record<string, unknown>
   const vHuge = rHuge.verify as { command: string; exit_code: number | null; output: string; error?: string }
   expect(vHuge.exit_code).toBe(3)
   expect(vHuge.error).toBeUndefined()
@@ -1713,4 +1713,21 @@ test('D1 (A2-2): /models without a window -> GET /models + GET /models/<id>, the
   await run($, { prompt: 'hi again', mode: 'read_only' })
   expect(w.modelGets).toHaveLength(2)
   clearDiscoveredContextTokens()
+})
+
+test('MUT-15: the adapter passes instructions and skills, and HOME, to the core (AGENTS.md, ~/.claude/skills, instructions_loaded)', OPTS, async ($, on) => {
+  const w = world(on)
+  w.files.set(SESSION_CWD + '/.git', 'gitdir: x')
+  w.files.set(SESSION_CWD + '/AGENTS.md', 'repo rule')
+  w.files.set('/home/u/.claude/skills/s/SKILL.md', 'skill body')
+  w.replies.push(reply({ content: 'one' }), reply({ content: 'two' }), reply({ content: 'three' }))
+  await start($)
+  const r = done(await run($, { prompt: 'p', skills: ['s'] })) as unknown as { instructions_loaded: { entries: { path: string; kind: string }[] } }
+  expect(w.body(0).messages[1]).toEqual({ role: 'user', content: '[instructions: AGENTS.md]\nrepo rule\n\n[skill: s (~/.claude/skills/s/SKILL.md)]\nskill body' })
+  expect(r.instructions_loaded.entries.map(e => [e.path, e.kind])).toEqual([['AGENTS.md', 'instructions'], ['~/.claude/skills/s/SKILL.md', 'skill']])
+  await run($, { prompt: 'q', instructions: 'off' })
+  expect(w.body(1).messages).toHaveLength(2)
+  const bad = await run($, { prompt: 'q', skills: ['missing'] })
+  expect(bad.deny).toContain('no SKILL.md found for missing')
+  expect(w.sent.length).toBe(2)
 })

@@ -20,13 +20,13 @@ test('AC3 + AC6: session.start registers Agent (not deferred) and Doctor (deferr
   expect(schema).toEqual(JSON.parse(JSON.stringify(INPUT_SCHEMA)))
   expect(schema.type).toBe('object')
   expect(schema.required).toEqual(['prompt'])
-  for (const k of ['prompt', 'mutualist_id', 'model', 'cwd', 'write_root', 'mode', 'reasoning', 'verify']) expect(schema.properties[k]!.type).toBe('string')
+  for (const k of ['prompt', 'mutualist_id', 'model', 'cwd', 'write_root', 'mode', 'reasoning', 'verify', 'hooks']) expect(schema.properties[k]!.type).toBe('string')
   for (const k of ['continue', 'allow_questions']) expect(schema.properties[k]!.type).toBe('boolean')
   expect(schema.properties.max_output_tokens!.type).toBe('integer')
   expect(schema.properties.max_steps!.type).toBe('integer')
   expect(schema.properties.timeout_s!.type).toBe('number')
   expect(Object.keys(schema.properties).sort()).toEqual([
-    'allow_questions', 'continue', 'cwd', 'endpoint', 'max_output_tokens', 'max_steps', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning', 'timeout_s', 'verify', 'write_root',
+    'allow_questions', 'continue', 'cwd', 'endpoint', 'hooks', 'instructions', 'max_output_tokens', 'max_steps', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning', 'report_path', 'skills', 'timeout_s', 'verify', 'verify_retries', 'write_root',
   ])
   expect(r.description as string).toContain('default (builtin, ' + MODEL + ')')
   expect(r.description as string).toContain('Read, Edit, Write, Grep, Glob, Bash, ask_caller')

@@ -35,6 +35,8 @@ export const REASONING_LEVELS = ['off', 'low', 'medium', 'high'] as const
 export type ReasoningLevel = (typeof REASONING_LEVELS)[number]
 export const REASONING_OFF_MODES = ['chat_template_kwargs', 'reasoning_effort_none', 'map_to_low', 'omit'] as const
 export type ReasoningOffMode = (typeof REASONING_OFF_MODES)[number]
+export const HOOK_MODES = ['off', 'repo'] as const
+export type HookMode = (typeof HOOK_MODES)[number]
 
 // JSON schema of the Agent tool input, registered by the host.
 export const INPUT_SCHEMA = {
@@ -53,7 +55,12 @@ export const INPUT_SCHEMA = {
     max_output_tokens: { type: 'integer', minimum: 1, description: 'Maximum output tokens per model response' },
     max_steps: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum model requests per call (1..100, default 50)' },
     timeout_s: { type: 'number', minimum: 1, maximum: 600, description: 'Whole-call soft deadline in seconds (1..600); returns incomplete if exceeded before a model request' },
-    verify: { type: 'string', description: 'Shell command executed by the plugin after done via the permission gate (write mode only); returns verify { command, exit_code, denied?, output }' },
+    verify: { type: 'string', description: 'Shell command the plugin runs after the model\'s final answer, via the permission gate (write mode only); a non-zero exit starts a repair round (see verify_retries), and the status is done or verify_failed; returns verify { command, exit_code, denied?, output }' },
+    verify_retries: { type: 'integer', minimum: 0, maximum: 5, description: 'Repair rounds after a failing verify (0..5, default 2): the model gets the exit code and the output tail and fixes the problem. No retries left: status verify_failed' },
+    report_path: { type: 'string', description: 'Markdown report file (status, endpoint, model, steps, result, files_changed, verify, a diff per file changed by Edit/Write) written on done, verify_failed or incomplete; resolved against cwd, must be inside write_root; replaces an existing file' },
+    hooks: { type: 'string', enum: ['off', 'repo'], description: 'off (default) | repo: run the PreToolUse and PostToolUse command hooks of <git root>/.claude/settings.json and settings.local.json for the built-in Edit, Write and Bash tools (write mode, one permission request per conversation; fixed when the conversation starts)' },
+    instructions: { anyOf: [{ type: 'string', enum: ['auto', 'off'] }, { type: 'array', items: { type: 'string' } }], description: 'Repo instruction files for a new conversation: "auto" (default: AGENTS.md and CLAUDE.md from the git root down to cwd, their @imports, .claude/rules/*.md, and lazy loading below cwd), "off", or an array of paths relative to cwd. Ignored on a continuation and by the opencode and pi runners' },
+    skills: { type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9._-]+$' }, minItems: 1, maxItems: 8, description: 'Names of 1 to 8 skills whose SKILL.md (<git root>/.claude/skills, <git root>/.agents/skills, then ~/.claude/skills) is sent in full to the model. Ignored on a continuation and by the opencode and pi runners' },
   },
   required: ['prompt'],
 } as const
@@ -83,6 +90,11 @@ export interface AgentInput {
   max_steps?: number
   timeout_s?: number
   verify?: string
+  verify_retries?: number
+  report_path?: string
+  hooks?: HookMode
+  instructions?: 'auto' | 'off' | string[]
+  skills?: string[]
 }
 
 // One endpoint's connection settings.
@@ -101,6 +113,8 @@ export interface Config {
   stripThinkTags?: boolean
   prefilledThinkTag?: boolean
   snapshotIgnore?: string[]
+  denyCommands?: string[]
+  standingPrompt?: string // MUT-15: text added to the system prompt (plugin option standing_prompt or the endpoint's key)
 }
 
 export const DEFAULT_ENDPOINT = 'default' // the name of the /config endpoint
@@ -116,11 +130,12 @@ export interface Endpoint extends Config {
 export type EndpointsFileInfo = { path?: string; source: 'setting' | 'shared' | 'none' }
 
 // What the host hands over: the /config endpoint (fields '' when unset) and the endpoints file path ('' or absent = none; empty falls back to <configDir>/endpoints.json).
-// The file holds { "endpoints": [ { "name", "model", "base_url"?, "api_key"?, "api_key_file"?, "priority"?, "default"?, "models"?, "runner"?, "command"?, "args"?, "context_tokens"?, "compact_at_pct"?, "send_chat_template_kwargs"?, "reasoning_off_mode"?, "allow_unsandboxed_runners"?, "strip_think_tags"?, "prefilled_think_tag"?, "snapshot_ignore"? } ] } and is read through Deps.readFile.
-export interface Settings extends Omit<Config, 'snapshotIgnore'> {
+// The file holds { "endpoints": [ { "name", "model", "base_url"?, "api_key"?, "api_key_file"?, "priority"?, "default"?, "models"?, "runner"?, "command"?, "args"?, "context_tokens"?, "compact_at_pct"?, "send_chat_template_kwargs"?, "reasoning_off_mode"?, "allow_unsandboxed_runners"?, "strip_think_tags"?, "prefilled_think_tag"?, "snapshot_ignore"?, "deny_commands"? } ] } and is read through Deps.readFile.
+export interface Settings extends Omit<Config, 'snapshotIgnore' | 'denyCommands'> {
   endpointsFile?: string
   retentionDays?: number
   snapshotIgnore?: string | string[]
+  denyCommands?: string | string[]
 }
 
 export interface HttpResponse {
@@ -149,6 +164,7 @@ export interface ExecResult {
   sandboxUnavailable?: boolean
   permissionDenied?: boolean
   ranUnsandboxed?: boolean
+  timedOut?: boolean // execHook only: the command ran past its timeout and was stopped
 }
 
 export interface FileChange {
@@ -198,6 +214,15 @@ export interface Deps {
   exec(command: string, opts: { cwd: string; timeoutMs: number }): Promise<ExecResult> // bash -c; rejects on timeout
   shellRefusal?: string // when set, portable mode offers no shell tool; a shell call returns this text and runs nothing
   readDenyRoots?: readonly string[] // protected roots that portable read_file, grep, and glob refuse to read inside
+  // Runs one repo hook command (bash -c) for hooks: "repo": stdin gets `stdin`; the environment holds only what the host
+  // needs to find programs (PATH, HOME, locale) plus `env`: never an api key or another plugin secret. Past timeoutMs the
+  // command is stopped and the result has timedOut: true. Unset: hooks: "repo" is refused.
+  execHook?: (command: string, opts: { cwd: string; timeoutMs: number; stdin: string; env: Record<string, string> }) => Promise<ExecResult>
+  // The one permission request per conversation, with the full list of the snapshot's hook commands. Unset: hooks stay off.
+  askHooksPermission?: (
+    commands: string[],
+    opts: { conversationId: string; root: string; cwd: string },
+  ) => Promise<{ allowed: true } | { allowed: false; reason: string }>
   execArgv?: (
     argv: string[],
     opts: {
@@ -233,6 +258,7 @@ export interface Deps {
   // r13 C1, internal (tests and the A/B only; the host never sets it): the tool set of the think-split retry when the
   // discarded answer held no tool call. Unset: THINK_SPLIT_RETRY_TOOLS_DEFAULT in core/loop.ts.
   thinkSplitRetryTools?: 'read_tools' | 'none' | 'ask_only' | 'all'
+  homeDir?: string // MUT-15: the user's home folder (for ~/.claude/skills and ~/ imports)
 }
 
 // OpenAI chat/completions messages.
@@ -299,13 +325,42 @@ export interface History {
   prompt_think_tag?: boolean // r10 F4: a caller prompt sent in this conversation contained a think tag (true only, never cleared, never sent)
   runner?: RunnerKind
   runner_session_id?: string
-  last_status?: 'done' | 'needs_input' | 'incomplete'
+  last_status?: 'done' | 'needs_input' | 'incomplete' | 'verify_failed'
   last_incomplete_reason?: 'length' | 'max_steps' | 'timeout' | 'rate_limit' | 'aborted' | 'other'
   last_prompt_tokens?: number
   handoff_summary?: string
   next_output_seq?: number
   redacted_fp?: string
   tool_output_refs?: Record<string, { path: string; lines: number }>
+  hooks?: HookSnapshot // hooks: "repo": the hook set read when the conversation started; never read again
+  file_hashes?: Record<string, string> // hash of each file after a built-in Edit or Write (file-changed notice)
+  instructions?: InstructionsState // MUT-15: what the instruction loader loaded and still may load lazily
+}
+
+// MUT-15: one entry of the result field instructions_loaded.
+export interface InstructionsLoadedEntry {
+  path?: string
+  kind: 'instructions' | 'rule' | 'skill' | 'standing_prompt'
+  tokens: number
+  when?: 'start' | 'lazy'
+  skipped?: string
+  matched_path?: string
+  source?: string
+}
+
+export interface InstructionsLoaded {
+  entries: InstructionsLoadedEntry[]
+  total_tokens: number
+}
+
+// MUT-15: per-conversation loader state, stored in History.
+export interface InstructionsState {
+  mode: 'auto' | 'off' | 'list'
+  root: string // the git root (or cwd outside a repository)
+  seen: string[] // real paths already loaded or skipped
+  entries: InstructionsLoadedEntry[]
+  pending_rules?: Array<{ path: string; globs: string[] }>
+  message?: true // the start sections are the user message after the system message
 }
 
 export interface Transcript {
@@ -344,6 +399,38 @@ export interface VerifyResult {
   denied?: boolean
   error?: string
   output: string
+}
+
+export type HookEvent = 'PreToolUse' | 'PostToolUse'
+
+// One hook of <git root>/.claude/settings.json or settings.local.json. `skipped` is the reason a hook never runs.
+export interface HookDef {
+  event: HookEvent
+  matcher: string
+  type: string
+  command?: string
+  timeout?: number // seconds
+  skipped?: string
+}
+
+// The hook set of a conversation, stored in History at its start. approval: the one permission request was answered.
+export interface HookSnapshot {
+  root: string
+  hooks: HookDef[]
+  approval?: 'approved' | 'denied'
+}
+
+// One entry of the result field hooks_run: the counts are those of this call.
+export interface HookRunEntry {
+  event: HookEvent
+  matcher: string
+  type?: string
+  command?: string
+  runs: number
+  blocked: number
+  failed: number
+  timed_out: number
+  skipped?: string
 }
 
 export interface CompactionMeta {
@@ -412,6 +499,11 @@ export interface TurnMeta {
   compaction_error?: string
   compaction?: CompactionMeta
   verify?: VerifyResult
+  verify_attempts?: number // runs of verify in this call, when verify was set
+  report_path?: string // absolute, when the report_path input was given
+  report_written?: boolean
+  hooks_run: HookRunEntry[]
+  instructions_loaded?: InstructionsLoaded
 }
 
 // The JSON text of a successful tool result.
@@ -419,6 +511,7 @@ export type TurnResult = TurnMeta & (
   | { status: 'done'; mutualist_id: string; endpoint: string; result: string }
   | { status: 'needs_input'; mutualist_id: string; endpoint: string; question: string }
   | { status: 'incomplete'; mutualist_id: string; endpoint: string; result: string }
+  | { status: 'verify_failed'; mutualist_id: string; endpoint: string; result: string }
 )
 
 // What the tool returns to the host: result = JSON.stringify(TurnResult), or deny = an error text (or JSON StructuredError).
@@ -451,6 +544,7 @@ export interface DoctorEndpointReport {
   runner_version?: string
   warnings?: string[]
   error?: string
+  standing_prompt?: 'set' | 'not set'
 }
 
 export interface DoctorReport {

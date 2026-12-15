@@ -71,6 +71,14 @@ export async function checkPolicy(
     }
   }
 
+  if (next.hooks === 'repo' && !policy.allowShell) {
+    return {
+      allow: false,
+      key: 'allow_shell',
+      message: `mutualist: hooks "repo" runs shell commands from the repository; set "allow_shell": true in ${policy.configPath} to allow it`,
+    }
+  }
+
   return { allow: true, input: next }
 }
 

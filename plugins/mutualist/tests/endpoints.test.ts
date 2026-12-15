@@ -23,6 +23,7 @@ import type { Message, Settings } from '../core/contract'
 import { fakeDeps, noHostWords } from './fake-deps'
 import { loadEndpointList, resolveEndpointsFile, selectEndpoints } from '../core/endpoints'
 import type { Endpoint } from '../core/contract'
+import { INPUT_SCHEMA } from '../core/contract'
 
 const FILE = '/home/u/endpoints.json'
 const CFG: Settings = { baseUrl: 'https://a.example.invalid/v1', apiKey: 'test-key-a', model: 'model-a' }
@@ -927,4 +928,82 @@ test('MUT-06 (D21): discoverContextTokens probes /models, falls back to /models/
   expect(await discoverContextTokens(f.deps, clock, ep2)).toBe(32768)
   expect(f.requests).toHaveLength(4)
   clearDiscoveredContextTokens()
+})
+
+// ---- the description guard (integration): the final slice to 4096 characters cannot fail a length test, so these look at what is kept ----
+
+const DESC_MODES = [
+  ['portable', false],
+  ['host tools, all', true],
+  ['host tools, Read and Bash only', { usesHostTools: true, availableHostTools: ['Read', 'Bash'] }],
+  ['host tools, none of the optional ones', { usesHostTools: true, availableHostTools: ['Read', 'Edit', 'Write', 'Bash'] }],
+] as const
+// The input names of the `Inputs:` segment: its top-level text (parenthesized parts cut out) up to the `endpoint (optional)` clause,
+// minus the few prose words of the shared "builtin runner only, first call only" clause and of "goes into the system prompt". A name that only occurs inside a
+// parenthesis of another input (cwd in "default cwd", mode in "write mode") does not count.
+function inputNamesOf(desc: string): string[] {
+  const seg = desc.slice(desc.indexOf('Inputs: ') + 'Inputs: '.length, desc.indexOf(' endpoint (optional)'))
+  let depth = 0
+  let top = ''
+  for (const ch of seg) {
+    if (ch === '(') depth++
+    else if (ch === ')') depth--
+    else if (depth === 0) top += ch
+  }
+  const prose = new Set(['and', 'builtin', 'runner', 'only', 'first', 'call'])
+  const names = (top.replace('goes into the system prompt', '').match(/[A-Za-z_]+/g) ?? []).filter(w => !prose.has(w))
+  return desc.includes(' endpoint (optional)') ? [...names, 'endpoint'] : names
+}
+// Whole clauses that the shortening reworded: the status list, the hooks write-mode and permission clause, the file-changed notice,
+// the write_root bound of report_path and the report_written sentence.
+const PINNED_CLAUSES = [
+  'status done, needs_input (answer with mutualist_id), incomplete (continue with mutualist_id) or verify_failed (verify still fails).',
+  'hooks ("off" default | "repo": repo PreToolUse/PostToolUse hooks for Edit, Write, Bash; write mode, asks permission once, fixed at start; no effect with opencode and pi)',
+  'Edit/Write results note a later change of the file: read it again.',
+  'report_path (Markdown report in write_root: result, files_changed, verify, diffs; written on done, verify_failed or incomplete)',
+  'report_written is false when not written (needs_input, or see warnings).',
+]
+const TAIL_END = 'hooks from user settings or plugins.'
+const INPUT_NAMES = [...Object.keys(INPUT_SCHEMA.properties), 'standing_prompt']
+const RESULT_NAMES = ['verify_failed', 'verify_attempts', 'report_written', 'hooks_run', 'instructions_loaded { entries, total_tokens }', 'files_changed_scope', 'retry_after_s']
+const epsOf = (n: number, fancy: boolean): Endpoint[] => Array.from({ length: n }, (_, i) => fancy
+  ? { name: `endpoint-${i}`, baseUrl: 'https://p.example.invalid/v1', apiKey: '', model: `vendor/model-name-${i}`, models: [`vendor/alt-a-${i}`, `vendor/alt-b-${i}`] }
+  : { name: `ep-${i}-very-long-name`, baseUrl: 'https://p.example.invalid/v1', apiKey: '', model: `vendor/very-long-model-${i}`, runner: 'opencode' as const })
+
+test('the description keeps the whole tail (last sentence, every input and result name) however many endpoints are listed, for every host-tools variant', () => {
+  for (const [label, mode] of DESC_MODES) {
+    for (const n of [1, 16, 200]) {
+      const d = buildToolDescription(NONE, { endpoints: epsOf(n, false) }, mode)
+      expect(d.length).toBeLessThanOrEqual(4096)
+      expect(d.endsWith(TAIL_END)).toBe(true)
+      expect(inputNamesOf(d).sort()).toEqual([...INPUT_NAMES].sort())
+      for (const clause of PINNED_CLAUSES) expect(d.includes(clause)).toBe(true)
+      for (const name of RESULT_NAMES) expect(d.includes(name)).toBe(true)
+      for (const phrase of ['no effect with opencode and pi', 'builtin runner only, first call only', 'Not supported from Claude Code hooks']) expect(d.includes(phrase)).toBe(true)
+      if (label === 'portable') expect(d.includes('grep and glob search only inside write_root')).toBe(true)
+    }
+  }
+})
+
+test('the description names every one of 16 endpoints of about 80 characters, with models and alternatives, in every host-tools variant', () => {
+  const eps = epsOf(16, true)
+  const item = (e: Endpoint, i: number) => `${e.name} (builtin, ${e.model}; also: ${e.models!.join(', ')})`
+  expect(item(eps[10]!, 10).length).toBeGreaterThanOrEqual(78)
+  for (const [, mode] of DESC_MODES) {
+    const d = buildToolDescription(NONE, { endpoints: eps }, mode)
+    expect(d.length).toBeLessThanOrEqual(4096)
+    expect(d.startsWith('Configured endpoints (try order): ' + eps.map(item).join(', ') + '. ')).toBe(true)
+    expect(d.endsWith(TAIL_END)).toBe(true)
+  }
+  // the room for the list: with many endpoints the list is cut, but not shorter than 1400 characters
+  const d = buildToolDescription(NONE, { endpoints: epsOf(200, true) }, true)
+  expect(d.split(' Builtin runner tools')[0]!.length).toBeGreaterThanOrEqual(1400)
+})
+
+test('the verify text of the input schema says the command runs after the final answer and decides between done and verify_failed', () => {
+  const v = INPUT_SCHEMA.properties.verify.description
+  expect(v).toContain("after the model's final answer")
+  expect(v).toContain('a non-zero exit starts a repair round (see verify_retries)')
+  expect(v).toContain('the status is done or verify_failed')
+  expect(v).not.toContain('after done')
 })

@@ -28,6 +28,8 @@ export const CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { name: 'strip_think_tags', type: 'boolean', target: 'settings' },
   { name: 'prefilled_think_tag', type: 'boolean', target: 'settings' },
   { name: 'snapshot_ignore', type: 'string', target: 'settings' },
+  { name: 'deny_commands', type: 'string', target: 'settings' },
+  { name: 'standing_prompt', type: 'string', target: 'settings' },
   { name: 'allow_write', type: 'boolean', target: 'policy' },
   { name: 'write_root', type: 'string', target: 'policy' },
   { name: 'allow_shell', type: 'boolean', target: 'policy' },
