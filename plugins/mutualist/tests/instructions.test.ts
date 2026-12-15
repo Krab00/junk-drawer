@@ -22,7 +22,7 @@ import { settingsFromOptions } from '../core/settings'
 import { INPUT_SCHEMA } from '../core/contract'
 import type { Config, History, InstructionsLoaded, Message } from '../core/contract'
 import { fakeTree, reply, toolReply } from './fake-deps'
-import GOLDEN_JSON from './fixtures/instructions-0.8.1-requests.json' with { type: 'json' }
+import GOLDEN_JSON from './fixtures/instructions-0.8.1-requests'
 
 const KEY = 'test-key-123'
 const CFG: Config = { baseUrl: 'https://api.example.invalid/v1/', apiKey: KEY, model: 'test-model' }

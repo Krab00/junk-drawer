@@ -1,4 +1,5 @@
-{
+// The requests of mutualist 0.8.1 for three fixed inputs (AC13 of MUT-15): model, messages and tools of the first request.
+export default {
   "portable_write": {
     "model": "test-model",
     "messages": [
