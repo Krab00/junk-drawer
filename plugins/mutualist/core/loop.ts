@@ -54,6 +54,16 @@ import {
 } from './endpoints'
 import type { PluginContext } from './endpoints'
 import {
+  instructionsTrace,
+  lazyInstructions,
+  loadStartInstructions,
+  splitInstructionsMessage,
+  standingPromptFor,
+  systemExtraLines,
+  validateInstructionsInput,
+  validateSkillsInput,
+} from './instructions'
+import {
   applyStep1ContextReduction,
   loadHistory,
   loadTranscript,
@@ -351,6 +361,8 @@ export async function runAgent(
   if (i.hooks !== undefined && (typeof i.hooks !== 'string' || !(HOOK_MODES as readonly string[]).includes(i.hooks))) {
     return makeDeny('validation', false, 'hooks must be off or repo', idExtra)
   }
+  const instructionsErr = validateInstructionsInput(i.instructions) ?? validateSkillsInput(i.skills)
+  if (instructionsErr !== undefined) return makeDeny('validation', false, instructionsErr, idExtra)
 
   // Before anything reads a file (the endpoints file, the history).
   if (input.mutualist_id !== undefined && !ID_PATTERN.test(input.mutualist_id)) {
@@ -807,6 +819,23 @@ async function turn(
     const w = `hooks has no effect with the ${runner} runner: no hook ran`
     if (history.hooks && !state.warnings.includes(w)) state.warnings.push(w)
   }
+  // MUT-15: the repo's instructions, rules and skills; loaded once, at the start of a conversation on a builtin runner.
+  if (input.mutualist_id !== undefined) {
+    if (input.instructions !== undefined) state.warnings.push('instructions is ignored on a continuation: the instructions of the first call stay in effect')
+    if (input.skills !== undefined) state.warnings.push('skills is ignored on a continuation: the skills of the first call stay in effect')
+  } else {
+    const candidates = selectEndpoints(endpoints, input) // AC15 + AC35: no load (and no input error) when no candidate is a builtin runner
+    if (candidates.length === 0 || candidates.some(e => effectiveRunner(e) === 'builtin')) {
+      const loaded = await loadStartInstructions(deps, { cwd: history.cwd, instructions: input.instructions, skills: input.skills })
+      if ('deny' in loaded) return makeDeny('validation', false, redact(loaded.deny, keys))
+      history.instructions = loaded.state
+      if (loaded.message !== undefined) {
+        const instrMsg = redactMessage({ role: 'user', content: loaded.message }, keys)
+        history.messages.splice(1, 0, instrMsg)
+        transcriptMessages.splice(1, 0, instrMsg)
+      }
+    }
+  }
 
   const filesReadMap: Map<string, FileReadState> = normalizeFilesRead(history.files_read)
   const filesCreatedSet = new Set<string>(history.files_created ?? [])
@@ -1000,6 +1029,9 @@ async function turn(
       out.verify = verifyResult
       out.verify_attempts = verifyAttempts
     }
+    out.instructions_loaded = runner === 'builtin'
+      ? instructionsTrace(history.instructions, standingPromptFor(epObj, settings))
+      : { entries: [], total_tokens: 0 }
     return out
   }
 
@@ -1109,9 +1141,22 @@ async function turn(
     if (transcriptMessages[0]?.role === 'system') transcriptMessages[0] = refreshedSys
   }
 
+  // MUT-15: the AC6 paragraph and the endpoint's standing prompt, added to the system message of each request.
+  let sysWithExtra: { plain: Message; sent: Message } | undefined
+  const withSystemExtra = (msgs: Message[], ep?: Endpoint): Message[] => {
+    const extra = systemExtraLines(history.instructions, standingPromptFor(ep, settings))
+    if (extra.length === 0 || msgs[0]?.role !== 'system') return msgs
+    const sent = redactMessage({ role: 'system', content: msgs[0].content + '\n' + extra.join('\n') }, keys)
+    sysWithExtra = { plain: msgs[0], sent }
+    return [sent, ...msgs.slice(1)]
+  }
+  // The messages of a built request go back into the history without the added lines (they are rebuilt for each request).
+  const withoutSystemExtra = (msgs: Message[]): Message[] =>
+    sysWithExtra !== undefined && msgs[0]?.role === 'system' && msgs[0].content === sysWithExtra.sent.content ? [sysWithExtra.plain, ...msgs.slice(1)] : msgs
+
   const buildReq = (model: string, ep?: Endpoint, reasoningOverride?: ReasoningLevel): ChatRequest | null => {
     const schemas = toolSchemas(deps, effectiveMode, resolvedHostTools, allowQuestions)
-    const base: ChatRequest = { model, messages: history.messages, tools: schemas }
+    const base: ChatRequest = { model, messages: withSystemExtra(history.messages, ep), tools: schemas }
     if (input.max_output_tokens !== undefined) {
       base.max_tokens = maxTokensCap !== undefined ? Math.min(input.max_output_tokens, maxTokensCap) : input.max_output_tokens
     }
@@ -1262,7 +1307,8 @@ async function turn(
     }
 
     // Step 2: Handoff-compact via local model using junkd:handoff structure (preserving initial task prompt verbatim)
-    const part = partitionForHandoff(history.messages)
+    const instrSplit = splitInstructionsMessage(history.messages, history.instructions) // MUT-15: kept out of the summary
+    const part = partitionForHandoff(instrSplit.rest)
     if (part.oldMessages.length === 0 || (!force && part.oldMessages.length < 2)) return step1.modified
 
     const serializeTurns = (msgs: Message[]) =>
@@ -1311,6 +1357,7 @@ async function turn(
     const handoffMsg = redactMessage({ role: 'user', content: '[Conversation handoff summary]\n' + summary }, keys)
     history.messages = [
       ...(part.systemMessage ? [part.systemMessage] : []),
+      ...(instrSplit.message ? [instrSplit.message] : []),
       ...(part.initialTaskMessage ? [part.initialTaskMessage] : []),
       handoffMsg,
       ...part.recentMessages,
@@ -1460,7 +1507,7 @@ async function turn(
         if (dirty) await save('incomplete', 'other')
         return fail('context_too_large', false, 'the conversation is too large to send to the model', endpoint.name)
       }
-      history.messages = body.messages
+      history.messages = withoutSystemExtra(body.messages)
       sentBody = body
       r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys, { budget, stats })
       if ('error' in r && r.httpStatus === 400 && CONTEXT_OVERFLOW_RE.test(r.error) && !overflowRetried) {
@@ -1474,7 +1521,7 @@ async function turn(
             if (dirty) await save('incomplete', 'other')
             return fail('context_too_large', false, 'the conversation is too large to send to the model', endpoint.name)
           }
-          history.messages = body.messages
+          history.messages = withoutSystemExtra(body.messages)
           sentBody = body
           r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys, { budget, stats })
         }
@@ -1579,7 +1626,7 @@ async function turn(
         if (missingErr) return missingErr
         let body = buildReq(model, e)
         if (!body) return fail('context_too_large', false, 'the conversation is too large to send to the model', e.name)
-        history.messages = body.messages
+        history.messages = withoutSystemExtra(body.messages)
         sentBody = body
         void startDiscovery(e, model) // D1: runs beside the first request
         r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
@@ -1589,7 +1636,7 @@ async function turn(
             overflowRetried = true
             body = buildReq(model, e)
             if (body) {
-              history.messages = body.messages
+              history.messages = withoutSystemExtra(body.messages)
               sentBody = body
               r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
             }
@@ -1599,7 +1646,7 @@ async function turn(
             if (didCompact) {
               body = buildReq(model, e)
               if (body) {
-                history.messages = body.messages
+                history.messages = withoutSystemExtra(body.messages)
                 sentBody = body
                 r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
               }
@@ -2047,6 +2094,13 @@ async function turn(
         try {
           const res = await runToolDetailed(call, history.cwd, deps, effectiveMode, toolCtx)
           content = res.text
+          if (res.executed) {
+            const lazy = await lazyInstructions(deps, history.instructions, history.cwd, call.function.name, call.function.arguments)
+            if (lazy !== '') {
+              content += lazy
+              toolCtx.historyDirty = true
+            }
+          }
           if (res.executed) {
             steps++
             hadNonAskToolThisTurn = true

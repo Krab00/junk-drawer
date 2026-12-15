@@ -93,6 +93,12 @@
       "title": "Denied commands",
       "description": "Comma-separated JavaScript regular expressions; the built-in Bash tool (and the portable shell tool) refuses a command that matches one, before the permission prompt, and tells the model which pattern matched. Empty by default. A guard against mistakes of the model, not a security boundary: it does not stop a determined bypass such as bash -c. Example: \\bgit\\s+(add|commit|push|checkout|reset|stash)\\b,\\bsed\\s+-i; endpoints_file entries may set their own deny_commands, which replaces this list for that endpoint",
       "default": ""
+    },
+    "standing_prompt": {
+      "type": "string",
+      "title": "Standing prompt",
+      "description": "Text added to the system prompt of every builtin-runner call, after the built-in text (for example rules for a small model). An endpoints_file entry's own standing_prompt replaces it for that endpoint. Not used by the opencode and pi runners",
+      "default": ""
     }
   }
 }

@@ -547,6 +547,7 @@ export function makeNodeDeps(opts: {
       return { ...res, ranUnsandboxed: true }
     },
     readDenyRoots: opts.readDenyRoots,
+    ...(sandboxHome ? { homeDir: sandboxHome } : {}),
     checkRunnerPermission: async runner => runnerRefusal(opts.policy, runner),
     discoverContextTokens: ep => discoverContextTokens({ fetch: nodeFetch }, async () => Date.now(), ep),
     newId: opts.newId,

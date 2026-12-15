@@ -59,6 +59,8 @@ export const INPUT_SCHEMA = {
     verify_retries: { type: 'integer', minimum: 0, maximum: 5, description: 'Repair rounds after a failing verify (0..5, default 2): the model gets the exit code and the output tail and fixes the problem. No retries left: status verify_failed' },
     report_path: { type: 'string', description: 'Markdown report file (status, endpoint, model, steps, result, files_changed, verify, a diff per file changed by Edit/Write) written on done, verify_failed or incomplete; resolved against cwd, must be inside write_root; replaces an existing file' },
     hooks: { type: 'string', enum: ['off', 'repo'], description: 'off (default) | repo: run the PreToolUse and PostToolUse command hooks of <git root>/.claude/settings.json and settings.local.json for the built-in Edit, Write and Bash tools (write mode, one permission request per conversation; fixed when the conversation starts)' },
+    instructions: { anyOf: [{ type: 'string', enum: ['auto', 'off'] }, { type: 'array', items: { type: 'string' } }], description: 'Repo instruction files for a new conversation: "auto" (default: AGENTS.md and CLAUDE.md from the git root down to cwd, their @imports, .claude/rules/*.md, and lazy loading below cwd), "off", or an array of paths relative to cwd. Ignored on a continuation and by the opencode and pi runners' },
+    skills: { type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9._-]+$' }, minItems: 1, maxItems: 8, description: 'Names of 1 to 8 skills whose SKILL.md (<git root>/.claude/skills, <git root>/.agents/skills, then ~/.claude/skills) is sent in full to the model. Ignored on a continuation and by the opencode and pi runners' },
   },
   required: ['prompt'],
 } as const
@@ -91,6 +93,8 @@ export interface AgentInput {
   verify_retries?: number
   report_path?: string
   hooks?: HookMode
+  instructions?: 'auto' | 'off' | string[]
+  skills?: string[]
 }
 
 // One endpoint's connection settings.
@@ -110,6 +114,7 @@ export interface Config {
   prefilledThinkTag?: boolean
   snapshotIgnore?: string[]
   denyCommands?: string[]
+  standingPrompt?: string // MUT-15: text added to the system prompt (plugin option standing_prompt or the endpoint's key)
 }
 
 export const DEFAULT_ENDPOINT = 'default' // the name of the /config endpoint
@@ -253,6 +258,7 @@ export interface Deps {
   // r13 C1, internal (tests and the A/B only; the host never sets it): the tool set of the think-split retry when the
   // discarded answer held no tool call. Unset: THINK_SPLIT_RETRY_TOOLS_DEFAULT in core/loop.ts.
   thinkSplitRetryTools?: 'read_tools' | 'none' | 'ask_only' | 'all'
+  homeDir?: string // MUT-15: the user's home folder (for ~/.claude/skills and ~/ imports)
 }
 
 // OpenAI chat/completions messages.
@@ -328,6 +334,33 @@ export interface History {
   tool_output_refs?: Record<string, { path: string; lines: number }>
   hooks?: HookSnapshot // hooks: "repo": the hook set read when the conversation started; never read again
   file_hashes?: Record<string, string> // hash of each file after a built-in Edit or Write (file-changed notice)
+  instructions?: InstructionsState // MUT-15: what the instruction loader loaded and still may load lazily
+}
+
+// MUT-15: one entry of the result field instructions_loaded.
+export interface InstructionsLoadedEntry {
+  path?: string
+  kind: 'instructions' | 'rule' | 'skill' | 'standing_prompt'
+  tokens: number
+  when?: 'start' | 'lazy'
+  skipped?: string
+  matched_path?: string
+  source?: string
+}
+
+export interface InstructionsLoaded {
+  entries: InstructionsLoadedEntry[]
+  total_tokens: number
+}
+
+// MUT-15: per-conversation loader state, stored in History.
+export interface InstructionsState {
+  mode: 'auto' | 'off' | 'list'
+  root: string // the git root (or cwd outside a repository)
+  seen: string[] // real paths already loaded or skipped
+  entries: InstructionsLoadedEntry[]
+  pending_rules?: Array<{ path: string; globs: string[] }>
+  message?: true // the start sections are the user message after the system message
 }
 
 export interface Transcript {
@@ -470,6 +503,7 @@ export interface TurnMeta {
   report_path?: string // absolute, when the report_path input was given
   report_written?: boolean
   hooks_run: HookRunEntry[]
+  instructions_loaded?: InstructionsLoaded
 }
 
 // The JSON text of a successful tool result.
@@ -510,6 +544,7 @@ export interface DoctorEndpointReport {
   runner_version?: string
   warnings?: string[]
   error?: string
+  standing_prompt?: 'set' | 'not set'
 }
 
 export interface DoctorReport {

@@ -69,5 +69,6 @@ export function settingsFromOptions(options: Record<string, unknown>): Settings 
     ...(prefilledThinkOpt !== undefined ? { prefilledThinkTag: prefilledThinkOpt } : {}),
     ...(snapshotIgnoreOpt !== undefined ? { snapshotIgnore: snapshotIgnoreOpt } : {}),
     ...(denyCommandsOpt !== undefined ? { denyCommands: denyCommandsOpt } : {}),
+    ...(typeof options.standing_prompt === 'string' && options.standing_prompt.trim() !== '' ? { standingPrompt: options.standing_prompt } : {}),
   }
 }

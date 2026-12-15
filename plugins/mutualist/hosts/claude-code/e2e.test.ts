@@ -64,7 +64,7 @@ test('AC5: tool_calls run, one role:tool message per call id, then a final reply
   expect(o.requests).toBe(2)
   expect(ID_PATTERN.test(o.mutualist_id as string)).toBe(true)
   expect(o.endpoint_info).toEqual({ name: 'default', base_url_host: 'api.example.invalid', model: MODEL })
-  expect(Object.keys(o).sort()).toEqual(['context_window', 'endpoint', 'endpoint_info', 'files_changed', 'files_changed_scope', 'hooks_run', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
+  expect(Object.keys(o).sort()).toEqual(['context_window', 'endpoint', 'endpoint_info', 'files_changed', 'files_changed_scope', 'hooks_run', 'instructions_loaded', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
   expect(o.files_changed_scope).toBe('write_root')
 })
 
@@ -1713,4 +1713,21 @@ test('D1 (A2-2): /models without a window -> GET /models + GET /models/<id>, the
   await run($, { prompt: 'hi again', mode: 'read_only' })
   expect(w.modelGets).toHaveLength(2)
   clearDiscoveredContextTokens()
+})
+
+test('MUT-15: the adapter passes instructions and skills, and HOME, to the core (AGENTS.md, ~/.claude/skills, instructions_loaded)', OPTS, async ($, on) => {
+  const w = world(on)
+  w.files.set(SESSION_CWD + '/.git', 'gitdir: x')
+  w.files.set(SESSION_CWD + '/AGENTS.md', 'repo rule')
+  w.files.set('/home/u/.claude/skills/s/SKILL.md', 'skill body')
+  w.replies.push(reply({ content: 'one' }), reply({ content: 'two' }), reply({ content: 'three' }))
+  await start($)
+  const r = done(await run($, { prompt: 'p', skills: ['s'] })) as unknown as { instructions_loaded: { entries: { path: string; kind: string }[] } }
+  expect(w.body(0).messages[1]).toEqual({ role: 'user', content: '[instructions: AGENTS.md]\nrepo rule\n\n[skill: s (~/.claude/skills/s/SKILL.md)]\nskill body' })
+  expect(r.instructions_loaded.entries.map(e => [e.path, e.kind])).toEqual([['AGENTS.md', 'instructions'], ['~/.claude/skills/s/SKILL.md', 'skill']])
+  await run($, { prompt: 'q', instructions: 'off' })
+  expect(w.body(1).messages).toHaveLength(2)
+  const bad = await run($, { prompt: 'q', skills: ['missing'] })
+  expect(bad.deny).toContain('no SKILL.md found for missing')
+  expect(w.sent.length).toBe(2)
 })
