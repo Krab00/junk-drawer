@@ -54,6 +54,8 @@ export const INPUT_SCHEMA = {
     max_steps: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum model requests per call (1..100, default 50)' },
     timeout_s: { type: 'number', minimum: 1, maximum: 600, description: 'Whole-call soft deadline in seconds (1..600); returns incomplete if exceeded before a model request' },
     verify: { type: 'string', description: 'Shell command executed by the plugin after done via the permission gate (write mode only); returns verify { command, exit_code, denied?, output }' },
+    instructions: { anyOf: [{ type: 'string', enum: ['auto', 'off'] }, { type: 'array', items: { type: 'string' } }], description: 'Repo instruction files for a new conversation: "auto" (default: AGENTS.md and CLAUDE.md from the git root down to cwd, their @imports, .claude/rules/*.md, and lazy loading below cwd), "off", or an array of paths relative to cwd. Ignored on a continuation and by the opencode and pi runners' },
+    skills: { type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9._-]+$' }, minItems: 1, maxItems: 8, description: 'Names of 1 to 8 skills whose SKILL.md (<git root>/.claude/skills, <git root>/.agents/skills, then ~/.claude/skills) is sent in full to the model. Ignored on a continuation and by the opencode and pi runners' },
   },
   required: ['prompt'],
 } as const

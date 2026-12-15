@@ -87,6 +87,12 @@
       "title": "Snapshot ignore",
       "description": "Comma-separated extra directory/file names or relative glob patterns to ignore during write_root snapshots (in addition to .git, node_modules, .remember; endpoints_file entries add their own list to this one)",
       "default": ""
+    },
+    "standing_prompt": {
+      "type": "string",
+      "title": "Standing prompt",
+      "description": "Text added to the system prompt of every builtin-runner call, after the built-in text (for example rules for a small model). An endpoints_file entry's own standing_prompt replaces it for that endpoint. Not used by the opencode and pi runners",
+      "default": ""
     }
   }
 }

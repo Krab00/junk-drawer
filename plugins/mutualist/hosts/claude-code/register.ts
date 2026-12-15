@@ -523,6 +523,8 @@ export const register: Register = (on, options) => {
       max_steps?: unknown
       timeout_s?: unknown
       verify?: unknown
+      instructions?: unknown
+      skills?: unknown
     }
     const tuKey = typeof ev.tool_use_id === 'string' ? ev.tool_use_id : ''
     const validInputId = typeof ev.mutualist_id === 'string' && ID_PATTERN.test(ev.mutualist_id) ? ev.mutualist_id : undefined
@@ -547,6 +549,7 @@ export const register: Register = (on, options) => {
       }
       const signal = next.signal
       const sessionCwd = await $.session.cwd()
+      const homeEnv = await Promise.resolve().then(() => $.env.get('HOME')).catch(() => undefined) // MUT-15: ~/.claude/skills
       const {
         prompt,
         mutualist_id,
@@ -562,6 +565,8 @@ export const register: Register = (on, options) => {
         max_steps,
         timeout_s,
         verify,
+        instructions,
+        skills,
       } = ev as unknown as AgentInput
       const effectiveCwd = typeof cwd === 'string' && cwd !== ''
         ? resolvePath(sessionCwd, cwd)
@@ -788,6 +793,7 @@ export const register: Register = (on, options) => {
         dataDir,
         sessionCwd,
         signal,
+        ...(typeof homeEnv === 'string' && homeEnv.startsWith('/') ? { homeDir: homeEnv } : {}),
       }
       const result = await runAgent(
         {
@@ -805,6 +811,8 @@ export const register: Register = (on, options) => {
           max_steps,
           timeout_s,
           verify,
+          instructions,
+          skills,
         },
         config,
         deps,

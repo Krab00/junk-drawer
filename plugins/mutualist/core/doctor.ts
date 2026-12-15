@@ -20,6 +20,7 @@ import {
   unknownEndpointText,
 } from './endpoints'
 import type { PluginContext } from './endpoints'
+import { standingPromptFor } from './instructions'
 import { OPTIONAL_HOST_TOOLS, REQUIRED_HOST_TOOLS_READ_ONLY, REQUIRED_HOST_TOOLS_WRITE, toolSchemas } from './tools'
 
 export interface DoctorHostState {
@@ -86,6 +87,7 @@ export async function runDoctor(
         model: ep.model,
         ...(host ? { base_url_host: host } : {}),
         reachable: false,
+        standing_prompt: standingPromptFor(ep, settings) ? 'set' : 'not set',
       }
       if (runner === 'builtin') {
         const base = ep.baseUrl.replace(/\/+$/, '')
