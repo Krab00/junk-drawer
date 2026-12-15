@@ -42,6 +42,10 @@ export function settingsFromOptions(options: Record<string, unknown>): Settings 
   const snapshotIgnoreOpt = typeof snapIgnoreRaw === 'string'
     ? (snapIgnoreRaw.trim() === '' ? undefined : snapIgnoreRaw)
     : (snapIgnoreRaw !== undefined ? (snapIgnoreRaw as string | string[]) : undefined)
+  const denyCommandsRaw = options.deny_commands
+  const denyCommandsOpt = typeof denyCommandsRaw === 'string'
+    ? (denyCommandsRaw.trim() === '' ? undefined : denyCommandsRaw)
+    : (denyCommandsRaw !== undefined ? (denyCommandsRaw as string | string[]) : undefined)
   const contextTokensOpt = options.context_tokens !== undefined && options.context_tokens !== ''
     ? (ctxTok === 0 ? undefined : (ctxTok !== undefined ? ctxTok : (options.context_tokens as number)))
     : undefined
@@ -64,5 +68,6 @@ export function settingsFromOptions(options: Record<string, unknown>): Settings 
     ...(stripThinkOpt !== undefined ? { stripThinkTags: stripThinkOpt } : {}),
     ...(prefilledThinkOpt !== undefined ? { prefilledThinkTag: prefilledThinkOpt } : {}),
     ...(snapshotIgnoreOpt !== undefined ? { snapshotIgnore: snapshotIgnoreOpt } : {}),
+    ...(denyCommandsOpt !== undefined ? { denyCommands: denyCommandsOpt } : {}),
   }
 }

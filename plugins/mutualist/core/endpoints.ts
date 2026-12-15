@@ -1,6 +1,7 @@
 import { DEFAULT_ENDPOINT, MAX_DESCRIPTION_CHARS, REASONING_OFF_MODES, RUNNER_KINDS } from './contract'
 import type { AgentInput, AssistantMessage, Deps, Endpoint, EndpointsFileInfo, Message, ReasoningOffMode, RunnerKind, Settings } from './contract'
 import { ALL_HOST_TOOLS, isWithinRoot } from './tools'
+import { invalidDenyPattern, isValidDenyCommands, parseDenyCommands } from './deny'
 
 export function isRunnerKind(v: unknown): v is RunnerKind {
   return typeof v === 'string' && (RUNNER_KINDS as readonly string[]).includes(v)
@@ -115,6 +116,9 @@ export function validateEntry(
   if (e.snapshot_ignore !== undefined && !isValidSnapshotIgnore(e.snapshot_ignore)) {
     return { deny: at + ': snapshot_ignore must be a string or array of strings' }
   }
+  if (e.deny_commands !== undefined && !isValidDenyCommands(e.deny_commands)) {
+    return { deny: at + ': deny_commands must be a string or array of strings' }
+  }
   const atNamed = at + ' (' + e.name + ')'
   if (e.api_key !== undefined && e.api_key_file !== undefined) {
     return { deny: atNamed + ': set api_key or api_key_file, not both' }
@@ -161,6 +165,11 @@ export function validateEntry(
   } else if (parsedDefIgnore.length > 0) {
     ep.snapshotIgnore = parsedDefIgnore
   }
+  // deny_commands: the entry's own list replaces the plugin option (an explicit empty list clears it).
+  const epDeny = e.deny_commands !== undefined ? parseDenyCommands(e.deny_commands) : parseDenyCommands(settings.denyCommands)
+  const badDeny = invalidDenyPattern(epDeny)
+  if (badDeny) return { deny: atNamed + ': deny_commands pattern ' + JSON.stringify(badDeny.pattern) + ' is not a valid regular expression: ' + badDeny.reason }
+  if (epDeny.length > 0) ep.denyCommands = epDeny
   if (typeof e.api_key_file === 'string') ep.apiKeyFile = e.api_key_file
   if (typeof e.priority === 'number') ep.priority = e.priority
   if (e.models !== undefined) ep.models = [...(e.models as string[])]
@@ -327,6 +336,14 @@ export async function loadEndpointList(
   if (settings.snapshotIgnore !== undefined && !isValidSnapshotIgnore(settings.snapshotIgnore)) {
     return { deny: 'default: snapshot_ignore must be a string or array of strings', endpointsFile }
   }
+  if (settings.denyCommands !== undefined && !isValidDenyCommands(settings.denyCommands)) {
+    return { deny: 'default: deny_commands must be a string or array of strings', endpointsFile }
+  }
+  const parsedDefDeny = parseDenyCommands(settings.denyCommands)
+  const badDefDeny = invalidDenyPattern(parsedDefDeny)
+  if (badDefDeny) {
+    return { deny: 'default: deny_commands pattern ' + JSON.stringify(badDefDeny.pattern) + ' is not a valid regular expression: ' + badDefDeny.reason, endpointsFile }
+  }
   const parsedDefIgnore = parseSnapshotIgnore(settings.snapshotIgnore)
   let configure: Endpoint | undefined
   if (hasConfigureEndpoint(settings)) {
@@ -347,6 +364,7 @@ export async function loadEndpointList(
     if (settings.stripThinkTags !== undefined) def.stripThinkTags = settings.stripThinkTags
     if (settings.prefilledThinkTag !== undefined) def.prefilledThinkTag = settings.prefilledThinkTag
     if (parsedDefIgnore.length > 0) def.snapshotIgnore = parsedDefIgnore
+    if (parsedDefDeny.length > 0) def.denyCommands = parsedDefDeny
     configure = def
   }
   const path = endpointsFile.path
@@ -474,8 +492,8 @@ export function buildToolDescription(
       : `Builtin runner tools available: ${[...presentHost, 'ask_caller'].join(', ')} (mode="read_only": ${[...readOnlyHost, 'ask_caller'].join(', ')}; unavailable for write: ${missingWrite.join(', ')}). External runners (opencode, pi) are gated like Bash and restricted in mode="read_only" (mode flags win over args).`
     : 'Builtin runner tools: read_file, write_file, edit_file, shell, ask_caller, plus grep and glob when the host can list folders, stat files and resolve real paths (mode="read_only" allows read_file, grep, glob, ask_caller; grep and glob search only inside write_root).'
   const tail = [
-    'Inputs: prompt (required; "" allowed with continue=true or incomplete mutualist_id), mutualist_id, continue, model (without endpoint, a new conversation tries only the endpoints that list this id in model or models, when any does), cwd, write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), allow_questions (boolean; omitted = allowed with the read_only first-question guard, true = always deliver questions, false = no ask_caller), max_output_tokens, max_steps (1..100), timeout_s (1..600), verify (shell check after done in write mode). endpoint (optional): the name of one endpoint; only that endpoint, no failover; on a continuation it must equal the endpoint of mutualist_id; endpoint: "default" names the endpoint named default; leave endpoint out to use the [default] choice.',
-    'Returns JSON { status, mutualist_id, endpoint, endpoint_info, mode, files_changed, files_changed_scope, files_changed_complete?, possible_outside_write?, context_window?, warnings?, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s?, compacted?, verify? }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id).',
+    'Inputs: prompt (required; "" allowed with continue=true or incomplete mutualist_id), mutualist_id, continue, model (without endpoint, a new conversation tries only the endpoints that list this id in model or models, when any does), cwd, write_root (Edit/Write root, default cwd), mode ("write" | "read_only"), reasoning ("off" | "low" | "medium" | "high"), allow_questions (boolean; omitted = allowed with the read_only first-question guard, true = always deliver questions, false = no ask_caller), max_output_tokens, max_steps (1..100), timeout_s (1..600), verify (shell check after done in write mode), hooks ("off" default | "repo": run the PreToolUse and PostToolUse command hooks of <git root>/.claude/settings.json and settings.local.json for Edit, Write and Bash; needs write mode, one permission request per conversation, fixed when the conversation starts; no effect with the opencode and pi runners). endpoint (optional): the name of one endpoint; only that endpoint, no failover; on a continuation it must equal the endpoint of mutualist_id; endpoint: "default" names the endpoint named default; leave endpoint out to use the [default] choice.',
+    'Returns JSON { status, mutualist_id, endpoint, endpoint_info, mode, files_changed, files_changed_scope, files_changed_complete?, possible_outside_write?, context_window?, warnings?, result | question, runner, model, steps, requests, usage, timing, served_by?, retry_after_s?, compacted?, verify?, hooks_run }: status done, needs_input (answer with mutualist_id) or incomplete (continue with mutualist_id). hooks_run lists each hook with runs, blocked, failed, timed_out (empty with hooks "off"). After a built-in Edit or Write, a tool result line says when the file changed after the write: read it again before the next edit. Not supported from Claude Code hooks: other events and hook types, updatedInput, allow and ask decisions, transcript_path content, hooks from user settings or plugins.',
   ].join(' ')
   const fixed = toolsLine + ' ' + tail
   const maxEp = Math.max(40, MAX_DESCRIPTION_CHARS - fixed.length - 1)

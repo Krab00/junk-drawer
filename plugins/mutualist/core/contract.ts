@@ -35,6 +35,8 @@ export const REASONING_LEVELS = ['off', 'low', 'medium', 'high'] as const
 export type ReasoningLevel = (typeof REASONING_LEVELS)[number]
 export const REASONING_OFF_MODES = ['chat_template_kwargs', 'reasoning_effort_none', 'map_to_low', 'omit'] as const
 export type ReasoningOffMode = (typeof REASONING_OFF_MODES)[number]
+export const HOOK_MODES = ['off', 'repo'] as const
+export type HookMode = (typeof HOOK_MODES)[number]
 
 // JSON schema of the Agent tool input, registered by the host.
 export const INPUT_SCHEMA = {
@@ -54,6 +56,7 @@ export const INPUT_SCHEMA = {
     max_steps: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum model requests per call (1..100, default 50)' },
     timeout_s: { type: 'number', minimum: 1, maximum: 600, description: 'Whole-call soft deadline in seconds (1..600); returns incomplete if exceeded before a model request' },
     verify: { type: 'string', description: 'Shell command executed by the plugin after done via the permission gate (write mode only); returns verify { command, exit_code, denied?, output }' },
+    hooks: { type: 'string', enum: ['off', 'repo'], description: 'off (default) | repo: run the PreToolUse and PostToolUse command hooks of <git root>/.claude/settings.json and settings.local.json for the built-in Edit, Write and Bash tools (write mode, one permission request per conversation; fixed when the conversation starts)' },
   },
   required: ['prompt'],
 } as const
@@ -83,6 +86,7 @@ export interface AgentInput {
   max_steps?: number
   timeout_s?: number
   verify?: string
+  hooks?: HookMode
 }
 
 // One endpoint's connection settings.
@@ -101,6 +105,7 @@ export interface Config {
   stripThinkTags?: boolean
   prefilledThinkTag?: boolean
   snapshotIgnore?: string[]
+  denyCommands?: string[]
 }
 
 export const DEFAULT_ENDPOINT = 'default' // the name of the /config endpoint
@@ -116,11 +121,12 @@ export interface Endpoint extends Config {
 export type EndpointsFileInfo = { path?: string; source: 'setting' | 'shared' | 'none' }
 
 // What the host hands over: the /config endpoint (fields '' when unset) and the endpoints file path ('' or absent = none; empty falls back to <configDir>/endpoints.json).
-// The file holds { "endpoints": [ { "name", "model", "base_url"?, "api_key"?, "api_key_file"?, "priority"?, "default"?, "models"?, "runner"?, "command"?, "args"?, "context_tokens"?, "compact_at_pct"?, "send_chat_template_kwargs"?, "reasoning_off_mode"?, "allow_unsandboxed_runners"?, "strip_think_tags"?, "prefilled_think_tag"?, "snapshot_ignore"? } ] } and is read through Deps.readFile.
-export interface Settings extends Omit<Config, 'snapshotIgnore'> {
+// The file holds { "endpoints": [ { "name", "model", "base_url"?, "api_key"?, "api_key_file"?, "priority"?, "default"?, "models"?, "runner"?, "command"?, "args"?, "context_tokens"?, "compact_at_pct"?, "send_chat_template_kwargs"?, "reasoning_off_mode"?, "allow_unsandboxed_runners"?, "strip_think_tags"?, "prefilled_think_tag"?, "snapshot_ignore"?, "deny_commands"? } ] } and is read through Deps.readFile.
+export interface Settings extends Omit<Config, 'snapshotIgnore' | 'denyCommands'> {
   endpointsFile?: string
   retentionDays?: number
   snapshotIgnore?: string | string[]
+  denyCommands?: string | string[]
 }
 
 export interface HttpResponse {
@@ -149,6 +155,7 @@ export interface ExecResult {
   sandboxUnavailable?: boolean
   permissionDenied?: boolean
   ranUnsandboxed?: boolean
+  timedOut?: boolean // execHook only: the command ran past its timeout and was stopped
 }
 
 export interface FileChange {
@@ -198,6 +205,15 @@ export interface Deps {
   exec(command: string, opts: { cwd: string; timeoutMs: number }): Promise<ExecResult> // bash -c; rejects on timeout
   shellRefusal?: string // when set, portable mode offers no shell tool; a shell call returns this text and runs nothing
   readDenyRoots?: readonly string[] // protected roots that portable read_file, grep, and glob refuse to read inside
+  // Runs one repo hook command (bash -c) for hooks: "repo": stdin gets `stdin`; the environment holds only what the host
+  // needs to find programs (PATH, HOME, locale) plus `env`: never an api key or another plugin secret. Past timeoutMs the
+  // command is stopped and the result has timedOut: true. Unset: hooks: "repo" is refused.
+  execHook?: (command: string, opts: { cwd: string; timeoutMs: number; stdin: string; env: Record<string, string> }) => Promise<ExecResult>
+  // The one permission request per conversation, with the full list of the snapshot's hook commands. Unset: hooks stay off.
+  askHooksPermission?: (
+    commands: string[],
+    opts: { conversationId: string; root: string; cwd: string },
+  ) => Promise<{ allowed: true } | { allowed: false; reason: string }>
   execArgv?: (
     argv: string[],
     opts: {
@@ -306,6 +322,8 @@ export interface History {
   next_output_seq?: number
   redacted_fp?: string
   tool_output_refs?: Record<string, { path: string; lines: number }>
+  hooks?: HookSnapshot // hooks: "repo": the hook set read when the conversation started; never read again
+  file_hashes?: Record<string, string> // hash of each file after a built-in Edit or Write (file-changed notice)
 }
 
 export interface Transcript {
@@ -344,6 +362,38 @@ export interface VerifyResult {
   denied?: boolean
   error?: string
   output: string
+}
+
+export type HookEvent = 'PreToolUse' | 'PostToolUse'
+
+// One hook of <git root>/.claude/settings.json or settings.local.json. `skipped` is the reason a hook never runs.
+export interface HookDef {
+  event: HookEvent
+  matcher: string
+  type: string
+  command?: string
+  timeout?: number // seconds
+  skipped?: string
+}
+
+// The hook set of a conversation, stored in History at its start. approval: the one permission request was answered.
+export interface HookSnapshot {
+  root: string
+  hooks: HookDef[]
+  approval?: 'approved' | 'denied'
+}
+
+// One entry of the result field hooks_run: the counts are those of this call.
+export interface HookRunEntry {
+  event: HookEvent
+  matcher: string
+  type?: string
+  command?: string
+  runs: number
+  blocked: number
+  failed: number
+  timed_out: number
+  skipped?: string
 }
 
 export interface CompactionMeta {
@@ -412,6 +462,7 @@ export interface TurnMeta {
   compaction_error?: string
   compaction?: CompactionMeta
   verify?: VerifyResult
+  hooks_run: HookRunEntry[]
 }
 
 // The JSON text of a successful tool result.

@@ -2,6 +2,7 @@ import {
   AGENT_MODES,
   DEFAULT_COMPACT_AT_PCT,
   DEFAULT_CONTEXT_TOKENS,
+  HOOK_MODES,
   ID_PATTERN,
   MAX_INLINE_RETRY_AFTER_S,
   MAX_REQUESTS,
@@ -68,6 +69,7 @@ import {
   truncateToolOutput,
   utf8Bytes,
 } from './history'
+import { createToolGuard, loadHookSnapshot } from './hooks'
 import { requestCompletion, requestHasReasoningOff, TRANSIENT_503_CODES } from './http'
 import type { CompletionResult } from './http'
 import { runCliRunner } from './runners'
@@ -335,6 +337,9 @@ export async function runAgent(
   }
   if (i.verify !== undefined && (typeof i.verify !== 'string' || i.verify.trim() === '')) {
     return makeDeny('validation', false, 'verify must be a non-empty string command', idExtra)
+  }
+  if (i.hooks !== undefined && (typeof i.hooks !== 'string' || !(HOOK_MODES as readonly string[]).includes(i.hooks))) {
+    return makeDeny('validation', false, 'hooks must be off or repo', idExtra)
   }
 
   // Before anything reads a file (the endpoints file, the history).
@@ -709,6 +714,18 @@ async function turn(
     return makeDeny('validation', false, 'verify is not allowed in read_only mode (requires mode: "write")', idExtra)
   }
 
+  // hooks: "repo" runs repo commands, so it needs what verify needs (R222): write mode here, allow_shell on the Node host
+  // (checkPolicy); it also needs a host that can run a hook. All of it is refused before any filesystem probe or request.
+  if (input.hooks === 'repo' && effectiveMode === 'read_only') {
+    return makeDeny('validation', false, 'hooks "repo" is not allowed in read_only mode (requires mode: "write")', idExtra)
+  }
+  if (input.mutualist_id !== undefined && input.hooks !== undefined && input.hooks !== (history.hooks ? 'repo' : 'off')) {
+    return makeDeny('validation', false, `hooks is fixed when a conversation starts (this one has hooks: "${history.hooks ? 'repo' : 'off'}")`, idExtra)
+  }
+  if ((input.hooks === 'repo' || history.hooks) && !deps.execHook) {
+    return makeDeny('validation', false, 'hooks "repo" is not supported by this host (it cannot run a hook command)', idExtra)
+  }
+
   // P3 + R5-13: Validate cwd exists and is a directory before first LLM / CLI runner request
   if (deps.statFile) {
     try {
@@ -753,6 +770,24 @@ async function turn(
         return makeDeny('validation', false, `write_root does not exist: ${writeRoot}`, idExtra)
       }
     }
+  }
+
+  // hooks: "repo", new conversation: the hook set is read once, here, and stored in History (never read again).
+  if (input.mutualist_id === undefined && input.hooks === 'repo') {
+    history.hooks = await loadHookSnapshot(deps, history.cwd, w => state.warnings.push(w))
+  }
+  const toolGuard = createToolGuard({
+    deps,
+    conversationId: id,
+    ...(history.hooks ? { snapshot: history.hooks } : {}),
+    ...(history.file_hashes ? { hashes: history.file_hashes } : {}),
+    redact: s => redact(s, keys),
+    warn: w => { if (!state.warnings.includes(w)) state.warnings.push(w) },
+    markDirty: () => { toolCtx.historyDirty = true },
+  })
+  const warnHooksNoEffect = (runner: RunnerKind) => {
+    const w = `hooks has no effect with the ${runner} runner: no hook ran`
+    if (history.hooks && !state.warnings.includes(w)) state.warnings.push(w)
   }
 
   const filesReadMap: Map<string, FileReadState> = normalizeFilesRead(history.files_read)
@@ -932,6 +967,7 @@ async function turn(
       ...(autoAnsweredQuestion !== undefined ? { auto_answered_question: autoAnsweredQuestion } : {}),
       ...(contextWindow ? { context_window: contextWindow } : {}),
       ...(warningsOut.length > 0 ? { warnings: warningsOut } : {}),
+      hooks_run: toolGuard.trace(),
       steps,
       requests: stats.requests,
       usage,
@@ -951,6 +987,9 @@ async function turn(
     history.files_created = [...filesCreatedSet]
     history.files_ever_read = [...everReadPaths]
     history.redacted_fp = keyFp
+    const guardHashes = toolGuard.hashes()
+    if (Object.keys(guardHashes).length > 0) history.file_hashes = guardHashes
+    else delete history.file_hashes
     await saveHistory(deps, id, history, keys, { alreadyRedacted: true })
     state.saved = true
     toolCtx.historyDirty = false
@@ -1297,6 +1336,8 @@ async function turn(
     historyDirty: false,
     get hostTools() { return resolvedHostTools },
     get snapshotIgnore() { return snapshotIgnoreFor(endpoint) },
+    get denyCommands() { return endpoint?.denyCommands },
+    guard: toolGuard,
   }
 
   const executeVerify = async (): Promise<VerifyResult | undefined> => {
@@ -1338,6 +1379,7 @@ async function turn(
     if (cli.ranUnsandboxed) {
       state.warnings.push(`runner ${runner} executed without OS sandbox (allow_unsandboxed_runners=true)`)
     }
+    warnHooksNoEffect(runner)
     stats.generationMs += cli.generationMs
     history.runner = runner
     if (cli.sessionId) history.runner_session_id = redact(cli.sessionId, keys)
@@ -1469,6 +1511,7 @@ async function turn(
               state.warnings.push(`runner ${epRunner} executed without OS sandbox (allow_unsandboxed_runners=true)`)
             }
             endpoint = e
+            warnHooksNoEffect(epRunner)
             stats.generationMs += cli.generationMs
             history.endpoint = e.name
             history.model = model
