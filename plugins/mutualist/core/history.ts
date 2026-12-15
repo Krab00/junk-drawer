@@ -92,7 +92,7 @@ function isHistory(v: unknown): v is History {
     && (h.prompt_think_tag === undefined || typeof h.prompt_think_tag === 'boolean')
     && (h.runner === undefined || isRunnerKind(h.runner))
     && (h.runner_session_id === undefined || typeof h.runner_session_id === 'string')
-    && (h.last_status === undefined || h.last_status === 'done' || h.last_status === 'needs_input' || h.last_status === 'incomplete')
+    && (h.last_status === undefined || h.last_status === 'done' || h.last_status === 'needs_input' || h.last_status === 'incomplete' || h.last_status === 'verify_failed')
     && (h.last_incomplete_reason === undefined || ['length', 'max_steps', 'timeout', 'rate_limit', 'aborted', 'other'].includes(h.last_incomplete_reason as string))
     && (h.last_prompt_tokens === undefined || (typeof h.last_prompt_tokens === 'number' && Number.isFinite(h.last_prompt_tokens) && h.last_prompt_tokens >= 0))
     && (h.handoff_summary === undefined || typeof h.handoff_summary === 'string')

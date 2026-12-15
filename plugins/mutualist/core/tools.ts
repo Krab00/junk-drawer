@@ -161,6 +161,7 @@ export interface ToolRunContext {
   outsideLinks?: Map<string, string> // links whose target lies outside write_root, seen in any snapshot of the call: path -> target
   snapshotRealRoot?: string // write_root with every link resolved (from the last walk)
   deletedLinkPaths?: Set<string> // links reported deleted in this call (a re-created entry there gets no unread mark)
+  captureBefore?: (path: string) => Promise<() => void> // report_path: reads the content after the write_root check; the returned commit keeps it once the write succeeded
 }
 
 export interface ToolRunDetailedResult {
@@ -1904,7 +1905,7 @@ async function invokeHostTool(
   return { text, ok: !text.startsWith('Error:') && !text.startsWith('error:') }
 }
 
-async function checkWritableTarget(
+export async function checkWritableTarget(
   normPath: string,
   cwd: string,
   deps: Deps,
@@ -2213,8 +2214,10 @@ async function runHost(
     const filePath = resolved.file_path as string
     const checked = await checkWritableTarget(filePath, cwd, deps, 'edit', ctx)
     if ('error' in checked) return { text: checked.error, executed: false, ok: false, toolName: name }
+    const keepBefore = await ctx?.captureBefore?.(filePath)
     const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId, cwd })
     if (r.ok) {
+      keepBefore?.()
       recordChange(filePath, true, ctx)
       await refreshTrackedMtime(filePath, deps, 'edit', ctx)
     }
@@ -2225,8 +2228,10 @@ async function runHost(
     const filePath = resolved.file_path as string
     const checked = await checkWritableTarget(filePath, cwd, deps, 'write', ctx)
     if ('error' in checked) return { text: checked.error, executed: false, ok: false, toolName: name }
+    const keepBefore = await ctx?.captureBefore?.(filePath)
     const r = await invokeHostTool(name, resolved, deps, { conversationId: ctx?.conversationId, cwd })
     if (r.ok) {
+      keepBefore?.()
       const createdEarlier = Boolean(ctx?.filesCreated?.has(filePath))
       recordChange(filePath, checked.existed && !createdEarlier, ctx)
       await refreshTrackedMtime(filePath, deps, 'write', ctx)
@@ -2639,7 +2644,9 @@ async function runDetailed(
       const path = resolvePath(cwd, s('path'))
       const checked = await checkWritableTarget(path, cwd, deps, 'write', ctx)
       if ('error' in checked) return { text: checked.error, executed: false, ok: false, toolName: name }
+      const keepBefore = await ctx?.captureBefore?.(path)
       try { await deps.writeFile(path, s('content')) } catch (e) { return { text: 'Error: cannot write ' + path + ': ' + message(e), executed: true, ok: false, toolName: name } }
+      keepBefore?.()
       const createdEarlier = Boolean(ctx?.filesCreated?.has(path))
       recordChange(path, checked.existed && !createdEarlier, ctx)
       await refreshTrackedMtime(path, deps, 'write', ctx)
@@ -2658,7 +2665,9 @@ async function runDetailed(
       const at = text.indexOf(old)
       if (at === -1) return { text: 'Error: old_string not found in ' + path, executed: true, ok: false, toolName: name }
       if (text.indexOf(old, at + 1) !== -1) return { text: 'Error: old_string occurs more than once in ' + path + '; give more context', executed: true, ok: false, toolName: name }
+      const keepBefore = await ctx?.captureBefore?.(path)
       try { await deps.writeFile(path, text.slice(0, at) + s('new_string') + text.slice(at + old.length)) } catch (e) { return { text: 'Error: cannot write ' + path + ': ' + message(e), executed: true, ok: false, toolName: name } }
+      keepBefore?.()
       recordChange(path, true, ctx)
       await refreshTrackedMtime(path, deps, 'edit', ctx)
       return { text: 'Edited ' + path, executed: true, ok: true, toolName: name }

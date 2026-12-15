@@ -79,11 +79,15 @@ import {
   recordSnapshotDiff,
   requiredHostTools,
   resolvePath,
+  checkWritableTarget,
   runToolDetailed,
   takeWriteRootSnapshot,
   toolSchemas,
 } from './tools'
 import type { FileChangeMeta, FileReadState, ToolRunContext } from './tools'
+import { DEFAULT_VERIFY_RETRIES, repairMessage, shouldRepair, verifyRetriesError, verifyStatus, withVerifyStart } from './verify-loop'
+import { captureBefore, finishReport } from './report'
+import type { ReportState } from './report'
 
 export const SYSTEM_PROMPT = [
   'You are a coding agent working for a calling agent, which gives you a task and reads your final reply.',
@@ -256,6 +260,7 @@ interface RunState {
   possibleOutsideWrite: boolean
   outsideWriteCommands: string[]
   warnings: string[]
+  report?: ReportState // set when report_path passed its check
 }
 
 function buildFilesChanged(state: Pick<RunState, 'filesChanged' | 'filesChangedMeta'>): FileChange[] {
@@ -336,6 +341,11 @@ export async function runAgent(
   if (i.verify !== undefined && (typeof i.verify !== 'string' || i.verify.trim() === '')) {
     return makeDeny('validation', false, 'verify must be a non-empty string command', idExtra)
   }
+  const retriesErr = verifyRetriesError(i.verify_retries)
+  if (retriesErr) return makeDeny('validation', false, retriesErr, idExtra)
+  if (i.report_path !== undefined && (typeof i.report_path !== 'string' || i.report_path === '')) {
+    return makeDeny('validation', false, 'report_path must be a non-empty string', idExtra)
+  }
 
   // Before anything reads a file (the endpoints file, the history).
   if (input.mutualist_id !== undefined && !ID_PATTERN.test(input.mutualist_id)) {
@@ -380,6 +390,7 @@ export async function runAgent(
       out = makeDeny('validation', false, unknownEndpointText(input.endpoint, listed.endpoints))
     } else {
       out = await turn(input, id, validInputId !== undefined, listed.endpoints, keys, settings, deps, state, listed.snapshotIgnore)
+      if (state.report && 'result' in out) out = { result: await finishReport(out.result, state.report, deps, keys) }
     }
     return 'deny' in out ? { deny: redact(out.deny, keys) } : { result: redact(out.result, keys) }
   } catch (err) {
@@ -627,7 +638,7 @@ async function turn(
     writeRoot = history.write_root ?? history.cwd
     history.write_root = writeRoot
 
-    if (input.continue === true && history.last_status === 'done' && !history.pending_tool_call_id) {
+    if (input.continue === true && (history.last_status === 'done' || history.last_status === 'verify_failed') && !history.pending_tool_call_id) {
       return makeDeny(
         'validation',
         false,
@@ -685,7 +696,7 @@ async function turn(
     const effectiveCwd = input.cwd !== undefined ? resolvePath(deps.sessionCwd, input.cwd) : deps.sessionCwd
     writeRoot = input.write_root !== undefined ? resolvePath(effectiveCwd, input.write_root) : effectiveCwd
     const sysMsg = redactMessage({ role: 'system', content: systemPrompt(deps, effectiveMode, effectiveCwd, writeRoot, undefined, allowQuestions) }, keys)
-    const userMsg = redactMessage({ role: 'user', content: promptText }, keys)
+    const userMsg = redactMessage({ role: 'user', content: withVerifyStart(promptText, input.verify) }, keys)
     history = {
       endpoint: '',
       model: input.model ?? '',
@@ -707,6 +718,13 @@ async function turn(
   // G7 (R6-LIVE-3): Refuse verify in read_only mode before any filesystem probe or model request.
   if (input.verify !== undefined && effectiveMode === 'read_only') {
     return makeDeny('validation', false, 'verify is not allowed in read_only mode (requires mode: "write")', idExtra)
+  }
+  // report_path: inside write_root by the Edit/Write containment check, before any model request (both modes).
+  if (input.report_path !== undefined) {
+    const reportAbs = resolvePath(history.cwd, input.report_path)
+    const checked = await checkWritableTarget(reportAbs, history.cwd, deps, 'write', { writeRoot })
+    if ('error' in checked) return makeDeny('validation', false, 'report_path: ' + checked.error, idExtra)
+    state.report = { path: reportAbs, before: new Map(), cwd: history.cwd, writeRoot, realRoot: await deps.realPath?.(writeRoot) }
   }
 
   // P3 + R5-13: Validate cwd exists and is a directory before first LLM / CLI runner request
@@ -942,7 +960,10 @@ async function turn(
     if (compacted) out.compacted = true
     if (compactionError !== undefined) out.compaction_error = compactionError
     if (hasCompactionMeta) out.compaction = { ...compactionInfo }
-    if (verifyResult) out.verify = verifyResult
+    if (verifyResult) {
+      out.verify = verifyResult
+      out.verify_attempts = verifyAttempts
+    }
     return out
   }
 
@@ -958,7 +979,7 @@ async function turn(
   }
 
   const save = async (
-    finalStatus?: 'done' | 'needs_input' | 'incomplete',
+    finalStatus?: 'done' | 'needs_input' | 'incomplete' | 'verify_failed',
     incompleteReason?: History['last_incomplete_reason'],
   ) => {
     if (finalStatus !== undefined) {
@@ -1297,10 +1318,15 @@ async function turn(
     historyDirty: false,
     get hostTools() { return resolvedHostTools },
     get snapshotIgnore() { return snapshotIgnoreFor(endpoint) },
+    ...(state.report ? { captureBefore: (p: string) => captureBefore(state.report!, p, deps) } : {}),
   }
 
+  const verifyRetries = input.verify_retries ?? DEFAULT_VERIFY_RETRIES
+  let verifyAttempts = 0
+  let verifyAtEnd: VerifyResult | undefined // a failed run whose repair round the max_steps budget cut off
   const executeVerify = async (): Promise<VerifyResult | undefined> => {
     if (input.verify === undefined) return undefined
+    verifyAttempts++
     const v = await runVerifyCommand(input.verify, history.cwd, effectiveMode, id, deps, keys, toolCtx)
     transcriptMessages.push(formatVerifyTranscriptMessage(v, keys))
     return v
@@ -1347,9 +1373,10 @@ async function turn(
     steps += cli.steps
     addUsage(cli.usage)
     const verifyRes = await executeVerify()
-    await save('done')
+    const cliStatus = verifyStatus(verifyRes)
+    await save(cliStatus)
     return done({
-      status: 'done',
+      status: cliStatus,
       mutualist_id: id,
       endpoint: history.endpoint,
       result: cli.text,
@@ -1480,9 +1507,10 @@ async function turn(
             steps += cli.steps
             addUsage(cli.usage)
             const verifyRes = await executeVerify()
-            await save('done')
+            const cliStatus = verifyStatus(verifyRes)
+            await save(cliStatus)
             return done({
-              status: 'done',
+              status: cliStatus,
               mutualist_id: id,
               endpoint: history.endpoint,
               result: cli.text,
@@ -1917,9 +1945,19 @@ async function turn(
         if (!splitWarned && !state.warnings.includes(strayClose)) state.warnings.push(strayClose)
       }
       const verifyRes = await executeVerify()
-      await save('done')
+      if (verifyRes && shouldRepair(verifyRes, verifyAttempts, verifyRetries)) {
+        // A repair round: the model sees the failure as a user message; the step loop goes on with the same budget.
+        const repairMsg = redactMessage({ role: 'user', content: repairMessage(verifyRes) }, keys)
+        history.messages.push(repairMsg)
+        transcriptMessages.push(repairMsg)
+        if (n + 1 >= maxSteps) verifyAtEnd = verifyRes
+        await save()
+        continue
+      }
+      const finalStatus = verifyStatus(verifyRes)
+      await save(finalStatus)
       return done({
-        status: 'done',
+        status: finalStatus,
         mutualist_id: id,
         endpoint: history.endpoint,
         result: safeMsg.content ?? '',
@@ -2037,13 +2075,14 @@ async function turn(
       await saveHistoryOnly()
     }
   }
+  const endVerify = verifyAtEnd ?? await executeVerify() // once, no repair round; the status stays incomplete
   await save('incomplete', 'max_steps')
   return done({
     status: 'incomplete',
     mutualist_id: id,
     endpoint: history.endpoint,
     result: 'stopped after ' + maxSteps + ' model requests without a final reply; call again with this mutualist_id to continue',
-    ...meta('builtin', history.model, history.endpoint, endpoint),
+    ...meta('builtin', history.model, history.endpoint, endpoint, undefined, endVerify),
   })
 }
 
