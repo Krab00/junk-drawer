@@ -3,7 +3,7 @@
 // Edit or Write in this call. Written by the plugin itself after the result is built; redacted like the result.
 import type { Deps, FileChange, VerifyResult } from './contract'
 import { redact } from './endpoints'
-import { checkWritableTarget } from './tools'
+import { isWithinRoot } from './tools'
 import { outputTail } from './verify-loop'
 
 // The diff section is cut at this many UTF-8 bytes (200 KiB).
@@ -16,6 +16,7 @@ export interface ReportState {
   path: string // absolute
   cwd: string
   writeRoot: string // the report and every diffed file must still resolve inside it when the report is written
+  realRoot?: string // write_root with every link resolved, taken once at the check before the call (a later swap of write_root itself must not move it)
   before: Map<string, string | null> // absolute path -> content before the first Edit/Write of this call (null: missing)
 }
 
@@ -187,10 +188,14 @@ export function buildReport(
   return lines.join('\n') + '\n'
 }
 
-// The containment check of the Edit/Write tools, run again at the end of the call: a Bash command can have swapped a file
-// or a folder for a link that leaves write_root since the check before the call.
+// The containment check of the Edit/Write tools (lexical, then the real path), run again at the end of the call against the
+// real write_root kept from the check before the call: a Bash command can have swapped a file, a folder or write_root itself
+// for a link since then. Like those tools it is a check followed by an open: a swap between the two is not closed.
 async function insideWriteRoot(abs: string, report: ReportState, deps: Deps): Promise<boolean> {
-  return !('error' in await checkWritableTarget(abs, report.cwd, deps, 'write', { writeRoot: report.writeRoot }))
+  if (!isWithinRoot(abs, report.writeRoot)) return false
+  if (!deps.realPath) return true
+  const real = await deps.realPath(abs)
+  return real !== undefined && report.realRoot !== undefined && isWithinRoot(real, report.realRoot)
 }
 
 // After the call: write the report for done / verify_failed / incomplete (never needs_input) and add report_path and
