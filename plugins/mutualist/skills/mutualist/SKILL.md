@@ -53,9 +53,12 @@ Permission & containment gates:
   endpoints can set `send_chat_template_kwargs: false` / `reasoning_off_mode`), `max_output_tokens`, `max_steps` (`1..100`,
   default `50`), `timeout_s` (`1..600` whole-call soft deadline), `continue` (`true` to resume an `incomplete`
   conversation without a user turn; rejected on `done` and `verify_failed`), `verify` (shell check run in a fresh non-interactive `bash` (no caller aliases/functions) after the final answer with
-  head+tail `__MUTUALIST_RC__` capture in `write` mode; `read_only` denies early with `validation`; the model is told the exact command and the work is complete only at exit code `0`),
-  `verify_retries` (`0..5`, default `2`: repair rounds after a failing `verify`, with the exit code and the last 80 lines of output sent to the model; none left: `status: "verify_failed"`), and `report_path`
-  (a Markdown report file the plugin writes itself on `done`, `verify_failed` or `incomplete`: status, endpoint, model, steps, result, `files_changed`, `verify`, and a unified diff per file changed by `Edit`/`Write`; resolved against `cwd`, must be inside `write_root`; works in `read_only` too; replaces an existing file; `report_written` in the result says whether it was written).
+  head+tail `__MUTUALIST_RC__` capture in `write` mode; `read_only` denies early with `validation`; not subject to `deny_commands`; the model is told the exact command and the work is complete only at exit code `0`),
+  `verify_retries` (`0..5`, default `2`: repair rounds after a failing `verify`, with the exit code and the last 80 lines of output sent to the model; none left: `status: "verify_failed"`), `report_path`
+  (a Markdown report file the plugin writes itself on `done`, `verify_failed` or `incomplete`: status, endpoint, model, steps, result, `files_changed`, `verify`, and a unified diff per file changed by `Edit`/`Write`; resolved against `cwd`, must be inside `write_root`; works in `read_only` too; replaces an existing file; `report_written` in the result says whether it was written),
+  and `hooks` (`"off"` default or `"repo"`: run the repo's `.claude/settings.json` / `settings.local.json` `PreToolUse` and `PostToolUse` command hooks around `Edit`, `Write` and `Bash`; `write` mode only, fixed when the conversation starts, needs `allow_shell` on Node).
+- **`deny_commands`** (plugin option, per-endpoint key, or `config.json` key): comma-separated regular expressions; a `Bash`/`shell` command that matches is refused before the permission gate and before any hook, for example `\bgit\s+(add|commit|push|checkout|reset|stash)\b,\bsed\s+-i`. A guard rail, not a security boundary: a pattern list does not stop a determined bypass such as `bash -c`.
+- **Repo hooks (`hooks: "repo"`)**: one permission request lists every hook command and covers the whole conversation; a denial turns hooks off for it. A hook can only refuse a call (exit code 2 or a `deny` decision); `allow`, `ask` and `updatedInput` are ignored. Not supported: other events, other hook types, the Claude Code transcript at `transcript_path`, hooks from user settings or plugins, the `opencode`/`pi` runners. Approval covers the command text, not the content of a script file a hook names: the model can edit that file afterwards and the next run uses it. A file changed after the model's own write gets the notice `[mutualist] File changed after the write: <path>. Read it again before the next edit.`
 - **Source selection, order, routing, and key files:**
   - Endpoints follow **try order**: the entry with `"default": true` first, then ascending integer `priority`, then entries without `priority` in file order (with the `/config` endpoint `default` first when no entry has `"default": true`, else last).
   - Pass `endpoint` to choose one named source (`only that endpoint, no failover`; on a continuation it must equal the pinned `endpoint`; `endpoint: "default"` picks the `/config` endpoint; omit `endpoint` for the `[default]` choice and failover).
@@ -105,7 +108,8 @@ The mutualist agent sees **zero context** from this session — include every ne
   "verify": { "command": "<cmd>", "exit_code": 0, "denied": "<true only when refused; then exit_code is null>", "error": "<optional>", "output": "<trimmed output>" },
   "verify_attempts": 1,
   "report_path": "<abs path, present with the report_path input>",
-  "report_written": true
+  "report_written": true,
+  "hooks_run": [{ "event": "PreToolUse", "matcher": "Bash", "type": "command", "command": "<cmd, redacted, <=120 chars>", "runs": 0, "blocked": 0, "failed": 0, "timed_out": 0, "skipped": "<reason, only when it never runs>" }]
 }
 ```
 

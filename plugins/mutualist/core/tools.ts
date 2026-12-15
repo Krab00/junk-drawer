@@ -12,6 +12,8 @@ import {
   SHELL_MAX_TIMEOUT_S,
 } from './contract'
 import type { AgentMode, Deps, FileChange, FsDirEntry, FsStat, ToolCall, ToolSchema } from './contract'
+import { guardToolRun } from './hooks'
+import type { ToolGuard } from './hooks'
 
 function schema(name: string, description: string, properties: Record<string, unknown>, required: string[]): ToolSchema {
   return { type: 'function', function: { name, description, parameters: { type: 'object', properties, required } } }
@@ -162,6 +164,8 @@ export interface ToolRunContext {
   snapshotRealRoot?: string // write_root with every link resolved (from the last walk)
   deletedLinkPaths?: Set<string> // links reported deleted in this call (a re-created entry there gets no unread mark)
   captureBefore?: (path: string) => Promise<() => void> // report_path: reads the content after the write_root check; the returned commit keeps it once the write succeeded
+  denyCommands?: readonly string[] // deny_commands of the serving endpoint: patterns refused for Bash and shell (core/deny.ts)
+  guard?: ToolGuard // repo hooks and the file-changed notice (core/hooks.ts)
 }
 
 export interface ToolRunDetailedResult {
@@ -2722,7 +2726,7 @@ export async function runToolDetailed(
   ctx?: ToolRunContext,
 ): Promise<ToolRunDetailedResult> {
   try {
-    return await runDetailed(call, cwd, deps, mode, ctx)
+    return await guardToolRun(call, cwd, mode, ctx, () => runDetailed(call, cwd, deps, mode, ctx))
   } catch (e) {
     return { text: 'Error: ' + message(e), executed: false, ok: false }
   }

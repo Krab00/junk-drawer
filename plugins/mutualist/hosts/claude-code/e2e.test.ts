@@ -64,7 +64,7 @@ test('AC5: tool_calls run, one role:tool message per call id, then a final reply
   expect(o.requests).toBe(2)
   expect(ID_PATTERN.test(o.mutualist_id as string)).toBe(true)
   expect(o.endpoint_info).toEqual({ name: 'default', base_url_host: 'api.example.invalid', model: MODEL })
-  expect(Object.keys(o).sort()).toEqual(['context_window', 'endpoint', 'endpoint_info', 'files_changed', 'files_changed_scope', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
+  expect(Object.keys(o).sort()).toEqual(['context_window', 'endpoint', 'endpoint_info', 'files_changed', 'files_changed_scope', 'hooks_run', 'mode', 'model', 'mutualist_id', 'requests', 'result', 'runner', 'status', 'steps', 'timing', 'usage'])
   expect(o.files_changed_scope).toBe('write_root')
 })
 
