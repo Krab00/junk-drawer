@@ -418,7 +418,7 @@ export async function loadStartInstructions(
     const bases = [join(root, '.claude/skills'), join(root, '.agents/skills'), ...(deps.homeDir ? [join(resolvePath('/', deps.homeDir), '.claude/skills')] : [])]
     const tried: string[] = []
     let found: Section | undefined
-    for (const b of bases) {
+    for (const [bi, b] of bases.entries()) {
       const p = join(join(b, name), 'SKILL.md')
       const why = await checkReadDeny(p, deps)
       if (why) {
@@ -429,11 +429,12 @@ export async function loadStartInstructions(
         tried.push(p)
         continue
       }
-      // A linked SKILL.md or skill folder must not lead outside its skills folder (fails closed when unresolvable).
+      // A linked SKILL.md, skill folder or skills folder must not lead outside the git root (the two repo folders) or
+      // outside ~/.claude/skills (the home folder); fails closed when a real path cannot be resolved.
       const real = await realOf(deps, p)
-      const baseReal = await realOf(deps, b)
-      if (real === undefined || baseReal === undefined || !isWithinRoot(real, baseReal)) {
-        tried.push(p + ' (resolves outside ' + b + ')')
+      const allowed = bi < 2 ? ctx.rootReal : await realOf(deps, b)
+      if (real === undefined || allowed === undefined || !isWithinRoot(real, allowed)) {
+        tried.push(p + ' (resolves outside ' + (bi < 2 ? 'the git root' : b) + ')')
         continue
       }
       tried.push(p)

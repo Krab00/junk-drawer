@@ -772,8 +772,8 @@ async function turn(
     if (input.instructions !== undefined) state.warnings.push('instructions is ignored on a continuation: the instructions of the first call stay in effect')
     if (input.skills !== undefined) state.warnings.push('skills is ignored on a continuation: the skills of the first call stay in effect')
   } else {
-    const pinned = input.endpoint !== undefined ? endpoints.find(e => e.name === input.endpoint) : undefined
-    if (!pinned || effectiveRunner(pinned) === 'builtin') {
+    const candidates = selectEndpoints(endpoints, input) // AC15 + AC35: no load (and no input error) when no candidate is a builtin runner
+    if (candidates.length === 0 || candidates.some(e => effectiveRunner(e) === 'builtin')) {
       const loaded = await loadStartInstructions(deps, { cwd: history.cwd, instructions: input.instructions, skills: input.skills })
       if ('deny' in loaded) return makeDeny('validation', false, redact(loaded.deny, keys))
       history.instructions = loaded.state
