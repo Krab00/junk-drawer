@@ -129,6 +129,20 @@ function fenced(text: string, lang = ''): string {
   return f + lang + '\n' + text + (text.endsWith('\n') ? '' : '\n') + f
 }
 
+// instructions_loaded is { entries, total_tokens }: one line per entry (path or source, kind, tokens, skipped), then the total.
+function summarizeInstructions(value: unknown): string {
+  const v = value as { entries?: unknown; total_tokens?: unknown } | null
+  if (v === null || typeof v !== 'object' || !Array.isArray(v.entries)) return summarize(value)
+  if (v.entries.length === 0) return '(none)'
+  const lines = v.entries.map((e: { path?: unknown; source?: unknown; kind?: unknown; tokens?: unknown; skipped?: unknown }) => {
+    const name = typeof e.path === 'string' ? e.path : typeof e.source === 'string' ? e.source : ''
+    const skipped = typeof e.skipped === 'string' ? ', skipped: ' + e.skipped : ''
+    return `- ${name} (${String(e.kind)}, ${String(e.tokens)} tokens${skipped})`
+  })
+  lines.push('', 'Total tokens: ' + String(v.total_tokens))
+  return lines.join('\n')
+}
+
 function summarize(value: unknown): string {
   if (Array.isArray(value)) {
     if (value.length === 0) return '(none)'
@@ -168,7 +182,7 @@ export function buildReport(
     if (v.error) lines.push('- error: ' + v.error)
     lines.push('', 'Output tail:', '', fenced(outputTail(v.output)), '')
   }
-  if (r.instructions_loaded !== undefined) lines.push('## Instructions loaded', '', summarize(r.instructions_loaded), '')
+  if (r.instructions_loaded !== undefined) lines.push('## Instructions loaded', '', summarizeInstructions(r.instructions_loaded), '')
   if (r.hooks_run !== undefined) lines.push('## Hooks run', '', summarize(r.hooks_run), '')
 
   lines.push('## Diffs', '')

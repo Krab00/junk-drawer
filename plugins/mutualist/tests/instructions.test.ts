@@ -982,6 +982,12 @@ test('AC30 (claim 1): a skill that resolves outside the git root (linked file, l
   const outRes = await loadStartInstructions(h.deps, { cwd: '/work', skills: ['out'] })
   expect('deny' in outRes && outRes.deny).toContain('resolves outside /home/u/.claude/skills') // the file system follows the link: only the real-path bound refuses it
   expect(h.reads).toEqual([])
+  // a link that stays inside the home folder but leaves ~/.claude/skills is refused too: the bound is ~/.claude/skills, not the home folder
+  const n = world({ ...GIT, '/home/u/.claude/skills/in/SKILL.md': 'IN', '/home/u/notskills/x/SKILL.md': 'STOLEN' }, { '/home/u/.claude/skills/x': '/home/u/notskills/x' })
+  n.deps.homeDir = '/home/u'
+  const notRes = await loadStartInstructions(n.deps, { cwd: '/work', skills: ['x'] })
+  expect('deny' in notRes && notRes.deny).toContain('resolves outside /home/u/.claude/skills')
+  expect(n.reads).toEqual([])
   const ok = await loadStartInstructions(h.deps, { cwd: '/work', skills: ['in'] })
   expect('state' in ok && ok.message).toBe('[skill: in (~/.claude/skills/in/SKILL.md)]\nIN')
   // fails closed without realPath

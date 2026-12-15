@@ -117,6 +117,8 @@ test('AC12 + AC23: the tool description, the README and SKILL.md describe verify
   // the README table row and the report content sentence
   assert.ok(/\| `verify_retries` \| no \|/.test(readme))
   assert.ok(/\| `report_path` \| no \|/.test(readme))
+  assert.ok(readme.includes("runs the command after the model's final answer, and again after each repair round, in a fresh non-interactive `bash`"))
+  assert.ok(!readme.includes('runs the command once'))
   assert.ok(readme.includes('no diff (changed by Bash)'))
   assert.ok(readme.includes('The diff section is cut at 200 KB and the report says so.'))
   assert.ok(skill.includes('a unified diff per file changed by `Edit`/`Write`'))

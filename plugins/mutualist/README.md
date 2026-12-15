@@ -454,7 +454,7 @@ Result (JSON text):
   runs; `compaction` reports `{ step1_pruned_bytes?, step2_handoff?, error? }`, at most one `# Handoff` summary request runs per step (also when an HTTP `400` overflow follows a compaction in the same step), and if
   the retained prompt stays at/above threshold after Step 2, further Step 2 summary loops in that turn are suppressed with a warning/`compaction_error`.
 - `verify`: `{ command, exit_code: number | null, denied?: true, error?: string, output }` (`denied` only when the command was refused, then
-  `exit_code` is `null`) — runs the command once in a fresh non-interactive `bash` (whatever the host shell is; aliases and shell functions
+  `exit_code` is `null`) — runs the command after the model's final answer, and again after each repair round, in a fresh non-interactive `bash` (whatever the host shell is; aliases and shell functions
   of the caller's shell are not available) with stdin from `/dev/null`, capturing output in a temp file (`mktemp`, then `/tmp`; when no temp
   file can be created the output goes through a bounded head+tail filter instead, and verify then waits until every background process the
   command started has closed its output, for example `server &`); `exit_code` is always the command's own exit code. It preserves BOTH the first 60 lines and last 60 lines when long

@@ -157,14 +157,14 @@ test('AC16: the sections for instructions_loaded and hooks_run are left out when
   const without = buildReport(base, [], [])
   expect(without).not.toContain('## Instructions loaded')
   expect(without).not.toContain('## Hooks run')
-  const empty = buildReport({ ...base, instructions_loaded: [], hooks_run: [] }, [], [])
+  const empty = buildReport({ ...base, instructions_loaded: { entries: [], total_tokens: 0 }, hooks_run: [] }, [], [])
   expect(empty).toContain('## Instructions loaded\n\n(none)\n')
   expect(empty).toContain('## Hooks run\n\n(none)\n')
   // each field alone
   const onlyHooks = buildReport({ ...base, hooks_run: [] }, [], [])
   expect(onlyHooks).toContain('## Hooks run')
   expect(onlyHooks).not.toContain('## Instructions loaded')
-  const onlyInstr = buildReport({ ...base, instructions_loaded: [] }, [], [])
+  const onlyInstr = buildReport({ ...base, instructions_loaded: { entries: [], total_tokens: 0 } }, [], [])
   expect(onlyInstr).toContain('## Instructions loaded')
   expect(onlyInstr).not.toContain('## Hooks run')
 })
@@ -174,23 +174,52 @@ test('AC16: instructions_loaded and hooks_run are summarized when the result has
   const state: ReportState = { path: REPORT, before: new Map(), cwd: '/work', writeRoot: '/work', realRoot: '/work' }
   const result = JSON.stringify({
     status: 'done', endpoint: 'default', model: 'm', steps: 2, result: 'text', files_changed: [],
-    instructions_loaded: ['/work/AGENTS.md', '/work/.mutualist/rules/a.md'],
+    instructions_loaded: {
+      entries: [
+        { path: 'AGENTS.md', kind: 'instructions', tokens: 12, when: 'start' },
+        { path: '.claude/rules/big.md', kind: 'rule', tokens: 0, when: 'start', skipped: 'over the token cap' },
+        { kind: 'standing_prompt', source: 'plugin option', tokens: 5 },
+      ],
+      total_tokens: 17,
+    },
     hooks_run: [{ event: 'PostToolUse', command: 'lint' }],
   })
   const out = JSON.parse(await finishReport(result, state, f.deps, []))
   expect(out.report_written).toBe(true)
   const md = f.files.get(REPORT)!
-  expect(md).toContain('## Instructions loaded\n\n- /work/AGENTS.md\n- /work/.mutualist/rules/a.md')
+  expect(md).toContain('## Instructions loaded\n\n- AGENTS.md (instructions, 12 tokens)\n- .claude/rules/big.md (rule, 0 tokens, skipped: over the token cap)\n- plugin option (standing_prompt, 5 tokens)\n\nTotal tokens: 17\n')
+  expect(md).not.toContain('"entries"')
   expect(md).toContain('## Hooks run\n\n- {"event":"PostToolUse","command":"lint"}')
   // an empty list is still shown (the field is present), a string value is shown as is
   const g = mk()
-  await finishReport(JSON.stringify({ status: 'done', result: '', instructions_loaded: [], hooks_run: 'none' }), state, g.deps, [])
+  await finishReport(JSON.stringify({ status: 'done', result: '', instructions_loaded: { entries: [], total_tokens: 0 }, hooks_run: 'none' }), state, g.deps, [])
   expect(g.files.get(REPORT)).toContain('## Instructions loaded\n\n(none)')
   expect(g.files.get(REPORT)).toContain('## Hooks run\n\nnone')
   // a result that is not JSON is returned as it is and nothing is written
   const h = mk()
   expect(await finishReport('not json', state, h.deps, [])).toBe('not json')
   expect(h.files.has(REPORT)).toBe(false)
+})
+
+test('AC16 (integration): one call with report_path, instructions and hooks prints both sections from the real result fields', async () => {
+  const f = mkTree()
+  f.files.set('/work/.git/HEAD', 'ref: refs/heads/main')
+  f.files.set('/work/AGENTS.md', 'Use tabs.')
+  f.files.set('/work/.claude/settings.json', JSON.stringify({ hooks: { PostToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: 'fmt-all' }] }] } }))
+  f.deps.askHooksPermission = async () => ({ allowed: true })
+  f.deps.execHook = async () => ({ exitCode: 0, stdout: '', stderr: '' })
+  f.replies.push(toolReply([['write_file', { path: 'new.txt', content: 'hello\n' }]]), reply({ content: 'all done' }))
+  const r = parse(await runAgent({ prompt: 'p', hooks: 'repo', report_path: REPORT }, CFG, f.deps))
+  expect(r.status).toBe('done')
+  expect(r.report_written).toBe(true)
+  // the fields the loop really produces: an object for instructions, a list for the hooks
+  expect(r.instructions_loaded).toEqual({ entries: [{ path: 'AGENTS.md', kind: 'instructions', tokens: 3, when: 'start' }], total_tokens: 3 })
+  expect(r.hooks_run).toHaveLength(1)
+  const md = f.files.get(REPORT)!
+  expect(md).toContain('## Instructions loaded\n\n- AGENTS.md (instructions, 3 tokens)\n\nTotal tokens: 3\n')
+  expect(md).toContain('## Hooks run\n\n- {"event":"PostToolUse","matcher":"*","type":"command","command":"fmt-all","runs":1,"blocked":0,"failed":0,"timed_out":0}\n')
+  expect(md).not.toContain('"entries"')
+  expect(md).toContain('- /work/new.txt (created)')
 })
 
 test('AC17: a diff per file changed by edit_file or write_file, from the content before the first touch to the end', async () => {
