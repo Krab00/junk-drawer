@@ -724,7 +724,7 @@ async function turn(
     const reportAbs = resolvePath(history.cwd, input.report_path)
     const checked = await checkWritableTarget(reportAbs, history.cwd, deps, 'write', { writeRoot })
     if ('error' in checked) return makeDeny('validation', false, 'report_path: ' + checked.error, idExtra)
-    state.report = { path: reportAbs, before: new Map() }
+    state.report = { path: reportAbs, before: new Map(), cwd: history.cwd, writeRoot }
   }
 
   // P3 + R5-13: Validate cwd exists and is a directory before first LLM / CLI runner request

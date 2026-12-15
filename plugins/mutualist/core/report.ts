@@ -3,15 +3,19 @@
 // Edit or Write in this call. Written by the plugin itself after the result is built; redacted like the result.
 import type { Deps, FileChange, VerifyResult } from './contract'
 import { redact } from './endpoints'
+import { checkWritableTarget } from './tools'
 import { outputTail } from './verify-loop'
 
 // The diff section is cut at this many UTF-8 bytes (200 KiB).
 export const REPORT_DIFF_CAP_BYTES = 200 * 1024
 export const BASH_CHANGE_NOTE = 'no diff (changed by Bash)'
+const OUTSIDE_NOTE = 'no diff (the path leaves write_root now, not read)'
 const DIFF_CONTEXT_LINES = 3
 
 export interface ReportState {
   path: string // absolute
+  cwd: string
+  writeRoot: string // the report and every diffed file must still resolve inside it when the report is written
   before: Map<string, string | null> // absolute path -> content before the first Edit/Write of this call (null: missing)
 }
 
@@ -136,7 +140,7 @@ function summarize(value: unknown): string {
 export function buildReport(
   r: Record<string, unknown>,
   diffs: { path: string; diff: string }[],
-  bashOnly: string[],
+  undiffed: { path: string; note: string }[],
 ): string {
   const lines: string[] = ['# mutualist report', '']
   const info = r.endpoint_info as { model?: string } | undefined
@@ -167,7 +171,7 @@ export function buildReport(
   if (r.hooks_run !== undefined) lines.push('## Hooks run', '', summarize(r.hooks_run), '')
 
   lines.push('## Diffs', '')
-  if (diffs.length === 0 && bashOnly.length === 0) lines.push('(none)')
+  if (diffs.length === 0 && undiffed.length === 0) lines.push('(none)')
   let diffText = diffs.map(d => d.diff).join('')
   const total = utf8.encode(diffText).length
   let cut = false
@@ -179,8 +183,14 @@ export function buildReport(
   if (cut) {
     lines.push('', `[diff section cut at ${REPORT_DIFF_CAP_BYTES} bytes (200 KB) of ${total} bytes]`)
   }
-  for (const p of bashOnly) lines.push('- ' + p + ': ' + BASH_CHANGE_NOTE)
+  for (const u of undiffed) lines.push('- ' + u.path + ': ' + u.note)
   return lines.join('\n') + '\n'
+}
+
+// The containment check of the Edit/Write tools, run again at the end of the call: a Bash command can have swapped a file
+// or a folder for a link that leaves write_root since the check before the call.
+async function insideWriteRoot(abs: string, report: ReportState, deps: Deps): Promise<boolean> {
+  return !('error' in await checkWritableTarget(abs, report.cwd, deps, 'write', { writeRoot: report.writeRoot }))
 }
 
 // After the call: write the report for done / verify_failed / incomplete (never needs_input) and add report_path and
@@ -194,10 +204,14 @@ export async function finishReport(resultJson: string, report: ReportState, deps
     return JSON.stringify(r)
   }
   const diffs: { path: string; diff: string }[] = []
-  const bashOnly: string[] = []
+  const undiffed: { path: string; note: string }[] = []
   for (const f of (Array.isArray(r.files_changed) ? r.files_changed : []) as FileChange[]) {
     if (!report.before.has(f.path)) {
-      bashOnly.push(f.path)
+      undiffed.push({ path: f.path, note: BASH_CHANGE_NOTE })
+      continue
+    }
+    if (!await insideWriteRoot(f.path, report, deps)) {
+      undiffed.push({ path: f.path, note: OUTSIDE_NOTE })
       continue
     }
     let after: string | null
@@ -205,8 +219,9 @@ export async function finishReport(resultJson: string, report: ReportState, deps
     const d = unifiedDiff(f.path, report.before.get(f.path) ?? null, after)
     if (d !== '') diffs.push({ path: f.path, diff: d })
   }
-  const text = redact(buildReport(r, diffs, bashOnly), keys)
+  const text = redact(buildReport(r, diffs, undiffed), keys)
   try {
+    if (!await insideWriteRoot(report.path, report, deps)) throw new Error('the path now leaves write_root (a link was added since the check before the call)')
     await deps.writeFile(report.path, text)
     r.report_written = true
   } catch (err) {

@@ -156,7 +156,7 @@ test('AC16: the report holds status, endpoint, model, steps, result, files_chang
 
 test('AC16: instructions_loaded and hooks_run are summarized when the result has them, read from the result object only', async () => {
   const f = mk()
-  const state: ReportState = { path: REPORT, before: new Map() }
+  const state: ReportState = { path: REPORT, before: new Map(), cwd: '/work', writeRoot: '/work' }
   const result = JSON.stringify({
     status: 'done', endpoint: 'default', model: 'm', steps: 2, result: 'text', files_changed: [],
     instructions_loaded: ['/work/AGENTS.md', '/work/.mutualist/rules/a.md'],
@@ -452,7 +452,7 @@ test('security: an existing file that was not read is refused and not read by th
 test('captureBefore: the content is kept only when the returned commit runs, and only the first touch counts', async () => {
   const f = mk()
   f.files.set('/work/x.txt', 'v1')
-  const st: ReportState = { path: REPORT, before: new Map() }
+  const st: ReportState = { path: REPORT, before: new Map(), cwd: '/work', writeRoot: '/work' }
   const reads: string[] = []
   const rf = f.deps.readFile
   f.deps.readFile = async p => { reads.push(p); return rf(p) }
@@ -549,4 +549,66 @@ test('a failed edit_file is not a touch either: the diff starts from the content
   const md = f.files.get(REPORT)!
   expect(md).toContain('-shell TARGET\n+shell final\n')
   expect(md).not.toContain('orig')
+})
+
+// Security at the end of the call: Bash can swap a file or a folder for a link between the checks and the report.
+function followLinks(f: ReturnType<typeof mkTree>, log: { reads: string[]; writes: string[] }) {
+  const rf = f.deps.readFile
+  const wf = f.deps.writeFile
+  f.deps.readFile = async p => { log.reads.push(p); return rf((await f.deps.realPath!(p)) ?? p) }
+  f.deps.writeFile = async (p, t, o) => { log.writes.push(p); return wf((await f.deps.realPath!(p)) ?? p, t, o) }
+}
+
+test('security: an edited file that became a link out of write_root before the report is not read and gets no diff', async () => {
+  const links = new Map<string, string>()
+  const f = mkTree({ links })
+  f.files.set('/work/a.txt', 'mine\n')
+  f.files.set('/outside/secret.txt', 'TOPSECRET\n')
+  const log = { reads: [] as string[], writes: [] as string[] }
+  followLinks(f, log)
+  f.deps.exec = async () => {
+    log.reads.push('--shell ran--')
+    f.files.delete('/work/a.txt')
+    links.set('/work/a.txt', '/outside/secret.txt')
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+  f.replies.push(
+    toolReply([['read_file', { path: 'a.txt' }]]),
+    toolReply([['edit_file', { path: 'a.txt', old_string: 'mine', new_string: 'edited' }]]),
+    toolReply([['shell', { command: 'ln -sf /outside/secret.txt a.txt' }]]),
+    reply({ content: 'ok' }),
+  )
+  const r = parse(await runAgent({ prompt: 'p', report_path: REPORT }, CFG, f.deps))
+  expect(r.report_written).toBe(true)
+  const md = f.files.get(REPORT)!
+  expect(md).not.toContain('TOPSECRET')
+  expect(md).toContain('- /work/a.txt: no diff (the path leaves write_root now, not read)')
+  const afterShell = log.reads.slice(log.reads.indexOf('--shell ran--') + 1)
+  expect(afterShell).not.toContain('/work/a.txt')
+  expect(afterShell).not.toContain('/outside/secret.txt')
+})
+
+test('security: a report file or folder that became a link out of write_root is not written through: report_written false, warning, status kept', async () => {
+  for (const swap of ['file', 'folder'] as const) {
+    const links = new Map<string, string>()
+    const f = mkTree({ links })
+    f.files.set('/outside/bashrc', 'ORIGINAL RC\n')
+    f.files.set('/work/keep.txt', 'x')
+    const log = { reads: [] as string[], writes: [] as string[] }
+    followLinks(f, log)
+    const target = swap === 'file' ? '/work/report.md' : '/work/rep'
+    f.deps.exec = async () => {
+      links.set(target, '/outside' + (swap === 'file' ? '/bashrc' : ''))
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+    f.replies.push(toolReply([['shell', { command: 'ln -s' }]]), reply({ content: 'ok' }))
+    const reportPath = swap === 'file' ? 'report.md' : 'rep/report.md'
+    const r = parse(await runAgent({ prompt: 'p', report_path: reportPath }, CFG, f.deps))
+    expect(r.status, swap).toBe('done')
+    expect(r.report_written, swap).toBe(false)
+    expect(r.warnings.some((w: string) => w.startsWith('report not written to') && w.includes('leaves write_root')), swap).toBe(true)
+    expect(log.writes.filter(p => p.endsWith('report.md')), swap).toEqual([])
+    expect(f.files.get('/outside/bashrc'), swap).toBe('ORIGINAL RC\n')
+    expect([...f.files.keys()].some(p => p.startsWith('/outside/') && p.endsWith('report.md')), swap).toBe(false)
+  }
 })
