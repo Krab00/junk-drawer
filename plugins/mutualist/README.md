@@ -240,7 +240,7 @@ Input:
 |-------|----------|---------|
 | `prompt` | yes | The task, or the answer to a `needs_input` question (`""` allowed when `continue: true` on an `incomplete` conversation) |
 | `mutualist_id` | no | Continue this conversation |
-| `continue` | no | Boolean; continue an `incomplete` conversation cleanly without pushing a spurious user turn (rejected with `validation` if the conversation's last status is `done`) |
+| `continue` | no | Boolean; continue an `incomplete` conversation cleanly without pushing a spurious user turn (rejected with `validation` if the conversation's last status is `done` or `verify_failed`) |
 | `endpoint` | no | Name of one configured endpoint: only that endpoint, no failover; on a continuation it must equal the endpoint of `mutualist_id` (default: all endpoints in try order, or the ones model routing selects) |
 | `model` | no | Model id for this call (default: endpoint's `model`); without `endpoint`, a new conversation goes only to the endpoints that list it, when any does (model routing) |
 | `cwd` | no | Working directory for relative paths and commands (default: session directory; validated before first request) |
@@ -251,7 +251,9 @@ Input:
 | `max_output_tokens` | no | Positive integer `max_tokens` per model response |
 | `max_steps` | no | Integer `1..100` (default `50`) model requests per call |
 | `timeout_s` | no | Number `1..600`; whole-call soft deadline checked before each model request (`incomplete` if exceeded) |
-| `verify` | no | Shell command run once by the plugin after `done`, in a fresh non-interactive `bash` (P0.3 permission-gated, 60-line head+tail `__MUTUALIST_RC__` wrapper; aliases and shell functions of the caller's shell are not available; `write` mode only — refused with `validation` in `read_only`) |
+| `verify` | no | Shell command the plugin runs after the model's final answer, in a fresh non-interactive `bash` (P0.3 permission-gated, 60-line head+tail `__MUTUALIST_RC__` wrapper; aliases and shell functions of the caller's shell are not available; `write` mode only — refused with `validation` in `read_only`). The model is told the exact command at the start of the conversation: the work is complete only when it exits with code `0`. A non-zero exit starts a repair round (see `verify_retries`); without `allow_shell` on the Node host it is refused as before |
+| `verify_retries` | no | Integer `0..5` (default `2`): repair rounds after a failing `verify`. The model gets a user message with the exit code and the last 80 lines of the output (the 8000-character cap applies) and the step loop goes on with the same `max_steps` budget. No retries left: `status: "verify_failed"`. Any other value is a `validation` error |
+| `report_path` | no | Path of a Markdown report the plugin writes itself when the call ends with `done`, `verify_failed` or `incomplete` (never on `needs_input`); resolved against `cwd`, must be inside `write_root` (the `Edit`/`Write` checks; otherwise `validation` before any model request); accepted in `write` and `read_only` mode; replaces an existing file and is not listed in `files_changed`. Content: see `report_path` under the result fields |
 
 **model routing:** When `model` is passed without `endpoint` on a new conversation, mutualist checks each endpoint's `model` and `models` list; if at least one endpoint lists that id, only those endpoints are tried (in try order), otherwise every endpoint is tried in try order as in 0.6.3. Model routing does not apply to continuations (`mutualist_id` stays pinned to its recorded endpoint).
 
@@ -344,11 +346,14 @@ Result (JSON text):
   "served_by": "node-1",
   "compacted": true,
   "compaction": { "step1_pruned_bytes": 12400, "step2_handoff": true },
-  "verify": { "command": "npm test", "exit_code": 0, "output": "ok" }
+  "verify": { "command": "npm test", "exit_code": 0, "output": "ok" },
+  "verify_attempts": 1,
+  "report_path": "/abs/path/report.md",
+  "report_written": true
 }
 ```
 
-- `status`: `"done"`, `"needs_input"` (returns `question` from `ask_caller`), or `"incomplete"` (`max_steps` / 50-request cap,
+- `status`: `"done"`, `"needs_input"` (returns `question` from `ask_caller`), `"verify_failed"` (`verify` still exits non-zero after the last repair round, or it was refused; `done` is never returned together with a non-zero `verify.exit_code`), or `"incomplete"` (`max_steps` / 50-request cap,
   `timeout_s`, `finish_reason: "length"` / `content_filter` / other non-`stop` reasons, empty/whitespace visible `stop`
   output after `<think>...</think>` stripping, or retry wait exceeding the remaining 3 s inline call budget). Continuing
   after `finish_reason: "length"` nudges the model to resume directly from the exact cutoff point without restarting.
@@ -448,6 +453,8 @@ Result (JSON text):
   command started has closed its output, for example `server &`); `exit_code` is always the command's own exit code. It preserves BOTH the first 60 lines and last 60 lines when long
   (never keeping only tail, suppressing internal wrapper text if aborted/truncated before `__MUTUALIST_RC__`), and appends `[verify]`
   to `.transcript.json`.
+- `verify_attempts`: the number of `verify` runs of this call (present when `verify` ran). When the final answer is followed by a failing run and retries remain, the model sees the failure and repairs it; `result.verify` holds the last run. When the step limit ends the run (`incomplete`), `verify` runs once more at the end (no repair round) and the status stays `incomplete`. A `verify` the permission path refuses gives `verify_failed` with `verify.denied: true` and no repair round. For the `opencode` and `pi` runners there is no repair round, but a non-zero `verify` gives `verify_failed`.
+- `report_path`, `report_written`: with the `report_path` input, `report_path` is the absolute path and `report_written` is `true` when the file was written, `false` when it was not (on `needs_input`, or when the write failed: `warnings` gives the reason and the status does not change). The report is Markdown with the status, the endpoint and model, the step count, the final result text, `files_changed`, the `verify` block (command, exit code, the output tail) when `verify` was set, a summary of `instructions_loaded` and `hooks_run` when the result has them, and a unified diff for each file that a built-in `Edit` or `Write` changed in this call (from the content before its first touch in this call to the content at the end; a file changed only through `Bash` is listed with `no diff (changed by Bash)`). The diff section is cut at 200 KB and the report says so. The report passes the same redaction as the result.
 - `mode` / `mode_changed`: active mode on every turn result (`mode_changed: "read_only->write"` when explicitly escalated).
 - Structured error denies (`{ deny }`): JSON containing `{ kind, retryable, endpoint?, mutualist_id?, http_status?, server_code?, files_changed?, files_changed_complete?, message }`
   where `kind` is one of `validation | config | unknown_id | busy | missing_tools | permission_denied | auth | rate_limit | model_unavailable | network | timeout | http | runner | context_too_large | aborted | internal`. Every validation, config, or other deny carrying a valid input `mutualist_id` includes `mutualist_id` in the payload.

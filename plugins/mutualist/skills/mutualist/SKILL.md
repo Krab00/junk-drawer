@@ -52,8 +52,10 @@ Permission & containment gates:
 - Optional controls: `allow_questions` (`boolean`; omit it for questions allowed with the `read_only` auto-answer guard, `true` to receive every question also in `read_only`, `false` to disable `ask_caller`; an explicit value is persisted across continuations), `reasoning` (`"off" | "low" | "medium" | "high"`, persisted across continuations; strict OpenAI
   endpoints can set `send_chat_template_kwargs: false` / `reasoning_off_mode`), `max_output_tokens`, `max_steps` (`1..100`,
   default `50`), `timeout_s` (`1..600` whole-call soft deadline), `continue` (`true` to resume an `incomplete`
-  conversation without a user turn; rejected on `done`), and `verify` (shell check run once in a fresh non-interactive `bash` (no caller aliases/functions) after `done` with
-  head+tail `__MUTUALIST_RC__` capture in `write` mode; `read_only` denies early with `validation`).
+  conversation without a user turn; rejected on `done` and `verify_failed`), `verify` (shell check run in a fresh non-interactive `bash` (no caller aliases/functions) after the final answer with
+  head+tail `__MUTUALIST_RC__` capture in `write` mode; `read_only` denies early with `validation`; the model is told the exact command and the work is complete only at exit code `0`),
+  `verify_retries` (`0..5`, default `2`: repair rounds after a failing `verify`, with the exit code and the last 80 lines of output sent to the model; none left: `status: "verify_failed"`), and `report_path`
+  (a Markdown report file the plugin writes itself on `done`, `verify_failed` or `incomplete`: status, endpoint, model, steps, result, `files_changed`, `verify`, and a unified diff per file changed by `Edit`/`Write`; resolved against `cwd`, must be inside `write_root`; works in `read_only` too; replaces an existing file; `report_written` in the result says whether it was written).
 - **Source selection, order, routing, and key files:**
   - Endpoints follow **try order**: the entry with `"default": true` first, then ascending integer `priority`, then entries without `priority` in file order (with the `/config` endpoint `default` first when no entry has `"default": true`, else last).
   - Pass `endpoint` to choose one named source (`only that endpoint, no failover`; on a continuation it must equal the pinned `endpoint`; `endpoint: "default"` picks the `/config` endpoint; omit `endpoint` for the `[default]` choice and failover).
@@ -76,7 +78,7 @@ The mutualist agent sees **zero context** from this session — include every ne
 
 ```json
 {
-  "status": "done | needs_input | incomplete",
+  "status": "done | needs_input | incomplete | verify_failed",
   "mutualist_id": "<id>",
   "endpoint": "<name>",
   "endpoint_info": { "name": "<name>", "base_url_host": "<host>", "model": "<model>", "served_by": "<node>" },
@@ -100,7 +102,10 @@ The mutualist agent sees **zero context** from this session — include every ne
   "compacted": true,
   "compaction": { "step1_pruned_bytes": 0, "step2_handoff": true },
   "compaction_error": "<optional>",
-  "verify": { "command": "<cmd>", "exit_code": 0, "denied": "<true only when refused; then exit_code is null>", "error": "<optional>", "output": "<trimmed output>" }
+  "verify": { "command": "<cmd>", "exit_code": 0, "denied": "<true only when refused; then exit_code is null>", "error": "<optional>", "output": "<trimmed output>" },
+  "verify_attempts": 1,
+  "report_path": "<abs path, present with the report_path input>",
+  "report_written": true
 }
 ```
 
@@ -113,6 +118,7 @@ The mutualist agent sees **zero context** from this session — include every ne
   Snapshot ignores default to `.git`, `node_modules`, `.remember` (preserving `__pycache__`) plus `snapshot_ignore`.
 - `steps` counts executed inner tool calls (excluding `ask_caller` and refused/blocked calls); `requests` counts model/runner requests.
   `timing.tokens_per_s` divides `completion_tokens` by `timing.generation_ms` only (excluding tool execution time).
+- `verify_failed`: `verify` still exits non-zero (or was refused) after the last repair round; `verify` holds the last run and `verify_attempts` the number of runs. The step loop repairs a failing check up to `verify_retries` times before this status. `done` is never returned with a non-zero `verify.exit_code`.
 - `needs_input`: `ask_caller` paused with `question`. Reply with `mutualist_id` and `prompt` containing the answer. In `read_only`, a needless
   first `ask_caller` may be auto-answered instead (`auto_answered_question` shows it, and one warning says so: `read_only: a question from the worker was auto-answered (see auto_answered_question); pass allow_questions: true to receive questions`; the worker is told not to ask again and to read the task literally, outputting exact text character for character when asked); to make sure the worker's questions reach you in `read_only`, pass `allow_questions: true` (stored for continuations). Otherwise the prompt can invite them; that check is lexical and best effort. A trigger word (`ask`, `ask_caller`, `pytaj`, `zapytaj`, `dopytaj`, `spytaj`, `pytać`, `zapytać`, `dopytać`, `spytać`, also without the final `ć`) invites unless a negator (`not`, `don't`, `don’t`, `dont`, `never`, `cannot`, `can't`, `can’t`, `cant`, `no`, `nie`) stands directly before it, with at most 2 filler words (`to`, `ever`, `just`, `even`, `please`, `use`, `call`, `the`, `need`, `have`, `się`, `mnie`, `musisz`, `trzeba`, `wolno`, `ci`), and only spaces or markup (backtick, `*`, `"`, `“`, `”`, `„`) between them; any other character breaks the negation (`Do not, under any circumstances, ask me` invites). Only fenced code blocks are left out (each one, an unclosed one runs to the end, is replaced by one space; quotes and inline code are read), and a prompt over 4000 characters after that replacement is checked only in its first and last 2000. An invitation also covers later `continue: true` calls.
 - Think-split retry (unverified answers): a result with a `warnings` entry that starts with `This answer comes from a retry with reasoning off, after reasoning text leaked into the first answer. The model can go off-task on this path: check that the answer matches the task.` (match it by "starts with", not by an exact comparison: with a lowered or omitted reasoning mapping one more sentence follows) is unverified: check that the answer is about your task (for an exact-text task, compare it with the text you asked for) before you use it, and send the task again when it is not. After a reasoning leak the retry runs with reasoning off and, when the discarded answer held no tool call, offers only the tools that change nothing (read, search, ask; in `read_only` mode that is the usual set), also for the rest of that call; in `write` mode the same warning then ends with ` No tool that changes files or runs commands was offered for the rest of this call: check files_changed, and continue with continue: true if the task still needs changes.` — the task may be unfinished; the transcript entry `[think_split_retry]` records the set in `retry_tools` (`all`, or `read_tools` in `write` mode). A call to another tool on this path is not executed: the result is `incomplete` with the warning `The retry returned a tool call that was not offered; it was not executed.`, has no answer and no retry-answer warning; a continuation (`continue: true` on the same `mutualist_id`) has the normal tools again.
