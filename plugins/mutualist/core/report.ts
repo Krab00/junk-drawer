@@ -30,35 +30,75 @@ function splitLines(text: string): string[] {
   return text.match(/[^\n]*\n|[^\n]+$/g) ?? []
 }
 
-// A unified diff of one file: the common head and tail are trimmed, the rest is one hunk with 3 lines of context.
-// '' when the two texts are equal.
-export function unifiedDiff(path: string, before: string | null, after: string | null): string {
-  if (before === after) return ''
-  const a = splitLines(before ?? '')
-  const b = splitLines(after ?? '')
+// Above this many cells (middle lines of the old text times those of the new one) the middle is shown as one replaced block.
+const LCS_MAX_CELLS = 4_000_000
+
+// Edit script of two line lists: ' ' kept, '-' removed, '+' added. The common head and tail are trimmed first; the middle
+// uses a longest common subsequence, so edits far apart do not drag the unchanged lines between them into the diff.
+function diffOps(a: string[], b: string[]): { t: ' ' | '-' | '+'; line: string }[] {
   let p = 0
   while (p < a.length && p < b.length && a[p] === b[p]) p++
   let s = 0
   while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++
-  const start = Math.max(0, p - DIFF_CONTEXT_LINES)
-  const oldEnd = a.length - s
-  const newEnd = b.length - s
-  const tail = Math.min(s, DIFF_CONTEXT_LINES)
-  const oldCount = oldEnd + tail - start
-  const newCount = newEnd + tail - start
-  const out: string[] = [
-    '--- ' + (before === null ? '/dev/null' : 'a' + path),
-    '+++ ' + (after === null ? '/dev/null' : 'b' + path),
-    `@@ -${oldCount === 0 ? start : start + 1},${oldCount} +${newCount === 0 ? start : start + 1},${newCount} @@`,
-  ]
-  const emit = (mark: string, line: string) => {
-    out.push(mark + line.replace(/\n$/, ''))
-    if (!line.endsWith('\n')) out.push('\\ No newline at end of file')
+  const am = a.slice(p, a.length - s)
+  const bm = b.slice(p, b.length - s)
+  const ops: { t: ' ' | '-' | '+'; line: string }[] = a.slice(0, p).map(line => ({ t: ' ', line }))
+  if (am.length * bm.length > LCS_MAX_CELLS) {
+    for (const line of am) ops.push({ t: '-', line })
+    for (const line of bm) ops.push({ t: '+', line })
+  } else {
+    // lcs[i][j]: length of the common subsequence of am[i..] and bm[j..]
+    const lcs = Array.from({ length: am.length + 1 }, () => new Uint32Array(bm.length + 1))
+    for (let i = am.length - 1; i >= 0; i--) {
+      for (let j = bm.length - 1; j >= 0; j--) {
+        lcs[i]![j] = am[i] === bm[j] ? lcs[i + 1]![j + 1]! + 1 : Math.max(lcs[i + 1]![j]!, lcs[i]![j + 1]!)
+      }
+    }
+    let i = 0
+    let j = 0
+    while (i < am.length || j < bm.length) {
+      if (i < am.length && j < bm.length && am[i] === bm[j]) { ops.push({ t: ' ', line: am[i]! }); i++; j++ }
+      else if (i < am.length && (j === bm.length || lcs[i + 1]![j]! >= lcs[i]![j + 1]!)) ops.push({ t: '-', line: am[i++]! })
+      else ops.push({ t: '+', line: bm[j++]! })
+    }
   }
-  for (let i = start; i < p; i++) emit(' ', a[i]!)
-  for (let i = p; i < oldEnd; i++) emit('-', a[i]!)
-  for (let i = p; i < newEnd; i++) emit('+', b[i]!)
-  for (let i = oldEnd; i < oldEnd + tail; i++) emit(' ', a[i]!)
+  for (const line of a.slice(a.length - s)) ops.push({ t: ' ', line })
+  return ops
+}
+
+// A unified diff of one file with 3 lines of context; changes closer than twice that share a hunk. '' when the two texts are equal.
+export function unifiedDiff(path: string, before: string | null, after: string | null): string {
+  if (before === after) return ''
+  const ops = diffOps(splitLines(before ?? ''), splitLines(after ?? ''))
+  const out: string[] = ['--- ' + (before === null ? '/dev/null' : 'a' + path), '+++ ' + (after === null ? '/dev/null' : 'b' + path)]
+  const emit = (op: { t: string; line: string }) => {
+    out.push(op.t + op.line.replace(/\n$/, ''))
+    if (!op.line.endsWith('\n')) out.push('\\ No newline at end of file')
+  }
+  const changed = ops.flatMap((op, i) => (op.t === ' ' ? [] : [i]))
+  // line numbers (0-based) in the old and the new text at each op index
+  const oldAt: number[] = []
+  const newAt: number[] = []
+  let o = 0
+  let n = 0
+  for (const op of ops) {
+    oldAt.push(o)
+    newAt.push(n)
+    if (op.t !== '+') o++
+    if (op.t !== '-') n++
+  }
+  for (let k = 0; k < changed.length;) {
+    let last = k
+    while (last + 1 < changed.length && changed[last + 1]! - changed[last]! <= 2 * DIFF_CONTEXT_LINES) last++
+    const from = Math.max(0, changed[k]! - DIFF_CONTEXT_LINES)
+    const to = Math.min(ops.length, changed[last]! + 1 + DIFF_CONTEXT_LINES)
+    const slice = ops.slice(from, to)
+    const oldCount = slice.filter(x => x.t !== '+').length
+    const newCount = slice.filter(x => x.t !== '-').length
+    out.push(`@@ -${oldCount === 0 ? oldAt[from] : oldAt[from]! + 1},${oldCount} +${newCount === 0 ? newAt[from] : newAt[from]! + 1},${newCount} @@`)
+    for (const op of slice) emit(op)
+    k = last + 1
+  }
   return out.join('\n') + '\n'
 }
 

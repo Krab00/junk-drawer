@@ -638,7 +638,7 @@ async function turn(
     writeRoot = history.write_root ?? history.cwd
     history.write_root = writeRoot
 
-    if (input.continue === true && history.last_status === 'done' && !history.pending_tool_call_id) {
+    if (input.continue === true && (history.last_status === 'done' || history.last_status === 'verify_failed') && !history.pending_tool_call_id) {
       return makeDeny(
         'validation',
         false,
