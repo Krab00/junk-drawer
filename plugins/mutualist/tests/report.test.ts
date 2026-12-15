@@ -298,6 +298,10 @@ test('AC18: the cut never splits a multi-byte character and sits exactly at the 
   expect(bytes).toBeLessThanOrEqual(REPORT_DIFF_CAP_BYTES)
   expect(bytes).toBeGreaterThan(REPORT_DIFF_CAP_BYTES - 3)
   expect(section.includes('�')).toBe(false)
+  // plain ASCII over the cap: the section is cut exactly at the cap
+  const ascii = buildReport({ status: 'done', result: '', files_changed: [] }, [{ path: '/p', diff: 'a'.repeat(REPORT_DIFF_CAP_BYTES + 10) }], [])
+  const aStart = ascii.indexOf('```diff\n') + '```diff\n'.length
+  expect(ascii.slice(aStart, ascii.indexOf('\n```', aStart)).length).toBe(REPORT_DIFF_CAP_BYTES)
   // exactly at the cap: not cut
   const exact = 'a'.repeat(REPORT_DIFF_CAP_BYTES - 1) + '\n'
   const mdExact = buildReport({ status: 'done', result: '', files_changed: [] }, [{ path: '/p', diff: exact }], [])
@@ -449,13 +453,18 @@ test('captureBefore: the content is kept only when the returned commit runs, and
   const f = mk()
   f.files.set('/work/x.txt', 'v1')
   const st: ReportState = { path: REPORT, before: new Map() }
+  const reads: string[] = []
+  const rf = f.deps.readFile
+  f.deps.readFile = async p => { reads.push(p); return rf(p) }
   const c1 = await captureBefore(st, '/work/x.txt', f.deps)
   expect(st.before.size).toBe(0) // a refused or failed write never commits
   c1()
   expect(st.before.get('/work/x.txt')).toBe('v1')
   f.files.set('/work/x.txt', 'v2')
+  const readsBefore = reads.length
   const c2 = await captureBefore(st, '/work/x.txt', f.deps)
   c2()
+  expect(reads.length).toBe(readsBefore) // a file already kept is not read again
   expect(st.before.get('/work/x.txt')).toBe('v1')
   // a missing file is kept as null (created in this call), the first commit wins
   const c3 = await captureBefore(st, '/work/missing.txt', f.deps)
@@ -488,4 +497,56 @@ test('a failed write leaves no before content: the next successful write is diff
   const md = f.files.get(REPORT)!
   expect(md).toContain('-orig\n+fixed\n')
   expect(md).not.toContain('broken')
+})
+
+test('a failed write_file is not a touch: the diff starts from the content at the first successful write', async () => {
+  const f = mk()
+  f.files.set('/work/w.txt', 'orig\n')
+  f.deps.exec = async () => {
+    f.files.set('/work/w.txt', 'changed by shell\n')
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+  let fail = true
+  const w = f.deps.writeFile
+  f.deps.writeFile = async (p, t, o) => {
+    if (p === '/work/w.txt' && fail) { fail = false; throw new Error('EIO') }
+    return w(p, t, o)
+  }
+  f.replies.push(
+    toolReply([['read_file', { path: 'w.txt' }]]),
+    toolReply([['write_file', { path: 'w.txt', content: 'first try\n' }]]),
+    toolReply([['shell', { command: 'touch' }]]),
+    toolReply([['write_file', { path: 'w.txt', content: 'final\n' }]]),
+    reply({ content: 'ok' }),
+  )
+  await runAgent({ prompt: 'p', report_path: REPORT }, CFG, f.deps)
+  const md = f.files.get(REPORT)!
+  expect(md).toContain('-changed by shell\n+final\n')
+  expect(md).not.toContain('orig')
+})
+
+test('a failed edit_file is not a touch either: the diff starts from the content at the first successful edit', async () => {
+  const f = mk()
+  f.files.set('/work/e.txt', 'orig TARGET\n')
+  f.deps.exec = async () => {
+    f.files.set('/work/e.txt', 'shell TARGET\n')
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+  let fail = true
+  const w = f.deps.writeFile
+  f.deps.writeFile = async (p, t, o) => {
+    if (p === '/work/e.txt' && fail) { fail = false; throw new Error('EIO') }
+    return w(p, t, o)
+  }
+  f.replies.push(
+    toolReply([['read_file', { path: 'e.txt' }]]),
+    toolReply([['edit_file', { path: 'e.txt', old_string: 'TARGET', new_string: 'first' }]]),
+    toolReply([['shell', { command: 'touch' }]]),
+    toolReply([['edit_file', { path: 'e.txt', old_string: 'TARGET', new_string: 'final' }]]),
+    reply({ content: 'ok' }),
+  )
+  await runAgent({ prompt: 'p', report_path: REPORT }, CFG, f.deps)
+  const md = f.files.get(REPORT)!
+  expect(md).toContain('-shell TARGET\n+shell final\n')
+  expect(md).not.toContain('orig')
 })
