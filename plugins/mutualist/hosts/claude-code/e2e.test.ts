@@ -1714,3 +1714,20 @@ test('D1 (A2-2): /models without a window -> GET /models + GET /models/<id>, the
   expect(w.modelGets).toHaveLength(2)
   clearDiscoveredContextTokens()
 })
+
+test('MUT-15: the adapter passes instructions and skills, and HOME, to the core (AGENTS.md, ~/.claude/skills, instructions_loaded)', OPTS, async ($, on) => {
+  const w = world(on)
+  w.files.set(SESSION_CWD + '/.git', 'gitdir: x')
+  w.files.set(SESSION_CWD + '/AGENTS.md', 'repo rule')
+  w.files.set('/home/u/.claude/skills/s/SKILL.md', 'skill body')
+  w.replies.push(reply({ content: 'one' }), reply({ content: 'two' }), reply({ content: 'three' }))
+  await start($)
+  const r = done(await run($, { prompt: 'p', skills: ['s'] })) as unknown as { instructions_loaded: { entries: { path: string; kind: string }[] } }
+  expect(w.body(0).messages[1]).toEqual({ role: 'user', content: '[instructions: AGENTS.md]\nrepo rule\n\n[skill: s (~/.claude/skills/s/SKILL.md)]\nskill body' })
+  expect(r.instructions_loaded.entries.map(e => [e.path, e.kind])).toEqual([['AGENTS.md', 'instructions'], ['~/.claude/skills/s/SKILL.md', 'skill']])
+  await run($, { prompt: 'q', instructions: 'off' })
+  expect(w.body(1).messages).toHaveLength(2)
+  const bad = await run($, { prompt: 'q', skills: ['missing'] })
+  expect(bad.deny).toContain('no SKILL.md found for missing')
+  expect(w.sent.length).toBe(2)
+})

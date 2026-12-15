@@ -147,7 +147,7 @@ test('AC2: a .git directory marks the root as well as a .git file (a worktree)',
 test('AC3: @path imports load after their importer, outside code, nested to depth 5, cycles once', async () => {
   const f = world({
     ...GIT,
-    '/work/AGENTS.md': 'Top see @docs/a.md and `@docs/code.md` and mail me@x.com\n```\n@docs/fence.md\n```\n~~~\n@docs/tilde.md\n~~~\n@missing.md\nlast',
+    '/work/AGENTS.md': 'Top see @docs/a.md and `run @docs/code.md now` and mail me@x.com\n```\n@docs/fence.md\n```\n~~~\n@docs/tilde.md\n~~~\n@missing.md\nlast',
     '/work/docs/a.md': 'A @b.md @../AGENTS.md',
     '/work/docs/b.md': 'B',
     '/work/docs/code.md': 'CODE',
@@ -160,7 +160,7 @@ test('AC3: @path imports load after their importer, outside code, nested to dept
   expect(res.state.entries.map(e => e.path)).toEqual(['AGENTS.md', 'docs/a.md', 'docs/b.md'])
   expect(res.message!.indexOf('[instructions: docs/a.md]')).toBeGreaterThan(res.message!.indexOf('[instructions: AGENTS.md]'))
   for (const w of ['CODE', 'FENCE', 'TILDE']) expect(res.message).not.toContain(w)
-  expect(importTokens('x @a/b.md `@c.md` y@d.md\n```\n@e.md\n```\n@f.md')).toEqual(['a/b.md', 'f.md'])
+  expect(importTokens('x @a/b.md `run @c.md` y@d.md ``a ` @g.md``\n```\n@e.md\n```\n@f.md')).toEqual(['a/b.md', 'f.md'])
 })
 
 test('AC3: imports nest to depth 5 at most', async () => {
