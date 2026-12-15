@@ -332,7 +332,7 @@ function matchDenyRoot(
   return undefined
 }
 
-async function checkReadDeny(target: string, deps: Deps, roots?: readonly ResolvedDenyRoot[]): Promise<string | undefined> {
+export async function checkReadDeny(target: string, deps: Deps, roots?: readonly ResolvedDenyRoot[]): Promise<string | undefined> {
   const resolvedRoots = roots ?? (await resolveDenyRoots(deps))
   if (resolvedRoots.length === 0) return undefined
   let realTarget: string | undefined
@@ -1404,7 +1404,7 @@ export interface WriteRootSnapshot {
 
 const SNAPSHOT_CAP_REASON = 'the snapshot entry cap was reached'
 
-function globToRegex(pattern: string): RegExp {
+export function globToRegex(pattern: string): RegExp {
   let re = '^'
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!

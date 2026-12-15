@@ -18,7 +18,7 @@ export const SKILL_NAME_RE = /^[A-Za-z0-9._-]+$/
 const INSTRUCTION_NAMES = ['AGENTS.md', 'CLAUDE.md'] as const
 const OVER_CAP = `over the ${INSTRUCTIONS_TOKEN_CAP}-token cap`
 
-// AC6: the one fixed paragraph the system prompt gains when the start message holds at least one section.
+// AC6: the one fixed paragraph the system prompt gains once at least one file (start or lazy) is loaded.
 export const INSTRUCTIONS_PARAGRAPH = "The labelled sections ([instructions: ...], [rule: ...], [skill: ...]) in the user message before the task, and any appended to a tool result, are the repo's rules for this work. The caller's prompt wins when they conflict. They were written for another agent: ignore the parts that name tools you do not have."
 
 // The plugin's token estimate (as for compaction): UTF-8 bytes / 4, rounded up.
@@ -59,7 +59,7 @@ export function standingPromptFor(
 // The lines the system prompt gains: the AC6 paragraph, then the standing prompt (AC27).
 export function systemExtraLines(state: InstructionsState | undefined, standing: { text: string } | undefined): string[] {
   const out: string[] = []
-  if (state?.message) out.push(INSTRUCTIONS_PARAGRAPH)
+  if (state?.entries.some(e => e.skipped === undefined)) out.push(INSTRUCTIONS_PARAGRAPH)
   if (standing) out.push(standing.text)
   return out
 }
@@ -97,12 +97,13 @@ async function readText(deps: Deps, path: string): Promise<string | undefined> {
   }
 }
 
-async function realOf(deps: Deps, path: string): Promise<string> {
-  if (!deps.realPath) return path
+// The real path (every link resolved), or undefined when it cannot be resolved: the callers then fail closed.
+async function realOf(deps: Deps, path: string): Promise<string | undefined> {
+  if (!deps.realPath) return undefined
   try {
-    return (await deps.realPath(path)) ?? path
+    return (await deps.realPath(path)) ?? undefined
   } catch {
-    return path
+    return undefined
   }
 }
 
@@ -116,7 +117,8 @@ async function existsNoRead(deps: Deps, path: string): Promise<boolean> {
       return false
     }
   }
-  return true
+  if (deps.fileExists) return deps.fileExists(path).catch(() => false)
+  return false
 }
 
 async function hasGitMarker(deps: Deps, dir: string): Promise<boolean> {
@@ -266,7 +268,7 @@ interface Section {
 interface Ctx {
   deps: Deps
   root: string
-  rootReal: string
+  rootReal: string | undefined
   seen: Set<string>
   entries: InstructionsLoadedEntry[]
 }
@@ -282,9 +284,11 @@ function labelOf(ctx: Pick<Ctx, 'root' | 'deps'>, path: string): string {
 }
 
 // AC4: why a file may not be loaded (outside the root, or under a read deny root), or undefined.
-async function refusal(ctx: Ctx, path: string, real: string, checkRoot: boolean): Promise<string | undefined> {
-  if (checkRoot && !isWithinRoot(real, ctx.rootReal) && !(real === path && isWithinRoot(path, ctx.root))) {
-    return 'outside the git root'
+// Fails closed: a path (or root) whose real path cannot be resolved is refused, so a link is never taken on trust.
+async function refusal(ctx: Ctx, path: string, real: string | undefined, checkRoot: boolean): Promise<string | undefined> {
+  if (checkRoot) {
+    if (real === undefined || ctx.rootReal === undefined) return 'the real path cannot be resolved'
+    if (!isWithinRoot(real, ctx.rootReal)) return 'outside the git root'
   }
   if (await checkReadDeny(path, ctx.deps)) return 'under a read deny root'
   return undefined
@@ -298,9 +302,10 @@ async function collectInstruction(
   when: 'start' | 'lazy',
   out: Section[],
 ): Promise<void> {
-  const real = await realOf(ctx.deps, path)
+  const realPath = await realOf(ctx.deps, path)
+  const real = realPath ?? path
   if (ctx.seen.has(real)) return
-  const why = await refusal(ctx, path, real, true)
+  const why = await refusal(ctx, path, realPath, true)
   if (why) {
     if (!(await existsNoRead(ctx.deps, path))) return
     ctx.seen.add(real)
@@ -361,7 +366,8 @@ export async function loadStartInstructions(
     // AC12: exactly these paths, relative to cwd; a missing one is an input error before any request.
     const paths = (input.instructions as string[]).map(p => resolvePath(cwd, p))
     for (const p of paths) {
-      if (!(await existsNoRead(deps, p)) || (!deps.statFile && (await readText(deps, p)) === undefined)) {
+      const exists = deps.statFile || deps.fileExists ? await existsNoRead(deps, p) : (await readText(deps, p)) !== undefined
+      if (!exists) {
         return { deny: `instructions: ${p} does not exist` }
       }
     }
@@ -379,10 +385,11 @@ export async function loadStartInstructions(
     await listRuleFiles(deps, join(root, '.claude/rules'), files)
     files.sort()
     for (const p of files) {
-      const real = await realOf(deps, p)
+      const realPath = await realOf(deps, p)
+      const real = realPath ?? p
       if (ctx.seen.has(real)) continue
       const label = labelOf(ctx, p)
-      const why = await refusal(ctx, p, real, true)
+      const why = await refusal(ctx, p, realPath, true)
       if (why) {
         ctx.seen.add(real)
         ctx.entries.push({ path: label, kind: 'rule', tokens: 0, when: 'start', skipped: why })
@@ -416,6 +423,17 @@ export async function loadStartInstructions(
       const why = await checkReadDeny(p, deps)
       if (why) {
         tried.push(p + ' (under a read deny root)')
+        continue
+      }
+      if (!(await existsNoRead(deps, p))) {
+        tried.push(p)
+        continue
+      }
+      // A linked SKILL.md or skill folder must not lead outside its skills folder (fails closed when unresolvable).
+      const real = await realOf(deps, p)
+      const baseReal = await realOf(deps, b)
+      if (real === undefined || baseReal === undefined || !isWithinRoot(real, baseReal)) {
+        tried.push(p + ' (resolves outside ' + b + ')')
         continue
       }
       tried.push(p)
@@ -513,10 +531,17 @@ export async function lazyInstructions(
       keep.push(r)
       continue
     }
+    const label = labelOf(ctx, r.path)
+    const realPath = await realOf(deps, r.path)
+    ctx.seen.add(realPath ?? r.path)
+    // The rule file may have changed since the start: check AC4 again at read time.
+    const why = await refusal(ctx, r.path, realPath, true)
+    if (why) {
+      ctx.entries.push({ path: label, kind: 'rule', tokens: 0, when: 'lazy', skipped: why })
+      continue
+    }
     const raw = await readText(deps, r.path)
     const parsed = raw === undefined ? undefined : parseRule(raw)
-    const label = labelOf(ctx, r.path)
-    ctx.seen.add(await realOf(deps, r.path))
     if (!parsed || 'error' in parsed) {
       ctx.entries.push({ path: label, kind: 'rule', tokens: 0, when: 'lazy', skipped: parsed ? 'frontmatter cannot be parsed: ' + parsed.error : 'cannot be read' })
       continue

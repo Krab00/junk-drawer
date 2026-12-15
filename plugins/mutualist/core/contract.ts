@@ -83,6 +83,8 @@ export interface AgentInput {
   max_steps?: number
   timeout_s?: number
   verify?: string
+  instructions?: 'auto' | 'off' | string[]
+  skills?: string[]
 }
 
 // One endpoint's connection settings.
@@ -101,6 +103,7 @@ export interface Config {
   stripThinkTags?: boolean
   prefilledThinkTag?: boolean
   snapshotIgnore?: string[]
+  standingPrompt?: string // MUT-15: text added to the system prompt (plugin option standing_prompt or the endpoint's key)
 }
 
 export const DEFAULT_ENDPOINT = 'default' // the name of the /config endpoint
@@ -233,6 +236,7 @@ export interface Deps {
   // r13 C1, internal (tests and the A/B only; the host never sets it): the tool set of the think-split retry when the
   // discarded answer held no tool call. Unset: THINK_SPLIT_RETRY_TOOLS_DEFAULT in core/loop.ts.
   thinkSplitRetryTools?: 'read_tools' | 'none' | 'ask_only' | 'all'
+  homeDir?: string // MUT-15: the user's home folder (for ~/.claude/skills and ~/ imports)
 }
 
 // OpenAI chat/completions messages.
@@ -306,6 +310,33 @@ export interface History {
   next_output_seq?: number
   redacted_fp?: string
   tool_output_refs?: Record<string, { path: string; lines: number }>
+  instructions?: InstructionsState // MUT-15: what the instruction loader loaded and still may load lazily
+}
+
+// MUT-15: one entry of the result field instructions_loaded.
+export interface InstructionsLoadedEntry {
+  path?: string
+  kind: 'instructions' | 'rule' | 'skill' | 'standing_prompt'
+  tokens: number
+  when?: 'start' | 'lazy'
+  skipped?: string
+  matched_path?: string
+  source?: string
+}
+
+export interface InstructionsLoaded {
+  entries: InstructionsLoadedEntry[]
+  total_tokens: number
+}
+
+// MUT-15: per-conversation loader state, stored in History.
+export interface InstructionsState {
+  mode: 'auto' | 'off' | 'list'
+  root: string // the git root (or cwd outside a repository)
+  seen: string[] // real paths already loaded or skipped
+  entries: InstructionsLoadedEntry[]
+  pending_rules?: Array<{ path: string; globs: string[] }>
+  message?: true // the start sections are the user message after the system message
 }
 
 export interface Transcript {
@@ -412,6 +443,7 @@ export interface TurnMeta {
   compaction_error?: string
   compaction?: CompactionMeta
   verify?: VerifyResult
+  instructions_loaded?: InstructionsLoaded
 }
 
 // The JSON text of a successful tool result.
@@ -451,6 +483,7 @@ export interface DoctorEndpointReport {
   runner_version?: string
   warnings?: string[]
   error?: string
+  standing_prompt?: 'set' | 'not set'
 }
 
 export interface DoctorReport {
