@@ -224,7 +224,7 @@ export function createToolGuard(o: ToolGuardOptions): ToolGuard {
     if (!snapshot) return Promise.resolve(false)
     if (snapshot.approval !== undefined) return Promise.resolve(snapshot.approval === 'approved')
     asking ??= (async () => {
-      const commands = snapshot.hooks.filter(h => !h.skipped && h.command !== undefined).map(h => o.redact(h.command!))
+      const commands = snapshot.hooks.filter(h => !h.skipped && h.command !== undefined).map(h => h.command!) // the host redacts what it shows
       let answer: Awaited<ReturnType<NonNullable<Deps['askHooksPermission']>>>
       try {
         answer = deps.askHooksPermission

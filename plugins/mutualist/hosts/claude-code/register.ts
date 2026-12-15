@@ -5,6 +5,7 @@ import type {
   Deps,
   DoctorPermissionVerdict,
   EnvContext,
+  ExecResult,
   FileChange,
   Settings,
 } from '../../core/contract'
@@ -718,8 +719,8 @@ export const register: Register = (on, options) => {
         if (!base.some(a => a.startsWith('PATH='))) base.push('PATH=/usr/local/bin:/usr/bin:/bin')
         const argv = ['env', '-i', ...base, ...Object.entries(o.env).map(([k, v]) => `${k}=${v}`), 'bash', '-c', command]
         const t0 = await $.clock.now().catch(() => Date.now())
-        try {
-          const r = await $.process.run(argv, { cwd: o.cwd, timeoutMs: o.timeoutMs, stdin: o.stdin })
+        const attempt = async (sandbox: boolean): Promise<ExecResult> => {
+          const r = await $.process.run(argv, { cwd: o.cwd, timeoutMs: o.timeoutMs, stdin: o.stdin, ...(sandbox ? { sandbox: true as const } : {}) })
           return {
             exitCode: r.exitCode,
             stdout: r.stdout,
@@ -727,6 +728,18 @@ export const register: Register = (on, options) => {
             stdoutTruncated: r.isStdoutTruncated,
             stderrTruncated: r.isStderrTruncated,
           }
+        }
+        try {
+          // The same policy as the Bash tool: inside the session sandbox when it is on, plain when it is off or unavailable.
+          if (!sandboxState.isOff()) {
+            try {
+              return await attempt(true)
+            } catch (err) {
+              if (!isSandboxUnavailableErrMsg(message(err))) throw err
+              sandboxState.markOff()
+            }
+          }
+          return await attempt(false)
         } catch (err) {
           const msg = message(err)
           const elapsed = (await $.clock.now().catch(() => Date.now())) - t0
@@ -737,18 +750,24 @@ export const register: Register = (on, options) => {
         }
       }
 
-      // The one permission request of a conversation: the Bash permission path with the full list of hook commands.
+      // The one permission request of a conversation: the Bash permission path, judged for EACH command on its own (the
+      // joined text is not what runs), then one request to the user with the full list when any command needs asking.
       const askHooksPermission: NonNullable<Deps['askHooksPermission']> = async (commands, o) => {
-        let chk: { decision: string; reason?: string }
-        try {
-          chk = await $.tool.check({ tool: 'Bash', input: { command: commands.join('\n') } })
-        } catch (err) {
-          return { allowed: false, reason: message(err) }
+        let needAsk = false
+        for (const command of commands) {
+          let chk: { decision: string; reason?: string }
+          try {
+            chk = await $.tool.check({ tool: 'Bash', input: { command } })
+          } catch (err) {
+            return { allowed: false, reason: message(err) }
+          }
+          if (chk.decision === 'allow') continue
+          if (chk.decision !== 'ask') {
+            return { allowed: false, reason: `denied by permission policy${chk.reason ? ': ' + chk.reason : ''}` }
+          }
+          needAsk = true
         }
-        if (chk.decision === 'allow') return { allowed: true }
-        if (chk.decision !== 'ask') {
-          return { allowed: false, reason: `denied by permission policy${chk.reason ? ': ' + chk.reason : ''}` }
-        }
+        if (!needAsk) return { allowed: true }
         const preview = redact(commands.map(c => '  ' + c).join('\n'), knownKeys)
         if (preview.length > MAX_ASK_PREVIEW_CHARS) {
           return { allowed: false, reason: `the hook command list exceeds the safe approval preview length (${preview.length} > ${MAX_ASK_PREVIEW_CHARS} chars)` }
