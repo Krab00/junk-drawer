@@ -712,10 +712,14 @@ export const register: Register = (on, options) => {
       // api key and every other plugin option never reach it.
       const execHook: NonNullable<Deps['execHook']> = async (command, o) => {
         const base: string[] = []
-        for (const k of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR']) {
-          const v = await $.env.get(k).catch(() => undefined)
-          if (typeof v === 'string' && v !== '') base.push(`${k}=${v}`)
-        }
+        const vars: [string, unknown][] = [
+          ['PATH', await $.env.get('PATH').catch(() => undefined)],
+          ['HOME', await $.env.get('HOME').catch(() => undefined)],
+          ['LANG', await $.env.get('LANG').catch(() => undefined)],
+          ['LC_ALL', await $.env.get('LC_ALL').catch(() => undefined)],
+          ['TMPDIR', await $.env.get('TMPDIR').catch(() => undefined)],
+        ]
+        for (const [k, v] of vars) if (typeof v === 'string' && v !== '') base.push(`${k}=${v}`)
         if (!base.some(a => a.startsWith('PATH='))) base.push('PATH=/usr/local/bin:/usr/bin:/bin')
         const argv = ['env', '-i', ...base, ...Object.entries(o.env).map(([k, v]) => `${k}=${v}`), 'bash', '-c', command]
         const t0 = await $.clock.now().catch(() => Date.now())
