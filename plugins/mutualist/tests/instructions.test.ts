@@ -12,6 +12,7 @@ import {
   loadStartInstructions,
   matchesGlobs,
   parseRule,
+  systemExtraLines,
   standingPromptFor,
   validateInstructionsInput,
   validateSkillsInput,
@@ -39,8 +40,13 @@ function world(files: Record<string, string> = {}, links: Record<string, string>
   f.deps.newId = () => tag + ++n
   for (const [p, t] of Object.entries(files)) f.files.set(p, t)
   const reads: string[] = []
-  const read = f.deps.readFile
-  f.deps.readFile = p => (reads.push(p), read(p))
+  // A readFile that follows links, as a real file system does: a refusal that is missing then shows as a read of the target.
+  f.deps.readFile = async p => {
+    reads.push(p)
+    const t = f.files.get((await f.deps.realPath!(p)) ?? p)
+    if (t === undefined) throw new Error('ENOENT: ' + p)
+    return t
+  }
   return { ...f, links: lm, tag, reads }
 }
 type W = ReturnType<typeof world>
@@ -130,6 +136,9 @@ test('AC2: outside a git repository only cwd is searched', async () => {
   const f = world({ '/work/AGENTS.md': 'PARENT', '/work/pkg/AGENTS.md': 'HERE', '/AGENTS.md': 'TOP' })
   const res = await loadStartInstructions(f.deps, { cwd: '/work/pkg' })
   expect('state' in res && res.message).toBe('[instructions: AGENTS.md]\nHERE')
+  // the parent folders are not even looked at: nothing of them in the trace, loaded or skipped
+  expect('state' in res && res.state.entries).toEqual([{ path: 'AGENTS.md', kind: 'instructions', tokens: 1, when: 'start' }])
+  expect(f.reads).toEqual(['/work/pkg/AGENTS.md'])
   // with a .git in the parent the walk reaches it
   f.files.set('/work/.git', 'x')
   const res2 = await loadStartInstructions(f.deps, { cwd: '/work/pkg' })
@@ -141,6 +150,39 @@ test('AC2: a .git directory marks the root as well as a .git file (a worktree)',
   f.deps.statFile = (orig => async (p: string, o?: { resolve?: boolean }) => (p === '/work/.git' ? { kind: 'dir' as const, size: 0, mtimeMs: 1, isLink: false } : orig!(p, o)))(f.deps.statFile)
   const res = await loadStartInstructions(f.deps, { cwd: '/work/pkg' })
   expect('state' in res && res.message).toContain('[instructions: AGENTS.md]\nROOT')
+})
+
+test('AC2: two names that resolve to one real file count once, in either order (the file system follows the link)', async () => {
+  const a = world({ ...GIT, '/work/AGENTS.md': 'SAME' }, { '/work/CLAUDE.md': '/work/AGENTS.md' })
+  const ra = await loadStartInstructions(a.deps, { cwd: '/work' })
+  expect('state' in ra && ra.message).toBe('[instructions: AGENTS.md]\nSAME')
+  expect('state' in ra && ra.state.entries.map(e => e.path)).toEqual(['AGENTS.md'])
+  // the link is the first name now: the real file is loaded under it, and the second name is not loaded again
+  const b = world({ ...GIT, '/work/CLAUDE.md': 'SAME' }, { '/work/AGENTS.md': '/work/CLAUDE.md' })
+  const rb = await loadStartInstructions(b.deps, { cwd: '/work' })
+  expect('state' in rb && rb.message).toBe('[instructions: AGENTS.md]\nSAME')
+  expect('state' in rb && rb.state.entries).toHaveLength(1)
+})
+
+test('AC6: no paragraph when every file was skipped (zero loaded, one skipped); one loaded file brings it back', async () => {
+  const f = world({ ...GIT, '/work/secret/AGENTS.md': 'S', '/work/AGENTS.md': 'OK' })
+  f.deps.readDenyRoots = ['/work/secret']
+  const none = await loadStartInstructions(f.deps, { cwd: '/work', instructions: ['secret/AGENTS.md'] })
+  if (!('state' in none)) throw new Error('deny')
+  expect(none.state.entries).toHaveLength(1)
+  expect(none.state.entries[0]!.skipped).toBe('under a read deny root')
+  expect(none.message).toBeUndefined()
+  expect(systemExtraLines(none.state, undefined)).toEqual([])
+  const some = await loadStartInstructions(f.deps, { cwd: '/work', instructions: ['secret/AGENTS.md', 'AGENTS.md'] })
+  if (!('state' in some)) throw new Error('deny')
+  expect(systemExtraLines(some.state, undefined)).toEqual([INSTRUCTIONS_PARAGRAPH])
+  // through the loop: the system prompt of the request has no paragraph
+  const g = world({ ...GIT, '/work/secret/AGENTS.md': 'S' })
+  g.deps.readDenyRoots = ['/work/secret']
+  g.replies.push(reply({ content: 'ok' }))
+  await runAgent({ prompt: 'p', instructions: ['secret/AGENTS.md'] }, CFG, g.deps)
+  expect(body(g, 0).messages).toHaveLength(2)
+  expect(body(g, 0).messages[0].content).not.toContain('the repo\'s rules for this work')
 })
 
 // ---- AC3: imports ----
@@ -379,6 +421,13 @@ test('AC8: all six built-in file tools trigger it; other tools, files in cwd and
   expect(await none('read_file', { path: 'a.ts' })).toBe('')
   expect(await none('read_file', { path: '../x/y.ts' })).toBe('')
   expect(await none('read_file', { path: '/elsewhere/pkg/x.ts' })).toBe('')
+  // outside cwd but inside the git root, with an instruction file in the target folder: still nothing
+  f.files.set('/work/other/AGENTS.md', 'OTHER RULES')
+  f.files.set('/work/other/sub/CLAUDE.md', 'OTHER SUB')
+  expect(await none('read_file', { path: '../other/x.ts' }, 'auto', '/work/pkg')).toBe('')
+  expect(await none('read_file', { path: '../other/sub/x.ts' }, 'auto', '/work/pkg')).toBe('')
+  expect(await none('read_file', { path: '/work/other/sub/x.ts' }, 'auto', '/work/pkg')).toBe('')
+  expect(await none('read_file', { path: '../x/y.ts' }, 'auto', '/work/pkg')).toBe('')
   expect(await none('read_file', {})).toBe('')
   expect(await none('read_file', { path: '' })).toBe('')
   expect(await none('read_file', '{not json')).toBe('')
@@ -930,7 +979,9 @@ test('AC30 (claim 1): a skill that resolves outside the git root (linked file, l
   // the home folder: a skill linked out of ~/.claude/skills is refused, one inside it is fine
   const h = world({ ...GIT, '/home/u/.claude/skills/in/SKILL.md': 'IN', '/elsewhere/h/SKILL.md': 'STOLEN' }, { '/home/u/.claude/skills/out': '/elsewhere/h' })
   h.deps.homeDir = '/home/u'
-  expect('deny' in (await loadStartInstructions(h.deps, { cwd: '/work', skills: ['out'] }))).toBe(true)
+  const outRes = await loadStartInstructions(h.deps, { cwd: '/work', skills: ['out'] })
+  expect('deny' in outRes && outRes.deny).toContain('resolves outside /home/u/.claude/skills') // the file system follows the link: only the real-path bound refuses it
+  expect(h.reads).toEqual([])
   const ok = await loadStartInstructions(h.deps, { cwd: '/work', skills: ['in'] })
   expect('state' in ok && ok.message).toBe('[skill: in (~/.claude/skills/in/SKILL.md)]\nIN')
   // fails closed without realPath
