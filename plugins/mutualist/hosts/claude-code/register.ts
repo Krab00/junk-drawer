@@ -523,6 +523,7 @@ export const register: Register = (on, options) => {
       max_steps?: unknown
       timeout_s?: unknown
       verify?: unknown
+      hooks?: unknown
     }
     const tuKey = typeof ev.tool_use_id === 'string' ? ev.tool_use_id : ''
     const validInputId = typeof ev.mutualist_id === 'string' && ID_PATTERN.test(ev.mutualist_id) ? ev.mutualist_id : undefined
@@ -562,6 +563,7 @@ export const register: Register = (on, options) => {
         max_steps,
         timeout_s,
         verify,
+        hooks,
       } = ev as unknown as AgentInput
       const effectiveCwd = typeof cwd === 'string' && cwd !== ''
         ? resolvePath(sessionCwd, cwd)
@@ -704,6 +706,66 @@ export const register: Register = (on, options) => {
         return { text: extractCallText(res), ok: true }
       }
 
+      // hooks: "repo": a hook runs as a plain process (like a Claude Code settings hook), with a clean environment:
+      // `env -i` plus PATH, HOME, locale and TMPDIR of the session and the variables the core hands over. The plugin's
+      // api key and every other plugin option never reach it.
+      const execHook: NonNullable<Deps['execHook']> = async (command, o) => {
+        const base: string[] = []
+        for (const k of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR']) {
+          const v = await $.env.get(k).catch(() => undefined)
+          if (typeof v === 'string' && v !== '') base.push(`${k}=${v}`)
+        }
+        if (!base.some(a => a.startsWith('PATH='))) base.push('PATH=/usr/local/bin:/usr/bin:/bin')
+        const argv = ['env', '-i', ...base, ...Object.entries(o.env).map(([k, v]) => `${k}=${v}`), 'bash', '-c', command]
+        const t0 = await $.clock.now().catch(() => Date.now())
+        try {
+          const r = await $.process.run(argv, { cwd: o.cwd, timeoutMs: o.timeoutMs, stdin: o.stdin })
+          return {
+            exitCode: r.exitCode,
+            stdout: r.stdout,
+            stderr: r.stderr,
+            stdoutTruncated: r.isStdoutTruncated,
+            stderrTruncated: r.isStderrTruncated,
+          }
+        } catch (err) {
+          const msg = message(err)
+          const elapsed = (await $.clock.now().catch(() => Date.now())) - t0
+          if (/time(d)? ?out/i.test(msg) || elapsed >= o.timeoutMs) {
+            return { exitCode: -1, stdout: '', stderr: msg, timedOut: true }
+          }
+          return { exitCode: -1, stdout: '', stderr: msg, spawnError: true }
+        }
+      }
+
+      // The one permission request of a conversation: the Bash permission path with the full list of hook commands.
+      const askHooksPermission: NonNullable<Deps['askHooksPermission']> = async (commands, o) => {
+        let chk: { decision: string; reason?: string }
+        try {
+          chk = await $.tool.check({ tool: 'Bash', input: { command: commands.join('\n') } })
+        } catch (err) {
+          return { allowed: false, reason: message(err) }
+        }
+        if (chk.decision === 'allow') return { allowed: true }
+        if (chk.decision !== 'ask') {
+          return { allowed: false, reason: `denied by permission policy${chk.reason ? ': ' + chk.reason : ''}` }
+        }
+        const preview = redact(commands.map(c => '  ' + c).join('\n'), knownKeys)
+        if (preview.length > MAX_ASK_PREVIEW_CHARS) {
+          return { allowed: false, reason: `the hook command list exceeds the safe approval preview length (${preview.length} > ${MAX_ASK_PREVIEW_CHARS} chars)` }
+        }
+        const allow = 'Allow these hooks for this conversation'
+        let choice: string
+        try {
+          choice = await $.ui.ask(
+            `Allow mutualist to run these ${commands.length} repo hook command(s) from ${o.root}/.claude/settings.json and settings.local.json (in ${o.cwd})? They run for the whole conversation without a new request. A script file a command names is trusted as it is at run time: the model can edit it.\n${preview}`,
+            [allow, 'Deny'],
+          )
+        } catch {
+          return { allowed: false, reason: 'user prompt dismissed or unavailable' }
+        }
+        return choice === allow ? { allowed: true } : { allowed: false, reason: `denied by user (${choice || 'dismissed'})` }
+      }
+
       const deps: Deps = {
         fetch: async (url, init) => {
           const r = await $.http.fetch(url, {
@@ -758,6 +820,8 @@ export const register: Register = (on, options) => {
         execHostTool,
         callHostTool: async (name, input) => (await execHostTool(name, input)).text,
         checkRunnerPermission,
+        execHook,
+        askHooksPermission,
         discoverContextTokens: ep =>
           discoverContextTokens(
             {
@@ -805,6 +869,7 @@ export const register: Register = (on, options) => {
           max_steps,
           timeout_s,
           verify,
+          hooks,
         },
         config,
         deps,

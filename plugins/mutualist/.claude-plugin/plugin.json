@@ -32,7 +32,7 @@
     "endpoints_file": {
       "type": "file",
       "title": "Endpoints file",
-      "description": "Absolute path of a JSON file { \"endpoints\": [ { \"name\", \"model\", \"base_url\"?, \"api_key\"?, \"api_key_file\"?, \"priority\"?, \"default\"?, \"models\"?, \"runner\"?, \"command\"?, \"args\"?, \"context_tokens\"?, \"compact_at_pct\"?, \"send_chat_template_kwargs\"?, \"reasoning_off_mode\"?, \"allow_unsandboxed_runners\"?, \"strip_think_tags\"?, \"prefilled_think_tag\"?, \"snapshot_ignore\"? } ] }, tried in this order: the entry with default: true first, then ascending priority, then file order; the /config endpoint (named default) first when no entry is the default, else last. It holds keys in plain text: keep it outside any repository; empty: <config home>/mutualist/endpoints.json when it exists"
+      "description": "Absolute path of a JSON file { \"endpoints\": [ { \"name\", \"model\", \"base_url\"?, \"api_key\"?, \"api_key_file\"?, \"priority\"?, \"default\"?, \"models\"?, \"runner\"?, \"command\"?, \"args\"?, \"context_tokens\"?, \"compact_at_pct\"?, \"send_chat_template_kwargs\"?, \"reasoning_off_mode\"?, \"allow_unsandboxed_runners\"?, \"strip_think_tags\"?, \"prefilled_think_tag\"?, \"snapshot_ignore\"?, \"deny_commands\"? } ] }, tried in this order: the entry with default: true first, then ascending priority, then file order; the /config endpoint (named default) first when no entry is the default, else last. It holds keys in plain text: keep it outside any repository; empty: <config home>/mutualist/endpoints.json when it exists"
     },
     "context_tokens": {
       "type": "number",
@@ -86,6 +86,12 @@
       "type": "string",
       "title": "Snapshot ignore",
       "description": "Comma-separated extra directory/file names or relative glob patterns to ignore during write_root snapshots (in addition to .git, node_modules, .remember; endpoints_file entries add their own list to this one)",
+      "default": ""
+    },
+    "deny_commands": {
+      "type": "string",
+      "title": "Denied commands",
+      "description": "Comma-separated JavaScript regular expressions; the built-in Bash tool (and the portable shell tool) refuses a command that matches one, before the permission prompt, and tells the model which pattern matched. Empty by default. A guard against mistakes of the model, not a security boundary: it does not stop a determined bypass such as bash -c. Example: \\bgit\\s+(add|commit|push|checkout|reset|stash)\\b,\\bsed\\s+-i; endpoints_file entries may set their own deny_commands, which replaces this list for that endpoint",
       "default": ""
     }
   }
