@@ -1904,7 +1904,7 @@ async function invokeHostTool(
   return { text, ok: !text.startsWith('Error:') && !text.startsWith('error:') }
 }
 
-async function checkWritableTarget(
+export async function checkWritableTarget(
   normPath: string,
   cwd: string,
   deps: Deps,
