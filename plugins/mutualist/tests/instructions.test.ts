@@ -595,7 +595,7 @@ test('AC15 + AC35: for opencode and pi, instructions, skills and standing_prompt
 
 test('AC15: when the first endpoint is a CLI runner and a builtin endpoint follows, a bad skill is still an input error (the builtin endpoint could serve)', async () => {
   const FILE = '/home/u/ep.json'
-  const f = world({ [FILE]: JSON.stringify({ endpoints: [{ name: 'cli', runner: 'pi', model: 'm' }, { name: 'oa', base_url: 'https://oa.example.invalid/v1', model: 'm2', api_key: 'sk-endpoint-key-0001' }] }) })
+  const f = world({ [FILE]: JSON.stringify({ endpoints: [{ name: 'cli', runner: 'pi', model: 'm' }, { name: 'oa', base_url: 'https://oa.example.invalid/v1', model: 'm2', api_key: 'endpoint key 0001' }] }) })
   const r = await runAgent({ prompt: 'p', skills: ['missing'] }, { ...NO_EP, endpointsFile: FILE }, f.deps)
   expect(denyOf(r).message).toContain('no SKILL.md found for missing')
 })
@@ -753,7 +753,7 @@ test('AC20: the globs support *, ** and {a,b}', () => {
 test('AC26: standing_prompt is a plugin option and an endpoints file key; the endpoint value replaces the option for that endpoint', async () => {
   expect(settingsFromOptions({ standing_prompt: 'Add the import in the same edit.' }).standingPrompt).toBe('Add the import in the same edit.')
   for (const v of ['', '   ', 5, undefined]) expect(settingsFromOptions({ standing_prompt: v }).standingPrompt).toBeUndefined()
-  const f = world({ '/home/u/ep.json': JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'ma', api_key: 'sk-endpoint-key-0001', standing_prompt: 'EP A' }, { name: 'b', base_url: 'https://b.example.invalid/v1', model: 'mb', api_key: 'sk-endpoint-key-0001' }] }) })
+  const f = world({ '/home/u/ep.json': JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'ma', api_key: 'endpoint key 0001', standing_prompt: 'EP A' }, { name: 'b', base_url: 'https://b.example.invalid/v1', model: 'mb', api_key: 'endpoint key 0001' }] }) })
   const listed = await loadEndpointList({ ...CFG, standingPrompt: 'OPT', endpointsFile: '/home/u/ep.json' }, f.deps)
   if ('deny' in listed) throw new Error(listed.deny)
   const [def, a, b] = ['default', 'a', 'b'].map(n => listed.endpoints.find(e => e.name === n)!)
@@ -764,14 +764,14 @@ test('AC26: standing_prompt is a plugin option and an endpoints file key; the en
   expect(standingPromptFor(b, {})).toBeUndefined()
   expect(standingPromptFor({ name: 'e', standingPrompt: '' }, s)).toBeUndefined() // an empty endpoint value replaces the option with nothing
   expect(standingPromptFor(undefined, s)).toBeUndefined()
-  const bad = world({ '/home/u/ep.json': JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'ma', api_key: 'sk-endpoint-key-0001', standing_prompt: 5 }] }) })
+  const bad = world({ '/home/u/ep.json': JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'ma', api_key: 'endpoint key 0001', standing_prompt: 5 }] }) })
   const denied = await loadEndpointList({ ...CFG, endpointsFile: '/home/u/ep.json' }, bad.deps)
   expect('deny' in denied && denied.deny).toContain('standing_prompt must be a string')
 })
 
 test('AC27 + AC28: the standing prompt is added to the system prompt after the built-in text, with every value of instructions; the result names its source and tokens, never the text', async () => {
   const FILE = '/home/u/ep.json'
-  const files = { ...GIT, '/work/AGENTS.md': 'ROOT', [FILE]: JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'ma', api_key: 'sk-endpoint-key-0001', standing_prompt: 'EP-A add the import in the same edit' }, { name: 'b', base_url: 'https://b.example.invalid/v1', model: 'mb', api_key: 'sk-endpoint-key-0001' }] }) }
+  const files = { ...GIT, '/work/AGENTS.md': 'ROOT', [FILE]: JSON.stringify({ endpoints: [{ name: 'a', base_url: 'https://a.example.invalid/v1', model: 'ma', api_key: 'endpoint key 0001', standing_prompt: 'EP-A add the import in the same edit' }, { name: 'b', base_url: 'https://b.example.invalid/v1', model: 'mb', api_key: 'endpoint key 0001' }] }) }
   const sysOf = async (input: Record<string, unknown>, cfg: Partial<Config> & { endpointsFile: string }) => {
     const f = world(files)
     f.replies.push(reply({ content: 'ok' }))
