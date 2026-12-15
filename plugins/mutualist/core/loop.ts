@@ -1318,6 +1318,7 @@ async function turn(
     historyDirty: false,
     get hostTools() { return resolvedHostTools },
     get snapshotIgnore() { return snapshotIgnoreFor(endpoint) },
+    ...(state.report ? { captureBefore: (p: string) => captureBefore(state.report!, p, deps) } : {}),
   }
 
   const verifyRetries = input.verify_retries ?? DEFAULT_VERIFY_RETRIES
@@ -2001,7 +2002,6 @@ async function turn(
         content = 'error: not run, the call was aborted'
       } else {
         try {
-          if (state.report) await captureBefore(state.report, call, history.cwd, deps)
           const res = await runToolDetailed(call, history.cwd, deps, effectiveMode, toolCtx)
           content = res.text
           if (res.executed) {

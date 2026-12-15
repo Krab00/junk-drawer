@@ -1,9 +1,8 @@
 // The Markdown report of one call (report_path input, 0.8.2): status, endpoint, model, steps, result, files_changed,
 // verify, instructions_loaded and hooks_run when the result has them, and a unified diff per file changed by a built-in
 // Edit or Write in this call. Written by the plugin itself after the result is built; redacted like the result.
-import type { Deps, FileChange, ToolCall, VerifyResult } from './contract'
+import type { Deps, FileChange, VerifyResult } from './contract'
 import { redact } from './endpoints'
-import { resolvePath } from './tools'
 import { outputTail } from './verify-loop'
 
 // The diff section is cut at this many UTF-8 bytes (200 KiB).
@@ -16,20 +15,14 @@ export interface ReportState {
   before: Map<string, string | null> // absolute path -> content before the first Edit/Write of this call (null: missing)
 }
 
-const WRITE_TOOLS: Record<string, string> = { Edit: 'file_path', Write: 'file_path', edit_file: 'path', write_file: 'path' }
-
-// Before a built-in Edit/Write (host or portable) runs: keep the file's content at its first touch in this call.
-export async function captureBefore(report: ReportState, call: ToolCall, cwd: string, deps: Deps): Promise<void> {
-  const key = WRITE_TOOLS[call.function?.name ?? '']
-  if (key === undefined) return
-  let p: unknown
-  try { p = JSON.parse(call.function.arguments)?.[key] } catch { return }
-  if (typeof p !== 'string' || p === '') return
-  const abs = resolvePath(cwd, p)
-  if (report.before.has(abs)) return
+// Called by a built-in Edit/Write (host or portable) after its write_root check passed and before it writes: reads the
+// file's content at its first touch in this call. The content is kept only when the returned commit runs, which the
+// tool does after a successful write; a refused or failed call leaves nothing behind.
+export async function captureBefore(report: ReportState, abs: string, deps: Deps): Promise<() => void> {
+  if (report.before.has(abs)) return () => {}
   let text: string | null
   try { text = await deps.readFile(abs) } catch { text = null }
-  report.before.set(abs, text)
+  return () => { if (!report.before.has(abs)) report.before.set(abs, text) }
 }
 
 // Lines with their '\n' terminator (the last one may have none).

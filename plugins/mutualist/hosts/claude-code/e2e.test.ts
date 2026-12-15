@@ -1286,8 +1286,8 @@ test('AC5 + AC7 + AC8 (P1-5, P2-3/N3, P2-5/N15, P3/N7 E2E): verify __MUTUALIST_R
     reply({ content: 'verified exit 3' }),
   )
 
-  const r = done(await run($, { prompt: 'inspect spill & verify', mutualist_id: 'spillconv', verify: 'exit 3' })) as Record<string, unknown>
-  expect(r.status).toBe('done')
+  const r = done(await run($, { prompt: 'inspect spill & verify', mutualist_id: 'spillconv', verify: 'exit 3', verify_retries: 0 })) as Record<string, unknown>
+  expect(r.status).toBe('verify_failed')
   expect(w.askCalls).toHaveLength(0)
   expect(w.toolCalls.map(c => c.tool)).toEqual(['Read', 'Bash'])
   const tm = toolMsgs(w.body(1))
@@ -1435,7 +1435,7 @@ test('AC3 E2E (F3 / R5-4 / G11): verify seq 1 200000; exit 3 preserves head + ta
   w.exec = () => ({ exitCode: 3, stdout: hugeSeq, stderr: '' })
   w.replies.push(reply({ content: 'ran huge verify' }))
   await start($)
-  const rHuge = done(await run($, { prompt: 'verify huge', cwd: SESSION_CWD, verify: 'seq 1 200000; exit 3' })) as Record<string, unknown>
+  const rHuge = done(await run($, { prompt: 'verify huge', cwd: SESSION_CWD, verify: 'seq 1 200000; exit 3', verify_retries: 0 })) as Record<string, unknown>
   const vHuge = rHuge.verify as { command: string; exit_code: number | null; output: string; error?: string }
   expect(vHuge.exit_code).toBe(3)
   expect(vHuge.error).toBeUndefined()
