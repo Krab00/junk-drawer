@@ -938,6 +938,31 @@ const DESC_MODES = [
   ['host tools, Read and Bash only', { usesHostTools: true, availableHostTools: ['Read', 'Bash'] }],
   ['host tools, none of the optional ones', { usesHostTools: true, availableHostTools: ['Read', 'Edit', 'Write', 'Bash'] }],
 ] as const
+// The input names of the `Inputs:` segment: its top-level text (parenthesized parts cut out) up to the `endpoint (optional)` clause,
+// minus the few prose words of the shared "builtin runner only, first call only" clause and of "goes into the system prompt". A name that only occurs inside a
+// parenthesis of another input (cwd in "default cwd", mode in "write mode") does not count.
+function inputNamesOf(desc: string): string[] {
+  const seg = desc.slice(desc.indexOf('Inputs: ') + 'Inputs: '.length, desc.indexOf(' endpoint (optional)'))
+  let depth = 0
+  let top = ''
+  for (const ch of seg) {
+    if (ch === '(') depth++
+    else if (ch === ')') depth--
+    else if (depth === 0) top += ch
+  }
+  const prose = new Set(['and', 'builtin', 'runner', 'only', 'first', 'call'])
+  const names = (top.replace('goes into the system prompt', '').match(/[A-Za-z_]+/g) ?? []).filter(w => !prose.has(w))
+  return desc.includes(' endpoint (optional)') ? [...names, 'endpoint'] : names
+}
+// Whole clauses that the shortening reworded: the status list, the hooks write-mode and permission clause, the file-changed notice,
+// the write_root bound of report_path and the report_written sentence.
+const PINNED_CLAUSES = [
+  'status done, needs_input (answer with mutualist_id), incomplete (continue with mutualist_id) or verify_failed (verify still fails).',
+  'hooks ("off" default | "repo": repo PreToolUse/PostToolUse hooks for Edit, Write, Bash; write mode, asks permission once, fixed at start; no effect with opencode and pi)',
+  'Edit/Write results note a later change of the file: read it again.',
+  'report_path (Markdown report in write_root: result, files_changed, verify, diffs; written on done, verify_failed or incomplete)',
+  'report_written is false when not written (needs_input, or see warnings).',
+]
 const TAIL_END = 'hooks from user settings or plugins.'
 const INPUT_NAMES = [...Object.keys(INPUT_SCHEMA.properties), 'standing_prompt']
 const RESULT_NAMES = ['verify_failed', 'verify_attempts', 'report_written', 'hooks_run', 'instructions_loaded { entries, total_tokens }', 'files_changed_scope', 'retry_after_s']
@@ -951,7 +976,8 @@ test('the description keeps the whole tail (last sentence, every input and resul
       const d = buildToolDescription(NONE, { endpoints: epsOf(n, false) }, mode)
       expect(d.length).toBeLessThanOrEqual(4096)
       expect(d.endsWith(TAIL_END)).toBe(true)
-      for (const name of INPUT_NAMES) expect(d.includes(name)).toBe(true)
+      expect(inputNamesOf(d).sort()).toEqual([...INPUT_NAMES].sort())
+      for (const clause of PINNED_CLAUSES) expect(d.includes(clause)).toBe(true)
       for (const name of RESULT_NAMES) expect(d.includes(name)).toBe(true)
       for (const phrase of ['no effect with opencode and pi', 'builtin runner only, first call only', 'Not supported from Claude Code hooks']) expect(d.includes(phrase)).toBe(true)
       if (label === 'portable') expect(d.includes('grep and glob search only inside write_root')).toBe(true)
