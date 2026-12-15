@@ -52,8 +52,10 @@ Permission & containment gates:
 - Optional controls: `allow_questions` (`boolean`; omit it for questions allowed with the `read_only` auto-answer guard, `true` to receive every question also in `read_only`, `false` to disable `ask_caller`; an explicit value is persisted across continuations), `reasoning` (`"off" | "low" | "medium" | "high"`, persisted across continuations; strict OpenAI
   endpoints can set `send_chat_template_kwargs: false` / `reasoning_off_mode`), `max_output_tokens`, `max_steps` (`1..100`,
   default `50`), `timeout_s` (`1..600` whole-call soft deadline), `continue` (`true` to resume an `incomplete`
-  conversation without a user turn; rejected on `done`), and `verify` (shell check run once in a fresh non-interactive `bash` (no caller aliases/functions) after `done` with
-  head+tail `__MUTUALIST_RC__` capture in `write` mode; `read_only` denies early with `validation`).
+  conversation without a user turn; rejected on `done`), `verify` (shell check run once in a fresh non-interactive `bash` (no caller aliases/functions) after `done` with
+  head+tail `__MUTUALIST_RC__` capture in `write` mode; `read_only` denies early with `validation`; not subject to `deny_commands`), and `hooks` (`"off"` default or `"repo"`: run the repo's `.claude/settings.json` / `settings.local.json` `PreToolUse` and `PostToolUse` command hooks around `Edit`, `Write` and `Bash`; `write` mode only, fixed when the conversation starts, needs `allow_shell` on Node).
+- **`deny_commands`** (plugin option, per-endpoint key, or `config.json` key): comma-separated regular expressions; a `Bash`/`shell` command that matches is refused before the permission gate and before any hook, for example `\bgit\s+(add|commit|push|checkout|reset|stash)\b,\bsed\s+-i`. A guard rail, not a security boundary: a pattern list does not stop a determined bypass such as `bash -c`.
+- **Repo hooks (`hooks: "repo"`)**: one permission request lists every hook command and covers the whole conversation; a denial turns hooks off for it. A hook can only refuse a call (exit code 2 or a `deny` decision); `allow`, `ask` and `updatedInput` are ignored. Not supported: other events, other hook types, the Claude Code transcript at `transcript_path`, hooks from user settings or plugins, the `opencode`/`pi` runners. Approval covers the command text, not the content of a script file a hook names: the model can edit that file afterwards and the next run uses it. A file changed after the model's own write gets the notice `[mutualist] File changed after the write: <path>. Read it again before the next edit.`
 - **Source selection, order, routing, and key files:**
   - Endpoints follow **try order**: the entry with `"default": true` first, then ascending integer `priority`, then entries without `priority` in file order (with the `/config` endpoint `default` first when no entry has `"default": true`, else last).
   - Pass `endpoint` to choose one named source (`only that endpoint, no failover`; on a continuation it must equal the pinned `endpoint`; `endpoint: "default"` picks the `/config` endpoint; omit `endpoint` for the `[default]` choice and failover).
@@ -100,7 +102,8 @@ The mutualist agent sees **zero context** from this session — include every ne
   "compacted": true,
   "compaction": { "step1_pruned_bytes": 0, "step2_handoff": true },
   "compaction_error": "<optional>",
-  "verify": { "command": "<cmd>", "exit_code": 0, "denied": "<true only when refused; then exit_code is null>", "error": "<optional>", "output": "<trimmed output>" }
+  "verify": { "command": "<cmd>", "exit_code": 0, "denied": "<true only when refused; then exit_code is null>", "error": "<optional>", "output": "<trimmed output>" },
+  "hooks_run": [{ "event": "PreToolUse", "matcher": "Bash", "type": "command", "command": "<cmd, redacted, <=120 chars>", "runs": 0, "blocked": 0, "failed": 0, "timed_out": 0, "skipped": "<reason, only when it never runs>" }]
 }
 ```
 

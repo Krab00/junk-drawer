@@ -115,6 +115,7 @@ Set when you enable the plugin (`/plugin` or `/config`):
 | `strip_think_tags` | boolean | `true` | Strip a leading `<think>...</think>` block into `reasoning_content` when separate `reasoning_content` is absent (unclosed leading `<think>` is treated as reasoning only on `finish_reason: "length"`; inherits into `endpoints_file`) | yes |
 | `prefilled_think_tag` | boolean | `false` | For endpoints whose chat template pre-fills `<think>` without returning `reasoning_content`: move leading text up to the first `</think>` into `reasoning_content` (unless `strip_think_tags: false`; not applied to requests sent with reasoning off, where the template pre-fills nothing; inherits into `endpoints_file`) | yes |
 | `snapshot_ignore` | string | `""` | Comma-separated extra directory/file names or relative globs to ignore in `write_root` snapshots (added to `.git`, `node_modules`, `.remember`; inherits into `endpoints_file`) | yes (added to the entry's own list) |
+| `deny_commands` | string | `""` | Comma-separated regular expressions; a `Bash` or `shell` command that any of them matches is refused before the permission gate and before any hook (see "deny_commands" below; a comma inside a pattern needs the array form in `endpoints_file`; inherits into `endpoints_file`) | yes (an entry's own list replaces it; an explicit empty list clears it) |
 
 Setting `mutualist.base_url` via `/config` rejects non-empty URLs lacking `http://` or `https://` immediately.
 
@@ -155,6 +156,7 @@ runner   = builtin
 - `strip_think_tags`: boolean (default `true`; inherits global plugin setting unless overridden)
 - `prefilled_think_tag`: boolean (default `false`; move leading `...</think>` into reasoning for endpoints that pre-fill `<think>`; not applied to requests sent with reasoning off; inherits global plugin setting unless overridden)
 - `snapshot_ignore`: string or string array of extra snapshot ignore names/globs (also supported at top level of `endpoints_file`; added to the global `snapshot_ignore`, not replacing it)
+- `deny_commands`: string or string array of regular expressions (also supported at top level of `endpoints_file`; an entry's own list replaces the global one, `[]` clears it; an invalid pattern fails the call with a configuration error, like any other invalid entry value)
 
 **Upgrading from 0.6.2:** an `endpoints_file` entry no longer takes the `context_tokens` setting. This changes three setups: a positive `context_tokens` (entries used to get that window; now each entry discovers its own, else 32768), `context_tokens: -1` (compaction used to be off for every entry; now it is on for entries), and a `context_tokens` set without a `default` endpoint (it used to reach every entry; now it has no effect). To keep the old behaviour, set `context_tokens` on each file entry that needs it.
 
@@ -251,7 +253,8 @@ Input:
 | `max_output_tokens` | no | Positive integer `max_tokens` per model response |
 | `max_steps` | no | Integer `1..100` (default `50`) model requests per call |
 | `timeout_s` | no | Number `1..600`; whole-call soft deadline checked before each model request (`incomplete` if exceeded) |
-| `verify` | no | Shell command run once by the plugin after `done`, in a fresh non-interactive `bash` (P0.3 permission-gated, 60-line head+tail `__MUTUALIST_RC__` wrapper; aliases and shell functions of the caller's shell are not available; `write` mode only — refused with `validation` in `read_only`) |
+| `verify` | no | Shell command run once by the plugin after `done`, in a fresh non-interactive `bash` (P0.3 permission-gated, 60-line head+tail `__MUTUALIST_RC__` wrapper; aliases and shell functions of the caller's shell are not available; `write` mode only — refused with `validation` in `read_only`; not subject to `deny_commands`) |
+| `hooks` | no | `"off"` (default) or `"repo"`: run the `PreToolUse`/`PostToolUse` command hooks of the repo's `.claude/settings.json` and `.claude/settings.local.json` around the model's `Edit`, `Write` and `Bash` calls (see "Repo hooks" below). `write` mode only; fixed when the conversation starts (a continuation must repeat or omit it); on Node it needs `allow_shell` |
 
 **model routing:** When `model` is passed without `endpoint` on a new conversation, mutualist checks each endpoint's `model` and `models` list; if at least one endpoint lists that id, only those endpoints are tried (in try order), otherwise every endpoint is tried in try order as in 0.6.3. Model routing does not apply to continuations (`mutualist_id` stays pinned to its recorded endpoint).
 
@@ -448,6 +451,7 @@ Result (JSON text):
   command started has closed its output, for example `server &`); `exit_code` is always the command's own exit code. It preserves BOTH the first 60 lines and last 60 lines when long
   (never keeping only tail, suppressing internal wrapper text if aborted/truncated before `__MUTUALIST_RC__`), and appends `[verify]`
   to `.transcript.json`.
+- `hooks_run`: always present, `[]` when `hooks` is `off` or no hook exists: one entry per hook of the conversation's snapshot, `{ event, matcher, type, command (secret-redacted, cut to 120 characters), runs, blocked, failed, timed_out, skipped? }`; the counts are for this call. A hook that is not a command hook is listed with `skipped` and never runs. A timeout counts in both `failed` and `timed_out`.
 - `mode` / `mode_changed`: active mode on every turn result (`mode_changed: "read_only->write"` when explicitly escalated).
 - Structured error denies (`{ deny }`): JSON containing `{ kind, retryable, endpoint?, mutualist_id?, http_status?, server_code?, files_changed?, files_changed_complete?, message }`
   where `kind` is one of `validation | config | unknown_id | busy | missing_tools | permission_denied | auth | rate_limit | model_unavailable | network | timeout | http | runner | context_too_large | aborted | internal`. Every validation, config, or other deny carrying a valid input `mutualist_id` includes `mutualist_id` in the payload.
@@ -612,6 +616,56 @@ Nothing is written under `~/.claude` unless a Claude Code signal is present:
 Override detection explicitly with `JUNK_DRAWER_RUNTIME=claude|codex|agy|kimi|opencode`. `doctor` and `source` do not
 create the data folder; `run` creates (`0700`) and write-probes it before sending any request.
 
+### deny_commands
+
+`deny_commands` is a list of regular expressions (JavaScript syntax, unanchored). A `Bash` / `shell` command the model sends is
+tested against each pattern; the first match refuses the call with `error: tool <name> denied by deny_commands: <pattern>`
+before the permission gate, before `shellRefusal` on Node and before any hook, so a refused command never reaches a prompt. It
+does not apply to `verify` (the caller's own command). Example, refusing the git commands that change a repository and
+in-place `sed`:
+
+```
+\bgit\s+(add|commit|push|checkout|reset|stash)\b,\bsed\s+-i
+```
+
+It is a guard rail for a cooperative model, not a security boundary: a pattern list does not stop a determined bypass such as
+`bash -c "g''it push"`, an encoded command, a script file the model writes first, or another tool that does the same thing.
+Use the permission rules and the sandbox for enforcement.
+
+### Repo hooks
+
+`hooks: "repo"` makes the loop run the command hooks a repository declares for Claude Code. The snapshot is taken once when a
+conversation starts: from `cwd` walk up to the first directory holding a `.git` entry, then read only
+`<root>/.claude/settings.json` and `<root>/.claude/settings.local.json` (never user settings or plugin hooks). The set is stored
+in the conversation history, so a continuation uses the same hooks even if the files change.
+
+- Events: `PreToolUse` and `PostToolUse` for the tools `Edit` (`edit_file`), `Write` (`write_file`) and `Bash` (`shell`). Matchers:
+  empty or `*` is all; letters, digits, `_` and `|` only is an exact tool-name list; anything else is an (unanchored) regular
+  expression, and an invalid one skips the hook. Only `type: "command"` hooks run; each runs in a clean environment
+  (`PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR` and `CLAUDE_PROJECT_DIR`; no API key or plugin secret) with the JSON event on
+  stdin and the call's `cwd`; the default timeout is 60 s, at most 600 s, and a hook past it is stopped.
+- `PreToolUse`: exit code 2, or exit 0 with `hookSpecificOutput.permissionDecision: "deny"` (also the older `decision: "block"`), refuses
+  the call with the hook's text as the tool error. A hook can only refuse: `allow`, `ask` and `updatedInput` are ignored, and the
+  normal permission gate still decides. Any other failure or a timeout lets the call run and is counted in `hooks_run`.
+- `PostToolUse` runs after a call that really ran; exit code 2 text and `additionalContext` are appended to the tool result.
+- Before the first hook runs, one permission request lists every hook command. Each command is checked as the `Bash` tool would
+  check it; a command the rules refuse turns hooks off at once. A denial (or a dismissed prompt) turns hooks off for the whole
+  conversation with a warning, and the model's calls go on without them. The request says that the commands run for the whole
+  conversation without a new request and that a script file a command names is trusted as it is at run time.
+- The loop also notes a file that changed after the model's own `Edit`/`Write` (for example by a formatter hook): the result gets
+  `[mutualist] File changed after the write: <path>. Read it again before the next edit.` This applies with every `hooks` value.
+
+Not supported: any event other than `PreToolUse` and `PostToolUse`; hook types other than `command`; `updatedInput`, and `allow` /
+`ask` decisions; the Claude Code transcript at `transcript_path` (it is empty); hooks from user settings or from plugins; the
+`opencode` and `pi` runners (a snapshot is ignored with the warning `hooks has no effect with the <runner> runner: no hook ran`).
+
+Limits: approval covers the command text, not the content of a script file a hook names. The model can edit such a file after
+approval, and the next run uses the new content. Mutualist does not pin, hash or re-ask for script content; keep hook scripts
+outside `write_root`, or do not use `hooks: "repo"` with a model you do not trust to edit them. On the Claude Code host a hook runs
+inside the session sandbox when it is on (as the `Bash` tool does) and plain when the session sandbox is off or unavailable; on
+Node it runs in the OS sandbox of `allow_shell` (bubblewrap or seatbelt) and, as for `shell`, is refused without a sandbox unless
+`allow_unsandboxed_shell` is set. A timed-out hook on Node is stopped with its whole process group.
+
 ### Policy & `config.json`
 
 Settings and permissions live in `<config home>/mutualist/config.json` (`$XDG_CONFIG_HOME/mutualist/config.json`, else
@@ -619,7 +673,7 @@ Settings and permissions live in `<config home>/mutualist/config.json` (`$XDG_CO
 
 - **All `plugin.json` `userConfig` keys** are supported (`base_url`, `api_key`, `model`, `runner`, `endpoints_file`,
   `context_tokens`, `compact_at_pct`, `retention_days`, `send_chat_template_kwargs`, `reasoning_off_mode`,
-  `strip_think_tags`, `prefilled_think_tag`, `snapshot_ignore`, plus `allow_unsandboxed_runners` which has **no effect on
+  `strip_think_tags`, `prefilled_think_tag`, `snapshot_ignore`, `deny_commands`, plus `allow_unsandboxed_runners` which has **no effect on
   Node**). You can also set `MUTUALIST_ENDPOINTS_FILE` in the environment to override `endpoints_file`. Use `source key`
   instead of `api_key` in `config.json` whenever possible.
 - **Policy keys** (default `false` / unset; every call defaults to `mode: "read_only"`, including continuations that omit
@@ -629,7 +683,7 @@ Settings and permissions live in `<config home>/mutualist/config.json` (`$XDG_CO
     this folder after symlink resolution. Choose a narrow folder (for example the parent directory of your projects) and
     never one that contains or lies inside `configDir`, any Node data folder, the active `endpoints_file`, any
     `api_key_file`, or the mutualist plugin root (overlaps are refused).
-  - `allow_shell` (`boolean`): required for portable `shell` tool calls and `verify` commands (`shell` is omitted from
+  - `allow_shell` (`boolean`): required for portable `shell` tool calls, `verify` commands and `hooks: "repo"` (`shell` is omitted from
     tool schemas unless `true`).
   - `allow_runners` (`boolean`): sole gate required for external CLI runners (`opencode`, `pi`) on Node.
 
