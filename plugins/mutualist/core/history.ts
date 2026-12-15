@@ -390,6 +390,7 @@ export function redactHistoryMetadata(history: History, keys: string[]): History
   if (history.pending_tool_call_id !== undefined) out.pending_tool_call_id = scrub(history.pending_tool_call_id)
   if (history.handoff_summary !== undefined) out.handoff_summary = scrub(history.handoff_summary)
   if (history.runner_session_id !== undefined) out.runner_session_id = scrub(history.runner_session_id)
+  if (history.instructions !== undefined) out.instructions = JSON.parse(scrub(JSON.stringify(history.instructions))) // MUT-15
   if (history.tool_output_refs !== undefined) {
     const refs: Record<string, { path: string; lines: number }> = {}
     for (const [k, v] of Object.entries(history.tool_output_refs)) {
