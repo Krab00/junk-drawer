@@ -148,3 +148,31 @@ test('security: a file whose Edit the policy refused and that Bash changed later
   expect(md).not.toContain('GUARDED')
   expect(md).not.toContain('CHANGED BY SHELL')
 })
+
+test('security: a host Write the policy refused and that Bash changed later is listed as changed by Bash, with no diff and no content', OPTS, async ($, on) => {
+  const w = world(on)
+  w.files.set('/work/guarded.txt', 'GUARDED CONTENT\n')
+  w.fileMtimes.set('/work/guarded.txt', 1000)
+  w.checkTool = (tool, input) => (tool === 'Write' && (input as { file_path?: string }).file_path === '/work/guarded.txt'
+    ? { decision: 'deny', reason: 'protected file' }
+    : { decision: 'allow' })
+  w.exec = () => {
+    w.files.set('/work/guarded.txt', 'CHANGED BY SHELL\n')
+    w.fileMtimes.set('/work/guarded.txt', 5000)
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+  await start($)
+  w.replies.push(
+    toolReply([['Read', { file_path: '/work/guarded.txt' }]]),
+    toolReply([['Write', { file_path: '/work/guarded.txt', content: 'replaced' }]]),
+    toolReply([['Bash', { command: 'sed -i s/a/b/ guarded.txt' }]]),
+    reply({ content: 'ok' }),
+  )
+  const r = out(await run($, { prompt: 'p', report_path: 'report.md' }))
+  expect(r.status).toBe('done')
+  expect(w.toolCalls.filter(c => c.tool === 'Write')).toHaveLength(0)
+  const md = w.files.get('/work/report.md')!
+  expect(md).toContain('- /work/guarded.txt: no diff (changed by Bash)')
+  expect(md).not.toContain('GUARDED')
+  expect(md).not.toContain('CHANGED BY SHELL')
+})

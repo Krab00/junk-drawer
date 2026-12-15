@@ -639,3 +639,26 @@ test('security: write_root itself swapped for a link after the check before the 
   expect(log.writes.filter(p => p.endsWith('report.md'))).toEqual([])
   expect(f.files.has('/outside/report.md')).toBe(false)
 })
+
+test('AC13: report_path is resolved against cwd, not against write_root', async () => {
+  const g = mk()
+  g.replies.push(reply({ content: 'ok' }))
+  const r = parse(await runAgent({ prompt: 'p', cwd: '/work/sub', write_root: '/work', report_path: 'r.md' }, CFG, g.deps))
+  expect(r.report_path).toBe('/work/sub/r.md')
+  expect(g.files.has('/work/sub/r.md')).toBe(true)
+  expect(g.files.has('/work/r.md')).toBe(false)
+})
+
+test('AC16: the verify block of the report holds the 80-line tail of the output, not the whole output', async () => {
+  const lines = Array.from({ length: 100 }, (_, i) => 'line-' + String(i + 1).padStart(3, '0')).join('\n')
+  const f = mk(cmd => (cmd === 'npm test' ? { exitCode: 1, stdout: lines, stderr: '' } : { exitCode: 0, stdout: '', stderr: '' }))
+  f.replies.push(reply({ content: 'ok' }))
+  const r = parse(await runAgent({ prompt: 'p', verify: 'npm test', verify_retries: 0, report_path: 'rep.md' }, CFG, f.deps))
+  expect(r.status).toBe('verify_failed')
+  const md = f.files.get('/work/rep.md')!
+  expect(md).toContain('line-100')
+  expect(md).toContain('line-021')
+  expect(md).not.toContain('line-020')
+  // the result itself keeps the whole (capped) output
+  expect(r.verify.output).toContain('line-001')
+})

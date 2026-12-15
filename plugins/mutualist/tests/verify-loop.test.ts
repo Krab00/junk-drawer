@@ -348,3 +348,37 @@ test('AC11: a CLI runner reached by failover also gives verify_failed on a non-z
   expect(r.status).toBe('verify_failed')
   expect(r.verify_attempts).toBe(1)
 })
+
+test('AC6 + AC11: a pinned opencode conversation continued with a failing verify gives verify_failed, not done', async () => {
+  const f = mk(cmd => (cmd === 'npm test' ? { exitCode: 7, stdout: 'red', stderr: '' } : { exitCode: 0, stdout: '', stderr: '' }))
+  f.files.set(RUNNER_FILE, JSON.stringify({ endpoints: [{ name: 'r', runner: 'opencode', model: 'm' }] }))
+  f.deps.execArgv = async () => ({ exitCode: 0, stdout: runnerOutput('opencode', 'answer'), stderr: '' })
+  const settings = { baseUrl: '', apiKey: '', model: '', endpointsFile: RUNNER_FILE }
+  const first = parse(await runAgent({ prompt: 'p' }, settings, f.deps))
+  expect(first.status).toBe('done')
+  const r = parse(await runAgent({ prompt: 'again', mutualist_id: first.mutualist_id, verify: 'npm test' }, settings, f.deps))
+  expect(r.status).toBe('verify_failed')
+  expect(r.verify.exit_code).toBe(7)
+  expect(saved(f, r.mutualist_id).last_status).toBe('verify_failed')
+})
+
+test('AC6 + AC4: continue: true on an incomplete conversation repairs a failing verify, then gives verify_failed with both runs counted', async () => {
+  const f = mk(cmd => (cmd === 'npm test' ? { exitCode: 3, stdout: 'still red', stderr: '' } : { exitCode: 0, stdout: 'x', stderr: '' }))
+  f.replies.push(toolReply([['shell', { command: 'echo step' }]]))
+  const first = parse(await runAgent({ prompt: 'p', max_steps: 1 }, CFG, f.deps))
+  expect(first.status).toBe('incomplete')
+  f.replies.push(reply({ content: 'final' }), reply({ content: 'final again' }))
+  const r = parse(await runAgent({ prompt: '', continue: true, mutualist_id: first.mutualist_id, verify: 'npm test', verify_retries: 1 }, CFG, f.deps))
+  expect(r.status).toBe('verify_failed')
+  expect(r.verify.exit_code).toBe(3)
+  expect(r.verify_attempts).toBe(2)
+})
+
+test('AC6 + AC9: a repair round that ends the budget gives incomplete with the last run, never done', async () => {
+  const f = mk(cmd => (cmd === 'npm test' ? { exitCode: 1, stdout: 'red', stderr: '' } : { exitCode: 0, stdout: 'x', stderr: '' }))
+  f.replies.push(reply({ content: 'final 1' }), reply({ content: 'final 2' }))
+  const r = parse(await runAgent({ prompt: 'p', verify: 'npm test', max_steps: 2, verify_retries: 5 }, CFG, f.deps))
+  expect(r.status).toBe('incomplete')
+  expect(r.verify.exit_code).toBe(1)
+  expect(r.verify_attempts).toBe(2)
+})
