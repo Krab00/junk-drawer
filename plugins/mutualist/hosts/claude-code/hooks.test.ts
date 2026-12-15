@@ -194,3 +194,22 @@ test('AC14: a hook command list too long to show in full is denied without a pro
   expect(hookRuns(w)).toHaveLength(0)
   expect(r.warnings.join('\n')).toContain('exceeds the safe approval preview length')
 })
+
+test('AC14: a permission check that throws fails closed: hooks are off, no prompt, no hook runs', OPTS, async ($, on) => {
+  const w = world(on)
+  repoWithHooks(w, ['first.sh', 'second.sh'])
+  let checks = 0
+  w.checkTool = (tool, input) => {
+    if (tool === 'Bash' && (input as { command: string }).command === 'first.sh') { checks++; throw new Error('permission engine unavailable') }
+    return { decision: 'allow' }
+  }
+  w.askUser = () => 'Allow these hooks for this conversation'
+  w.replies.push(toolReply([['Bash', args('Bash', { command: 'ls' })]]), reply({ content: 'done' }))
+  await start($)
+  const r = parsed(await run($, { prompt: 'p', hooks: 'repo' }))
+  expect(checks).toBe(1)
+  expect(hookRuns(w)).toHaveLength(0)
+  expect(w.askCalls.filter(a => a.question.includes('repo hook'))).toHaveLength(0)
+  expect(r.warnings.join('\n')).toContain('hooks are off for this conversation')
+  expect(r.warnings.join('\n')).toContain('was denied (')
+})

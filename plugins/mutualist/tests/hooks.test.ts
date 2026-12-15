@@ -1,7 +1,7 @@
 // MUT-16 repo hooks: AC9-AC28 (input, sources, snapshot, permission, matchers, protocol, trace, file-changed notice).
 import { expect, test } from 'claude-code/testing'
 import { runAgent } from '../core/loop'
-import { createToolGuard, hashText, hookToolInput, matcherMatches, MAX_FILE_HASHES } from '../core/hooks'
+import { createToolGuard, hashText, hookToolInput, hookToolName, matcherMatches, MAX_FILE_HASHES } from '../core/hooks'
 import type { ExecResult, History, Settings } from '../core/contract'
 import { fakeTree, reply, toolReply } from './fake-deps'
 
@@ -714,4 +714,95 @@ test('AC14: parallel first calls share one permission request; read_only never r
   finish(g, toolReply([['write_file', { path: 'n.txt', content: 'x', command: 'git push' }]]))
   await run(g, {}, { ...CFG, denyCommands: 'git push' })
   expect(toolTexts(g, 1)[0]).not.toContain('deny_commands')
+})
+
+test('AC15: only the six own names map to a hook tool; names of Object.prototype do not', () => {
+  for (const n of ['constructor', 'toString', 'valueOf', 'hasOwnProperty', '__proto__', 'isPrototypeOf']) expect(hookToolName(n)).toBeUndefined()
+  expect(hookToolName('shell')).toBe('Bash')
+  expect(hookToolName('Edit')).toBe('Edit')
+  expect(hookToolName('Read')).toBeUndefined()
+})
+
+test('AC15: a matcher that is not a string, or not a valid regular expression, skips its hooks with a reason; the others still run', async () => {
+  const f = mk({
+    settings: settingsOf([
+      { matcher: 5 as unknown as string, hooks: [cmd('numeric')] },
+      { matcher: '(', hooks: [cmd('broken-regex')] },
+      { matcher: '[a-', hooks: [cmd('broken-class')] },
+      { matcher: 'Bash', hooks: [cmd('good')] },
+    ]),
+  })
+  finish(f, toolReply([['shell', { command: 'ls' }]]))
+  const r = parse(await run(f, { hooks: 'repo' }))
+  expect(f.calls.map(c => c.command)).toEqual(['good'])
+  expect(f.asks[0]!.commands).toEqual(['good'])
+  const [a, b, c, d] = r.hooks_run
+  expect(a).toMatchObject({ command: 'numeric', runs: 0, skipped: 'matcher is not a string' })
+  expect(b).toMatchObject({ command: 'broken-regex', runs: 0, skipped: 'matcher is not a valid regular expression' })
+  expect(c).toMatchObject({ command: 'broken-class', runs: 0, skipped: 'matcher is not a valid regular expression' })
+  expect(d.skipped).toBeUndefined()
+  expect(d).toMatchObject({ command: 'good', runs: 1 })
+})
+
+test('AC22: a block decision of a PostToolUse hook without a reason (or with a blank one) appends a fixed text; a blank additionalContext appends nothing', async () => {
+  const post = (script: Script) => mk({ settings: settingsOf(undefined, [{ matcher: 'Edit', hooks: [cmd('fmt')] }]), script })
+  const edit = [READA, ['edit_file', { path: 'a.txt', old_string: 'one', new_string: 'uno' }]] as [string, unknown][]
+  for (const out of [{ decision: 'block' }, { decision: 'block', reason: '   ' }, { decision: 'block', reason: 7 }]) {
+    const f = post(() => ({ stdout: JSON.stringify(out) }))
+    finish(f, toolReply(edit))
+    const r = parse(await run(f, { hooks: 'repo' }))
+    expect(toolTexts(f, 1)[1]).toBe('Edited /work/a.txt\n[PostToolUse hook] (blocked without a reason)')
+    expect(r.hooks_run[0]).toMatchObject({ runs: 1, blocked: 1 })
+  }
+  for (const ctx of ['', '   \n', 5]) {
+    const f = post(() => ({ stdout: JSON.stringify({ hookSpecificOutput: { additionalContext: ctx } }) }))
+    finish(f, toolReply(edit))
+    await run(f, { hooks: 'repo' })
+    expect(toolTexts(f, 1)[1]).toBe('Edited /work/a.txt')
+  }
+})
+
+test('AC27: the 120-character cut never leaves half of a surrogate pair; a whole pair that ends exactly at 120 stays', async () => {
+  const trace = async (command: string) => {
+    const f = mk({ settings: settingsOf([{ matcher: 'Bash', hooks: [cmd(command)] }]) })
+    finish(f, toolReply([['shell', { command: 'ls' }]]))
+    return parse(await run(f, { hooks: 'repo' })).hooks_run[0].command as string
+  }
+  const half = await trace('x'.repeat(119) + '\u{1F600}tail') // the pair starts at index 119: its first half is the 120th unit
+  expect(half).toBe('x'.repeat(119))
+  expect(/[\ud800-\udfff]/.test(half)).toBe(false)
+  const whole = await trace('x'.repeat(118) + '\u{1F600}tail') // the pair fills units 118 and 119
+  expect(whole).toBe('x'.repeat(118) + '\u{1F600}')
+  expect((await trace('x'.repeat(120) + 'tail')).length).toBe(120)
+})
+
+test('AC14: the reason of a denied permission request is redacted in the warning, also when the request throws', async () => {
+  const f = mk({ settings: settingsOf(PRE_ALL) })
+  f.deps.askHooksPermission = async () => ({ allowed: false, reason: 'refused with ' + KEY })
+  finish(f, toolReply([['shell', { command: 'ls' }]]))
+  const r = parse(await run(f, { hooks: 'repo' }))
+  const w = r.warnings.join('\n')
+  expect(w).toContain('hooks are off for this conversation')
+  expect(w).toContain('refused with [redacted]')
+  expect(w).not.toContain(KEY)
+  const g = mk({ settings: settingsOf(PRE_ALL) })
+  g.deps.askHooksPermission = async () => { throw new Error('boom ' + KEY) }
+  finish(g, toolReply([['shell', { command: 'ls' }]]))
+  const w2 = parse(await run(g, { hooks: 'repo' })).warnings.join('\n')
+  expect(w2).toContain('boom [redacted]')
+  expect(w2).not.toContain(KEY)
+})
+
+test('AC14: the guard itself redacts the reason it puts into the denial warning (before any later pass over warnings)', async () => {
+  for (const ask of [async () => ({ allowed: false as const, reason: 'no ' + KEY }), async (): Promise<never> => { throw new Error('boom ' + KEY) }]) {
+    const f = mk({ settings: settingsOf(PRE_ALL) })
+    f.deps.askHooksPermission = ask
+    const warnings: string[] = []
+    const snapshot = { root: '/work', hooks: [{ event: 'PreToolUse' as const, matcher: '*', type: 'command', command: 'g' }] }
+    const guard = createToolGuard({ deps: f.deps, conversationId: 'c', snapshot, redact: x => x.split(KEY).join('[redacted]'), warn: w => warnings.push(w), markDirty: () => {} })
+    await guard.run('shell', { command: 'a' }, '/work', 'write', async () => ({ text: 'ok', executed: true, ok: true, toolName: 'shell' }))
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('[redacted]')
+    expect(warnings[0]).not.toContain(KEY)
+  }
 })
