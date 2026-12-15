@@ -169,7 +169,30 @@ const unquote = (s: string): string => {
   const t = s.trim()
   return t.length >= 2 && ((t[0] === '"' && t.at(-1) === '"') || (t[0] === "'" && t.at(-1) === "'")) ? t.slice(1, -1) : t
 }
-const splitGlobs = (s: string): string[] => s.split(',').map(unquote).filter(g => g !== '')
+// Splits at commas outside quotes and outside {a,b}.
+function splitTop(s: string, quotes: boolean): string[] {
+  const out: string[] = []
+  let depth = 0
+  let quote: string | undefined
+  let cur = ''
+  for (const c of s) {
+    if (quote !== undefined) {
+      if (c === quote) quote = undefined
+    } else if (quotes && (c === '"' || c === "'")) quote = c
+    else if (c === '{') depth++
+    else if (c === '}' && depth > 0) depth--
+    else if (c === ',' && depth === 0) {
+      out.push(cur)
+      cur = ''
+      continue
+    }
+    cur += c
+  }
+  out.push(cur)
+  return out
+}
+// A comma-separated scalar or the inside of an inline list: items may be quoted, and a quoted item may hold more globs.
+const splitGlobs = (s: string): string[] => splitTop(s, true).flatMap(it => splitTop(unquote(it), false)).map(g => g.trim()).filter(g => g !== '')
 
 // The frontmatter of a rule: { body } without frontmatter (AC21), globs when it has paths:, or an error (AC22).
 export function parseRule(raw: string): { body: string; globs?: string[] } | { error: string } {

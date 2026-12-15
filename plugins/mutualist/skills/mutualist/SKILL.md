@@ -54,6 +54,12 @@ Permission & containment gates:
   default `50`), `timeout_s` (`1..600` whole-call soft deadline), `continue` (`true` to resume an `incomplete`
   conversation without a user turn; rejected on `done`), and `verify` (shell check run once in a fresh non-interactive `bash` (no caller aliases/functions) after `done` with
   head+tail `__MUTUALIST_RC__` capture in `write` mode; `read_only` denies early with `validation`).
+- **Repo rules, skills and the standing prompt** (`builtin` runner, first call of a conversation): `instructions` (`"auto"` default, `"off"`, or an array of paths relative to `cwd`) loads the repo's `AGENTS.md` and `CLAUDE.md` from the git root down to `cwd` (with their `@path` imports), then the rules in `.claude/rules/`, as labelled sections in a user message before your prompt; your prompt wins when they conflict, so you need not repeat the repo rules in the brief. `skills` (1 to 8 names) sends the full `SKILL.md` of each named skill (`<git root>/.claude/skills`, `<git root>/.agents/skills`, then `~/.claude/skills`; a missing name is a `validation` error). The `standing_prompt` plugin option (or the key of an `endpoints_file` entry) adds endpoint-specific text to the system prompt. The result field `instructions_loaded` lists what was loaded and what was skipped (with the reason), never the standing prompt text.
+  - The default `"auto"` changes the request for existing callers in a repo that has instruction files. Pass `instructions: "off"` to keep the old request.
+  - A rule without `paths:` is loaded at the start; a rule with `paths:` is appended to the result of the first built-in file tool call on a matching file. No new runtime dependency is added for the glob matching of `paths:`; the matcher of the `write_root` snapshot ignores is reused.
+  - On a continuation call `instructions` and `skills` are ignored with an entry in `warnings`.
+  - For the `opencode` and `pi` runners `instructions`, `skills` and `standing_prompt` have no effect and `instructions_loaded` is an empty list.
+  - Doctor shows `standing_prompt: set` or `not set` for each endpoint, never the text.
 - **Source selection, order, routing, and key files:**
   - Endpoints follow **try order**: the entry with `"default": true` first, then ascending integer `priority`, then entries without `priority` in file order (with the `/config` endpoint `default` first when no entry has `"default": true`, else last).
   - Pass `endpoint` to choose one named source (`only that endpoint, no failover`; on a continuation it must equal the pinned `endpoint`; `endpoint: "default"` picks the `/config` endpoint; omit `endpoint` for the `[default]` choice and failover).
@@ -100,7 +106,8 @@ The mutualist agent sees **zero context** from this session — include every ne
   "compacted": true,
   "compaction": { "step1_pruned_bytes": 0, "step2_handoff": true },
   "compaction_error": "<optional>",
-  "verify": { "command": "<cmd>", "exit_code": 0, "denied": "<true only when refused; then exit_code is null>", "error": "<optional>", "output": "<trimmed output>" }
+  "verify": { "command": "<cmd>", "exit_code": 0, "denied": "<true only when refused; then exit_code is null>", "error": "<optional>", "output": "<trimmed output>" },
+  "instructions_loaded": { "entries": [{ "path": "AGENTS.md", "kind": "instructions | rule | skill", "tokens": 0, "when": "start | lazy", "skipped": "<reason, only when not loaded>", "matched_path": "<rule appended lazily>" }, { "kind": "standing_prompt", "source": "plugin option | <endpoint name>", "tokens": 0 }], "total_tokens": 0 }
 }
 ```
 

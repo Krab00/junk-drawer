@@ -115,6 +115,7 @@ Set when you enable the plugin (`/plugin` or `/config`):
 | `strip_think_tags` | boolean | `true` | Strip a leading `<think>...</think>` block into `reasoning_content` when separate `reasoning_content` is absent (unclosed leading `<think>` is treated as reasoning only on `finish_reason: "length"`; inherits into `endpoints_file`) | yes |
 | `prefilled_think_tag` | boolean | `false` | For endpoints whose chat template pre-fills `<think>` without returning `reasoning_content`: move leading text up to the first `</think>` into `reasoning_content` (unless `strip_think_tags: false`; not applied to requests sent with reasoning off, where the template pre-fills nothing; inherits into `endpoints_file`) | yes |
 | `snapshot_ignore` | string | `""` | Comma-separated extra directory/file names or relative globs to ignore in `write_root` snapshots (added to `.git`, `node_modules`, `.remember`; inherits into `endpoints_file`) | yes (added to the entry's own list) |
+| `standing_prompt` | string | `""` | Text added to the system prompt of every `builtin` call, after the built-in text (for example rules for a small model such as "add the import in the same edit as its first use"); not used by the `opencode` and `pi` runners | replaced, not added to: an entry's own `standing_prompt` wins for that endpoint |
 
 Setting `mutualist.base_url` via `/config` rejects non-empty URLs lacking `http://` or `https://` immediately.
 
@@ -155,6 +156,7 @@ runner   = builtin
 - `strip_think_tags`: boolean (default `true`; inherits global plugin setting unless overridden)
 - `prefilled_think_tag`: boolean (default `false`; move leading `...</think>` into reasoning for endpoints that pre-fill `<think>`; not applied to requests sent with reasoning off; inherits global plugin setting unless overridden)
 - `snapshot_ignore`: string or string array of extra snapshot ignore names/globs (also supported at top level of `endpoints_file`; added to the global `snapshot_ignore`, not replacing it)
+- `standing_prompt`: string; text added to the system prompt for this endpoint after the built-in text; it replaces the global `standing_prompt` for this endpoint (an empty string means none)
 
 **Upgrading from 0.6.2:** an `endpoints_file` entry no longer takes the `context_tokens` setting. This changes three setups: a positive `context_tokens` (entries used to get that window; now each entry discovers its own, else 32768), `context_tokens: -1` (compaction used to be off for every entry; now it is on for entries), and a `context_tokens` set without a `default` endpoint (it used to reach every entry; now it has no effect). To keep the old behaviour, set `context_tokens` on each file entry that needs it.
 
@@ -252,6 +254,8 @@ Input:
 | `max_steps` | no | Integer `1..100` (default `50`) model requests per call |
 | `timeout_s` | no | Number `1..600`; whole-call soft deadline checked before each model request (`incomplete` if exceeded) |
 | `verify` | no | Shell command run once by the plugin after `done`, in a fresh non-interactive `bash` (P0.3 permission-gated, 60-line head+tail `__MUTUALIST_RC__` wrapper; aliases and shell functions of the caller's shell are not available; `write` mode only — refused with `validation` in `read_only`) |
+| `instructions` | no | `"auto"` (default), `"off"`, or an array of paths relative to `cwd`. `"auto"` loads the repo's `AGENTS.md` and `CLAUDE.md` (see below); an array loads exactly those paths; any other value is a `validation` error. `builtin` runner only, first call of a conversation only |
+| `skills` | no | Array of 1 to 8 skill names matching `[A-Za-z0-9._-]+`. The full `SKILL.md` of each is sent to the model (see below). `builtin` runner only, first call of a conversation only |
 
 **model routing:** When `model` is passed without `endpoint` on a new conversation, mutualist checks each endpoint's `model` and `models` list; if at least one endpoint lists that id, only those endpoints are tried (in try order), otherwise every endpoint is tried in try order as in 0.6.3. Model routing does not apply to continuations (`mutualist_id` stays pinned to its recorded endpoint).
 
@@ -448,9 +452,26 @@ Result (JSON text):
   command started has closed its output, for example `server &`); `exit_code` is always the command's own exit code. It preserves BOTH the first 60 lines and last 60 lines when long
   (never keeping only tail, suppressing internal wrapper text if aborted/truncated before `__MUTUALIST_RC__`), and appends `[verify]`
   to `.transcript.json`.
+- `instructions_loaded`: `{ entries, total_tokens }`, what the instruction loader, the rules, the skills and the standing prompt put into the request (see above); an empty list for `"off"` and for the `opencode` and `pi` runners.
 - `mode` / `mode_changed`: active mode on every turn result (`mode_changed: "read_only->write"` when explicitly escalated).
 - Structured error denies (`{ deny }`): JSON containing `{ kind, retryable, endpoint?, mutualist_id?, http_status?, server_code?, files_changed?, files_changed_complete?, message }`
   where `kind` is one of `validation | config | unknown_id | busy | missing_tools | permission_denied | auth | rate_limit | model_unavailable | network | timeout | http | runner | context_too_large | aborted | internal`. Every validation, config, or other deny carrying a valid input `mutualist_id` includes `mutualist_id` in the payload.
+
+#### Instructions, rules, standing prompt and skills
+
+On a new conversation with the `builtin` runner, mutualist can give the model the repo's own rules, so a caller does not repeat them in every brief.
+
+- **Instruction files (`instructions: "auto"`, the default).** The plugin walks from `cwd` up to the git root (both included; outside a git repository only `cwd`) and takes each `AGENTS.md` and each `CLAUDE.md`; two names that resolve to one real file count once. An `@path` token outside code spans and code blocks that names an existing file is an import: that file is loaded as its own section after the file that imports it (nested to depth 5, a cycle is loaded once). A file that resolves outside the git root, or under a read deny root, is not loaded and is listed in the trace as skipped, with the reason.
+- **Where the text goes.** The sections are one user-role message before the caller's prompt, one labelled section per file (`[instructions: <repo-relative path>]`, from the git root down to `cwd`). They are not in the system prompt, which gains one fixed paragraph: the labelled sections are the repo's rules for this work, the caller's prompt wins when they conflict, and they were written for another agent, so parts that name tools the model does not have are ignored. The secret redaction of tool results applies to this text. A compaction keeps the sections in the request.
+- **Cap.** The loaded text is capped at 30000 tokens (the plugin's token estimate, UTF-8 bytes / 4); over the cap rules are dropped first, then the files farthest from `cwd`, and the dropped ones are listed as skipped.
+- **Lazy loading.** When a built-in file tool (`Read`, `Edit`, `Write`, `read_file`, `edit_file`, `write_file`) first touches a file below `cwd`, each `AGENTS.md` or `CLAUDE.md` of the folders between `cwd` (excluded) and the file's folder (included) that is not loaded yet is appended to that tool result, once per conversation. The state is stored in the conversation history.
+- **Rules (`.claude/rules/**/*.md`).** With `"auto"` the plugin reads every `*.md` file under `<git root>/.claude/rules/` at any depth (`cwd/.claude/rules/` outside a git repository). A rule without `paths:` is loaded at the start; a rule with `paths:` is appended to the result of the first built-in file tool call on a matching file. A rule without `paths:` comes after the instruction files, as a section `[rule: <path>]`, and counts toward the cap. A `paths:` value is a YAML list of globs or one comma-separated string; the globs support `*`, `**` and `{a,b}` and match the git-root-relative path of the file; each rule is appended once per conversation. The frontmatter is not sent. A rule whose frontmatter cannot be parsed is not loaded and is listed as skipped; the call goes on. No new runtime dependency is added for the glob matching of `paths:`; the matcher of the `write_root` snapshot ignores is reused.
+- **An array of paths** loads exactly those paths (relative to `cwd`) and their imports, with no walk, no rules and no lazy loading; a path that does not exist is a `validation` error; the root and deny rules above apply. With `"off"` nothing is loaded. With `instructions: "off"` the request is the same as without this feature.
+- **`skills`.** For each name the plugin takes the first of `<git root>/.claude/skills/<name>/SKILL.md`, `<git root>/.agents/skills/<name>/SKILL.md`, `~/.claude/skills/<name>/SKILL.md` that exists (a file that resolves outside the git root, or outside `~/.claude/skills`, or under a read deny root, is not used). A name with no file is a `validation` error that lists the tried paths, and no request is made. The full text of each skill is a labelled section (`[skill: <name> (<path>)]`) in the same user message, after the instruction sections, also with `instructions: "off"`. Skills count toward the cap; auto-loaded files and rules are dropped first, and skills alone over the cap are a `validation` error that gives the sizes. There is no skills index.
+- **`standing_prompt`.** The plugin option `standing_prompt` (and the `standing_prompt` key of an `endpoints_file` entry, which replaces the option for that endpoint) is text added to the system prompt after the built-in text, with every value of `instructions`. Without one the system prompt is unchanged. Doctor shows `standing_prompt: set` or `not set` for each endpoint, never the text.
+- **Result.** `instructions_loaded: { entries, total_tokens }`: one entry per file, rule or skill with `path`, `kind` (`"instructions"`, `"rule"` or `"skill"`), `tokens`, `when` (`"start"` or `"lazy"`), `matched_path` (a rule appended lazily) and, for a file that was not loaded, `skipped` with the reason; one entry `kind: "standing_prompt"` with its `source` (`plugin option` or the endpoint name) and `tokens`, never the text. With `"off"` and no standing prompt the list is empty.
+- **Continuations and other runners.** On a continuation call `instructions` and `skills` are ignored with an entry in `warnings`. The start sections stay in the history and the lazy-load state persists. For the `opencode` and `pi` runners `instructions`, `skills` and `standing_prompt` have no effect and `instructions_loaded` is an empty list.
+- **Upgrading from 0.8.1.** The default `"auto"` changes the request for existing callers in a repo that has instruction files. Pass `instructions: "off"` to keep the request as it was.
 
 ### `mcp__mutualist__Doctor` (deferred)
 
@@ -462,7 +483,7 @@ runs permission-gated `--version` probes). Accepts `{ probe_model?: boolean, end
   permission-gated `--version` for CLI runners), `model_probed` (`true` only when `probe_model: true` actually sent `POST /chat/completions`),
   `reachable_note` (one-line explanation of what `reachable` measured; with `probe_model: true`, an endpoint whose `GET /models` fails is not probed and the note says "the model probe (probe_model: true) was skipped because GET /models failed"), `models_count?`, `context_tokens?`, `context_tokens_source`
   (`configured | discovered | server_limit | default | disabled`), `sample_models?` (up to 10), `runner_version?`, `warnings?` (when unsandboxed),
-  `latency_ms?`, optional `probe_ok?`, and redacted `error?`
+  `latency_ms?`, optional `probe_ok?`, `standing_prompt` (`"set"` or `"not set"`, never the text), and redacted `error?`
 - `available_tools`, `missing_required_tools: { read_only, write }`, `missing_optional_tools`
 - `permission_sample`: `{ Read, Edit, Bash }` verdicts in `cwd` including `{ decision, reason?, sample }` (`Bash` probes `"python3 -c 'print(1)'"`)
 
@@ -619,7 +640,7 @@ Settings and permissions live in `<config home>/mutualist/config.json` (`$XDG_CO
 
 - **All `plugin.json` `userConfig` keys** are supported (`base_url`, `api_key`, `model`, `runner`, `endpoints_file`,
   `context_tokens`, `compact_at_pct`, `retention_days`, `send_chat_template_kwargs`, `reasoning_off_mode`,
-  `strip_think_tags`, `prefilled_think_tag`, `snapshot_ignore`, plus `allow_unsandboxed_runners` which has **no effect on
+  `strip_think_tags`, `prefilled_think_tag`, `snapshot_ignore`, `standing_prompt`, plus `allow_unsandboxed_runners` which has **no effect on
   Node**). You can also set `MUTUALIST_ENDPOINTS_FILE` in the environment to override `endpoints_file`. Use `source key`
   instead of `api_key` in `config.json` whenever possible.
 - **Policy keys** (default `false` / unset; every call defaults to `mode: "read_only"`, including continuations that omit

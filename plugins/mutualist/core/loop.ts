@@ -1083,11 +1083,17 @@ async function turn(
   }
 
   // MUT-15: the AC6 paragraph and the endpoint's standing prompt, added to the system message of each request.
+  let sysWithExtra: { plain: Message; sent: Message } | undefined
   const withSystemExtra = (msgs: Message[], ep?: Endpoint): Message[] => {
     const extra = systemExtraLines(history.instructions, standingPromptFor(ep, settings))
     if (extra.length === 0 || msgs[0]?.role !== 'system') return msgs
-    return [redactMessage({ role: 'system', content: msgs[0].content + '\n' + extra.join('\n') }, keys), ...msgs.slice(1)]
+    const sent = redactMessage({ role: 'system', content: msgs[0].content + '\n' + extra.join('\n') }, keys)
+    sysWithExtra = { plain: msgs[0], sent }
+    return [sent, ...msgs.slice(1)]
   }
+  // The messages of a built request go back into the history without the added lines (they are rebuilt for each request).
+  const withoutSystemExtra = (msgs: Message[]): Message[] =>
+    sysWithExtra !== undefined && msgs[0]?.role === 'system' && msgs[0].content === sysWithExtra.sent.content ? [sysWithExtra.plain, ...msgs.slice(1)] : msgs
 
   const buildReq = (model: string, ep?: Endpoint, reasoningOverride?: ReasoningLevel): ChatRequest | null => {
     const schemas = toolSchemas(deps, effectiveMode, resolvedHostTools, allowQuestions)
@@ -1433,7 +1439,7 @@ async function turn(
         if (dirty) await save('incomplete', 'other')
         return fail('context_too_large', false, 'the conversation is too large to send to the model', endpoint.name)
       }
-      history.messages = body.messages
+      history.messages = withoutSystemExtra(body.messages)
       sentBody = body
       r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys, { budget, stats })
       if ('error' in r && r.httpStatus === 400 && CONTEXT_OVERFLOW_RE.test(r.error) && !overflowRetried) {
@@ -1447,7 +1453,7 @@ async function turn(
             if (dirty) await save('incomplete', 'other')
             return fail('context_too_large', false, 'the conversation is too large to send to the model', endpoint.name)
           }
-          history.messages = body.messages
+          history.messages = withoutSystemExtra(body.messages)
           sentBody = body
           r = await requestCompletion(endpoint, { ...body, model: history.model }, deps, keys, { budget, stats })
         }
@@ -1550,7 +1556,7 @@ async function turn(
         if (missingErr) return missingErr
         let body = buildReq(model, e)
         if (!body) return fail('context_too_large', false, 'the conversation is too large to send to the model', e.name)
-        history.messages = body.messages
+        history.messages = withoutSystemExtra(body.messages)
         sentBody = body
         void startDiscovery(e, model) // D1: runs beside the first request
         r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
@@ -1560,7 +1566,7 @@ async function turn(
             overflowRetried = true
             body = buildReq(model, e)
             if (body) {
-              history.messages = body.messages
+              history.messages = withoutSystemExtra(body.messages)
               sentBody = body
               r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
             }
@@ -1570,7 +1576,7 @@ async function turn(
             if (didCompact) {
               body = buildReq(model, e)
               if (body) {
-                history.messages = body.messages
+                history.messages = withoutSystemExtra(body.messages)
                 sentBody = body
                 r = await requestCompletion(e, { ...body, model }, deps, keys, { budget, stats })
               }
