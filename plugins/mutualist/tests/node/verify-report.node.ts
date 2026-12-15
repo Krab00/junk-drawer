@@ -106,7 +106,7 @@ test('AC12: every text under plugins/ that lists the statuses done, needs_input 
 })
 
 test('AC12 + AC23: the tool description, the README and SKILL.md describe verify_retries, verify_attempts, verify_failed, report_path and report_written', () => {
-  const description = buildToolDescription({ baseUrl: 'https://x.invalid/v1', apiKey: 'k', model: 'm' }, { endpoints: [] }, true)
+  const description = buildToolDescription({ baseUrl: 'https://api.example.invalid/v1', apiKey: 'k', model: 'm' }, { endpoints: [] }, true)
   const readme = readFileSync(join(PLUGIN_ROOT, 'README.md'), 'utf8')
   const skill = readFileSync(join(PLUGIN_ROOT, 'skills', 'mutualist', 'SKILL.md'), 'utf8')
   for (const [name, text] of [['tool description', description], ['README', readme], ['SKILL.md', skill]] as const) {
