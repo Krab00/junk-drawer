@@ -181,3 +181,16 @@ test('AC23: a hook that runs past its timeout is counted and does not block the 
   expect(r.hooks_run[0]).toMatchObject({ failed: 1, timed_out: 1, blocked: 0 })
   expect(w.toolCalls.map(c => c.tool)).toEqual(['Bash'])
 })
+
+test('AC14: a hook command list too long to show in full is denied without a prompt', OPTS, async ($, on) => {
+  const w = world(on)
+  repoWithHooks(w, ['x'.repeat(2500), 'y'.repeat(2500)])
+  w.checkTool = () => ({ decision: 'ask' })
+  w.askUser = () => 'Allow these hooks for this conversation'
+  w.replies.push(toolReply([['Bash', args('Bash', { command: 'ls' })]]), reply({ content: 'done' }))
+  await start($)
+  const r = parsed(await run($, { prompt: 'p', hooks: 'repo' }))
+  expect(w.askCalls.filter(a => a.question.includes('repo hook'))).toHaveLength(0)
+  expect(hookRuns(w)).toHaveLength(0)
+  expect(r.warnings.join('\n')).toContain('exceeds the safe approval preview length')
+})

@@ -1,7 +1,7 @@
 // MUT-16 repo hooks: AC9-AC28 (input, sources, snapshot, permission, matchers, protocol, trace, file-changed notice).
 import { expect, test } from 'claude-code/testing'
 import { runAgent } from '../core/loop'
-import { hashText, hookToolInput, matcherMatches } from '../core/hooks'
+import { createToolGuard, hashText, hookToolInput, matcherMatches, MAX_FILE_HASHES } from '../core/hooks'
 import type { ExecResult, History, Settings } from '../core/contract'
 import { fakeTree, reply, toolReply } from './fake-deps'
 
@@ -652,4 +652,66 @@ test('AC28: with an opencode or pi runner hooks has no effect and warnings says 
     const r3 = parse(await run(g, {}, s))
     expect(r3.warnings ?? []).not.toContain(`hooks has no effect with the ${runner} runner: no hook ran`)
   }
+})
+
+test('AC16: a command hook whose command is only whitespace does not run and is listed as skipped', async () => {
+  const f = mk({ settings: settingsOf([{ matcher: '*', hooks: [cmd('   \t'), cmd('real')] }]) })
+  finish(f, toolReply([['shell', { command: 'ls' }]]))
+  const r = parse(await run(f, { hooks: 'repo' }))
+  expect(f.calls.map(c => c.command)).toEqual(['real'])
+  expect(r.hooks_run[0]).toMatchObject({ runs: 0 })
+  expect(r.hooks_run[0].skipped).toContain('missing or empty')
+})
+
+test('AC22: hook text longer than 4000 characters is cut with a marker; 4000 exactly is kept whole', async () => {
+  for (const [len, cut] of [[4000, false], [4001, true]] as const) {
+    const f = mk({ settings: settingsOf(undefined, [{ matcher: '*', hooks: [cmd('after')] }]), script: () => ({ exitCode: 2, stderr: 'x'.repeat(len) }) })
+    finish(f, toolReply([['shell', { command: 'ls' }]]))
+    await run(f, { hooks: 'repo' })
+    const t = toolTexts(f, 1)[0]!
+    expect(t).toContain('[PostToolUse hook] ' + 'x'.repeat(4000))
+    expect(t.includes('[hook output truncated]')).toBe(cut)
+    expect(t.includes('x'.repeat(4001))).toBe(false)
+  }
+})
+
+test('AC23: an aborted call runs no further hook (the stop signal is looked at before each hook)', async () => {
+  const f = mk({ settings: settingsOf([{ matcher: '*', hooks: [cmd('first'), cmd('second')] }]), script: c => { if (c.command === 'first') f.abort(); return {} } })
+  finish(f, toolReply([['shell', { command: 'ls' }]]))
+  await run(f, { hooks: 'repo' })
+  expect(f.calls.map(c => c.command)).toEqual(['first'])
+})
+
+test('AC26: only the newest 500 written files are remembered for the notice', async () => {
+  const f = mk({})
+  asHost(f)
+  const n = MAX_FILE_HASHES + 2
+  for (let i = 0; i < n; i++) f.files.set('/work/f' + i + '.txt', 'c' + i)
+  finish(f, toolReply(Array.from({ length: n }, (_, i) => [['Read', { file_path: 'f' + i + '.txt' }], ['Write', { file_path: 'f' + i + '.txt', content: 'c' + i }]] as [string, unknown][]).flat()))
+  const r = parse(await run(f, {}))
+  const keys = Object.keys(hist(f, r.mutualist_id).file_hashes ?? {})
+  expect(keys).toHaveLength(MAX_FILE_HASHES)
+  expect(keys).not.toContain('/work/f0.txt')
+  expect(keys).not.toContain('/work/f1.txt')
+  expect(keys).toContain('/work/f' + (n - 1) + '.txt')
+})
+
+test('AC14: parallel first calls share one permission request; read_only never runs hooks; deny_commands only judges Bash', async () => {
+  const f = mk({ settings: settingsOf(PRE_ALL) })
+  let asked = 0
+  let ran = 0
+  f.deps.askHooksPermission = async () => { asked++; await new Promise(r => setTimeout(r, 20)); return { allowed: true } }
+  f.deps.execHook = async () => { ran++; return { exitCode: 0, stdout: '', stderr: '' } }
+  const snapshot = { root: '/work', hooks: [{ event: 'PreToolUse' as const, matcher: '*', type: 'command', command: 'g' }] }
+  const guard = createToolGuard({ deps: f.deps, conversationId: 'c', snapshot, redact: x => x, warn: () => {}, markDirty: () => {} })
+  const inner = async () => ({ text: 'ok', executed: true, ok: true, toolName: 'shell' })
+  await Promise.all([guard.run('shell', { command: 'a' }, '/work', 'write', inner), guard.run('shell', { command: 'b' }, '/work', 'write', inner)])
+  expect([asked, ran]).toEqual([1, 2])
+  await guard.run('shell', { command: 'c' }, '/work', 'read_only', inner)
+  expect(ran).toBe(2)
+  // a file tool carrying a "command" argument is not a shell command
+  const g = mk({})
+  finish(g, toolReply([['write_file', { path: 'n.txt', content: 'x', command: 'git push' }]]))
+  await run(g, {}, { ...CFG, denyCommands: 'git push' })
+  expect(toolTexts(g, 1)[0]).not.toContain('deny_commands')
 })
