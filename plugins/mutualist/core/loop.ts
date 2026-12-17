@@ -7,6 +7,7 @@ import {
   MAX_INLINE_RETRY_AFTER_S,
   MAX_REQUESTS,
   MAX_STEPS_CAP,
+  MAX_TIMEOUT_S,
   MAX_TOOL_OUTPUT_CHARS,
   REASONING_LEVELS,
   SHELL_DEFAULT_TIMEOUT_S,
@@ -154,6 +155,13 @@ function systemPrompt(
       ? 'Read a file before editing; Read in full before overwriting; never rewrite an unread file.'
       : 'Read a file with read_file before editing; read it in full before overwriting; never rewrite an unread file.',
     largeFileRule,
+    ...(mode === 'write'
+      ? [
+          usesHost
+            ? 'Do not redirect command or test output to /tmp or outside write_root; long output is saved automatically and readable via Read.'
+            : 'Do not redirect command or test output to /tmp or outside write_root; long output is saved automatically and readable via read_file.',
+        ]
+      : []),
     ...(mode === 'read_only'
       ? ['Direct text answers are always allowed in read_only mode.']
       : []),
@@ -346,9 +354,9 @@ export async function runAgent(
   }
   if (
     i.timeout_s !== undefined &&
-    (typeof i.timeout_s !== 'number' || !Number.isFinite(i.timeout_s) || i.timeout_s < 1 || i.timeout_s > 600)
+    (typeof i.timeout_s !== 'number' || !Number.isFinite(i.timeout_s) || i.timeout_s < 1 || i.timeout_s > MAX_TIMEOUT_S)
   ) {
-    return makeDeny('validation', false, 'timeout_s must be a number between 1 and 600', idExtra)
+    return makeDeny('validation', false, `timeout_s must be a number between 1 and ${MAX_TIMEOUT_S}`, idExtra)
   }
   if (i.verify !== undefined && (typeof i.verify !== 'string' || i.verify.trim() === '')) {
     return makeDeny('validation', false, 'verify must be a non-empty string command', idExtra)

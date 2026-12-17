@@ -27,11 +27,14 @@ test('AC3 + AC6: session.start registers Agent (not deferred) and Doctor (deferr
   expect(schema.properties.max_output_tokens!.type).toBe('integer')
   expect(schema.properties.max_steps!.type).toBe('integer')
   expect(schema.properties.timeout_s!.type).toBe('number')
+  expect((schema.properties.timeout_s as { maximum?: number }).maximum).toBe(1800)
   expect(Object.keys(schema.properties).sort()).toEqual([
     'allow_questions', 'continue', 'cwd', 'endpoint', 'hooks', 'instructions', 'max_output_tokens', 'max_steps', 'mode', 'model', 'mutualist_id', 'prompt', 'reasoning', 'report_path', 'skills', 'timeout_s', 'verify', 'verify_retries', 'write_root',
   ])
   expect(r.description as string).toContain('default (builtin, ' + MODEL + ')')
   expect(r.description as string).toContain('Read, Edit, Write, Grep, Glob, Bash, ask_caller')
+  expect(r.description as string).toContain('timeout_s (1..1800)')
+  expect((r.description as string).length).toBeLessThanOrEqual(4096)
   expect(r.description as string).toContain('Parallel calls OK; isolate write_root and report_path per writer.')
   expect(r.description as string).not.toContain(KEY)
 

@@ -6,9 +6,10 @@ export const DOCTOR_TOOL_NAME = 'Doctor'
 export const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 export const MAX_REQUESTS = 50 // default model requests per tool call
 export const MAX_STEPS_CAP = 100
+export const MAX_TIMEOUT_S = 1800
 export const MAX_ATTEMPTS = 5 // HTTP attempts per model request
 export const RETRY_STATUSES = [429, 503, 529]
-export const MAX_INLINE_RETRY_AFTER_S = 3
+export const MAX_INLINE_RETRY_AFTER_S = 15
 export const REQUEST_TIMEOUT_MS = 600_000
 export const MAX_TOOL_OUTPUT_CHARS = 30_000
 export const PORTABLE_SEARCH_MAX_RESULTS = 200
@@ -57,7 +58,7 @@ export const INPUT_SCHEMA = {
     allow_questions: { type: 'boolean', description: 'Allow the agent to pause with ask_caller. Omitted: questions allowed, but in read_only a first-action question is auto-answered unless the prompt invites questions. true: every ask_caller question reaches the caller (no auto-answer). false: omits ask_caller and forces direct answers. A continuation without it keeps the stored value.' },
     max_output_tokens: { type: 'integer', minimum: 1, description: 'Maximum output tokens per model response' },
     max_steps: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum model requests per call (1..100, default 50)' },
-    timeout_s: { type: 'number', minimum: 1, maximum: 600, description: 'Whole-call soft deadline in seconds (1..600); returns incomplete if exceeded before a model request' },
+    timeout_s: { type: 'number', minimum: 1, maximum: MAX_TIMEOUT_S, description: `Whole-call soft deadline in seconds (1..${MAX_TIMEOUT_S}); returns incomplete if exceeded before a model request` },
     verify: { type: 'string', description: 'Shell command the plugin runs after the model\'s final answer, via the permission gate (write mode only); a non-zero exit starts a repair round (see verify_retries), and the status is done or verify_failed; returns verify { command, exit_code, denied?, output }' },
     verify_retries: { type: 'integer', minimum: 0, maximum: 5, description: 'Repair rounds after a failing verify (0..5, default 2): the model gets the exit code and the output tail and fixes the problem. No retries left: status verify_failed' },
     report_path: { type: 'string', description: 'Markdown report file (status, endpoint, model, steps, result, files_changed, verify, a diff per file changed by Edit/Write) written on done, verify_failed or incomplete; resolved against cwd, must be inside write_root; replaces an existing file (use a unique path per concurrent call)' },

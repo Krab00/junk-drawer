@@ -1,4 +1,4 @@
-# mutualist (0.8.3)
+# mutualist (0.8.4)
 
 A Claude Code mod that registers two model-callable tools: `mcp__mutualist__Agent` (eager) and `mcp__mutualist__Doctor`
 (deferred; contacts configured endpoints and permission-gates `<runner> --version` spawns). `Agent` delegates
@@ -255,7 +255,7 @@ Input:
 | `allow_questions` | no | Boolean. `true` given explicitly delivers every `ask_caller` question to the caller, also in `read_only` whatever the prompt says (no auto-answer). Omitted: `ask_caller` is available, but in `read_only` the auto-answer guard and its invitation check apply. `false`: no `ask_caller` tool, direct answers only. An explicit value (`true` or `false`) is stored; a continuation that omits it inherits it |
 | `max_output_tokens` | no | Positive integer `max_tokens` per model response |
 | `max_steps` | no | Integer `1..100` (default `50`) model requests per call |
-| `timeout_s` | no | Number `1..600`; whole-call soft deadline checked before each model request (`incomplete` if exceeded) |
+| `timeout_s` | no | Number `1..1800`; whole-call soft deadline checked before each model request (`incomplete` if exceeded) |
 | `verify` | no | Shell command the plugin runs after the model's final answer, in a fresh non-interactive `bash` (P0.3 permission-gated, 60-line head+tail `__MUTUALIST_RC__` wrapper; aliases and shell functions of the caller's shell are not available; `write` mode only — refused with `validation` in `read_only`; not subject to `deny_commands`). The model is told the exact command at the start of the conversation: the work is complete only when it exits with code `0`. A non-zero exit starts a repair round (see `verify_retries`); without `allow_shell` on the Node host it is refused as before |
 | `verify_retries` | no | Integer `0..5` (default `2`): repair rounds after a failing `verify`. The model gets a user message with the exit code and the last 80 lines of the output (the 8000-character cap applies) and the step loop goes on with the same `max_steps` budget. No retries left: `status: "verify_failed"`. Any other value is a `validation` error |
 | `report_path` | no | Path of a Markdown report the plugin writes itself when the call ends with `done`, `verify_failed` or `incomplete` (never on `needs_input`); resolved against `cwd`, must be inside `write_root` (the `Edit`/`Write` checks; otherwise `validation` before any model request); accepted in `write` and `read_only` mode; replaces an existing file and is not listed in `files_changed` (use a unique path per concurrent call). Content: see `report_path` under the result fields |
@@ -268,7 +268,7 @@ Input:
 The concise system prompt sent to the `builtin` model includes `cwd`, `write_root` (in write mode, with an explicit rule
 to try file tools rather than self-refusing), OS/date (`$.session.info()`), short Git branch and dirty file count
 (`$.vcs.detect` / `$.vcs.status`, refreshed on continuation), read-before-edit and large-file rules (suggesting `Grep` only
-when enabled, otherwise ranged `Read`), and `timeout_s`/`max_steps`. In `write` mode, it includes a brief report footer
+when enabled, otherwise ranged `Read`), write-mode no-`/tmp`-redirection rule (auto-saved spill output readable via `Read`), and `timeout_s`/`max_steps`. In `write` mode, it includes a brief report footer
 guideline (`Done`, `Files changed`, `Commands & exit codes`, `Not verified`); in `read_only` mode, allowed capabilities
 (direct plain-text answers and read tools) are stated first, the fixed footer is omitted, and, in `read_only` mode only, a first-action
 `ask_caller` auto-answer guard prevents spurious pauses. The guard does not fire when another tool ran first, when `ask_caller` is
@@ -363,7 +363,7 @@ Result (JSON text):
 
 - `status`: `"done"`, `"needs_input"` (returns `question` from `ask_caller`), `"verify_failed"` (`verify` still exits non-zero after the last repair round, or it was refused; `done` is never returned together with a non-zero `verify.exit_code`), or `"incomplete"` (`max_steps` / 50-request cap,
   `timeout_s`, `finish_reason: "length"` / `content_filter` / other non-`stop` reasons, empty/whitespace visible `stop`
-  output after `<think>...</think>` stripping, or retry wait exceeding the remaining 3 s inline call budget). Continuing
+  output after `<think>...</think>` stripping, or retry wait exceeding the remaining 15 s inline call budget). Continuing
   after `finish_reason: "length"` nudges the model to resume directly from the exact cutoff point without restarting.
 - `endpoint` & `endpoint_info`: `endpoint` remains the string name of the serving endpoint; `endpoint_info` provides `{ name, base_url_host?, model, served_by? }`.
 - `auto_answered_question`: present only when the `read_only` guard answered the model's first `ask_caller` itself (the model's question, redacted, at most 300 characters).
@@ -558,7 +558,7 @@ uses core's portable tool set instead of `Read`/`Edit`/`Write`/`Grep`/`Glob`/`Ba
 
 ## Limits & retries
 
-- `max_steps` 1..100 model requests per tool call (default 50), plus `timeout_s` 1..600 whole-call soft deadline.
+- `max_steps` 1..100 model requests per tool call (default 50), plus `timeout_s` 1..1800 whole-call soft deadline.
 - SSE streaming (`stream: true`, `stream_options: { include_usage: true }`) with single-chunk and non-SSE JSON fallbacks:
   - Strips leading `<think>...</think>` or unclosed leading `<think>...` tags into `reasoning_content` (when `strip_think_tags` is
     not `false` and separate `reasoning_content` is absent; mid-text `<think>` and standalone `</think>` stay intact) before evaluating
@@ -571,7 +571,7 @@ uses core's portable tool set instead of `Read`/`Edit`/`Write`/`Grep`/`Glob`/`Ba
   5 attempts; HTTP `503` with non-transient codes (e.g. `node_unavailable`, `upstream_unavailable`, `model_not_loaded`) fails fast after
   **1 request** with `kind: "model_unavailable"` (failing over to healthy endpoints on a new conversation without ever pinning an
   endpoint that never answered, and surfacing `http_status`, `server_code`, and redacted server message); `504` fails immediately.
-  Total inline retry sleep per call is capped at **3 s** (`MAX_INLINE_RETRY_AFTER_S = 3`, shared across endpoints) — any wait exceeding
+  Total inline retry sleep per call is capped at **15 s** (`MAX_INLINE_RETRY_AFTER_S = 15`, shared across endpoints) — any wait exceeding
   the *remaining* inline budget returns `incomplete` with `retry_after_s` immediately. On a new conversation with several endpoints the next
   endpoint is tried first. When no endpoint answers and at least one was busy, the result is `incomplete` with
   the saved `mutualist_id`, pinned to the busy endpoint with the smallest wait, and `retry_after_s` set to that wait. Only an HTTP 429, 529 or
