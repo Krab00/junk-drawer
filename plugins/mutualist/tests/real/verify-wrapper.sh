@@ -75,7 +75,7 @@ for sh in $SHELLS; do
   (cd "$T/work" && LC_ALL=C.UTF-8 $sh -c "$W_MB") >"$o" 2>&1
   headpart=$(sed '/verify output truncated/,$d' "$o")
   [ "$(rc_of "$o")" = 0 ] && grep -aq 'verify output truncated: 4 lines' "$o" && printf '%s' "$headpart" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 \
-    && [ "$(printf '%s' "$headpart" | tr -d '\n' | wc -c)" = 7000 ] && body_of "$o" | grep -av '^$' | tail -n 1 | grep -aq '^końcówka$' && pass "$sh multibyte-cut" || fail "$sh multibyte-cut" "rc=$(rc_of "$o") head_bytes=${#headpart}"
+    && [ "$(printf '%s' "$headpart" | tr -d '\n' | wc -c | tr -d ' ')" = 7000 ] && body_of "$o" | grep -av '^$' | tail -n 1 | grep -aq '^końcówka$' && pass "$sh multibyte-cut" || fail "$sh multibyte-cut" "rc=$(rc_of "$o") head_bytes=${#headpart}"
   # 8. a command that reads stdin does not hang
   start=$(date +%s)
   (cd "$T/work" && timeout 20 $sh -c "$W_STDIN" < <(sleep 30)) >"$o" 2>&1

@@ -96,7 +96,8 @@ done
 
 # The same for a shell script at any depth: a real *.sh outside skills/ (say plugins/<p>/hooks/x.sh) is a helper
 # the skill hash never sees. hooks/*.tsx, the mods' modules, are no helpers and stay where they are.
-stray=$(find "$root"/plugins -type f -name '*.sh' ! -path '*/skills/*')
+# Plugin test suites under plugins/*/tests/ are test runners, not skill helpers.
+stray=$(find "$root"/plugins -type f -name '*.sh' ! -path '*/skills/*' ! -path '*/tests/*')
 [ -z "$stray" ] || { echo "real *.sh outside skills/ (move it under skills/<name>/, link it from the plugin root):"; printf '%s\n' "$stray"; exit 1; }
 
 # ctx-limit, ctx-tokens and the status line are skills of junkd: their own tests run them over temp homes on every

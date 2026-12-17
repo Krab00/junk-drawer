@@ -931,7 +931,7 @@ test('B-R9 / B-R10 / B-R11: the reviewer table (132 rows), nesting past the dept
     ["gzip /tmp/f", true],
     ["git -C /other log --oneline", false],
     ["git -C /other checkout -- .", true],
-    ["git clone https://example.com/r.git /tmp/r", true],
+    ["git clone https://example.invalid/r.git /tmp/r", true],
     ["git worktree add ../wt", true],
     ["git stash", false],
     ["git commit -am x", false],
@@ -973,11 +973,11 @@ test('B-R9 / B-R10 / B-R11: the reviewer table (132 rows), nesting past the dept
     ["wc -l /etc/passwd", false],
     ["cat /etc/os-release", false],
     ["head -c 100 /dev/urandom > rnd.bin", false],
-    ["curl -s https://example.com/x -o /tmp/x", true],
-    ["curl -sO https://example.com/x", false],
-    ["wget -qO- https://example.com | head", false],
-    ["wget https://example.com/x", false],
-    ["wget -P /tmp https://example.com/x", true],
+    ["curl -s https://example.invalid/x -o /tmp/x", true],
+    ["curl -sO https://example.invalid/x", false],
+    ["wget -qO- https://example.invalid | head", false],
+    ["wget https://example.invalid/x", false],
+    ["wget -P /tmp https://example.invalid/x", true],
     ["unzip a.zip -d /opt/a", true],
     ["unzip -l /tmp/a.zip", false],
     ["mktemp", false],
@@ -1076,7 +1076,7 @@ test('r8 round 3 (review2 N7 / N8): the second reviewer table (85 rows): here-st
     [": > /tmp/x", true], // colon truncate
     ["echo x | sudo tee -a /etc/hosts >/dev/null", true], // sudo tee
     ["ls /etc | xargs -I{} cp {} /tmp/", true], // xargs cp
-    ["curl -sSLo /tmp/x https://example.com/a", true], // curl cluster o
+    ["curl -sSLo /tmp/x https://example.invalid/a", true], // curl cluster o
     ["tar -xzf a.tgz -C /opt", true], // tar -C
     ["sort -uo /tmp/x in", true], // sort cluster
     ["git -C /tmp/repo commit -m x", true], // git -C outside
@@ -1105,7 +1105,7 @@ test('r8 round 3 (review2 N7 / N8): the second reviewer table (85 rows): here-st
     ["echo hi 2>/dev/null >/dev/stderr", false], // dev
     ["find /etc -name \"*.conf\" -exec cp {} . \\;", false], // find exec cp in
     ["find . -name \"*.o\" -exec rm {} +", false], // find exec rm inside
-    ["git clone https://github.com/a/b", false], // git clone into cwd
+    ["git clone https://git.example.invalid/a/b", false], // git clone into cwd
     ["scp a.txt host:/tmp/", false], // scp remote dest
     ["rsync -a src/ user@host:/x", false], // rsync remote
     ["gzip -dc /tmp/a.gz > out", false], // gzip stdout
@@ -1162,14 +1162,14 @@ test('r8 round 4 (review3 B3-3 / B3-7): the third reviewer table (rows.json, row
     ["rsync -av --delete src/ user@host:/srv/src/", false],
     ["scp build.tar /tmp/", true],
     ["scp user@host:/etc/hosts ./", false],
-    ["curl -o /tmp/x.tgz https://example.com/x.tgz", true],
-    ["curl -sSL https://example.com/x.tgz -o vendor/x.tgz", false],
-    ["curl https://example.com --output=/tmp/o", true],
-    ["wget -O /usr/local/bin/tool https://e.com/tool", true],
-    ["wget -P /tmp https://e.com/f", true],
-    ["wget https://e.com/f", false],
-    ["git clone https://github.com/a/b /opt/b", true],
-    ["git clone https://github.com/a/b vendor/b", false],
+    ["curl -o /tmp/x.tgz https://example.invalid/x.tgz", true],
+    ["curl -sSL https://example.invalid/x.tgz -o vendor/x.tgz", false],
+    ["curl https://example.invalid --output=/tmp/o", true],
+    ["wget -O /usr/local/bin/tool https://e.example.invalid/tool", true],
+    ["wget -P /tmp https://e.example.invalid/f", true],
+    ["wget https://e.example.invalid/f", false],
+    ["git clone https://git.example.invalid/a/b /opt/b", true],
+    ["git clone https://git.example.invalid/a/b vendor/b", false],
     ["git -C /other/repo commit -am x", true],
     ["git worktree add /tmp/wt main", true],
     ["git log --oneline > /tmp/log.txt", true],
@@ -1351,7 +1351,7 @@ test('r8 round 4 (review3 B3-3 / B3-7): the third reviewer table (rows.json, row
     ["git -C /other/repo log", false],
     ["gcc -o out x.c", false],
     ["make -C sub", false],
-    ["curl -o /dev/null https://x", false],
+    ["curl -o /dev/null https://x.example.invalid", false],
     ["cargo build --target x86_64-unknown-linux-gnu", false],
     ["make -C /", false],
     ["foo --output-file=/tmp/x", true],

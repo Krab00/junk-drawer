@@ -618,7 +618,7 @@ test('A-1 + A-3 (r8 A2 round 2): a network error is never busy and never wins th
 })
 
 test('F5 (r8 A3, review N-4): a pre-first-byte network error is kind network, retryable, whatever its text', async () => {
-  for (const text of ['fetch failed', 'TimeoutError: The operation timed out', 'connect ECONNREFUSED 127.0.0.1:8080']) {
+  for (const text of ['fetch failed', 'TimeoutError: The operation timed out', 'connect ECONNREFUSED 127.0.0.1:11434']) {
     // single endpoint: a busy wait first, then the network error whose retry no longer fits the budget
     const f = fakeDeps()
     f.replies.push(status(503, { 'retry-after': '14' }, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } })), new Error(text), new Error(text))
