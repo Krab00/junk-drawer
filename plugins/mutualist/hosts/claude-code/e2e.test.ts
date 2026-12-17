@@ -306,7 +306,7 @@ test('AC6: Retry-After > 15s returns incomplete with retry_after_s immediately w
   expect(w.sent.length).toBe(1)
 })
 
-for (const [delay, shouldSleep] of [['2', true], ['5', false], ['12', false], ['60', false]] as const) {
+for (const [delay, shouldSleep] of [['2', true], ['5', true], ['12', true], ['16', false], ['60', false]] as const) {
   test(`AC7: Retry-After ${delay}s ${shouldSleep ? 'sleeps inline and succeeds' : 'returns incomplete with retry_after_s without sleeping'}`, OPTS, async ($, on) => {
     const w = world(on)
     const clock = mock.clock(on, { now: 1_000 })
@@ -316,10 +316,10 @@ for (const [delay, shouldSleep] of [['2', true], ['5', false], ['12', false], ['
     if (shouldSleep) {
       await clock.settle()
       expect(w.sent.length).toBe(1)
-      await clock.advance(2000)
+      await clock.advance(Number(delay) * 1000)
       const r = done(await pending)
       expect(r.status).toBe('done')
-      expect(r.result).toBe('after-2')
+      expect(r.result).toBe('after-' + delay)
       expect(w.sent.length).toBe(2)
     } else {
       const r = done(await pending) as Record<string, unknown>

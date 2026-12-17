@@ -246,20 +246,30 @@ test('loop: HTTP errors are denied naming the status, with the id only once the 
   expect(answered(saved(f, f.tag + 2))).toBe(true)
 })
 
-test('loop: retryable statuses exhaust after 5 attempts within 3s budget into a deny; unbudgeted waits return incomplete + retry_after_s', async () => {
+test('loop: retryable statuses exhaust after 5 attempts within 15s budget into a deny; unbudgeted waits return incomplete + retry_after_s', async () => {
   const f = mk()
   for (let n = 0; n < 5; n++) f.replies.push(status(529, { 'retry-after': '0' }))
   const r = await runAgent({ prompt: 'p' }, CFG, f.deps)
   expect(f.requests).toHaveLength(5)
   expect('deny' in r && r.deny).toContain('529')
 
+  const fBackoff = mk()
+  for (let n = 0; n < 5; n++) fBackoff.replies.push(status(529))
+  const rBackoff = await runAgent({ prompt: 'p' }, CFG, fBackoff.deps)
+  expect(fBackoff.requests).toHaveLength(5)
+  expect(fBackoff.sleeps).toEqual([1000, 2000, 4000, 8000])
+  expect('deny' in rBackoff && rBackoff.deny).toContain('529')
+
   const g = mk()
-  for (let n = 0; n < 5; n++) g.replies.push(status(529))
+  g.replies.push(
+    status(529, { 'retry-after': '10' }, JSON.stringify({ error: { code: 'overloaded_tps_floor' } })),
+    status(529, { 'retry-after': '8' }, JSON.stringify({ error: { code: 'overloaded_tps_floor' } })),
+  )
   const rCap = parse(await runAgent({ prompt: 'p' }, CFG, g.deps))
-  expect(g.requests).toHaveLength(3)
-  expect(g.sleeps).toEqual([1000, 2000])
+  expect(g.requests).toHaveLength(2)
+  expect(g.sleeps).toEqual([10000])
   expect(rCap.status).toBe('incomplete')
-  expect(rCap.retry_after_s).toBe(4)
+  expect(rCap.retry_after_s).toBe(8)
 })
 
 test('loop: the api key is in no deny text', async () => {
@@ -484,15 +494,23 @@ test('AC5: mode, reasoning, max_output_tokens validation and wiring; reasoning_c
   expect('reasoning_effort' in body(g, 0)).toBe(false)
 })
 
-test('AC6 / AC7: Retry-After <= 3s sleeps inline; > 3s returns incomplete with retry_after_s without sleeping and saves history', async () => {
-  const f2 = mk()
-  f2.replies.push(status(429, { 'retry-after': '2' }), reply({ content: 'after 2s' }))
-  const ok2 = parse(await runAgent({ prompt: 'wait 2' }, CFG, f2.deps))
-  expect(f2.sleeps).toEqual([2000])
-  expect(ok2.status).toBe('done')
-  expect(ok2.result).toBe('after 2s')
+test('AC6 / AC7: Retry-After <= 15s sleeps inline; > 15s returns incomplete with retry_after_s without sleeping and saves history', async () => {
+  for (const [code, delay, errBody] of [
+    [429, '2', 'slow down'],
+    [529, '5', JSON.stringify({ error: { code: 'overloaded_tps_floor', message: 'busy' } })],
+    [503, '12', JSON.stringify({ error: { code: 'overloaded', message: 'busy' } })],
+    [429, '15', 'at cap'],
+  ] as const) {
+    const fi = mk()
+    fi.replies.push(status(code, { 'retry-after': delay }, errBody), reply({ content: 'after ' + delay + 's' }))
+    const ok = parse(await runAgent({ prompt: 'wait ' + delay }, CFG, fi.deps))
+    expect(fi.sleeps).toEqual([Number(delay) * 1000])
+    expect(fi.requests).toHaveLength(2)
+    expect(ok.status).toBe('done')
+    expect(ok.result).toBe('after ' + delay + 's')
+  }
 
-  for (const s of ['5', '12', '42', '60']) {
+  for (const s of ['16', '20', '42', '60']) {
     const f = mk()
     f.replies.push(status(429, { 'retry-after': s }, 'slow down'))
     const r = parse(await runAgent({ prompt: 'wait later' }, CFG, f.deps))
@@ -697,7 +715,7 @@ test('AC2 (P1.2): content_filter/unknown finish_reason -> incomplete; broken len
 
   // continue: true (and empty prompt on incomplete) adds NO spurious user turn
   const k = mk()
-  k.replies.push(status(429, { 'retry-after': '10' }))
+  k.replies.push(status(429, { 'retry-after': '20' }))
   const rInc = parse(await runAgent({ prompt: 'original task' }, CFG, k.deps))
   expect(rInc.status).toBe('incomplete')
   k.replies.push(reply({ content: 'continued cleanly' }))
@@ -886,6 +904,69 @@ test('AC7 (P4 core): system prompt includes env/git, max_steps, timeout_s, and v
   expect(rTo.status).toBe('incomplete')
   expect(rTo.result).toContain('timeout_s')
   expect(h.requests).toHaveLength(1)
+
+  // timeout_s accepts up to 1800 (1200, 1800) and rejects values outside 1..1800; omitted timeout_s has no deadline
+  for (const badTo of [0, -1, 1801, Number.NaN, Number.POSITIVE_INFINITY, '1800']) {
+    const hb = mk()
+    hb.replies.push(reply({ content: 'must not run' }))
+    const dTo = await runAgent({ prompt: 'bad timeout', timeout_s: badTo as never }, CFG, hb.deps)
+    expect('deny' in dTo).toBe(true)
+    expect(hb.requests).toHaveLength(0)
+    const errTo = JSON.parse((dTo as { deny: string }).deny) as { kind: string; message: string }
+    expect(errTo.kind).toBe('validation')
+    expect(errTo.message).toBe('timeout_s must be a number between 1 and 1800')
+  }
+  for (const okTo of [1200, 1800]) {
+    const ho = mk()
+    let hoMs = 0
+    ho.deps.now = () => hoMs
+    ho.deps.exec = async () => {
+      hoMs += okTo * 1000 - 1000
+      return { exitCode: 0, stdout: 'ok', stderr: '' }
+    }
+    ho.replies.push(toolReply([['shell', { command: 'work' }]]), reply({ content: 'finished at ' + okTo }))
+    const rOk = parse(await runAgent({ prompt: 'long work', timeout_s: okTo }, CFG, ho.deps))
+    expect(rOk.status).toBe('done')
+    expect(rOk.result).toBe('finished at ' + okTo)
+    expect(ho.requests).toHaveLength(2)
+  }
+  const hMax = mk()
+  let maxMs = 0
+  hMax.deps.now = () => maxMs
+  hMax.deps.exec = async () => {
+    maxMs += 1_800_000
+    return { exitCode: 0, stdout: 'slow', stderr: '' }
+  }
+  hMax.replies.push(toolReply([['shell', { command: 'slow' }]]), reply({ content: 'must not be requested' }))
+  const rMaxTo = parse(await runAgent({ prompt: 'timebox max', timeout_s: 1800 }, CFG, hMax.deps))
+  expect(rMaxTo.status).toBe('incomplete')
+  expect(rMaxTo.result).toContain('timeout_s (1800s)')
+  expect(hMax.requests).toHaveLength(1)
+
+  const hOmit = mk()
+  let omitMs = 0
+  hOmit.deps.now = () => omitMs
+  hOmit.deps.exec = async () => {
+    omitMs += 2_000_000
+    return { exitCode: 0, stdout: 'slow', stderr: '' }
+  }
+  hOmit.replies.push(toolReply([['shell', { command: 'slow' }]]), reply({ content: 'done without timeout' }))
+  const rOmit = parse(await runAgent({ prompt: 'no timeout' }, CFG, hOmit.deps))
+  expect(rOmit.status).toBe('done')
+  expect(rOmit.result).toBe('done without timeout')
+  expect(hOmit.requests).toHaveLength(2)
+
+  // write-mode system prompt steers away from /tmp redirection (portable read_file vs host Read), omitted in read_only
+  expect(sysPrompt).toContain('Do not redirect command or test output to /tmp or outside write_root; long output is saved automatically and readable via read_file.')
+  const hHost = mk()
+  hHost.deps.execHostTool = async () => ({ text: 'ok', ok: true })
+  hHost.replies.push(reply({ content: 'ok' }))
+  await runAgent({ prompt: 'host write', mode: 'write' }, CFG, hHost.deps)
+  expect(body(hHost, 0).messages[0].content).toContain('Do not redirect command or test output to /tmp or outside write_root; long output is saved automatically and readable via Read.')
+  const hRo = mk()
+  hRo.replies.push(reply({ content: 'ok' }))
+  await runAgent({ prompt: 'ro', mode: 'read_only' }, CFG, hRo.deps)
+  expect(body(hRo, 0).messages[0].content).not.toContain('/tmp')
 })
 
 test('AC5 / AC19: metadata (model, cwd, write_root, files_created, files_read) is redacted on save and key rotation re-scrubs history + transcript', async () => {

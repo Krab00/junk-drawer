@@ -55,7 +55,7 @@ test('AC17: every failure kind moves on: exhausted retries, other status, networ
     { name: 'fifth', base_url: 'https://e.example.invalid/v1', model: 'model-e' },
   ] }))
   f.replies.push(
-    ...[1, 2, 3, 4, 5].map(() => status(429, { 'retry-after': '0.5' })), // default: 5 attempts within 3s budget
+    ...[1, 2, 3, 4, 5].map(() => status(429, { 'retry-after': '0.5' })), // default: 5 attempts within 15s budget
     status(401, {}, 'no'), // second
     new Error('connect refused'), new Error('connect refused'), // third: 1x retry on network throw
     status(200, {}, 'not json'), // fourth
@@ -482,19 +482,32 @@ test('AC3 (G3 / R6-LIVE-1): [dead, healthy] fails over immediately after 1 reque
   expect(rCont.result).toBe('continued on second')
   expect(host(f.requests[2]!.url)).toBe('b.example.invalid')
 
-  // N8 (A2-1): [busy (503 Retry-After 12 above the inline budget), dead, dead] -> incomplete pinned to the busy endpoint,
+  // N8 (A2-1): [busy (503 Retry-After 20 above the inline budget), dead, dead] -> incomplete pinned to the busy endpoint,
   // with its retry_after_s and the saved id (0.5.0 gave a model_unavailable deny without id here)
   const g = mk()
   g.replies.push(
-    status(503, { 'retry-after': '12' }, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } })),
+    status(503, { 'retry-after': '20' }, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } })),
     err503,
     status(503, {}, JSON.stringify({ error: { code: 'upstream_unavailable', message: 'down too' } })),
   )
   const d = parse(await runAgent({ prompt: 'p' }, S, g.deps))
   expect(d.status).toBe('incomplete')
   expect(d.endpoint).toBe('default')
-  expect(d.retry_after_s).toBe(12)
+  expect(d.retry_after_s).toBe(20)
   expect(hist(g, d.mutualist_id).endpoint).toBe('default')
+
+  // Retry-After 12 fits inside the 15s inline budget -> sleeps 12s, retries default, and fails over cleanly when default returns dead
+  const gInline = mk()
+  gInline.replies.push(
+    status(503, { 'retry-after': '12' }, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } })),
+    err503,
+    reply({ content: 'after inline sleep failover' }),
+  )
+  const dInline = parse(await runAgent({ prompt: 'p' }, S, gInline.deps))
+  expect(gInline.sleeps).toEqual([12000])
+  expect(dInline.status).toBe('done')
+  expect(dInline.endpoint).toBe('second')
+  expect(dInline.result).toBe('after inline sleep failover')
 
   // only dead endpoints -> still fails fast as model_unavailable, nothing saved
   const g2 = mk()
@@ -561,23 +574,24 @@ test('N8 (A2-1): every endpoint busy -> incomplete with the saved id and the sma
 })
 
 test('A-1 + A-3 (r8 A2 round 2): a network error is never busy and never wins the pin; non-busy failures are named in one warning', async () => {
-  // P5a: [503 overloaded without Retry-After (uses up the inline budget), ECONNREFUSED, ECONNREFUSED]
-  const ov = () => status(503, {}, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } }))
+  // P5a: [503 overloaded exceeding the 15s inline budget, ECONNREFUSED, ECONNREFUSED]
+  const ov = () => status(503, { 'retry-after': '10' }, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } }))
   const f = mk()
-  f.replies.push(ov(), ov(), ov(), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'))
+  f.replies.push(ov(), ov(), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'))
   const r = parse(await runAgent({ prompt: 'p' }, S, f.deps))
+  expect(f.sleeps).toEqual([10000, 1000, 1000])
   expect(r.status).toBe('incomplete')
   expect(r.endpoint).toBe('default')
-  expect(r.retry_after_s).toBeGreaterThan(1)
+  expect(r.retry_after_s).toBe(10)
   expect(hist(f, r.mutualist_id).endpoint).toBe('default')
   expect(r.warnings).toHaveLength(1)
   expect(r.warnings[0]).toMatch(/^Other endpoints failed \(not busy\): second: network; third: network/)
 
-  // 2 endpoints: llama-server "Loading model" 503 without Retry-After, then an offline node -> pinned to the loading one
+  // 2 endpoints: llama-server "Loading model" 503 exhausting inline budget, then an offline node -> pinned to the loading one
   const g = mk()
   g.files.set(FILE, JSON.stringify({ endpoints: [ENDPOINTS.endpoints[0]] }))
-  const loading = () => status(503, {}, JSON.stringify({ error: { code: 503, message: 'Loading model', type: 'unavailable_error' } }))
-  g.replies.push(loading(), loading(), loading(), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'))
+  const loading = () => status(503, { 'retry-after': '10' }, JSON.stringify({ error: { code: 503, message: 'Loading model', type: 'unavailable_error' } }))
+  g.replies.push(loading(), loading(), new Error('connect ECONNREFUSED'), new Error('connect ECONNREFUSED'))
   const rg = parse(await runAgent({ prompt: 'p' }, S, g.deps))
   expect(rg.status).toBe('incomplete')
   expect(rg.endpoint).toBe('default')
@@ -604,10 +618,10 @@ test('A-1 + A-3 (r8 A2 round 2): a network error is never busy and never wins th
 })
 
 test('F5 (r8 A3, review N-4): a pre-first-byte network error is kind network, retryable, whatever its text', async () => {
-  for (const text of ['fetch failed', 'TimeoutError: The operation timed out', 'connect ECONNREFUSED 127.0.0.1:8080']) {
+  for (const text of ['fetch failed', 'TimeoutError: The operation timed out', 'connect ECONNREFUSED 127.0.0.1:11434']) {
     // single endpoint: a busy wait first, then the network error whose retry no longer fits the budget
     const f = fakeDeps()
-    f.replies.push(status(503, { 'retry-after': '2' }, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } })), new Error(text), new Error(text))
+    f.replies.push(status(503, { 'retry-after': '14' }, JSON.stringify({ error: { code: 'overloaded', message: 'busy' } })), new Error(text), new Error(text))
     const d = await runAgent({ prompt: 'hello' }, { baseUrl: 'https://a.example.invalid/v1', apiKey: 'test-key-a', model: 'model-a' }, f.deps)
     expect('deny' in d).toBe(true)
     const e = JSON.parse((d as { deny: string }).deny)

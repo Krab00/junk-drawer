@@ -448,7 +448,7 @@ export function requestHasReasoningOff(body: ChatRequest): boolean {
   return body.chat_template_kwargs?.enable_thinking === false || body.reasoning_effort === 'none'
 }
 
-// POST <baseUrl>/chat/completions with streaming, retry (429/503/529, 1x pre-first-byte network retry), and 3s call-level sleep budget cap shared across endpoints.
+// POST <baseUrl>/chat/completions with streaming, retry (429/503/529, 1x pre-first-byte network retry), and 15s call-level sleep budget cap shared across endpoints.
 // Never throws; an error text holds neither config.apiKey nor any of secrets.
 export async function requestCompletion(
   config: Config,

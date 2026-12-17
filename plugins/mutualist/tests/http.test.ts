@@ -56,20 +56,27 @@ test('http: 429 with Retry-After 2 waits 2000 ms, then succeeds', async () => {
 })
 
 for (const code of [429, 503, 529]) {
-  test('http: ' + code + ' is retried within 3s budget and stops with retryAfterS when exceeded; 5 failures within budget name the status', async () => {
+  test('http: ' + code + ' is retried within 15s budget and stops with retryAfterS when exceeded; 5 failures within budget name the status', async () => {
     const f = fakeDeps()
     for (let n = 0; n < 5; n++) f.replies.push(status(code))
-    const capped = await requestCompletion(CFG, BODY, f.deps)
-    expect(f.requests).toHaveLength(3)
-    expect(f.sleeps).toEqual([1000, 2000])
-    expect('error' in capped && capped.retryAfterS).toBe(4)
+    const r = await requestCompletion(CFG, BODY, f.deps)
+    expect(f.requests).toHaveLength(5)
+    expect(f.sleeps).toEqual([1000, 2000, 4000, 8000])
+    expect('error' in r && r.error).toContain('HTTP ' + code)
 
     const g = fakeDeps()
-    for (let n = 0; n < 5; n++) g.replies.push(status(code))
-    const r = await requestCompletion(CFG, BODY, g.deps, [], { budget: { remainingMs: 15_000 } })
-    expect(g.requests).toHaveLength(5)
-    expect(g.sleeps).toEqual([1000, 2000, 4000, 8000])
-    expect('error' in r && r.error).toContain('HTTP ' + code)
+    g.replies.push(status(code, { 'retry-after': '10' }), status(code, { 'retry-after': '6' }), OK)
+    const capped = await requestCompletion(CFG, BODY, g.deps)
+    expect(g.requests).toHaveLength(2)
+    expect(g.sleeps).toEqual([10000])
+    expect('error' in capped && capped.retryAfterS).toBe(6)
+
+    const h = fakeDeps()
+    for (let n = 0; n < 5; n++) h.replies.push(status(code))
+    const customCap = await requestCompletion(CFG, BODY, h.deps, [], { budget: { remainingMs: 3_000 } })
+    expect(h.requests).toHaveLength(3)
+    expect(h.sleeps).toEqual([1000, 2000])
+    expect('error' in customCap && customCap.retryAfterS).toBe(4)
   })
 }
 
@@ -82,13 +89,26 @@ test('AC6: HTTP 504 is NOT retried and fails immediately', async () => {
   expect('error' in r && r.error).toContain('HTTP 504')
 })
 
-test('http: success on the 5th attempt within 3s inline budget', async () => {
+test('http: success on the 5th attempt within 15s inline budget, and Retry-After 5 on 429/503/529 sleeps 5000ms inline', async () => {
   const f = fakeDeps()
   for (let n = 0; n < 4; n++) f.replies.push(status(503, { 'retry-after': '0.5' }))
   f.replies.push(OK)
   expect(await requestCompletion(CFG, BODY, f.deps)).toEqual({ message: { role: 'assistant', content: 'hello' } })
   expect(f.requests).toHaveLength(5)
   expect(f.sleeps).toEqual([500, 500, 500, 500])
+
+  for (const [code, errText] of [
+    [429, '{"error":{"code":"rate_limited"}}'],
+    [503, '{"error":{"code":"overloaded"}}'],
+    [529, '{"error":{"code":"overloaded_tps_floor"}}'],
+  ] as const) {
+    const g = fakeDeps()
+    g.replies.push(status(code, { 'retry-after': '5' }, errText), OK)
+    const r = await requestCompletion(CFG, BODY, g.deps)
+    expect(g.requests).toHaveLength(2)
+    expect(g.sleeps).toEqual([5000])
+    expect(r).toEqual({ message: { role: 'assistant', content: 'hello' } })
+  }
 })
 
 for (const code of [400, 401, 404, 500, 502]) {
@@ -271,8 +291,30 @@ test('AC4: fetchStream handles single-chunk collapsed SSE, non-SSE JSON fallback
   expect('error' in r3 && r3.error).not.toContain(KEY)
 })
 
-test('AC6 / AC7: Retry-After > 3s stops sleeping and returns retryAfterS', async () => {
-  for (const s of ['5', '12', '25', '60']) {
+test('AC6 / AC7: Retry-After <= 15s sleeps inline on stream; > 15s stops sleeping and returns retryAfterS', async () => {
+  for (const s of ['5', '12', '15']) {
+    const f = fakeDeps()
+    let attempt = 0
+    f.deps.fetchStream = (url, init) => {
+      f.requests.push({ url, init })
+      attempt++
+      if (attempt === 1) {
+        return {
+          async *[Symbol.asyncIterator]() { yield '{"error":"slow down"}' },
+          result: Promise.resolve({ status: 529, ok: false, headers: { 'retry-after': s }, text: '' }),
+        }
+      }
+      return {
+        async *[Symbol.asyncIterator]() { yield 'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\ndata: [DONE]\n' },
+        result: Promise.resolve({ status: 200, ok: true, headers: {}, text: '' }),
+      }
+    }
+    const r = await requestCompletion(CFG, BODY, f.deps)
+    expect(f.sleeps).toEqual([Number(s) * 1000])
+    expect(f.requests).toHaveLength(2)
+    expect('message' in r && r.message.content).toBe('ok')
+  }
+  for (const s of ['16', '20', '45', '60']) {
     const f = fakeDeps()
     f.deps.fetchStream = (url, init) => {
       f.requests.push({ url, init })
