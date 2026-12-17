@@ -455,6 +455,7 @@ test('loadNodeConfig validates JSON, keys, types, runner, write_root, redacts ap
     { json: '{"api_key": 123}', want: 'config.json /cfg/mutualist/config.json: api_key must be a string', forbidden: '123' },
     { json: '{"allow_write": "yes"}', want: 'config.json /cfg/mutualist/config.json: allow_write must be a boolean', forbidden: 'yes' },
     { json: '{"context_tokens": "abc"}', want: 'config.json /cfg/mutualist/config.json: context_tokens must be a number', forbidden: 'abc' },
+    { json: '{"max_concurrent": "12"}', want: 'config.json /cfg/mutualist/config.json: max_concurrent must be a number', forbidden: '12' },
     { json: '{"runner": "bogus"}', want: 'config.json /cfg/mutualist/config.json: runner must be builtin, opencode or pi', forbidden: 'bogus' },
     { json: '{"write_root": "relative/dir"}', want: 'config.json /cfg/mutualist/config.json: write_root must be an absolute path' },
   ]
@@ -467,14 +468,17 @@ test('loadNodeConfig validates JSON, keys, types, runner, write_root, redacts ap
     }
   }
 
-  // With api_key set in config.json and no config error -> policy loads cleanly; no secret leaked on doctor or run deny
+  // With api_key and max_concurrent set in config.json and no config error -> policy loads cleanly; no secret leaked on doctor or run deny
   const loaded = await loadNodeConfig(
     {},
     paths,
-    { readFile: async () => JSON.stringify({ api_key: STUB_KEY }), realPath: realId },
+    { readFile: async () => JSON.stringify({ api_key: STUB_KEY, max_concurrent: 12 }), realPath: realId },
   )
   assert.equal('settings' in loaded, true)
-  if ('settings' in loaded) assert.equal(loaded.settings.apiKey, STUB_KEY)
+  if ('settings' in loaded) {
+    assert.equal(loaded.settings.apiKey, STUB_KEY)
+    assert.equal(loaded.settings.maxConcurrent, 12)
+  }
 
   const thKey = tempHome()
   try {

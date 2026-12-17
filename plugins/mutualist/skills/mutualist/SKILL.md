@@ -5,7 +5,7 @@ description: When and how to call mcp__mutualist__Agent (delegate self-contained
 
 **Host check:** If no mutualist Agent tool is available in this session, mutualist is not available on this host. Say so in one sentence and call no mutualist tool. On Claude Code the tool is `mcp__mutualist__Agent` and can be deferred behind tool search; search for it before you decide.
 
-# mutualist (0.8.2)
+# mutualist (0.8.3)
 
 `mcp__mutualist__Agent` delegates a subtask to the configured endpoint (`builtin` OpenAI-compatible loop, `opencode`, or
 `pi`). `mcp__mutualist__Doctor` (deferred; contacts endpoints and permission-gates `<runner> --version`) inspects plugin
@@ -49,6 +49,7 @@ Permission & containment gates:
 - Pass `cwd` (must exist as a directory) and `write_root` (in `write` mode, also verified as an existing directory before any request) to confine `Edit`/`Write` (default: `cwd`; `Bash` is gated by
   permission checks, not `write_root`). Existing files require a read before `Edit`, a full non-truncated read before
   `Write`, and a matching on-disk `mtimeMs` (stale reads are refused).
+- **Parallel calls (`isConcurrencySafe: true`):** Multiple `Agent` calls run concurrently up to `max_concurrent` (default `8`, integer `1..64`; excess calls wait in FIFO order and release their slot cleanly on abort). Concurrent `read_only` calls can share a directory; concurrent `write` or `verify` calls **must** each pass an isolated `write_root` (e.g., separate worktrees or subdirectories) and a unique `report_path` to avoid file races or report overwrites.
 - Optional controls: `allow_questions` (`boolean`; omit it for questions allowed with the `read_only` auto-answer guard, `true` to receive every question also in `read_only`, `false` to disable `ask_caller`; an explicit value is persisted across continuations), `reasoning` (`"off" | "low" | "medium" | "high"`, persisted across continuations; strict OpenAI
   endpoints can set `send_chat_template_kwargs: false` / `reasoning_off_mode`), `max_output_tokens`, `max_steps` (`1..100`,
   default `50`), `timeout_s` (`1..600` whole-call soft deadline), `continue` (`true` to resume an `incomplete`
@@ -148,6 +149,6 @@ The mutualist agent sees **zero context** from this session — include every ne
     HTTP `400` limit lowering (`server_limit`), a 1x smaller-`max_tokens` retry when the output budget caused the overflow (warning `max_output_tokens lowered to ...`),
     otherwise 1x compaction & retry; at most one summary request per step (suppressing Step 2 loops when retained turns exceed threshold); `/models` discovery also on the first call (the result and compaction wait for it at most once per call, 1.5 s; no compaction against the default while it is pending, so a short call may report `default`);
     and `.transcript.json` marks truncated tool outputs (`model_saw_truncated`, `model_content_chars`).
-  - **Retention**: `retention_days` (default `30`, `0` disables) prunes expired conversations and outputs on `session.start`.
+  - **Retention & concurrency**: `retention_days` (default `30`, `0` disables) prunes expired conversations and outputs on `session.start`; `max_concurrent` (integer `1..64`, default `8`) caps simultaneous in-process `Agent` executions via a FIFO queue.
   - **Structured errors (`deny`)**: JSON `{ kind, retryable, endpoint?, mutualist_id?, http_status?, server_code?, files_changed?, files_changed_complete?, message }`
     (carrying `mutualist_id` whenever a valid input id was given; `model_unavailable` fast-fails on non-overload HTTP 503 like `node_unavailable`) — report instead of retrying in a loop.

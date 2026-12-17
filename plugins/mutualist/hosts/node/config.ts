@@ -21,6 +21,7 @@ export const CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { name: 'context_tokens', type: 'number', target: 'settings' },
   { name: 'compact_at_pct', type: 'number', target: 'settings' },
   { name: 'retention_days', type: 'number', target: 'settings' },
+  { name: 'max_concurrent', type: 'number', target: 'settings' },
   { name: 'send_chat_template_kwargs', type: 'boolean', target: 'settings' },
   { name: 'reasoning_off_mode', type: 'string', target: 'settings' },
   { name: 'allow_unsandboxed_runners', type: 'boolean', target: 'settings' },

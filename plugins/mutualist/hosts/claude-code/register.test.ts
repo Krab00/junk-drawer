@@ -1,9 +1,10 @@
 // Adapter tests that need no model loop: registration (AC3), option loading (AC1), and the adapter's own denies.
+import type { HttpResponse, On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 import { DOCTOR_INPUT_SCHEMA, DOCTOR_TOOL_NAME, INPUT_SCHEMA, TOOL_NAME } from '../../core/contract'
 import { MUTUALIST_VERSION } from '../../core/version'
-import { claudeCodeHostText } from './register'
-import { BASE, DATA, KEY, MODEL, OPTS, run, runDoctorTool, start, world } from './test-world'
+import { claudeCodeHostText, register } from './register'
+import { BASE, DATA, KEY, MODEL, OPTS, run, runDoctorTool, start, TOOL, world } from './test-world'
 
 test('AC3 + AC6: session.start registers Agent (not deferred) and Doctor (deferred, read-only) with exact schemas', OPTS, async ($, on) => {
   const w = world(on)
@@ -13,6 +14,7 @@ test('AC3 + AC6: session.start registers Agent (not deferred) and Doctor (deferr
   expect(r.name).toBe('Agent')
   expect(r.name).toBe(TOOL_NAME)
   expect(r.isDeferred).toBe(false)
+  expect(r.isConcurrencySafe).toBe(true)
   expect(r.isDestructive).toBe(true)
   expect(r.runsCode).toBe(true)
   expect(typeof r.description).toBe('string')
@@ -30,6 +32,7 @@ test('AC3 + AC6: session.start registers Agent (not deferred) and Doctor (deferr
   ])
   expect(r.description as string).toContain('default (builtin, ' + MODEL + ')')
   expect(r.description as string).toContain('Read, Edit, Write, Grep, Glob, Bash, ask_caller')
+  expect(r.description as string).toContain('Parallel calls OK; isolate write_root and report_path per writer.')
   expect(r.description as string).not.toContain(KEY)
 
   const doc = w.registered[1]!
@@ -391,4 +394,240 @@ test('AC2 (MUT-05): claudeCodeHostText returns /config and exact hints for @inli
     noEndpointHint: '',
     ...ccExtra,
   })
+})
+
+const chatOk = (text: string): HttpResponse => ({
+  status: 200,
+  ok: true,
+  headers: {},
+  text: JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }] }),
+})
+
+const flushAsync = async (ticks = 12) => {
+  for (let i = 0; i < ticks; i++) await Promise.resolve()
+  await new Promise(resolve => setTimeout(resolve, 10))
+}
+
+async function runConcurrentBatch(
+  $: Parameters<typeof run>[0],
+  on: On,
+  count: number,
+  expectedPeak: number,
+) {
+  let inFlight = 0
+  let peak = 0
+  const startedOrder: number[] = []
+  const gates: Array<{ idx: number; release: () => void }> = []
+
+  world(on, {
+    onChatFetch: async ev => {
+      const body = JSON.parse(ev.init?.body ?? '{}') as { messages?: Array<{ role: string; content: string }> }
+      const promptText = body.messages?.[body.messages.length - 1]?.content ?? ''
+      const match = /task-(\d+)/.exec(promptText)
+      const idx = match ? Number(match[1]) : -1
+
+      inFlight++
+      peak = Math.max(peak, inFlight)
+      startedOrder.push(idx)
+
+      await new Promise<void>(resolve => {
+        gates.push({
+          idx,
+          release: () => {
+            inFlight--
+            resolve()
+          },
+        })
+      })
+      return chatOk(`done-${idx}`)
+    },
+  })
+  await start($)
+
+  const promises = Array.from({ length: count }, (_, idx) =>
+    $.tool.run({ tool: TOOL, tool_use_id: `tu-${idx}`, prompt: `task-${idx}` } as never) as Promise<{ result?: string; deny?: string }>,
+  )
+
+  // Wait for the first wave (up to expectedPeak) to reach http.fetch
+  for (let step = 0; step < 50 && gates.length < expectedPeak; step++) {
+    await flushAsync(4)
+  }
+  expect(gates.length).toBe(expectedPeak)
+  expect(inFlight).toBe(expectedPeak)
+  expect(peak).toBe(expectedPeak)
+
+  // Drain all waves while checking peak never exceeds expectedPeak
+  while (gates.length > 0) {
+    const wave = gates.splice(0, gates.length)
+    for (const g of wave) g.release()
+    await flushAsync(6)
+    expect(peak).toBe(expectedPeak)
+  }
+
+  const results = await Promise.all(promises)
+  expect(inFlight).toBe(0)
+  expect(peak).toBe(expectedPeak)
+  expect(startedOrder).toEqual(Array.from({ length: count }, (_, i) => i))
+
+  const ids = new Set<string>()
+  for (const [idx, res] of results.entries()) {
+    expect(res.deny).toBeUndefined()
+    const parsed = JSON.parse(res.result!) as { status: string; result: string; mutualist_id: string }
+    expect(parsed.status).toBe('done')
+    expect(parsed.result).toBe(`done-${idx}`)
+    ids.add(parsed.mutualist_id)
+  }
+  expect(ids.size).toBe(count)
+}
+
+test('concurrency: 8 parallel Agent calls execute simultaneously with default max_concurrent (8)', OPTS, async ($, on) => {
+  await runConcurrentBatch($, on, 8, 8)
+})
+
+test('concurrency: 12 parallel Agent calls execute simultaneously when max_concurrent is 12', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL, max_concurrent: 12 },
+}, async ($, on) => {
+  await runConcurrentBatch($, on, 12, 12)
+})
+
+test('concurrency: semaphore caps peak in-flight at max_concurrent (4) and runs 12 calls in FIFO waves', {
+  options: { base_url: BASE, api_key: KEY, model: MODEL, max_concurrent: 4 },
+}, async ($, on) => {
+  await runConcurrentBatch($, on, 12, 4)
+})
+
+test('concurrency: semaphore caps peak in-flight at default 8 when 12 calls arrive simultaneously', OPTS, async ($, on) => {
+  await runConcurrentBatch($, on, 12, 8)
+})
+
+test('concurrency: aborting a queued Agent call cancels immediately without leaking semaphore slots', async () => {
+  let toolRunHook: ((...a: unknown[]) => Promise<{ result?: string; deny?: string }>) | undefined
+  const fakeOn = (event: string, a: unknown, b?: unknown) => {
+    if (event === 'tool.run') toolRunHook = (b ?? a) as typeof toolRunHook
+    return { catch: () => undefined }
+  }
+  register(fakeOn as unknown as On, { base_url: BASE, api_key: KEY, model: MODEL, max_concurrent: 2, context_tokens: 32768 } as never)
+
+  const files = new Map<string, string>()
+  let inFlight = 0
+  let peak = 0
+  const pending: Array<() => void> = []
+  const $ = {
+    http: {
+      fetch: async () => ({ status: 404, ok: false, headers: {}, text: '{}' }),
+      stream: (_url: string, init: { body: string }) => {
+        const body = JSON.parse(init.body) as { messages?: Array<{ role: string; content: string }> }
+        const text = body.messages?.[body.messages.length - 1]?.content ?? ''
+        inFlight++
+        peak = Math.max(peak, inFlight)
+        let releaseReq!: () => void
+        const gate = new Promise<void>(resolve => { releaseReq = resolve })
+        pending.push(() => {
+          inFlight--
+          releaseReq()
+        })
+        const resObj = gate.then(() => chatOk(`ok:${text}`))
+        async function* gen() {
+          await gate
+          yield { text: `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: `ok:${text}` }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n` }
+        }
+        return Object.assign(gen(), { result: resObj })
+      },
+    },
+    clock: { sleep: async () => undefined, now: async () => Date.now() },
+    fs: {
+      read: async (p: string) => { const t = files.get(p); if (t === undefined) throw new Error('ENOENT'); return t },
+      write: async (p: string, t: string) => { files.set(p, t) },
+      exists: async (p: string) => files.has(p),
+      stat: async () => ({ kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/work' }),
+      list: async () => [],
+    },
+    env: { get: async () => '/home/u' },
+    plugin: { name: 'mutualist', root: '/checkout/plugins/mutualist' },
+    ui: { ask: async () => 'Deny' },
+    process: { hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: DATA }) },
+    tool: { check: async () => ({ decision: 'allow' }), call: async () => ({ result: {}, text: '' }), list: async () => [], register: async () => ({}) },
+    session: { cwd: async () => '/work', info: async () => ({ platform: 'linux' }) },
+    vcs: { detect: async () => null },
+  }
+
+  const call = (id: string, prompt: string, signal: AbortSignal = new AbortController().signal) =>
+    toolRunHook!($, { tool: TOOL, tool_use_id: id, prompt }, Object.assign(() => undefined, { signal }))
+
+  // Launch 2 active calls + 3rd (aborted while queued) + 4th (survives)
+  const p1 = call('t1', 'p1')
+  const p2 = call('t2', 'p2')
+  for (let s = 0; s < 30 && pending.length < 2; s++) await flushAsync(2)
+  expect(pending.length).toBe(2)
+  expect(inFlight).toBe(2)
+
+  const ac3 = new AbortController()
+  const p3 = call('t3', 'p3', ac3.signal)
+  const p4 = call('t4', 'p4')
+  await flushAsync(2)
+
+  // Abort queued call 3 -> resolves immediately as aborted without hitting fetch
+  ac3.abort()
+  const r3 = await p3
+  expect(r3.deny).toBeDefined()
+  expect(JSON.parse(r3.deny!)).toMatchObject({ kind: 'aborted', retryable: false })
+  expect(pending.length).toBe(2)
+
+  // Finish calls 1 and 2 -> call 4 enters and finishes
+  pending.shift()!()
+  pending.shift()!()
+  for (let s = 0; s < 30 && pending.length < 1; s++) await flushAsync(2)
+  expect(pending.length).toBe(1)
+  pending.shift()!()
+
+  const [r1, r2, r4] = await Promise.all([p1, p2, p4])
+  expect(JSON.parse(r1.result!).result).toBe('ok:p1')
+  expect(JSON.parse(r2.result!).result).toBe('ok:p2')
+  expect(JSON.parse(r4.result!).result).toBe('ok:p4')
+
+  // Verify both slots remain usable in parallel (no slot leak)
+  inFlight = 0
+  peak = 0
+  const p5 = call('t5', 'p5')
+  const p6 = call('t6', 'p6')
+  for (let s = 0; s < 30 && pending.length < 2; s++) await flushAsync(2)
+  expect(peak).toBe(2)
+  pending.shift()!()
+  pending.shift()!()
+  await Promise.all([p5, p6])
+})
+
+test('concurrency: concurrent calls targeting the same mutualist_id do not deadlock', OPTS, async ($, on) => {
+  let releaseFirst!: () => void
+  let fetchCount = 0
+  const w = world(on, {
+    onChatFetch: async () => {
+      fetchCount++
+      if (fetchCount === 1) {
+        await new Promise<void>(resolve => { releaseFirst = resolve })
+      }
+      return chatOk('first-done')
+    },
+  })
+  const convId = 'same-conv-1'
+  w.files.set(DATA + `/conversations/${convId}.json`, JSON.stringify({
+    endpoint: 'default',
+    model: MODEL,
+    cwd: '/work',
+    messages: [{ role: 'user', content: 'init' }, { role: 'assistant', content: 'ok' }],
+  }))
+  await start($)
+
+  const p1 = $.tool.run({ tool: TOOL, tool_use_id: 'tu-dup-1', mutualist_id: convId, prompt: 'turn A' } as never) as Promise<{ result?: string; deny?: string }>
+  for (let s = 0; s < 30 && fetchCount < 1; s++) await flushAsync(2)
+  expect(fetchCount).toBe(1)
+
+  // Second concurrent call on the same mutualist_id acquires another slot and immediately gets busy deny
+  const r2 = await ($.tool.run({ tool: TOOL, tool_use_id: 'tu-dup-2', mutualist_id: convId, prompt: 'turn B' } as never) as Promise<{ result?: string; deny?: string }>)
+  expect(r2.deny).toBeDefined()
+  expect(JSON.parse(r2.deny!)).toMatchObject({ kind: 'busy', retryable: true, mutualist_id: convId })
+
+  releaseFirst()
+  const r1 = await p1
+  expect(JSON.parse(r1.result!).status).toBe('done')
 })
