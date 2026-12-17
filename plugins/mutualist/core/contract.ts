@@ -26,6 +26,9 @@ export const DEFAULT_SNAPSHOT_MAX_ENTRIES = 5000
 export const DEFAULT_SNAPSHOT_IGNORES = ['.git', 'node_modules', '.remember'] as const
 export const DEFAULT_COMPACT_AT_PCT = 85
 export const DEFAULT_RETENTION_DAYS = 30
+export const DEFAULT_MAX_CONCURRENT = 8
+export const MIN_MAX_CONCURRENT = 1
+export const MAX_MAX_CONCURRENT = 64
 
 export const RUNNER_KINDS = ['builtin', 'opencode', 'pi'] as const
 export type RunnerKind = (typeof RUNNER_KINDS)[number]
@@ -48,7 +51,7 @@ export const INPUT_SCHEMA = {
     endpoint: { type: 'string', description: 'Name of one configured endpoint: only it is tried, with no failover. On a continuation it must equal the endpoint of mutualist_id.' },
     model: { type: 'string', description: 'Model id for this call (default: the endpoint\'s model). Without endpoint, a new conversation tries only the endpoints that list this id in model or models, if at least one endpoint lists it; otherwise all endpoints.' },
     cwd: { type: 'string', description: 'Working directory for relative paths and the shell (default: the session directory)' },
-    write_root: { type: 'string', description: 'Directory tree that Edit and Write are confined to (default: cwd)' },
+    write_root: { type: 'string', description: 'Directory tree that Edit and Write are confined to (default: cwd; use a separate write_root per concurrent writer)' },
     mode: { type: 'string', enum: ['read_only', 'write'], description: 'Tool access mode: read_only allows only read/search/ask_caller; write (default) allows edits and commands too (persisted across continuations)' },
     reasoning: { type: 'string', enum: ['off', 'low', 'medium', 'high'], description: 'Reasoning effort level passed to compatible endpoints (off | low | medium | high)' },
     allow_questions: { type: 'boolean', description: 'Allow the agent to pause with ask_caller. Omitted: questions allowed, but in read_only a first-action question is auto-answered unless the prompt invites questions. true: every ask_caller question reaches the caller (no auto-answer). false: omits ask_caller and forces direct answers. A continuation without it keeps the stored value.' },
@@ -57,7 +60,7 @@ export const INPUT_SCHEMA = {
     timeout_s: { type: 'number', minimum: 1, maximum: 600, description: 'Whole-call soft deadline in seconds (1..600); returns incomplete if exceeded before a model request' },
     verify: { type: 'string', description: 'Shell command the plugin runs after the model\'s final answer, via the permission gate (write mode only); a non-zero exit starts a repair round (see verify_retries), and the status is done or verify_failed; returns verify { command, exit_code, denied?, output }' },
     verify_retries: { type: 'integer', minimum: 0, maximum: 5, description: 'Repair rounds after a failing verify (0..5, default 2): the model gets the exit code and the output tail and fixes the problem. No retries left: status verify_failed' },
-    report_path: { type: 'string', description: 'Markdown report file (status, endpoint, model, steps, result, files_changed, verify, a diff per file changed by Edit/Write) written on done, verify_failed or incomplete; resolved against cwd, must be inside write_root; replaces an existing file' },
+    report_path: { type: 'string', description: 'Markdown report file (status, endpoint, model, steps, result, files_changed, verify, a diff per file changed by Edit/Write) written on done, verify_failed or incomplete; resolved against cwd, must be inside write_root; replaces an existing file (use a unique path per concurrent call)' },
     hooks: { type: 'string', enum: ['off', 'repo'], description: 'off (default) | repo: run the PreToolUse and PostToolUse command hooks of <git root>/.claude/settings.json and settings.local.json for the built-in Edit, Write and Bash tools (write mode, one permission request per conversation; fixed when the conversation starts)' },
     instructions: { anyOf: [{ type: 'string', enum: ['auto', 'off'] }, { type: 'array', items: { type: 'string' } }], description: 'Repo instruction files for a new conversation: "auto" (default: AGENTS.md and CLAUDE.md from the git root down to cwd, their @imports, .claude/rules/*.md, and lazy loading below cwd), "off", or an array of paths relative to cwd. Ignored on a continuation and by the opencode and pi runners' },
     skills: { type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9._-]+$' }, minItems: 1, maxItems: 8, description: 'Names of 1 to 8 skills whose SKILL.md (<git root>/.claude/skills, <git root>/.agents/skills, then ~/.claude/skills) is sent in full to the model. Ignored on a continuation and by the opencode and pi runners' },
@@ -134,6 +137,7 @@ export type EndpointsFileInfo = { path?: string; source: 'setting' | 'shared' | 
 export interface Settings extends Omit<Config, 'snapshotIgnore' | 'denyCommands'> {
   endpointsFile?: string
   retentionDays?: number
+  maxConcurrent?: number
   snapshotIgnore?: string | string[]
   denyCommands?: string | string[]
 }

@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { DEFAULT_RETENTION_DAYS } from '../core/contract'
+import { DEFAULT_MAX_CONCURRENT, DEFAULT_RETENTION_DAYS } from '../core/contract'
 import { settingsFromOptions } from '../core/settings'
 
 test('MUT-06 (D21): settingsFromOptions applies defaults, string/trimming, number/boolean parsing, and empty rules', () => {
@@ -9,6 +9,7 @@ test('MUT-06 (D21): settingsFromOptions applies defaults, string/trimming, numbe
     model: '',
     endpointsFile: '',
     retentionDays: DEFAULT_RETENTION_DAYS,
+    maxConcurrent: DEFAULT_MAX_CONCURRENT,
   })
 
   // base_url, model, endpoints_file keep untrimmed strings; api_key trims
@@ -23,6 +24,7 @@ test('MUT-06 (D21): settingsFromOptions applies defaults, string/trimming, numbe
     model: ' m1 ',
     endpointsFile: ' /cfg/ep.json ',
     retentionDays: DEFAULT_RETENTION_DAYS,
+    maxConcurrent: DEFAULT_MAX_CONCURRENT,
   })
 
   // '' / falsy values become '' for baseUrl/apiKey/model/endpointsFile; runner only when non-empty
@@ -38,6 +40,7 @@ test('MUT-06 (D21): settingsFromOptions applies defaults, string/trimming, numbe
     model: '',
     endpointsFile: '',
     retentionDays: DEFAULT_RETENTION_DAYS,
+    maxConcurrent: DEFAULT_MAX_CONCURRENT,
   })
   expect(settingsFromOptions({ runner: 'opencode' }).runner).toBe('opencode')
 
@@ -91,4 +94,21 @@ test('MUT-06 (D21): settingsFromOptions applies defaults, string/trimming, numbe
   expect(settingsFromOptions({ snapshot_ignore: '   ' }).snapshotIgnore).toBeUndefined()
   expect(settingsFromOptions({ snapshot_ignore: 'dist,*.log' }).snapshotIgnore).toBe('dist,*.log')
   expect(settingsFromOptions({ snapshot_ignore: ['dist', 'tmp'] }).snapshotIgnore).toEqual(['dist', 'tmp'])
+
+  // max_concurrent: integer 1..64, default 8, clamps > 64, floors fractions, falls back on invalid/non-positive
+  expect(settingsFromOptions({}).maxConcurrent).toBe(8)
+  expect(settingsFromOptions({ max_concurrent: 4 }).maxConcurrent).toBe(4)
+  expect(settingsFromOptions({ max_concurrent: '4' }).maxConcurrent).toBe(4)
+  expect(settingsFromOptions({ max_concurrent: 12 }).maxConcurrent).toBe(12)
+  expect(settingsFromOptions({ max_concurrent: '12' }).maxConcurrent).toBe(12)
+  expect(settingsFromOptions({ max_concurrent: 1 }).maxConcurrent).toBe(1)
+  expect(settingsFromOptions({ max_concurrent: 64 }).maxConcurrent).toBe(64)
+  expect(settingsFromOptions({ max_concurrent: 4.9 }).maxConcurrent).toBe(4)
+  expect(settingsFromOptions({ max_concurrent: '12.7' }).maxConcurrent).toBe(12)
+  expect(settingsFromOptions({ max_concurrent: 65 }).maxConcurrent).toBe(64)
+  expect(settingsFromOptions({ max_concurrent: 100 }).maxConcurrent).toBe(64)
+  expect(settingsFromOptions({ max_concurrent: '999' }).maxConcurrent).toBe(64)
+  for (const invalid of [0, '0', -1, -5, 0.5, '', '   ', 'bad', Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null, true]) {
+    expect(settingsFromOptions({ max_concurrent: invalid }).maxConcurrent).toBe(DEFAULT_MAX_CONCURRENT)
+  }
 })

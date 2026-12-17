@@ -1,4 +1,4 @@
-# mutualist (0.8.2)
+# mutualist (0.8.3)
 
 A Claude Code mod that registers two model-callable tools: `mcp__mutualist__Agent` (eager) and `mcp__mutualist__Doctor`
 (deferred; contacts configured endpoints and permission-gates `<runner> --version` spawns). `Agent` delegates
@@ -109,6 +109,7 @@ Set when you enable the plugin (`/plugin` or `/config`):
 | `context_tokens` | number | `0` | Context window size in tokens for the `default` endpoint (`0`/unset discovers from `/models` and `/models/<id>` prioritizing active/slot fields over `n_ctx_train` with a 3-minute retry TTL on failure, or uses `32768` fallback; `-1` disables token-based compaction). Discovery also runs on the first call of a session, beside the first request, not only when compaction is due | no, default endpoint only (an entry without it discovers its own window, else 32768) |
 | `compact_at_pct` | number (`1..100`) | `85` | Percentage of `context_tokens` at which mutualist trims older outputs and runs `# Handoff` compaction | yes (entry value, else this value, else 85) |
 | `retention_days` | number (`>= 0`) | `30` | Days to retain `conversations/` and `outputs/` files before pruning on `session.start` (`0` disables pruning) | n/a (one setting for all conversations) |
+| `max_concurrent` | number (`1..64`) | `8` | Maximum `Agent` tool calls executing in parallel (integer `1..64`, default `8`; values `> 64` clamp to `64`, `<= 0` or non-numeric fall back to `8`; excess calls wait in FIFO order). Lower values (e.g. `4`) suit local single-GPU servers; `8`–`12` suit cloud or multi-endpoint APIs | n/a (Claude Code host concurrency limit) |
 | `send_chat_template_kwargs` | boolean | `true` | Send `chat_template_kwargs.enable_thinking` on compatible endpoints (`false` omits it on normal and compaction requests; inherits into `endpoints_file`) | yes |
 | `reasoning_off_mode` | string | `"chat_template_kwargs"` | How `reasoning: "off"` is serialized (`chat_template_kwargs \| reasoning_effort_none \| map_to_low \| omit`; inherits into `endpoints_file`) | yes |
 | `allow_unsandboxed_runners` | boolean | `false` | Allow `opencode`/`pi` (and `Doctor`) to fall back to unsandboxed execution when session sandbox is off (adds `[UNSANDBOXED]` tag under `ask` whenever the opt-in is set, also when the sandbox works; sole gate under `allow`; emits a `warnings` entry; inherits into `endpoints_file`) | yes |
@@ -227,8 +228,8 @@ Example:
 
 ### `mcp__mutualist__Agent`
 
-At `session.start`, `Agent` is registered with a dynamic description (<= 4096 chars, zero keys) listing configured
-endpoints in try order (with `models`, `[default]` on the default choice, and the shared file path when used) and the host tools available via `$.tool.check` probing. (Note: `$.tool.check` probing
+At `session.start`, `Agent` is registered with `isConcurrencySafe: true` and a dynamic description (<= 4096 chars, zero keys) listing configured
+endpoints in try order (with `models`, `[default]` on the default choice, and the shared file path when used) and the host tools available via `$.tool.check` probing. Up to `max_concurrent` (default `8`, `1..64`) `Agent` calls execute simultaneously; excess calls wait in an in-process FIFO queue (cancelling a queued call via abort signal removes it cleanly without leaking a slot). Parallel `read_only` calls may share a directory; concurrent `write` or `verify` calls must each receive their own separate `write_root` (e.g., separate worktrees or subdirectories) and unique `report_path`. (Note: `$.tool.check` probing
 is designed for standard sessions, Code Mode, and subagents, and is tested against the mock Claude Code test harness;
 headless runs using `--tools` must include at least `--tools Bash,Read,Edit,Write,Grep,Glob,ToolSearch` when write
 tools are needed.) Before the first `builtin` model request:
@@ -248,7 +249,7 @@ Input:
 | `endpoint` | no | Name of one configured endpoint: only that endpoint, no failover; on a continuation it must equal the endpoint of `mutualist_id` (default: all endpoints in try order, or the ones model routing selects) |
 | `model` | no | Model id for this call (default: endpoint's `model`); without `endpoint`, a new conversation goes only to the endpoints that list it, when any does (model routing) |
 | `cwd` | no | Working directory for relative paths and commands (default: session directory; validated before first request) |
-| `write_root` | no | Directory tree that `Edit` and `Write` are confined to and where `Read`/`Grep`/`Glob` allow `ask` refusal (default: `cwd`) |
+| `write_root` | no | Directory tree that `Edit` and `Write` are confined to and where `Read`/`Grep`/`Glob` allow `ask` refusal (default: `cwd`; use a separate `write_root` per concurrent writer) |
 | `mode` | no | `"write"` (default on new conversation) or `"read_only"` (`Read` + optional `Grep`/`Glob` + `ask_caller` for `builtin`; `--agent plan` for `opencode`; `--tools read,grep,find,ls` for `pi`). Persisted in history |
 | `reasoning` | no | `"off"` \| `"low"` \| `"medium"` \| `"high"`. Persisted in history across continuations; `"off"` respects endpoint `reasoning_off_mode` and `send_chat_template_kwargs` |
 | `allow_questions` | no | Boolean. `true` given explicitly delivers every `ask_caller` question to the caller, also in `read_only` whatever the prompt says (no auto-answer). Omitted: `ask_caller` is available, but in `read_only` the auto-answer guard and its invitation check apply. `false`: no `ask_caller` tool, direct answers only. An explicit value (`true` or `false`) is stored; a continuation that omits it inherits it |
@@ -257,7 +258,7 @@ Input:
 | `timeout_s` | no | Number `1..600`; whole-call soft deadline checked before each model request (`incomplete` if exceeded) |
 | `verify` | no | Shell command the plugin runs after the model's final answer, in a fresh non-interactive `bash` (P0.3 permission-gated, 60-line head+tail `__MUTUALIST_RC__` wrapper; aliases and shell functions of the caller's shell are not available; `write` mode only — refused with `validation` in `read_only`; not subject to `deny_commands`). The model is told the exact command at the start of the conversation: the work is complete only when it exits with code `0`. A non-zero exit starts a repair round (see `verify_retries`); without `allow_shell` on the Node host it is refused as before |
 | `verify_retries` | no | Integer `0..5` (default `2`): repair rounds after a failing `verify`. The model gets a user message with the exit code and the last 80 lines of the output (the 8000-character cap applies) and the step loop goes on with the same `max_steps` budget. No retries left: `status: "verify_failed"`. Any other value is a `validation` error |
-| `report_path` | no | Path of a Markdown report the plugin writes itself when the call ends with `done`, `verify_failed` or `incomplete` (never on `needs_input`); resolved against `cwd`, must be inside `write_root` (the `Edit`/`Write` checks; otherwise `validation` before any model request); accepted in `write` and `read_only` mode; replaces an existing file and is not listed in `files_changed`. Content: see `report_path` under the result fields |
+| `report_path` | no | Path of a Markdown report the plugin writes itself when the call ends with `done`, `verify_failed` or `incomplete` (never on `needs_input`); resolved against `cwd`, must be inside `write_root` (the `Edit`/`Write` checks; otherwise `validation` before any model request); accepted in `write` and `read_only` mode; replaces an existing file and is not listed in `files_changed` (use a unique path per concurrent call). Content: see `report_path` under the result fields |
 | `hooks` | no | `"off"` (default) or `"repo"`: run the `PreToolUse`/`PostToolUse` command hooks of the repo's `.claude/settings.json` and `.claude/settings.local.json` around the model's `Edit`, `Write` and `Bash` calls (see "Repo hooks" below). `write` mode only; fixed when the conversation starts (a continuation must repeat or omit it); on Node it needs `allow_shell` |
 | `instructions` | no | `"auto"` (default), `"off"`, or an array of paths relative to `cwd`. `"auto"` loads the repo's `AGENTS.md` and `CLAUDE.md` (see below); an array loads exactly those paths; any other value is a `validation` error. `builtin` runner only, first call of a conversation only |
 | `skills` | no | Array of 1 to 8 skill names matching `[A-Za-z0-9._-]+`. The full `SKILL.md` of each is sent to the model (see below). `builtin` runner only, first call of a conversation only |
@@ -700,8 +701,8 @@ Settings and permissions live in `<config home>/mutualist/config.json` (`$XDG_CO
 `$HOME/.config/mutualist/config.json`). A missing `config.json` defaults to strict read-only settings:
 
 - **All `plugin.json` `userConfig` keys** are supported (`base_url`, `api_key`, `model`, `runner`, `endpoints_file`,
-  `context_tokens`, `compact_at_pct`, `retention_days`, `send_chat_template_kwargs`, `reasoning_off_mode`,
-  `strip_think_tags`, `prefilled_think_tag`, `snapshot_ignore`, `deny_commands`, `standing_prompt`, plus `allow_unsandboxed_runners` which has **no effect on
+  `context_tokens`, `compact_at_pct`, `retention_days`, `max_concurrent`, `send_chat_template_kwargs`, `reasoning_off_mode`,
+  `strip_think_tags`, `prefilled_think_tag`, `snapshot_ignore`, `deny_commands`, `standing_prompt`, plus `allow_unsandboxed_runners` and `max_concurrent` which have **no effect on
   Node**). You can also set `MUTUALIST_ENDPOINTS_FILE` in the environment to override `endpoints_file`. Use `source key`
   instead of `api_key` in `config.json` whenever possible.
 - **Policy keys** (default `false` / unset; every call defaults to `mode: "read_only"`, including continuations that omit

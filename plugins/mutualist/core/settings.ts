@@ -1,16 +1,10 @@
 import { DEFAULT_RETENTION_DAYS } from './contract'
 import type { ReasoningOffMode, RunnerKind, Settings } from './contract'
+import { normalizeMaxConcurrent, parseFiniteNumber } from './concurrency'
 
 export function settingsFromOptions(options: Record<string, unknown>): Settings {
   const str = (v: unknown) => (v ? String(v) : '')
-  const numOpt = (v: unknown): number | undefined => {
-    if (typeof v === 'number' && Number.isFinite(v)) return v
-    if (typeof v === 'string' && v.trim() !== '') {
-      const n = Number(v)
-      if (Number.isFinite(n)) return n
-    }
-    return undefined
-  }
+  const numOpt = parseFiniteNumber
   const boolOpt = (v: unknown): boolean | undefined => {
     if (typeof v === 'boolean') return v
     if (typeof v === 'string') {
@@ -30,6 +24,7 @@ export function settingsFromOptions(options: Record<string, unknown>): Settings 
   const pctOpt = numOpt(options.compact_at_pct)
   const retOpt = numOpt(options.retention_days)
   const retentionDays = retOpt !== undefined && retOpt >= 0 ? retOpt : DEFAULT_RETENTION_DAYS
+  const maxConcurrent = normalizeMaxConcurrent(options.max_concurrent)
   const sendKwargsOpt = parseBoolSetting(options.send_chat_template_kwargs)
   const allowUnsandboxedOpt = parseBoolSetting(options.allow_unsandboxed_runners)
   const stripThinkOpt = parseBoolSetting(options.strip_think_tags)
@@ -59,6 +54,7 @@ export function settingsFromOptions(options: Record<string, unknown>): Settings 
     model: str(options.model),
     endpointsFile: str(options.endpoints_file),
     retentionDays,
+    maxConcurrent,
     ...(runnerOpt ? { runner: runnerOpt as RunnerKind } : {}),
     ...(contextTokensOpt !== undefined ? { contextTokens: contextTokensOpt } : {}),
     ...(compactAtPctOpt !== undefined ? { compactAtPct: compactAtPctOpt } : {}),

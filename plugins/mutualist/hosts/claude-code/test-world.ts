@@ -57,7 +57,7 @@ const DEFAULT_HOST_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash']
 
 export function world(
   on: On,
-  o: { dataDir?: string; hookEnvDeny?: string; env?: Record<string, string>; envDeny?: string; hostTools?: string[]; availableHostTools?: string[]; platform?: 'linux' | 'macos' | 'windows' | 'wsl' | 'unknown'; git?: { branch: string | null; dirtyCount?: number } | null } = {},
+  o: { dataDir?: string; hookEnvDeny?: string; env?: Record<string, string>; envDeny?: string; hostTools?: string[]; availableHostTools?: string[]; platform?: 'linux' | 'macos' | 'windows' | 'wsl' | 'unknown'; git?: { branch: string | null; dirtyCount?: number } | null; onChatFetch?: (e: Sent) => Promise<HttpResponse> | HttpResponse } = {},
 ): World {
   const w: World = {
     files: new Map(),
@@ -384,6 +384,9 @@ export function world(
       return { value: r }
     }
     w.sent.push(e as never)
+    if (o.onChatFetch) {
+      return Promise.resolve(o.onChatFetch(ev)).then(value => ({ value }))
+    }
     const r = w.replies.shift()
     return r ? { value: r } : { deny: 'test: no reply queued' }
   })

@@ -1,5 +1,5 @@
 import type { CommandRunResult, EngineInterface, Register, ToolCallArgs } from 'claude-code'
-import { DEFAULT_RETENTION_DAYS, DOCTOR_INPUT_SCHEMA, ID_PATTERN, INPUT_SCHEMA, MAX_ASK_PREVIEW_CHARS } from '../../core/contract'
+import { DEFAULT_MAX_CONCURRENT, DEFAULT_RETENTION_DAYS, DOCTOR_INPUT_SCHEMA, ID_PATTERN, INPUT_SCHEMA, MAX_ASK_PREVIEW_CHARS } from '../../core/contract'
 import type {
   AgentInput,
   Deps,
@@ -9,6 +9,7 @@ import type {
   FileChange,
   Settings,
 } from '../../core/contract'
+import { createSemaphore, SemaphoreAbortError } from '../../core/concurrency'
 import { runDoctor } from '../../core/doctor'
 import {
   buildToolDescription,
@@ -331,6 +332,7 @@ function doctorDeps(
 export const register: Register = (on, options) => {
   const config = settingsFromOptions(options as Record<string, unknown>)
   const retentionDays = config.retentionDays ?? DEFAULT_RETENTION_DAYS
+  const semaphore = createSemaphore(config.maxConcurrent ?? DEFAULT_MAX_CONCURRENT)
 
   // Per-conversation in-memory approvals for 'ask' verdicts and per-session sandbox state.
   let sandboxKnownOff = false
@@ -386,6 +388,7 @@ export const register: Register = (on, options) => {
       name: 'Agent', // TOOL_NAME, spelled as a literal for validate
       description: buildToolDescription(config, listed, { usesHostTools: true, availableHostTools }, listed),
       isDeferred: false,
+      isConcurrencySafe: true,
       isDestructive: true,
       runsCode: true,
       inputSchema: INPUT_SCHEMA,
@@ -533,11 +536,24 @@ export const register: Register = (on, options) => {
     const tuKey = typeof ev.tool_use_id === 'string' ? ev.tool_use_id : ''
     const validInputId = typeof ev.mutualist_id === 'string' && ID_PATTERN.test(ev.mutualist_id) ? ev.mutualist_id : undefined
     const activeId = validInputId ?? crypto.randomUUID()
-    if (tuKey) {
-      if (activeCalls.size > 100) activeCalls.clear()
-      activeCalls.set(tuKey, { id: activeId, saved: Boolean(validInputId), filesChanged: [] })
-    }
+    const signal = next.signal
+    let release: (() => void) | undefined
     try {
+      release = await semaphore.acquire(signal)
+      if (signal?.aborted) {
+        return {
+          deny: JSON.stringify({
+            kind: 'aborted',
+            retryable: false,
+            ...(validInputId ? { mutualist_id: validInputId } : {}),
+            message: 'interrupted: the call was aborted while waiting for a concurrency slot',
+          }),
+        }
+      }
+      if (tuKey) {
+        if (activeCalls.size > 100) activeCalls.clear()
+        activeCalls.set(tuKey, { id: activeId, saved: Boolean(validInputId), filesChanged: [] })
+      }
       const dataDir = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA
       if (!dataDir) {
         if (tuKey) activeCalls.delete(tuKey)
@@ -551,7 +567,6 @@ export const register: Register = (on, options) => {
         ...(configDir !== undefined ? { configDir } : {}),
         hostText: claudeCodeHostText(pluginId),
       }
-      const signal = next.signal
       const sessionCwd = await $.session.cwd()
       const homeEnv = await Promise.resolve().then(() => $.env.get('HOME')).catch(() => undefined) // MUT-15: ~/.claude/skills
       const {
@@ -915,6 +930,16 @@ export const register: Register = (on, options) => {
       if (tuKey) activeCalls.delete(tuKey)
       return result
     } catch (err) {
+      if (err instanceof SemaphoreAbortError) {
+        return {
+          deny: JSON.stringify({
+            kind: 'aborted',
+            retryable: false,
+            ...(validInputId ? { mutualist_id: validInputId } : {}),
+            message: err.message,
+          }),
+        }
+      }
       // A hook that throws is skipped by the engine: answer with the error instead, never with a key of any endpoint.
       const state = tuKey ? activeCalls.get(tuKey) : undefined
       if (tuKey) activeCalls.delete(tuKey)
@@ -930,6 +955,8 @@ export const register: Register = (on, options) => {
       const listed = await listEndpoints($, config, catchCtx)
       if ('endpoints' in listed) keys.push(...listed.endpoints.map(x => x.apiKey))
       return { deny: redact('mutualist: ' + String(err) + formatCallSuffix(state), keys) }
+    } finally {
+      release?.()
     }
   }).catch((_$, e) => {
     const ev = e as unknown as { tool_use_id?: unknown; mutualist_id?: unknown }

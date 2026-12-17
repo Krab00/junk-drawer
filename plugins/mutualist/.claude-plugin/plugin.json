@@ -1,7 +1,7 @@
 {
   "name": "mutualist",
   "description": "Agent tool (mcp__mutualist__Agent) that runs its own agent loop on a non-Anthropic model through an OpenAI-format chat/completions endpoint. The mutualist agent can read and write files and run shell commands; prompts and file content go to the configured endpoint.",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "author": {
     "name": "Krab00"
   },
@@ -51,6 +51,12 @@
       "title": "History retention (days)",
       "description": "Days to keep conversation transcripts and spilled tool outputs before pruning on session start (0 disables pruning; default 30)",
       "default": 30
+    },
+    "max_concurrent": {
+      "type": "number",
+      "title": "Max concurrent Agent calls",
+      "description": "Maximum Agent tool calls executing in parallel (integer 1-64, default 8; excess calls wait in FIFO order). Use lower values (e.g. 4) for local single-GPU servers or higher values (e.g. 8-12) for cloud or multi-endpoint APIs",
+      "default": 8
     },
     "send_chat_template_kwargs": {
       "type": "boolean",
