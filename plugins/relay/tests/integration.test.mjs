@@ -155,6 +155,24 @@ function runRelayctl(args, env, timeoutMs = 15_000) {
   return execFileAsync(RELAYCTL_BIN, args, { env, timeout: timeoutMs }).then((r) => JSON.parse(r.stdout));
 }
 
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms waiting for ${label}`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 describe('relay live integration with codex app-server & mock asv2.5', () => {
   it('auto-spawns relayd via relayctl CLI, enforces 0700/0600 permissions, passes doctor --probe, and never leaks api_key', async () => {
     const ctx = makeTempEnv();
@@ -215,6 +233,22 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
     let maxInFlight = 0;
     const step1Arrivals = [];
 
+    // Part A barrier: hold all 12 JOB_* step-1 requests until all 12 are simultaneously in flight.
+    const jobStep1Arrived = new Set();
+    const all12JobStep1Arrived = createDeferred();
+    const releaseAll12JobStep1 = createDeferred();
+
+    // Part B latches: deterministic per-job arrival and release gates for FIFO_0..FIFO_7.
+    const fifoStep1Arrived = Array.from({ length: 8 }, () => createDeferred());
+    const fifoStep1Release = Array.from({ length: 8 }, () => createDeferred());
+
+    registerCleanup(() => {
+      releaseAll12JobStep1.resolve();
+      for (const latch of fifoStep1Release) {
+        latch.resolve();
+      }
+    });
+
     const mock = await createMockAsvServer(async (req, res, body) => {
       if (req.url !== '/v1/chat/completions') {
         res.writeHead(404);
@@ -228,11 +262,22 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
         const msgs = body.messages || [];
         const userText = getLastUserText(msgs);
         const tagMatch = /\[(JOB|FIFO)_(\d+)\]/.exec(userText) || /\[(JOB|FIFO)_(\d+)\]/.exec(JSON.stringify(msgs));
-        const tag = tagMatch ? `${tagMatch[1]}_${tagMatch[2]}` : 'UNKNOWN';
+        const kind = tagMatch ? tagMatch[1] : 'UNKNOWN';
+        const idx = tagMatch ? Number(tagMatch[2]) : -1;
+        const tag = tagMatch ? `${kind}_${idx}` : 'UNKNOWN';
 
         if (!hasToolResult(msgs)) {
           step1Arrivals.push(tag);
-          await new Promise((r) => setTimeout(r, 180));
+          if (kind === 'JOB') {
+            jobStep1Arrived.add(tag);
+            if (jobStep1Arrived.size === 12) {
+              all12JobStep1Arrived.resolve();
+            }
+            await releaseAll12JobStep1.promise;
+          } else if (kind === 'FIFO' && idx >= 0 && idx < 8) {
+            fifoStep1Arrived[idx].resolve();
+            await fifoStep1Release[idx].promise;
+          }
           writeChatSseChunks(res, {
             toolCalls: [
               {
@@ -243,7 +288,6 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
             ],
           });
         } else {
-          await new Promise((r) => setTimeout(r, 50));
           writeChatSseChunks(res, { content: `Result for ${tag}` });
         }
       } finally {
@@ -266,26 +310,38 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
     );
     registerCleanup(() => daemon.shutdown());
 
-    // Part A: 12 concurrent jobs with non-blocking <100ms start return & parallel execution
-    const started12 = [];
-    for (let i = 0; i < 12; i += 1) {
-      const t0 = performance.now();
-      const res = await rpcCall(ctx.sock, 'start', {
-        prompt: `Run task [JOB_${i}]`,
-        cwd: ctx.dir,
-        read_only: true,
-      });
-      const elapsedMs = performance.now() - t0;
-      assert.ok(elapsedMs < 100, `start(${i}) took ${elapsedMs.toFixed(1)}ms (>= 100ms)`);
+    // Part A: 12 concurrent jobs fired in parallel, held at step-1 barrier until all 12 are in flight
+    const tBatch0 = performance.now();
+    const started12 = await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        rpcCall(ctx.sock, 'start', {
+          prompt: `Run task [JOB_${i}]`,
+          cwd: ctx.dir,
+          read_only: true,
+        }),
+      ),
+    );
+    const batchElapsedMs = performance.now() - tBatch0;
+    assert.ok(
+      batchElapsedMs / 12 < 100,
+      `12 concurrent start RPCs averaged ${(batchElapsedMs / 12).toFixed(1)}ms (>= 100ms, total ${batchElapsedMs.toFixed(1)}ms)`,
+    );
+    for (const res of started12) {
       assert.equal(res.status, 'running');
       assert.ok(res.job_id);
       assert.ok(res.thread_id);
-      started12.push(res);
     }
+
+    await withTimeout(all12JobStep1Arrived.promise, 8000, 'all 12 JOB step-1 requests in flight');
+    assert.equal(inFlight, 12, `expected 12 simultaneous in-flight jobs, observed ${inFlight}`);
+    assert.equal(maxInFlight, 12, `expected maxInFlight === 12, observed ${maxInFlight}`);
 
     const statsDuring = await rpcCall(ctx.sock, 'status', {});
     const codexPid = statsDuring.codex_pid;
     assert.ok(Number.isInteger(codexPid) && codexPid > 0);
+    assert.equal(statsDuring.active_count, 12);
+
+    releaseAll12JobStep1.resolve();
 
     // Wait for all 12 jobs to finish
     const remaining12 = new Set(started12.map((j) => j.job_id));
@@ -297,7 +353,7 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
     }
 
     // Verify all 12 ran in parallel inside the same single codex app-server PID and ran tool calls
-    assert.ok(maxInFlight >= 6, `expected high concurrency across 12 jobs, observed maxInFlight=${maxInFlight}`);
+    assert.equal(maxInFlight, 12, `expected maxInFlight === 12 across 12 jobs, observed ${maxInFlight}`);
     const finalStatus = await rpcCall(ctx.sock, 'status', {});
     assert.equal(finalStatus.codex_pid, codexPid);
     for (let i = 0; i < 12; i += 1) {
@@ -307,8 +363,8 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
       assert.ok(job.steps >= 1);
     }
 
-    // Part B: FIFO throttling when max_concurrent is set to 4
-    inFlight = 0;
+    // Part B: Deterministic FIFO throttling when max_concurrent is set to 4
+    assert.equal(inFlight, 0);
     maxInFlight = 0;
     step1Arrivals.length = 0;
 
@@ -322,7 +378,7 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
         max_concurrent: 4,
       });
       const elapsedMs = performance.now() - t0;
-      assert.ok(elapsedMs < 100, `throttled start(${i}) took ${elapsedMs.toFixed(1)}ms`);
+      assert.ok(elapsedMs < 100, `throttled start(${i}) took ${elapsedMs.toFixed(1)}ms (>= 100ms)`);
       if (i < 4) {
         assert.equal(res.status, 'running');
       } else {
@@ -330,6 +386,39 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
         assert.equal(res.thread_id, null);
       }
       fifoJobs.push(res);
+    }
+
+    // Hold FIFO_0..FIFO_3 until all 4 are simultaneously in flight while FIFO_4..FIFO_7 stay queued.
+    await withTimeout(
+      Promise.all([0, 1, 2, 3].map((i) => fifoStep1Arrived[i].promise)),
+      8000,
+      'FIFO_0..FIFO_3 step-1 arrivals',
+    );
+    assert.equal(inFlight, 4, `expected 4 active FIFO jobs in flight, observed ${inFlight}`);
+    assert.equal(maxInFlight, 4, `expected maxInFlight === 4, observed ${maxInFlight}`);
+    const fifoStats = await rpcCall(ctx.sock, 'status', {});
+    assert.equal(fifoStats.active_count, 4);
+    assert.equal(fifoStats.queued_count, 4);
+
+    // Release one slot at a time and prove strict FIFO slot handoff (FIFO_0->4, 1->5, 2->6, 3->7).
+    for (let slot = 0; slot < 4; slot += 1) {
+      const nextQueued = slot + 4;
+      fifoStep1Release[slot].resolve();
+      await withTimeout(
+        fifoStep1Arrived[nextQueued].promise,
+        8000,
+        `FIFO_${nextQueued} step-1 arrival after FIFO_${slot} release`,
+      );
+      assert.equal(
+        step1Arrivals[4 + slot],
+        `FIFO_${nextQueued}`,
+        `Expected FIFO_${nextQueued} next at index ${4 + slot}, got ${JSON.stringify(step1Arrivals)}`,
+      );
+    }
+
+    assert.equal(inFlight, 4, `expected FIFO_4..FIFO_7 held in flight, observed ${inFlight}`);
+    for (let i = 4; i < 8; i += 1) {
+      fifoStep1Release[i].resolve();
     }
 
     const remainingFifo = new Set(fifoJobs.map((j) => j.job_id));
@@ -340,7 +429,7 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
       remainingFifo.delete(w.triggered.job_id);
     }
 
-    assert.ok(maxInFlight <= 4, `FIFO semaphore exceeded max_concurrent=4 (observed ${maxInFlight})`);
+    assert.equal(maxInFlight, 4, `FIFO semaphore exceeded max_concurrent=4 (observed ${maxInFlight})`);
     assert.deepEqual(
       step1Arrivals.slice(4),
       ['FIFO_4', 'FIFO_5', 'FIFO_6', 'FIFO_7'],

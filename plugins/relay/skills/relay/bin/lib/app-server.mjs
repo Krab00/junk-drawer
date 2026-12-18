@@ -322,6 +322,8 @@ export class RelayJobManager extends EventEmitter {
     this.maxConcurrent = config.max_concurrent;
     this.activeSlots = 0;
     this.waitQueue = [];
+    // Serialize queued RPC kickstarts (thread/start -> turn/start) in strict FIFO dequeue order.
+    this._launchChain = Promise.resolve();
 
     this.jobs = new Map();
     this.threadToJob = new Map();
@@ -403,22 +405,36 @@ export class RelayJobManager extends EventEmitter {
     this._pumpQueue();
   }
 
+  _enqueueLaunch(job, fn) {
+    const run = async () => {
+      try {
+        await fn();
+      } catch (err) {
+        this.logger(`queued job launch error (${job.job_id}): ${err?.message || err}`);
+      } finally {
+        if (job._launchPromise === next) {
+          job._launchPromise = null;
+        }
+      }
+    };
+    const next = this._launchChain.then(run, run);
+    this._launchChain = next;
+    job._launchPromise = next;
+    return next;
+  }
+
   _pumpQueue() {
     while (this.activeSlots < this.maxConcurrent && this.waitQueue.length > 0) {
       const nextItem = this.waitQueue.shift();
       if (!nextItem || nextItem.job.status === 'cancelled') continue;
-      const { job, kind, promptText } = nextItem;
+      const { job, promptText } = nextItem;
       this.activeSlots += 1;
       job._holdingSlot = true;
       job.status = 'running';
       if (!job.started_at) job.started_at = Date.now();
       job.updated_at = Date.now();
 
-      if (kind === 'followup') {
-        void this._runFollowupTurn(job, promptText);
-      } else {
-        void this._launchNewJob(job);
-      }
+      this._enqueueLaunch(job, () => this._launchQueuedJob(job, promptText));
     }
   }
 
@@ -498,6 +514,7 @@ export class RelayJobManager extends EventEmitter {
       _holdingSlot: false,
       _cancelRequested: false,
       _pendingSteers: [],
+      _launchPromise: null,
       _turnPromise: null,
     };
 
@@ -638,22 +655,22 @@ export class RelayJobManager extends EventEmitter {
     }
   }
 
-  async _launchNewJob(job) {
-    await this._createThread(job);
-    if (job.status === 'failed' || job.status === 'cancelled' || job._cancelRequested) {
-      if (job._cancelRequested && job.status !== 'cancelled') {
-        this._finalizeCancelled(job);
-      }
-      return;
+  _abortQueuedLaunchIfNeeded(job) {
+    if (job.status === 'failed' || job.status === 'cancelled') {
+      return true;
     }
-    job._turnPromise = this._startTurn(job, job.prompt);
-    await job._turnPromise;
+    if (job._cancelRequested) {
+      this._finalizeCancelled(job);
+      return true;
+    }
+    return false;
   }
 
-  async _runFollowupTurn(job, promptText) {
+  async _launchQueuedJob(job, promptText) {
+    if (this._abortQueuedLaunchIfNeeded(job)) return;
     if (!job.thread_id) {
       await this._createThread(job);
-      if (job.status === 'failed' || job.status === 'cancelled') return;
+      if (this._abortQueuedLaunchIfNeeded(job)) return;
     }
     job._turnPromise = this._startTurn(job, promptText);
     await job._turnPromise;
@@ -708,6 +725,9 @@ export class RelayJobManager extends EventEmitter {
     }
 
     if (job.status === 'running') {
+      if (job._launchPromise) {
+        await job._launchPromise;
+      }
       if (job._turnPromise) {
         await job._turnPromise;
       }
@@ -927,6 +947,10 @@ export class RelayJobManager extends EventEmitter {
         contentItems: [{ type: 'inputText', text: 'Cancelled by boss.' }],
         success: false,
       });
+    }
+
+    if (job._launchPromise) {
+      await job._launchPromise.catch(() => {});
     }
 
     if (job._turnPromise) {
