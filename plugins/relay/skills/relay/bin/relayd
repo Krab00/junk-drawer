@@ -1,0 +1,380 @@
+#!/usr/bin/env node
+/**
+ * relayd — Unix-socket JSONL daemon multiplexing one `codex app-server`
+ * process and an ephemeral `/v1/responses <-> /v1/chat/completions` SSE bridge.
+ * Zero external dependencies — Node.js built-ins only.
+ */
+
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
+import { RelayJobManager } from './lib/app-server.mjs';
+import { createBridgeServer } from './lib/bridge.mjs';
+import { redactConfig, resolveConfig } from './lib/config.mjs';
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function acquireLock(lockPath) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, started_at: Date.now() }));
+      fs.closeSync(fd);
+      return;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') {
+        throw err;
+      }
+      let existingPid = null;
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8');
+        existingPid = JSON.parse(raw)?.pid;
+      } catch {}
+      if (existingPid && isPidAlive(existingPid)) {
+        const runningErr = new Error(`relayd is already running (pid ${existingPid})`);
+        runningErr.code = 'EALREADY_RUNNING';
+        throw runningErr;
+      }
+      // Stale lock from a crashed process.
+      fs.rmSync(lockPath, { force: true });
+    }
+  }
+  throw new Error(`Failed to acquire relayd lock at ${lockPath}`);
+}
+
+function parseArgs(argv) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--foreground' || arg === '-f') {
+      continue;
+    }
+    if (arg === '--socket' && argv[i + 1]) {
+      opts.socket_path = argv[++i];
+    } else if (arg.startsWith('--socket=')) {
+      opts.socket_path = arg.slice('--socket='.length);
+    } else if (arg === '--state-dir' && argv[i + 1]) {
+      opts.state_dir = argv[++i];
+    } else if (arg.startsWith('--state-dir=')) {
+      opts.state_dir = arg.slice('--state-dir='.length);
+    } else if (arg === '--config' && argv[i + 1]) {
+      opts.config_path = argv[++i];
+    } else if (arg.startsWith('--config=')) {
+      opts.config_path = arg.slice('--config='.length);
+    } else if (arg === '--base-url' && argv[i + 1]) {
+      opts.base_url = argv[++i];
+    } else if (arg.startsWith('--base-url=')) {
+      opts.base_url = arg.slice('--base-url='.length);
+    } else if (arg === '--model' && argv[i + 1]) {
+      opts.model = argv[++i];
+    } else if (arg.startsWith('--model=')) {
+      opts.model = arg.slice('--model='.length);
+    } else if (arg === '--max-concurrent' && argv[i + 1]) {
+      opts.max_concurrent = Number(argv[++i]);
+    } else if (arg.startsWith('--max-concurrent=')) {
+      opts.max_concurrent = Number(arg.slice('--max-concurrent='.length));
+    } else if (arg === '--wire-mode' && argv[i + 1]) {
+      opts.wire_mode = argv[++i];
+    } else if (arg.startsWith('--wire-mode=')) {
+      opts.wire_mode = arg.slice('--wire-mode='.length);
+    } else if (arg === '--help' || arg === '-h') {
+      opts.help = true;
+    }
+  }
+  return opts;
+}
+
+export async function startRelayDaemon(options = {}, env = process.env) {
+  const config = resolveConfig(options, env);
+  const { stateDir, socketPath, pidPath, lockPath } = config.paths;
+
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(stateDir, 0o700);
+  fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+
+  acquireLock(lockPath);
+
+  let cleanedUp = false;
+  const cleanupFiles = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    fs.rmSync(socketPath, { force: true });
+    fs.rmSync(pidPath, { force: true });
+    fs.rmSync(lockPath, { force: true });
+  };
+
+  let bridge = null;
+  let manager = null;
+  let server = null;
+
+  try {
+    fs.rmSync(socketPath, { force: true });
+    fs.writeFileSync(pidPath, `${process.pid}\n`, { mode: 0o600 });
+
+    const logger = (msg) => {
+      if (options.quiet) return;
+      process.stderr.write(`[relayd] ${msg}\n`);
+    };
+
+    bridge = await createBridgeServer({ defaultConfig: config, logger });
+    manager = new RelayJobManager({
+      config,
+      bridge,
+      codexBin: options.codexBin || env.RELAY_CODEX_BIN || 'codex',
+      logger,
+    });
+
+    let initError = null;
+    try {
+      await manager.init();
+    } catch (err) {
+      initError = err.message;
+      logger(`codex app-server warmup deferred/failed: ${err.message}`);
+    }
+
+    const startedAt = Date.now();
+    const activeSockets = new Set();
+
+    const shutdown = async () => {
+      for (const sock of activeSockets) {
+        try {
+          sock.destroy();
+        } catch {}
+      }
+      activeSockets.clear();
+      if (server) {
+        await new Promise((resolve) => server.close(() => resolve()));
+        server = null;
+      }
+      if (manager) {
+        await manager.shutdown();
+      }
+      if (bridge) {
+        await bridge.close();
+      }
+      cleanupFiles();
+    };
+
+    server = net.createServer((conn) => {
+      activeSockets.add(conn);
+      const decoder = new StringDecoder('utf8');
+      let lineBuf = '';
+      const unsubscribers = [];
+
+      const sendLine = (obj) => {
+        if (conn.destroyed || !conn.writable) return;
+        conn.write(`${JSON.stringify(obj)}\n`);
+      };
+
+      const cleanupConn = () => {
+        activeSockets.delete(conn);
+        while (unsubscribers.length > 0) {
+          const fn = unsubscribers.pop();
+          try {
+            fn();
+          } catch {}
+        }
+      };
+
+      conn.on('close', cleanupConn);
+      conn.on('error', cleanupConn);
+
+      conn.on('data', (chunk) => {
+        lineBuf += decoder.write(chunk);
+        let nl;
+        while ((nl = lineBuf.indexOf('\n')) !== -1) {
+          const rawLine = lineBuf.slice(0, nl).trim();
+          lineBuf = lineBuf.slice(nl + 1);
+          if (!rawLine) continue;
+
+          let req;
+          try {
+            req = JSON.parse(rawLine);
+          } catch (err) {
+            sendLine({ id: null, error: { code: -32700, message: `Parse error: ${err.message}` } });
+            continue;
+          }
+
+          void handleRpc(req, sendLine, unsubscribers, conn);
+        }
+      });
+    });
+
+    async function handleRpc(req, sendLine, unsubscribers, conn) {
+      const { id = null, method, params = {} } = req;
+      try {
+        switch (method) {
+          case 'ping': {
+            sendLine({
+              id,
+              result: {
+                ok: true,
+                pid: process.pid,
+                started_at: startedAt,
+                init_error: initError,
+                ...manager.getStats(),
+                config: redactConfig(config),
+              },
+            });
+            return;
+          }
+          case 'start': {
+            const result = await manager.start(params);
+            sendLine({ id, result });
+            return;
+          }
+          case 'send': {
+            const result = await manager.send(params.job_id, params.message);
+            sendLine({ id, result });
+            return;
+          }
+          case 'status': {
+            const result = manager.status(params.job_id || null);
+            sendLine({ id, result });
+            return;
+          }
+          case 'wait': {
+            const result = await manager.wait({
+              job_ids: params.job_ids,
+              timeout_ms: params.timeout_ms,
+            });
+            sendLine({ id, result });
+            return;
+          }
+          case 'inbox': {
+            const result = manager.getInbox({
+              caller_id: params.caller_id || null,
+              peek: Boolean(params.peek),
+              include_all: Boolean(params.include_all),
+            });
+            sendLine({ id, result });
+            return;
+          }
+          case 'cancel': {
+            const result = await manager.cancel(params.job_id);
+            sendLine({ id, result });
+            return;
+          }
+          case 'subscribe': {
+            const targetJobId = params.job_id || null;
+            const untilTerminal = Boolean(params.until_terminal);
+            sendLine({ id, result: { subscribed: true, job_id: targetJobId } });
+            const unsub = manager.subscribe({
+              jobId: targetJobId,
+              onEvent: (event) => {
+                sendLine({ id, event });
+                if (
+                  untilTerminal &&
+                  targetJobId &&
+                  (event.type === 'job.done' || event.type === 'job.failed' || event.type === 'job.cancelled')
+                ) {
+                  unsub();
+                  conn.end();
+                }
+              },
+            });
+            unsubscribers.push(unsub);
+            return;
+          }
+          case 'doctor': {
+            sendLine({
+              id,
+              result: {
+                ok: initError === null,
+                pid: process.pid,
+                started_at: startedAt,
+                init_error: initError,
+                ...manager.getStats(),
+                config: redactConfig(config),
+              },
+            });
+            return;
+          }
+          case 'shutdown': {
+            sendLine({ id, result: { ok: true, pid: process.pid } });
+            setImmediate(() => {
+              void shutdown().then(() => {
+                if (options.exitOnShutdown) process.exit(0);
+              });
+            });
+            return;
+          }
+          default: {
+            sendLine({ id, error: { code: -32601, message: `Unknown method: ${method}` } });
+          }
+        }
+      } catch (err) {
+        sendLine({ id, error: { code: -32000, message: err?.message || String(err) } });
+      }
+    }
+
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+    fs.chmodSync(socketPath, 0o600);
+
+    return {
+      config,
+      socketPath,
+      pidPath,
+      bridge,
+      manager,
+      server,
+      shutdown,
+    };
+  } catch (err) {
+    if (manager) await manager.shutdown().catch(() => {});
+    if (bridge) await bridge.close().catch(() => {});
+    cleanupFiles();
+    throw err;
+  }
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    process.stdout.write(
+      'Usage: relayd [--socket <path>] [--state-dir <dir>] [--config <path>] [--base-url <url>] [--model <id>] [--max-concurrent <n>] [--wire-mode <chat_bridge|responses>]\n',
+    );
+    return;
+  }
+
+  const daemon = await startRelayDaemon({ ...opts, exitOnShutdown: true });
+  let exiting = false;
+  const onSignal = () => {
+    if (exiting) return;
+    exiting = true;
+    void daemon.shutdown().finally(() => process.exit(0));
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+}
+
+const isMain = (() => {
+  try {
+    return (
+      Boolean(process.argv[1]) &&
+      fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
+  main().catch((err) => {
+    process.stderr.write(`relayd fatal: ${err?.message || err}\n`);
+    process.exit(1);
+  });
+}

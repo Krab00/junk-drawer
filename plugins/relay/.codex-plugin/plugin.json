@@ -1,0 +1,34 @@
+{
+  "name": "relay",
+  "version": "0.1.0",
+  "description": "Non-blocking async worker orchestration via relayd/relayctl over codex app-server with mid-turn steering, ask_boss callbacks, and a streaming asv2.5 chat/completions bridge.",
+  "author": {
+    "name": "Krab00"
+  },
+  "repository": "https://github.com/Krab00/junk-drawer",
+  "keywords": [
+    "relay",
+    "subagents",
+    "async",
+    "codex",
+    "asv2.5",
+    "orchestration"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Relay",
+    "shortDescription": "Non-blocking async worker relay and asv2.5 bridge",
+    "longDescription": "Spawn, steer, wait on, and resume concurrent codex app-server worker jobs via relayd and relayctl, with ask_boss callbacks and streaming /v1/responses <-> /v1/chat/completions translation.",
+    "developerName": "Krab00",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write",
+      "Interactive"
+    ],
+    "defaultPrompt": [
+      "Start a non-blocking relay worker task.",
+      "Check relay worker status and answer any ask_boss questions."
+    ]
+  }
+}

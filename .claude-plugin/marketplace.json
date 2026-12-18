@@ -18,6 +18,11 @@
       "name": "mutualist",
       "source": "./plugins/mutualist",
       "description": "Agent tool (mcp__mutualist__Agent) that hands a self-contained coding, e2e or review subtask to a non-Anthropic model through an OpenAI-format chat/completions endpoint (a local gateway or OpenRouter). The mutualist agent reads and writes files and runs shell commands in the working directory with no sandbox; prompts and file content go to the configured endpoint. Claude Code only."
+    },
+    {
+      "name": "relay",
+      "source": "./plugins/relay",
+      "description": "Non-blocking async worker orchestration plugin (relayd/relayctl) multiplexing codex app-server threads with mid-turn turn/steer, ask_boss callbacks, and a streaming /v1/responses <-> /v1/chat/completions SSE bridge for asv2.5."
     }
   ]
 }

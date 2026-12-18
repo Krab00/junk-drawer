@@ -1,0 +1,43 @@
+{
+  "name": "relay",
+  "description": "Non-blocking async worker orchestration daemon (relayd/relayctl) multiplexing codex app-server threads with mid-turn turn/steer, ask_boss callbacks, and a streaming /v1/responses <-> /v1/chat/completions SSE bridge for asv2.5.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Krab00"
+  },
+  "userConfig": {
+    "base_url": {
+      "type": "string",
+      "title": "Base URL",
+      "description": "OpenAI-compatible API base URL (POSTs to <base_url>/chat/completions in chat_bridge mode or <base_url>/responses in responses mode).",
+      "default": "https://llm.elibra.ai/v1"
+    },
+    "api_key": {
+      "type": "string",
+      "title": "API key",
+      "description": "Bearer API key sent upstream (or via ASV_API_KEY / RELAY_API_KEY); leave empty for unauthenticated local gateways.",
+      "sensitive": true
+    },
+    "model": {
+      "type": "string",
+      "title": "Default model",
+      "description": "Default model ID for relay worker threads (overridable via RELAY_MODEL, ASV_MODEL, or --model)."
+    },
+    "max_concurrent": {
+      "type": "number",
+      "title": "Max concurrent workers",
+      "description": "Maximum concurrent worker turns in relayd (integer 1-64, default 8; excess jobs queue in FIFO order).",
+      "default": 8
+    },
+    "wire_mode": {
+      "type": "string",
+      "title": "Wire mode",
+      "description": "Upstream wire protocol: chat_bridge (local /v1/responses <-> /v1/chat/completions SSE bridge) or responses (direct pass-through).",
+      "default": "chat_bridge",
+      "options": [
+        "chat_bridge",
+        "responses"
+      ]
+    }
+  }
+}

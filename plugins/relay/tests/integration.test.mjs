@@ -1,0 +1,687 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { promisify } from 'node:util';
+import { startRelayDaemon } from '../skills/relay/bin/relayd';
+import { rpcCall } from '../skills/relay/bin/relayctl';
+
+const execFileAsync = promisify(execFile);
+const RELAYCTL_BIN = path.resolve(import.meta.dirname, '..', 'bin', 'relayctl');
+
+const cleanups = [];
+function registerCleanup(fn) {
+  cleanups.push(fn);
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    try {
+      await fn();
+    } catch {}
+  }
+});
+
+function makeTempEnv(prefix = 'relay-int-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const sock = path.join(dir, 'relayd.sock');
+  const xdgCfg = path.join(dir, 'cfg');
+  const xdgState = path.join(dir, 'state');
+  fs.mkdirSync(xdgCfg, { recursive: true });
+  fs.mkdirSync(xdgState, { recursive: true });
+  registerCleanup(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return {
+    dir,
+    sock,
+    xdgCfg,
+    xdgState,
+    env: {
+      ...process.env,
+      HOME: dir,
+      XDG_CONFIG_HOME: xdgCfg,
+      XDG_STATE_HOME: xdgState,
+      RELAY_SOCK: sock,
+      RELAY_STATE_DIR: dir,
+    },
+  };
+}
+
+function writeChatSseChunks(res, { content = '', toolCalls = null, usage = null }) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream',
+    'cache-control': 'no-cache',
+  });
+  const sendChunk = (obj) => {
+    res.write(`data: ${JSON.stringify(obj)}\n\n`);
+  };
+  if (content) {
+    sendChunk({ choices: [{ delta: { role: 'assistant', content } }] });
+    sendChunk({ choices: [{ delta: {}, finish_reason: 'stop' }] });
+  } else if (toolCalls) {
+    sendChunk({
+      choices: [
+        {
+          delta: {
+            role: 'assistant',
+            tool_calls: toolCalls.map((tc, i) => ({
+              index: i,
+              id: tc.id,
+              type: 'function',
+              function: { name: tc.name, arguments: tc.arguments },
+            })),
+          },
+        },
+      ],
+    });
+    sendChunk({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+  }
+  sendChunk({
+    choices: [],
+    usage: usage || { prompt_tokens: 12, completion_tokens: 6, total_tokens: 18 },
+  });
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+function writeResponsesSse(res, text) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream',
+    'cache-control': 'no-cache',
+  });
+  const msg = {
+    id: 'msg_direct_1',
+    type: 'message',
+    status: 'completed',
+    role: 'assistant',
+    content: [{ type: 'output_text', text }],
+  };
+  for (const ev of [
+    { type: 'response.created', response: { id: 'resp_d1', status: 'in_progress', model: 'm', output: [] } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...msg, status: 'in_progress', content: [] } },
+    { type: 'response.content_part.added', item_id: msg.id, output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } },
+    { type: 'response.output_text.delta', item_id: msg.id, output_index: 0, content_index: 0, delta: text },
+    { type: 'response.output_text.done', item_id: msg.id, output_index: 0, content_index: 0, text },
+    { type: 'response.content_part.done', item_id: msg.id, output_index: 0, content_index: 0, part: { type: 'output_text', text } },
+    { type: 'response.output_item.done', output_index: 0, item: msg },
+    { type: 'response.completed', response: { id: 'resp_d1', status: 'completed', model: 'm', output: [msg], usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } } },
+  ]) {
+    res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+  }
+  res.end();
+}
+
+async function createMockAsvServer(handler) {
+  const srv = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    let body = {};
+    if (raw.trim()) {
+      try {
+        body = JSON.parse(raw);
+      } catch {}
+    }
+    await handler(req, res, body);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  registerCleanup(async () => {
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+  });
+  return { srv, port, baseUrl: `http://127.0.0.1:${port}/v1` };
+}
+
+function getLastUserText(messages = []) {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m.role === 'user') {
+      return typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
+    }
+  }
+  return '';
+}
+
+function hasToolResult(messages = []) {
+  return messages.some((m) => m.role === 'tool');
+}
+
+function runRelayctl(args, env, timeoutMs = 15_000) {
+  return execFileAsync(RELAYCTL_BIN, args, { env, timeout: timeoutMs }).then((r) => JSON.parse(r.stdout));
+}
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms waiting for ${label}`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+describe('relay live integration with codex app-server & mock asv2.5', () => {
+  it('auto-spawns relayd via relayctl CLI, enforces 0700/0600 permissions, passes doctor --probe, and never leaks api_key', async () => {
+    const ctx = makeTempEnv();
+    const secretKey = 'asv-secret-key-do-not-leak-999';
+    const mock = await createMockAsvServer((req, res) => {
+      if (req.url === '/v1/models') {
+        assert.equal(req.headers.authorization, `Bearer ${secretKey}`);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'test-model' }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const cliEnv = {
+      ...ctx.env,
+      ASV_API_KEY: secretKey,
+      RELAY_BASE_URL: mock.baseUrl,
+      RELAY_MODEL: 'test-model',
+    };
+
+    try {
+      const { stdout } = await execFileAsync(RELAYCTL_BIN, ['doctor', '--probe'], {
+        env: cliEnv,
+        timeout: 15_000,
+      });
+      const report = JSON.parse(stdout);
+      assert.equal(report.ok, true);
+      assert.equal(report.codex.ok, true);
+      assert.equal(report.daemon.reachable, true);
+      assert.equal(report.probe.ok, true);
+      assert.equal(report.config.api_key_configured, true);
+      assert.equal(stdout.includes(secretKey), false);
+
+      const dirMode = fs.statSync(ctx.dir).mode & 0o777;
+      const sockMode = fs.statSync(ctx.sock).mode & 0o777;
+      assert.equal(dirMode, 0o700);
+      assert.equal(sockMode, 0o600);
+      assert.ok(fs.existsSync(path.join(ctx.dir, 'codex-home', 'config.toml')));
+
+      // Verify api_key never touches codex-home disk files.
+      for (const rel of fs.readdirSync(path.join(ctx.dir, 'codex-home'), { recursive: true })) {
+        const fp = path.join(ctx.dir, 'codex-home', String(rel));
+        if (fs.statSync(fp).isFile()) {
+          const content = fs.readFileSync(fp, 'utf8');
+          assert.equal(content.includes(secretKey), false, `api_key leaked in ${fp}`);
+        }
+      }
+    } finally {
+      await execFileAsync(RELAYCTL_BIN, ['shutdown'], { env: cliEnv, timeout: 5000 }).catch(() => {});
+    }
+  });
+
+  it('AC2: returns non-blocking start (<100ms), executes 12 concurrent worker jobs with tool calls in 1 codex app-server, and enforces FIFO throttling at max_concurrent=4', async () => {
+    const ctx = makeTempEnv();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const step1Arrivals = [];
+
+    // Part A barrier: hold all 12 JOB_* step-1 requests until all 12 are simultaneously in flight.
+    const jobStep1Arrived = new Set();
+    const all12JobStep1Arrived = createDeferred();
+    const releaseAll12JobStep1 = createDeferred();
+
+    // Part B latches: deterministic per-job arrival and release gates for FIFO_0..FIFO_7.
+    const fifoStep1Arrived = Array.from({ length: 8 }, () => createDeferred());
+    const fifoStep1Release = Array.from({ length: 8 }, () => createDeferred());
+
+    registerCleanup(() => {
+      releaseAll12JobStep1.resolve();
+      for (const latch of fifoStep1Release) {
+        latch.resolve();
+      }
+    });
+
+    const mock = await createMockAsvServer(async (req, res, body) => {
+      if (req.url !== '/v1/chat/completions') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      inFlight += 1;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+
+      try {
+        const msgs = body.messages || [];
+        const userText = getLastUserText(msgs);
+        const tagMatch = /\[(JOB|FIFO)_(\d+)\]/.exec(userText) || /\[(JOB|FIFO)_(\d+)\]/.exec(JSON.stringify(msgs));
+        const kind = tagMatch ? tagMatch[1] : 'UNKNOWN';
+        const idx = tagMatch ? Number(tagMatch[2]) : -1;
+        const tag = tagMatch ? `${kind}_${idx}` : 'UNKNOWN';
+
+        if (!hasToolResult(msgs)) {
+          step1Arrivals.push(tag);
+          if (kind === 'JOB') {
+            jobStep1Arrived.add(tag);
+            if (jobStep1Arrived.size === 12) {
+              all12JobStep1Arrived.resolve();
+            }
+            await releaseAll12JobStep1.promise;
+          } else if (kind === 'FIFO' && idx >= 0 && idx < 8) {
+            fifoStep1Arrived[idx].resolve();
+            await fifoStep1Release[idx].promise;
+          }
+          writeChatSseChunks(res, {
+            toolCalls: [
+              {
+                id: `call_plan_${tag}`,
+                name: 'update_plan',
+                arguments: JSON.stringify({ plan: [{ step: `Execute ${tag}`, status: 'completed' }] }),
+              },
+            ],
+          });
+        } else {
+          writeChatSseChunks(res, { content: `Result for ${tag}` });
+        }
+      } finally {
+        inFlight -= 1;
+      }
+    });
+
+    const daemon = await startRelayDaemon(
+      {
+        socket_path: ctx.sock,
+        state_dir: ctx.dir,
+        base_url: mock.baseUrl,
+        api_key: 'tok-ac2',
+        model: 'test-model',
+        max_concurrent: 16,
+        wire_mode: 'chat_bridge',
+        quiet: true,
+      },
+      ctx.env,
+    );
+    registerCleanup(() => daemon.shutdown());
+
+    // Part A: 12 concurrent jobs fired in parallel, held at step-1 barrier until all 12 are in flight
+    const tBatch0 = performance.now();
+    const started12 = await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        rpcCall(ctx.sock, 'start', {
+          prompt: `Run task [JOB_${i}]`,
+          cwd: ctx.dir,
+          read_only: true,
+        }),
+      ),
+    );
+    const batchElapsedMs = performance.now() - tBatch0;
+    assert.ok(
+      batchElapsedMs / 12 < 100,
+      `12 concurrent start RPCs averaged ${(batchElapsedMs / 12).toFixed(1)}ms (>= 100ms, total ${batchElapsedMs.toFixed(1)}ms)`,
+    );
+    for (const res of started12) {
+      assert.equal(res.status, 'running');
+      assert.ok(res.job_id);
+      assert.ok(res.thread_id);
+    }
+
+    await withTimeout(all12JobStep1Arrived.promise, 8000, 'all 12 JOB step-1 requests in flight');
+    assert.equal(inFlight, 12, `expected 12 simultaneous in-flight jobs, observed ${inFlight}`);
+    assert.equal(maxInFlight, 12, `expected maxInFlight === 12, observed ${maxInFlight}`);
+
+    const statsDuring = await rpcCall(ctx.sock, 'status', {});
+    const codexPid = statsDuring.codex_pid;
+    assert.ok(Number.isInteger(codexPid) && codexPid > 0);
+    assert.equal(statsDuring.active_count, 12);
+
+    releaseAll12JobStep1.resolve();
+
+    // Wait for all 12 jobs to finish
+    const remaining12 = new Set(started12.map((j) => j.job_id));
+    while (remaining12.size > 0) {
+      const w = await rpcCall(ctx.sock, 'wait', { job_ids: [...remaining12], timeout_ms: 15_000 }, 20_000);
+      assert.equal(w.timed_out, false);
+      assert.equal(w.triggered.status, 'done');
+      remaining12.delete(w.triggered.job_id);
+    }
+
+    // Verify all 12 ran in parallel inside the same single codex app-server PID and ran tool calls
+    assert.equal(maxInFlight, 12, `expected maxInFlight === 12 across 12 jobs, observed ${maxInFlight}`);
+    const finalStatus = await rpcCall(ctx.sock, 'status', {});
+    assert.equal(finalStatus.codex_pid, codexPid);
+    for (let i = 0; i < 12; i += 1) {
+      const job = finalStatus.jobs.find((j) => j.job_id === started12[i].job_id);
+      assert.equal(job.status, 'done');
+      assert.equal(job.output_text, `Result for JOB_${i}`);
+      assert.ok(job.steps >= 1);
+    }
+
+    // Part B: Deterministic FIFO throttling when max_concurrent is set to 4
+    assert.equal(inFlight, 0);
+    maxInFlight = 0;
+    step1Arrivals.length = 0;
+
+    const fifoJobs = [];
+    for (let i = 0; i < 8; i += 1) {
+      const t0 = performance.now();
+      const res = await rpcCall(ctx.sock, 'start', {
+        prompt: `Run fifo [FIFO_${i}]`,
+        cwd: ctx.dir,
+        read_only: true,
+        max_concurrent: 4,
+      });
+      const elapsedMs = performance.now() - t0;
+      assert.ok(elapsedMs < 100, `throttled start(${i}) took ${elapsedMs.toFixed(1)}ms (>= 100ms)`);
+      if (i < 4) {
+        assert.equal(res.status, 'running');
+      } else {
+        assert.equal(res.status, 'queued');
+        assert.equal(res.thread_id, null);
+      }
+      fifoJobs.push(res);
+    }
+
+    // Hold FIFO_0..FIFO_3 until all 4 are simultaneously in flight while FIFO_4..FIFO_7 stay queued.
+    await withTimeout(
+      Promise.all([0, 1, 2, 3].map((i) => fifoStep1Arrived[i].promise)),
+      8000,
+      'FIFO_0..FIFO_3 step-1 arrivals',
+    );
+    assert.equal(inFlight, 4, `expected 4 active FIFO jobs in flight, observed ${inFlight}`);
+    assert.equal(maxInFlight, 4, `expected maxInFlight === 4, observed ${maxInFlight}`);
+    const fifoStats = await rpcCall(ctx.sock, 'status', {});
+    assert.equal(fifoStats.active_count, 4);
+    assert.equal(fifoStats.queued_count, 4);
+
+    // Release one slot at a time and prove strict FIFO slot handoff (FIFO_0->4, 1->5, 2->6, 3->7).
+    for (let slot = 0; slot < 4; slot += 1) {
+      const nextQueued = slot + 4;
+      fifoStep1Release[slot].resolve();
+      await withTimeout(
+        fifoStep1Arrived[nextQueued].promise,
+        8000,
+        `FIFO_${nextQueued} step-1 arrival after FIFO_${slot} release`,
+      );
+      assert.equal(
+        step1Arrivals[4 + slot],
+        `FIFO_${nextQueued}`,
+        `Expected FIFO_${nextQueued} next at index ${4 + slot}, got ${JSON.stringify(step1Arrivals)}`,
+      );
+    }
+
+    assert.equal(inFlight, 4, `expected FIFO_4..FIFO_7 held in flight, observed ${inFlight}`);
+    for (let i = 4; i < 8; i += 1) {
+      fifoStep1Release[i].resolve();
+    }
+
+    const remainingFifo = new Set(fifoJobs.map((j) => j.job_id));
+    while (remainingFifo.size > 0) {
+      const w = await rpcCall(ctx.sock, 'wait', { job_ids: [...remainingFifo], timeout_ms: 15_000 }, 20_000);
+      assert.equal(w.timed_out, false);
+      assert.equal(w.triggered.status, 'done');
+      remainingFifo.delete(w.triggered.job_id);
+    }
+
+    assert.equal(maxInFlight, 4, `FIFO semaphore exceeded max_concurrent=4 (observed ${maxInFlight})`);
+    assert.deepEqual(
+      step1Arrivals.slice(4),
+      ['FIFO_4', 'FIFO_5', 'FIFO_6', 'FIFO_7'],
+      `Queued jobs did not dequeue in strict FIFO order: ${JSON.stringify(step1Arrivals)}`,
+    );
+  });
+
+  it('AC3: proves mid-turn steer, ask_boss pause/wait/send/resume, post-done follow-up, cancel, subscribe, responses wire_mode, and 429/529 Retry-After recovery', async () => {
+    const ctx = makeTempEnv();
+    let steerStep2Messages = null;
+    let bossStep2Messages = null;
+    let followupMessages = null;
+    let retryAttempts = 0;
+
+    let step1StartedResolve;
+    const step1Started = new Promise((r) => {
+      step1StartedResolve = r;
+    });
+    let bossStep1Resolve;
+    const bossStep1Seen = new Promise((r) => {
+      bossStep1Resolve = r;
+    });
+
+    const mock = await createMockAsvServer(async (req, res, body) => {
+      if (req.url === '/v1/responses') {
+        writeResponsesSse(res, 'Direct responses OK');
+        return;
+      }
+      if (req.url !== '/v1/chat/completions') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const msgs = body.messages || [];
+      const allText = JSON.stringify(msgs);
+
+      if (allText.includes('SCENARIO_STEER')) {
+        if (!hasToolResult(msgs)) {
+          step1StartedResolve();
+          await new Promise((r) => setTimeout(r, 150));
+          writeChatSseChunks(res, {
+            toolCalls: [
+              {
+                id: 'call_plan_steer',
+                name: 'update_plan',
+                arguments: JSON.stringify({ plan: [{ step: 'Step 1', status: 'in_progress' }] }),
+              },
+            ],
+          });
+        } else {
+          steerStep2Messages = msgs;
+          writeChatSseChunks(res, { content: 'Steer acknowledged' });
+        }
+        return;
+      }
+
+      if (allText.includes('SCENARIO_BOSS')) {
+        if (allText.includes('FOLLOWUP_TURN_2')) {
+          followupMessages = msgs;
+          writeChatSseChunks(res, { content: 'Followup complete' });
+          return;
+        }
+        if (!hasToolResult(msgs)) {
+          bossStep1Resolve();
+          await new Promise((r) => setTimeout(r, 80));
+          writeChatSseChunks(res, {
+            toolCalls: [
+              {
+                id: 'call_boss_1',
+                name: 'ask_boss',
+                arguments: JSON.stringify({ question: 'Which environment?' }),
+              },
+            ],
+          });
+        } else {
+          bossStep2Messages = msgs;
+          writeChatSseChunks(res, { content: 'Deployed to staging' });
+        }
+        return;
+      }
+
+      if (allText.includes('SCENARIO_CANCEL')) {
+        await new Promise((r) => setTimeout(r, 1500));
+        if (!res.writableEnded) {
+          writeChatSseChunks(res, { content: 'Should have been cancelled' });
+        }
+        return;
+      }
+
+      if (allText.includes('SCENARIO_RETRY')) {
+        retryAttempts += 1;
+        if (retryAttempts === 1) {
+          res.writeHead(429, { 'retry-after': '0.05', 'content-type': 'application/json' });
+          res.end('{"error":"rate_limit"}');
+          return;
+        }
+        if (retryAttempts === 2) {
+          res.writeHead(529, { 'retry-after': '0.05', 'content-type': 'application/json' });
+          res.end('{"error":"overloaded"}');
+          return;
+        }
+        writeChatSseChunks(res, { content: 'Retry succeeded' });
+        return;
+      }
+
+      writeChatSseChunks(res, { content: 'Fallback OK' });
+    });
+
+    const daemon = await startRelayDaemon(
+      {
+        socket_path: ctx.sock,
+        state_dir: ctx.dir,
+        base_url: mock.baseUrl,
+        api_key: 'tok-ac3',
+        model: 'test-model',
+        max_concurrent: 8,
+        wire_mode: 'chat_bridge',
+        quiet: true,
+      },
+      ctx.env,
+    );
+    registerCleanup(() => daemon.shutdown());
+
+    // (a) Mid-turn send -> turn/steer injected into step 2
+    const steerJob = await runRelayctl(
+      ['start', '--cwd', ctx.dir, '--read-only', '--prompt', 'SCENARIO_STEER'],
+      ctx.env,
+    );
+    await step1Started;
+    const steerAck = await runRelayctl(['send', steerJob.job_id, 'INJECTED_STEER_RULE'], ctx.env);
+    assert.equal(steerAck.action, 'turn_steer');
+    assert.equal(steerAck.status, 'running');
+
+    const steerDone = await runRelayctl(['wait', '--any', steerJob.job_id, '--timeout', '10s'], ctx.env);
+    assert.equal(steerDone.timed_out, false);
+    assert.equal(steerDone.triggered.status, 'done');
+    assert.equal(steerDone.triggered.output_text, 'Steer acknowledged');
+    assert.ok(steerStep2Messages, 'Step 2 should have executed');
+    assert.ok(
+      steerStep2Messages.some((m) => m.role === 'user' && String(m.content).includes('INJECTED_STEER_RULE')),
+      `Expected INJECTED_STEER_RULE in step 2 messages: ${JSON.stringify(steerStep2Messages)}`,
+    );
+
+    // (b) Mid-turn ask_boss -> waiting_for_boss -> active wait --any wakes -> send(answer) -> wait -> done
+    const bossJob = await runRelayctl(
+      ['start', '--cwd', ctx.dir, '--read-only', '--prompt', 'SCENARIO_BOSS'],
+      ctx.env,
+    );
+    // Start wait --any while job is running so it actively blocks and wakes on ask_boss
+    const waitBossPromise = runRelayctl(['wait', '--any', bossJob.job_id, '--timeout', '10s'], ctx.env);
+    await bossStep1Seen;
+    const waitBoss = await waitBossPromise;
+    assert.equal(waitBoss.timed_out, false);
+    assert.equal(waitBoss.triggered.status, 'waiting_for_boss');
+    assert.equal(waitBoss.triggered.pending_question, 'Which environment?');
+
+    const inboxPeek = await runRelayctl(['inbox', '--peek'], ctx.env);
+    assert.ok(
+      inboxPeek.items.some((i) => i.type === 'ask_boss' && i.job_id === bossJob.job_id && i.question === 'Which environment?'),
+    );
+
+    // Deliver boss answer FIRST (transitions waiting_for_boss -> running), then wait for done
+    const bossReplyAck = await runRelayctl(['send', bossJob.job_id, 'staging-cluster'], ctx.env);
+    assert.equal(bossReplyAck.action, 'ask_boss_reply');
+    assert.equal(bossReplyAck.status, 'running');
+
+    const waitDone = await runRelayctl(['wait', '--any', bossJob.job_id, '--timeout', '10s'], ctx.env);
+    assert.equal(waitDone.timed_out, false);
+    assert.equal(waitDone.triggered.status, 'done');
+    assert.equal(waitDone.triggered.output_text, 'Deployed to staging');
+    assert.ok(
+      bossStep2Messages.some((m) => m.role === 'tool' && String(m.content).includes('staging-cluster')),
+      'Expected boss answer in step 2 tool result',
+    );
+
+    // (c) Post-done send continues the existing thread (and subscribe captures live JSONL events)
+    const subChunks = [];
+    const subProc = spawn(RELAYCTL_BIN, ['subscribe', bossJob.job_id, '--until-terminal'], {
+      env: ctx.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    subProc.stdout.on('data', (d) => subChunks.push(d.toString('utf8')));
+    await new Promise((r) => setTimeout(r, 40));
+
+    const followupAck = await runRelayctl(['send', bossJob.job_id, 'FOLLOWUP_TURN_2'], ctx.env);
+    assert.equal(followupAck.action, 'turn_followup');
+    assert.equal(followupAck.thread_id, bossJob.thread_id);
+
+    const followupDone = await runRelayctl(['wait', '--any', bossJob.job_id, '--timeout', '10s'], ctx.env);
+    assert.equal(followupDone.timed_out, false);
+    assert.equal(followupDone.triggered.status, 'done');
+    assert.equal(followupDone.triggered.thread_id, bossJob.thread_id);
+    assert.equal(followupDone.triggered.output_text, 'Followup complete');
+    assert.ok(
+      followupMessages.some((m) => m.role === 'assistant' && String(m.content).includes('Deployed to staging')),
+      'Follow-up turn did not preserve prior thread history',
+    );
+
+    await new Promise((resolve) => {
+      const t = setTimeout(() => {
+        subProc.kill();
+        resolve();
+      }, 2000);
+      subProc.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    const subEvents = subChunks
+      .join('')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    assert.ok(subEvents.some((e) => e.type === 'job.started' && e.job_id === bossJob.job_id));
+    assert.ok(subEvents.some((e) => e.type === 'job.done' && e.job_id === bossJob.job_id));
+
+    // (d) 429 / 529 Retry-After through real codex app-server
+    const retryJob = await runRelayctl(
+      ['start', '--cwd', ctx.dir, '--read-only', '--prompt', 'SCENARIO_RETRY'],
+      ctx.env,
+    );
+    const retryDone = await runRelayctl(['wait', '--any', retryJob.job_id, '--timeout', '10s'], ctx.env);
+    assert.equal(retryDone.timed_out, false);
+    assert.equal(retryDone.triggered.status, 'done');
+    assert.equal(retryDone.triggered.output_text, 'Retry succeeded');
+    assert.equal(retryAttempts, 3);
+
+    // (e) Direct responses wire_mode through real codex app-server
+    const directJob = await runRelayctl(
+      ['start', '--cwd', ctx.dir, '--read-only', '--wire-mode', 'responses', '--prompt', 'Direct check'],
+      ctx.env,
+    );
+    const directDone = await runRelayctl(['wait', '--any', directJob.job_id, '--timeout', '10s'], ctx.env);
+    assert.equal(directDone.timed_out, false);
+    assert.equal(directDone.triggered.status, 'done');
+    assert.equal(directDone.triggered.output_text, 'Direct responses OK');
+
+    // (f) cancel active running job
+    const cancelJob = await runRelayctl(
+      ['start', '--cwd', ctx.dir, '--read-only', '--prompt', 'SCENARIO_CANCEL'],
+      ctx.env,
+    );
+    const cancelRes = await runRelayctl(['cancel', cancelJob.job_id], ctx.env);
+    assert.equal(cancelRes.status, 'cancelled');
+    const cancelStatus = await runRelayctl(['status', cancelJob.job_id], ctx.env);
+    assert.equal(cancelStatus.status, 'cancelled');
+
+    // (g) Drain inbox
+    const drained = await runRelayctl(['inbox'], ctx.env);
+    assert.ok(drained.count >= 5);
+    const afterDrain = await runRelayctl(['inbox'], ctx.env);
+    assert.equal(afterDrain.count, 0);
+  });
+});

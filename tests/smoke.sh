@@ -130,20 +130,20 @@ handoff_result=$(CODEX_THREAD_ID=codex-id CLAUDE_CODE_SESSION_ID=claude-id CLAUD
     JUNK_DRAWER_RUNTIME=claude "$junkd/bin/handoff-path")
 [ "$(printf '%s\n' "$handoff_result" | tail -1)" = claude-i ]
 
-# Three plugins: plugins/ holds junkd, junk-drawer (the cheatsheet) and mutualist (a Claude Code mod). The Claude
-# marketplace lists those three; Kimi's and Codex's list junkd and junk-drawer only (they have no mods). No plugin that
-# moved into junkd (handoff, orch, tldr, ctx-limit, ctx-tokens, statusline) is listed, and junkd depends on no plugin:
-# egm (/junkd:task-draft) is optional, so the root marketplace allowlists nothing.
-[ "$(ls -1 "$root/plugins" | LC_ALL=C sort | tr '\n' ' ')" = "junk-drawer junkd mutualist " ] ||
-    { echo "plugins/ holds $(ls -1 "$root/plugins" | tr '\n' ' '), expected junk-drawer junkd mutualist"; exit 1; }
+# Four plugins: plugins/ holds junkd, junk-drawer (the cheatsheet), mutualist (a Claude Code mod), and relay.
+# The Claude marketplace lists all four; Codex's lists junkd, junk-drawer, and relay; Kimi's lists junkd and junk-drawer only.
+# No plugin that moved into junkd (handoff, orch, tldr, ctx-limit, ctx-tokens, statusline) is listed, and junkd depends on
+# no plugin: egm (/junkd:task-draft) is optional, so the root marketplace allowlists nothing.
+[ "$(ls -1 "$root/plugins" | LC_ALL=C sort | tr '\n' ' ')" = "junk-drawer junkd mutualist relay " ] ||
+    { echo "plugins/ holds $(ls -1 "$root/plugins" | tr '\n' ' '), expected junk-drawer junkd mutualist relay"; exit 1; }
 for gone in ctx-limit ctx-tokens statusline; do
     [ ! -e "$root/plugins/$gone" ] || { echo "plugins/$gone is back"; exit 1; }
 done
-[ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.claude-plugin/marketplace.json")" = "junk-drawer junkd mutualist" ] ||
-    { echo "the Claude marketplace lists more or less than junk-drawer, junkd and mutualist"; exit 1; }
+[ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.claude-plugin/marketplace.json")" = "junk-drawer junkd mutualist relay" ] ||
+    { echo "the Claude marketplace lists more or less than junk-drawer, junkd, mutualist and relay"; exit 1; }
 [ "$(jq -r '[.plugins[].id] | sort | join(" ")' "$root/kimi-marketplace.json")" = "junk-drawer junkd" ] &&
-    [ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.agents/plugins/marketplace.json")" = "junk-drawer junkd" ] ||
-    { echo "the Kimi or Codex marketplace lists more or less than junk-drawer and junkd"; exit 1; }
+    [ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.agents/plugins/marketplace.json")" = "junk-drawer junkd relay" ] ||
+    { echo "the Kimi or Codex marketplace lists unexpected plugins"; exit 1; }
 for gone in handoff orch tldr ctx-limit ctx-tokens statusline; do
     jq -e --arg n "$gone" '[.plugins[] | select(.name == $n)] | length == 0' "$root/.claude-plugin/marketplace.json" >/dev/null &&
         jq -e --arg n "$gone" '[.plugins[] | select(.id == $n)] | length == 0' "$root/kimi-marketplace.json" >/dev/null &&
@@ -159,9 +159,19 @@ jq -e '.plugins[] | select(.name == "junkd" and .source == "./plugins/junkd")' "
     { echo "marketplace.json does not list junkd at ./plugins/junkd"; exit 1; }
 jq -e '.plugins[] | select(.name == "mutualist" and .source == "./plugins/mutualist")' "$root/.claude-plugin/marketplace.json" >/dev/null ||
     { echo "marketplace.json does not list mutualist at ./plugins/mutualist"; exit 1; }
+jq -e '.plugins[] | select(.name == "relay" and .source == "./plugins/relay")' "$root/.claude-plugin/marketplace.json" >/dev/null ||
+    { echo "marketplace.json does not list relay at ./plugins/relay"; exit 1; }
 for f in .kimi-plugin/plugin.json .codex-plugin/plugin.json; do
     [ "$(jq -r .version "$junkd/$f")" = "$(jq -r .version "$junkd_manifest")" ] || { echo "junkd: $f version differs from the Claude manifest's"; exit 1; }
 done
+relay="$root/plugins/relay"
+[ "$(jq -r .version "$relay/.codex-plugin/plugin.json")" = "$(jq -r .version "$relay/.claude-plugin/plugin.json")" ] ||
+    { echo "relay: .codex-plugin/plugin.json version differs from .claude-plugin/plugin.json"; exit 1; }
+[ "$(awk -F': *' '$1 == "name" { print $2; exit }' "$relay/skills/relay/SKILL.md")" = relay ] &&
+    rg -q '^description: .+' "$relay/skills/relay/SKILL.md" ||
+    { echo "relay: skills/relay/SKILL.md is missing or lacks name/description"; exit 1; }
+relay_bin_bad=$({ rg -n -e "(from|import|require)\\s*\\(?\\s*['\"][^'\"]+['\"]" "$relay/skills/relay/bin" || true; } | rg -v -e "['\"](node:[a-z_]+|\\./[^'\"]+)['\"]" || true)
+[ -z "$relay_bin_bad" ] || { echo "relay: skills/relay/bin/ uses non-builtin external import:"; printf '%s\n' "$relay_bin_bad"; exit 1; }
 
 # mutualist, a Claude Code mod. Its core (core/) is plain TypeScript another host can reuse: no `$.`, no claude-code
 # import and no Node module import (fetch, sleep, the files and exec come in as functions). Only the Claude Code adapter
@@ -437,7 +447,7 @@ in_section "$junkd/README.md" '## direction' 'Decisions list with one checkbox p
 rg -qF 'one checkbox per `PARTIAL`, `MISSING`, `CONTRADICTED` or undocumented row' "$junkd/docs/orch-guide.md" ||
     { echo "junkd: docs/orch-guide.md does not include PARTIAL in Decisions"; exit 1; }
 rg -qF '### The direction check: the sum of the tasks against the specs' "$junkd/docs/orch-guide.md" || { echo "junkd: docs/orch-guide.md lacks the direction check"; exit 1; }
-rg -qF 'all nineteen skills' "$root/README.md" || { echo "README.md does not count nineteen skills"; exit 1; }
+rg -qF 'all twenty skills' "$root/README.md" || { echo "README.md does not count twenty skills"; exit 1; }
 
 # $.junkd.schema() is a mirror of the manifest's userConfig (a hooks module cannot import JSON): every row's key,
 # type, title and default appear together on one SCHEMA line of settings.ts, a choice row's options too, the group
@@ -714,10 +724,10 @@ for skill in "$root"/plugins/*/skills/*/; do
     cp -RL "$skill" "$installed/$(basename "$skill")"
 done
 
-# Nineteen skills: junk-drawer's one, mutualist's one and junkd's seventeen (junkd, tldr, handoff, handon, ahandoff, orch, orch-init,
+# Twenty skills: junk-drawer's one, mutualist's one, relay's one, and junkd's seventeen (junkd, tldr, handoff, handon, ahandoff, orch, orch-init,
 # ctx-limit, ctx-tokens, statusline, tools, explain, dashboard, direction, task-draft, deep-research, security-audit). skills/junkd also holds the real home of the plugin-root bin/
 # and scripts/ links, as the layout invariant above asks.
-[ "$(ls -1 "$installed" | wc -l | tr -d ' ')" = 19 ] || { echo "the skills-only install holds $(ls -1 "$installed" | wc -l | tr -d ' ') skills, expected 19"; exit 1; }
+[ "$(ls -1 "$installed" | wc -l | tr -d ' ')" = 20 ] || { echo "the skills-only install holds $(ls -1 "$installed" | wc -l | tr -d ' ') skills, expected 20"; exit 1; }
 for f in SKILL.md commands/direction.md agents/openai.yaml; do
     [ -f "$installed/direction/$f" ] || { echo "the skills-only install of direction lacks $f"; exit 1; }
 done
@@ -858,6 +868,9 @@ if command -v node >/dev/null 2>&1; then
         node_tests_out=$(node "$root/plugins/mutualist/tests/node/run-node-tests.mjs" 2>&1) ||
             { echo "plugins/mutualist/tests/node/run-node-tests.mjs failed; run it alone for the reason"; printf '%s\n' "$node_tests_out"; exit 1; }
         printf '%s\n' "$node_tests_out" | rg '^node tests:' || true
+        relay_tests_out=$(bash "$root/plugins/relay/tests/run-tests.sh" 2>&1) ||
+            { echo "plugins/relay/tests/run-tests.sh failed; run it alone for the reason"; printf '%s\n' "$relay_tests_out"; exit 1; }
+        printf '%s\n' "$relay_tests_out" | rg '^(SKIP|ℹ (tests|pass|fail))' || true
     else
         echo "SKIP run-node-tests.mjs: node $node_ver (< 22.15)"
     fi

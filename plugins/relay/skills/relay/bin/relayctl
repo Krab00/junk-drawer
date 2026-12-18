@@ -1,0 +1,518 @@
+#!/usr/bin/env node
+/**
+ * relayctl — CLI client for relayd (auto-spawns daemon on demand).
+ * Zero external dependencies — Node.js built-ins only.
+ */
+
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
+import { redactConfig, resolveConfig } from './lib/config.mjs';
+
+function parseDurationMs(raw, fallback = 30_000) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const s = String(raw).trim();
+  let m;
+  if ((m = /^(\d+(?:\.\d+)?)ms$/i.exec(s))) {
+    return Math.round(Number(m[1]));
+  }
+  if ((m = /^(\d+(?:\.\d+)?)s$/i.exec(s))) {
+    return Math.round(Number(m[1]) * 1000);
+  }
+  if ((m = /^(\d+(?:\.\d+)?)$/.exec(s))) {
+    return Math.round(Number(m[1]));
+  }
+  throw new Error(`Invalid duration "${raw}" (expected ms or Ns, e.g. 5000 or 10s)`);
+}
+
+function parseCliArgs(argv) {
+  const args = [...argv];
+  const command = args.shift() || 'help';
+  const flags = {};
+  const positionals = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === '--') {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+    if (!a.startsWith('-') || a === '-') {
+      positionals.push(a);
+      continue;
+    }
+    if (a === '-h') {
+      flags.help = true;
+      continue;
+    }
+    if (!a.startsWith('--')) {
+      throw new Error(`Unknown short option: ${a} (use --long-flags)`);
+    }
+
+    const eqIdx = a.indexOf('=');
+    const key = eqIdx !== -1 ? a.slice(2, eqIdx) : a.slice(2);
+    const hasInlineVal = eqIdx !== -1;
+    const inlineVal = hasInlineVal ? a.slice(eqIdx + 1) : null;
+
+    if (
+      key === 'read-only' ||
+      key === 'peek' ||
+      key === 'all' ||
+      key === 'probe' ||
+      key === 'no-spawn' ||
+      key === 'until-terminal' ||
+      key === 'json' ||
+      key === 'help'
+    ) {
+      flags[key] = hasInlineVal ? inlineVal !== 'false' && inlineVal !== '0' : true;
+      continue;
+    }
+
+    if (key === 'any') {
+      if (hasInlineVal) {
+        flags.any = inlineVal.split(',').map((s) => s.trim()).filter(Boolean);
+      } else {
+        flags.any = [];
+        while (i + 1 < args.length && !args[i + 1].startsWith('-')) {
+          flags.any.push(args[++i]);
+        }
+      }
+      continue;
+    }
+
+    if (hasInlineVal) {
+      flags[key] = inlineVal;
+    } else if (i + 1 < args.length) {
+      flags[key] = args[++i];
+    } else {
+      throw new Error(`Missing value for flag --${key}`);
+    }
+  }
+
+  return { command, flags, positionals };
+}
+
+export function rpcCall(socketPath, method, params = {}, timeoutMs = 15_000) {
+  return new Promise((resolve, reject) => {
+    const conn = net.createConnection(socketPath);
+    const decoder = new StringDecoder('utf8');
+    let buf = '';
+    let settled = false;
+
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            conn.destroy();
+            reject(new Error(`RPC ${method} timed out after ${timeoutMs}ms`));
+          }, timeoutMs)
+        : null;
+
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      conn.destroy();
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    conn.on('error', (err) => done(err));
+    conn.on('connect', () => {
+      conn.write(`${JSON.stringify({ id: 1, method, params })}\n`);
+    });
+    conn.on('data', (chunk) => {
+      buf += decoder.write(chunk);
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch (err) {
+          done(new Error(`Malformed JSON from relayd: ${err.message}`));
+          return;
+        }
+        if (msg.error) {
+          const e = new Error(msg.error.message || 'RPC error');
+          e.code = msg.error.code;
+          done(e);
+        } else {
+          done(null, msg.result);
+        }
+        return;
+      }
+    });
+    conn.on('end', () => {
+      if (!settled) done(new Error(`Connection closed before ${method} response`));
+    });
+  });
+}
+
+function rpcSubscribe(socketPath, params, onEvent) {
+  return new Promise((resolve, reject) => {
+    const conn = net.createConnection(socketPath);
+    const decoder = new StringDecoder('utf8');
+    let buf = '';
+    let acked = false;
+
+    conn.on('error', (err) => reject(err));
+    conn.on('connect', () => {
+      conn.write(`${JSON.stringify({ id: 1, method: 'subscribe', params })}\n`);
+    });
+    conn.on('data', (chunk) => {
+      buf += decoder.write(chunk);
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.error) {
+          conn.destroy();
+          reject(new Error(msg.error.message || 'subscribe error'));
+          return;
+        }
+        if (!acked && msg.result) {
+          acked = true;
+          continue;
+        }
+        if (msg.event) {
+          onEvent(msg.event);
+        }
+      }
+    });
+    conn.on('end', () => resolve());
+    conn.on('close', () => resolve());
+  });
+}
+
+async function ensureDaemon(cfg, env = process.env) {
+  const socketPath = cfg.paths.socketPath;
+  try {
+    return await rpcCall(socketPath, 'ping', {}, 1500);
+  } catch (err) {
+    if (err?.code !== 'ENOENT' && err?.code !== 'ECONNREFUSED' && err?.code !== 'ECONNRESET') {
+      throw err;
+    }
+  }
+
+  fs.mkdirSync(cfg.paths.stateDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(cfg.paths.stateDir, 0o700);
+  const selfDir = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
+  const relaydPath = path.join(selfDir, 'relayd');
+
+  const logFd = fs.openSync(cfg.paths.logPath, 'a', 0o600);
+  const spawnEnv = {
+    ...env,
+    RELAY_SOCK: cfg.paths.socketPath,
+    RELAY_STATE_DIR: cfg.paths.stateDir,
+    RELAY_CONFIG: cfg.paths.configFile,
+  };
+
+  try {
+    const child = spawn(process.execPath, [relaydPath, '--foreground'], {
+      env: spawnEnv,
+      detached: true,
+      stdio: ['ignore', logFd, logFd],
+    });
+    child.unref();
+  } finally {
+    fs.closeSync(logFd);
+  }
+
+  const deadline = Date.now() + 8000;
+  let delay = 25;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, delay));
+    delay = Math.min(80, delay + 10);
+    try {
+      return await rpcCall(socketPath, 'ping', {}, 1500);
+    } catch {}
+  }
+  throw new Error(`Timed out waiting for relayd to listen on ${socketPath}`);
+}
+
+function checkNodeVersion() {
+  const [maj, min] = process.versions.node.split('.').map(Number);
+  const ok = maj > 22 || (maj === 22 && min >= 15);
+  return { version: process.versions.node, ok };
+}
+
+function checkCodexBinary(codexBin) {
+  try {
+    const out = execFileSync(codexBin, ['--version'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    return { ok: true, bin: codexBin, version: out };
+  } catch (err) {
+    return { ok: false, bin: codexBin, error: err?.message || String(err) };
+  }
+}
+
+async function probeUpstream(cfg) {
+  const t0 = Date.now();
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 5000);
+  try {
+    const headers = { accept: 'application/json' };
+    if (cfg.api_key) {
+      headers.authorization = `Bearer ${cfg.api_key}`;
+    }
+    const res = await fetch(`${cfg.base_url}/models`, {
+      method: 'GET',
+      headers,
+      signal: ac.signal,
+    });
+    await res.arrayBuffer().catch(() => {});
+    return {
+      ok: res.ok,
+      url: `${cfg.base_url}/models`,
+      status: res.status,
+      latency_ms: Date.now() - t0,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      url: `${cfg.base_url}/models`,
+      latency_ms: Date.now() - t0,
+      error: err?.message || String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function printHelp() {
+  process.stdout.write(`relayctl — CLI client for relayd async Codex worker multiplexer
+
+Usage:
+  relayctl start --prompt <text> [--cwd <dir>] [--model <id>] [--base-url <url>]
+                 [--api-key <key>] [--wire-mode <chat_bridge|responses>]
+                 [--max-concurrent <1..64>] [--read-only] [--caller <id>]
+  relayctl send <job_id> <message>
+  relayctl status [job_id]
+  relayctl wait [--any <job_ids...>] [--timeout <ms|Ns>]
+  relayctl inbox [--peek] [--caller <id>] [--all]
+  relayctl cancel <job_id>
+  relayctl subscribe [job_id] [--until-terminal]
+  relayctl doctor [--probe] [--no-spawn]
+  relayctl shutdown
+`);
+}
+
+async function main() {
+  const { command, flags, positionals } = parseCliArgs(process.argv.slice(2));
+  if (command === 'help' || command === '--help' || command === '-h' || flags.help) {
+    printHelp();
+    return;
+  }
+
+  const cfgOptions = {
+    socket_path: flags.socket,
+    state_dir: flags['state-dir'],
+    config_path: flags.config,
+    base_url: flags['base-url'],
+    api_key: flags['api-key'],
+    model: flags.model,
+    wire_mode: flags['wire-mode'],
+    max_concurrent: flags['max-concurrent'] !== undefined ? Number(flags['max-concurrent']) : undefined,
+  };
+  const cfg = resolveConfig(cfgOptions, process.env);
+
+  if (command === 'shutdown' || command === 'stop') {
+    try {
+      const res = await rpcCall(cfg.paths.socketPath, 'shutdown', {}, 5000);
+      process.stdout.write(`${JSON.stringify(res)}\n`);
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ECONNREFUSED') {
+        process.stdout.write(`${JSON.stringify({ ok: true, already_stopped: true })}\n`);
+        return;
+      }
+      throw err;
+    }
+    return;
+  }
+
+  if (command === 'doctor') {
+    const nodeInfo = checkNodeVersion();
+    const codexInfo = checkCodexBinary(process.env.RELAY_CODEX_BIN || 'codex');
+    let daemonInfo;
+    if (flags['no-spawn']) {
+      try {
+        const res = await rpcCall(cfg.paths.socketPath, 'doctor', {}, 2000);
+        daemonInfo = { reachable: true, ...res };
+      } catch (err) {
+        daemonInfo = { reachable: false, error: err.message };
+      }
+    } else {
+      try {
+        await ensureDaemon(cfg);
+        const res = await rpcCall(cfg.paths.socketPath, 'doctor', {}, 3000);
+        daemonInfo = { reachable: true, ...res };
+      } catch (err) {
+        daemonInfo = { reachable: false, error: err.message };
+      }
+    }
+
+    const report = {
+      ok: Boolean(nodeInfo.ok && codexInfo.ok && daemonInfo.reachable && daemonInfo.ok !== false),
+      node: nodeInfo,
+      codex: codexInfo,
+      daemon: daemonInfo,
+      config: redactConfig(cfg),
+    };
+
+    if (flags.probe) {
+      report.probe = await probeUpstream(cfg);
+      if (!report.probe.ok) {
+        report.ok = false;
+      }
+    }
+
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    if (!report.ok) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  await ensureDaemon(cfg);
+
+  switch (command) {
+    case 'start': {
+      const prompt = flags.prompt ?? positionals.join(' ');
+      if (!prompt || !String(prompt).trim()) {
+        throw new Error('start requires --prompt <text> or a positional prompt');
+      }
+      const rpcParams = {
+        prompt: String(prompt),
+        cwd: path.resolve(flags.cwd || process.cwd()),
+        read_only: Boolean(flags['read-only']),
+        caller_id: flags.caller || 'default',
+      };
+      if (flags['base-url'] || process.env.RELAY_BASE_URL || process.env.ASV_BASE_URL) {
+        rpcParams.base_url = cfg.base_url;
+      }
+      if (flags['api-key'] !== undefined || process.env.ASV_API_KEY || process.env.RELAY_API_KEY) {
+        rpcParams.api_key = cfg.api_key;
+      }
+      if (flags.model || process.env.RELAY_MODEL || process.env.ASV_MODEL) {
+        rpcParams.model = cfg.model;
+      }
+      if (flags['wire-mode'] || process.env.RELAY_WIRE_MODE) {
+        rpcParams.wire_mode = cfg.wire_mode;
+      }
+      if (flags['max-concurrent'] !== undefined || process.env.RELAY_MAX_CONCURRENT) {
+        rpcParams.max_concurrent = cfg.max_concurrent;
+      }
+      if (flags.sandbox) rpcParams.sandbox = flags.sandbox;
+      if (flags.instructions) rpcParams.developer_instructions = flags.instructions;
+      const result = await rpcCall(cfg.paths.socketPath, 'start', rpcParams, 15_000);
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    }
+
+    case 'send': {
+      const jobId = flags.job || positionals[0];
+      const message = flags.message ?? flags.text ?? positionals.slice(flags.job ? 0 : 1).join(' ');
+      if (!jobId) throw new Error('send requires <job_id>');
+      if (message === undefined || message === null || (positionals.length < (flags.job ? 1 : 2) && flags.message === undefined && flags.text === undefined)) {
+        throw new Error('send requires <message>');
+      }
+      const result = await rpcCall(cfg.paths.socketPath, 'send', { job_id: jobId, message: String(message) }, 15_000);
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    }
+
+    case 'status': {
+      const jobId = flags.job || positionals[0] || null;
+      const result = await rpcCall(cfg.paths.socketPath, 'status', { job_id: jobId }, 10_000);
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    }
+
+    case 'wait': {
+      const anyIds = Array.isArray(flags.any) ? flags.any : [];
+      const jobIds = [...anyIds, ...positionals].filter(Boolean);
+      const timeoutMs = parseDurationMs(flags.timeout, 30_000);
+      const result = await rpcCall(
+        cfg.paths.socketPath,
+        'wait',
+        { job_ids: jobIds, timeout_ms: timeoutMs },
+        timeoutMs + 10_000,
+      );
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    }
+
+    case 'inbox': {
+      const result = await rpcCall(
+        cfg.paths.socketPath,
+        'inbox',
+        {
+          caller_id: flags.caller || null,
+          peek: Boolean(flags.peek),
+          include_all: Boolean(flags.all),
+        },
+        10_000,
+      );
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    }
+
+    case 'cancel': {
+      const jobId = flags.job || positionals[0];
+      if (!jobId) throw new Error('cancel requires <job_id>');
+      const result = await rpcCall(cfg.paths.socketPath, 'cancel', { job_id: jobId }, 15_000);
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    }
+
+    case 'subscribe': {
+      const jobId = flags.job || positionals[0] || null;
+      await rpcSubscribe(
+        cfg.paths.socketPath,
+        { job_id: jobId, until_terminal: Boolean(flags['until-terminal']) },
+        (ev) => {
+          process.stdout.write(`${JSON.stringify(ev)}\n`);
+        },
+      );
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown command: ${command} (run "relayctl --help")`);
+  }
+}
+
+const isMain = (() => {
+  try {
+    return (
+      Boolean(process.argv[1]) &&
+      fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
+  main().catch((err) => {
+    process.stderr.write(`relayctl: ${err?.message || err}\n`);
+    process.exit(1);
+  });
+}
