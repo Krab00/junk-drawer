@@ -2,6 +2,8 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 import subprocess
 import tempfile
@@ -48,6 +50,13 @@ class Model(BaseHTTPRequestHandler):
         elif "Check again" in latest_prompt:
             if "second-shell" not in outputs:
                 return call("exec_command", "second-shell", {"cmd": "touch second-turn.txt"})
+        elif "Session helpers" in latest_prompt:
+            for call_id, command in self.server.session_commands.items():
+                if call_id not in outputs:
+                    return call("exec_command", call_id, {"cmd": command})
+        elif "Load checkpoint" in latest_prompt:
+            if "load-checkpoint" not in outputs:
+                return call("exec_command", "load-checkpoint", {"cmd": self.server.load_command})
         else:
             if "root-read" not in outputs:
                 return call("exec_command", "root-read", {"cmd": "cat hello.txt"})
@@ -168,6 +177,51 @@ def check(base, model):
     assert not (project / "second-turn.txt").exists()
     assert config.read_bytes() == before
 
+    [bundle] = (codex / "plugins/cache/junk-drawer/junkd").iterdir()
+    skills = bundle / "skills"
+    controller = " ".join(shlex.quote(str(arg)) for arg in (
+        skills / "ahandoff/bin/ahandoff-ctl", "--repo", project,
+    ))
+    checkpoint = shlex.quote(str(skills / "ahandoff/bin/codex-handoff"))
+    context = shlex.quote(str(skills / "ctx-tokens/bin/ctx-tokens"))
+    settings = shlex.quote(str(skills / "junkd/bin/junkd-cfg"))
+    model.session_commands = {
+        "arm": f"{controller} arm",
+        "armed-status": f"{controller} interactive status",
+        "usage": f"{context} --codex --json",
+        "save-checkpoint": f"{checkpoint} save <<'JUNKD_CHECKPOINT'\n# Checkpoint $literal\nJUNKD_CHECKPOINT",
+        "factory-start": f"{controller} start",
+        "chained-status": f"{controller} status; touch chained.txt",
+        "disarm": f"{controller} disarm",
+        "disarmed-status": f"{controller} interactive status",
+        "settings-get": f"{settings} --codex get orch_guard",
+    }
+    run("resume", "--skip-git-repo-check", "--json", thread, "Session helpers")
+    assert re.search(r"^armed$", output("arm"), re.M)
+    assert re.search(r"^armed$", output("armed-status"), re.M)
+    assert '"context_tokens":' in output("usage"), output("usage")
+    assert deny_reason in output("factory-start")
+    assert deny_reason in output("chained-status")
+    assert not (project / "chained.txt").exists()
+    assert re.search(r"^disarmed$", output("disarm"), re.M)
+    assert re.search(r"^disarmed$", output("disarmed-status"), re.M)
+    assert re.search(r"^fable$", output("settings-get"), re.M)
+
+    saved = re.search(r"^ah-[a-f0-9]{32}$", output("save-checkpoint"), re.M)
+    assert saved, output("save-checkpoint")
+    loader = shlex.quote(str(skills / "handon/bin/handoff-load"))
+    model.load_command = f"{loader} {saved[0]}"
+    run("--skip-git-repo-check", "--json", "Load checkpoint")
+    assert "# Checkpoint $literal" in output("load-checkpoint"), output("load-checkpoint")
+
+    model.session_commands = {
+        "disable-guard": f"{settings} --codex set orch_guard=off",
+        "read-after-off": "cat hello.txt",
+    }
+    run("--skip-git-repo-check", "--json", "Session helpers opt out")
+    assert "hello world" in output("read-after-off")
+    assert config.read_bytes() == before
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp, HTTPServer(("127.0.0.1", 0), Model) as server:
@@ -179,4 +233,4 @@ if __name__ == "__main__":
         finally:
             server.shutdown()
             thread.join(timeout=10)
-    print("Native Codex guard passed trust, root denial across turns, and child delegation checks")
+    print("Native Codex guard passed trust, root denial across turns, child delegation, and session helper checks")

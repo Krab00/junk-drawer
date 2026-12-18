@@ -32,7 +32,8 @@ shell() {
 # Default Astra root policy is independent of task paths, prompt triggers and turn markers.
 for tool in read_file Bash apply_patch mcp__example__read; do decide deny "$tool"; done
 decide deny apply_patch '{"turn_id":"two","model":"gpt-7.2-astra-xhigh","tool_input":{"command":"*** Begin Patch\n*** Add File: .orch/tasks/ADHOC-1.md\n+hello\n*** End Patch"}}'
-for tool in update_plan request_user_input spawn_agent send_message followup_task multi_agent_v1wait_agent list_agents; do
+for tool in update_plan request_user_input spawn_agent list_agent_models multi_agent_v1wait_agent \
+    multi_agent_v1send_input collaborationspawn_agent collaborationsend_message collaborationfollowup_task; do
     decide allow "$tool"
 done
 decide deny spawn_agent_exec
@@ -68,6 +69,42 @@ shell deny 'mutualist doctor > ran'
 shell deny 'mutualist run --input "unclosed.json'
 shell deny './mutualist doctor'
 shell deny 'mutualist source list'
+
+# Session helpers must resolve to this installation and keep work in the active thread.
+controller="$PLUGIN_ROOT/skills/ahandoff/bin/ahandoff-ctl"
+checkpoint="$PLUGIN_ROOT/skills/ahandoff/bin/codex-handoff"
+loader="$PLUGIN_ROOT/skills/handon/bin/handoff-load"
+tokens="$PLUGIN_ROOT/skills/ctx-tokens/bin/ctx-tokens"
+checkpoint_id=ah-0123456789abcdef0123456789abcdef
+for action in arm disarm "interactive status" status; do
+    shell allow "'$controller' --repo '$PWD' $action"
+done
+shell deny "'$controller' --repo '$PWD' start"
+shell deny "'$controller' --repo '$PWD' resume"
+shell deny "'$controller' --repo / status"
+shell deny "'$tmp/ahandoff-ctl' --repo '$PWD' arm"
+shell allow "'$checkpoint' load $checkpoint_id"
+shell allow "'$loader' $checkpoint_id"
+shell deny "'$loader' latest"
+shell deny "'$checkpoint' hook"
+save="'$checkpoint' save <<'JUNKD_CHECKPOINT'"
+shell allow "$save"$'\n# Checkpoint $literal with `backticks`\nJUNKD_CHECKPOINT'
+shell deny "$save"$'\n# Checkpoint\nJUNKD_CHECKPOINT\ntouch ran\nJUNKD_CHECKPOINT'
+shell deny "$save"$'\n# Checkpoint without delimiter'
+shell deny "'$checkpoint' save <<JUNKD_CHECKPOINT"$'\n$(touch ran)\nJUNKD_CHECKPOINT'
+shell allow "'$tokens' --codex --cwd '$PWD' -h"
+shell deny "'$tokens' --codex --transcript /tmp/unrelated.jsonl"
+shell deny "'$tokens' --cwd /"
+shell allow "'$cfg' --codex list --json"
+shell allow "'$cfg' --codex get handoff_threshold"
+shell allow "'$cfg' --codex set orch_guard=off"
+shell allow "'$cfg' --codex reset handoff_threshold"
+shell deny "'$cfg' --data-dir '$tmp' set orch_guard=off"
+shell deny "'$cfg' --codex set orch_guard=off; touch ran"
+for model in gpt-6.3-astra:high gpt-6.3-astra.1 astra@2026; do
+    decide deny read_file "$(jq -cn --arg model "$model" '{model:$model}')"
+done
+shell allow "mutualist doctor --endpoint local --probe-model"
 
 "$cfg" --codex set orch_delegate_tools=mcp__mutualist__Doctor,Bash,mcp__example__delegate >/dev/null
 decide deny mcp__mutualist__Agent

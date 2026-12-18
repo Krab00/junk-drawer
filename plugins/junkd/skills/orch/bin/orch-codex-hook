@@ -28,17 +28,76 @@ NATIVE_TOOLS = PLANNING_TOOLS | AGENT_TOOLS | {
 MUTUALIST_TOOLS = {"run": "mcp__mutualist__Agent", "doctor": "mcp__mutualist__Doctor"}
 
 
-def shell_delegate(command):
-    # Admit only a single literal command, without shell expansion or redirection.
-    if not isinstance(command, str) or not re.fullmatch(r"""[a-zA-Z0-9_./=,+:@ '"\t-]+""", command):
-        return None
+def settings_args(args):
+    if args in (["list"], ["list", "--json"]):
+        return True
+    if not args:
+        return False
+    action, *operands = args
+    if action == "get":
+        return len(operands) == 1 and re.fullmatch(r"[a-zA-Z0-9_]+", operands[0])
+    if action == "set":
+        return len(operands) == 1 and re.fullmatch(r"[a-zA-Z0-9_]+=.*", operands[0])
+    if action == "reset":
+        return operands == ["--all"] or all(re.fullmatch(r"[a-zA-Z0-9_]+", key) for key in operands)
+    return False
+
+
+def session_dir(path, cwd):
+    return Path(path).is_absolute() and Path(path) == Path(cwd)
+
+
+def context_args(args, cwd):
+    if "--cwd" in args:
+        index = args.index("--cwd")
+        if index + 1 == len(args) or not session_dir(args[index + 1], cwd):
+            return False
+        args = args[:index] + args[index + 2:]
+    return all(flag in ("--codex", "-h", "--human", "--raw", "--json") for flag in args)
+
+
+def allowed_shell(command, cwd, delegates):
+    if not isinstance(command, str):
+        return False
+    header, newline, body = command.partition("\n")
+    # The checkpoint helper reads Markdown from stdin. Only its fixed, quoted
+    # delimiter lets the body contain arbitrary text without shell expansion.
+    marker = "JUNKD_CHECKPOINT"
+    heredoc = " <<'" + marker + "'"
+    if newline:
+        lines = body.removesuffix("\n").split("\n")
+        if not header.endswith(heredoc) or lines[-1] != marker or marker in lines[:-1]:
+            return False
+        header = header[:-len(heredoc)]
+
+    if not re.fullmatch(r"""[a-zA-Z0-9_./=,+:@ '"\t-]+""", header):
+        return False
     try:
-        words = shlex.split(command)
+        words = shlex.split(header)
     except ValueError:
-        return None
-    if len(words) >= 2 and words[0] == "mutualist":
-        return MUTUALIST_TOOLS.get(words[1])
-    return None
+        return False
+    if not words:
+        return False
+    command, *args = words
+    checkpoint = str(skills / "ahandoff/bin/codex-handoff")
+    if newline:
+        return command == checkpoint and args == ["save"]
+    if command == "mutualist":
+        return bool(args) and MUTUALIST_TOOLS.get(args[0]) in delegates
+    if command == str(skills / "ahandoff/bin/ahandoff-ctl"):
+        return (len(args) >= 2 and args[0] == "--repo" and session_dir(args[1], cwd)
+                and args[2:] in ([], ["arm"], ["disarm"], ["interactive", "status"], ["status"],
+                                  ["status", "--json"], ["factory", "status"]))
+    if command == checkpoint:
+        return (args in (["arm"], ["disarm"], ["status"], ["save"])
+                or (len(args) == 2 and args[0] == "load" and re.fullmatch(r"ah-[a-f0-9]{32}", args[1])))
+    if command in (str(skills / "handoff/bin/handoff-load"), str(skills / "handon/bin/handoff-load")):
+        return len(args) == 1 and re.fullmatch(r"ah-[a-f0-9]{32}", args[0])
+    if command == str(skills / "ctx-tokens/bin/ctx-tokens"):
+        return context_args(args, cwd)
+    if command == str(skills / "junkd/bin/junkd-cfg") and args[:1] == ["--codex"]:
+        return settings_args(args[1:])
+    return False
 
 
 def main():
@@ -53,13 +112,13 @@ def main():
     ))
     mode = settings["orch_guard"]
     # The shared settings schema names the host's default model mode "fable".
-    is_astra = re.search(r"(?:^|[-_])astra(?:[-_]|$)", event.get("model", ""), re.I)
+    is_astra = re.search(r"(?<![a-z0-9])astra(?![a-z0-9])", event.get("model", ""), re.I)
     if not settings["orch_enabled"] or mode == "off" or (mode != "always" and not is_astra):
         return
     delegates = settings["orch_delegate_tools"].split(",")
     if tool.startswith("mcp__") and tool in delegates:
         return
-    if tool == "Bash" and shell_delegate((event.get("tool_input") or {}).get("command")) in delegates:
+    if tool == "Bash" and allowed_shell((event.get("tool_input") or {}).get("command"), event["cwd"], delegates):
         return
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny",

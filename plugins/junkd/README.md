@@ -120,14 +120,20 @@ After installing or updating, review and trust the `PreToolUse` hook in an inter
 It checks each tool event using the active model and agent identity. The default `orch_guard=fable` setting
 selects Astra on Codex, regardless of version or reasoning effort. All child sessions and non-Astra roots pass
 under the default. Set `orch_guard=always` to guard every root, or set `orch_guard=off` or `orch_enabled=false`
-to disable the guard. Run `junkd-cfg --codex set orch_guard=off` from your shell if the active root is guarded.
+to disable the guard. Run the installed junkd skill’s `bin/junkd-cfg` by absolute path with
+`--codex set orch_guard=off` from the current thread or your shell.
 
 A guarded root can plan, interact with the user and manage native agents. Delegate tool work, including
-`.orch/` bookkeeping, to children. `orch_delegate_tools` allows exact MCP tool names and defaults to
+`.orch/` bookkeeping, to children. Exact installed helper paths permit current-project `ahandoff-ctl` arming,
+disarming and status, checkpoint save and load, current-thread `ctx-tokens`, and `junkd-cfg --codex` settings.
+Use the checkpoint skill’s quoted `JUNKD_CHECKPOINT` delimiter when saving Markdown. Factory controls and
+other project or transcript queries go to a child.
+
+`orch_delegate_tools` allows exact MCP tool names and defaults to
 `mcp__mutualist__Agent,mcp__mutualist__Doctor`. Those names also enable standalone
-`mutualist run --input brief.json` and `mutualist doctor` shell calls, respectively. Have a child prepare the
-input file if needed. The shell exceptions accept literal commands and arguments, without chaining, redirection or
-expansion. Removing a name disables its MCP and CLI entry points. Set `orch_delegate_tools=` to clear the list.
+`mutualist run --input brief.json` and `mutualist doctor --endpoint local --probe-model` shell calls, respectively.
+The run command also accepts `--mutualist-id <id>`. Have a child prepare the input file if needed. Mutualist
+shell calls accept literal arguments without chaining, redirection or expansion. Removing a name disables its MCP and CLI entry points. Set `orch_delegate_tools=` to clear the list.
 The guard acts on tool events dispatched by Codex and uses the shell command text Codex provides.
 
 ### Hosts and data roots
