@@ -5,6 +5,7 @@
  * Zero external dependencies — Node.js built-ins only.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -24,32 +25,158 @@ function isPidAlive(pid) {
   }
 }
 
-function acquireLock(lockPath) {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+function probeSocketAlive(socketPath, timeoutMs = 400) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const sock = net.createConnection(socketPath);
+    const finish = (alive) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        sock.destroy();
+      } catch {}
+      resolve(alive);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    sock.once('connect', () => finish(true));
+    sock.once('error', () => finish(false));
+  });
+}
+
+function readLockMeta(lockPath) {
+  let fd = null;
+  try {
+    fd = fs.openSync(lockPath, 'r');
+    const st = fs.fstatSync(fd);
+    const raw = fs.readFileSync(fd, 'utf8');
+    let parsed = null;
     try {
-      const fd = fs.openSync(lockPath, 'wx', 0o600);
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, started_at: Date.now() }));
-      fs.closeSync(fd);
-      return;
+      parsed = JSON.parse(raw);
+    } catch {}
+    return {
+      ino: st.ino,
+      mtimeMs: st.mtimeMs,
+      raw,
+      pid: parsed && typeof parsed === 'object' ? parsed.pid : null,
+      token: parsed && typeof parsed === 'object' && typeof parsed.token === 'string' ? parsed.token : null,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function createLockAtomically(lockPath, payload, token) {
+  const tmpPath = `${lockPath}.tmp.${token}`;
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+    fs.writeFileSync(fd, payload, 'utf8');
+    const st = fs.fstatSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    try {
+      fs.linkSync(tmpPath, lockPath);
+      return { token, ino: st.ino };
+    } catch (linkErr) {
+      if (linkErr?.code === 'EEXIST') {
+        throw linkErr;
+      }
+      // Fallback for filesystems that do not support hard links.
+      const wfd = fs.openSync(lockPath, 'wx', 0o600);
+      try {
+        fs.writeFileSync(wfd, payload, 'utf8');
+        const wst = fs.fstatSync(wfd);
+        return { token, ino: wst.ino };
+      } finally {
+        fs.closeSync(wfd);
+      }
+    }
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {}
+  }
+}
+
+async function acquireLock(lockPath, socketPath) {
+  const token = `${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
+  const payload = JSON.stringify({ pid: process.pid, token, started_at: Date.now() });
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      return createLockAtomically(lockPath, payload, token);
     } catch (err) {
       if (err?.code !== 'EEXIST') {
         throw err;
       }
-      let existingPid = null;
-      try {
-        const raw = fs.readFileSync(lockPath, 'utf8');
-        existingPid = JSON.parse(raw)?.pid;
-      } catch {}
-      if (existingPid && isPidAlive(existingPid)) {
-        const runningErr = new Error(`relayd is already running (pid ${existingPid})`);
+      if (socketPath && fs.existsSync(socketPath) && (await probeSocketAlive(socketPath))) {
+        const runningErr = new Error(`relayd is already running at ${socketPath}`);
         runningErr.code = 'EALREADY_RUNNING';
         throw runningErr;
       }
-      // Stale lock from a crashed process.
-      fs.rmSync(lockPath, { force: true });
+
+      const meta1 = readLockMeta(lockPath);
+      if (!meta1) {
+        continue;
+      }
+      if (meta1.pid && isPidAlive(meta1.pid)) {
+        const runningErr = new Error(`relayd is already running (pid ${meta1.pid})`);
+        runningErr.code = 'EALREADY_RUNNING';
+        throw runningErr;
+      }
+
+      // If a peer just opened a fallback lock file and hasn't flushed bytes yet, wait briefly before treating as stale.
+      if (!meta1.raw.trim() && Date.now() - meta1.mtimeMs < 1500) {
+        await new Promise((r) => setTimeout(r, 30));
+        continue;
+      }
+
+      // Verify inode and token have not changed before unlinking a stale lock (TOCTOU guard).
+      const meta2 = readLockMeta(lockPath);
+      if (!meta2) {
+        continue;
+      }
+      if (meta2.ino !== meta1.ino || meta2.token !== meta1.token) {
+        // Another peer replaced the lock concurrently — re-check instead of unlinking theirs.
+        continue;
+      }
+      if (meta2.pid && isPidAlive(meta2.pid)) {
+        const runningErr = new Error(`relayd is already running (pid ${meta2.pid})`);
+        runningErr.code = 'EALREADY_RUNNING';
+        throw runningErr;
+      }
+
+      try {
+        fs.unlinkSync(lockPath);
+      } catch (unlinkErr) {
+        if (unlinkErr?.code !== 'ENOENT') throw unlinkErr;
+      }
     }
   }
   throw new Error(`Failed to acquire relayd lock at ${lockPath}`);
+}
+
+function releaseOwnedLock(lockPath, lockHandle) {
+  if (!lockHandle) return;
+  const current = readLockMeta(lockPath);
+  if (!current) return;
+  if (current.ino === lockHandle.ino && current.token === lockHandle.token) {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {}
+  }
 }
 
 function parseArgs(argv) {
@@ -119,15 +246,24 @@ export async function startRelayDaemon(options = {}, env = process.env) {
     fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
   }
 
-  acquireLock(lockPath);
+  // Probe socketPath before touching lockPath or unlinking socketPath.
+  if (fs.existsSync(socketPath) && (await probeSocketAlive(socketPath))) {
+    const runningErr = new Error(`relayd is already running at ${socketPath}`);
+    runningErr.code = 'EALREADY_RUNNING';
+    throw runningErr;
+  }
+
+  const lockHandle = await acquireLock(lockPath, socketPath);
 
   let cleanedUp = false;
+  let ownsSocket = false;
+  let ownsPid = false;
   const cleanupFiles = () => {
     if (cleanedUp) return;
     cleanedUp = true;
-    fs.rmSync(socketPath, { force: true });
-    fs.rmSync(pidPath, { force: true });
-    fs.rmSync(lockPath, { force: true });
+    if (ownsSocket) fs.rmSync(socketPath, { force: true });
+    if (ownsPid) fs.rmSync(pidPath, { force: true });
+    releaseOwnedLock(lockPath, lockHandle);
   };
 
   let bridge = null;
@@ -135,8 +271,14 @@ export async function startRelayDaemon(options = {}, env = process.env) {
   let server = null;
 
   try {
+    if (fs.existsSync(socketPath) && (await probeSocketAlive(socketPath))) {
+      const runningErr = new Error(`relayd is already running at ${socketPath}`);
+      runningErr.code = 'EALREADY_RUNNING';
+      throw runningErr;
+    }
     fs.rmSync(socketPath, { force: true });
     fs.writeFileSync(pidPath, `${process.pid}\n`, { mode: 0o600 });
+    ownsPid = true;
 
     const logger = (msg) => {
       if (options.quiet) return;
@@ -287,6 +429,40 @@ export async function startRelayDaemon(options = {}, env = process.env) {
             const targetJobId = params.job_id || null;
             const untilTerminal = Boolean(params.until_terminal);
             sendLine({ id, result: { subscribed: true, job_id: targetJobId } });
+            if (untilTerminal && targetJobId && manager.jobs.has(targetJobId)) {
+              const snap = manager.status(targetJobId);
+              if (snap.status === 'done' || snap.status === 'failed' || snap.status === 'cancelled') {
+                const terminalEvent =
+                  snap.status === 'done'
+                    ? {
+                        ts: snap.completed_at || Date.now(),
+                        type: 'job.done',
+                        job_id: snap.job_id,
+                        thread_id: snap.thread_id,
+                        turn_id: snap.turn_id,
+                        output_text: snap.output_text,
+                        usage: snap.usage,
+                      }
+                    : snap.status === 'failed'
+                      ? {
+                          ts: snap.completed_at || Date.now(),
+                          type: 'job.failed',
+                          job_id: snap.job_id,
+                          thread_id: snap.thread_id,
+                          turn_id: snap.turn_id,
+                          error: snap.error,
+                        }
+                      : {
+                          ts: snap.completed_at || Date.now(),
+                          type: 'job.cancelled',
+                          job_id: snap.job_id,
+                          thread_id: snap.thread_id,
+                        };
+                sendLine({ id, event: terminalEvent });
+                conn.end();
+                return;
+              }
+            }
             const unsub = manager.subscribe({
               jobId: targetJobId,
               onEvent: (event) => {
@@ -365,10 +541,16 @@ export async function startRelayDaemon(options = {}, env = process.env) {
       }
     }
 
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(socketPath, resolve);
-    });
+    const prevUmask = process.umask(0o177);
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(socketPath, resolve);
+      });
+      ownsSocket = true;
+    } finally {
+      process.umask(prevUmask);
+    }
     fs.chmodSync(socketPath, 0o600);
 
     return {

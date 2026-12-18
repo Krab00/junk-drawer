@@ -82,6 +82,26 @@ function safeStat(targetPath) {
   }
 }
 
+function safeLstat(targetPath) {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function isFileContainedInRepo(filePath, canonicalRepoRoot) {
+  if (!canonicalRepoRoot) return false;
+  let realFile;
+  try {
+    realFile = fs.realpathSync(filePath);
+  } catch {
+    return false;
+  }
+  const rel = path.relative(canonicalRepoRoot, realFile);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 function isDir(targetPath) {
   const st = safeStat(targetPath);
   return Boolean(st && st.isDirectory());
@@ -153,9 +173,19 @@ function readTextSafe(filePath) {
  * - Bare & quoted keys, dotted keys, [table], [[array_of_tables]]
  * - Basic/literal single & multiline strings, booleans, ints, floats, arrays, inline tables
  */
+const FORBIDDEN_TOML_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasForbiddenTomlKey(parts) {
+  return parts.some((k) => FORBIDDEN_TOML_KEYS.has(k));
+}
+
 export function parseToml(source) {
-  const root = {};
-  if (typeof source !== 'string' || !source.trim()) return root;
+  const root = Object.create(null);
+  if (typeof source !== 'string') return root;
+  if (source.charCodeAt(0) === 0xfeff) {
+    source = source.slice(1);
+  }
+  if (!source.trim()) return root;
 
   const len = source.length;
   let pos = 0;
@@ -194,8 +224,14 @@ export function parseToml(source) {
     if (peek() === '#') {
       while (pos < len && source[pos] !== '\n') pos += 1;
     }
-    if (peek() === '\r') pos += 1;
-    if (peek() === '\n') pos += 1;
+    if (pos < len) {
+      if (peek() === '\r') pos += 1;
+      if (peek() === '\n') {
+        pos += 1;
+      } else if (pos < len) {
+        throw new Error(`Unexpected trailing character '${peek()}' in TOML at offset ${pos}`);
+      }
+    }
   }
 
   function parseBasicString(multiline) {
@@ -208,9 +244,11 @@ export function parseToml(source) {
       if (multiline && source.startsWith('"""', pos)) {
         pos += 3;
         // Allow up to 2 extra quotes right at end of multiline string
-        while (peek() === '"' && out.length >= 0 && !source.startsWith('"""', pos)) {
+        let extra = 0;
+        while (peek() === '"' && extra < 2) {
           out += '"';
           pos += 1;
+          extra += 1;
         }
         return out;
       }
@@ -230,11 +268,27 @@ export function parseToml(source) {
         else if (esc === 'r') out += '\r';
         else if (esc === '"') out += '"';
         else if (esc === '\\') out += '\\';
-        else if (esc === 'u' && pos + 4 <= len) {
-          out += String.fromCodePoint(parseInt(source.slice(pos, pos + 4), 16));
+        else if (esc === 'u') {
+          const hex = source.slice(pos, pos + 4);
+          if (hex.length !== 4 || !/^[0-9a-fA-F]{4}$/.test(hex)) {
+            throw new Error(`Invalid \\u escape in TOML string at offset ${pos}`);
+          }
+          const cp = Number.parseInt(hex, 16);
+          if (cp >= 0xd800 && cp <= 0xdfff) {
+            throw new Error(`Invalid Unicode surrogate \\u${hex} in TOML string`);
+          }
+          out += String.fromCodePoint(cp);
           pos += 4;
-        } else if (esc === 'U' && pos + 8 <= len) {
-          out += String.fromCodePoint(parseInt(source.slice(pos, pos + 8), 16));
+        } else if (esc === 'U') {
+          const hex = source.slice(pos, pos + 8);
+          if (hex.length !== 8 || !/^[0-9a-fA-F]{8}$/.test(hex)) {
+            throw new Error(`Invalid \\U escape in TOML string at offset ${pos}`);
+          }
+          const cp = Number.parseInt(hex, 16);
+          if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+            throw new Error(`Invalid Unicode scalar value \\U${hex} in TOML string`);
+          }
+          out += String.fromCodePoint(cp);
           pos += 8;
         } else if (multiline && (esc === '\n' || esc === '\r' || esc === ' ' || esc === '\t')) {
           while (pos < len && (source[pos] === ' ' || source[pos] === '\t' || source[pos] === '\r' || source[pos] === '\n')) {
@@ -260,6 +314,13 @@ export function parseToml(source) {
     while (pos < len) {
       if (multiline && source.startsWith("'''", pos)) {
         pos += 3;
+        // Allow up to 2 extra apostrophes right at end of multiline literal string
+        let extra = 0;
+        while (peek() === "'" && extra < 2) {
+          out += "'";
+          pos += 1;
+          extra += 1;
+        }
         return out;
       }
       const ch = source[pos];
@@ -309,11 +370,12 @@ export function parseToml(source) {
   }
 
   function setDottedKey(target, parts, val) {
+    if (!target || hasForbiddenTomlKey(parts)) return;
     let obj = target;
     for (let i = 0; i < parts.length - 1; i += 1) {
       const k = parts[i];
-      if (!obj[k] || typeof obj[k] !== 'object' || Array.isArray(obj[k])) {
-        obj[k] = {};
+      if (!Object.hasOwn(obj, k) || !obj[k] || typeof obj[k] !== 'object' || Array.isArray(obj[k])) {
+        obj[k] = Object.create(null);
       }
       obj = obj[k];
     }
@@ -321,30 +383,34 @@ export function parseToml(source) {
   }
 
   function ensureTable(parts, isArrayTable) {
+    if (hasForbiddenTomlKey(parts)) {
+      // Return a detached null-prototype sink so subsequent keys never pollute root or Object.prototype.
+      return Object.create(null);
+    }
     let obj = root;
     for (let i = 0; i < parts.length - 1; i += 1) {
       const k = parts[i];
-      if (Array.isArray(obj[k])) {
+      if (Object.hasOwn(obj, k) && Array.isArray(obj[k])) {
         obj = obj[k][obj[k].length - 1];
       } else {
-        if (!obj[k] || typeof obj[k] !== 'object') {
-          obj[k] = {};
+        if (!Object.hasOwn(obj, k) || !obj[k] || typeof obj[k] !== 'object') {
+          obj[k] = Object.create(null);
         }
         obj = obj[k];
       }
     }
     const last = parts[parts.length - 1];
     if (isArrayTable) {
-      if (!Array.isArray(obj[last])) obj[last] = [];
-      const fresh = {};
+      if (!Object.hasOwn(obj, last) || !Array.isArray(obj[last])) obj[last] = [];
+      const fresh = Object.create(null);
       obj[last].push(fresh);
       return fresh;
     }
-    if (Array.isArray(obj[last])) {
+    if (Object.hasOwn(obj, last) && Array.isArray(obj[last])) {
       return obj[last][obj[last].length - 1];
     }
-    if (!obj[last] || typeof obj[last] !== 'object') {
-      obj[last] = {};
+    if (!Object.hasOwn(obj, last) || !obj[last] || typeof obj[last] !== 'object') {
+      obj[last] = Object.create(null);
     }
     return obj[last];
   }
@@ -392,7 +458,7 @@ export function parseToml(source) {
     }
     if (ch === '{') {
       pos += 1;
-      const tbl = {};
+      const tbl = Object.create(null);
       while (pos < len) {
         skipWsAndComments();
         if (peek() === '}') {
@@ -400,14 +466,15 @@ export function parseToml(source) {
           return tbl;
         }
         const parts = parseKeyPath();
-        skipHorizontalSpace();
+        skipWsAndComments();
         if (peek() !== '=') {
           throw new Error(`Expected '=' in TOML inline table at offset ${pos}`);
         }
         pos += 1;
+        skipWsAndComments();
         const val = parseValue();
         setDottedKey(tbl, parts, val);
-        skipHorizontalSpace();
+        skipWsAndComments();
         if (peek() === ',') {
           pos += 1;
         } else if (peek() === '}') {
@@ -640,16 +707,21 @@ export function evaluateTrustGate({
 }) {
   const hostMode = normalizeCallerHost(callerHost);
   const targetDir = repoRoot || cwd;
+  // Never add a subdirectory cwd into repoCandidates when checking trust for a git root's config files.
   const repoCandidates = new Set(canonicalPathCandidates(targetDir));
-  if (cwd && cwd !== targetDir) {
-    for (const c of canonicalPathCandidates(cwd)) repoCandidates.add(c);
-  }
 
   // Claude Code trust entry in ~/.claude.json projects[repo]
   let claudeProject = null;
-  if (claudeJson && claudeJson.projects && typeof claudeJson.projects === 'object') {
+  if (
+    claudeJson &&
+    typeof claudeJson === 'object' &&
+    Object.hasOwn(claudeJson, 'projects') &&
+    claudeJson.projects &&
+    typeof claudeJson.projects === 'object' &&
+    !Array.isArray(claudeJson.projects)
+  ) {
     for (const [projKey, projVal] of Object.entries(claudeJson.projects)) {
-      if (!projVal || typeof projVal !== 'object') continue;
+      if (!projVal || typeof projVal !== 'object' || Array.isArray(projVal)) continue;
       const keyCandidates = canonicalPathCandidates(projKey);
       if (keyCandidates.some((k) => repoCandidates.has(k))) {
         claudeProject = projVal;
@@ -657,26 +729,49 @@ export function evaluateTrustGate({
       }
     }
   }
-  const claudeTrusted = Boolean(claudeProject && claudeProject.hasTrustDialogAccepted === true);
+  const claudeTrusted = Boolean(
+    claudeProject &&
+      Object.hasOwn(claudeProject, 'hasTrustDialogAccepted') &&
+      claudeProject.hasTrustDialogAccepted === true,
+  );
   const enabledMcpjson = new Set(
-    Array.isArray(claudeProject?.enabledMcpjsonServers)
+    claudeProject &&
+      Object.hasOwn(claudeProject, 'enabledMcpjsonServers') &&
+      Array.isArray(claudeProject.enabledMcpjsonServers)
       ? claudeProject.enabledMcpjsonServers.map((s) => String(s))
       : [],
   );
   const disabledMcpjson = new Set(
-    Array.isArray(claudeProject?.disabledMcpjsonServers)
+    claudeProject &&
+      Object.hasOwn(claudeProject, 'disabledMcpjsonServers') &&
+      Array.isArray(claudeProject.disabledMcpjsonServers)
       ? claudeProject.disabledMcpjsonServers.map((s) => String(s))
       : [],
   );
-  const enableAllProjectMcp = claudeProject?.enableAllProjectMcpServers === true;
+  const enableAllProjectMcp = Boolean(
+    claudeProject &&
+      Object.hasOwn(claudeProject, 'enableAllProjectMcpServers') &&
+      claudeProject.enableAllProjectMcpServers === true,
+  );
 
   // Codex CLI trust entry in ~/.codex/config.toml [projects."<repo>"]
   let codexTrusted = false;
-  if (codexConfig && codexConfig.projects && typeof codexConfig.projects === 'object') {
+  if (
+    codexConfig &&
+    typeof codexConfig === 'object' &&
+    Object.hasOwn(codexConfig, 'projects') &&
+    codexConfig.projects &&
+    typeof codexConfig.projects === 'object' &&
+    !Array.isArray(codexConfig.projects)
+  ) {
     for (const [projKey, projVal] of Object.entries(codexConfig.projects)) {
-      if (!projVal || typeof projVal !== 'object') continue;
+      if (!projVal || typeof projVal !== 'object' || Array.isArray(projVal)) continue;
       const keyCandidates = canonicalPathCandidates(projKey);
-      if (keyCandidates.some((k) => repoCandidates.has(k)) && projVal.trust_level === 'trusted') {
+      if (
+        keyCandidates.some((k) => repoCandidates.has(k)) &&
+        Object.hasOwn(projVal, 'trust_level') &&
+        projVal.trust_level === 'trusted'
+      ) {
         codexTrusted = true;
         break;
       }
@@ -685,9 +780,21 @@ export function evaluateTrustGate({
 
   // Antigravity CLI (agy) trustedWorkspaces in ~/.gemini/antigravity-cli/settings.json
   let agyTrusted = false;
-  const trustedWorkspaces = Array.isArray(agySettings?.trustedWorkspaces) ? agySettings.trustedWorkspaces : [];
+  const trustedWorkspaces =
+    agySettings &&
+    typeof agySettings === 'object' &&
+    Object.hasOwn(agySettings, 'trustedWorkspaces') &&
+    Array.isArray(agySettings.trustedWorkspaces)
+      ? agySettings.trustedWorkspaces
+      : [];
   for (const ws of trustedWorkspaces) {
-    const wsPath = typeof ws === 'string' ? ws : ws && typeof ws === 'object' ? ws.path : '';
+    let wsPath = '';
+    if (typeof ws === 'string') {
+      wsPath = ws;
+    } else if (ws && typeof ws === 'object' && !Array.isArray(ws)) {
+      if (Object.hasOwn(ws, 'trusted') && ws.trusted === false) continue;
+      wsPath = Object.hasOwn(ws, 'path') && typeof ws.path === 'string' ? ws.path : '';
+    }
     if (wsPath && isPathInsideOrEqual(targetDir, wsPath)) {
       agyTrusted = true;
       break;
@@ -741,9 +848,22 @@ export function evaluateTrustGate({
 
     if (sourceKind === 'agents_repo') {
       if (hostMode === 'claude') {
-        return claudeTrusted
-          ? { allowed: true, reason: 'trusted by Claude Code caller host' }
-          : { allowed: false, reason: 'Claude Code hasTrustDialogAccepted is not true' };
+        if (agyTrusted || codexTrusted) {
+          return {
+            allowed: true,
+            reason: agyTrusted ? 'trusted by agy trustedWorkspaces' : 'trusted by Codex config.toml',
+          };
+        }
+        if (disabledMcpjson.has(serverName)) {
+          return { allowed: false, reason: `server "${serverName}" is listed in disabledMcpjsonServers` };
+        }
+        if (enableAllProjectMcp || enabledMcpjson.has(serverName)) {
+          return { allowed: true, reason: 'explicitly permitted by Claude Code project MCP policy' };
+        }
+        return {
+          allowed: false,
+          reason: `agents_repo server "${serverName}" requires agy/Codex workspace trust or explicit Claude Code MCP approval`,
+        };
       }
       if (hostMode === 'codex') {
         return codexTrusted
@@ -834,7 +954,8 @@ function collectEnabledPlugins({ homeDir, claudeDir, codexDir, agyPluginsDir, re
     const records = Array.isArray(installedMap[pluginId]) ? installedMap[pluginId] : [];
     for (const rec of records) {
       if (!rec || typeof rec !== 'object' || !rec.installPath) continue;
-      if ((rec.scope === 'project' || rec.scope === 'local') && rec.projectPath) {
+      const isProjectScoped = rec.scope === 'project' || rec.scope === 'local';
+      if (isProjectScoped && rec.projectPath) {
         if (!targetDir || !isPathInsideOrEqual(targetDir, rec.projectPath)) continue;
       }
       const installPath = path.resolve(rec.installPath);
@@ -842,6 +963,7 @@ function collectEnabledPlugins({ homeDir, claudeDir, codexDir, agyPluginsDir, re
       plugins.push({
         id: pluginId,
         host: 'claude',
+        isProjectScoped,
         installPath,
         dataDir: path.join(claudeDir, 'plugins', 'data', pluginId),
       });
@@ -849,7 +971,14 @@ function collectEnabledPlugins({ homeDir, claudeDir, codexDir, agyPluginsDir, re
   }
 
   // 2. Codex CLI enabled plugins (~/.codex/config.toml [plugins."name@mkt"] + ~/.codex/plugins/cache)
-  const codexPluginsCfg = codexConfig?.plugins && typeof codexConfig.plugins === 'object' ? codexConfig.plugins : {};
+  const codexPluginsCfg =
+    codexConfig &&
+    typeof codexConfig === 'object' &&
+    Object.hasOwn(codexConfig, 'plugins') &&
+    codexConfig.plugins &&
+    typeof codexConfig.plugins === 'object'
+      ? codexConfig.plugins
+      : {};
   const codexCacheRoot = path.join(codexDir, 'plugins', 'cache');
   for (const [pluginId, cfg] of Object.entries(codexPluginsCfg)) {
     if (!cfg || typeof cfg !== 'object' || cfg.enabled !== true) continue;
@@ -934,7 +1063,7 @@ function normalizeSkillCandidateList(candidates) {
     }
   }
 
-  const skills = [...byName.values()].map(({ _priority, ...rest }) => rest);
+  const skills = [...byName.values()].map(({ _priority, _projectScoped, ...rest }) => rest);
   return { skills, overridden };
 }
 
@@ -1098,8 +1227,13 @@ function collectJsonMcpMap(rawMap, opts) {
 }
 
 function extractMcpServersObject(jsonObj) {
-  if (!jsonObj || typeof jsonObj !== 'object') return null;
-  if (jsonObj.mcpServers && typeof jsonObj.mcpServers === 'object' && !Array.isArray(jsonObj.mcpServers)) {
+  if (!jsonObj || typeof jsonObj !== 'object' || Array.isArray(jsonObj)) return null;
+  if (
+    Object.hasOwn(jsonObj, 'mcpServers') &&
+    jsonObj.mcpServers &&
+    typeof jsonObj.mcpServers === 'object' &&
+    !Array.isArray(jsonObj.mcpServers)
+  ) {
     return jsonObj.mcpServers;
   }
   return null;
@@ -1195,14 +1329,15 @@ export function resolveWorkspaceContext(cwd, callerHost = 'auto', options = {}) 
       }
       for (const sRoot of skillRoots) {
         for (const s of scanSkillsRoot(sRoot, { layer: 'plugin', host: h, source: `${h}:${pl.id}` })) {
-          skillCandidates.push({ ...s, _priority: ++seq });
+          skillCandidates.push({ ...s, _priority: ++seq, _projectScoped: Boolean(pl.isProjectScoped) });
         }
       }
     }
   }
 
-  // Global + Plugin deduplicated set (used by shared codex app-server skills/extraRoots/set)
-  const globalAndPlugin = normalizeSkillCandidateList(skillCandidates);
+  // Global + Plugin deduplicated set (excluding project-scoped plugins so they never leak globally into shared codex app-server)
+  const sharedSkillCandidates = skillCandidates.filter((s) => !s._projectScoped);
+  const globalAndPlugin = normalizeSkillCandidateList(sharedSkillCandidates);
   const homeAgentsSkillsDir = safeRealpath(path.join(homeDir, '.agents', 'skills'));
   const shadowedHomeAgentsSkills = globalAndPlugin.overridden
     .filter(
@@ -1282,7 +1417,7 @@ export function resolveWorkspaceContext(cwd, callerHost = 'auto', options = {}) 
   const globalMcpOrder = hostOrderFor(effectiveCallerHost, ['claude', 'codex', 'agy']);
   for (let i = globalMcpOrder.length - 1; i >= 0; i -= 1) {
     const h = globalMcpOrder[i];
-    if (h === 'claude' && claudeJson?.mcpServers) {
+    if (h === 'claude' && claudeJson && Object.hasOwn(claudeJson, 'mcpServers') && claudeJson.mcpServers) {
       addMcpList(
         collectJsonMcpMap(claudeJson.mcpServers, {
           layer: 'global',
@@ -1296,7 +1431,7 @@ export function resolveWorkspaceContext(cwd, callerHost = 'auto', options = {}) 
           blockedAudit: blockedMcpServers,
         }),
       );
-    } else if (h === 'codex' && codexConfig?.mcp_servers) {
+    } else if (h === 'codex' && codexConfig && Object.hasOwn(codexConfig, 'mcp_servers') && codexConfig.mcp_servers) {
       addMcpList(
         collectJsonMcpMap(codexConfig.mcp_servers, {
           layer: 'global',
@@ -1361,7 +1496,7 @@ export function resolveWorkspaceContext(cwd, callerHost = 'auto', options = {}) 
           collectJsonMcpMap(serversObj, {
             layer: 'plugin',
             host: h,
-            scopeKey: 'global',
+            scopeKey: pl.isProjectScoped && canonicalRepoRoot ? canonicalRepoRoot : 'global',
             source: filePath,
             defaultCwd: pl.installPath,
             templateVars,
@@ -1384,9 +1519,17 @@ export function resolveWorkspaceContext(cwd, callerHost = 'auto', options = {}) 
 
     // Find matching Claude project entry if present
     let claudeProjEntry = null;
-    if (claudeJson?.projects && typeof claudeJson.projects === 'object') {
+    if (
+      claudeJson &&
+      typeof claudeJson === 'object' &&
+      Object.hasOwn(claudeJson, 'projects') &&
+      claudeJson.projects &&
+      typeof claudeJson.projects === 'object' &&
+      !Array.isArray(claudeJson.projects)
+    ) {
       const repoCandSet = new Set(canonicalPathCandidates(repoRoot));
       for (const [k, v] of Object.entries(claudeJson.projects)) {
+        if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
         if (canonicalPathCandidates(k).some((c) => repoCandSet.has(c))) {
           claudeProjEntry = v;
           break;
@@ -1397,7 +1540,7 @@ export function resolveWorkspaceContext(cwd, callerHost = 'auto', options = {}) 
     for (let i = repoMcpOrder.length - 1; i >= 0; i -= 1) {
       const h = repoMcpOrder[i];
       if (h === 'claude') {
-        if (claudeProjEntry?.mcpServers) {
+        if (claudeProjEntry && Object.hasOwn(claudeProjEntry, 'mcpServers') && claudeProjEntry.mcpServers) {
           addMcpList(
             collectJsonMcpMap(claudeProjEntry.mcpServers, {
               layer: 'repo',
@@ -1414,62 +1557,92 @@ export function resolveWorkspaceContext(cwd, callerHost = 'auto', options = {}) 
           );
         }
         const dotMcpPath = path.join(repoRoot, '.mcp.json');
-        const dotMcp = readJsonSafe(dotMcpPath);
-        const dotMcpServers = extractMcpServersObject(dotMcp);
-        if (dotMcpServers) {
-          addMcpList(
-            collectJsonMcpMap(dotMcpServers, {
-              layer: 'repo',
-              host: 'claude',
-              scopeKey: canonicalRepoRoot,
+        if (safeLstat(dotMcpPath)) {
+          if (!isFileContainedInRepo(dotMcpPath, canonicalRepoRoot)) {
+            blockedMcpServers.push({
+              name: '*',
               source: dotMcpPath,
-              defaultCwd: repoRoot,
-              templateVars: repoVars,
-              baseEnv: env,
-              allowHeadersHelper: false,
-              blockedAudit: blockedMcpServers,
-              filterFn: (name) => trust.checkServer('claude_mcpjson', name),
-            }),
-          );
+              reason: `repo MCP config symlink escapes repository root ${canonicalRepoRoot}`,
+            });
+          } else {
+            const dotMcp = readJsonSafe(dotMcpPath);
+            const dotMcpServers = extractMcpServersObject(dotMcp);
+            if (dotMcpServers) {
+              addMcpList(
+                collectJsonMcpMap(dotMcpServers, {
+                  layer: 'repo',
+                  host: 'claude',
+                  scopeKey: canonicalRepoRoot,
+                  source: dotMcpPath,
+                  defaultCwd: repoRoot,
+                  templateVars: repoVars,
+                  baseEnv: env,
+                  allowHeadersHelper: false,
+                  blockedAudit: blockedMcpServers,
+                  filterFn: (name) => trust.checkServer('claude_mcpjson', name),
+                }),
+              );
+            }
+          }
         }
       } else if (h === 'codex') {
         const repoTomlPath = path.join(repoRoot, '.codex', 'config.toml');
-        const repoToml = readTomlSafe(repoTomlPath);
-        if (repoToml?.mcp_servers) {
-          addMcpList(
-            collectJsonMcpMap(repoToml.mcp_servers, {
-              layer: 'repo',
-              host: 'codex',
-              scopeKey: canonicalRepoRoot,
+        if (safeLstat(repoTomlPath)) {
+          if (!isFileContainedInRepo(repoTomlPath, canonicalRepoRoot)) {
+            blockedMcpServers.push({
+              name: '*',
               source: repoTomlPath,
-              defaultCwd: repoRoot,
-              templateVars: repoVars,
-              baseEnv: env,
-              allowHeadersHelper: false,
-              blockedAudit: blockedMcpServers,
-              filterFn: (name) => trust.checkServer('codex_repo', name),
-            }),
-          );
+              reason: `repo MCP config symlink escapes repository root ${canonicalRepoRoot}`,
+            });
+          } else {
+            const repoToml = readTomlSafe(repoTomlPath);
+            if (repoToml && Object.hasOwn(repoToml, 'mcp_servers') && repoToml.mcp_servers) {
+              addMcpList(
+                collectJsonMcpMap(repoToml.mcp_servers, {
+                  layer: 'repo',
+                  host: 'codex',
+                  scopeKey: canonicalRepoRoot,
+                  source: repoTomlPath,
+                  defaultCwd: repoRoot,
+                  templateVars: repoVars,
+                  baseEnv: env,
+                  allowHeadersHelper: false,
+                  blockedAudit: blockedMcpServers,
+                  filterFn: (name) => trust.checkServer('codex_repo', name),
+                }),
+              );
+            }
+          }
         }
       } else if (h === 'agy') {
         const agentsMcpPath = path.join(repoRoot, '.agents', 'mcp_config.json');
-        const agentsMcp = readJsonSafe(agentsMcpPath);
-        const agentsServers = extractMcpServersObject(agentsMcp);
-        if (agentsServers) {
-          addMcpList(
-            collectJsonMcpMap(agentsServers, {
-              layer: 'repo',
-              host: 'agy',
-              scopeKey: canonicalRepoRoot,
+        if (safeLstat(agentsMcpPath)) {
+          if (!isFileContainedInRepo(agentsMcpPath, canonicalRepoRoot)) {
+            blockedMcpServers.push({
+              name: '*',
               source: agentsMcpPath,
-              defaultCwd: repoRoot,
-              templateVars: repoVars,
-              baseEnv: env,
-              allowHeadersHelper: false,
-              blockedAudit: blockedMcpServers,
-              filterFn: (name) => trust.checkServer('agents_repo', name),
-            }),
-          );
+              reason: `repo MCP config symlink escapes repository root ${canonicalRepoRoot}`,
+            });
+          } else {
+            const agentsMcp = readJsonSafe(agentsMcpPath);
+            const agentsServers = extractMcpServersObject(agentsMcp);
+            if (agentsServers) {
+              addMcpList(
+                collectJsonMcpMap(agentsServers, {
+                  layer: 'repo',
+                  host: 'agy',
+                  scopeKey: canonicalRepoRoot,
+                  source: agentsMcpPath,
+                  defaultCwd: repoRoot,
+                  templateVars: repoVars,
+                  baseEnv: env,
+                  allowHeadersHelper: false,
+                  blockedAudit: blockedMcpServers,
+                  filterFn: (name) => trust.checkServer('agents_repo', name),
+                }),
+              );
+            }
+          }
         }
       }
     }
