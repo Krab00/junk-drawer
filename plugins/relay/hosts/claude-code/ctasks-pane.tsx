@@ -91,11 +91,20 @@ function startPaneTimer(rt: RelayRuntime, $: EngineInterface): void {
           return
         }
         const panes = await $.ui.panes().catch(() => undefined)
+        if (!rt.pane.open) {
+          stopPaneTimer(rt)
+          return
+        }
         if (panes && !panes.some(p => p.id === CTASKS_PANE_ID)) {
           markPaneClosed(rt)
           return
         }
-        rt.pane.now = await $.clock.now().catch(() => Date.now())
+        const now = await $.clock.now().catch(() => Date.now())
+        if (!rt.pane.open) {
+          stopPaneTimer(rt)
+          return
+        }
+        rt.pane.now = now
         safeInvalidateUi($)
       })()
     })
@@ -203,7 +212,7 @@ function WorkerRow({
 }) {
   const { Box, Text, Button } = els
   const [glyph, glyphColor] = statusGlyph(job.status)
-  const modelBadge = `[${shortenModel(job.model, 18)}]`
+  const modelBadge = `[${shortenModel(clean(job.model || '', secrets), 18)}]`
   const elapsed = formatElapsed(job.startedAt, job.completedAt ?? now)
   const tok = formatTokens(job.usage)
   const stepText = clean(
@@ -271,7 +280,7 @@ function DetailPanel({
     ? ` (in ${job.usage.input_tokens} / out ${job.usage.output_tokens}${job.usage.cached_tokens ? ` / cached ${job.usage.cached_tokens}` : ''})`
     : ''
   const modelStr = clean(job.model || 'default', secrets)
-  const sandboxStr = job.readOnly && job.sandbox !== 'read-only' ? `${job.sandbox} (read-only)` : job.sandbox
+  const sandboxStr = clean(job.readOnly && job.sandbox !== 'read-only' ? `${job.sandbox} (read-only)` : job.sandbox, secrets)
   const cwdStr = clean(job.cwd || '/', secrets)
 
   const recentTools = job.toolCalls.slice(expanded ? -12 : -4)
@@ -309,7 +318,7 @@ function DetailPanel({
             <Text color={P.warn} bold>{fit(`❓ ask_boss: ${clean(job.pendingQuestion, secrets)}`, cols)}</Text>
           </Box>
           <Box height={1} overflow="hidden">
-            <Text color={P.secondary}>{fit(`   Reply via WorkerSend(job_id="${job.jobId}", message="...")`, cols)}</Text>
+            <Text color={P.secondary}>{fit(`   Reply via WorkerSend(job_id="${clean(job.jobId, secrets)}", message="...")`, cols)}</Text>
           </Box>
         </Box>
       ) : null}

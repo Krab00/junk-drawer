@@ -389,7 +389,7 @@ async function submitPromptWakeup(
   }
 }
 
-async function deliverWakeup(
+export async function deliverWakeup(
   rt: RelayRuntime,
   $: EngineInterface,
   evType: 'job.ask_boss' | 'job.done' | 'job.failed' | 'job.cancelled',
@@ -558,7 +558,9 @@ export async function applyRelayEvent(rt: RelayRuntime, $: EngineInterface, ev: 
       job.activeTool = null
       job.activeStepLabel = null
       job.pendingQuestion = null
-      job.completedAt = Date.now()
+      job.completedAt = typeof ev.completed_at === 'number' && Number.isFinite(ev.completed_at)
+        ? ev.completed_at
+        : (job.completedAt ?? Date.now())
       if (type === 'job.done' && typeof ev.output_text === 'string') {
         job.outputText = ev.output_text
       }
@@ -568,6 +570,7 @@ export async function applyRelayEvent(rt: RelayRuntime, $: EngineInterface, ev: 
       appendStepLog(job, `finished: ${job.status}`)
       syncStatusUi(rt, $)
       if (type === 'job.cancelled' && rt.cancelledLocally.delete(jobId)) {
+        job.lastWakeKey = `job.cancelled:${job.turnCount}`
         notifyPuppetJobUpdate(rt, $, jobId)
         return
       }
@@ -588,6 +591,23 @@ async function reconcileJobSnapshot(
   if (!job) return
   mergeMetadataIntoJob(job, snap)
   const status = typeof snap.status === 'string' ? snap.status : ''
+  const terminalWakeKey = status === 'done'
+    ? `job.done:${job.turnCount}`
+    : status === 'failed'
+      ? `job.failed:${job.turnCount}`
+      : status === 'cancelled'
+        ? `job.cancelled:${job.turnCount}`
+        : null
+  if (
+    !isActiveStatus(job.status) &&
+    job.status === status &&
+    terminalWakeKey &&
+    (job.lastWakeKey === terminalWakeKey || hasActivePuppet(rt, job))
+  ) {
+    // Already terminal and wakeup already delivered (or owned by an active puppet): keep metadata fresh without re-firing.
+    syncStatusUi(rt, $)
+    return
+  }
   if (status === 'done') {
     await applyRelayEvent(rt, $, {
       ...snap,
@@ -708,8 +728,9 @@ export async function cancelTrackedJob(
     job.activeTool = null
     job.activeStepLabel = null
     job.pendingQuestion = null
-    job.completedAt = Date.now()
+    job.completedAt = job.completedAt ?? Date.now()
     job.updatedAt = Date.now()
+    job.lastWakeKey = `job.cancelled:${job.turnCount}`
     appendStepLog(job, `cancelled (${source})`)
   }
   if (source !== 'native_tasks_abort') {

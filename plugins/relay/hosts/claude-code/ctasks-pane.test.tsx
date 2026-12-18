@@ -688,3 +688,167 @@ test('Option 3 Puppet: subagent caller does NOT spawn puppet and still receives 
 
   await endSession($)
 })
+
+test('Regression: /ctasks refresh (r) on already-cancelled job fires 0 spurious prompt.submit and preserves completedAt', OPTS, async ($, on) => {
+  const t0 = 1_700_000_000_000
+  const w = world(on, { puppets: true, useMockClock: true, initialNow: t0 })
+  let seq = 0
+  w.exec = (argv) => {
+    if (argv[1] === 'start') {
+      seq += 1
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ job_id: `job_reg_${seq}`, thread_id: `thr_reg_${seq}`, status: 'running', created_at: t0 }),
+        stderr: '',
+      }
+    }
+    if (argv[1] === 'cancel') {
+      const id = argv[argv.indexOf('--job') + 1]
+      return { exitCode: 0, stdout: JSON.stringify({ job_id: id, status: 'cancelled' }), stderr: '' }
+    }
+    if (argv[1] === 'status') {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          jobs: [
+            { job_id: 'job_reg_1', thread_id: 'thr_reg_1', status: 'cancelled', completed_at: t0 + 5000 },
+            { job_id: 'job_reg_2', thread_id: 'thr_reg_2', status: 'done', output_text: 'finished ok', completed_at: t0 + 12_000 },
+          ],
+        }),
+        stderr: '',
+      }
+    }
+    return { exitCode: 0, stdout: '{}', stderr: '' }
+  }
+
+  await startSession($)
+  await callTool($, 'WorkerStart', { prompt: 'Will cancel' })
+  await callTool($, 'WorkerStart', { prompt: 'Will finish' })
+
+  // Cancel job_reg_1 locally, then receive job.cancelled from relayd.
+  await callTool($, 'WorkerCancel', { job_id: 'job_reg_1' })
+  w.pushEvent({ type: 'job.cancelled', job_id: 'job_reg_1', thread_id: 'thr_reg_1', completed_at: t0 + 5000 })
+  w.pushEvent({ type: 'job.done', job_id: 'job_reg_2', thread_id: 'thr_reg_2', output_text: 'finished ok', completed_at: t0 + 12_000 })
+  await flushAsync()
+
+  // Open /ctasks and press r multiple times later: must NOT fire spurious prompt.submit for job_reg_1 or clobber job_reg_2's 12s elapsed time!
+  await runCtasks($)
+  await flushAsync()
+  await w.clock!.advance(60_000)
+
+  await onPane($, async ui => {
+    await ui.press({ key: 'hotkey-refresh' })
+    await flushAsync()
+    await ui.press({ key: 'hotkey-refresh' })
+    await flushAsync()
+    const text = await allText(ui)
+    expect(text).toContain('12s')
+  })
+
+  expect(w.promptSubmits).toHaveLength(0)
+  await endSession($)
+})
+
+test('Regression: puppet stepLog >100 steps stays monotonic, native x abort unblocks waiting Next immediately, and in-flight spawn race never duplicates or loses wakeups', OPTS, async ($, on) => {
+  const w = world(on, { puppets: true, useMockClock: true, initialNow: 1_700_000_000_000 })
+  let seq = 0
+  let releaseSpawn2!: () => void
+  const spawnGate2 = new Promise<void>(resolve => { releaseSpawn2 = resolve })
+  let failSpawn3 = false
+
+  w.agentSpawnHook = async (e) => {
+    const prompt = String(e.prompt)
+    if (prompt.includes('job_m_2')) {
+      await spawnGate2
+      return { agentId: 'puppet-race-2', model: 'haiku' }
+    }
+    if (prompt.includes('job_m_3') && failSpawn3) {
+      throw new Error('spawn failed transiently')
+    }
+    return { agentId: `puppet-m-${seq}`, model: 'haiku' }
+  }
+
+  w.exec = (argv) => {
+    if (argv[1] === 'start') {
+      seq += 1
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ job_id: `job_m_${seq}`, thread_id: `thr_m_${seq}`, status: 'running', model: `model/${KEY}` }),
+        stderr: '',
+      }
+    }
+    if (argv[1] === 'cancel') {
+      const id = argv[argv.indexOf('--job') + 1]
+      return { exitCode: 0, stdout: JSON.stringify({ job_id: id, status: 'cancelled' }), stderr: '' }
+    }
+    return { exitCode: 0, stdout: '{}', stderr: '' }
+  }
+
+  await startSession($)
+
+  // 1) >100 stepLog entries: monotonic sequence keeps delivering steps 101..105 (and model secrets are redacted).
+  await callTool($, 'WorkerStart', { prompt: 'Long worker' })
+  for (let i = 1; i <= 105; i++) {
+    w.pushEvent({
+      type: 'job.step',
+      job_id: 'job_m_1',
+      phase: 'started',
+      step: i,
+      item_type: 'commandExecution',
+      tool: `cmd-${i}`,
+      active_step_label: `bash: cmd-${i}`,
+    })
+  }
+  await flushAsync()
+
+  const nextAfter100 = await $.tool.call({ tool: 'mcp__relay__Next', id: 'job_m_1', after: 100 } as never) as { text?: string }
+  expect(nextAfter100.text).toContain('step 105: bash: cmd-105')
+  expect(nextAfter100.text).toContain('count=105')
+  expect(nextAfter100.text).not.toContain(KEY)
+
+  // Start a blocking Next waiter at after=105, then abort via native /tasks x -> Next MUST unblock immediately!
+  const blockedNext = $.tool.call({ tool: 'mcp__relay__Next', id: 'job_m_1', after: 105 } as never) as Promise<{ text?: string }>
+  await flushAsync()
+  await $.turn.complete({
+    agentId: 'puppet-m-1',
+    turnId: 'pt-m-1',
+    answer: '',
+    durationMs: 200,
+    isAborted: true,
+    reason: 'aborted',
+  } as never)
+  const unblocked = await blockedNext
+  expect(unblocked.text).toContain('done')
+  // Advancing past NEXT_POLL_MS (5000ms) must not throw or leak timers.
+  await w.clock!.advance(10_000)
+
+  // 2) Job finishes WHILE $.agent.spawn is in flight -> 0 duplicate prompt.submit; puppet delivers once via SubagentHandback!
+  const start2 = callTool($, 'WorkerStart', { prompt: 'Fast race job' })
+  await flushAsync()
+  w.pushEvent({ type: 'job.done', job_id: 'job_m_2', output_text: 'Finished during spawn' })
+  await flushAsync()
+  expect(w.promptSubmits).toHaveLength(0)
+  releaseSpawn2()
+  await start2
+  await flushAsync()
+  expect(w.promptSubmits).toHaveLength(0)
+
+  // Drain puppet stepLog then verify SubagentHandback delivers once.
+  await drainTurnStep($, { agentId: 'puppet-race-2', turnId: 'pt-r2', index: 0 })
+  const hb2 = await drainTurnStep($, { agentId: 'puppet-race-2', turnId: 'pt-r2', index: 1 })
+  expect((hb2.result.toolUses as Array<{ name: string; input: { message: string } }>)[0]!.name).toBe('SubagentHandback')
+  expect((hb2.result.toolUses as Array<{ name: string; input: { message: string } }>)[0]!.input.message).toContain('Finished during spawn')
+
+  // 3) Job finishes while $.agent.spawn REJECTS -> fallback prompt.submit delivers once (no lost wakeup!).
+  failSpawn3 = true
+  const start3 = callTool($, 'WorkerStart', { prompt: 'Spawn fail fallback' })
+  await flushAsync()
+  w.pushEvent({ type: 'job.done', job_id: 'job_m_3', output_text: 'Delivered via fallback' })
+  await start3
+  await w.clock!.advance(1)
+  await flushAsync()
+  expect(w.promptSubmits).toHaveLength(1)
+  expect(w.promptSubmits[0]!.text).toContain('Delivered via fallback')
+
+  await endSession($)
+})

@@ -393,9 +393,16 @@ function redactKnownSecrets(text, secrets) {
   return out;
 }
 
+function stripAnsiAndControl(raw) {
+  return String(raw || '')
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b[@-Z\\-_]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ');
+}
+
 export function formatTaskLabel(prompt, maxChars = 64) {
-  const flat = String(prompt || '')
-    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+  const flat = stripAnsiAndControl(prompt)
     .replace(/\s+/g, ' ')
     .trim();
   if (!flat) return 'relay worker';
@@ -422,8 +429,7 @@ function formatCommandPreview(cmd, maxChars = 48) {
       raw = unwrapped[1] ?? unwrapped[2] ?? unwrapped[3] ?? raw;
     }
   }
-  const flat = raw
-    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+  const flat = stripAnsiAndControl(raw)
     .replace(/\s+/g, ' ')
     .trim();
   if (!flat) return '';
@@ -559,9 +565,12 @@ function sanitizeJobSnapshot(job) {
     sandbox: job.sandbox || (job.read_only ? 'read-only' : 'workspace-write'),
     steps: job.steps,
     active_step: job.active_step,
-    active_tool: job.active_tool,
+    active_tool: redactKnownSecrets(
+      Array.isArray(job.active_tool) ? formatCommandPreview(job.active_tool, 120) : job.active_tool,
+      secrets,
+    ),
     active_step_label: redactKnownSecrets(job.active_step_label || null, secrets),
-    pending_question: job.pending_ask_boss ? job.pending_ask_boss.question : null,
+    pending_question: job.pending_ask_boss ? redactKnownSecrets(job.pending_ask_boss.question, secrets) : null,
     pending_call_id: job.pending_ask_boss ? (job.pending_ask_boss.callId ?? null) : null,
     skills_count: job.workspace_context?.skills?.length ?? 0,
     mcp_servers: job.mcp_servers_connected || [],
@@ -1504,6 +1513,9 @@ export class RelayJobManager extends EventEmitter {
       job.pending_ask_boss = null;
       this._markAskBossInboxRead(job.job_id, pending.callId);
       job.status = 'running';
+      job.active_step = null;
+      job.active_tool = null;
+      job.active_step_label = 'resumed';
       job.updated_at = Date.now();
       this.codex.replyResult(pending.rpcId, {
         contentItems: [{ type: 'inputText', text: message }],
@@ -1514,7 +1526,7 @@ export class RelayJobManager extends EventEmitter {
         job_id: job.job_id,
         thread_id: job.thread_id,
         turn_id: job.turn_id,
-        answer: message,
+        answer: this._redact(message),
         ...this._jobEventMeta(job),
       });
       return {
@@ -1575,7 +1587,7 @@ export class RelayJobManager extends EventEmitter {
               job_id: job.job_id,
               thread_id: job.thread_id,
               turn_id: job.turn_id,
-              message,
+              message: this._redact(message),
               ...this._jobEventMeta(job),
             });
             return {
@@ -1909,6 +1921,7 @@ export class RelayJobManager extends EventEmitter {
           arguments: params.arguments,
           askedAt: Date.now(),
         };
+        const safeQuestion = this._redact(question);
         this._pushInbox({
           type: 'ask_boss',
           caller_id: job.caller_id,
@@ -1916,7 +1929,7 @@ export class RelayJobManager extends EventEmitter {
           thread_id: job.thread_id,
           turn_id: params.turnId,
           call_id: params.callId,
-          question,
+          question: safeQuestion,
         });
         this._emitEvent({
           type: 'job.ask_boss',
@@ -1924,7 +1937,7 @@ export class RelayJobManager extends EventEmitter {
           thread_id: job.thread_id,
           turn_id: params.turnId,
           call_id: params.callId,
-          question,
+          question: safeQuestion,
           ...this._jobEventMeta(job),
         });
         this._wakeWaiters(job);
@@ -2144,6 +2157,11 @@ export class RelayJobManager extends EventEmitter {
         });
       }
 
+      const safeActiveTool = typeof job.active_tool === 'string'
+        ? this._redact(job.active_tool)
+        : Array.isArray(job.active_tool)
+          ? this._redact(formatCommandPreview(job.active_tool, 120))
+          : job.active_tool;
       this._emitEvent({
         type: 'job.step',
         job_id: job.job_id,
@@ -2152,7 +2170,7 @@ export class RelayJobManager extends EventEmitter {
         phase: 'started',
         item_type: item.type,
         item_id: item.id,
-        tool: job.active_tool,
+        tool: safeActiveTool,
         step: job.steps,
         ...this._jobEventMeta(job),
       });
@@ -2172,7 +2190,7 @@ export class RelayJobManager extends EventEmitter {
         phase: 'delta',
         item_type: 'agentMessage',
         item_id: params.itemId,
-        delta,
+        delta: this._redact(delta),
         ...this._jobEventMeta(job, { includeToolCalls: false }),
       });
       return;

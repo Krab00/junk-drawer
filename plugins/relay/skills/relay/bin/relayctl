@@ -112,6 +112,8 @@ export function parseCliArgs(argv) {
       key === 'read-only' ||
       key === 'peek' ||
       key === 'all' ||
+      key === 'active' ||
+      key === 'done' ||
       key === 'probe' ||
       key === 'no-spawn' ||
       key === 'until-terminal' ||
@@ -904,6 +906,341 @@ async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
   }
 }
 
+function stripAnsiAndControl(text) {
+  return String(text ?? '')
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b[@-Z\\-_]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ');
+}
+
+function collectKnownSecrets(cfgDetails, env = process.env) {
+  const secrets = new Set();
+  const candidates = [
+    cfgDetails?.config?.api_key,
+    cfgDetails?.fileCfg?.api_key,
+    env?.ASV_API_KEY,
+    env?.RELAY_API_KEY,
+    env?.ASV2_API_KEY,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length >= 4) {
+      secrets.add(c.trim());
+    }
+  }
+  return secrets;
+}
+
+function redactSecrets(text, secrets) {
+  if (typeof text !== 'string' || !text || !secrets || secrets.size === 0) return text;
+  let out = text;
+  for (const secret of secrets) {
+    if (!secret) continue;
+    if (out.includes(secret)) {
+      out = out.split(secret).join(REDACTED_VALUE);
+    }
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+    if (jsonEscaped && jsonEscaped !== secret && out.includes(jsonEscaped)) {
+      out = out.split(jsonEscaped).join(REDACTED_VALUE);
+    }
+  }
+  return out;
+}
+
+function cleanCellText(text, secrets) {
+  return stripAnsiAndControl(redactSecrets(String(text ?? ''), secrets))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function truncateCell(text, maxChars) {
+  const chars = [...String(text ?? '')];
+  if (maxChars <= 0) return '';
+  if (chars.length <= maxChars) return chars.join('');
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}…`;
+}
+
+function displayWidth(str) {
+  let width = 0;
+  for (const ch of String(str ?? '')) {
+    width += /\p{Emoji_Presentation}/u.test(ch) ? 2 : 1;
+  }
+  return width;
+}
+
+function padEndDisplay(str, width) {
+  const pad = Math.max(0, width - displayWidth(str));
+  return `${str}${' '.repeat(pad)}`;
+}
+
+function padStartDisplay(str, width) {
+  const pad = Math.max(0, width - displayWidth(str));
+  return `${' '.repeat(pad)}${str}`;
+}
+
+function isActiveJobStatus(status) {
+  return status === 'running' || status === 'queued' || status === 'waiting_for_boss';
+}
+
+function formatPsState(status, secrets) {
+  switch (status) {
+    case 'running':
+      return '● run';
+    case 'waiting_for_boss':
+      return '❓ ask';
+    case 'queued':
+      return '⏳ queue';
+    case 'done':
+      return '✓ done';
+    case 'failed':
+      return '✗ fail';
+    case 'cancelled':
+      return '■ stop';
+    default:
+      return `• ${truncateCell(cleanCellText(status || 'unknown', secrets), 10)}`;
+  }
+}
+
+function formatPsModel(model, secrets) {
+  let clean = cleanCellText(model || '', secrets);
+  if (!clean) return '—';
+  const slashIdx = clean.lastIndexOf('/');
+  if (slashIdx >= 0 && slashIdx < clean.length - 1) {
+    clean = clean.slice(slashIdx + 1);
+  }
+  return truncateCell(clean, 20);
+}
+
+function formatPsActivity(job, secrets) {
+  const status = typeof job?.status === 'string' ? job.status : '';
+  if (status === 'waiting_for_boss') {
+    const q = cleanCellText(job?.pending_question || '', secrets);
+    return truncateCell(q ? `ask_boss: ${q}` : 'ask_boss: waiting', 48);
+  }
+  if (isActiveJobStatus(status)) {
+    const rawStep = cleanCellText(job?.active_step_label || '', secrets);
+    if (rawStep) {
+      if (rawStep === 'agentMessage') return 'writing answer...';
+      if (rawStep === 'reasoning') return 'thinking...';
+      return truncateCell(rawStep, 48);
+    }
+    const rawTool = cleanCellText(
+      Array.isArray(job?.active_tool) ? job.active_tool.join(' ') : job?.active_tool || '',
+      secrets,
+    );
+    if (rawTool && rawTool !== 'agentMessage' && rawTool !== 'reasoning') {
+      return truncateCell(rawTool, 48);
+    }
+    const label = cleanCellText(job?.label || '', secrets);
+    if (label) return truncateCell(label, 48);
+    return status === 'queued' ? 'queued' : 'thinking...';
+  }
+  if (status === 'failed') {
+    const err = cleanCellText(job?.error || '', secrets);
+    if (err) return truncateCell(err, 48);
+  }
+  const label = cleanCellText(job?.label || '', secrets);
+  if (label) return truncateCell(label, 48);
+  const step = cleanCellText(job?.active_step_label || '', secrets);
+  if (step) return truncateCell(step, 48);
+  return cleanCellText(status || '—', secrets) || '—';
+}
+
+function formatPsAge(job, now) {
+  const start =
+    typeof job?.started_at === 'number' && Number.isFinite(job.started_at)
+      ? job.started_at
+      : typeof job?.created_at === 'number' && Number.isFinite(job.created_at)
+        ? job.created_at
+        : null;
+  if (start === null) return '—';
+  const end = isActiveJobStatus(job?.status)
+    ? now
+    : typeof job?.completed_at === 'number' && Number.isFinite(job.completed_at)
+      ? job.completed_at
+      : typeof job?.updated_at === 'number' && Number.isFinite(job.updated_at)
+        ? job.updated_at
+        : now;
+  const sec = Math.max(0, Math.floor((end - start) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h`;
+  return `${Math.floor(hr / 24)}d`;
+}
+
+function formatPsTokens(usage) {
+  if (!usage || typeof usage !== 'object') return '—';
+  const src = usage.total && typeof usage.total === 'object' ? usage.total : usage;
+  const num = (...vals) => {
+    for (const v of vals) {
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+    return undefined;
+  };
+  const input = num(src.input_tokens, src.inputTokens, src.prompt_tokens, src.promptTokens);
+  const output = num(src.output_tokens, src.outputTokens, src.completion_tokens, src.completionTokens);
+  const total = num(
+    src.total_tokens,
+    src.totalTokens,
+    input !== undefined || output !== undefined ? (input ?? 0) + (output ?? 0) : undefined,
+  );
+  if (total === undefined || total <= 0) return '—';
+  if (total < 1000) return String(Math.round(total));
+  if (total < 1_000_000) {
+    const k = total / 1000;
+    return k >= 10 ? `${Math.round(k)}k` : `${k.toFixed(1)}k`;
+  }
+  return `${(total / 1_000_000).toFixed(1)}M`;
+}
+
+function sanitizeJobForPsJson(job, secrets) {
+  if (!job || typeof job !== 'object') return job;
+  const out = { ...job };
+  for (const field of ['label', 'model', 'active_step_label', 'pending_question', 'output_text', 'reasoning_text', 'error']) {
+    if (typeof out[field] === 'string') {
+      out[field] = redactSecrets(out[field], secrets);
+    }
+  }
+  if (typeof out.active_tool === 'string') {
+    out.active_tool = redactSecrets(out.active_tool, secrets);
+  } else if (Array.isArray(out.active_tool)) {
+    out.active_tool = out.active_tool.map((p) => (typeof p === 'string' ? redactSecrets(p, secrets) : p));
+  }
+  if (Array.isArray(out.tool_calls)) {
+    out.tool_calls = out.tool_calls.map((tc) =>
+      tc && typeof tc === 'object' && typeof tc.tool === 'string'
+        ? { ...tc, tool: redactSecrets(tc.tool, secrets) }
+        : tc,
+    );
+  }
+  return out;
+}
+
+export function formatPsTable(jobs, { secrets = new Set(), now = Date.now() } = {}) {
+  const headers = ['ID', 'STATE', 'MODEL', 'STEP/ACTIVITY', 'AGE', 'TOKENS'];
+  const rows = jobs.map((job) => [
+    truncateCell(cleanCellText(job?.job_id || '—', secrets), 24),
+    formatPsState(job?.status, secrets),
+    formatPsModel(job?.model, secrets),
+    formatPsActivity(job, secrets),
+    formatPsAge(job, now),
+    formatPsTokens(job?.usage),
+  ]);
+
+  const widths = headers.map((h, idx) =>
+    rows.reduce((max, row) => Math.max(max, displayWidth(row[idx])), displayWidth(h)),
+  );
+
+  const renderRow = (cells) =>
+    cells
+      .map((cell, idx) => {
+        if (idx === 4 || idx === 5) return padStartDisplay(cell, widths[idx]);
+        return padEndDisplay(cell, widths[idx]);
+      })
+      .join('  ')
+      .trimEnd();
+
+  return [renderRow(headers), ...rows.map(renderRow)].join('\n');
+}
+
+async function handlePs(flags, positionals, cfgDetails, env = process.env) {
+  if (positionals.length > 0) {
+    throw new Error(`Unexpected positional arguments for ps: ${positionals.join(' ')}`);
+  }
+
+  const filterFlags = [Boolean(flags.all), Boolean(flags.active), Boolean(flags.done)].filter(Boolean).length;
+  if (filterFlags > 1) {
+    throw new Error('Flags --all, --active, and --done are mutually exclusive');
+  }
+  const filterMode = flags.active ? 'active' : flags.done ? 'done' : 'all';
+
+  let limit = 20;
+  if (flags.limit !== undefined) {
+    const rawLimit = String(flags.limit).trim();
+    if (!/^\d+$/.test(rawLimit)) {
+      throw new Error(`Invalid --limit "${flags.limit}": expected a positive integer`);
+    }
+    const parsed = Number(rawLimit);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1000) {
+      throw new Error(`Invalid --limit "${flags.limit}": expected an integer between 1 and 1000`);
+    }
+    limit = parsed;
+  }
+
+  const socketPath = cfgDetails.config.paths.socketPath;
+  const secrets = collectKnownSecrets(cfgDetails, env);
+
+  const writeNotRunning = () => {
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify({ ok: true, running: false, jobs: [] })}\n`);
+    } else {
+      process.stdout.write('No active relay workers.\n');
+    }
+  };
+
+  if (!fs.existsSync(socketPath)) {
+    writeNotRunning();
+    return;
+  }
+
+  let res;
+  try {
+    res = await rpcCall(socketPath, 'status', { job_id: null }, 3000);
+  } catch (err) {
+    if (
+      err?.code === 'ENOENT' ||
+      err?.code === 'ECONNREFUSED' ||
+      err?.code === 'ECONNRESET' ||
+      err?.code === 'ENOTSOCK'
+    ) {
+      writeNotRunning();
+      return;
+    }
+    throw err;
+  }
+
+  const allJobs = Array.isArray(res?.jobs) ? res.jobs.filter((j) => j && typeof j === 'object') : [];
+  const sorted = [...allJobs].sort((a, b) => {
+    const aAct = isActiveJobStatus(a.status) ? 0 : 1;
+    const bAct = isActiveJobStatus(b.status) ? 0 : 1;
+    if (aAct !== bAct) return aAct - bAct;
+    const aTs = Number(a.updated_at || a.started_at || a.created_at || 0);
+    const bTs = Number(b.updated_at || b.started_at || b.created_at || 0);
+    return bTs - aTs;
+  });
+
+  const filtered =
+    filterMode === 'active'
+      ? sorted.filter((j) => isActiveJobStatus(j.status))
+      : filterMode === 'done'
+        ? sorted.filter((j) => !isActiveJobStatus(j.status))
+        : sorted;
+
+  const shown = filtered.slice(0, limit);
+
+  if (flags.json) {
+    process.stdout.write(
+      `${JSON.stringify({
+        ok: true,
+        running: true,
+        filter: filterMode,
+        total: allJobs.length,
+        jobs: shown.map((j) => sanitizeJobForPsJson(j, secrets)),
+      })}\n`,
+    );
+    return;
+  }
+
+  if (shown.length === 0) {
+    process.stdout.write(filterMode === 'done' ? 'No completed relay workers.\n' : 'No active relay workers.\n');
+    return;
+  }
+
+  process.stdout.write(`${formatPsTable(shown, { secrets, now: Date.now() })}\n`);
+}
+
 function printHelp() {
   process.stdout.write(`relayctl — CLI client for relayd async Codex worker multiplexer
 
@@ -917,6 +1254,7 @@ Usage:
   relayctl config set <key> <value> [--json]
   relayctl config set api_key --stdin [--json]
   relayctl config unset <key> [--json]
+  relayctl ps [--all | --active | --done] [--limit <N>] [--no-spawn] [--json]
   relayctl start --prompt <text> [--cwd <dir>] [--model <id>] [--base-url <url>]
                  [--api-key <key>] [--wire-mode <chat_bridge|responses>]
                  [--max-concurrent <1..64>] [--read-only]
@@ -966,6 +1304,12 @@ async function main() {
 
   if (command === 'config') {
     await handleConfig(flags, positionals, cfgOptions, process.env);
+    return;
+  }
+
+  if (command === 'ps') {
+    const psCfgDetails = resolveConfigWithDetails(cfgOptions, process.env, { tolerateMissingKeyFile: true });
+    await handlePs(flags, positionals, psCfgDetails, process.env);
     return;
   }
 

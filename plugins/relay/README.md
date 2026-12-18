@@ -157,7 +157,8 @@ Invoke `/relay:relay` (staged under `skills/relay:relay/`). Use `./bin/relayctl`
 # 3. When woken on waiting_for_boss or running steer (--job/--message or -- safely handles leading "-"):
 ./bin/relayctl send --job <job_id> --message "Proceed with option B"
 
-# 4. Drain queued events or inspect status:
+# 4. Inspect compact worker table (non-spawning), drain events, or check full status:
+./bin/relayctl ps [--all | --active | --done] [--limit 20] [--json]
 ./bin/relayctl inbox
 ./bin/relayctl status <job_id>
 ```
@@ -176,7 +177,8 @@ Invoke `$relay` and run `./bin/relayctl` inside the installed skill directory (`
 # Steer mid-turn, answer ask_boss, or run a follow-up turn on the same thread (safe even for leading "-")
 ./bin/relayctl send --job <job_id> --message "Use the strict validator"
 
-# Inspect / drain / cancel
+# Inspect compact table (non-spawning) / full status / drain / cancel
+./bin/relayctl ps [--all | --active | --done] [--limit 20] [--json]
 ./bin/relayctl status [job_id]
 ./bin/relayctl inbox [--peek]
 ./bin/relayctl cancel <job_id>

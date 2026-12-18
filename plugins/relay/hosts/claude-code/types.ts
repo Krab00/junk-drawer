@@ -53,6 +53,7 @@ export interface TrackedJob {
   cwd: string
   callerAgentId?: string
   puppetAgentId?: string
+  puppetSpawning?: boolean
   steps: number
   activeStep: string | null
   activeTool: string | null
@@ -63,6 +64,7 @@ export interface TrackedJob {
   toolCalls: ToolCallRecord[]
   usage: TokenUsage | null
   stepLog: string[]
+  stepLogBase: number
   turnCount: number
   askCount: number
   lastWakeKey: string | null
@@ -117,7 +119,9 @@ export const errorMessage = (err: unknown): string => (err instanceof Error ? er
 export const hasControlChars = (text: string): boolean => /[\r\n\0]/.test(text)
 export const stripControl = (text: string): string =>
   text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b[@-Z\\-_]/g, '')
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
 
 export const isActiveStatus = (status: string): boolean =>
@@ -335,7 +339,7 @@ export function formatAgentRowBody(job: TrackedJob, secrets: Iterable<string>, n
           ? '✗'
           : '●'
   const label = truncateText(redact(job.label || job.jobId, secrets), 34)
-  const model = shortenModel(job.model, 20)
+  const model = shortenModel(redact(job.model || '', secrets), 20)
   const step = truncateText(
     redact(humanizeStepLabel(job.activeStepLabel, job.activeTool, job.activeStep, job.status), secrets),
     36,
@@ -350,7 +354,9 @@ export function appendStepLog(job: TrackedJob, line: string): void {
   if (job.stepLog.length > 0 && job.stepLog[job.stepLog.length - 1] === clean) return
   job.stepLog.push(clean)
   if (job.stepLog.length > MAX_STEP_LOG_ENTRIES) {
-    job.stepLog.splice(0, job.stepLog.length - MAX_STEP_LOG_ENTRIES)
+    const excess = job.stepLog.length - MAX_STEP_LOG_ENTRIES
+    job.stepLog.splice(0, excess)
+    job.stepLogBase += excess
   }
 }
 

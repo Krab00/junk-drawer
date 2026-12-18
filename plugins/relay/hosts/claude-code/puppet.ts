@@ -48,10 +48,12 @@ export function registerPuppetHooks(on: On, rt: RelayRuntime): void {
 
     const agentId = rt.puppetsByJob.get(jobId)
     const puppet = agentId ? rt.puppetsByAgent.get(agentId) : undefined
+    const totalNow = job.stepLogBase + job.stepLog.length
 
-    if (!puppet?.aborted && isActiveStatus(job.status) && job.stepLog.length <= after) {
+    if (!puppet?.aborted && isActiveStatus(job.status) && totalNow <= after) {
       await new Promise<void>(resolve => {
         let settled = false
+        const ac = new AbortController()
         let set = rt.puppetWaiters.get(jobId)
         if (!set) {
           set = new Set()
@@ -62,22 +64,27 @@ export function registerPuppetHooks(on: On, rt: RelayRuntime): void {
           settled = true
           set?.delete(finish)
           if (set && set.size === 0) rt.puppetWaiters.delete(jobId)
+          try {
+            ac.abort()
+          } catch { /* ignore */ }
           resolve()
         }
         set.add(finish)
-        void $.clock.sleep(NEXT_POLL_MS).catch(() => undefined).then(finish)
+        void $.clock.sleep(NEXT_POLL_MS, { signal: ac.signal } as never).catch(() => undefined).then(finish)
       })
     }
 
-    const fresh = job.stepLog.slice(after)
+    const totalAfter = job.stepLogBase + job.stepLog.length
+    const sliceFrom = Math.max(0, after - job.stepLogBase)
+    const fresh = job.stepLog.slice(sliceFrom)
     if (puppet) {
-      puppet.seen = Math.max(puppet.seen, after + fresh.length)
+      puppet.seen = Math.max(puppet.seen, totalAfter)
     }
-    const isDone = Boolean(puppet?.aborted) || (!isActiveStatus(job.status) && job.stepLog.length <= after + fresh.length)
+    const isDone = Boolean(puppet?.aborted) || (!isActiveStatus(job.status) && totalAfter <= Math.max(after, totalAfter))
     const lines = fresh.length > 0
       ? fresh.join('\n')
       : `[${job.status}] ${humanizeStepLabel(job.activeStepLabel, job.activeTool, job.activeStep, job.status)}`
-    const body = redact(`${lines}\ncount=${job.stepLog.length} ${isDone ? 'done' : job.status}`, rt.options.knownSecrets)
+    const body = redact(`${lines}\ncount=${totalAfter} ${isDone ? 'done' : job.status}`, rt.options.knownSecrets)
     return { result: body, text: body }
   })
 
@@ -101,9 +108,10 @@ export function registerPuppetHooks(on: On, rt: RelayRuntime): void {
     if (!p) return yield* next(e)
 
     const job = rt.trackedJobs.get(p.jobId)
-    if (job && !p.aborted && (isActiveStatus(job.status) || p.seen < job.stepLog.length)) {
+    const totalSteps = job ? job.stepLogBase + job.stepLog.length : 0
+    if (job && !p.aborted && (isActiveStatus(job.status) || p.seen < totalSteps)) {
       const after = p.seen
-      p.seen = Math.max(p.seen, job.stepLog.length)
+      p.seen = Math.max(p.seen, totalSteps)
       const tid = `toolu_rly_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
       const input = { id: p.jobId, after }
       yield { kind: 'tool', index: 0, id: tid, name: NEXT_TOOL_WIRE } as never
@@ -134,15 +142,15 @@ export function registerPuppetHooks(on: On, rt: RelayRuntime): void {
     }
 
     const answer = job ? buildTerminalHandback(rt, job) : '[relay] Worker finished.'
-    if (!p.handed) {
+    const evType = job
+      ? (job.status === 'done' ? 'job.done' : job.status === 'failed' ? 'job.failed' : 'job.cancelled')
+      : null
+    const wakeKey = job && evType ? `${evType}:${job.turnCount}` : null
+    const alreadyDelivered = Boolean(job && wakeKey && (job.lastWakeKey === wakeKey || job.inFlightWakeKey === wakeKey))
+    if (!p.handed && !alreadyDelivered) {
       p.handed = true
-      if (job) {
-        const evType = job.status === 'done'
-          ? 'job.done'
-          : job.status === 'failed'
-            ? 'job.failed'
-            : 'job.cancelled'
-        job.lastWakeKey = `${evType}:${job.turnCount}`
+      if (job && wakeKey) {
+        job.lastWakeKey = wakeKey
       }
       const hid = `toolu_rlyh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
       const input = { message: answer }
@@ -192,12 +200,16 @@ export function registerPuppetHooks(on: On, rt: RelayRuntime): void {
     const reason = (e as { reason?: unknown }).reason
     if (reason !== 'answer') {
       p.aborted = true
+      // Unblock any waiting mcp__relay__Next call immediately before awaiting relayctl cancel.
+      notifyPuppetJobUpdate(rt, $, p.jobId)
       const job = rt.trackedJobs.get(p.jobId)
-      if (job && isActiveStatus(job.status)) {
+      const ownsJob = Boolean(job && (!job.puppetAgentId || job.puppetAgentId === agentId))
+      if (job && ownsJob && isActiveStatus(job.status)) {
         await cancelTrackedJob(rt, $, job.jobId, 'native_tasks_abort')
       }
+    } else {
+      notifyPuppetJobUpdate(rt, $, p.jobId)
     }
-    notifyPuppetJobUpdate(rt, $, p.jobId)
     return r
   })
 }

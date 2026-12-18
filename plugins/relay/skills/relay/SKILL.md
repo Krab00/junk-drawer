@@ -1,7 +1,7 @@
 ---
 name: relay
 description: Spawn, steer, monitor, pause/answer (ask_boss), and resume concurrent background worker jobs. Use when delegating non-blocking subtasks to parallel workers via relayctl/relayd or Claude Code WorkerStart/WorkerSend tools.
-argument-hint: "[init | config | start | send | status | wait | inbox | cancel | subscribe | context | mcp | doctor | shutdown]"
+argument-hint: "[init | config | ps | start | send | status | wait | inbox | cancel | subscribe | context | mcp | doctor | shutdown]"
 ---
 
 # relay (0.2.0)
@@ -42,6 +42,7 @@ Invoke `./bin/relayctl` directly from this skill directory (`/relay:relay`, wher
    - While `running`, steer mid-turn anytime via `./bin/relayctl send --job <job_id> --message "<directive>"`.
    - After `done`/`failed`/`cancelled`, send a follow-up turn on the same `thread_id` via `./bin/relayctl send --job <job_id> --message "<prompt>"`.
 4. **Inspect & drain**:
+   - `./bin/relayctl ps [--all | --active | --done] [--limit <N>] [--json]` — compact, aligned worker table (`ID`, `STATE`, `MODEL`, `STEP/ACTIVITY`, `AGE`, `TOKENS`) ready to paste or inspect in chat; **non-spawning** by default (returns `No active relay workers.` when `relayd` is stopped).
    - `./bin/relayctl status [job_id]`
    - `./bin/relayctl inbox [--peek]`
    - `./bin/relayctl cancel <job_id>`
@@ -60,8 +61,9 @@ Codex drops plugin-root symlinks on install, so always run `./bin/relayctl` dire
 2. **Reactive wait & inbox**:
    - `./bin/relayctl wait --any <active_job_ids...> --timeout 60s` — returns as soon as any target worker reaches `waiting_for_boss`, `done`, `failed`, or `cancelled`.
    - `./bin/relayctl inbox` (or `--peek`) — read and drain queued `ask_boss` questions and completion notifications.
-3. **Steer / answer / follow up / cancel**:
+3. **Steer / answer / follow up / inspect / cancel**:
    - `./bin/relayctl send --job <job_id> --message "<message>"` (or `./bin/relayctl send <job_id> -- "<message>"`, safe even when `<message>` begins with `-`) — mid-turn `turn/steer` when `running`, `ask_boss` answer when `waiting_for_boss`, or follow-up `turn/start` after completion.
+   - `./bin/relayctl ps [--all | --active | --done] [--limit <N>] [--json]` — compact aligned worker table (`ID`, `STATE`, `MODEL`, `STEP/ACTIVITY`, `AGE`, `TOKENS`), non-spawning when `relayd` is idle.
    - `./bin/relayctl status [job_id]`, `./bin/relayctl cancel <job_id>`, `./bin/relayctl doctor [--probe --json]`, `./bin/relayctl shutdown`.
 
 ## 3-Layer Discovery, Trust Gate & Pooled MCP Hub

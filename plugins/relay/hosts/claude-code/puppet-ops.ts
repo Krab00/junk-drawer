@@ -34,6 +34,7 @@ export function linkPuppet(rt: RelayRuntime, agentId: string, jobId: string): Pu
 }
 
 export function hasActivePuppet(rt: RelayRuntime, job: TrackedJob): boolean {
+  if (job.puppetSpawning) return true
   const agentId = job.puppetAgentId ?? rt.puppetsByJob.get(job.jobId)
   if (!agentId) return false
   const p = rt.puppetsByAgent.get(agentId)
@@ -106,10 +107,12 @@ export async function spawnPuppetForJob(
   rt: RelayRuntime,
   $: EngineInterface,
   job: TrackedJob,
+  onSpawnFallback?: () => void,
 ): Promise<string | undefined> {
   if (!rt.puppetsEnabled || job.callerAgentId) return undefined
   const label = truncateText(redact(job.label || job.jobId, rt.options.knownSecrets), 40)
-  const modelBadge = shortenModel(job.model, 18)
+  const modelBadge = shortenModel(redact(job.model || '', rt.options.knownSecrets), 18)
+  job.puppetSpawning = true
   try {
     const spawned = await $.agent.spawn({
       prompt: `Relay worker id=${job.jobId}.`,
@@ -120,11 +123,16 @@ export async function spawnPuppetForJob(
     if (agentId) {
       linkPuppet(rt, agentId, job.jobId)
       safeInvalidateUi($)
+      return agentId
     }
-    return agentId
+    onSpawnFallback?.()
+    return undefined
   } catch (err) {
     safeUiLog($, `relay puppet spawn fallback (${job.jobId}): ${redact(errorMessage(err), rt.options.knownSecrets)}`)
+    onSpawnFallback?.()
     return undefined
+  } finally {
+    job.puppetSpawning = false
   }
 }
 

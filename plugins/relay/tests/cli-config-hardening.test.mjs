@@ -13,7 +13,7 @@ import {
   resolveConfig,
   resolvePaths,
 } from '../skills/relay/bin/lib/config.mjs';
-import { parseCliArgs } from '../skills/relay/bin/relayctl';
+import { formatPsTable, parseCliArgs } from '../skills/relay/bin/relayctl';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RELAY_ROOT = path.resolve(__dirname, '..');
@@ -295,6 +295,7 @@ describe('RLY-06 Slice B: relayctl CLI hardening', () => {
     // Running `help` documents --instructions, --sandbox, --job/--message, and doctor [--json].
     const helpRes = await runRelayctl(['--help'], { HOME: tmp });
     assert.equal(helpRes.code, 0);
+    assert.match(helpRes.stdout, /ps \[--all \| --active \| --done\] \[--limit <N>\] \[--no-spawn\] \[--json\]/);
     assert.match(helpRes.stdout, /--instructions/);
     assert.match(helpRes.stdout, /--sandbox/);
     assert.match(helpRes.stdout, /send --job <job_id> --message <message>/);
@@ -310,6 +311,176 @@ describe('RLY-06 Slice B: relayctl CLI hardening', () => {
     assert.match(skillMd, /WorkerStart.*sandbox/);
     assert.match(skillMd, /\.\/bin\/relayctl send --job <job_id> --message/);
     assert.match(readmeMd, /api_key` is never a `WorkerStart` argument/);
+    assert.match(skillMd, /\.\/bin\/relayctl ps /);
+    assert.match(readmeMd, /\.\/bin\/relayctl ps /);
     assert.match(readmeMd, /\.\/bin\/relayctl send --job <job_id> --message/);
+  });
+});
+
+describe('relayctl ps', () => {
+  it('prints clean empty output and NEVER spawns relayd when socket is missing or dead', async () => {
+    const tmp = makeTmpDir('relay-ps-nospawn-');
+    const env = { HOME: tmp, RELAY_CODEX_BIN: '/nonexistent-relay-codex-bin' };
+    const stateDir = path.join(tmp, '.junk-drawer', 'relay', 'state');
+
+    const resHuman = await runRelayctl(['ps'], env);
+    assert.equal(resHuman.code, 0, resHuman.stderr);
+    assert.equal(resHuman.stdout.trim(), 'No active relay workers.');
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.sock')), false);
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.pid')), false);
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.spawn.lock')), false);
+
+    const resJson = await runRelayctl(['ps', '--json'], env);
+    assert.equal(resJson.code, 0, resJson.stderr);
+    assert.deepEqual(JSON.parse(resJson.stdout), { ok: true, running: false, jobs: [] });
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.sock')), false);
+
+    // Explicit --no-spawn is also accepted cleanly.
+    const resNoSpawn = await runRelayctl(['ps', '--no-spawn', '--active'], env);
+    assert.equal(resNoSpawn.code, 0, resNoSpawn.stderr);
+    assert.equal(resNoSpawn.stdout.trim(), 'No active relay workers.');
+
+    // Stale/unconnectable socket file must also return clean empty output without spawning.
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(stateDir, 'relayd.sock'), '');
+    const resStale = await runRelayctl(['ps', '--json'], env);
+    assert.equal(resStale.code, 0, resStale.stderr);
+    assert.deepEqual(JSON.parse(resStale.stdout), { ok: true, running: false, jobs: [] });
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.pid')), false);
+  });
+
+  it('formats active, ask_boss, queued, done, failed, and cancelled jobs cleanly, supports filters/--limit/--json, strips ANSI/control chars, and redacts secrets', async () => {
+    const tmp = makeTmpDir('relay-ps-live-');
+    const stateDir = path.join(tmp, '.junk-drawer', 'relay', 'state');
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const sock = path.join(stateDir, 'relayd.sock');
+    const secret = 'asv-super-secret-token-9876';
+    const now = Date.now();
+    const env = { HOME: tmp, ASV_API_KEY: secret };
+
+    const mockJobs = [
+      {
+        job_id: 'job_run_1',
+        status: 'running',
+        model: 'qwen/qwen3-coder-next',
+        label: 'Audit auth module',
+        active_step_label: `bash: rg ${secret}\x1b[31m\x07 src/`,
+        started_at: now - 12_500,
+        updated_at: now - 100,
+        usage: { total_tokens: 24_000, input_tokens: 20_000, output_tokens: 4_000, cached_tokens: 0 },
+      },
+      {
+        job_id: 'job_ask_2',
+        status: 'waiting_for_boss',
+        model: 'deepseek-v4',
+        label: 'Refactor bridge',
+        pending_question: `Keep legacy endpoint with ${secret}\x1b]0;evil\x07?`,
+        started_at: now - 125_000,
+        updated_at: now - 200,
+        usage: { total_tokens: 3_500, input_tokens: 3_000, output_tokens: 500, cached_tokens: 0 },
+      },
+      {
+        job_id: 'job_queue_3',
+        status: 'queued',
+        model: null,
+        label: 'Queued lint pass',
+        created_at: now - 5_000,
+        updated_at: now - 300,
+        usage: null,
+      },
+      {
+        job_id: 'job_done_4',
+        status: 'done',
+        model: 'gpt-5.6-sol',
+        label: `Completed review for ${secret}`,
+        started_at: now - 90_000,
+        completed_at: now - 30_000,
+        updated_at: now - 400,
+        usage: { total_tokens: 1_200_000 },
+      },
+      {
+        job_id: 'job_fail_5',
+        status: 'failed',
+        model: 'deepseek-v4',
+        label: 'Broken deploy',
+        error: `HTTP 401 with ${secret}`,
+        started_at: now - 40_000,
+        completed_at: now - 35_000,
+        updated_at: now - 500,
+      },
+      {
+        job_id: 'job_stop_6',
+        status: 'cancelled',
+        model: 'qwen3-coder-next',
+        label: 'Cancelled benchmark',
+        started_at: now - 20_000,
+        completed_at: now - 10_000,
+        updated_at: now - 600,
+      },
+    ];
+
+    await startMockDaemon(sock, {
+      status: () => ({ jobs: mockJobs }),
+    });
+
+    // Default (--all): shows all 6 jobs with aligned columns, redacted secrets, and no ANSI/control chars.
+    const resAll = await runRelayctl(['ps'], env);
+    assert.equal(resAll.code, 0, resAll.stderr);
+    assert.match(resAll.stdout, /^ID\s+STATE\s+MODEL\s+STEP\/ACTIVITY\s+AGE\s+TOKENS/m);
+    assert.match(resAll.stdout, /job_run_1\s+● run\s+qwen3-coder-next\s+bash: rg <redacted> src\/\s+\d+s\s+24k/);
+    assert.match(resAll.stdout, /job_ask_2\s+❓ ask\s+deepseek-v4\s+ask_boss: Keep legacy endpoint with <redacted>\?\s+2m\s+3\.5k/);
+    assert.match(resAll.stdout, /job_queue_3\s+⏳ queue\s+—\s+Queued lint pass\s+\d+s\s+—/);
+    assert.match(resAll.stdout, /job_done_4\s+✓ done\s+gpt-5\.6-sol\s+Completed review for <redacted>\s+1m\s+1\.2M/);
+    assert.match(resAll.stdout, /job_fail_5\s+✗ fail\s+deepseek-v4\s+HTTP 401 with <redacted>\s+5s\s+—/);
+    assert.match(resAll.stdout, /job_stop_6\s+■ stop\s+qwen3-coder-next\s+Cancelled benchmark\s+10s\s+—/);
+    assert.equal(resAll.stdout.includes(secret), false, 'must never leak secret in human output');
+    assert.equal(/\x1b|[\u0000-\u0008\u000b-\u001f\u007f]/.test(resAll.stdout), false, 'must strip ANSI and control chars');
+
+    // --active filter shows only running/waiting_for_boss/queued.
+    const resActive = await runRelayctl(['ps', '--active'], env);
+    assert.equal(resActive.code, 0, resActive.stderr);
+    assert.match(resActive.stdout, /job_run_1/);
+    assert.match(resActive.stdout, /job_ask_2/);
+    assert.match(resActive.stdout, /job_queue_3/);
+    assert.doesNotMatch(resActive.stdout, /job_done_4/);
+    assert.doesNotMatch(resActive.stdout, /job_fail_5/);
+    assert.doesNotMatch(resActive.stdout, /job_stop_6/);
+
+    // --done filter shows only done/failed/cancelled.
+    const resDone = await runRelayctl(['ps', '--done'], env);
+    assert.equal(resDone.code, 0, resDone.stderr);
+    assert.doesNotMatch(resDone.stdout, /job_run_1/);
+    assert.match(resDone.stdout, /job_done_4/);
+    assert.match(resDone.stdout, /job_fail_5/);
+    assert.match(resDone.stdout, /job_stop_6/);
+
+    // --limit + --json filters and redacts JSON fields too.
+    const resJson = await runRelayctl(['ps', '--active', '--limit', '2', '--json'], env);
+    assert.equal(resJson.code, 0, resJson.stderr);
+    assert.equal(resJson.stdout.includes(secret), false, 'must never leak secret in --json output');
+    const parsed = JSON.parse(resJson.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.running, true);
+    assert.equal(parsed.filter, 'active');
+    assert.equal(parsed.total, 6);
+    assert.equal(parsed.jobs.length, 2);
+    assert.deepEqual(parsed.jobs.map((j) => j.job_id), ['job_run_1', 'job_ask_2']);
+    assert.equal(parsed.jobs[0].active_step_label.includes('<redacted>'), true);
+    assert.equal(parsed.jobs[1].pending_question.includes('<redacted>'), true);
+
+    // Invalid flag combinations fail cleanly.
+    const badCombo = await runRelayctl(['ps', '--active', '--done'], env);
+    assert.notEqual(badCombo.code, 0);
+    assert.match(badCombo.stderr, /mutually exclusive/);
+
+    const badLimit = await runRelayctl(['ps', '--limit', '0'], env);
+    assert.notEqual(badLimit.code, 0);
+    assert.match(badLimit.stderr, /Invalid --limit/);
+
+    // Direct unit check on formatPsTable helper.
+    const direct = formatPsTable(mockJobs.slice(0, 2), { secrets: new Set([secret]), now });
+    assert.equal(direct.includes(secret), false);
+    assert.match(direct, /● run/);
+    assert.match(direct, /❓ ask/);
   });
 });

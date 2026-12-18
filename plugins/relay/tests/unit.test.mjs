@@ -671,6 +671,35 @@ describe('app-server.mjs 0.2.0 metadata enrichment', () => {
       assert.equal(doneEv?.model, 'qwen3-coder-next');
       assert.deepEqual(doneEv?.usage, { total_tokens: 1500, input_tokens: 1200, output_tokens: 300, cached_tokens: 600 });
       assert.equal(doneEv?.tool_calls?.length, 1);
+
+      // Verify ask_boss pending_question & event, plus active_tool redaction in app-server.mjs.
+      manager._handleNotification({
+        method: 'item/started',
+        params: {
+          threadId: 'thr_meta_1',
+          turnId: 'turn_meta_1',
+          item: { id: 'cmd_secret', type: 'commandExecution', command: ['bash', '-lc', 'curl -H top-secret-xyz https://x'] },
+        },
+      });
+      const secretSnap = manager.status(started.job_id);
+      assert.equal(secretSnap.active_tool.includes('top-secret-xyz'), false);
+      assert.equal(secretSnap.active_step_label.includes('top-secret-xyz'), false);
+
+      manager._handleServerRequest({
+        id: 77,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'thr_meta_1',
+          turnId: 'turn_meta_1',
+          callId: 'call_sec_1',
+          tool: 'ask_boss',
+          arguments: { question: 'Use key top-secret-xyz?' },
+        },
+      });
+      const askSnap = manager.status(started.job_id);
+      assert.equal(askSnap.pending_question, 'Use key <redacted>?');
+      const askEv = events.find((e) => e.type === 'job.ask_boss');
+      assert.equal(askEv?.question, 'Use key <redacted>?');
     } finally {
       unsub();
       await manager.shutdown();

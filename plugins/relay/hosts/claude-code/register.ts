@@ -20,6 +20,7 @@ import {
   applyRelayEvent,
   buildConfigFlags,
   cancelTrackedJob,
+  deliverWakeup,
   ensureSubscriber,
   mergeMetadataIntoJob,
   parseMaxConcurrent,
@@ -321,6 +322,7 @@ export const register: Register = (on, options) => {
         toolCalls: [],
         usage: null,
         stepLog: [],
+        stepLogBase: 0,
         turnCount: 1,
         askCount: 0,
         lastWakeKey: null,
@@ -341,13 +343,16 @@ export const register: Register = (on, options) => {
     }
 
     const tracked = rt.trackedJobs.get(jobId)!
+    const myEpoch = rt.epoch
+    let puppetFallbackNeeded = false
     if (rt.puppetsEnabled && !callerAgentId && isActiveStatus(tracked.status)) {
-      await spawnPuppetForJob(rt, $, tracked)
+      await spawnPuppetForJob(rt, $, tracked, () => {
+        puppetFallbackNeeded = true
+      })
     }
 
     syncStatusUi(rt, $)
 
-    const myEpoch = rt.epoch
     const initialStatus = tracked.status
     const subChanged = !rt.subscriber || rt.subscriber.closed || rt.subscriber !== subBeforeStart
     await ensureSubscriber(rt, $).catch(() => undefined)
@@ -355,7 +360,13 @@ export const register: Register = (on, options) => {
     // Defer buffered-event replay, immediate terminal wakeups, and post-start reconciliation until
     // right after this tool.run hook returns: Claude Code rejects $.prompt.submit called synchronously
     // inside an active tool.run hook.
-    if (bufferedForJob.length > 0 || !isActiveStatus(initialStatus) || initialStatus === 'waiting_for_boss' || subChanged) {
+    if (
+      bufferedForJob.length > 0 ||
+      !isActiveStatus(initialStatus) ||
+      initialStatus === 'waiting_for_boss' ||
+      subChanged ||
+      (puppetFallbackNeeded && !isActiveStatus(tracked.status))
+    ) {
       const startData = res.data
       void (async () => {
         await $.clock.sleep(0).catch(() => undefined)
@@ -366,9 +377,13 @@ export const register: Register = (on, options) => {
         }
         const job = rt.trackedJobs.get(jobId)
         if (!job || rt.epoch !== myEpoch) return
-        if (bufferedForJob.length === 0 && !isActiveStatus(initialStatus)) {
-          const evType = initialStatus === 'done' ? 'job.done' : initialStatus === 'failed' ? 'job.failed' : 'job.cancelled'
-          await applyRelayEvent(rt, $, { ...startData, type: evType, job_id: jobId })
+        if (bufferedForJob.length === 0 && !isActiveStatus(job.status)) {
+          const evType = job.status === 'done' ? 'job.done' : job.status === 'failed' ? 'job.failed' : 'job.cancelled'
+          if (puppetFallbackNeeded) {
+            await deliverWakeup(rt, $, evType, { ...startData, output_text: job.outputText, error: job.error }, job)
+          } else if (!isActiveStatus(initialStatus)) {
+            await applyRelayEvent(rt, $, { ...startData, type: evType, job_id: jobId })
+          }
         } else if (bufferedForJob.length === 0 && initialStatus === 'waiting_for_boss') {
           await applyRelayEvent(rt, $, {
             ...startData,
@@ -422,6 +437,7 @@ export const register: Register = (on, options) => {
         toolCalls: [],
         usage: null,
         stepLog: [],
+        stepLogBase: 0,
         turnCount: 1,
         askCount: 0,
         lastWakeKey: null,
@@ -440,9 +456,16 @@ export const register: Register = (on, options) => {
         job.completedAt = null
         job.error = null
         job.outputText = ''
+        job.stepLog = []
+        job.stepLogBase = 0
         job.activeStepLabel = nextStatus === 'queued' ? 'queued' : 'thinking...'
         job.callerAgentId = callerAgentId
-        // Previous turn's puppet has completed; spawn a fresh puppet below for the follow-up turn.
+        // Previous turn's puppet has completed (or will finish); detach it before spawning a fresh puppet.
+        const prevAgentId = job.puppetAgentId ?? rt.puppetsByJob.get(jobId)
+        if (prevAgentId) {
+          const prevPuppet = rt.puppetsByAgent.get(prevAgentId)
+          if (prevPuppet && !prevPuppet.completed) prevPuppet.aborted = true
+        }
         job.puppetAgentId = undefined
         rt.puppetsByJob.delete(jobId)
       } else if (action === 'ask_boss_reply') {
@@ -462,7 +485,20 @@ export const register: Register = (on, options) => {
     if (isActiveStatus(job.status)) {
       await ensureSubscriber(rt, $).catch(() => undefined)
       if (action.startsWith('turn_followup') && rt.puppetsEnabled && !callerAgentId) {
-        await spawnPuppetForJob(rt, $, job)
+        let followupFallback = false
+        const myEpoch = rt.epoch
+        await spawnPuppetForJob(rt, $, job, () => {
+          followupFallback = true
+        })
+        if (followupFallback && !isActiveStatus(job.status)) {
+          const targetJob = job
+          void (async () => {
+            await $.clock.sleep(0).catch(() => undefined)
+            if (rt.epoch !== myEpoch) return
+            const evType = targetJob.status === 'done' ? 'job.done' : targetJob.status === 'failed' ? 'job.failed' : 'job.cancelled'
+            await deliverWakeup(rt, $, evType, { output_text: targetJob.outputText, error: targetJob.error }, targetJob)
+          })()
+        }
       }
     }
     notifyPuppetJobUpdate(rt, $, jobId)
