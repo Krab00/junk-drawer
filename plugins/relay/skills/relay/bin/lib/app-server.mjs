@@ -13,14 +13,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { parseMaxConcurrent, resolveConfig } from './config.mjs';
+import { resolveWorkspaceContext } from './discovery.mjs';
+import { DEFAULT_MCP_IDLE_TTL_MS, McpHub, normalizeMcpInputSchema } from './mcp-hub.mjs';
 
 const SENSITIVE_ENV_KEYS = [
   'ASV_API_KEY',
+  'ASV2_API_KEY',
   'RELAY_API_KEY',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
   'OPENROUTER_API_KEY',
   'CLAUDE_API_KEY',
+  'ANTIGRAVITY_CSRF_TOKEN',
+  'ORCA_AGENT_HOOK_TOKEN',
+  'ORCA_AGENT_LAUNCH_TOKEN',
 ];
 
 const ASK_BOSS_TOOL_SPEC = {
@@ -44,6 +50,203 @@ const ASK_BOSS_TOOL_SPEC = {
     additionalProperties: false,
   },
 };
+
+const MCP_LIST_TOOLS_SPEC = {
+  type: 'function',
+  name: 'mcp_list_tools',
+  description:
+    'List available pooled MCP servers and tool schemas discovered for this workspace. Use to inspect deferred MCP tools before calling mcp_call_tool.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      server: {
+        type: 'string',
+        description: 'Optional MCP server name filter.',
+      },
+      query: {
+        type: 'string',
+        description: 'Optional keyword filter across tool names and descriptions.',
+      },
+    },
+    additionalProperties: false,
+  },
+};
+
+const MCP_CALL_TOOL_SPEC = {
+  type: 'function',
+  name: 'mcp_call_tool',
+  description: 'Invoke a discovered pooled MCP tool by server and tool name.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      server: {
+        type: 'string',
+        description: 'MCP server name.',
+      },
+      tool: {
+        type: 'string',
+        description: 'MCP tool name.',
+      },
+      arguments: {
+        type: 'object',
+        description: 'JSON arguments for the MCP tool.',
+      },
+    },
+    required: ['server', 'tool'],
+    additionalProperties: false,
+  },
+};
+
+function sanitizeToolSegment(raw, maxLen = 28) {
+  let cleaned = String(raw || '')
+    .replace(/[^A-Za-z0-9_-]/g, '_')
+    .replace(/^_+/, '');
+  if (!cleaned) cleaned = 'tool';
+  return cleaned.slice(0, maxLen);
+}
+
+function supportsNativeToolSearch(model) {
+  return typeof model === 'string' && /^gpt-5(?:\.\d+)?(?:$|[-_])/i.test(model.trim());
+}
+
+/**
+ * Build Codex dynamicTools specs + routing maps for discovered pooled MCP tools.
+ * Note: codex app-server reserves the `mcp__` prefix on FunctionDynamicToolSpec names,
+ * so direct tools use `mcp_<server>__<tool>` (single underscore after `mcp`).
+ */
+export function buildMcpDynamicTools({
+  mcpServers = [],
+  mcpTools = [],
+  wireMode = 'chat_bridge',
+  model = '',
+  directLimit = 16,
+  deferLoading = undefined,
+}) {
+  const dynamicTools = [];
+  const dynamicMap = new Map();
+  const namespaceMap = new Map();
+  const serverSpecs = new Map();
+  for (const s of mcpServers) {
+    serverSpecs.set(s.name, s);
+  }
+
+  if (mcpServers.length === 0 && mcpTools.length === 0) {
+    return { dynamicTools, dynamicMap, namespaceMap, serverSpecs, progressiveOnly: false };
+  }
+
+  const useDeferNamespace =
+    wireMode === 'responses' &&
+    (deferLoading === true ||
+      (deferLoading !== false && supportsNativeToolSearch(model) && mcpTools.length > directLimit));
+
+  if (useDeferNamespace) {
+    const byServer = new Map();
+    for (const t of mcpTools) {
+      let arr = byServer.get(t.serverName);
+      if (!arr) {
+        arr = [];
+        byServer.set(t.serverName, arr);
+      }
+      arr.push(t);
+    }
+    const usedNs = new Set(['ask_boss', 'mcp_list_tools', 'mcp_call_tool']);
+    for (const [serverName, tools] of byServer.entries()) {
+      let nsName = `mcp_${sanitizeToolSegment(serverName, 36)}`;
+      let suffix = 2;
+      while (usedNs.has(nsName)) {
+        nsName = `mcp_${sanitizeToolSegment(serverName, 32)}_${suffix++}`;
+      }
+      usedNs.add(nsName);
+      dynamicTools.push({
+        type: 'namespace',
+        name: nsName,
+        description: `Pooled MCP server "${serverName}" tools`,
+        tools: tools.map((t) => {
+          namespaceMap.set(`${nsName}\0${t.toolName}`, t);
+          return {
+            type: 'function',
+            name: t.toolName,
+            description: t.description || `MCP tool ${serverName}/${t.toolName}`,
+            deferLoading: true,
+            inputSchema: normalizeMcpInputSchema(t.inputSchema),
+          };
+        }),
+      });
+    }
+    dynamicTools.push(MCP_LIST_TOOLS_SPEC, MCP_CALL_TOOL_SPEC);
+    return { dynamicTools, dynamicMap, namespaceMap, serverSpecs, progressiveOnly: true };
+  }
+
+  // Progressive-disclosure catalog pair is always available when MCP servers are present.
+  dynamicTools.push(MCP_LIST_TOOLS_SPEC, MCP_CALL_TOOL_SPEC);
+
+  const progressiveOnly = mcpTools.length > directLimit;
+  if (!progressiveOnly) {
+    const usedNames = new Set(['ask_boss', 'mcp_list_tools', 'mcp_call_tool']);
+    for (const t of mcpTools) {
+      const sPart = sanitizeToolSegment(t.serverName, 24);
+      const tPart = sanitizeToolSegment(t.toolName, 30);
+      let candidate = `mcp_${sPart}__${tPart}`;
+      let idx = 2;
+      while (usedNames.has(candidate)) {
+        candidate = `mcp_${sPart}__${tPart.slice(0, 24)}_${idx++}`;
+      }
+      usedNames.add(candidate);
+      dynamicMap.set(candidate, t);
+      dynamicTools.push({
+        type: 'function',
+        name: candidate,
+        description: `[MCP ${t.serverName}] ${t.description || t.toolName}`,
+        inputSchema: normalizeMcpInputSchema(t.inputSchema),
+      });
+    }
+  }
+
+  return { dynamicTools, dynamicMap, namespaceMap, serverSpecs, progressiveOnly };
+}
+
+function buildWorkspaceDeveloperInstructions({ userInstructions, context, mcpTools, mcpErrors, progressiveOnly }) {
+  const sections = [];
+  if (typeof userInstructions === 'string' && userInstructions.trim()) {
+    sections.push(userInstructions.trim());
+  }
+
+  if (context && Array.isArray(context.skills) && context.skills.length > 0) {
+    const lines = [
+      '<workspace_skills>',
+      'Resolved skills (precedence Repo > Plugin > Global, deduplicated by name):',
+    ];
+    for (const sk of context.skills.slice(0, 120)) {
+      const desc = sk.description ? `: ${sk.description}` : '';
+      lines.push(`- ${sk.name} [${sk.layer}/${sk.host}]${desc} (SKILL.md: ${sk.skill_md})`);
+    }
+    if (context.skills.length > 120) {
+      lines.push(`- ... (${context.skills.length - 120} more skills omitted)`);
+    }
+    lines.push('</workspace_skills>');
+    sections.push(lines.join('\n'));
+  }
+
+  if (context && Array.isArray(context.mcp_servers) && context.mcp_servers.length > 0) {
+    const lines = [
+      '<workspace_mcp_servers>',
+      `Available pooled MCP servers (${progressiveOnly ? 'call mcp_list_tools then mcp_call_tool' : 'direct mcp_<server>__<tool> or mcp_list_tools / mcp_call_tool'}):`,
+    ];
+    for (const srv of context.mcp_servers) {
+      const count = mcpTools.filter((t) => t.serverName === srv.name).length;
+      const err = mcpErrors.find((e) => e.name === srv.name);
+      if (err) {
+        lines.push(`- ${srv.name} [${srv.layer}/${srv.transport}]: unavailable (${err.error})`);
+      } else {
+        lines.push(`- ${srv.name} [${srv.layer}/${srv.transport}]: ${count} tool(s)`);
+      }
+    }
+    lines.push('</workspace_mcp_servers>');
+    sections.push(lines.join('\n'));
+  }
+
+  return sections.length > 0 ? sections.join('\n\n') : null;
+}
 
 function makeId(prefix) {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
@@ -95,6 +298,8 @@ function sanitizeJobSnapshot(job) {
     active_step: job.active_step,
     active_tool: job.active_tool,
     pending_question: job.pending_ask_boss ? job.pending_ask_boss.question : null,
+    skills_count: job.workspace_context?.skills?.length ?? 0,
+    mcp_servers: job.mcp_servers_connected || [],
     output_text: job.output_text,
     reasoning_text: job.reasoning_text,
     tool_calls: job.tool_calls.slice(-50),
@@ -111,12 +316,13 @@ function sanitizeJobSnapshot(job) {
  * Low-level stdio JSON-RPC client for one `codex app-server --listen stdio://` process.
  */
 class CodexAppServerProcess extends EventEmitter {
-  constructor({ codexHome, bridgeBaseUrl, bridgeToken, codexBin = 'codex', logger = () => {} }) {
+  constructor({ codexHome, bridgeBaseUrl, bridgeToken, codexBin = 'codex', env = process.env, logger = () => {} }) {
     super();
     this.codexHome = codexHome;
     this.bridgeBaseUrl = bridgeBaseUrl;
     this.bridgeToken = bridgeToken;
     this.codexBin = codexBin;
+    this.env = env || process.env;
     this.logger = logger;
 
     this.child = null;
@@ -146,7 +352,7 @@ class CodexAppServerProcess extends EventEmitter {
       { mode: 0o600 },
     );
 
-    const childEnv = { ...process.env };
+    const childEnv = { ...this.env };
     for (const key of SENSITIVE_ENV_KEYS) {
       delete childEnv[key];
     }
@@ -312,11 +518,19 @@ class CodexAppServerProcess extends EventEmitter {
  * Job multiplexer orchestrating concurrent Codex threads/turns behind a FIFO semaphore.
  */
 export class RelayJobManager extends EventEmitter {
-  constructor({ config, bridge, codexBin = process.env.RELAY_CODEX_BIN || 'codex', logger = () => {} }) {
+  constructor({
+    config,
+    bridge,
+    codexBin = process.env.RELAY_CODEX_BIN || 'codex',
+    env = process.env,
+    mcpHub = null,
+    logger = () => {},
+  }) {
     super();
     this.config = config;
     this.bridge = bridge;
     this.codexBin = codexBin;
+    this.env = env || process.env;
     this.logger = logger;
 
     this.maxConcurrent = config.max_concurrent;
@@ -324,6 +538,8 @@ export class RelayJobManager extends EventEmitter {
     this.waitQueue = [];
     // Serialize queued RPC kickstarts (thread/start -> turn/start) in strict FIFO dequeue order.
     this._launchChain = Promise.resolve();
+    this._skillsSyncChain = Promise.resolve();
+    this._lastExtraRootsKey = null;
 
     this.jobs = new Map();
     this.threadToJob = new Map();
@@ -331,11 +547,20 @@ export class RelayJobManager extends EventEmitter {
     this.waiters = new Set();
     this.subscribers = new Set();
 
+    this.mcpHub =
+      mcpHub ||
+      new McpHub({
+        mcpIdleTtlMs: config.mcp_idle_ttl_ms ?? DEFAULT_MCP_IDLE_TTL_MS,
+        env: this.env,
+        logger,
+      });
+
     this.codex = new CodexAppServerProcess({
       codexHome: config.paths.codexHome,
       bridgeBaseUrl: bridge.baseUrl,
       bridgeToken: bridge.token,
       codexBin,
+      env: this.env,
       logger,
     });
 
@@ -346,6 +571,38 @@ export class RelayJobManager extends EventEmitter {
 
   async init() {
     await this.codex.ensureStarted();
+    try {
+      const baseCtx = resolveWorkspaceContext(this.config.paths.codexHome, 'auto', {
+        skipRepo: true,
+        env: this.env,
+      });
+      await this._syncSharedSkills(baseCtx);
+    } catch (err) {
+      this.logger(`initial skills sync warning: ${err?.message || err}`);
+    }
+  }
+
+  _syncSharedSkills(context) {
+    if (!context) return Promise.resolve();
+    const run = async () => {
+      const roots = Array.isArray(context.global_plugin_skill_roots) ? context.global_plugin_skill_roots : [];
+      const rootsKey = JSON.stringify(roots);
+      if (rootsKey === this._lastExtraRootsKey) return;
+
+      if (roots.length > 0 || this._lastExtraRootsKey !== null) {
+        await this.codex.request('skills/extraRoots/set', { extraRoots: roots }).catch((err) => {
+          this.logger(`skills/extraRoots/set skipped: ${err?.message || err}`);
+        });
+      }
+      this._lastExtraRootsKey = rootsKey;
+    };
+    const next = this._skillsSyncChain.then(run, run);
+    this._skillsSyncChain = next;
+    return next;
+  }
+
+  getWorkspaceContext(cwd, callerHost = 'auto') {
+    return resolveWorkspaceContext(path.resolve(cwd || process.cwd()), callerHost, { env: this.env });
   }
 
   getStats() {
@@ -356,6 +613,7 @@ export class RelayJobManager extends EventEmitter {
       queued_count: this.waitQueue.length,
       max_concurrent: this.maxConcurrent,
       total_jobs: this.jobs.size,
+      mcp_hub: this.mcpHub.getStats(),
     };
   }
 
@@ -451,18 +709,23 @@ export class RelayJobManager extends EventEmitter {
       this.setMaxConcurrent(params.max_concurrent);
     }
 
-    const jobCfg = resolveConfig({
-      base_url: params.base_url ?? this.config.base_url,
-      api_key: params.api_key !== undefined ? params.api_key : this.config.api_key,
-      model: params.model ?? this.config.model,
-      wire_mode: params.wire_mode ?? this.config.wire_mode,
-      max_concurrent: this.maxConcurrent,
-      retry_max_attempts: params.retry_max_attempts ?? this.config.retry_max_attempts,
-      retry_max_wait_ms: params.retry_max_wait_ms ?? this.config.retry_max_wait_ms,
-      config_path: this.config.paths.configFile,
-      state_dir: this.config.paths.stateDir,
-      socket_path: this.config.paths.socketPath,
-    });
+    const jobCfg = resolveConfig(
+      {
+        base_url: params.base_url ?? this.config.base_url,
+        api_key: params.api_key !== undefined ? params.api_key : this.config.api_key,
+        model: params.model ?? this.config.model,
+        wire_mode: params.wire_mode ?? this.config.wire_mode,
+        max_concurrent: this.maxConcurrent,
+        retry_max_attempts: params.retry_max_attempts ?? this.config.retry_max_attempts,
+        retry_max_wait_ms: params.retry_max_wait_ms ?? this.config.retry_max_wait_ms,
+        mcp_idle_ttl_ms: this.config.mcp_idle_ttl_ms,
+        mcp_direct_tool_limit: params.mcp_direct_tool_limit ?? this.config.mcp_direct_tool_limit,
+        config_path: this.config.paths.configFile,
+        state_dir: this.config.paths.stateDir,
+        socket_path: this.config.paths.socketPath,
+      },
+      this.env,
+    );
 
     const cwd = path.resolve(params.cwd || process.cwd());
     const readOnly = Boolean(params.read_only);
@@ -470,11 +733,11 @@ export class RelayJobManager extends EventEmitter {
     const routeId = makeId('rt');
     const routeUrl = this.bridge.registerRoute(routeId, jobCfg);
 
-    const dynamicTools = [ASK_BOSS_TOOL_SPEC];
+    const userDynamicTools = [];
     if (Array.isArray(params.dynamic_tools)) {
       for (const dt of params.dynamic_tools) {
         if (dt && typeof dt === 'object' && dt.name && dt.name !== 'ask_boss') {
-          dynamicTools.push(dt);
+          userDynamicTools.push(dt);
         }
       }
     }
@@ -485,6 +748,7 @@ export class RelayJobManager extends EventEmitter {
       route_url: routeUrl,
       route_cfg: jobCfg,
       caller_id: params.caller_id || 'default',
+      caller_host: params.caller_host || 'auto',
       prompt,
       cwd,
       model: jobCfg.model,
@@ -493,7 +757,16 @@ export class RelayJobManager extends EventEmitter {
       read_only: readOnly,
       sandbox: params.sandbox || (readOnly ? 'read-only' : 'workspace-write'),
       developer_instructions: typeof params.developer_instructions === 'string' ? params.developer_instructions : null,
-      dynamic_tools: dynamicTools,
+      user_dynamic_tools: userDynamicTools,
+      dynamic_tools: [ASK_BOSS_TOOL_SPEC, ...userDynamicTools],
+      mcp_defer_loading: params.mcp_defer_loading,
+      mcp_direct_tool_limit: jobCfg.mcp_direct_tool_limit,
+      mcp_servers_connected: [],
+      mcp_tools: [],
+      mcp_dynamic_map: new Map(),
+      mcp_namespace_map: new Map(),
+      mcp_server_specs: new Map(),
+      workspace_context: null,
       status: 'queued',
       thread_id: null,
       turn_id: null,
@@ -554,26 +827,65 @@ export class RelayJobManager extends EventEmitter {
 
   async _createThread(job) {
     await this.codex.ensureStarted();
+
+    const context = resolveWorkspaceContext(job.cwd, job.caller_host, { env: this.env });
+    job.workspace_context = context;
+    await this._syncSharedSkills(context);
+
+    const mcpConnected = await this.mcpHub.connectContextServers(context.mcp_servers);
+    const mcpDynamic = buildMcpDynamicTools({
+      mcpServers: context.mcp_servers,
+      mcpTools: mcpConnected.tools,
+      wireMode: job.wire_mode,
+      model: job.model,
+      directLimit: job.mcp_direct_tool_limit,
+      deferLoading: job.mcp_defer_loading,
+    });
+
+    job.mcp_servers_connected = mcpConnected.servers;
+    job.mcp_tools = mcpConnected.tools;
+    job.mcp_dynamic_map = mcpDynamic.dynamicMap;
+    job.mcp_namespace_map = mcpDynamic.namespaceMap;
+    job.mcp_server_specs = mcpDynamic.serverSpecs;
+
+    const reserved = new Set(['ask_boss', 'mcp_list_tools', 'mcp_call_tool']);
+    const customTools = job.user_dynamic_tools.filter((dt) => !reserved.has(dt.name) && !mcpDynamic.dynamicMap.has(dt.name));
+    job.dynamic_tools = [ASK_BOSS_TOOL_SPEC, ...customTools, ...mcpDynamic.dynamicTools];
+
+    const effectiveDevInstructions = buildWorkspaceDeveloperInstructions({
+      userInstructions: job.developer_instructions,
+      context,
+      mcpTools: mcpConnected.tools,
+      mcpErrors: mcpConnected.errors,
+      progressiveOnly: mcpDynamic.progressiveOnly,
+    });
+
     const providerId = `relay_${job.route_id}`;
+    const threadConfig = {
+      [`model_providers.${providerId}.name`]: 'Relay',
+      [`model_providers.${providerId}.base_url`]: job.route_url,
+      [`model_providers.${providerId}.wire_api`]: 'responses',
+      [`model_providers.${providerId}.env_key`]: 'RELAY_BRIDGE_TOKEN',
+      [`model_providers.${providerId}.supports_websockets`]: false,
+    };
+    const overriddenSkillPaths = Array.isArray(context.overridden_skill_paths) ? context.overridden_skill_paths : [];
+    if (overriddenSkillPaths.length > 0) {
+      threadConfig['skills.config'] = overriddenSkillPaths.map((p) => ({ path: p, enabled: false }));
+    }
+
     const threadParams = {
       cwd: job.cwd,
       modelProvider: providerId,
       approvalPolicy: 'never',
       sandbox: job.sandbox,
       dynamicTools: job.dynamic_tools,
-      config: {
-        [`model_providers.${providerId}.name`]: 'Relay',
-        [`model_providers.${providerId}.base_url`]: job.route_url,
-        [`model_providers.${providerId}.wire_api`]: 'responses',
-        [`model_providers.${providerId}.env_key`]: 'RELAY_BRIDGE_TOKEN',
-        [`model_providers.${providerId}.supports_websockets`]: false,
-      },
+      config: threadConfig,
     };
     if (job.model) {
       threadParams.model = job.model;
     }
-    if (job.developer_instructions) {
-      threadParams.developerInstructions = job.developer_instructions;
+    if (effectiveDevInstructions) {
+      threadParams.developerInstructions = effectiveDevInstructions;
     }
 
     try {
@@ -1025,6 +1337,64 @@ export class RelayJobManager extends EventEmitter {
         return;
       }
 
+      if (params.tool === 'mcp_list_tools') {
+        const args =
+          typeof params.arguments === 'string'
+            ? (() => {
+                try {
+                  return JSON.parse(params.arguments);
+                } catch {
+                  return {};
+                }
+              })()
+            : params.arguments || {};
+        const serverFilter = typeof args.server === 'string' ? args.server.trim().toLowerCase() : '';
+        const queryFilter = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+        const matching = job.mcp_tools
+          .filter((t) => {
+            if (serverFilter && t.serverName.toLowerCase() !== serverFilter) return false;
+            if (queryFilter) {
+              const hay = `${t.serverName} ${t.toolName} ${t.description}`.toLowerCase();
+              if (!hay.includes(queryFilter)) return false;
+            }
+            return true;
+          })
+          .map((t) => ({
+            server: t.serverName,
+            tool: t.toolName,
+            description: t.description,
+            inputSchema: t.inputSchema,
+          }));
+        this.codex.replyResult(id, {
+          contentItems: [
+            {
+              type: 'inputText',
+              text: JSON.stringify({
+                servers: job.mcp_servers_connected,
+                tools: matching,
+              }),
+            },
+          ],
+          success: true,
+        });
+        return;
+      }
+
+      if (params.tool === 'mcp_call_tool') {
+        void this._handleCatalogMcpCall(id, job, params);
+        return;
+      }
+
+      const nsKey = params.namespace ? `${params.namespace}\0${params.tool}` : null;
+      const mappedTool =
+        (nsKey && job.mcp_namespace_map?.get(nsKey)) ||
+        job.mcp_dynamic_map?.get(params.tool) ||
+        null;
+      if (mappedTool) {
+        void this._handleMappedMcpCall(id, job, mappedTool, params);
+        return;
+      }
+
       this.codex.replyResult(id, {
         contentItems: [{ type: 'inputText', text: `Dynamic tool "${params.tool}" is not registered` }],
         success: false,
@@ -1050,6 +1420,71 @@ export class RelayJobManager extends EventEmitter {
       return;
     }
     this.codex.replyError(id, -32601, `Unsupported server request: ${method}`);
+  }
+
+  async _handleCatalogMcpCall(rpcId, job, params) {
+    try {
+      const argsObj =
+        typeof params.arguments === 'string' ? JSON.parse(params.arguments || '{}') : params.arguments || {};
+      const serverName = typeof argsObj.server === 'string' ? argsObj.server.trim() : '';
+      const toolName = typeof argsObj.tool === 'string' ? argsObj.tool.trim() : '';
+      const toolArgs = argsObj.arguments && typeof argsObj.arguments === 'object' ? argsObj.arguments : {};
+
+      if (!serverName || !toolName) {
+        this.codex.replyResult(rpcId, {
+          contentItems: [{ type: 'inputText', text: 'mcp_call_tool requires non-empty "server" and "tool"' }],
+          success: false,
+        });
+        return;
+      }
+      const spec = job.mcp_server_specs?.get(serverName);
+      if (!spec) {
+        this.codex.replyResult(rpcId, {
+          contentItems: [{ type: 'inputText', text: `MCP server "${serverName}" is not authorized or available in this workspace` }],
+          success: false,
+        });
+        return;
+      }
+      const response = await this.mcpHub.callTool(spec.scope_key, serverName, toolName, toolArgs, spec);
+      this.codex.replyResult(rpcId, response);
+    } catch (err) {
+      this.codex.replyResult(rpcId, {
+        contentItems: [{ type: 'inputText', text: `MCP tool call error: ${err?.message || err}` }],
+        success: false,
+      });
+    }
+  }
+
+  async _handleMappedMcpCall(rpcId, job, mappedTool, params) {
+    try {
+      const toolArgs =
+        typeof params.arguments === 'string'
+          ? JSON.parse(params.arguments || '{}')
+          : params.arguments && typeof params.arguments === 'object'
+            ? params.arguments
+            : {};
+      const spec = job.mcp_server_specs?.get(mappedTool.serverName);
+      if (!spec) {
+        this.codex.replyResult(rpcId, {
+          contentItems: [{ type: 'inputText', text: `MCP server "${mappedTool.serverName}" is not authorized in this workspace` }],
+          success: false,
+        });
+        return;
+      }
+      const response = await this.mcpHub.callTool(
+        mappedTool.scopeKey,
+        mappedTool.serverName,
+        mappedTool.toolName,
+        toolArgs,
+        spec,
+      );
+      this.codex.replyResult(rpcId, response);
+    } catch (err) {
+      this.codex.replyResult(rpcId, {
+        contentItems: [{ type: 'inputText', text: `MCP tool call error: ${err?.message || err}` }],
+        success: false,
+      });
+    }
   }
 
   _handleNotification(msg) {
@@ -1255,6 +1690,6 @@ export class RelayJobManager extends EventEmitter {
       this.waiters.delete(waiter);
     }
     this.subscribers.clear();
-    await this.codex.shutdown();
+    await Promise.allSettled([this.codex.shutdown(), this.mcpHub.shutdown()]);
   }
 }
