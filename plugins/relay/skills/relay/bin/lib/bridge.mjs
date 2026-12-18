@@ -129,6 +129,96 @@ function convertToolOutput(output) {
   return JSON.stringify(output);
 }
 
+function translateToolList(rawTools) {
+  const tools = [];
+  const customToolNames = new Set();
+  const namespaceToolMap = new Map();
+
+  if (!Array.isArray(rawTools)) {
+    return { tools, customToolNames, namespaceToolMap };
+  }
+
+  const pushFunctionTool = (name, description, parameters) => {
+    tools.push({
+      type: 'function',
+      function: {
+        name,
+        ...(typeof description === 'string' && description ? { description } : {}),
+        parameters: parameters ?? { type: 'object', properties: {} },
+      },
+    });
+  };
+
+  const pushCustomTool = (name, description, format) => {
+    customToolNames.add(name);
+    const inputDesc =
+      format && typeof format === 'object' && typeof format.definition === 'string'
+        ? `Raw tool input (${format.syntax || format.type || 'text'})`
+        : 'Raw tool input payload.';
+    tools.push({
+      type: 'function',
+      function: {
+        name,
+        ...(typeof description === 'string' && description ? { description } : {}),
+        parameters: {
+          type: 'object',
+          properties: {
+            input: {
+              type: 'string',
+              description: inputDesc,
+            },
+          },
+          required: ['input'],
+        },
+      },
+    });
+  };
+
+  for (const t of rawTools) {
+    if (!t || typeof t !== 'object') continue;
+    if (t.type === 'function' && t.name) {
+      pushFunctionTool(t.name, t.description, t.parameters);
+    } else if (t.type === 'custom' && t.name) {
+      pushCustomTool(t.name, t.description, t.format);
+    } else if (t.type === 'namespace' && Array.isArray(t.tools)) {
+      const ns = typeof t.name === 'string' && t.name.trim() ? t.name.trim() : '';
+      for (const sub of t.tools) {
+        if (!sub || typeof sub !== 'object' || !sub.name) continue;
+        const wireName = ns ? `${ns}__${sub.name}` : sub.name;
+        if (sub.type === 'custom') {
+          if (ns) {
+            namespaceToolMap.set(wireName, { name: sub.name, namespace: ns, isCustom: true });
+          }
+          pushCustomTool(wireName, sub.description, sub.format);
+        } else if (sub.type === 'function' || !sub.type) {
+          if (ns) {
+            namespaceToolMap.set(wireName, { name: sub.name, namespace: ns, isCustom: false });
+          }
+          pushFunctionTool(wireName, sub.description, sub.parameters);
+        }
+      }
+    }
+  }
+
+  return { tools, customToolNames, namespaceToolMap };
+}
+
+function unwrapCustomToolInput(rawArgs) {
+  const text = typeof rawArgs === 'string' ? rawArgs : '';
+  if (!text.trim()) return '';
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed === 'string') return parsed;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (typeof parsed.input === 'string') return parsed.input;
+      if (typeof parsed.patch === 'string') return parsed.patch;
+    }
+    return text;
+  } catch {
+    return text;
+  }
+}
+
 /**
  * Translate a POST /v1/responses JSON request body into a POST /v1/chat/completions body.
  */
@@ -155,13 +245,22 @@ export function responsesToChatCompletionsBody(reqBody, fallbackModel = '') {
     }
 
     if (item.type === 'function_call' || item.type === 'custom_tool_call') {
-      const rawArgs = item.type === 'custom_tool_call' ? item.input : item.arguments;
-      const args = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? {});
+      let args;
+      if (item.type === 'custom_tool_call') {
+        const rawInputStr = typeof item.input === 'string' ? item.input : JSON.stringify(item.input ?? '');
+        args = JSON.stringify({ input: rawInputStr });
+      } else {
+        args = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {});
+      }
+      const wireName =
+        typeof item.namespace === 'string' && item.namespace.trim() && item.name
+          ? `${item.namespace.trim()}__${item.name}`
+          : item.name || '';
       const tc = {
         id: item.call_id || randomId('call', 6),
         type: 'function',
         function: {
-          name: item.name || '',
+          name: wireName,
           arguments: args,
         },
       };
@@ -194,22 +293,7 @@ export function responsesToChatCompletionsBody(reqBody, fallbackModel = '') {
     }
   }
 
-  const tools = [];
-  if (Array.isArray(reqBody.tools)) {
-    for (const t of reqBody.tools) {
-      if (!t || typeof t !== 'object') continue;
-      if (t.type === 'function' && t.name) {
-        tools.push({
-          type: 'function',
-          function: {
-            name: t.name,
-            ...(typeof t.description === 'string' && t.description ? { description: t.description } : {}),
-            parameters: t.parameters ?? { type: 'object', properties: {} },
-          },
-        });
-      }
-    }
-  }
+  const { tools } = translateToolList(reqBody.tools);
 
   const out = {
     model: reqBody.model || fallbackModel,
@@ -272,7 +356,7 @@ function convertUsage(usage) {
 /**
  * Create a stateful Chat Completions -> Responses API SSE event emitter.
  */
-function createResponsesEmitter(writeEvent, model) {
+function createResponsesEmitter(writeEvent, model, { customToolNames = new Set(), namespaceToolMap = new Map() } = {}) {
   const responseId = randomId('resp', 10);
   const createdAt = Math.floor(Date.now() / 1000);
   let nextOutputIndex = 0;
@@ -281,6 +365,7 @@ function createResponsesEmitter(writeEvent, model) {
   let messageItem = null;
   const toolCalls = new Map();
   let lastUsage = null;
+  let lastFinishReason = null;
   let started = false;
   let finished = false;
 
@@ -357,9 +442,41 @@ function createResponsesEmitter(writeEvent, model) {
     outputItems.push(doneItem);
   }
 
-  function flushToolCallStart(tc) {
+  function resolveToolMeta(tc) {
+    const nsMeta = namespaceToolMap.get(tc.name) || null;
+    const isCustom = customToolNames.has(tc.name) || Boolean(nsMeta?.isCustom);
+    const resolvedName = nsMeta ? nsMeta.name : tc.name;
+    const resolvedNamespace = nsMeta ? nsMeta.namespace : null;
+    return { isCustom, resolvedName, resolvedNamespace };
+  }
+
+  function flushToolCallStart(tc, force = false) {
     if (tc.added || !tc.name) return;
+    if (!tc.hasId && !force) return;
     tc.added = true;
+    const { isCustom, resolvedName, resolvedNamespace } = resolveToolMeta(tc);
+    tc.isCustom = isCustom;
+    tc.resolvedName = resolvedName;
+    tc.resolvedNamespace = resolvedNamespace;
+
+    if (isCustom) {
+      tc.itemId = randomId('ctc', 8);
+      writeEvent({
+        type: 'response.output_item.added',
+        output_index: tc.outputIndex,
+        item: {
+          id: tc.itemId,
+          type: 'custom_tool_call',
+          status: 'in_progress',
+          call_id: tc.callId,
+          name: resolvedName,
+          input: '',
+        },
+      });
+      tc.pendingArgs.length = 0;
+      return;
+    }
+
     writeEvent({
       type: 'response.output_item.added',
       output_index: tc.outputIndex,
@@ -368,7 +485,8 @@ function createResponsesEmitter(writeEvent, model) {
         type: 'function_call',
         status: 'in_progress',
         call_id: tc.callId,
-        name: tc.name,
+        name: resolvedName,
+        ...(resolvedNamespace ? { namespace: resolvedNamespace } : {}),
         arguments: '',
       },
     });
@@ -386,10 +504,40 @@ function createResponsesEmitter(writeEvent, model) {
   }
 
   function closeToolCalls() {
+    if (toolCalls.size === 0) return;
     const ordered = [...toolCalls.values()].sort((a, b) => a.outputIndex - b.outputIndex);
     for (const tc of ordered) {
       if (!tc.name) tc.name = 'unknown_tool';
-      flushToolCallStart(tc);
+      flushToolCallStart(tc, true);
+      if (tc.isCustom) {
+        const finalInput = unwrapCustomToolInput(tc.arguments);
+        if (finalInput.length > 0) {
+          writeEvent({
+            type: 'response.custom_tool_call_input.delta',
+            item_id: tc.itemId,
+            output_index: tc.outputIndex,
+            delta: finalInput,
+          });
+        }
+        writeEvent({
+          type: 'response.custom_tool_call_input.done',
+          item_id: tc.itemId,
+          output_index: tc.outputIndex,
+          input: finalInput,
+        });
+        const doneItem = {
+          id: tc.itemId,
+          type: 'custom_tool_call',
+          status: 'completed',
+          call_id: tc.callId,
+          name: tc.resolvedName || tc.name,
+          input: finalInput,
+        };
+        writeEvent({ type: 'response.output_item.done', output_index: tc.outputIndex, item: doneItem });
+        outputItems.push(doneItem);
+        continue;
+      }
+
       const finalArgs = tc.arguments === '' ? '{}' : tc.arguments;
       writeEvent({
         type: 'response.function_call_arguments.done',
@@ -402,7 +550,8 @@ function createResponsesEmitter(writeEvent, model) {
         type: 'function_call',
         status: 'completed',
         call_id: tc.callId,
-        name: tc.name,
+        name: tc.resolvedName || tc.name,
+        ...(tc.resolvedNamespace ? { namespace: tc.resolvedNamespace } : {}),
         arguments: finalArgs,
       };
       writeEvent({ type: 'response.output_item.done', output_index: tc.outputIndex, item: doneItem });
@@ -416,6 +565,10 @@ function createResponsesEmitter(writeEvent, model) {
       ensureStarted();
     },
 
+    getLastFinishReason() {
+      return lastFinishReason;
+    },
+
     handleChunk(chunk) {
       ensureStarted();
       if (chunk.usage) {
@@ -425,6 +578,9 @@ function createResponsesEmitter(writeEvent, model) {
         return;
       }
       const choice = chunk.choices[0];
+      if (typeof choice.finish_reason === 'string' && choice.finish_reason.length > 0) {
+        lastFinishReason = choice.finish_reason;
+      }
       const delta = choice.delta || {};
 
       const reasoningDelta =
@@ -436,6 +592,8 @@ function createResponsesEmitter(writeEvent, model) {
 
       if (reasoningDelta.length > 0) {
         if (!reasoningItem) {
+          closeMessage();
+          closeToolCalls();
           reasoningItem = {
             id: randomId('rs', 8),
             outputIndex: nextOutputIndex++,
@@ -466,6 +624,7 @@ function createResponsesEmitter(writeEvent, model) {
 
       if (typeof delta.content === 'string' && delta.content.length > 0) {
         closeReasoning();
+        closeToolCalls();
         if (!messageItem) {
           messageItem = {
             id: randomId('msg', 8),
@@ -513,30 +672,41 @@ function createResponsesEmitter(writeEvent, model) {
               outputIndex: nextOutputIndex++,
               itemId: randomId('fc', 8),
               callId: tcDelta.id || randomId('call', 6),
+              hasId: Boolean(tcDelta.id),
               name: tcDelta.function?.name || '',
               arguments: '',
               pendingArgs: [],
               added: false,
+              isCustom: false,
+              resolvedName: null,
+              resolvedNamespace: null,
             };
             toolCalls.set(idx, tc);
-          } else {
-            if (tcDelta.id && !tc.added) tc.callId = tcDelta.id;
-            if (tcDelta.function?.name) tc.name += tcDelta.function.name;
+          } else if (!tc.added) {
+            if (tcDelta.id) {
+              tc.callId = tcDelta.id;
+              tc.hasId = true;
+            }
+            if (tcDelta.function?.name && tcDelta.function.name !== tc.name) {
+              tc.name += tcDelta.function.name;
+            }
           }
 
-          flushToolCallStart(tc);
+          flushToolCallStart(tc, false);
 
           if (typeof tcDelta.function?.arguments === 'string' && tcDelta.function.arguments.length > 0) {
             tc.arguments += tcDelta.function.arguments;
-            if (tc.added) {
-              writeEvent({
-                type: 'response.function_call_arguments.delta',
-                item_id: tc.itemId,
-                output_index: tc.outputIndex,
-                delta: tcDelta.function.arguments,
-              });
-            } else {
-              tc.pendingArgs.push(tcDelta.function.arguments);
+            if (!tc.isCustom) {
+              if (tc.added) {
+                writeEvent({
+                  type: 'response.function_call_arguments.delta',
+                  item_id: tc.itemId,
+                  output_index: tc.outputIndex,
+                  delta: tcDelta.function.arguments,
+                });
+              } else {
+                tc.pendingArgs.push(tcDelta.function.arguments);
+              }
             }
           }
         }
@@ -546,7 +716,8 @@ function createResponsesEmitter(writeEvent, model) {
     handleNonStreamingResponse(jsonBody) {
       ensureStarted();
       if (jsonBody.usage) lastUsage = jsonBody.usage;
-      const msg = jsonBody.choices?.[0]?.message || {};
+      const choice = jsonBody.choices?.[0] || {};
+      const msg = choice.message || {};
       const reasoningText = msg.reasoning_content ?? msg.reasoning;
       if (typeof reasoningText === 'string' && reasoningText.length > 0) {
         this.handleChunk({ choices: [{ delta: { reasoning_content: reasoningText } }] });
@@ -563,7 +734,11 @@ function createResponsesEmitter(writeEvent, model) {
         }));
         this.handleChunk({ choices: [{ delta: { tool_calls: deltaCalls } }] });
       }
-      this.complete();
+      if (choice.finish_reason === 'length') {
+        this.incomplete('max_output_tokens');
+      } else {
+        this.complete();
+      }
     },
 
     complete() {
@@ -580,6 +755,28 @@ function createResponsesEmitter(writeEvent, model) {
           object: 'response',
           created_at: createdAt,
           status: 'completed',
+          model,
+          output: outputItems,
+          usage: convertUsage(lastUsage),
+        },
+      });
+    },
+
+    incomplete(reason = 'max_output_tokens') {
+      if (finished) return;
+      finished = true;
+      ensureStarted();
+      closeReasoning();
+      closeMessage();
+      closeToolCalls();
+      writeEvent({
+        type: 'response.incomplete',
+        response: {
+          id: responseId,
+          object: 'response',
+          created_at: createdAt,
+          status: 'incomplete',
+          incomplete_details: { reason },
           model,
           output: outputItems,
           usage: convertUsage(lastUsage),
@@ -713,7 +910,15 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
     let routeCfg = null;
     const routeMatch = /^\/route\/([^/]+)\/(?:v1\/)?responses$/.exec(pathname);
     if (routeMatch) {
-      routeCfg = routes.get(decodeURIComponent(routeMatch[1])) || defaultConfig;
+      let decodedRouteId;
+      try {
+        decodedRouteId = decodeURIComponent(routeMatch[1]);
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Malformed route identifier', type: 'invalid_request_error' } }));
+        return;
+      }
+      routeCfg = routes.get(decodedRouteId) || defaultConfig;
     } else if (pathname === '/v1/responses' || pathname === '/responses') {
       const tid = req.headers['thread-id'];
       routeCfg = (typeof tid === 'string' && threadRoutes.get(tid)) || defaultConfig;
@@ -734,9 +939,34 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
       return;
     }
 
+    if (
+      routeCfg.wire_mode !== 'responses' &&
+      reqBody &&
+      typeof reqBody.previous_response_id === 'string' &&
+      reqBody.previous_response_id.trim()
+    ) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: {
+            message: 'previous_response_id is not supported in chat_bridge mode',
+            type: 'invalid_request_error',
+          },
+        }),
+      );
+      return;
+    }
+
     const ac = new AbortController();
-    req.on('close', () => {
-      if (!res.writableEnded) ac.abort();
+    let activeReader = null;
+    let activeEmitter = null;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        ac.abort();
+        if (activeReader) {
+          activeReader.cancel().catch(() => {});
+        }
+      }
     });
 
     try {
@@ -765,16 +995,25 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
           return;
         }
         const reader = upstreamRes.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          res.write(value);
+        activeReader = reader;
+        try {
+          while (!ac.signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!res.writableEnded) res.write(value);
+          }
+        } finally {
+          activeReader = null;
+          if (ac.signal.aborted) {
+            await reader.cancel().catch(() => {});
+          }
         }
-        res.end();
+        if (!res.writableEnded) res.end();
         return;
       }
 
       // chat_bridge mode: /v1/responses -> <base_url>/chat/completions
+      const toolMeta = translateToolList(reqBody.tools);
       const chatBody = responsesToChatCompletionsBody(reqBody, routeCfg.model);
       const upstreamUrl = `${routeCfg.base_url}/chat/completions`;
       headers.accept = 'text/event-stream';
@@ -810,11 +1049,28 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
         res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
       };
 
-      const emitter = createResponsesEmitter(writeEvent, chatBody.model || routeCfg.model || 'unknown');
+      const emitter = createResponsesEmitter(writeEvent, chatBody.model || routeCfg.model || 'unknown', {
+        customToolNames: toolMeta.customToolNames,
+        namespaceToolMap: toolMeta.namespaceToolMap,
+      });
+      activeEmitter = emitter;
       const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
 
       if (contentType.includes('application/json')) {
-        const json = await upstreamRes.json();
+        const rawText = await upstreamRes.text();
+        if (!rawText.trim()) {
+          emitter.fail('Upstream returned empty JSON body', 'empty_response');
+          res.end();
+          return;
+        }
+        let json;
+        try {
+          json = JSON.parse(rawText);
+        } catch (parseErr) {
+          emitter.fail(`Upstream returned invalid JSON: ${parseErr.message}`, 'invalid_json');
+          res.end();
+          return;
+        }
         if (json?.error) {
           emitter.fail(json.error.message || JSON.stringify(json.error));
         } else {
@@ -824,11 +1080,19 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
         return;
       }
 
+      if (!upstreamRes.body) {
+        emitter.fail('Upstream returned empty response stream', 'empty_response');
+        res.end();
+        return;
+      }
+
       emitter.start();
       const decoder = new StringDecoder('utf8');
       let buffer = '';
       let sawError = false;
+      let sawDone = false;
       const reader = upstreamRes.body.getReader();
+      activeReader = reader;
 
       const processLineBlock = (block) => {
         const lines = block.split(/\r?\n/);
@@ -841,7 +1105,10 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
         if (dataLines.length === 0) return false;
         const payload = dataLines.join('\n').trim();
         if (!payload) return false;
-        if (payload === '[DONE]') return true;
+        if (payload === '[DONE]') {
+          sawDone = true;
+          return true;
+        }
 
         let parsed;
         try {
@@ -859,22 +1126,34 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
       };
 
       let doneSignal = false;
-      while (!doneSignal) {
-        const { done, value } = await reader.read();
-        if (done) {
-          buffer += decoder.end();
-          break;
-        }
-        buffer += decoder.write(value);
-        let sepMatch;
-        while ((sepMatch = /\r?\n\r?\n/.exec(buffer)) !== null) {
-          const block = buffer.slice(0, sepMatch.index);
-          buffer = buffer.slice(sepMatch.index + sepMatch[0].length);
-          if (processLineBlock(block)) {
-            doneSignal = true;
+      try {
+        while (!doneSignal && !ac.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) {
+            buffer += decoder.end();
             break;
           }
+          buffer += decoder.write(value);
+          let sepMatch;
+          while ((sepMatch = /\r?\n\r?\n/.exec(buffer)) !== null) {
+            const block = buffer.slice(0, sepMatch.index);
+            buffer = buffer.slice(sepMatch.index + sepMatch[0].length);
+            if (processLineBlock(block)) {
+              doneSignal = true;
+              break;
+            }
+          }
         }
+      } finally {
+        activeReader = null;
+        if (ac.signal.aborted || doneSignal) {
+          await reader.cancel().catch(() => {});
+        }
+      }
+
+      if (ac.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
       }
 
       if (!doneSignal && buffer.trim()) {
@@ -882,9 +1161,16 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
       }
 
       if (!sawError) {
-        emitter.complete();
+        const finishReason = emitter.getLastFinishReason();
+        if (!sawDone && !finishReason) {
+          emitter.fail('Upstream SSE stream closed prematurely without [DONE] or finish_reason', 'stream_truncated');
+        } else if (finishReason === 'length') {
+          emitter.incomplete('max_output_tokens');
+        } else {
+          emitter.complete();
+        }
       }
-      res.end();
+      if (!res.writableEnded) res.end();
     } catch (err) {
       if (err?.name === 'AbortError' || ac.signal.aborted) {
         if (!res.writableEnded) res.end();
@@ -895,9 +1181,23 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
         res.writeHead(502, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { message: err?.message || 'Upstream bridge error', type: 'bridge_error' } }));
       } else if (!res.writableEnded) {
-        res.write(
-          `event: response.failed\ndata: ${JSON.stringify({ type: 'response.failed', response: { status: 'failed', error: { message: err?.message || 'Stream error' } } })}\n\n`,
-        );
+        if (activeEmitter) {
+          activeEmitter.fail(err?.message || 'Stream error', 'stream_error');
+        } else {
+          const failPayload = {
+            type: 'response.failed',
+            response: {
+              id: randomId('resp', 10),
+              object: 'response',
+              created_at: Math.floor(Date.now() / 1000),
+              model: routeCfg?.model || 'unknown',
+              status: 'failed',
+              output: [],
+              error: { message: err?.message || 'Stream error', code: 'stream_error' },
+            },
+          };
+          res.write(`event: response.failed\ndata: ${JSON.stringify(failPayload)}\n\n`);
+        }
         res.end();
       }
     }
@@ -921,6 +1221,9 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
     },
     bindThread(threadId, routeCfg) {
       if (threadId) threadRoutes.set(threadId, routeCfg);
+    },
+    unbindThread(threadId) {
+      if (threadId) threadRoutes.delete(threadId);
     },
     unregisterRoute(routeId) {
       routes.delete(routeId);

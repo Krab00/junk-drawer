@@ -192,7 +192,11 @@ function firstNonEmpty(...values) {
  * Normalize and validate an HTTP/HTTPS base URL.
  */
 export function normalizeBaseUrl(rawUrl) {
-  const trimmed = String(rawUrl ?? '').trim().replace(/\/+$/, '');
+  const raw = String(rawUrl ?? '');
+  if (hasControlNewlineOrNull(raw)) {
+    throw new Error('Invalid base_url: must not contain control characters');
+  }
+  const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) {
     throw new Error('base_url must not be empty');
   }
@@ -209,17 +213,27 @@ export function normalizeBaseUrl(rawUrl) {
 }
 
 /**
- * Parse and clamp max_concurrent into [1, 64].
+ * Parse and validate max_concurrent in [1, 64] (rejects empty string, NaN, non-integers, and out-of-range values).
  */
 export function parseMaxConcurrent(raw, fallback = DEFAULT_MAX_CONCURRENT) {
-  if (raw === undefined || raw === null || raw === '') {
+  if (raw === undefined || raw === null) {
     return fallback;
   }
-  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
-  if (!Number.isFinite(num) || !Number.isInteger(num)) {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^-?\d+$/.test(trimmed)) {
+      throw new Error(`Invalid max_concurrent "${raw}": expected an integer between ${MIN_MAX_CONCURRENT} and ${MAX_MAX_CONCURRENT}`);
+    }
+    const num = Number(trimmed);
+    if (!Number.isSafeInteger(num) || num < MIN_MAX_CONCURRENT || num > MAX_MAX_CONCURRENT) {
+      throw new Error(`Invalid max_concurrent "${raw}": expected an integer between ${MIN_MAX_CONCURRENT} and ${MAX_MAX_CONCURRENT}`);
+    }
+    return num;
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < MIN_MAX_CONCURRENT || raw > MAX_MAX_CONCURRENT) {
     throw new Error(`Invalid max_concurrent "${raw}": expected an integer between ${MIN_MAX_CONCURRENT} and ${MAX_MAX_CONCURRENT}`);
   }
-  return Math.max(MIN_MAX_CONCURRENT, Math.min(MAX_MAX_CONCURRENT, num));
+  return raw;
 }
 
 /**
@@ -302,8 +316,26 @@ export function resolvePaths(options = {}, env = process.env) {
   };
 }
 
+function assertSafeDirPath(dirPath) {
+  let st;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing to use symlink as relay directory: ${dirPath}`);
+  }
+  if (!st.isDirectory()) {
+    throw new Error(`Expected directory at ${dirPath}`);
+  }
+  return st;
+}
+
 /**
  * Create relay home/config/state directories with strict 0700 permissions.
+ * Rejects symlinks (via lstatSync) before calling chmodSync.
  * Parent `junkDrawerHome` (~/.junk-drawer) is created with 0700 when needed.
  */
 export function ensureRelayDirs(
@@ -316,27 +348,40 @@ export function ensureRelayDirs(
   if (includeState) targets.push(paths.stateDir);
 
   const touchesJunkDrawer = targets.some((t) => isSubpathOrSame(t, paths.junkDrawerHome));
-  if (touchesJunkDrawer && !fs.existsSync(paths.junkDrawerHome)) {
-    fs.mkdirSync(paths.junkDrawerHome, { recursive: true, mode: 0o700 });
-    fs.chmodSync(paths.junkDrawerHome, 0o700);
+  if (touchesJunkDrawer) {
+    const existingJd = assertSafeDirPath(paths.junkDrawerHome);
+    if (!existingJd) {
+      fs.mkdirSync(paths.junkDrawerHome, { recursive: true, mode: 0o700 });
+      assertSafeDirPath(paths.junkDrawerHome);
+      fs.chmodSync(paths.junkDrawerHome, 0o700);
+    }
   }
 
   const touchesRelayHome = includeRelayHome || targets.some((t) => isSubpathOrSame(t, paths.relayHome));
   if (touchesRelayHome) {
-    fs.mkdirSync(paths.relayHome, { recursive: true, mode: 0o700 });
+    const existingRelay = assertSafeDirPath(paths.relayHome);
+    if (!existingRelay) {
+      fs.mkdirSync(paths.relayHome, { recursive: true, mode: 0o700 });
+    }
+    assertSafeDirPath(paths.relayHome);
     fs.chmodSync(paths.relayHome, 0o700);
   }
 
   if (includeConfigDir && paths.configDir !== paths.relayHome) {
-    const existed = fs.existsSync(paths.configDir);
-    if (!existed) {
+    const existingCfgDir = assertSafeDirPath(paths.configDir);
+    if (!existingCfgDir) {
       fs.mkdirSync(paths.configDir, { recursive: true, mode: 0o700 });
+      assertSafeDirPath(paths.configDir);
       fs.chmodSync(paths.configDir, 0o700);
     }
   }
 
   if (includeState) {
-    fs.mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
+    const existingState = assertSafeDirPath(paths.stateDir);
+    if (!existingState) {
+      fs.mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
+    }
+    assertSafeDirPath(paths.stateDir);
     fs.chmodSync(paths.stateDir, 0o700);
   }
 }
@@ -430,9 +475,9 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
 
   let api_key = '';
   let api_key_error = null;
-  if (options.api_key !== undefined && options.api_key !== null) {
-    api_key = String(options.api_key).trim();
-    sources.api_key = api_key ? 'flag' : 'none';
+  if (firstNonEmpty(options.api_key)) {
+    api_key = firstNonEmpty(options.api_key);
+    sources.api_key = 'flag';
   } else if (firstNonEmpty(env.ASV_API_KEY)) {
     api_key = firstNonEmpty(env.ASV_API_KEY);
     sources.api_key = 'env:ASV_API_KEY';
@@ -476,13 +521,13 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
   }
 
   let rawMaxConcurrent;
-  if (options.max_concurrent !== undefined && options.max_concurrent !== null && options.max_concurrent !== '') {
+  if (options.max_concurrent !== undefined && options.max_concurrent !== null) {
     rawMaxConcurrent = options.max_concurrent;
     sources.max_concurrent = 'flag';
-  } else if (firstNonEmpty(env.RELAY_MAX_CONCURRENT)) {
-    rawMaxConcurrent = firstNonEmpty(env.RELAY_MAX_CONCURRENT);
+  } else if (env.RELAY_MAX_CONCURRENT !== undefined && env.RELAY_MAX_CONCURRENT !== '') {
+    rawMaxConcurrent = env.RELAY_MAX_CONCURRENT;
     sources.max_concurrent = 'env:RELAY_MAX_CONCURRENT';
-  } else if (fileCfg.max_concurrent !== undefined && fileCfg.max_concurrent !== null && fileCfg.max_concurrent !== '') {
+  } else if (fileCfg.max_concurrent !== undefined && fileCfg.max_concurrent !== null) {
     rawMaxConcurrent = fileCfg.max_concurrent;
     sources.max_concurrent = 'config_file';
   } else {
@@ -613,7 +658,7 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
  *
  * Precedence:
  * - base_url: options.base_url -> RELAY_BASE_URL -> ASV_BASE_URL -> config.base_url -> DEFAULT_BASE_URL
- * - api_key:  options.api_key (when defined) -> ASV_API_KEY -> RELAY_API_KEY -> config.api_key -> config.api_key_file -> ""
+ * - api_key:  options.api_key (when non-empty) -> ASV_API_KEY -> RELAY_API_KEY -> config.api_key -> config.api_key_file -> ""
  * - model:    options.model -> RELAY_MODEL -> ASV_MODEL -> config.model -> ""
  * - max_concurrent: options.max_concurrent -> RELAY_MAX_CONCURRENT -> config.max_concurrent -> 8
  * - wire_mode: options.wire_mode -> RELAY_WIRE_MODE -> config.wire_mode -> "chat_bridge"

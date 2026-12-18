@@ -683,11 +683,21 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
 
     // (c) Post-done send continues the existing thread (and subscribe captures live JSONL events)
     const subChunks = [];
-    const subProc = spawn(RELAYCTL_BIN, ['subscribe', bossJob.job_id, '--until-terminal'], {
+    let sawFollowupDoneEvent;
+    const followupDoneEventPromise = new Promise((resolve) => {
+      sawFollowupDoneEvent = resolve;
+    });
+    const subProc = spawn(RELAYCTL_BIN, ['subscribe', bossJob.job_id], {
       env: ctx.env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    subProc.stdout.on('data', (d) => subChunks.push(d.toString('utf8')));
+    subProc.stdout.on('data', (d) => {
+      const text = d.toString('utf8');
+      subChunks.push(text);
+      if (text.includes('"type":"job.done"')) {
+        sawFollowupDoneEvent();
+      }
+    });
     await new Promise((r) => setTimeout(r, 40));
 
     const followupAck = await runRelayctl(['send', bossJob.job_id, 'FOLLOWUP_TURN_2'], ctx.env);
@@ -704,11 +714,13 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
       'Follow-up turn did not preserve prior thread history',
     );
 
+    await Promise.race([followupDoneEventPromise, new Promise((r) => setTimeout(r, 1000))]);
+    subProc.kill();
     await new Promise((resolve) => {
       const t = setTimeout(() => {
-        subProc.kill();
+        subProc.kill('SIGKILL');
         resolve();
-      }, 2000);
+      }, 1000);
       subProc.once('exit', () => {
         clearTimeout(t);
         resolve();

@@ -118,8 +118,9 @@ test('AC2: WorkerStart is non-blocking, runs concurrently, shares one subscriber
   expect(run1.argv[run1.argv.indexOf('--caller') + 1]).toBe(`cc:${SESSION_ID}`)
   expect(run1.argv[run1.argv.indexOf('--base-url') + 1]).toBe(BASE)
   expect(run1.argv[run1.argv.indexOf('--model') + 1]).toBe(MODEL)
-  expect(run1.argv[run1.argv.indexOf('--wire-mode') + 1]).toBe('chat_bridge')
-  expect(run1.argv[run1.argv.indexOf('--max-concurrent') + 1]).toBe('8')
+  // Uncustomized manifest defaults (chat_bridge, 8) are omitted so ~/.junk-drawer/relay/config.json is never clobbered.
+  expect(run1.argv).not.toContain('--wire-mode')
+  expect(run1.argv).not.toContain('--max-concurrent')
   expect(run1.argv).toContain('--read-only')
   expect(run1.argv[run1.argv.indexOf('--instructions') + 1]).toBe('Focus on sessions')
   expect(run1.argv.join(' ')).not.toContain(KEY)
@@ -454,7 +455,7 @@ test('AC2: WorkerSend follow-up turn resets wake state; WorkerStatus, WorkerCanc
   await endSession($)
 })
 
-test('AC2: session.end closes subscriber cleanly, drops late events, and allows fresh subscriber after /clear', OPTS, async ($, on) => {
+test('AC2: session.end keeps subscriber and active jobs alive on /clear and /resume, and tears down cleanly on real exit', OPTS, async ($, on) => {
   const w = world(on)
   let seq = 0
   w.exec = (argv) => {
@@ -470,25 +471,45 @@ test('AC2: session.end closes subscriber cleanly, drops late events, and allows 
   expect(w.opens).toHaveLength(1)
   expect(w.opens[0]!.closed).toBe(false)
 
+  // /clear (e.g. /junkd:ahandoff context rotation) must NOT kill subscriber or drop active tracked jobs.
   await endSession($, 'clear')
+  expect(w.closedTokens).toHaveLength(0)
+  expect(w.opens[0]!.closed).toBe(false)
+  expect(w.statuses.at(-1)).toContain('1 active')
+
+  // /resume must also preserve subscriber and active tracked jobs.
+  await $.session.end({ sessionId: SESSION_ID, reason: 'resume' } as never)
+  expect(w.closedTokens).toHaveLength(0)
+  expect(w.opens[0]!.closed).toBe(false)
+  expect(w.statuses.at(-1)).toContain('1 active')
+
+  // Completion after /clear + /resume still wakes the rotated session on the same subscriber.
+  w.pushEvent({ type: 'job.done', job_id: 'job_clr_1', output_text: 'survived clear and resume' }, 0)
+  await flushAsync()
+  expect(w.promptSubmits).toHaveLength(1)
+  expect(w.promptSubmits[0]!.text).toContain('survived clear and resume')
+
+  // Real session exit (prompt_input_exit / other) tears down subscriber, clears tracking, and drops late events.
+  await callTool($, 'WorkerStart', { prompt: 'Before real exit' })
+  expect(w.opens).toHaveLength(1)
+  await $.session.end({ sessionId: SESSION_ID, reason: 'other' } as never)
   expect(w.closedTokens).toHaveLength(1)
   expect(w.opens[0]!.closed).toBe(true)
   expect(w.statuses.at(-1)).toBeUndefined()
 
-  // Late event for cleared session does not trigger wakeup.
-  w.pushEvent({ type: 'job.done', job_id: 'job_clr_1', output_text: 'too late' }, 0)
+  w.pushEvent({ type: 'job.done', job_id: 'job_clr_2', output_text: 'too late after exit' }, 0)
   await flushAsync()
-  expect(w.promptSubmits).toHaveLength(0)
+  expect(w.promptSubmits).toHaveLength(1)
 
-  // New job after /clear opens a fresh subscriber cleanly.
-  await callTool($, 'WorkerStart', { prompt: 'After clear' })
+  // Starting a job after a real exit opens a fresh subscriber cleanly.
+  await callTool($, 'WorkerStart', { prompt: 'Fresh after exit' })
   expect(w.opens).toHaveLength(2)
   expect(w.opens[1]!.closed).toBe(false)
 
-  w.pushEvent({ type: 'job.done', job_id: 'job_clr_2', output_text: 'fresh session done' }, 1)
+  w.pushEvent({ type: 'job.done', job_id: 'job_clr_3', output_text: 'fresh session done' }, 1)
   await flushAsync()
-  expect(w.promptSubmits).toHaveLength(1)
-  expect(w.promptSubmits[0]!.text).toContain('fresh session done')
+  expect(w.promptSubmits).toHaveLength(2)
+  expect(w.promptSubmits[1]!.text).toContain('fresh session done')
 
   await endSession($)
 })
@@ -567,6 +588,338 @@ test('AC2: invalid initial plugin options fail closed on WorkerStart and WorkerD
   const okStart = await callTool($, 'WorkerStart', { prompt: 'Local HTTP bridge' })
   expect(parseResult(okStart).job_id).toBe('job_http')
   expect(w.runs[0]!.argv[w.runs[0]!.argv.indexOf('--base-url') + 1]).toBe('http://127.0.0.1:4000/v1')
+
+  await endSession($)
+})
+
+test('RLY-06 BLOCKER 4: WorkerStart, WorkerSend, WorkerStatus, and WorkerCancel redact knownSecrets from userConfig, config.set, env, and config.json', OPTS, async ($, on) => {
+  const ENV_ASV_SECRET = 'env-asv-secret-999'
+  const ENV_RELAY_SECRET = 'env-relay-secret-888'
+  const CFG_FILE_SECRET = 'cfg-file-secret-777'
+  const SET_SECRET = 'config-set-secret-666'
+  const cfgPath = '/tmp/relay-test-home/.junk-drawer/relay/config.json'
+
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath],
+    env: {
+      HOME: '/tmp/relay-test-home',
+      ASV_API_KEY: ENV_ASV_SECRET,
+      RELAY_API_KEY: ENV_RELAY_SECRET,
+    },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) return { value: JSON.stringify({ api_key: CFG_FILE_SECRET }) }
+    return { deny: 'ENOENT' } as never
+  })
+
+  w.exec = (argv) => {
+    const cmd = argv[1]
+    const leaked = `keys: ${KEY} ${ENV_ASV_SECRET} ${ENV_RELAY_SECRET} ${CFG_FILE_SECRET} ${SET_SECRET}`
+    if (cmd === 'start') {
+      return { exitCode: 0, stdout: JSON.stringify({ job_id: 'job_sec_1', thread_id: 'thr_sec', status: 'running', note: leaked }), stderr: '' }
+    }
+    if (cmd === 'send') {
+      return { exitCode: 0, stdout: JSON.stringify({ job_id: 'job_sec_1', status: 'running', action: 'turn_steer', echo: leaked }), stderr: '' }
+    }
+    if (cmd === 'status') {
+      return { exitCode: 0, stdout: JSON.stringify({ job_id: 'job_sec_1', status: 'done', output_text: leaked }), stderr: '' }
+    }
+    if (cmd === 'cancel') {
+      return { exitCode: 0, stdout: JSON.stringify({ job_id: 'job_sec_1', status: 'cancelled', detail: leaked }), stderr: '' }
+    }
+    return { exitCode: 0, stdout: '{}', stderr: '' }
+  }
+
+  await startSession($)
+  await $.config.set({ key: 'relay.api_key', value: SET_SECRET })
+
+  const allSecrets = [KEY, ENV_ASV_SECRET, ENV_RELAY_SECRET, CFG_FILE_SECRET, SET_SECRET]
+  const results = [
+    await callTool($, 'WorkerStart', { prompt: 'Check secrets' }),
+    await callTool($, 'WorkerSend', { job_id: 'job_sec_1', message: 'Steer check' }),
+    await callTool($, 'WorkerStatus', { job_id: 'job_sec_1' }),
+    await callTool($, 'WorkerCancel', { job_id: 'job_sec_1' }),
+  ]
+
+  for (const res of results) {
+    expect(res.deny).toBeUndefined()
+    expect(res.result).toContain('[redacted]')
+    for (const secret of allSecrets) {
+      expect(res.result).not.toContain(secret)
+    }
+  }
+
+  await endSession($)
+})
+
+test('RLY-06 BLOCKER 5: uncustomized manifest defaults omit --base-url/--wire-mode/--max-concurrent even without env vars (preserving config.json), while customized values emit flags', {
+  options: {
+    base_url: 'https://llm.elibra.ai/v1',
+    max_concurrent: 8,
+    wire_mode: 'chat_bridge',
+  },
+}, async ($, on) => {
+  const w = world(on) // No env vars set!
+  w.exec = (argv) => {
+    if (argv[1] === 'doctor') return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: '' }
+    return { exitCode: 0, stdout: JSON.stringify({ job_id: 'job_def', thread_id: 'thr_def', status: 'running' }), stderr: '' }
+  }
+
+  await startSession($)
+  await callTool($, 'WorkerStart', { prompt: 'Respect config.json' })
+  await callTool($, 'WorkerDoctor', {})
+
+  for (const run of w.runs) {
+    expect(run.argv).not.toContain('--base-url')
+    expect(run.argv).not.toContain('--wire-mode')
+    expect(run.argv).not.toContain('--max-concurrent')
+  }
+
+  // Once explicitly customized via config.set (even to a manifest-default value), flags ARE emitted.
+  await $.config.set({ key: 'relay.base_url', value: 'https://llm.elibra.ai/v1' })
+  await $.config.set({ key: 'relay.wire_mode', value: 'chat_bridge' })
+  await $.config.set({ key: 'relay.max_concurrent', value: 8 })
+  await callTool($, 'WorkerStart', { prompt: 'Explicitly customized' })
+
+  const customRun = w.runs.at(-1)!
+  expect(customRun.argv[customRun.argv.indexOf('--base-url') + 1]).toBe('https://llm.elibra.ai/v1')
+  expect(customRun.argv[customRun.argv.indexOf('--wire-mode') + 1]).toBe('chat_bridge')
+  expect(customRun.argv[customRun.argv.indexOf('--max-concurrent') + 1]).toBe('8')
+
+  await endSession($)
+})
+
+test('RLY-06 MAJOR 4: fast events arriving before WorkerStart returns are buffered/replayed, and subscriber drop during start reconciles via status --job', OPTS, async ($, on) => {
+  const w = world(on)
+  let releaseStart1!: () => void
+  const start1Gate = new Promise<void>(resolve => { releaseStart1 = resolve })
+  let releaseStart2!: () => void
+  const start2Gate = new Promise<void>(resolve => { releaseStart2 = resolve })
+
+  w.exec = async (argv) => {
+    if (argv[1] === 'start') {
+      const prompt = argv[argv.indexOf('--prompt') + 1]
+      if (prompt === 'Fast event job') {
+        await start1Gate
+        return { exitCode: 0, stdout: JSON.stringify({ job_id: 'job_fast_1', thread_id: 'thr_f1', status: 'running' }), stderr: '' }
+      }
+      await start2Gate
+      return { exitCode: 0, stdout: JSON.stringify({ job_id: 'job_drop_2', thread_id: 'thr_d2', status: 'running' }), stderr: '' }
+    }
+    if (argv[1] === 'status' && argv.includes('--job') && argv.includes('job_drop_2')) {
+      return { exitCode: 0, stdout: JSON.stringify({ job_id: 'job_drop_2', thread_id: 'thr_d2', status: 'done', output_text: 'Recovered after mid-start drop' }), stderr: '' }
+    }
+    return { exitCode: 0, stdout: '{}', stderr: '' }
+  }
+
+  await startSession($)
+
+  // Case A: job.done arrives on live subscriber BEFORE relayctl start returns.
+  const start1Promise = callTool($, 'WorkerStart', { prompt: 'Fast event job' })
+  await flushAsync()
+  w.pushEvent({ type: 'job.done', job_id: 'job_fast_1', thread_id: 'thr_f1', turn_id: 't1', output_text: 'Fast result!' }, 0)
+  await flushAsync()
+  releaseStart1()
+  const r1 = await start1Promise
+  await flushAsync()
+  expect(parseResult(r1).job_id).toBe('job_fast_1')
+  expect(w.promptSubmits).toHaveLength(1)
+  expect(w.promptSubmits[0]!.text).toContain('Fast result!')
+
+  // Case B: subscriber exits while relayctl start is in flight -> post-start ensureSubscriber + status --job recovers!
+  const start2Promise = callTool($, 'WorkerStart', { prompt: 'Mid-start drop job' })
+  await flushAsync()
+  w.endStream(1, null, 0)
+  await flushAsync()
+  releaseStart2()
+  const r2 = await start2Promise
+  await flushAsync()
+  expect(parseResult(r2).job_id).toBe('job_drop_2')
+  expect(w.opens.length).toBeGreaterThanOrEqual(2)
+  expect(w.runs.some(r => r.argv[1] === 'status' && r.argv.includes('--job') && r.argv.includes('job_drop_2'))).toBe(true)
+  expect(w.promptSubmits).toHaveLength(2)
+  expect(w.promptSubmits[1]!.text).toContain('Recovered after mid-start drop')
+
+  await endSession($)
+})
+
+test('RLY-06 MAJOR 5: vanished jobs on relayd restart transition to failed with wakeup, and stderr-only exits do not loop infinitely', OPTS, async ($, on) => {
+  const w = world(on)
+  w.exec = (argv) => {
+    if (argv[1] === 'start') {
+      return { exitCode: 0, stdout: JSON.stringify({ job_id: 'job_vanish_1', thread_id: 'thr_v1', status: 'running' }), stderr: '' }
+    }
+    if (argv[1] === 'status') {
+      // Simulate relayd restarted: status succeeds with empty jobs list.
+      return { exitCode: 0, stdout: JSON.stringify({ jobs: [] }), stderr: '' }
+    }
+    return { exitCode: 0, stdout: '{}', stderr: '' }
+  }
+
+  await startSession($)
+  await callTool($, 'WorkerStart', { prompt: 'Job lost on daemon restart' })
+  expect(w.statuses.at(-1)).toContain('1 active')
+
+  w.endStream(1, null, 0)
+  await flushAsync()
+
+  expect(w.statuses.at(-1)).toBeUndefined()
+  expect(w.promptSubmits).toHaveLength(1)
+  expect(w.promptSubmits[0]!.text).toContain('status: failed')
+  expect(w.promptSubmits[0]!.text).toContain('relayd restarted or job lost')
+
+  await endSession($)
+})
+
+test('RLY-06 MAJOR 5: repeated stderr exits exhaust reconnect budget and emit visible failure notice instead of infinite loop', OPTS, async ($, on) => {
+  const w = world(on)
+  on('clock.sleep', () => ({ value: undefined }))
+  w.exec = (argv) => {
+    if (argv[1] === 'start') {
+      return { exitCode: 0, stdout: JSON.stringify({ job_id: 'job_stderr_1', thread_id: 'thr_se1', status: 'running' }), stderr: '' }
+    }
+    if (argv[1] === 'status') {
+      // Job still reported running so reconnect attempts proceed.
+      return { exitCode: 0, stdout: JSON.stringify({ jobs: [{ job_id: 'job_stderr_1', status: 'running' }] }), stderr: '' }
+    }
+    return { exitCode: 0, stdout: '{}', stderr: '' }
+  }
+
+  await startSession($)
+  await callTool($, 'WorkerStart', { prompt: 'Stderr loop check' })
+
+  // Push stderr + exit on initial stream and on each of the 3 reconnects (4 total streams).
+  for (let idx = 0; idx < 4; idx += 1) {
+    await flushAsync()
+    w.pushPieceStderr(`subscribe error #${idx}\n`, idx)
+    w.endStream(1, null, idx)
+  }
+  await flushAsync(20)
+
+  // Initial open + 3 reconnect opens = 4 total (bounded, never infinite).
+  expect(w.opens).toHaveLength(4)
+  expect(w.promptSubmits.some(p => p.text.includes('Event subscriber disconnected') && p.text.includes('job_stderr_1'))).toBe(true)
+
+  await endSession($)
+})
+
+test('RLY-06 MAJOR 6: deliverWakeup catches fallback submit errors, deduplicates ask_boss via pending_call_id, and retries after drop', OPTS, async ($, on) => {
+  const w = world(on)
+  let seq = 0
+  w.exec = (argv) => {
+    if (argv[1] === 'start') {
+      seq += 1
+      return { exitCode: 0, stdout: JSON.stringify({ job_id: `job_wk_${seq}`, thread_id: `thr_w${seq}`, status: 'running' }), stderr: '' }
+    }
+    if (argv[1] === 'status') {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          jobs: [
+            {
+              job_id: 'job_wk_2',
+              thread_id: 'thr_w2',
+              turn_id: 'turn_a',
+              status: 'waiting_for_boss',
+              pending_call_id: 'call_dedup_42',
+              pending_question: 'Proceed?',
+            },
+            {
+              job_id: 'job_wk_3',
+              thread_id: 'thr_w3',
+              turn_id: 'turn_b',
+              status: 'done',
+              output_text: 'Retryable done output',
+            },
+          ],
+        }),
+        stderr: '',
+      }
+    }
+    return { exitCode: 0, stdout: '{}', stderr: '' }
+  }
+
+  await startSession($)
+
+  // 1) Unreachable subagent whose fallback $.prompt.submit throws must NOT crash readSubscriberLoop.
+  await callTool($, 'WorkerStart', { prompt: 'Subagent fallback throws' }, { agentId: 'dead-agent' })
+  await callTool($, 'WorkerStart', { prompt: 'Ask boss dedup' })
+  await callTool($, 'WorkerStart', { prompt: 'Drop then retry' })
+
+  w.sessionSendResult = () => ({ isDelivered: false, reason: 'gone' })
+  let submitAttempt = 0
+  w.promptSubmitResult = (text) => {
+    submitAttempt += 1
+    if (text.includes('dead-agent')) throw new Error('prompt submit rejected')
+    if (text.includes('Retryable done output') && submitAttempt <= 3) return { drop: 'session_busy' }
+    return { text }
+  }
+
+  // Trigger unreachable subagent fallback throw -> loop must keep running!
+  w.pushEvent({ type: 'job.failed', job_id: 'job_wk_1', thread_id: 'thr_w1', error: 'boom' }, 0)
+  // Trigger ask_boss with call_id 'call_dedup_42' -> delivered once.
+  w.pushEvent({ type: 'job.ask_boss', job_id: 'job_wk_2', thread_id: 'thr_w2', turn_id: 'turn_a', call_id: 'call_dedup_42', question: 'Proceed?' }, 0)
+  // Trigger job_wk_3 done -> dropped first time!
+  w.pushEvent({ type: 'job.done', job_id: 'job_wk_3', thread_id: 'thr_w3', turn_id: 'turn_b', output_text: 'Retryable done output' }, 0)
+  await flushAsync()
+
+  expect(w.promptSubmits.filter(p => p.text.includes('Proceed?'))).toHaveLength(1)
+  expect(w.promptSubmits.filter(p => p.text.includes('Retryable done output'))).toHaveLength(1)
+  expect(w.logs.some(l => l.text.includes('relay wakeup dropped: session_busy'))).toBe(true)
+
+  // Now allow prompt.submit to succeed and simulate subscribe drop -> reconcile runs:
+  // - job_wk_2 ask_boss has SAME pending_call_id 'call_dedup_42' -> MUST NOT duplicate!
+  // - job_wk_3 was dropped earlier (lastWakeKey not committed) -> MUST retry and succeed!
+  w.promptSubmitResult = (text) => ({ text })
+  w.endStream(1, null, 0)
+  await flushAsync()
+
+  expect(w.promptSubmits.filter(p => p.text.includes('Proceed?'))).toHaveLength(1)
+  expect(w.promptSubmits.filter(p => p.text.includes('Retryable done output'))).toHaveLength(2)
+
+  await endSession($)
+})
+
+test('RLY-06 MAJOR 8 & MINOR 10: validates sandbox enum, rejects empty WorkerSend message, control chars, and non-string config.set values', OPTS, async ($, on) => {
+  const w = world(on)
+  w.exec = () => ({ exitCode: 0, stdout: JSON.stringify({ job_id: 'job_val', thread_id: 'thr_v', status: 'running' }), stderr: '' })
+  await startSession($)
+
+  const badSandbox = await callTool($, 'WorkerStart', { prompt: 'Test', sandbox: 'unrestricted' })
+  expect(badSandbox.deny).toContain('sandbox must be one of')
+
+  const badSandboxType = await callTool($, 'WorkerStart', { prompt: 'Test', sandbox: 123 })
+  expect(badSandboxType.deny).toContain('sandbox must be one of')
+
+  const okSandbox = await callTool($, 'WorkerStart', { prompt: 'Valid sandbox', sandbox: 'read-only' })
+  expect(parseResult(okSandbox).job_id).toBe('job_val')
+  expect(w.runs.at(-1)!.argv).toContain('--sandbox')
+  expect(w.runs.at(-1)!.argv[w.runs.at(-1)!.argv.indexOf('--sandbox') + 1]).toBe('read-only')
+
+  const emptySend = await callTool($, 'WorkerSend', { job_id: 'job_val', message: '' })
+  expect(emptySend.deny).toContain('non-empty message')
+  const wsSend = await callTool($, 'WorkerSend', { job_id: 'job_val', message: '   ' })
+  expect(wsSend.deny).toContain('non-empty message')
+
+  const crlfUrl = await callTool($, 'WorkerStart', { prompt: 'Bad URL', base_url: 'https://example.invalid/v1\r\nX-Inject: 1' })
+  expect(crlfUrl.deny).toContain('control characters')
+  const crlfModel = await callTool($, 'WorkerStart', { prompt: 'Bad model', model: 'gpt-5\nbad' })
+  expect(crlfModel.deny).toContain('control characters')
+
+  // config.set rejects non-string values and control characters.
+  const nonStrUrl = await $.config.set({ key: 'relay.base_url', value: 123 as never })
+  expect('deny' in nonStrUrl && nonStrUrl.deny).toContain('must be a string')
+  const nonStrKey = await $.config.set({ key: 'relay.api_key', value: { bad: true } as never })
+  expect('deny' in nonStrKey && nonStrKey.deny).toContain('must be a string')
+  const nonStrModel = await $.config.set({ key: 'relay.model', value: 42 as never })
+  expect('deny' in nonStrModel && nonStrModel.deny).toContain('must be a string')
+
+  const ctrlUrl = await $.config.set({ key: 'relay.base_url', value: 'https://example.invalid/v1\0' })
+  expect('deny' in ctrlUrl && ctrlUrl.deny).toContain('control characters')
+  const ctrlKey = await $.config.set({ key: 'relay.api_key', value: 'sk-line1\nline2' })
+  expect('deny' in ctrlKey && ctrlKey.deny).toContain('control characters')
+  const ctrlModel = await $.config.set({ key: 'relay.model', value: 'm\r1' })
+  expect('deny' in ctrlModel && ctrlModel.deny).toContain('control characters')
 
   await endSession($)
 })
