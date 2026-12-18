@@ -95,7 +95,7 @@ source it fails with "not configured as a Git marketplace".
 
 Invoke Codex workflows by their qualified skill names, for example `$junkd:orch-init`, `$junkd:orch`, `$junkd:tldr`,
 or `$junkd:handoff` (bare names also work when resolved uniquely). Save an interactive checkpoint with `$junkd:handoff checkpoint`, open a fresh thread, and invoke
-`$junkd:handon <id>` to load it. Resume a selected orch task with `$junkd:orch <id>` when ready. For detached backlog orchestration, use `$junkd:ahandoff start [--base <branch>]`; bare `$junkd:ahandoff` shows status. The host parity baseline is Codex CLI 0.174.0. See the
+`$junkd:handon <id>` to load it. Resume a selected orch task with `$junkd:orch <id>` when ready. For detached backlog orchestration, use `$junkd:ahandoff start [--base <branch>]`; bare `$junkd:ahandoff` shows status. The host parity baseline is Codex CLI 0.174.0, with native delegation guard coverage on 0.179.0 as well. See the
 [junkd host parity matrix](plugins/junkd/README.md#codex-cli-parity) for tests and limits. Desktop integration
 is unverified, and Desktop does not render the native CLI footer.
 

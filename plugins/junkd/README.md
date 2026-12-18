@@ -93,7 +93,9 @@ any FAIL. Run it through the Bash tool of a session, so it sees `CLAUDE_CODE_SES
 
 ### Codex CLI parity
 
-The following matrix records the CLI behavior exercised by the repository suites. Native hook dispatch tests run when the installed CLI reports `codex-cli 0.174.0`; other checks use fixtures. Desktop hook dispatch, settings and factory integration have not been verified. Codex Desktop does not render the native CLI footer.
+The delegation guard runs against native Codex CLI 0.174.0 and 0.179.0. The native handoff hook suite
+uses 0.174.0. Other checks use fixtures. Desktop hook dispatch, settings and factory integration are
+unverified. Codex Desktop does not render the native CLI footer.
 
 | Capability | Codex CLI behavior | Verification |
 |---|---|---|
