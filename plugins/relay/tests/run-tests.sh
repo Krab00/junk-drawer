@@ -26,6 +26,11 @@ node --test "$here/unit.test.mjs" "$here/discovery.test.mjs" "$here/mcp-hub.test
 if [ "$unit_only" -eq 0 ]; then
     if command -v codex >/dev/null 2>&1; then
         node --test "$here/integration.test.mjs"
+        if command -v agy >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+            bash "$here/e2e-three-hosts.sh"
+        else
+            echo "SKIP relay 3-host E2E tests: agy or jq not on PATH"
+        fi
     else
         echo "SKIP relay integration tests: codex not on PATH"
     fi

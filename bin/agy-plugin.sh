@@ -4,6 +4,7 @@
 # Usage:
 #   bin/agy-plugin.sh [install] [--out <dir>] [--plugin <junkd|junk-drawer|relay|all>] [--validate]
 #   bin/agy-plugin.sh --uninstall [--out <dir>] [--plugin <junkd|junk-drawer|relay|all>]
+#   (--dest <dir> is accepted as an alias for --out <dir>.)
 #
 # Default target directory: ${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}
 
@@ -18,6 +19,7 @@ Build and install native Antigravity CLI (agy) plugin packages for junkd, junk-d
 Options:
   --out <dir>                             Write packages into <dir> instead of
                                           ${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}
+                                          (alias: --dest <dir>)
   --plugin <junkd|junk-drawer|relay|all>  Select package(s) to build or remove (default: all)
   --validate                        Run `agy plugin validate --strict` on built package(s)
   --uninstall, --clean              Remove selected package(s) from target directory
@@ -48,13 +50,13 @@ while [ $# -gt 0 ]; do
             MODE="uninstall"
             shift
             ;;
-        --out)
-            [ $# -ge 2 ] || die "--out requires a directory argument"
+        --out|--dest)
+            [ $# -ge 2 ] || die "$1 requires a directory argument"
             OUT_DIR="$2"
             shift 2
             ;;
-        --out=*)
-            OUT_DIR="${1#--out=}"
+        --out=*|--dest=*)
+            OUT_DIR="${1#*=}"
             shift
             ;;
         --plugin)
