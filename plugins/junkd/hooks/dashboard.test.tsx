@@ -7,8 +7,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, Plugin } from 'claude-code/testing'
 import type { AgentInfo, Args, On } from 'claude-code'
 import {
-  HOUR, MAX_AGENT_EVENTS, MAX_EVENTS, buildStatus, columnOf, ctxText, isTaskFile, kindOf, mergePhases, openArgv, orchRoot, parseTask,
-  parseVerification, readStatusJs, relTo, roleOf, shortModel, stateOf, statusJs, stepOf, taskOf, tasksDirOf,
+  HOUR, MAX_AGENT_EVENTS, MAX_EVENTS, buildStatus, columnOf, ctxText, isRelayPuppet, isTaskFile, kindOf, mapRelayJobs, mergePhases, openArgv, orchRoot, parseTask,
+  parseVerification, readStatusJs, relTo, relaySocketPath, roleOf, shortModel, stateOf, statusJs, stepOf, taskOf, tasksDirOf,
   type Phase, type Status,
 } from './dashboard.ts'
 import { DASH_OFF } from './dashboard.tsx'
@@ -214,14 +214,14 @@ test('openArgv: open on macOS, xdg-open elsewhere', () => {
 
 // the module --------------------------------------------------------------------------------------------------------
 
-type Opts = { os?: string; cwd?: string; top?: Record<string, string> }
-type Fail = { mv?: boolean | 'throw'; open?: 'exit' | 'deny'; hash?: boolean; list?: boolean; read?: string; agents?: boolean; usage?: boolean; write?: string | ((path: string) => boolean) }
+type Opts = { os?: string; cwd?: string; top?: Record<string, string>; env?: Record<string, string> }
+type Fail = { mv?: boolean | 'throw'; open?: 'exit' | 'deny'; hash?: boolean; list?: boolean; read?: string; agents?: boolean; usage?: boolean; write?: string | ((path: string) => boolean); relay?: 'exit' | 'badjson' | 'throw' }
 type Rec = ReturnType<typeof world>
 const TASK = (id: string, status: string, more = '') => `---\nid: ${id}\ntitle: task ${id}\nstatus: ${status}\ndeps: []\n---\n${more}`
 
 function world(on: On, o: Opts = {}) {
   mock.store(on)
-  mock.env(on, { CLAUDE_CONFIG_DIR: CFG, HOME })
+  mock.env(on, { CLAUDE_CONFIG_DIR: CFG, HOME, ...(o.env ?? {}) })
   const clock = mock.clock(on, { now: T0 })
   const files: Record<string, string> = {
     [`${PAGE_SRC}/orch-dashboard.html`]: '<html>the page</html>',
@@ -258,6 +258,8 @@ function world(on: On, o: Opts = {}) {
     denyTool: undefined as ((e: unknown) => boolean) | undefined,
     fail: {} as Fail,
     hashes: {} as Record<string, string>, // a toplevel's own folder hash (else HASH)
+    relayJobs: [] as Record<string, unknown>[],
+    worktrees: [] as string[],
   }
   const done = (stdout = '', exitCode = 0) => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
   const isDir = (p: string) => Object.keys(files).some(f => f.startsWith(`${p.replace(/\/+$/, '')}/`))
@@ -298,7 +300,16 @@ function world(on: On, o: Opts = {}) {
       return top === undefined ? done('', 128) : done(`${top}\n`)
     }
     if (argv[0] === 'git' && argv.includes('--abbrev-ref')) return done(`${rec.branch}\n`)
+    if (argv[0] === 'git' && argv.includes('worktree') && argv.includes('--porcelain')) {
+      return rec.worktrees.length ? done(rec.worktrees.map(w => `worktree ${w}\n`).join('\n')) : done('', 128)
+    }
     if (argv[0] === 'git') return done('', 128)
+    if (argv[0] === 'python3' || argv[0] === 'node') {
+      if (rec.fail.relay === 'throw') throw new Error('relay probe boom')
+      if (rec.fail.relay === 'exit') return done('', 1)
+      if (rec.fail.relay === 'badjson') return done('{not json')
+      return done(`${JSON.stringify({ jobs: rec.relayJobs, roots: [] })}\n`)
+    }
     if (argv[0] === 'uname') return done(`${o.os ?? 'Darwin'}\n`)
     if (argv[0] === 'sh') return done('\n')
     if (argv[0] === 'mv') {
@@ -1487,4 +1498,139 @@ test('rapid close and open while a timer tick is in flight does not kill the new
   await rec.clock.advance(30 * SEC)
   await rec.clock.settle()
   expect(statusWrites(rec)).toBe(afterReopen + 2)
+})
+
+// relay workers integration -----------------------------------------------------------------------------------------
+
+test('relaySocketPath: follows exact RELAY_SOCK > RELAY_STATE_DIR > RELAY_HOME > JUNK_DRAWER_HOME > HOME hierarchy and expands ~/', () => {
+  expect(relaySocketPath({ HOME: '/u' })).toBe('/u/.junk-drawer/relay/state/relayd.sock')
+  expect(relaySocketPath({ HOME: '/u', JUNK_DRAWER_HOME: '/jd' })).toBe('/jd/relay/state/relayd.sock')
+  expect(relaySocketPath({ HOME: '/u', JUNK_DRAWER_HOME: '/jd', RELAY_HOME: '/rh' })).toBe('/rh/state/relayd.sock')
+  expect(relaySocketPath({ HOME: '/u', RELAY_HOME: '/rh', RELAY_STATE_DIR: '/sd' })).toBe('/sd/relayd.sock')
+  expect(relaySocketPath({ HOME: '/u', RELAY_STATE_DIR: '/sd', RELAY_SOCK: '/custom/r.sock' })).toBe('/custom/r.sock')
+  expect(relaySocketPath({ HOME: '/u', RELAY_SOCK: '~/tmp/r.sock' })).toBe('/u/tmp/r.sock')
+})
+
+test('mapRelayJobs & isRelayPuppet: maps relay 0.1.1 and 0.2.0 fields, scopes to repo/worktrees, and identifies relay:runner puppets', () => {
+  const jobs = [
+    {
+      job_id: 'job_1', label: 'lint-fix', status: 'running', cwd: '/repo', model: 'swift-qwen4-35b-a3b',
+      active_step_label: 'Running eslint', usage: { total_tokens: 14_200 }, started_at: T0 - 30_000, updated_at: T0 - 5_000,
+      tool_calls: [{ tool: 'npm run lint', exit_code: 0, started_at: T0 - 10_000 }],
+    },
+    {
+      job_id: 'job_2', status: 'waiting_for_boss', cwd: '/repo/.worktrees/T2', model: 'asv2.5-coder',
+      pending_question: 'Proceed with migration?', steps: 2, started_at: T0 - 60_000, updated_at: T0 - 15_000,
+    },
+    {
+      job_id: 'job_3', status: 'failed', cwd: '/repo/pkg', error: 'timeout', started_at: T0 - 90_000, completed_at: T0 - 20_000,
+    },
+    {
+      job_id: 'job_other', status: 'running', cwd: '/other-repo', model: 'x', started_at: T0 - 5_000,
+    },
+  ]
+  const mapped = mapRelayJobs(jobs, { now: T0, roots: ['/repo'] })
+  expect(mapped.map(a => a.id)).toEqual(['job_1', 'job_2', 'job_3'])
+  expect(mapped[0]).toMatchObject({
+    id: 'job_1', name: 'lint-fix', role: 'relay', model: 'swift-qwen4-35b-a3b', status: 'running',
+    lastStep: 'Running eslint', tokens: 14_200, ctx: '14k', lastCallSec: 5, source: 'relay',
+    events: [{ t: T0 - 10_000, text: 'npm run lint (exit 0)', kind: 'pass' }],
+  })
+  expect(mapped[1]).toMatchObject({
+    id: 'job_2', name: 'job_2', role: 'relay', status: 'waiting', lastStep: 'ask_boss: Proceed with migration?',
+  })
+  expect(mapped[2]).toMatchObject({
+    id: 'job_3', status: 'failed', model: 'relay', deadNote: 'timeout', endedAt: T0 - 20_000,
+  })
+  const ids = new Set(['job_1', 'job_2'])
+  expect(isRelayPuppet({ type: 'relay:runner', prompt: 'Monitor job_1 until done' }, ids)).toBe(true)
+  expect(isRelayPuppet({ role: 'relay:runner', description: 'relay worker job_2' }, ids)).toBe(true)
+  expect(isRelayPuppet({ type: 'relay:runner', prompt: 'Monitor job_999' }, ids)).toBe(false)
+  expect(isRelayPuppet({ type: 'junkd:implementer', prompt: 'Check job_1 output' }, ids)).toBe(false)
+})
+
+test('dashboard.tsx skips spawning any relay query process when relayd.sock is absent', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  expect(rec.runs.some(r => r[0] === 'python3' || r[0] === 'node')).toBe(false)
+  expect(rec.runs.some(r => r[0] === 'git' && r.includes('worktree'))).toBe(false)
+  expect(status(rec).agents).toEqual([])
+})
+
+test('dashboard.tsx merges live relay jobs when relayd.sock exists and deduplicates matching relay:runner puppets across ticks', async ($, on) => {
+  const sockPath = `${HOME}/.junk-drawer/relay/state/relayd.sock`
+  const rec = world(on)
+  rec.files[sockPath] = ''
+  rec.worktrees = [REPO, `${REPO}/.worktrees/T2`]
+  rec.relayJobs = [
+    {
+      job_id: 'job_r1', label: 'audit-sql', status: 'running', cwd: REPO, model: 'asv2.5-coder',
+      active_step_label: 'Inspect queries', usage: { total_tokens: 22_000 },
+      started_at: T0 - 20_000, updated_at: T0 - 3_000,
+      tool_calls: [{ id: 'tc1', tool: 'rg SELECT src/', status: 'completed', exit_code: 0, started_at: T0 - 8_000 }],
+    },
+    {
+      job_id: 'job_r2', status: 'waiting_for_boss', cwd: `${REPO}/.worktrees/T2`, model: 'swift-qwen4-35b-a3b',
+      pending_question: 'Rewrite index?', started_at: T0 - 40_000, updated_at: T0 - 10_000,
+    },
+    {
+      job_id: 'job_foreign', status: 'running', cwd: '/somewhere-else', model: 'other',
+    },
+  ]
+  await start($)
+  await dash($)
+
+  // Spawn a native CC `relay:runner` puppet whose prompt references `job_r1`, plus an unrelated `relay:runner` and a normal implementer
+  rec.nextAgent = 'p1'
+  rec.agents = [
+    { id: 'p1', type: 'relay:runner', name: 'runner-1', description: 'Watch relay job_r1', status: 'running' },
+    { id: 'p2', type: 'relay:runner', name: 'runner-unmatched', description: 'Watch relay job_other_99', status: 'running' },
+    { id: 'i1', type: 'junkd:implementer', name: 'impl-T2', description: 'Implement T2', status: 'running' },
+  ]
+  await spawn($, { subagentType: 'relay:runner', name: 'runner-1', description: 'Watch relay job_r1', prompt: 'Track job_r1' })
+  rec.nextAgent = 'p2'
+  await spawn($, { subagentType: 'relay:runner', name: 'runner-unmatched', description: 'Watch relay job_other_99', prompt: 'Track job_other_99' })
+  rec.nextAgent = 'i1'
+  await spawn($, { subagentType: 'junkd:implementer', name: 'impl-T2', description: 'Implement T2', prompt: 'Work on T2' })
+
+  // Also advance to a second tick (after place() has already cleared s.spawn) to confirm puppet dedupe persists!
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+
+  const agents = status(rec).agents
+  expect(agents.some(a => a.id === 'p1' || a.name === 'runner-1')).toBe(false) // puppet replaced by rich relay entry
+  expect(agents.some(a => a.id === 'p2' && a.name === 'runner-unmatched')).toBe(true) // unmatched puppet kept
+  expect(agents.some(a => a.id === 'i1' && a.name === 'impl-T2')).toBe(true) // normal subagent kept
+  expect(agents.some(a => a.id === 'job_foreign')).toBe(false) // foreign repo excluded
+  expect(agents.find(a => a.id === 'job_r1')).toMatchObject({
+    name: 'audit-sql', role: 'relay', model: 'asv2.5-coder', status: 'running',
+    lastStep: 'Inspect queries', tokens: 22_000, ctx: '22k', source: 'relay',
+    events: [{ t: T0 - 8_000, text: 'rg SELECT src/ (exit 0)', kind: 'pass' }],
+  })
+  expect(agents.find(a => a.id === 'job_r2')).toMatchObject({
+    name: 'job_r2', role: 'relay', model: 'swift-qwen4-35b-a3b', status: 'waiting',
+    lastStep: 'ask_boss: Rewrite index?', source: 'relay',
+  })
+
+  // Fail-open when relay query fails: dashboard still writes cleanly with native agents intact
+  rec.fail.relay = 'badjson'
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  const afterFail = status(rec).agents
+  expect(afterFail.some(a => a.source === 'relay')).toBe(false)
+  expect(afterFail.some(a => a.id === 'i1')).toBe(true)
+})
+
+test('dashboard.tsx does not resurrect stale source=relay agents from previous status.js as dead across reload', async ($, on) => {
+  const rec = world(on)
+  rec.files[FLAG] = ''
+  rec.files[STATUS] = `window.ORCH = ${JSON.stringify({
+    mock: false, generatedAt: T0 - 10_000, repo: 'repo', branch: 'main',
+    window: { start: T0 - 24 * HOUR, end: T0 - 10_000 }, tasks: [], events: [], usage: {}, watchdog: {},
+    agents: [{ id: 'old_relay', name: 'old-relay', role: 'relay', model: 'asv2.5', status: 'running', lastCallSec: 5, ctx: '10k', source: 'relay' }],
+  })};\n`
+  await start($)
+  await rec.clock.settle()
+  expect(status(rec).agents).toEqual([])
 })

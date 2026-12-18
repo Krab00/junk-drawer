@@ -18,7 +18,7 @@ tmp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/cfg" ORCH_STATUS_NO_USAGE=1 ORCH_NOW_MS=1800000000000
 unset CODEX_THREAD_ID CODEX_HOME ORCH_SESSION ORCH_DASHBOARD_WINDOW_H JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
-  CLAUDECODE CLAUDE_PLUGIN_ROOT \
+  CLAUDECODE CLAUDE_PLUGIN_ROOT RELAY_SOCK RELAY_STATE_DIR RELAY_HOME JUNK_DRAWER_HOME \
   ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
   ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA SSH_CONNECTION SSH_TTY
 mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR"
@@ -805,6 +805,215 @@ chmod +x "$gstat_spy"/*
 ok "$rc" "Darwin GNU stat fallback in _lock_age recovers stale lock without ts file"
 expect "$gstat_out/status.js" 'S.tasks.length >= 3' "Darwin GNU stat fallback writes valid status.js"
 [ "$(ls -A "$gstat_out")" = status.js ]; ok $? "Darwin GNU stat fallback cleans up lock directory"
+
+# ---------------------------------------------------------------- relayd.sock live & recent relay workers
+relay_root="$tmp/relay-test"
+relay_sock_absent="$relay_root/absent/relayd.sock"
+relay_py_spy="$tmp/relay-py-spy"
+mkdir -p "$relay_py_spy"
+cat > "$relay_py_spy/python3" <<SH
+#!/bin/sh
+: > "$tmp/relay-py-called"
+exit 99
+SH
+chmod +x "$relay_py_spy/python3"
+rm -f "$tmp/relay-py-called"
+(cd "$proj" && RELAY_SOCK="$relay_sock_absent" PATH="$relay_py_spy:$PATH" "$bin" --no-open --out "$tmp/out-relay-absent" >/dev/null 2>&1); rc=$?
+ok "$rc" "relay absent socket: orch-status exits 0"
+[ ! -e "$tmp/relay-py-called" ] && [ ! -e "$relay_sock_absent" ]; ok $? "relay absent socket: zero python3 spawn and never auto-spawns relayd"
+expect "$tmp/out-relay-absent/status.js" '!S.agents.some(a => a.role === "relay" || a.source === "relay")' "relay absent socket: returns no relay agents"
+
+# Linked worktree & unrelated repo for relay scoping tests
+relay_wt="$proj/.worktrees/wt-relay"
+relay_other="$tmp/relay-other-repo"
+mkdir -p "$proj/sub" "$relay_other"
+git -C "$proj" worktree add -q "$relay_wt" -b feat/wt-relay 2>/dev/null
+git -C "$relay_other" init -q -b main
+
+# Mock Unix socket server for relayd.sock (active, waiting_for_boss, done, cancelled, and unrelated repo)
+mkdir -p "$relay_root/state"
+relay_sock="$relay_root/state/relayd.sock"
+python3 - "$relay_sock" "$proj" "$relay_wt" "$relay_other" "$tmp/relay-srv.pid" <<'PY' &
+import json, os, socket, sys
+
+sock_path, proj, wt, other, pid_file = sys.argv[1:6]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(8)
+with open(pid_file, "w") as pf:
+    pf.write(str(os.getpid()))
+
+jobs = [
+    {
+        "job_id": "job_run_1",
+        "label": "audit-auth",
+        "status": "running",
+        "cwd": proj,
+        "model": "swift-qwen4-35b-a3b",
+        "steps": 4,
+        "active_step_label": "Scanning auth middleware",
+        "usage": {"total_tokens": 18400},
+        "started_at": 1799999940000,
+        "updated_at": 1799999990000,
+        "completed_at": None,
+        "tool_calls": [
+            {"id": "c1", "tool": "rg auth src/", "status": "completed", "exit_code": 0, "started_at": 1799999950000},
+            {"id": "c2", "tool": "npm test", "status": "inProgress", "started_at": 1799999990000},
+        ],
+    },
+    {
+        "job_id": "job_wait_2",
+        "status": "waiting_for_boss",
+        "cwd": wt,
+        "model": "asv2.5-coder",
+        "steps": 3,
+        "pending_question": "Drop legacy table?",
+        "started_at": 1799999900000,
+        "updated_at": 1799999985000,
+        "completed_at": None,
+        "tool_calls": [],
+    },
+    {
+        "job_id": "job_done_3",
+        "label": "docs-pass",
+        "status": "done",
+        "cwd": proj + "/sub",
+        "model": None,
+        "steps": 5,
+        "usage": {"input_tokens": 4000, "output_tokens": 1200},
+        "started_at": 1799999700000,
+        "completed_at": 1799999820000,
+        "tool_calls": [
+            {"id": "c3", "cmd": "pytest", "status": "failed", "exit_code": 1, "started_at": 1799999800000},
+        ],
+    },
+    {
+        "job_id": "job_cancel_4",
+        "status": "cancelled",
+        "cwd": proj,
+        "error": "Cancelled by user",
+        "started_at": 1799999600000,
+        "completed_at": 1799999650000,
+        "tool_calls": [],
+    },
+    {
+        "job_id": "job_other_5",
+        "label": "other-repo-job",
+        "status": "running",
+        "cwd": other,
+        "model": "other-model",
+        "started_at": 1799999950000,
+        "tool_calls": [],
+    },
+]
+
+srv.settimeout(10.0)
+try:
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            break
+        with conn:
+            conn.settimeout(2.0)
+            data = conn.recv(4096)
+            if not data:
+                continue
+            req = json.loads(data.decode("utf-8").splitlines()[0])
+            if req.get("method") == "status":
+                resp = {"id": req.get("id", 1), "result": {"jobs": jobs}}
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+finally:
+    srv.close()
+    try:
+        os.unlink(sock_path)
+    except OSError:
+        pass
+PY
+relay_srv_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -S "$relay_sock" ] && break; sleep 0.05; done
+[ -S "$relay_sock" ]; ok $? "mock relayd.sock started"
+
+# Query via RELAY_HOME hierarchy (discovers $RELAY_HOME/state/relayd.sock)
+(cd "$proj" && RELAY_HOME="$relay_root" "$bin" --no-open --out "$tmp/out-relay-live" >/dev/null 2>&1); rc=$?
+ok "$rc" "relay live socket: orch-status exits 0"
+expect "$tmp/out-relay-live/status.js" '
+  const rel = S.agents.filter(a => a.source === "relay");
+  const r1 = rel.find(a => a.id === "job_run_1");
+  const r2 = rel.find(a => a.id === "job_wait_2");
+  const r3 = rel.find(a => a.id === "job_done_3");
+  const r4 = rel.find(a => a.id === "job_cancel_4");
+  rel.length === 4 &&
+  !rel.some(a => a.id === "job_other_5") &&
+  r1 && r1.name === "audit-auth" && r1.role === "relay" && r1.model === "swift-qwen4-35b-a3b" &&
+    r1.status === "running" && r1.lastStep === "Scanning auth middleware" &&
+    r1.tokens === 18400 && r1.ctx === "18k" && r1.startedAt === 1799999940000 && r1.endedAt === null &&
+    r1.lastCallSec === 10 && r1.events.length === 2 &&
+    r1.events[0].text === "npm test (inProgress)" && r1.events[0].kind === "info" &&
+    r1.events[1].text === "rg auth src/ (exit 0)" && r1.events[1].kind === "pass" &&
+  r2 && r2.name === "job_wait_2" && r2.status === "waiting" &&
+    r2.lastStep === "ask_boss: Drop legacy table?" && r2.worktree.endsWith("/.worktrees/wt-relay") &&
+  r3 && r3.name === "docs-pass" && r3.status === "done" && r3.model === "relay" &&
+    r3.lastStep === "step 5" && r3.tokens === 5200 && r3.ctx === "5k" &&
+    r3.endedAt === 1799999820000 && r3.events[0].kind === "fail" &&
+  r4 && r4.status === "failed" && r4.deadNote === "Cancelled by user"
+' "relay live socket: maps running, waiting_for_boss (worktree), done (subdir), cancelled, and excludes unrelated repo"
+
+# agy mode also receives live relay jobs
+(cd "$proj" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" RELAY_SOCK="$relay_sock" "$bin" --no-open --out "$tmp/out-relay-agy" >/dev/null 2>&1); rc=$?
+ok "$rc" "relay live socket on agy: exits 0"
+expect "$tmp/out-relay-agy/status.js" 'S.agents.filter(a => a.source === "relay").length === 4' "relay live socket on agy: includes matching relay jobs"
+
+# Stop mock server and verify stale relay jobs in previous status.js do NOT linger when relayd is gone
+kill "$relay_srv_pid" 2>/dev/null || true
+wait "$relay_srv_pid" 2>/dev/null || true
+rm -f "$relay_sock"
+(cd "$proj" && RELAY_SOCK="$relay_sock" "$bin" --no-open --out "$tmp/out-relay-live" >/dev/null 2>&1); rc=$?
+ok "$rc" "relay stopped: subsequent orch-status exits 0"
+expect "$tmp/out-relay-live/status.js" '!S.agents.some(a => a.source === "relay")' "relay stopped: stale relay rows from previous status.js are not resurrected"
+
+# Unresponsive socket (accepts connection, never sends reply) fails open within timeout
+hung_sock="$relay_root/state/hung.sock"
+python3 - "$hung_sock" <<'PY' &
+import os, socket, sys, time
+p = sys.argv[1]
+if os.path.exists(p): os.unlink(p)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p)
+s.listen(4)
+s.settimeout(5.0)
+try:
+    conn, _ = s.accept()
+    time.sleep(3.0)
+    conn.close()
+except Exception:
+    pass
+finally:
+    s.close()
+    try: os.unlink(p)
+    except OSError: pass
+PY
+hung_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -S "$hung_sock" ] && break; sleep 0.05; done
+hung_res=$(python3 - "$bin" "$proj" "$hung_sock" "$tmp/out-relay-hung" <<'PY'
+import os, subprocess, sys, time
+bin_p, proj, sock, out = sys.argv[1:5]
+env = dict(os.environ, RELAY_SOCK=sock, ORCH_STATUS_NO_USAGE="1")
+t0 = time.monotonic()
+r = subprocess.run([bin_p, "--no-open", "--out", out], cwd=proj, env=env, capture_output=True, text=True)
+print(f"{r.returncode} {time.monotonic() - t0:.3f}")
+PY
+)
+kill "$hung_pid" 2>/dev/null || true
+wait "$hung_pid" 2>/dev/null || true
+hung_rc=${hung_res%% *}
+hung_dt=${hung_res##* }
+[ "$hung_rc" = 0 ]; ok $? "unresponsive relayd.sock: orch-status fails open with exit 0"
+python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 1.5 else 1)' "$hung_dt"; ok $? "unresponsive relayd.sock: bounded timeout (${hung_dt}s < 1.5s)"
+expect "$tmp/out-relay-hung/status.js" 'S.tasks.length >= 3 && !S.agents.some(a => a.source === "relay")' "unresponsive relayd.sock: writes valid status.js without relay agents"
+git -C "$proj" worktree remove --force "$relay_wt" 2>/dev/null || true
 
 echo "orch-status tests: $pass passed, $fails failed"
 [ "$fails" = 0 ] || exit 1

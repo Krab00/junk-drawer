@@ -20,8 +20,9 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, On, ToolCallInput, T
 import type { $ } from './feature'
 import { O } from './orch-lib'
 import {
-  MAX_AGENT_EVENTS, MAX_EVENTS, buildStatus, ctxText, isTaskFile, kindOf, mergePhases, openArgv, orchRoot, parseTask, parseVerification,
-  readStatusJs, relTo, roleOf, shortModel, stateOf, statusJs, stepOf, taskOf, tasksDirOf,
+  MAX_AGENT_EVENTS, MAX_EVENTS, buildStatus, ctxText, isRelayPuppet, isTaskFile, kindOf, mapRelayJobs, mergePhases,
+  openArgv, orchRoot, parseTask, parseVerification, readStatusJs, relTo, relaySocketPath, roleOf, shortModel, stateOf,
+  statusJs, stepOf, taskOf, tasksDirOf,
   type DashAgent, type DashEvent, type Phase, type TaskHead, type Verdicts,
 } from './dashboard.ts'
 
@@ -45,6 +46,8 @@ type Seen = {
   lastStep?: string
   branch?: string
   events: DashEvent[]
+  // Persistent spawn metadata kept after place() clears `spawn` (used to deduplicate relay:runner puppets).
+  meta?: { description?: string; prompt?: string }
   // What agent.spawn said, until a write places it on its task (the store is read only while a dashboard is open),
   // and its end when it ended before that.
   spawn?: { at: number; cwd: string; name?: string; description: string; prompt: string }
@@ -188,7 +191,7 @@ async function loadPrevious($: $, dir: string): Promise<void> {
   }
   const mine = new Set(D.events.map(e => `${e.t} ${e.text}`))
   D.events = [...D.events, ...(Array.isArray(prev.events) ? prev.events.filter(isEvent).filter(e => !mine.has(`${e.t} ${e.text}`)) : [])].slice(0, MAX_EVENTS)
-  D.before = (Array.isArray(prev.agents) ? prev.agents : []).filter(a => typeof a?.name === 'string')
+  D.before = (Array.isArray(prev.agents) ? prev.agents : []).filter(a => typeof a?.name === 'string' && a.source !== 'relay')
 }
 
 function event(text: string, kind: DashEvent['kind'], t: number): void {
@@ -249,6 +252,7 @@ async function noteAgents($: $, listed: AgentInfo[], now: number): Promise<void>
     let s = D.seen.get(a.id)
     if (!s) D.seen.set(a.id, (s = { id: a.id, name: a.name || a.description || a.id, type: a.type, model: '—', cwd: '', events: [] }))
     if (a.name) s.name = a.name
+    if (a.description) s.meta = { ...s.meta, description: s.meta?.description || a.description }
     s.listed = true
     s.status = a.status
     const state = stateOf(a.status)
@@ -267,11 +271,127 @@ async function noteAgents($: $, listed: AgentInfo[], now: number): Promise<void>
   }
 }
 
+// Live relay workers queried from relayd.sock (zero auto-spawn, 0 process spawns when socket absent, fail-open).
+const RELAY_QUERY_PY = [
+  'import json,os,socket,sys,time',
+  'sock=sys.argv[1]; roots_in=sys.argv[2:]',
+  'def canon(p):',
+  '  if not p or not isinstance(p,str): return ""',
+  '  p=os.path.normpath(os.path.abspath(p)); cur=p; tail=[]',
+  '  while cur and not os.path.exists(cur):',
+  '    par,nm=os.path.split(cur)',
+  '    if par==cur: break',
+  '    tail.append(nm); cur=par',
+  '  b=os.path.realpath(cur) if cur else ""',
+  '  return os.path.normpath(os.path.join(b,*reversed(tail))) if tail else b',
+  'deadline=time.monotonic()+0.5; jobs=[]',
+  's=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)',
+  'try:',
+  '  s.settimeout(0.4); s.connect(sock)',
+  '  s.sendall(b\'{"id":1,"method":"status","params":{}}\\n\')',
+  '  buf=bytearray()',
+  '  while len(buf)<4*1024*1024:',
+  '    rem=deadline-time.monotonic()',
+  '    if rem<=0: break',
+  '    s.settimeout(min(0.4,max(0.01,rem)))',
+  '    ch=s.recv(65536)',
+  '    if not ch: break',
+  '    nl=ch.find(b"\\n")',
+  '    if nl>=0: buf.extend(ch[:nl]); break',
+  '    buf.extend(ch)',
+  '  if buf:',
+  '    r=json.loads(buf.decode("utf-8","replace"))',
+  '    j=(r.get("result") or {}).get("jobs") if isinstance(r,dict) else None',
+  '    if isinstance(j,list): jobs=j',
+  'except Exception: jobs=[]',
+  'finally:',
+  '  try: s.close()',
+  '  except Exception: pass',
+  'for j in jobs:',
+  '  if isinstance(j,dict) and isinstance(j.get("cwd"),str) and j["cwd"]:',
+  '    c=canon(j["cwd"])',
+  '    if c: j["_canon_cwd"]=c',
+  'roots=[c for c in (canon(x) for x in roots_in) if c]',
+  'print(json.dumps({"jobs":jobs,"roots":roots},separators=(",",":")))',
+].join('\n')
+
+const RELAY_QUERY_NODE = [
+  'const net=require("node:net"),fs=require("node:fs"),path=require("node:path");',
+  'const sock=process.argv[1],rootsIn=process.argv.slice(2);',
+  'const canon=p=>{if(!p)return"";try{return fs.realpathSync(p)}catch{return path.resolve(p)}};',
+  'let done=false,buf="";const fin=jobs=>{if(done)return;done=true;clearTimeout(t);',
+  'for(const j of jobs)if(j&&typeof j==="object"&&typeof j.cwd==="string"&&j.cwd)j._canon_cwd=canon(j.cwd);',
+  'process.stdout.write(JSON.stringify({jobs,roots:rootsIn.map(canon).filter(Boolean)})+"\\n");try{c.destroy()}catch{}};',
+  'const c=net.createConnection(sock);const t=setTimeout(()=>fin([]),500);',
+  'c.setTimeout(400,()=>fin([]));c.on("error",()=>fin([]));',
+  'c.on("connect",()=>{c.write(\'{"id":1,"method":"status","params":{}}\\n\')});',
+  'c.on("data",d=>{buf+=d.toString("utf8");const nl=buf.indexOf("\\n");if(nl>=0){try{const r=JSON.parse(buf.slice(0,nl));fin(Array.isArray(r?.result?.jobs)?r.result.jobs:[])}catch{fin([])}}});',
+  'c.on("end",()=>{if(!done){try{const r=JSON.parse(buf.trim());fin(Array.isArray(r?.result?.jobs)?r.result.jobs:[])}catch{fin([])}}});',
+].join('')
+
+async function resolveRelaySock($: $): Promise<string> {
+  const [RELAY_SOCK, RELAY_STATE_DIR, RELAY_HOME, JUNK_DRAWER_HOME] = await Promise.all([
+    $.env.get('RELAY_SOCK').catch(() => undefined),
+    $.env.get('RELAY_STATE_DIR').catch(() => undefined),
+    $.env.get('RELAY_HOME').catch(() => undefined),
+    $.env.get('JUNK_DRAWER_HOME').catch(() => undefined),
+  ])
+  const HOME = await homeDir($)
+  return relaySocketPath({ RELAY_SOCK, RELAY_STATE_DIR, RELAY_HOME, JUNK_DRAWER_HOME, HOME })
+}
+
+async function fetchRelayAgents($: $, now: number, top: string, root: string): Promise<DashAgent[]> {
+  try {
+    const sockPath = await resolveRelaySock($)
+    if (!sockPath) return []
+    if (!(await $.fs.exists(sockPath).catch(() => false))) return []
+    const rawRoots = [top, root].filter(Boolean)
+    if (top) {
+      const wt = await $.process.run(['git', '-C', top, 'worktree', 'list', '--porcelain']).catch(() => undefined)
+      if (wt?.exitCode === 0) {
+        for (const line of wt.stdout.split(/\r?\n/)) {
+          if (line.startsWith('worktree ')) {
+            const p = line.slice('worktree '.length).trim()
+            if (p) rawRoots.push(p)
+          }
+        }
+      }
+    } else {
+      const cwd = await $.session.cwd().catch(() => '')
+      if (cwd) rawRoots.push(cwd)
+    }
+    let res = await $.process.run(['python3', '-c', RELAY_QUERY_PY, sockPath, ...rawRoots]).catch(() => undefined)
+    if (!res || res.exitCode !== 0) {
+      res = await $.process.run(['node', '-e', RELAY_QUERY_NODE, sockPath, ...rawRoots]).catch(() => undefined)
+    }
+    if (!res || res.exitCode !== 0 || !res.stdout.trim()) return []
+    const parsed = JSON.parse(res.stdout.trim()) as unknown
+    let jobs: unknown[] = []
+    let extraRoots: string[] = []
+    if (Array.isArray(parsed)) {
+      jobs = parsed
+    } else if (typeof parsed === 'object' && parsed !== null) {
+      const obj = parsed as { jobs?: unknown; roots?: unknown }
+      if (Array.isArray(obj.jobs)) jobs = obj.jobs
+      if (Array.isArray(obj.roots)) extraRoots = obj.roots.filter((x): x is string => typeof x === 'string' && x.length > 0)
+    }
+    if (!jobs.length) return []
+    const allRoots = [...new Set([...rawRoots, ...extraRoots])]
+    return mapRelayJobs(jobs, { now, roots: allRoots })
+  } catch {
+    return []
+  }
+}
+
 // The agents as the page draws them: the ones seen, then the ones read back that are not (as they were, a running one
-// as done with a record, dead without).
-async function agentsOut($: $, now: number, root: string, rounds: Map<string, number>): Promise<DashAgent[]> {
+// as done with a record, dead without), plus live/recent relay jobs (deduplicating any matching relay:runner puppets).
+async function agentsOut($: $, now: number, root: string, rounds: Map<string, number>, relayAgents: readonly DashAgent[]): Promise<DashAgent[]> {
+  const relayJobIds = new Set(relayAgents.map(a => a.id).filter((id): id is string => typeof id === 'string' && id.length > 0))
   const out: DashAgent[] = []
   for (const s of D.seen.values()) {
+    if (isRelayPuppet({ type: s.type, name: s.name, description: s.meta?.description, prompt: s.meta?.prompt, lastStep: s.lastStep }, relayJobIds)) {
+      continue
+    }
     const state = s.gone ? (s.stopped ? 'done' : 'dead') : stateOf(s.status)
     if (s.cwd && state !== 'done' && state !== 'dead') {
       const r = await $.process.run(['git', '-C', s.cwd, 'rev-parse', '--abbrev-ref', 'HEAD']).catch(() => undefined)
@@ -296,12 +416,19 @@ async function agentsOut($: $, now: number, root: string, rounds: Map<string, nu
     out.push(a)
   }
   const names = new Set(out.map(a => a.name))
+  const ids = new Set(out.map(a => a.id).filter(Boolean))
   for (const b of D.before) {
-    if ((b.id && D.seen.has(b.id)) || names.has(b.name)) continue
+    if (b.source === 'relay') continue
+    if (isRelayPuppet({ role: b.role, name: b.name, lastStep: b.lastStep }, relayJobIds)) continue
+    if ((b.id && (D.seen.has(b.id) || relayJobIds.has(b.id))) || names.has(b.name)) continue
     if (b.status === 'running' || b.status === 'waiting' || b.status === 'queued') {
       const stopped = b.id ? await hasRecord($, b.id) : false
       out.push({ ...b, status: stopped ? 'done' : 'dead', ...(stopped ? {} : { deadNote: 'gone across a reload, no SubagentStop record' }) })
     } else out.push(b)
+  }
+  for (const ra of relayAgents) {
+    if (ra.id && ids.has(ra.id)) continue
+    out.push(ra)
   }
   return out
 }
@@ -352,7 +479,8 @@ async function performDashboardWrite($: $): Promise<WriteResult> {
     place(store.tasks.map(x => x.head.id))
     const usage = await $.session.usage().catch(() => undefined)
     const rounds = new Map(store.tasks.filter(t => t.verdicts).map(t => [t.head.id, t.verdicts!.round]))
-    const agents = await agentsOut($, now, store.root, rounds)
+    const relayAgents = await fetchRelayAgents($, now, where.top, store.root)
+    const agents = await agentsOut($, now, store.root, rounds, relayAgents)
     const top = where.top
     const branch = top ? await $.process.run(['git', '-C', top, 'rev-parse', '--abbrev-ref', 'HEAD']).catch(() => undefined) : undefined
     const status = buildStatus({
@@ -501,6 +629,7 @@ export async function dashboardSpawned($: $, e: AgentSpawnInput, r: AgentSpawnRe
     const name = e.name || e.description || r.agentId
     D.seen.set(r.agentId, {
       id: r.agentId, name, type: e.subagentType, model: shortModel(r.model), cwd, events: [],
+      meta: { description: e.description, prompt: e.prompt },
       spawn: { at: now, cwd, ...(e.name ? { name: e.name } : {}), description: e.description, prompt: e.prompt },
     })
     event(`${name} started`, 'info', now)
