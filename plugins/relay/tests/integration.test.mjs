@@ -28,31 +28,76 @@ afterEach(async () => {
   }
 });
 
+function runRelayctlWithStdin(args, env, stdinText = null, timeoutMs = 15_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(RELAYCTL_BIN, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`relayctl ${args.join(' ')} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    child.stdout.on('data', (d) => {
+      stdout += d.toString('utf8');
+    });
+    child.stderr.on('data', (d) => {
+      stderr += d.toString('utf8');
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+    if (stdinText !== null) {
+      child.stdin.end(stdinText);
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+function cleanIsolatedEnv(extra = {}) {
+  const baseEnv = { ...process.env };
+  for (const k of [
+    'CLAUDE_CONFIG_DIR',
+    'ANTIGRAVITY_APP_DATA_DIR',
+    'CODEX_HOME',
+    'JUNK_DRAWER_HOME',
+    'RELAY_HOME',
+    'RELAY_CONFIG',
+    'RELAY_STATE_DIR',
+    'RELAY_SOCK',
+    'RELAY_BASE_URL',
+    'ASV_BASE_URL',
+    'RELAY_API_KEY',
+    'ASV_API_KEY',
+    'RELAY_MODEL',
+    'ASV_MODEL',
+    'RELAY_WIRE_MODE',
+    'RELAY_MAX_CONCURRENT',
+    'XDG_CONFIG_HOME',
+    'XDG_STATE_HOME',
+  ]) {
+    delete baseEnv[k];
+  }
+  return { ...baseEnv, ...extra };
+}
+
 function makeTempEnv(prefix = 'relay-int-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const sock = path.join(dir, 'relayd.sock');
-  const xdgCfg = path.join(dir, 'cfg');
-  const xdgState = path.join(dir, 'state');
-  fs.mkdirSync(xdgCfg, { recursive: true });
-  fs.mkdirSync(xdgState, { recursive: true });
   registerCleanup(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const baseEnv = { ...process.env };
-  delete baseEnv.CLAUDE_CONFIG_DIR;
-  delete baseEnv.ANTIGRAVITY_APP_DATA_DIR;
-  delete baseEnv.CODEX_HOME;
   return {
     dir,
     sock,
-    xdgCfg,
-    xdgState,
-    env: {
-      ...baseEnv,
+    env: cleanIsolatedEnv({
       HOME: dir,
-      XDG_CONFIG_HOME: xdgCfg,
-      XDG_STATE_HOME: xdgState,
       RELAY_SOCK: sock,
       RELAY_STATE_DIR: dir,
-    },
+    }),
   };
 }
 
@@ -1034,5 +1079,219 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
     assert.equal(callToolResult.tag, 'MANY');
     assert.equal(callToolResult.tool, 'tool_17');
     assert.equal(callToolResult.value, 'prog-ok');
+  });
+
+  it('RLY-05: manages unified ~/.junk-drawer/relay home, relayctl init (--api-key-stdin / --api-key-file / merge), config CLI, strict redaction, and relayd integration', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-rly05-'));
+    registerCleanup(() => fs.rmSync(tmpHome, { recursive: true, force: true }));
+
+    // Include decoy XDG_* vars to prove unified ~/.junk-drawer/relay ignores XDG defaults.
+    const isoEnv = cleanIsolatedEnv({
+      HOME: tmpHome,
+      XDG_CONFIG_HOME: path.join(tmpHome, 'decoy-xdg-cfg'),
+      XDG_STATE_HOME: path.join(tmpHome, 'decoy-xdg-state'),
+    });
+
+    const expectedJdHome = path.join(tmpHome, '.junk-drawer');
+    const expectedRelayHome = path.join(expectedJdHome, 'relay');
+    const expectedConfigFile = path.join(expectedRelayHome, 'config.json');
+    const expectedStateDir = path.join(expectedRelayHome, 'state');
+    const expectedSock = path.join(expectedStateDir, 'relayd.sock');
+
+    // 1. config path does not create directories and resolves under ~/.junk-drawer/relay
+    const pathPlain = await runRelayctlWithStdin(['config', 'path'], isoEnv);
+    assert.equal(pathPlain.code, 0);
+    assert.equal(pathPlain.stdout.trim(), expectedConfigFile);
+    assert.equal(fs.existsSync(expectedJdHome), false);
+
+    const pathJson = await runRelayctlWithStdin(['config', 'path', '--json'], isoEnv);
+    assert.equal(pathJson.code, 0);
+    const pathInfo = JSON.parse(pathJson.stdout);
+    assert.equal(pathInfo.config_file, expectedConfigFile);
+    assert.equal(pathInfo.relay_home, expectedRelayHome);
+    assert.equal(pathInfo.state_dir, expectedStateDir);
+    assert.equal(pathInfo.exists, false);
+
+    // 2. Non-TTY init WITHOUT --api-key-stdin never blocks on an open stdin pipe
+    const openStdinRes = await new Promise((resolve, reject) => {
+      const child = spawn(RELAYCTL_BIN, ['init', '--no-prompt', '--json'], {
+        env: isoEnv,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let out = '';
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error('relayctl init blocked on open non-TTY stdin!'));
+      }, 4000);
+      child.stdout.on('data', (d) => {
+        out += d.toString('utf8');
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ code, out });
+      });
+      // Intentionally leave child.stdin open until child exits.
+    });
+    assert.equal(openStdinRes.code, 0);
+    const firstInit = JSON.parse(openStdinRes.out);
+    assert.equal(firstInit.ok, true);
+    assert.equal(firstInit.created, true);
+    assert.equal(firstInit.config_file, expectedConfigFile);
+    assert.equal(fs.statSync(expectedJdHome).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(expectedRelayHome).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(expectedStateDir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(expectedConfigFile).mode & 0o777, 0o600);
+    assert.equal(fs.existsSync(path.join(tmpHome, 'decoy-xdg-cfg')), false);
+    assert.equal(fs.existsSync(path.join(tmpHome, 'decoy-xdg-state')), false);
+
+    // 3. Mock asv2.5 server + init --api-key-stdin + merge preserving existing fields
+    const secretA = 'asv-rly05-secret-alpha-777';
+    const secretB = 'asv-rly05-secret-beta-888';
+    let activeExpectedKey = secretA;
+    const mock = await createMockAsvServer((req, res) => {
+      if (req.url === '/v1/models') {
+        if (req.headers.authorization !== `Bearer ${activeExpectedKey}`) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end('{"error":"unauthorized"}');
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'qwen3-coder-next' }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const initStdinRes = await runRelayctlWithStdin(
+      ['init', '--base-url', `${mock.baseUrl}/`, '--model', 'qwen3-coder-next', '--max-concurrent', '4', '--api-key-stdin', '--json'],
+      isoEnv,
+      `${secretA}\n`,
+    );
+    assert.equal(initStdinRes.code, 0, initStdinRes.stderr);
+    assert.equal(initStdinRes.stdout.includes(secretA), false, 'init --json must redact api_key');
+    assert.equal(initStdinRes.stderr.includes(secretA), false);
+    const initPayload = JSON.parse(initStdinRes.stdout);
+    assert.equal(initPayload.created, false);
+    assert.equal(initPayload.api_key_source, 'stdin');
+    assert.equal(initPayload.config.api_key, '<redacted>');
+    assert.equal(initPayload.effective.api_key_configured, true);
+    assert.equal(initPayload.effective.api_key, '<redacted>');
+    assert.equal(initPayload.effective.base_url, mock.baseUrl);
+    assert.equal(initPayload.effective.max_concurrent, 4);
+
+    // Re-running init with only --wire-mode preserves api_key, base_url, model, max_concurrent
+    const mergeRes = await runRelayctlWithStdin(['init', '--wire-mode', 'responses'], isoEnv);
+    assert.equal(mergeRes.code, 0, mergeRes.stderr);
+    assert.equal(mergeRes.stdout.includes(secretA), false, 'plain init output must redact api_key');
+    assert.ok(mergeRes.stdout.includes('<redacted>'));
+    const storedAfterMerge = JSON.parse(fs.readFileSync(expectedConfigFile, 'utf8'));
+    assert.equal(storedAfterMerge.api_key, secretA);
+    assert.equal(storedAfterMerge.model, 'qwen3-coder-next');
+    assert.equal(storedAfterMerge.max_concurrent, 4);
+    assert.equal(storedAfterMerge.wire_mode, 'responses');
+
+    // 4. config show & config get redact api_key strictly
+    const showRes = await runRelayctlWithStdin(['config', 'show', '--json'], isoEnv);
+    assert.equal(showRes.code, 0);
+    assert.equal(showRes.stdout.includes(secretA), false);
+    const showData = JSON.parse(showRes.stdout);
+    assert.equal(showData.effective.api_key_configured, true);
+    assert.equal(showData.effective.api_key, '<redacted>');
+    assert.equal(showData.file.api_key, '<redacted>');
+
+    const getKeyPlain = await runRelayctlWithStdin(['config', 'get', 'api_key'], isoEnv);
+    assert.equal(getKeyPlain.code, 0);
+    assert.equal(getKeyPlain.stdout.trim(), '<redacted>');
+    assert.equal(getKeyPlain.stdout.includes(secretA), false);
+
+    const getKeyJson = await runRelayctlWithStdin(['config', 'get', 'api_key', '--json'], isoEnv);
+    assert.equal(getKeyJson.code, 0);
+    assert.equal(getKeyJson.stdout.includes(secretA), false);
+    assert.equal(JSON.parse(getKeyJson.stdout).value, '<redacted>');
+
+    // 5. config set / unset + validation rejections
+    const setConc = await runRelayctlWithStdin(['config', 'set', 'max_concurrent', '6', '--json'], isoEnv);
+    assert.equal(setConc.code, 0);
+    assert.equal(JSON.parse(setConc.stdout).value, 6);
+
+    const setWire = await runRelayctlWithStdin(['config', 'set', 'wire_mode', 'chat_bridge'], isoEnv);
+    assert.equal(setWire.code, 0);
+
+    const setKeyStdin = await runRelayctlWithStdin(['config', 'set', 'api_key', '--stdin', '--json'], isoEnv, `${secretB}\n`);
+    assert.equal(setKeyStdin.code, 0);
+    assert.equal(setKeyStdin.stdout.includes(secretB), false);
+    assert.equal(JSON.parse(setKeyStdin.stdout).value, '<redacted>');
+    assert.equal(fs.statSync(expectedConfigFile).mode & 0o777, 0o600);
+
+    const setRetry = await runRelayctlWithStdin(['config', 'set', 'retry_max_attempts', '2'], isoEnv);
+    assert.equal(setRetry.code, 0);
+    const getRetry = await runRelayctlWithStdin(['config', 'get', 'retry_max_attempts'], isoEnv);
+    assert.equal(getRetry.stdout.trim(), '2');
+
+    const unsetRetry = await runRelayctlWithStdin(['config', 'unset', 'retry_max_attempts', '--json'], isoEnv);
+    assert.equal(unsetRetry.code, 0);
+    assert.equal(JSON.parse(unsetRetry.stdout).removed, true);
+    assert.equal(JSON.parse(fs.readFileSync(expectedConfigFile, 'utf8')).retry_max_attempts, undefined);
+
+    // Invalid mutations must exit non-zero and leave config.json unchanged
+    const beforeBad = fs.readFileSync(expectedConfigFile, 'utf8');
+    for (const badArgs of [
+      ['config', 'set', 'unknown_key', 'val'],
+      ['config', 'get', 'unknown_key'],
+      ['config', 'unset', 'unknown_key'],
+      ['config', 'set', 'base_url', 'ftp://bad.invalid'],
+      ['config', 'set', 'max_concurrent', '0'],
+      ['config', 'set', 'max_concurrent', '65'],
+      ['config', 'set', 'max_concurrent', '-1'],
+      ['config', 'set', 'max_concurrent', 'abc'],
+      ['config', 'set', 'wire_mode', 'grpc'],
+      ['config', 'set', 'retry_max_attempts', '11'],
+      ['config', 'set', 'base_url', '--stdin'],
+      ['config', 'set', 'api_key'],
+      ['init', '--max-concurrent', '99'],
+      ['init', '--api-key', 'a', '--api-key-stdin'],
+      ['init', '--api-key-file', path.join(tmpHome, 'missing.key')],
+    ]) {
+      const badRes = await runRelayctlWithStdin(badArgs, isoEnv, '');
+      assert.notEqual(badRes.code, 0, `Expected failure for ${badArgs.join(' ')}`);
+    }
+    assert.equal(fs.readFileSync(expectedConfigFile, 'utf8'), beforeBad);
+
+    // 6. Launch relayd & doctor --probe purely from ~/.junk-drawer/relay/config.json (no RELAY_* / ASV_* env vars)
+    activeExpectedKey = secretB;
+    try {
+      const docRes = await runRelayctlWithStdin(['doctor', '--probe', '--json'], isoEnv);
+      assert.equal(docRes.code, 0, docRes.stderr || docRes.stdout);
+      assert.equal(docRes.stdout.includes(secretB), false);
+      const doc = JSON.parse(docRes.stdout);
+      assert.equal(doc.ok, true);
+      assert.equal(doc.daemon.reachable, true);
+      assert.equal(doc.probe.ok, true);
+      assert.equal(doc.probe.status, 200);
+      assert.equal(doc.config.relay_home, expectedRelayHome);
+      assert.equal(doc.config.config_file, expectedConfigFile);
+      assert.equal(doc.config.state_dir, expectedStateDir);
+      assert.equal(doc.config.socket_path, expectedSock);
+      assert.equal(doc.config.max_concurrent, 6);
+      assert.equal(doc.config.api_key_configured, true);
+      assert.equal(fs.statSync(expectedSock).mode & 0o777, 0o600);
+    } finally {
+      await runRelayctlWithStdin(['shutdown'], isoEnv).catch(() => {});
+    }
+
+    // 7. init --api-key-file switches cleanly from inline api_key to file-backed key
+    const keyFilePath = path.join(tmpHome, 'asv.key');
+    const secretFile = 'asv-file-secret-999';
+    fs.writeFileSync(keyFilePath, `${secretFile}\n`, { mode: 0o600 });
+    const initFileRes = await runRelayctlWithStdin(
+      ['init', '--api-key-file', keyFilePath, '--json'],
+      isoEnv,
+    );
+    assert.equal(initFileRes.code, 0, initFileRes.stderr);
+    assert.equal(initFileRes.stdout.includes(secretFile), false);
+    const storedFileCfg = JSON.parse(fs.readFileSync(expectedConfigFile, 'utf8'));
+    assert.equal(storedFileCfg.api_key, undefined);
+    assert.equal(storedFileCfg.api_key_file, keyFilePath);
   });
 });

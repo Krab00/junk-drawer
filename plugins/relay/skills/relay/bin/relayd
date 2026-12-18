@@ -12,7 +12,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { RelayJobManager } from './lib/app-server.mjs';
 import { createBridgeServer } from './lib/bridge.mjs';
-import { redactConfig, resolveConfig } from './lib/config.mjs';
+import { ensureRelayDirs, redactConfig, resolveConfig } from './lib/config.mjs';
 
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -63,6 +63,14 @@ function parseArgs(argv) {
       opts.socket_path = argv[++i];
     } else if (arg.startsWith('--socket=')) {
       opts.socket_path = arg.slice('--socket='.length);
+    } else if (arg === '--relay-home' && argv[i + 1]) {
+      opts.relay_home = argv[++i];
+    } else if (arg.startsWith('--relay-home=')) {
+      opts.relay_home = arg.slice('--relay-home='.length);
+    } else if (arg === '--junk-drawer-home' && argv[i + 1]) {
+      opts.junk_drawer_home = argv[++i];
+    } else if (arg.startsWith('--junk-drawer-home=')) {
+      opts.junk_drawer_home = arg.slice('--junk-drawer-home='.length);
     } else if (arg === '--state-dir' && argv[i + 1]) {
       opts.state_dir = argv[++i];
     } else if (arg.startsWith('--state-dir=')) {
@@ -106,9 +114,10 @@ export async function startRelayDaemon(options = {}, env = process.env) {
   const config = resolveConfig(options, env);
   const { stateDir, socketPath, pidPath, lockPath } = config.paths;
 
-  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(stateDir, 0o700);
-  fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+  ensureRelayDirs(config.paths, { includeState: true });
+  if (!fs.existsSync(path.dirname(socketPath))) {
+    fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+  }
 
   acquireLock(lockPath);
 
@@ -383,7 +392,7 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     process.stdout.write(
-      'Usage: relayd [--socket <path>] [--state-dir <dir>] [--config <path>] [--base-url <url>] [--model <id>] [--max-concurrent <n>] [--wire-mode <chat_bridge|responses>]\n',
+      'Usage: relayd [--relay-home <dir>] [--socket <path>] [--state-dir <dir>] [--config <path>] [--base-url <url>] [--model <id>] [--max-concurrent <n>] [--wire-mode <chat_bridge|responses>]\n',
     );
     return;
   }
