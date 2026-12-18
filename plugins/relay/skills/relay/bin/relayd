@@ -432,6 +432,13 @@ export async function startRelayDaemon(options = {}, env = process.env) {
             if (untilTerminal && targetJobId && manager.jobs.has(targetJobId)) {
               const snap = manager.status(targetJobId);
               if (snap.status === 'done' || snap.status === 'failed' || snap.status === 'cancelled') {
+                const meta = {
+                  label: snap.label,
+                  model: snap.model,
+                  active_step_label: snap.active_step_label,
+                  tool_calls: Array.isArray(snap.tool_calls) ? snap.tool_calls.slice(-10) : [],
+                  usage: snap.usage,
+                };
                 const terminalEvent =
                   snap.status === 'done'
                     ? {
@@ -441,7 +448,7 @@ export async function startRelayDaemon(options = {}, env = process.env) {
                         thread_id: snap.thread_id,
                         turn_id: snap.turn_id,
                         output_text: snap.output_text,
-                        usage: snap.usage,
+                        ...meta,
                       }
                     : snap.status === 'failed'
                       ? {
@@ -451,12 +458,14 @@ export async function startRelayDaemon(options = {}, env = process.env) {
                           thread_id: snap.thread_id,
                           turn_id: snap.turn_id,
                           error: snap.error,
+                          ...meta,
                         }
                       : {
                           ts: snap.completed_at || Date.now(),
                           type: 'job.cancelled',
                           job_id: snap.job_id,
                           thread_id: snap.thread_id,
+                          ...meta,
                         };
                 sendLine({ id, event: terminalEvent });
                 conn.end();

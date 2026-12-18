@@ -1,4 +1,4 @@
-# relay (0.1.1)
+# relay (0.2.0)
 
 Non-blocking async subagent orchestration plugin (`relayd` / `relayctl`) multiplexing **one** `codex app-server` child process across concurrent worker threads, with a built-in streaming `/v1/responses <-> /v1/chat/completions` SSE bridge for `asv2.5` (`https://llm.elibra.ai/v1`), 3-layer `Repo > Plugin > Global` Skill & MCP Hub discovery, a fail-closed Trust Gate, and native host workflows for **Claude Code**, **Antigravity CLI (`agy`)**, and **Codex CLI**.
 
@@ -134,7 +134,13 @@ Loaded via `hooks/hooks.json`, the Claude Code Mod registers five concurrency-sa
 - `mcp__relay__WorkerCancel`: Interrupts an active or queued worker.
 - `mcp__relay__WorkerDoctor`: Checks `node`, `codex`, `relayd`, redacted config, and optional `/models` probe.
 
-Live status renders in `$.ui.status` (`<n> active | <job> step <k>: <tool>` or `ask_boss: <question>`). When a worker enters `waiting_for_boss` or reaches a terminal state, the Mod wakes main-loop callers via `$.prompt.submit({ wait: false })` and CC subagents via `$.session.send({ to: { agentId } })` (falling back to main loop if unreachable) — no polling loops required.
+#### Interactive UI: `/ctasks`, `Ctrl+X T`, and Native `/tasks`
+
+`relay` integrates with Claude Code's UI using a hybrid model:
+
+- **`/ctasks` & `Ctrl+X T` (dedicated Relay Agents panel)**: Press `Ctrl+X T` from the prompt or run `/ctasks` to toggle an interactive pane dedicated exclusively to your `relay` workers. Each row shows status (`●` running, `❓` `waiting_for_boss`, `⏳` queued, `✓` done, `✗` failed/cancelled), task label, true `asv2.5` model badge, human-readable current step (e.g., `bash: ls plugins/`, `mcp: okf/search`, `thinking...`, `writing answer...`), elapsed timer, and token count. Select a worker with `↑`/`↓` (`Enter` expands output & recent tool calls, `x` cancels the selected worker, `f` cycles `All | Active | Done`, `r` refreshes from `relayd`, `q` closes the pane).
+- **Native `/tasks` ("Agents") integration**: Every main-loop relay worker is mirrored as a zero-token background subagent (`relay:runner`, hidden from the model's `Agent` picker) so it appears natively under the prompt (`Shift+↓`) and inside `/tasks` with customized `AgentRow` progress (`● relay: <label> [<model>] · <step> · <elapsed>`). Press `Enter` in `/tasks` to inspect the live step transcript, or press `x` (`Ctrl+X Ctrl+K` for all) to stop the underlying `relayd` worker immediately.
+- **Automatic wakeup (zero polling)**: Terminal completions deliver natively to the main loop via `SubagentHandback` (or fall back to non-blocking prompt submission in headless/unsupported hosts), while mid-turn `ask_boss` pauses wake the main loop immediately so you can reply via `WorkerSend` while the worker remains live in `/tasks`. CC subagent callers receive wakeups directly via agent messaging (falling back to the main loop if unreachable). State and open panels survive `/clear` and `/resume`.
 
 ### Antigravity CLI (`agy`)
 

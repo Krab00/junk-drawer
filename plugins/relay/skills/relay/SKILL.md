@@ -4,7 +4,7 @@ description: Spawn, steer, monitor, pause/answer (ask_boss), and resume concurre
 argument-hint: "[init | config | start | send | status | wait | inbox | cancel | subscribe | context | mcp | doctor | shutdown]"
 ---
 
-# relay (0.1.1)
+# relay (0.2.0)
 
 `relay` orchestrates concurrent, non-blocking background workers multiplexed over a single `codex app-server` daemon (`./bin/relayd`) driven by `./bin/relayctl`. Its built-in loopback HTTP bridge translates OpenAI Responses API calls (`POST /v1/responses`) into streaming `/v1/chat/completions` SSE for `asv2.5` (`https://llm.elibra.ai/v1`, routing across both Mac Studio and GX10 models) or passes `/v1/responses` through directly (`wire_mode = "responses"`).
 
@@ -15,9 +15,12 @@ argument-hint: "[init | config | start | send | status | wait | inbox | cancel |
 Use the registered concurrency-safe Mod tools (`isConcurrencySafe: true`) instead of shell polling:
 
 1. **Preflight**: Call `mcp__relay__WorkerDoctor` (`{ probe: true }`) if endpoint or `codex` health is unverified.
-2. **Launch non-blocking**: Call `mcp__relay__WorkerStart` (`{ prompt, cwd, read_only, sandbox, model, base_url, wire_mode, max_concurrent, instructions }`). Returns `{ job_id, thread_id, status }` (`"running"` or `"queued"`) immediately while live progress renders in the `$.ui.status` bar.
-3. **Wait via automatic wakeup**: End your turn or continue independent work — never poll in a loop. When any worker hits `ask_boss`, completes (`done`), fails, or is cancelled, the Mod wakes main-loop callers via `$.prompt.submit({ wait: false })` and CC subagents via `$.session.send({ to: { agentId } })`.
-4. **Steer / answer / continue**: Call `mcp__relay__WorkerSend` (`{ job_id, message }`) to steer a `running` turn (`turn/steer`), answer a `waiting_for_boss` `ask_boss` pause, or start a follow-up turn on a finished thread. Use `mcp__relay__WorkerStatus` to inspect full output and `mcp__relay__WorkerCancel` to interrupt a job.
+2. **Launch non-blocking**: Call `mcp__relay__WorkerStart` (`{ prompt, cwd, read_only, sandbox, model, base_url, wire_mode, max_concurrent, instructions }`). Returns `{ job_id, thread_id, status }` (`"running"` or `"queued"`) immediately.
+3. **Monitor & stop natively**:
+   - Press **`Ctrl+X T`** or run **`/ctasks`** to open the dedicated interactive Relay Agents panel (shows only `relay` workers with true model badge, human-readable step, elapsed time, token usage, `ask_boss` question box, tool call history, and output preview; hotkeys: `↑`/`↓` select, `Enter` expand, `x` cancel, `f` filter, `r` refresh, `q` close).
+   - Main-loop workers also appear natively in **`/tasks`** and under the prompt (**`Shift+↓`**) via zero-token mirror subagents; press **`Enter`** to view live steps or **`x`** to stop a worker immediately.
+4. **Wait via automatic wakeup**: End your turn or continue independent work — never poll in a loop. Terminal completions hand back automatically via native subagent handback (with non-blocking prompt fallback when puppets are unavailable), mid-turn `ask_boss` pauses wake the main loop immediately, and CC subagent callers receive direct agent messages.
+5. **Steer / answer / continue**: Call `mcp__relay__WorkerSend` (`{ job_id, message }`) to steer a `running` turn (`turn/steer`), answer a `waiting_for_boss` `ask_boss` pause, or start a follow-up turn on a finished thread. Use `mcp__relay__WorkerStatus` to inspect full output and `mcp__relay__WorkerCancel` to interrupt a job.
 
 ### Antigravity CLI (`agy`)
 
