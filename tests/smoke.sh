@@ -277,6 +277,39 @@ done
 [ "$(awk '/^# / { print; exit }' "$mutualist/skills/mutualist/SKILL.md")" = "# mutualist ($v)" ] ||
     { echo "mutualist: plugins/mutualist/skills/mutualist/SKILL.md title does not name version $v"; exit 1; }
 
+# relay Claude Code Mod adapter: manifest userConfig + hooks wiring, zero `$.` or claude-code module imports outside
+# hosts/claude-code/ (ignoring generated .claude-plugin/types/), and zero Node imports inside hosts/claude-code/register.ts.
+jq -e '.userConfig | has("base_url") and has("api_key") and has("model") and has("max_concurrent") and has("wire_mode")' "$relay/.claude-plugin/plugin.json" >/dev/null ||
+    { echo "relay: .claude-plugin/plugin.json is missing required userConfig keys"; exit 1; }
+jq -e '.modules == ["../hosts/claude-code/register.ts"]' "$relay/hooks/hooks.json" >/dev/null &&
+    [ -f "$relay/hosts/claude-code/register.ts" ] && [ -f "$relay/tsconfig.json" ] ||
+    { echo "relay: hooks/hooks.json, hosts/claude-code/register.ts, or tsconfig.json is missing/invalid"; exit 1; }
+relay_cc_import="\\b(from|import|require)\\s*\\(?\\s*${q}claude-code(/|$q)"
+relay_host_hits() {
+    { rg -l -uu -g '!*.md' -e '\$\.' -e "$relay_cc_import" "$1" || true; } |
+        rg -v -e '/hosts/claude-code/|/\.claude-plugin/types/' || true
+}
+relay_mod_node_re="\\b(from|import)\\s*\\(?\\s*$q(node:[^\\x22\\x27]+|($node_mods)(/[^\\x22\\x27]*)?)$q"
+relay_mod_node_hits() { rg -n -e "$relay_mod_node_re" -e '\brequire\s*\(' "$1" || true; }
+relay_fix="$tmp/relay-fixtures"
+mkdir -p "$relay_fix/.claude-plugin/types/claude-code" "$relay_fix/hosts/claude-code" "$relay_fix/skills/relay/bin/lib" "$relay_fix/tests"
+printf '%s\n' 'declare const $: unknown;' "import type { Register } from 'claude-code'" >"$relay_fix/.claude-plugin/types/claude-code/index.d.ts"
+printf '%s\n' "import type { Register } from 'claude-code'" '$.ui.status("ok")' >"$relay_fix/hosts/claude-code/register.ts"
+printf '%s\n' "export const isClaude = (s) => s === 'claude-code';" >"$relay_fix/skills/relay/bin/lib/ok.mjs"
+printf '%s\n' 'const sid = await $.session.id()' >"$relay_fix/skills/relay/bin/lib/bad-dollar.mjs"
+printf '%s\n' '#!/usr/bin/env node' 'await $.fs.exists("x")' >"$relay_fix/skills/relay/bin/bad-ext"
+printf '%s\n' "import { test } from 'claude-code/testing'" >"$relay_fix/tests/bad-import.mjs"
+relay_fix_got=$(relay_host_hits "$relay_fix" | sed "s|^$relay_fix/||" | LC_ALL=C sort | tr '\n' ' ')
+[ "$relay_fix_got" = "skills/relay/bin/bad-ext skills/relay/bin/lib/bad-dollar.mjs tests/bad-import.mjs " ] ||
+    { echo "relay: host-isolation fixture check mismatch: $relay_fix_got"; exit 1; }
+printf '%s\n' "import { readFile } from 'node:fs/promises'" >"$relay_fix/mod-bad.ts"
+[ -n "$(relay_mod_node_hits "$relay_fix/mod-bad.ts")" ] || { echo "relay: mod node-import check misses node:fs/promises"; exit 1; }
+[ -z "$(relay_mod_node_hits "$relay_fix/hosts/claude-code/register.ts")" ] || { echo "relay: mod node-import check hits clean register.ts"; exit 1; }
+hits=$(relay_host_hits "$relay")
+[ -z "$hits" ] || { echo "relay: \$. or claude-code import outside hosts/claude-code/:"; printf '%s\n' "$hits"; exit 1; }
+hits=$(relay_mod_node_hits "$relay/hosts/claude-code/register.ts")
+[ -z "$hits" ] || { echo "relay: hosts/claude-code/register.ts must not import Node modules:"; printf '%s\n' "$hits"; exit 1; }
+
 # Every command is a skill of junkd's (/junkd:<name>); no plugin-root commands/ (it would add /junkd:init and a
 # second /junkd:orch from skills/orch/commands).
 for skill in junkd tldr handoff handon ahandoff orch orch-init ctx-limit ctx-tokens statusline tools explain dashboard direction task-draft deep-research security-audit; do
