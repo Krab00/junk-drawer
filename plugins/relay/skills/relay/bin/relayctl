@@ -22,7 +22,6 @@ import {
   readConfigFile,
   redactConfig,
   redactFileConfig,
-  resolveConfig,
   resolveConfigWithDetails,
   resolvePaths,
   validateConfigEntry,
@@ -45,7 +44,21 @@ function parseDurationMs(raw, fallback = 30_000) {
   throw new Error(`Invalid duration "${raw}" (expected ms or Ns, e.g. 5000 or 10s)`);
 }
 
-function parseCliArgs(argv) {
+const SEND_KNOWN_FLAGS = new Set([
+  'job',
+  'message',
+  'text',
+  'socket',
+  'relay-home',
+  'junk-drawer-home',
+  'state-dir',
+  'config',
+  'help',
+]);
+
+const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+
+export function parseCliArgs(argv) {
   const args = [...argv];
   const command = args.shift() || 'help';
   const flags = {};
@@ -57,6 +70,27 @@ function parseCliArgs(argv) {
       positionals.push(...args.slice(i + 1));
       break;
     }
+
+    // For `relayctl send`, once `<job_id>` is known (via --job or first positional), treat any
+    // non-flag or unrecognized `-...` token (e.g. `relayctl send job-1 "- fix lint"`) and all
+    // following tokens as the literal message payload instead of failing with Unknown short option.
+    if (
+      command === 'send' &&
+      (Boolean(flags.job) || positionals.length >= 1) &&
+      flags.message === undefined &&
+      flags.text === undefined &&
+      a.startsWith('-') &&
+      a !== '-'
+    ) {
+      const eq = a.indexOf('=');
+      const maybeKey = a.startsWith('--') ? (eq !== -1 ? a.slice(2, eq) : a.slice(2)) : null;
+      const isKnownSendFlag = a === '-h' || (maybeKey !== null && SEND_KNOWN_FLAGS.has(maybeKey));
+      if (!isKnownSendFlag) {
+        positionals.push(...args.slice(i));
+        break;
+      }
+    }
+
     if (!a.startsWith('-') || a === '-' || /^-\d+(?:\.\d+)?$/.test(a)) {
       positionals.push(a);
       continue;
@@ -92,10 +126,12 @@ function parseCliArgs(argv) {
     }
 
     if (key === 'any') {
-      if (hasInlineVal) {
-        flags.any = inlineVal.split(',').map((s) => s.trim()).filter(Boolean);
-      } else {
+      if (!Array.isArray(flags.any)) {
         flags.any = [];
+      }
+      if (hasInlineVal) {
+        flags.any.push(...inlineVal.split(',').map((s) => s.trim()).filter(Boolean));
+      } else {
         while (i + 1 < args.length && !args[i + 1].startsWith('-')) {
           flags.any.push(args[++i]);
         }
@@ -218,6 +254,62 @@ function rpcSubscribe(socketPath, params, onEvent) {
   });
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function tryAcquireSpawnLock(spawnLockPath, staleMs = 15_000) {
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(spawnLockPath, 'wx', 0o600);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, started_at: Date.now(), token }));
+      fs.closeSync(fd);
+      return {
+        release() {
+          try {
+            const raw = fs.readFileSync(spawnLockPath, 'utf8');
+            if (JSON.parse(raw)?.token === token) {
+              fs.rmSync(spawnLockPath, { force: true });
+            }
+          } catch {}
+        },
+      };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      let isStale = false;
+      try {
+        const st = fs.lstatSync(spawnLockPath);
+        const raw = fs.readFileSync(spawnLockPath, 'utf8');
+        const parsed = JSON.parse(raw);
+        const ageMs = Date.now() - (parsed?.started_at || st.mtimeMs);
+        if ((parsed?.pid && !isPidAlive(parsed.pid)) || ageMs > staleMs) {
+          isStale = true;
+        }
+      } catch {
+        try {
+          const st = fs.lstatSync(spawnLockPath);
+          if (Date.now() - st.mtimeMs > 2000) isStale = true;
+        } catch {}
+      }
+      if (isStale) {
+        try {
+          fs.rmSync(spawnLockPath, { force: true });
+        } catch {}
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
 async function ensureDaemon(cfg, env = process.env) {
   const socketPath = cfg.paths.socketPath;
   try {
@@ -231,36 +323,65 @@ async function ensureDaemon(cfg, env = process.env) {
   ensureRelayDirs(cfg.paths, { includeState: true });
   const selfDir = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
   const relaydPath = path.join(selfDir, 'relayd');
-
-  const logFd = fs.openSync(cfg.paths.logPath, 'a', 0o600);
-  const spawnEnv = {
-    ...env,
-    RELAY_HOME: cfg.paths.relayHome,
-    RELAY_SOCK: cfg.paths.socketPath,
-    RELAY_STATE_DIR: cfg.paths.stateDir,
-    RELAY_CONFIG: cfg.paths.configFile,
-  };
-
-  try {
-    const child = spawn(process.execPath, [relaydPath, '--foreground'], {
-      env: spawnEnv,
-      detached: true,
-      stdio: ['ignore', logFd, logFd],
-    });
-    child.unref();
-  } finally {
-    fs.closeSync(logFd);
-  }
+  const spawnLockPath = path.join(cfg.paths.stateDir, 'relayd.spawn.lock');
 
   const deadline = Date.now() + 8000;
-  let delay = 25;
+  let waitDelay = 25;
+
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, delay));
-    delay = Math.min(80, delay + 10);
+    const lock = tryAcquireSpawnLock(spawnLockPath);
+    if (lock) {
+      try {
+        // Re-check ping inside the exclusive spawn lock in case a prior spawner just brought relayd up.
+        try {
+          return await rpcCall(socketPath, 'ping', {}, 1500);
+        } catch (err) {
+          if (err?.code !== 'ENOENT' && err?.code !== 'ECONNREFUSED' && err?.code !== 'ECONNRESET') {
+            throw err;
+          }
+        }
+
+        const logFd = fs.openSync(cfg.paths.logPath, 'a', 0o600);
+        const spawnEnv = {
+          ...env,
+          RELAY_HOME: cfg.paths.relayHome,
+          RELAY_SOCK: cfg.paths.socketPath,
+          RELAY_STATE_DIR: cfg.paths.stateDir,
+          RELAY_CONFIG: cfg.paths.configFile,
+        };
+
+        try {
+          const child = spawn(process.execPath, [relaydPath, '--foreground'], {
+            env: spawnEnv,
+            detached: true,
+            stdio: ['ignore', logFd, logFd],
+          });
+          child.unref();
+        } finally {
+          fs.closeSync(logFd);
+        }
+
+        let pollDelay = 25;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, pollDelay));
+          pollDelay = Math.min(80, pollDelay + 10);
+          try {
+            return await rpcCall(socketPath, 'ping', {}, 1500);
+          } catch {}
+        }
+      } finally {
+        lock.release();
+      }
+      break;
+    }
+
+    await new Promise((r) => setTimeout(r, waitDelay));
+    waitDelay = Math.min(80, waitDelay + 10);
     try {
       return await rpcCall(socketPath, 'ping', {}, 1500);
     } catch {}
   }
+
   throw new Error(`Timed out waiting for relayd to listen on ${socketPath}`);
 }
 
@@ -798,9 +919,12 @@ Usage:
   relayctl config unset <key> [--json]
   relayctl start --prompt <text> [--cwd <dir>] [--model <id>] [--base-url <url>]
                  [--api-key <key>] [--wire-mode <chat_bridge|responses>]
-                 [--max-concurrent <1..64>] [--read-only] [--caller <id>]
+                 [--max-concurrent <1..64>] [--read-only]
+                 [--sandbox <read-only|workspace-write|danger-full-access>]
+                 [--instructions <text>] [--caller <id>]
                  [--caller-host <auto|claude|codex|agy>]
-  relayctl send <job_id> <message>
+  relayctl send --job <job_id> --message <message>
+  relayctl send <job_id> [--] <message>
   relayctl status [job_id]
   relayctl wait [--any <job_ids...>] [--timeout <ms|Ns>]
   relayctl inbox [--peek] [--caller <id>] [--all]
@@ -808,7 +932,7 @@ Usage:
   relayctl subscribe [job_id] [--until-terminal]
   relayctl context [--cwd <dir>] [--caller-host <auto|claude|codex|agy>]
   relayctl mcp
-  relayctl doctor [--probe] [--no-spawn]
+  relayctl doctor [--probe] [--no-spawn] [--json]
   relayctl shutdown
 `);
 }
@@ -830,9 +954,9 @@ async function main() {
     api_key: flags['api-key'],
     model: flags.model,
     wire_mode: flags['wire-mode'],
-    max_concurrent: flags['max-concurrent'] !== undefined ? Number(flags['max-concurrent']) : undefined,
-    mcp_idle_ttl_s: flags['mcp-idle-ttl-s'] !== undefined ? Number(flags['mcp-idle-ttl-s']) : undefined,
-    mcp_idle_ttl_ms: flags['mcp-idle-ttl-ms'] !== undefined ? Number(flags['mcp-idle-ttl-ms']) : undefined,
+    max_concurrent: flags['max-concurrent'] !== undefined ? flags['max-concurrent'] : undefined,
+    mcp_idle_ttl_s: flags['mcp-idle-ttl-s'] !== undefined ? flags['mcp-idle-ttl-s'] : undefined,
+    mcp_idle_ttl_ms: flags['mcp-idle-ttl-ms'] !== undefined ? flags['mcp-idle-ttl-ms'] : undefined,
   };
 
   if (command === 'init') {
@@ -845,7 +969,8 @@ async function main() {
     return;
   }
 
-  const cfg = resolveConfig(cfgOptions, process.env);
+  const cfgDetails = resolveConfigWithDetails(cfgOptions, process.env);
+  const cfg = cfgDetails.config;
 
   if (command === 'shutdown' || command === 'stop') {
     try {
@@ -918,22 +1043,28 @@ async function main() {
         read_only: Boolean(flags['read-only']),
         caller_id: flags.caller || 'default',
       };
-      if (flags['base-url'] || process.env.RELAY_BASE_URL || process.env.ASV_BASE_URL) {
+      if (cfgDetails.sources.base_url !== 'default') {
         rpcParams.base_url = cfg.base_url;
       }
-      if (flags['api-key'] !== undefined || process.env.ASV_API_KEY || process.env.RELAY_API_KEY) {
+      if (cfgDetails.sources.api_key !== 'none' && cfg.api_key) {
         rpcParams.api_key = cfg.api_key;
       }
-      if (flags.model || process.env.RELAY_MODEL || process.env.ASV_MODEL) {
+      if (cfgDetails.sources.model !== 'unset' && cfg.model) {
         rpcParams.model = cfg.model;
       }
-      if (flags['wire-mode'] || process.env.RELAY_WIRE_MODE) {
+      if (cfgDetails.sources.wire_mode !== 'default') {
         rpcParams.wire_mode = cfg.wire_mode;
       }
-      if (flags['max-concurrent'] !== undefined || process.env.RELAY_MAX_CONCURRENT) {
+      if (cfgDetails.sources.max_concurrent !== 'default') {
         rpcParams.max_concurrent = cfg.max_concurrent;
       }
-      if (flags.sandbox) rpcParams.sandbox = flags.sandbox;
+      if (flags.sandbox !== undefined) {
+        const sb = String(flags.sandbox).trim();
+        if (!ALLOWED_SANDBOXES.has(sb)) {
+          throw new Error(`Invalid sandbox "${flags.sandbox}" (expected read-only, workspace-write, or danger-full-access)`);
+        }
+        rpcParams.sandbox = sb;
+      }
       if (flags.instructions) rpcParams.developer_instructions = flags.instructions;
       if (flags['caller-host']) rpcParams.caller_host = flags['caller-host'];
       const result = await rpcCall(cfg.paths.socketPath, 'start', rpcParams, 15_000);
@@ -962,7 +1093,7 @@ async function main() {
 
     case 'wait': {
       const anyIds = Array.isArray(flags.any) ? flags.any : [];
-      const jobIds = [...anyIds, ...positionals].filter(Boolean);
+      const jobIds = [...new Set([...anyIds, ...positionals].filter(Boolean))];
       const timeoutMs = parseDurationMs(flags.timeout, 30_000);
       const result = await rpcCall(
         cfg.paths.socketPath,

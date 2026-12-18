@@ -76,7 +76,7 @@ Or use environment overrides per shell (`ASV_API_KEY`, `RELAY_MODEL`, `RELAY_BAS
 
 ### Unified Home & Configuration Precedence (highest to lowest)
 
-1. **Per-call CLI / RPC / Mod flags**: `--base-url`, `--api-key`, `--model`, `--max-concurrent`, `--wire-mode` (or `WorkerStart` arguments).
+1. **Per-call CLI / RPC / Mod flags**: CLI/RPC flags `--base-url`, `--api-key`, `--model`, `--max-concurrent`, `--wire-mode` (or `WorkerStart` arguments `base_url`, `model`, `max_concurrent`, `wire_mode`, `sandbox` — `api_key` is never a `WorkerStart` argument and is resolved strictly from Claude Code `userConfig`, environment variables, or `config.json`).
 2. **Environment variables**:
    - `base_url`: `RELAY_BASE_URL` -> `ASV_BASE_URL` -> config file -> `"https://llm.elibra.ai/v1"`
    - `api_key`: `ASV_API_KEY` -> `RELAY_API_KEY` -> config file `api_key` -> config file `api_key_file` -> `""` (optional for unauthenticated local gateways)
@@ -148,8 +148,8 @@ Invoke `/relay:relay` (staged under `skills/relay:relay/`). Use `./bin/relayctl`
 # 2. Launch reactive wait in background via run_command (WaitMsBeforeAsync: 500; NO sleep loops)
 ./bin/relayctl wait --any <job_1> <job_2> --timeout 60s
 
-# 3. When woken on waiting_for_boss or running steer:
-./bin/relayctl send <job_id> "Proceed with option B"
+# 3. When woken on waiting_for_boss or running steer (--job/--message or -- safely handles leading "-"):
+./bin/relayctl send --job <job_id> --message "Proceed with option B"
 
 # 4. Drain queued events or inspect status:
 ./bin/relayctl inbox
@@ -167,8 +167,8 @@ Invoke `$relay` and run `./bin/relayctl` inside the installed skill directory (`
 # Block reactively until any worker needs ask_boss or completes
 ./bin/relayctl wait --any <job_id> --timeout 60s
 
-# Steer mid-turn, answer ask_boss, or run a follow-up turn on the same thread
-./bin/relayctl send <job_id> "Use the strict validator"
+# Steer mid-turn, answer ask_boss, or run a follow-up turn on the same thread (safe even for leading "-")
+./bin/relayctl send --job <job_id> --message "Use the strict validator"
 
 # Inspect / drain / cancel
 ./bin/relayctl status [job_id]

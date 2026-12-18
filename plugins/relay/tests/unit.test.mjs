@@ -239,11 +239,12 @@ describe('config.mjs', () => {
     assert.equal(fileRedacted.model, 'cfg-model');
   });
 
-  it('clamps max_concurrent in resolveConfig and rejects invalid inputs', () => {
+  it('rejects out-of-range, empty, and invalid max_concurrent inputs in resolveConfig', () => {
     const tmp = makeTmpDir();
     const env = { HOME: tmp };
-    assert.equal(resolveConfig({ max_concurrent: 0 }, env).max_concurrent, 1);
-    assert.equal(resolveConfig({ max_concurrent: 99 }, env).max_concurrent, 64);
+    assert.throws(() => resolveConfig({ max_concurrent: 0 }, env), /Invalid max_concurrent/);
+    assert.throws(() => resolveConfig({ max_concurrent: 99 }, env), /Invalid max_concurrent/);
+    assert.throws(() => resolveConfig({ max_concurrent: '' }, env), /Invalid max_concurrent/);
     assert.throws(() => resolveConfig({ max_concurrent: 'not-a-num' }, env), /Invalid max_concurrent/);
     assert.throws(() => resolveConfig({ wire_mode: 'grpc' }, env), /Invalid wire_mode/);
     assert.throws(() => resolveConfig({ base_url: 'ftp://bad.invalid' }, env), /Unsupported base_url/);

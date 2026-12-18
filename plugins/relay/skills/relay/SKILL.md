@@ -1,7 +1,7 @@
 ---
 name: relay
 description: Spawn, steer, monitor, pause/answer (ask_boss), and resume concurrent background worker jobs. Use when delegating non-blocking subtasks to parallel workers via relayctl/relayd or Claude Code WorkerStart/WorkerSend tools.
-argument-hint: "[init | config | start | send | status | wait | inbox | cancel | subscribe | doctor]"
+argument-hint: "[init | config | start | send | status | wait | inbox | cancel | subscribe | context | mcp | doctor | shutdown]"
 ---
 
 # relay (0.1.0)
@@ -15,7 +15,7 @@ argument-hint: "[init | config | start | send | status | wait | inbox | cancel |
 Use the registered concurrency-safe Mod tools (`isConcurrencySafe: true`) instead of shell polling:
 
 1. **Preflight**: Call `mcp__relay__WorkerDoctor` (`{ probe: true }`) if endpoint or `codex` health is unverified.
-2. **Launch non-blocking**: Call `mcp__relay__WorkerStart` (`{ prompt, cwd, read_only, model, base_url, wire_mode, max_concurrent, instructions }`). Returns `{ job_id, thread_id, status }` (`"running"` or `"queued"`) immediately while live progress renders in the `$.ui.status` bar.
+2. **Launch non-blocking**: Call `mcp__relay__WorkerStart` (`{ prompt, cwd, read_only, sandbox, model, base_url, wire_mode, max_concurrent, instructions }`). Returns `{ job_id, thread_id, status }` (`"running"` or `"queued"`) immediately while live progress renders in the `$.ui.status` bar.
 3. **Wait via automatic wakeup**: End your turn or continue independent work — never poll in a loop. When any worker hits `ask_boss`, completes (`done`), fails, or is cancelled, the Mod wakes main-loop callers via `$.prompt.submit({ wait: false })` and CC subagents via `$.session.send({ to: { agentId } })`.
 4. **Steer / answer / continue**: Call `mcp__relay__WorkerSend` (`{ job_id, message }`) to steer a `running` turn (`turn/steer`), answer a `waiting_for_boss` `ask_boss` pause, or start a follow-up turn on a finished thread. Use `mcp__relay__WorkerStatus` to inspect full output and `mcp__relay__WorkerCancel` to interrupt a job.
 
@@ -35,9 +35,9 @@ Invoke `./bin/relayctl` directly from this skill directory (`/relay:relay`, wher
    ```
    End your turn (or work on other tasks) while it waits; the system wakes you as soon as any worker finishes or calls `ask_boss` (`status: "waiting_for_boss"`).
 3. **Respond & resume**:
-   - If `triggered.status === "waiting_for_boss"`, reply via `./bin/relayctl send <job_id> "<answer>"`, then launch another background `./bin/relayctl wait --any <remaining_job_ids...> --timeout 60s` (`WaitMsBeforeAsync: 500`).
-   - While `running`, steer mid-turn anytime via `./bin/relayctl send <job_id> "<directive>"`.
-   - After `done`/`failed`/`cancelled`, send a follow-up turn on the same `thread_id` via `./bin/relayctl send <job_id> "<prompt>"`.
+   - If `triggered.status === "waiting_for_boss"`, reply via `./bin/relayctl send --job <job_id> --message "<answer>"` (or `./bin/relayctl send <job_id> -- "<answer>"`; positional messages starting with `-` are also handled safely), then launch another background `./bin/relayctl wait --any <remaining_job_ids...> --timeout 60s` (`WaitMsBeforeAsync: 500`).
+   - While `running`, steer mid-turn anytime via `./bin/relayctl send --job <job_id> --message "<directive>"`.
+   - After `done`/`failed`/`cancelled`, send a follow-up turn on the same `thread_id` via `./bin/relayctl send --job <job_id> --message "<prompt>"`.
 4. **Inspect & drain**:
    - `./bin/relayctl status [job_id]`
    - `./bin/relayctl inbox [--peek]`
@@ -58,8 +58,8 @@ Codex drops plugin-root symlinks on install, so always run `./bin/relayctl` dire
    - `./bin/relayctl wait --any <active_job_ids...> --timeout 60s` — returns as soon as any target worker reaches `waiting_for_boss`, `done`, `failed`, or `cancelled`.
    - `./bin/relayctl inbox` (or `--peek`) — read and drain queued `ask_boss` questions and completion notifications.
 3. **Steer / answer / follow up / cancel**:
-   - `./bin/relayctl send <job_id> "<message>"` — mid-turn `turn/steer` when `running`, `ask_boss` answer when `waiting_for_boss`, or follow-up `turn/start` after completion.
-   - `./bin/relayctl status [job_id]`, `./bin/relayctl cancel <job_id>`, `./bin/relayctl doctor [--probe --json]`.
+   - `./bin/relayctl send --job <job_id> --message "<message>"` (or `./bin/relayctl send <job_id> -- "<message>"`, safe even when `<message>` begins with `-`) — mid-turn `turn/steer` when `running`, `ask_boss` answer when `waiting_for_boss`, or follow-up `turn/start` after completion.
+   - `./bin/relayctl status [job_id]`, `./bin/relayctl cancel <job_id>`, `./bin/relayctl doctor [--probe --json]`, `./bin/relayctl shutdown`.
 
 ## 3-Layer Discovery, Trust Gate & Pooled MCP Hub
 
