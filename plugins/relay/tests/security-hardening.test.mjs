@@ -7,7 +7,12 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { RelayJobManager, buildMcpDynamicTools } from '../skills/relay/bin/lib/app-server.mjs';
+import {
+  RelayJobManager,
+  buildCodexConfigToml,
+  buildMcpDynamicTools,
+  detectLinuxSandboxMode,
+} from '../skills/relay/bin/lib/app-server.mjs';
 import { createBridgeServer, responsesToChatCompletionsBody } from '../skills/relay/bin/lib/bridge.mjs';
 import { resolveConfig } from '../skills/relay/bin/lib/config.mjs';
 import {
@@ -1073,5 +1078,264 @@ describe('Slice A — relayd lock/socket race, 0600 umask & already-terminal sub
     assert.equal(lines[0]?.result?.subscribed, true);
     assert.equal(lines[1]?.event?.type, 'job.done');
     assert.equal(lines[1]?.event?.job_id, started.job_id);
+  });
+});
+
+// ============================================================================
+// 6. Linux Sandbox Auto-Fallback (bwrap -> use_legacy_landlock)
+// ============================================================================
+describe('Linux sandbox mode detection & Landlock fallback', () => {
+  it('handles non_linux, bwrap_ok, bwrap_blocked_fallback_landlock, probe failures, and RELAY_LINUX_SANDBOX overrides', () => {
+    let calls = [];
+    const trackingProbe = (resList) => (bin, args, opts) => {
+      calls.push({ bin, args, opts });
+      return resList.shift();
+    };
+
+    // 1. Non-Linux always returns default without probing.
+    assert.deepEqual(
+      detectLinuxSandboxMode({
+        codexBin: 'codex',
+        platform: 'darwin',
+        env: { RELAY_LINUX_SANDBOX: 'landlock' },
+        runProbe: trackingProbe([]),
+      }),
+      { mode: 'default', useLegacyLandlock: false, reason: 'non_linux' },
+    );
+    assert.equal(calls.length, 0);
+
+    // 2. bwrap_ok on Linux: single probe, scrubs sensitive env keys.
+    calls = [];
+    const bwrapRes = detectLinuxSandboxMode({
+      codexBin: '/usr/bin/codex',
+      platform: 'linux',
+      env: { PATH: '/usr/bin', ASV_API_KEY: 'secret-1', RELAY_BRIDGE_TOKEN: 'secret-2' },
+      runProbe: trackingProbe([{ status: 0, stdout: '', stderr: '' }]),
+    });
+    assert.deepEqual(bwrapRes, { mode: 'bwrap', useLegacyLandlock: false, reason: 'bwrap_ok' });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].bin, '/usr/bin/codex');
+    assert.deepEqual(calls[0].args, ['sandbox', '--', '/bin/true']);
+    assert.equal(calls[0].opts.timeout, 3000);
+    assert.deepEqual(calls[0].opts.stdio, ['ignore', 'pipe', 'pipe']);
+    assert.equal(calls[0].opts.env.ASV_API_KEY, undefined);
+    assert.equal(calls[0].opts.env.RELAY_BRIDGE_TOKEN, undefined);
+
+    // 3. AppArmor/userns bwrap failure falls back cleanly to Landlock when second probe passes.
+    for (const errLine of [
+      'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted',
+      'bwrap: setting up uid map: Permission denied',
+      'Operation not permitted',
+    ]) {
+      calls = [];
+      const fallbackRes = detectLinuxSandboxMode({
+        codexBin: 'codex',
+        platform: 'linux',
+        env: {},
+        runProbe: trackingProbe([
+          { status: 1, stdout: '', stderr: errLine },
+          { status: 0, stdout: '', stderr: '' },
+        ]),
+      });
+      assert.deepEqual(fallbackRes, {
+        mode: 'landlock',
+        useLegacyLandlock: true,
+        reason: 'bwrap_blocked_fallback_landlock',
+      });
+      assert.equal(calls.length, 2);
+      assert.deepEqual(calls[0].args, ['sandbox', '--', '/bin/true']);
+      assert.deepEqual(calls[1].args, ['sandbox', '-c', 'features.use_legacy_landlock=true', '--', '/bin/true']);
+    }
+
+    // 4. If both bwrap and landlock fail, never disable sandboxing.
+    calls = [];
+    assert.deepEqual(
+      detectLinuxSandboxMode({
+        codexBin: 'codex',
+        platform: 'linux',
+        env: {},
+        runProbe: trackingProbe([
+          { status: 1, stdout: '', stderr: 'bwrap: Failed RTM_NEWADDR: Operation not permitted' },
+          { status: 1, stdout: '', stderr: 'landlock unsupported' },
+        ]),
+      }),
+      { mode: 'default', useLegacyLandlock: false, reason: 'landlock_probe_failed' },
+    );
+
+    // 5. Unrelated bwrap probe failure does not trigger landlock fallback.
+    calls = [];
+    assert.deepEqual(
+      detectLinuxSandboxMode({
+        codexBin: 'codex',
+        platform: 'linux',
+        env: {},
+        runProbe: trackingProbe([{ status: 2, stdout: '', stderr: 'unknown subcommand' }]),
+      }),
+      { mode: 'default', useLegacyLandlock: false, reason: 'bwrap_probe_failed' },
+    );
+    assert.equal(calls.length, 1);
+
+    // 6. RELAY_LINUX_SANDBOX=bwrap|landlock overrides skip probing; invalid overrides are rejected.
+    calls = [];
+    assert.deepEqual(
+      detectLinuxSandboxMode({
+        codexBin: 'codex',
+        platform: 'linux',
+        env: { RELAY_LINUX_SANDBOX: 'bwrap' },
+        runProbe: trackingProbe([]),
+      }),
+      { mode: 'bwrap', useLegacyLandlock: false, reason: 'override_bwrap' },
+    );
+    assert.deepEqual(
+      detectLinuxSandboxMode({
+        codexBin: 'codex',
+        platform: 'linux',
+        env: { RELAY_LINUX_SANDBOX: 'landlock' },
+        runProbe: trackingProbe([]),
+      }),
+      { mode: 'landlock', useLegacyLandlock: true, reason: 'override_landlock' },
+    );
+    assert.equal(calls.length, 0);
+
+    for (const badOverride of ['danger-full-access', 'none', 'off', 'disabled']) {
+      assert.throws(
+        () =>
+          detectLinuxSandboxMode({
+            codexBin: 'codex',
+            platform: 'linux',
+            env: { RELAY_LINUX_SANDBOX: badOverride },
+          }),
+        /Invalid RELAY_LINUX_SANDBOX/,
+      );
+    }
+  });
+
+  it('writes [features] use_legacy_landlock = true to codex-home/config.toml, passes -c flag, and exposes linux_sandbox in ping/doctor', async () => {
+    const plainToml = buildCodexConfigToml('http://127.0.0.1:9999/v1');
+    assert.equal(plainToml.includes('use_legacy_landlock'), false);
+    const landlockToml = buildCodexConfigToml('http://127.0.0.1:9999/v1', { useLegacyLandlock: true });
+    assert.ok(landlockToml.includes('[features]\nuse_legacy_landlock = true\n'));
+
+    const tmp = makeTmpDir();
+    const argsLog = path.join(tmp, 'codex-args.json');
+    const fakeCodex = writeFakeCodexScript(
+      tmp,
+      `
+      import fs from 'node:fs';
+      if (process.argv[2] === 'app-server') {
+        fs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));
+      }
+      process.stdin.setEncoding('utf8');
+      let buf = '';
+      process.stdin.on('data', (d) => {
+        buf += d;
+        const lines = buf.split('\\n');
+        buf = lines.pop();
+        for (const l of lines) {
+          if (!l.trim()) continue;
+          const msg = JSON.parse(l);
+          if (msg.method === 'initialize') {
+            process.stdout.write(JSON.stringify({ id: msg.id, result: { ok: true } }) + '\\n');
+          } else if (msg.method === 'thread/start') {
+            process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'thr_sb_1' } } }) + '\\n');
+          } else if (msg.id !== undefined) {
+            process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+          }
+        }
+      });
+      `,
+    );
+
+    const cfg = resolveConfig({ state_dir: tmp }, { HOME: tmp, PATH: process.env.PATH });
+    // Pre-populate stale config.toml with use_legacy_landlock=true to verify probe resets clean base config first.
+    fs.mkdirSync(cfg.paths.codexHome, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(cfg.paths.codexHome, 'config.toml'),
+      buildCodexConfigToml('http://127.0.0.1:1/v1', { useLegacyLandlock: true }),
+      { mode: 0o600 },
+    );
+
+    const fakeBridge = {
+      port: 12345,
+      baseUrl: 'http://127.0.0.1:12345',
+      token: 'tok',
+      registerRoute: (id) => `http://127.0.0.1:12345/route/${id}/v1`,
+      bindThread() {},
+      unregisterRoute() {},
+    };
+    const seenProbeTomls = [];
+    const manager = new RelayJobManager({
+      config: cfg,
+      bridge: fakeBridge,
+      codexBin: fakeCodex,
+      env: { HOME: tmp, PATH: process.env.PATH },
+      platform: 'linux',
+      runProbe: (_bin, args, opts) => {
+        if (args[1] === '--') {
+          seenProbeTomls.push(fs.readFileSync(path.join(opts.env.CODEX_HOME, 'config.toml'), 'utf8'));
+          return { status: 1, stdout: '', stderr: 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    registerCleanup(() => manager.shutdown());
+
+    await manager.init();
+
+    // During initial bwrap probe, codex-home/config.toml had NOT enabled use_legacy_landlock yet.
+    assert.equal(seenProbeTomls.length, 1);
+    assert.equal(seenProbeTomls[0].includes('use_legacy_landlock'), false);
+
+    // Final codex-home/config.toml + spawned app-server argv + getStats().linux_sandbox reflect fallback.
+    const writtenToml = fs.readFileSync(path.join(cfg.paths.codexHome, 'config.toml'), 'utf8');
+    assert.ok(writtenToml.includes('[features]\nuse_legacy_landlock = true\n'));
+    const spawnedArgs = JSON.parse(fs.readFileSync(argsLog, 'utf8'));
+    assert.deepEqual(spawnedArgs, ['app-server', '-c', 'features.use_legacy_landlock=true', '--listen', 'stdio://']);
+    assert.deepEqual(manager.getStats().linux_sandbox, {
+      mode: 'landlock',
+      use_legacy_landlock: true,
+      reason: 'bwrap_blocked_fallback_landlock',
+    });
+
+    // End-to-end relayd ping + doctor RPC exposure with RELAY_LINUX_SANDBOX=landlock (or bwrap on non-Linux -> default).
+    if (process.platform === 'linux') {
+      const daemonDir = path.join(tmp, 'daemon-state');
+      fs.mkdirSync(daemonDir, { recursive: true, mode: 0o700 });
+      const sock = path.join(daemonDir, 'relayd.sock');
+      const daemon = await startRelayDaemon(
+        { codexBin: fakeCodex, quiet: true },
+        { HOME: tmp, PATH: process.env.PATH, RELAY_STATE_DIR: daemonDir, RELAY_SOCK: sock, RELAY_LINUX_SANDBOX: 'landlock' },
+      );
+      registerCleanup(() => daemon.shutdown());
+
+      const rpc = (method) =>
+        new Promise((resolve, reject) => {
+          const client = net.createConnection(sock, () => {
+            client.write(`${JSON.stringify({ id: 1, method, params: {} })}\n`);
+          });
+          let buf = '';
+          client.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            const nl = buf.indexOf('\n');
+            if (nl !== -1) {
+              const res = JSON.parse(buf.slice(0, nl));
+              client.destroy();
+              resolve(res.result);
+            }
+          });
+          client.on('error', reject);
+        });
+
+      const pingRes = await rpc('ping');
+      const docRes = await rpc('doctor');
+      assert.deepEqual(pingRes.linux_sandbox, {
+        mode: 'landlock',
+        use_legacy_landlock: true,
+        reason: 'override_landlock',
+      });
+      assert.deepEqual(docRes.linux_sandbox, pingRes.linux_sandbox);
+      const daemonToml = fs.readFileSync(path.join(daemonDir, 'codex-home', 'config.toml'), 'utf8');
+      assert.ok(daemonToml.includes('[features]\nuse_legacy_landlock = true\n'));
+    }
   });
 });

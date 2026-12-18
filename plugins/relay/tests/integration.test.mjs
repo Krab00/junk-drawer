@@ -78,6 +78,7 @@ function cleanIsolatedEnv(extra = {}) {
     'ASV_MODEL',
     'RELAY_WIRE_MODE',
     'RELAY_MAX_CONCURRENT',
+    'RELAY_LINUX_SANDBOX',
     'XDG_CONFIG_HOME',
     'XDG_STATE_HOME',
   ]) {
