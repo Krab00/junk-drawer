@@ -187,6 +187,11 @@ class StdioMcpClient extends EventEmitter {
       }
     });
 
+    this.child.stdin.on('error', (err) => {
+      this.logger(`mcp(${this.spec.name}) stdin error: ${err?.code || err?.message || err}`);
+      this._handleExit(null, null, err);
+    });
+
     this.child.on('error', (err) => {
       this._handleExit(null, null, err);
     });
@@ -256,14 +261,23 @@ class StdioMcpClient extends EventEmitter {
     this.emit('exit', { code, signal, reason });
   }
 
-  _write(payload) {
-    if (!this.child || this.closed || !this.child.stdin.writable) return false;
-    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
-    return true;
+  _write(payload, onError = null) {
+    if (!this.child || this.closed || !this.child.stdin || !this.child.stdin.writable) return false;
+    try {
+      this.child.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
+        if (err && onError) {
+          onError(err);
+        }
+      });
+      return true;
+    } catch (err) {
+      if (onError) onError(err);
+      return false;
+    }
   }
 
   request(method, params = {}, timeoutMs = this.callTimeoutMs) {
-    if (!this.child || this.closed || !this.child.stdin.writable) {
+    if (!this.child || this.closed || !this.child.stdin || !this.child.stdin.writable) {
       return Promise.reject(new Error(`MCP stdio client "${this.spec.name}" is closed`));
     }
     const id = this.nextId++;
@@ -276,7 +290,22 @@ class StdioMcpClient extends EventEmitter {
             }, timeoutMs)
           : null;
       this.pending.set(id, { resolve, reject, timer });
-      this._write({ jsonrpc: '2.0', id, method, params });
+      const ok = this._write({ jsonrpc: '2.0', id, method, params }, (err) => {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          entry.reject(err);
+        }
+      });
+      if (!ok) {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          entry.reject(new Error(`MCP stdio client "${this.spec.name}" stdin is not writable`));
+        }
+      }
     });
   }
 
@@ -355,42 +384,84 @@ class StdioMcpClient extends EventEmitter {
 
 /**
  * Parse Streamable HTTP response (application/json or text/event-stream) for matching JSON-RPC id.
+ * For text/event-stream, reads incrementally via res.body.getReader() and returns immediately
+ * once the frame matching expectedId arrives (cancelling the reader so open SSE streams never hang).
  */
 async function readHttpJsonRpcResponse(res, expectedId) {
   if (res.status === 202 || res.status === 204) {
-    await res.arrayBuffer().catch(() => {});
+    await res.body?.cancel?.().catch(() => {});
     return null;
   }
   const ctype = (res.headers.get('content-type') || '').toLowerCase();
-  const bodyText = await res.text();
-  if (!bodyText.trim()) return null;
 
   if (ctype.includes('text/event-stream')) {
-    const blocks = bodyText.split(/\r?\n\r?\n/);
+    if (!res.body) return null;
+    if (expectedId === undefined) {
+      await res.body.cancel().catch(() => {});
+      return null;
+    }
+    const reader = res.body.getReader();
+    const decoder = new StringDecoder('utf8');
+    let buffer = '';
     let fallbackMsg = null;
-    for (const block of blocks) {
+    let streamDone = false;
+
+    const inspectBlock = (block) => {
       const dataLines = block
         .split(/\r?\n/)
         .filter((l) => l.startsWith('data:'))
         .map((l) => l.slice(5).trimStart());
-      if (dataLines.length === 0) continue;
+      if (dataLines.length === 0) return null;
       const payload = dataLines.join('\n').trim();
-      if (!payload || payload === '[DONE]') continue;
+      if (!payload || payload === '[DONE]') return null;
       let msg;
       try {
         msg = JSON.parse(payload);
       } catch {
-        continue;
+        return null;
       }
-      if (expectedId !== undefined && msg.id === expectedId) {
+      if (msg && msg.id === expectedId) {
         return msg;
       }
-      if (msg.result !== undefined || msg.error !== undefined) {
+      if (msg && (msg.result !== undefined || msg.error !== undefined)) {
         fallbackMsg = msg;
       }
+      return null;
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          streamDone = true;
+          buffer += decoder.end();
+          break;
+        }
+        buffer += decoder.write(value);
+        let sepMatch;
+        while ((sepMatch = /\r?\n\r?\n/.exec(buffer)) !== null) {
+          const block = buffer.slice(0, sepMatch.index);
+          buffer = buffer.slice(sepMatch.index + sepMatch[0].length);
+          const matched = inspectBlock(block);
+          if (matched) {
+            return matched;
+          }
+        }
+      }
+      if (buffer.trim()) {
+        const matched = inspectBlock(buffer);
+        if (matched) return matched;
+      }
+      return fallbackMsg;
+    } finally {
+      if (!streamDone) {
+        await reader.cancel().catch(() => {});
+      }
     }
-    return fallbackMsg;
   }
+
+  const bodyText = await res.text();
+  if (!bodyText.trim()) return null;
 
   const parsed = JSON.parse(bodyText);
   if (Array.isArray(parsed)) {
@@ -441,14 +512,27 @@ class HttpMcpClient extends EventEmitter {
   }
 
   _buildHeaders() {
-    const headers = {
+    const byLower = new Map();
+    const apply = (obj) => {
+      if (!obj || typeof obj !== 'object') return;
+      for (const [k, v] of Object.entries(obj)) {
+        if (typeof k === 'string' && v !== undefined && v !== null) {
+          byLower.set(k.toLowerCase(), [k, String(v)]);
+        }
+      }
+    };
+    apply({
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
-      ...(this.spec.headers || {}),
-      ...this.helperHeaders,
-    };
+    });
+    apply(this.spec.headers);
+    apply(this.helperHeaders);
     if (this.sessionId) {
-      headers['mcp-session-id'] = this.sessionId;
+      byLower.set('mcp-session-id', ['mcp-session-id', this.sessionId]);
+    }
+    const headers = {};
+    for (const [, [k, v]] of byLower.entries()) {
+      headers[k] = v;
     }
     return headers;
   }
@@ -472,6 +556,11 @@ class HttpMcpClient extends EventEmitter {
 
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
+        if (res.status === 401 || res.status === 404) {
+          this.closed = true;
+          this.sessionId = null;
+          this.emit('exit', { code: res.status, signal: null, reason: `HTTP ${res.status}` });
+        }
         const err = new Error(`MCP HTTP ${res.status} from ${this.spec.name}: ${errBody.slice(0, 300)}`);
         err.status = res.status;
         throw err;
@@ -559,6 +648,7 @@ export class McpHub {
     this.logger = logger;
 
     this.pool = new Map();
+    this.closingByKey = new Map();
     this.spawnedTotal = 0;
     this.ttlClosedTotal = 0;
     this.shuttingDown = false;
@@ -596,6 +686,21 @@ export class McpHub {
     });
   }
 
+  _trackClose(key, client) {
+    if (!client) return Promise.resolve();
+    const prev = this.closingByKey.get(key) || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => client.close().catch(() => {}))
+      .finally(() => {
+        if (this.closingByKey.get(key) === next) {
+          this.closingByKey.delete(key);
+        }
+      });
+    this.closingByKey.set(key, next);
+    return next;
+  }
+
   /**
    * Ensure a pooled connection exists for `(spec.scope_key, spec.name)` using single-flight deduplication.
    */
@@ -617,16 +722,22 @@ export class McpHub {
         if (existing.client && !existing.client.closed) {
           return existing;
         }
+        this.pool.delete(key);
+        if (existing.client) {
+          this._trackClose(key, existing.client);
+        }
       } else if (existing.activeCalls === 0) {
         this.pool.delete(key);
         if (existing.client) {
-          await existing.client.close().catch(() => {});
+          this._trackClose(key, existing.client);
         }
       } else {
         existing.lastUsedAt = now;
         return existing.connectPromise ? existing.connectPromise : existing;
       }
     }
+
+    const pendingClose = this.closingByKey.get(key) || null;
 
     const entry = {
       key,
@@ -657,6 +768,12 @@ export class McpHub {
 
     entry.connectPromise = (async () => {
       try {
+        if (pendingClose) {
+          await pendingClose;
+        }
+        if (this.shuttingDown) {
+          throw new Error('McpHub is shutting down');
+        }
         this.spawnedTotal += 1;
         await client.connect();
         entry.pid = client.pid ?? null;
@@ -671,7 +788,7 @@ export class McpHub {
         if (this.pool.get(key) === entry) {
           this.pool.delete(key);
         }
-        await client.close().catch(() => {});
+        await this._trackClose(key, client);
         throw err;
       }
     })();
@@ -786,7 +903,7 @@ export class McpHub {
       await Promise.allSettled(
         expired.map(async (entry) => {
           this.ttlClosedTotal += 1;
-          await entry.client?.close();
+          await this._trackClose(entry.key, entry.client);
         }),
       );
     }
@@ -826,6 +943,7 @@ export class McpHub {
     }
     const entries = [...this.pool.values()];
     this.pool.clear();
-    await Promise.allSettled(entries.map((e) => e.client?.close()));
+    const pendingCloses = [...this.closingByKey.values()];
+    await Promise.allSettled([...entries.map((e) => e.client?.close()), ...pendingCloses]);
   }
 }
