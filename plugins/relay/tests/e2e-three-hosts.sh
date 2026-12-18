@@ -622,8 +622,18 @@ bg_wait_pid=""
 jq -e '
     .timed_out == false and
     .triggered.status == "waiting_for_boss" and
-    .triggered.pending_question == "Approve E2E deploy target?"
+    .triggered.pending_question == "Approve E2E deploy target?" and
+    (.triggered.pending_call_id | length > 0)
 ' "$wait_boss_file" >/dev/null || fail "wait --any did not wake cleanly on waiting_for_boss: $(cat "$wait_boss_file")"
+
+inbox_peek_boss=$(
+    cd "$agy_skill_dir" &&
+        "${noh[@]}" RELAY_STATE_DIR="$state_live" RELAY_SOCK="$state_live/relayd.sock" \
+        ./bin/relayctl inbox --peek
+) || fail "relayctl inbox --peek failed while waiting_for_boss"
+jq -e --arg bj "$boss_job" '
+    ([.items[] | select(.job_id == $bj and .type == "ask_boss")] | length == 1)
+' <<<"$inbox_peek_boss" >/dev/null || fail "inbox --peek missing unread ask_boss item: $inbox_peek_boss"
 
 boss_reply=$(
     cd "$agy_skill_dir" &&
@@ -687,9 +697,9 @@ inbox_drain=$(
         ./bin/relayctl inbox
 ) || fail "relayctl inbox failed"
 jq -e --arg sj "$steer_job" --arg bj "$boss_job" --arg cj "$codex_job" '
-    .count >= 4 and
+    .count == 3 and
     ([.items[] | select(.job_id == $sj and .type == "done")] | length == 1) and
-    ([.items[] | select(.job_id == $bj and .type == "ask_boss")] | length == 1) and
+    ([.items[] | select(.job_id == $bj and .type == "ask_boss")] | length == 0) and
     ([.items[] | select(.job_id == $bj and .type == "done")] | length == 1) and
     ([.items[] | select(.job_id == $cj and .type == "done")] | length == 1)
 ' <<<"$inbox_drain" >/dev/null || fail "inbox drain missing expected events: $inbox_drain"
