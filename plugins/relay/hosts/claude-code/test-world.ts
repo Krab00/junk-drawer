@@ -64,6 +64,16 @@ interface StreamQueue {
 
 export interface World {
   registered: Record<string, unknown>[]
+  registeredCommands: Record<string, unknown>[]
+  registeredAgents: Record<string, unknown>[]
+  spawnedAgents: Record<string, unknown>[]
+  taskStops: string[]
+  openedPanes: Array<{ id: string; title?: string; focus?: boolean }>
+  onUiOpen?: (id: string) => void
+  closedPanes: string[]
+  openPaneIds: string[]
+  focusedKeys: Array<{ requestId?: string; key?: string }>
+  invalidations: number
   runs: ProcessRunRecord[]
   opens: ProcessOpenRecord[]
   closedTokens: string[]
@@ -72,8 +82,12 @@ export interface World {
   promptSubmits: PromptSubmitRecord[]
   sessionSends: SessionSendRecord[]
   existingFiles: Set<string>
+  clock?: ReturnType<typeof mock.clock>
   exec: (argv: string[], init?: { cwd?: string; env?: Record<string, string> }) => ExecAnswer | Error | Promise<ExecAnswer | Error>
   openStreamError?: Error
+  commandRegisterError?: Error
+  agentRegisterError?: Error
+  agentSpawnHook?: (e: Record<string, unknown>) => Promise<{ agentId: string; model?: string }> | { agentId: string; model?: string }
   sessionSendResult?: (to: string, text: string) => { isDelivered: true } | { isDelivered: false; reason: string } | Error
   promptSubmitResult?: (text: string) => { text: string } | { drop: string } | Error
   pushRaw: (text: string, tokenIdx?: number) => void
@@ -90,12 +104,17 @@ export function world(
     cwd?: string
     sessionId?: string
     existingFiles?: string[]
+    puppets?: boolean
+    useMockClock?: boolean
+    initialNow?: number
   } = {},
 ): World {
   const streams: StreamQueue[] = []
   const streamByToken = new Map<string, StreamQueue>()
   let nextPid = 41000
   let openSeq = 0
+  let spawnSeq = 0
+  const puppetsEnabled = opts.puppets === true
 
   const getStream = (tokenIdx?: number): StreamQueue => {
     const idx = tokenIdx ?? streams.length - 1
@@ -114,8 +133,23 @@ export function world(
     s.items.push(piece)
   }
 
+  const clock = opts.useMockClock ? mock.clock(on, { now: opts.initialNow ?? 1_700_000_000_000 }) : undefined
+  if (!opts.useMockClock) {
+    on('clock.every', () => ({ value: undefined }))
+    on('clock.now', () => ({ value: Date.now() }))
+  }
+
   const w: World = {
     registered: [],
+    registeredCommands: [],
+    registeredAgents: [],
+    spawnedAgents: [],
+    taskStops: [],
+    openedPanes: [],
+    closedPanes: [],
+    openPaneIds: [],
+    focusedKeys: [],
+    invalidations: 0,
     runs: [],
     opens: [],
     closedTokens: [],
@@ -124,6 +158,7 @@ export function world(
     promptSubmits: [],
     sessionSends: [],
     existingFiles: new Set(opts.existingFiles ?? [RELAYCTL]),
+    clock,
     exec: () => ({ exitCode: 0, stdout: '{}', stderr: '' }),
     pushRaw: (text, tokenIdx) => pushPiece({ stream: 'stdout', text }, tokenIdx),
     pushPieceStderr: (text, tokenIdx) => pushPiece({ stream: 'stderr', text }, tokenIdx),
@@ -149,6 +184,51 @@ export function world(
     return { value: { tool: `mcp__relay__${e.name}` } }
   })
 
+  on('command.register', (_$, e) => {
+    if (w.commandRegisterError) return { deny: w.commandRegisterError.message } as never
+    w.registeredCommands.push(e as unknown as Record<string, unknown>)
+    return { value: { command: e.name } }
+  })
+
+  on('agent.register', (_$, e) => {
+    if (!puppetsEnabled || w.agentRegisterError) {
+      return { deny: w.agentRegisterError?.message ?? 'agent.register unsupported in fallback test' } as never
+    }
+    w.registeredAgents.push(e as unknown as Record<string, unknown>)
+    return { value: { agent: `relay:${e.name}` } }
+  })
+
+  on('agent.spawn', async (_$, e) => {
+    const rec = e as unknown as Record<string, unknown>
+    w.spawnedAgents.push(rec)
+    if (w.agentSpawnHook) {
+      const res = await w.agentSpawnHook(rec)
+      return { model: res.model ?? 'haiku', agentId: res.agentId, agent_id: res.agentId, result: { agentId: res.agentId, model: res.model ?? 'haiku' } } as never
+    }
+    spawnSeq += 1
+    const id = `puppet-${spawnSeq}`
+    return { model: 'haiku', agentId: id, agent_id: id, result: { agentId: id, model: 'haiku' } } as never
+  })
+
+  on('agent.offer', () => ({ isOffered: true }))
+
+  on('tool.call', (_$, e) => {
+    if (e.tool === 'TaskStop') {
+      const tid = String((e as unknown as { task_id?: unknown }).task_id ?? '')
+      if (tid) w.taskStops.push(tid)
+      return { result: 'stopped', text: 'stopped' }
+    }
+    return { result: 'ok', text: 'ok' }
+  })
+
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }) as never)
+  on('turn.step', async function* (_$, e) {
+    yield { kind: 'text', index: 0, text: 'engine-default' } as never
+    yield { kind: 'stop', stopReason: 'end_turn', usage: null } as never
+    return { turnId: e.turnId, index: e.index, answer: 'engine-default', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+
   on('fs.exists', (_$, e) => ({ value: w.existingFiles.has(e.path) }))
 
   on('ui.status', (_$, e) => {
@@ -159,6 +239,45 @@ export function world(
   on('ui.log', (_$, e) => {
     w.logs.push({ text: e.text, to: e.to })
     return { value: undefined }
+  })
+
+  on('ui.open', (_$, e) => {
+    w.onUiOpen?.(e.id)
+    w.openedPanes.push({ id: e.id, title: e.title, focus: e.focus })
+    if (!w.openPaneIds.includes(e.id)) w.openPaneIds.push(e.id)
+    return { value: { isPlaced: true as const } }
+  })
+
+  on('ui.close', (_$, e) => {
+    w.closedPanes.push(e.id)
+    w.openPaneIds = w.openPaneIds.filter(id => id !== e.id)
+    return { value: undefined }
+  })
+
+  on('ui.panes', () => ({
+    value: w.openPaneIds.map(id => ({ id, title: id, isShown: true, isFocused: true, isPlaced: true })) as never,
+  }))
+
+  on('ui.focus', { plugin: '*' }, (_$, e) => {
+    const raw = e as unknown as { requestId?: string; key?: string }
+    w.focusedKeys.push({ requestId: raw.requestId, key: raw.key })
+    return {}
+  })
+
+  on('ui.invalidate', (_$, e, next) => {
+    w.invalidations += 1
+    return next(e)
+  })
+
+  on('ui.key', { plugin: '*' }, () => ({}))
+
+  on('ui.render', ($, e) => {
+    if (e.component === 'AgentRow') {
+      const body = String((e.props as { body?: unknown }).body ?? '')
+      const { Text } = $.ui.resolve(e)
+      return Text({ children: body } as never)
+    }
+    return $.ui.resolve(e).Box({ key: 'engine' })
   })
 
   on('process.run', async (_$, e) => {
@@ -260,7 +379,7 @@ export function world(
 export const startSession = ($: Engine, cwd = SESSION_CWD) =>
   $.session.start({ cwd, surface: 'terminal', isInteractive: true })
 
-export const endSession = ($: Engine, reason: 'prompt_input_exit' | 'clear' = 'prompt_input_exit') =>
+export const endSession = ($: Engine, reason: 'prompt_input_exit' | 'clear' | 'resume' = 'prompt_input_exit') =>
   $.session.end({ sessionId: SESSION_ID, reason } as never)
 
 export const callTool = (

@@ -6,6 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import {
+  RelayJobManager,
+  formatStepLabel,
+  formatTaskLabel,
+  normalizeUsage,
+} from '../skills/relay/bin/lib/app-server.mjs';
+import {
   createBridgeServer,
   parseRetryAfterMs,
   responsesToChatCompletionsBody,
@@ -518,6 +524,185 @@ describe('bridge.mjs', () => {
       await bridge.close();
       upstream.closeAllConnections();
       await new Promise((r) => upstream.close(r));
+    }
+  });
+});
+
+describe('app-server.mjs 0.2.0 metadata enrichment', () => {
+  it('formatTaskLabel collapses whitespace/control chars and truncates cleanly to ~64 chars', () => {
+    assert.equal(formatTaskLabel(''), 'relay worker');
+    assert.equal(formatTaskLabel('   \n\t  '), 'relay worker');
+    assert.equal(formatTaskLabel('Audit\nauth\x00   flow\tin plugins/relay'), 'Audit auth flow in plugins/relay');
+    const longTask = 'Investigate performance regression across all worker orchestration modules in the repository right now';
+    const label = formatTaskLabel(longTask, 64);
+    assert.ok(label.length <= 64);
+    assert.ok(label.endsWith('…'));
+  });
+
+  it('formatStepLabel produces human-readable step labels and never emits raw agentMessage', () => {
+    assert.equal(formatStepLabel({ type: 'commandExecution', command: ['/bin/bash', '-lc', 'ls plugins/'] }), 'bash: ls plugins/');
+    assert.equal(formatStepLabel({ type: 'commandExecution', command: 'bash -lc "git status"' }), 'bash: git status');
+    assert.equal(formatStepLabel({ type: 'mcpToolCall', server: 'okf', tool: 'search' }), 'mcp: okf/search');
+    assert.equal(formatStepLabel({ type: 'dynamicToolCall', tool: 'ask_boss' }), 'ask_boss: waiting');
+    assert.equal(formatStepLabel({ type: 'dynamicToolCall', tool: 'mcp_okf__knowledge_search' }), 'mcp: okf/knowledge_search');
+    assert.equal(formatStepLabel({ type: 'dynamicToolCall', tool: 'mcp_call_tool', arguments: { server: 'okf', tool: 'read' } }), 'mcp: okf/read');
+    assert.equal(formatStepLabel({ type: 'fileChange', path: 'src/router.ts' }), 'edit: src/router.ts');
+    assert.equal(formatStepLabel({ type: 'reasoning' }), 'thinking...');
+    assert.equal(formatStepLabel({ type: 'agentMessage' }), 'writing answer...');
+    assert.notEqual(formatStepLabel({ type: 'agentMessage' }), 'agentMessage');
+    assert.equal(formatStepLabel({ type: 'userMessage' }), null);
+  });
+
+  it('normalizeUsage extracts total/input/output/cached tokens across nested and flat shapes', () => {
+    assert.equal(normalizeUsage(null), null);
+    assert.deepEqual(
+      normalizeUsage({
+        total: { totalTokens: 24000, inputTokens: 20000, outputTokens: 4000, cachedInputTokens: 12000 },
+      }),
+      { total_tokens: 24000, input_tokens: 20000, output_tokens: 4000, cached_tokens: 12000 },
+    );
+    assert.deepEqual(
+      normalizeUsage({
+        input_tokens: 1000,
+        output_tokens: 250,
+        input_tokens_details: { cached_tokens: 400 },
+      }),
+      { total_tokens: 1250, input_tokens: 1000, output_tokens: 250, cached_tokens: 400 },
+    );
+  });
+
+  it('sanitizeJobSnapshot and subscribe events include label, model, active_step_label, tool_calls, and normalized usage with secrets redacted', async () => {
+    const tmp = makeTmpDir('relay-meta-');
+    const cfg = resolveConfig({ state_dir: path.join(tmp, 'state'), api_key: 'top-secret-xyz', model: 'qwen3-coder-next' }, {});
+    const fakeBridge = {
+      baseUrl: 'http://127.0.0.1:1',
+      port: 1,
+      token: 'bridge-tok-999',
+      registerRoute: () => 'http://127.0.0.1:1/r',
+      unregisterRoute: () => {},
+      bindThread: () => {},
+      unbindThread: () => {},
+    };
+    const manager = new RelayJobManager({ config: cfg, bridge: fakeBridge, env: {} });
+    manager.codex.ensureStarted = async () => {};
+    manager.codex.request = async (method) => {
+      if (method === 'thread/start') return { thread: { id: 'thr_meta_1' } };
+      if (method === 'turn/start') return { turn: { id: 'turn_meta_1' } };
+      return {};
+    };
+
+    const events = [];
+    const unsub = manager.subscribe({ onEvent: (ev) => events.push(ev) });
+    try {
+      const started = await manager.start({
+        prompt: 'Inspect plugins/relay with top-secret-xyz',
+        cwd: tmp,
+        read_only: true,
+      });
+
+      // Emit commandExecution start + complete, tokenUsage, agentMessage start/delta/complete, and turn/completed.
+      manager._handleNotification({
+        method: 'item/started',
+        params: {
+          threadId: 'thr_meta_1',
+          turnId: 'turn_meta_1',
+          item: { id: 'cmd_1', type: 'commandExecution', command: ['bash', '-lc', 'ls plugins/'] },
+        },
+      });
+      manager._handleNotification({
+        method: 'item/completed',
+        params: {
+          threadId: 'thr_meta_1',
+          turnId: 'turn_meta_1',
+          item: { id: 'cmd_1', type: 'commandExecution', status: 'completed', exitCode: 0, durationMs: 85 },
+        },
+      });
+      manager._handleNotification({
+        method: 'thread/tokenUsage/updated',
+        params: {
+          threadId: 'thr_meta_1',
+          tokenUsage: { total: { totalTokens: 1500, inputTokens: 1200, outputTokens: 300, cachedInputTokens: 600 } },
+        },
+      });
+      manager._handleNotification({
+        method: 'item/started',
+        params: {
+          threadId: 'thr_meta_1',
+          turnId: 'turn_meta_1',
+          item: { id: 'msg_1', type: 'agentMessage' },
+        },
+      });
+      const midSnap = manager.status(started.job_id);
+      assert.equal(midSnap.active_step_label, 'writing answer...');
+      assert.equal(midSnap.model, 'qwen3-coder-next');
+      assert.equal(midSnap.label, 'Inspect plugins/relay with <redacted>');
+      assert.deepEqual(midSnap.usage, { total_tokens: 1500, input_tokens: 1200, output_tokens: 300, cached_tokens: 600 });
+      assert.equal(midSnap.tool_calls.length, 1);
+      assert.equal(midSnap.tool_calls[0].tool, 'ls plugins/');
+      assert.equal(midSnap.tool_calls[0].exit_code, 0);
+      assert.equal(midSnap.tool_calls[0].duration_ms, 85);
+
+      manager._handleNotification({
+        method: 'item/completed',
+        params: {
+          threadId: 'thr_meta_1',
+          turnId: 'turn_meta_1',
+          item: { id: 'msg_1', type: 'agentMessage', text: 'All good' },
+        },
+      });
+      manager._handleNotification({
+        method: 'turn/completed',
+        params: {
+          threadId: 'thr_meta_1',
+          turn: { id: 'turn_meta_1', status: 'completed' },
+        },
+      });
+
+      const stepStarted = events.find((e) => e.type === 'job.step' && e.phase === 'started' && e.item_id === 'cmd_1');
+      assert.equal(stepStarted?.active_step_label, 'bash: ls plugins/');
+      assert.equal(stepStarted?.model, 'qwen3-coder-next');
+      assert.equal(stepStarted?.label, 'Inspect plugins/relay with <redacted>');
+
+      const msgStarted = events.find((e) => e.type === 'job.step' && e.phase === 'started' && e.item_id === 'msg_1');
+      assert.equal(msgStarted?.active_step_label, 'writing answer...');
+
+      const doneEv = events.find((e) => e.type === 'job.done');
+      assert.equal(doneEv?.label, 'Inspect plugins/relay with <redacted>');
+      assert.equal(doneEv?.model, 'qwen3-coder-next');
+      assert.deepEqual(doneEv?.usage, { total_tokens: 1500, input_tokens: 1200, output_tokens: 300, cached_tokens: 600 });
+      assert.equal(doneEv?.tool_calls?.length, 1);
+
+      // Verify ask_boss pending_question & event, plus active_tool redaction in app-server.mjs.
+      manager._handleNotification({
+        method: 'item/started',
+        params: {
+          threadId: 'thr_meta_1',
+          turnId: 'turn_meta_1',
+          item: { id: 'cmd_secret', type: 'commandExecution', command: ['bash', '-lc', 'curl -H top-secret-xyz https://x'] },
+        },
+      });
+      const secretSnap = manager.status(started.job_id);
+      assert.equal(secretSnap.active_tool.includes('top-secret-xyz'), false);
+      assert.equal(secretSnap.active_step_label.includes('top-secret-xyz'), false);
+
+      manager._handleServerRequest({
+        id: 77,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'thr_meta_1',
+          turnId: 'turn_meta_1',
+          callId: 'call_sec_1',
+          tool: 'ask_boss',
+          arguments: { question: 'Use key top-secret-xyz?' },
+        },
+      });
+      const askSnap = manager.status(started.job_id);
+      assert.equal(askSnap.pending_question, 'Use key <redacted>?');
+      const askEv = events.find((e) => e.type === 'job.ask_boss');
+      assert.equal(askEv?.question, 'Use key <redacted>?');
+    } finally {
+      unsub();
+      await manager.shutdown();
     }
   });
 });

@@ -1,67 +1,42 @@
-import type { EngineInterface, Register } from 'claude-code'
-
-const DEFAULT_BASE_URL = 'https://llm.elibra.ai/v1'
-const DEFAULT_MAX_CONCURRENT = 8
-const DEFAULT_WIRE_MODE = 'chat_bridge'
-const MAX_STATUS_TEXT_CHARS = 180
-const MAX_WAKE_PREVIEW_CHARS = 2000
-const MAX_RECONNECT_ATTEMPTS = 3
+import type { Register } from 'claude-code'
+import {
+  CTASKS_PANE_ID,
+  errorMessage,
+  formatTaskLabel,
+  isActiveStatus,
+  redact,
+  type RelayRuntime,
+  type TrackedJob,
+} from './types'
+import { initCtasksCommand, markPaneClosed, registerCtasksPane } from './ctasks-pane.tsx'
+import {
+  cleanupPuppets,
+  initPuppets,
+  notifyPuppetJobUpdate,
+  spawnPuppetForJob,
+} from './puppet-ops'
+import { registerPuppetHooks } from './puppet'
+import {
+  applyRelayEvent,
+  buildConfigFlags,
+  cancelTrackedJob,
+  deliverWakeup,
+  ensureSubscriber,
+  mergeMetadataIntoJob,
+  parseMaxConcurrent,
+  parseWireMode,
+  reconcileActiveJobs,
+  reconcileSingleJob,
+  resolvePath,
+  runRelayctl,
+  seedKnownSecrets,
+  syncStatusUi,
+  validateApiKey,
+  validateBaseUrl,
+  validateModel,
+} from './runtime'
 
 const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access'])
-const MAX_BUFFERED_EVENTS_PER_JOB = 64
-const MAX_BUFFERED_JOBS = 32
-
-type WireMode = 'chat_bridge' | 'responses'
-type ChildToken = Awaited<ReturnType<EngineInterface['process']['open']>>['token']
-
-interface RelayOptionsState {
-  baseUrlRaw: unknown
-  baseUrlCustomized: boolean
-  apiKey: string
-  modelRaw: unknown
-  maxConcurrentRaw: unknown
-  maxConcurrentCustomized: boolean
-  wireModeRaw: unknown
-  wireModeCustomized: boolean
-  knownSecrets: Set<string>
-}
-
-interface TrackedJob {
-  jobId: string
-  threadId: string | null
-  turnId: string | null
-  status: string
-  cwd: string
-  callerAgentId?: string
-  steps: number
-  activeStep: string | null
-  activeTool: string | null
-  pendingQuestion: string | null
-  turnCount: number
-  askCount: number
-  lastWakeKey: string | null
-  inFlightWakeKey: string | null
-  updatedAt: number
-}
-
-interface SubscriberHandle {
-  id: number
-  token: ChildToken | null
-  closed: boolean
-  opening: Promise<void> | null
-}
-
-interface RelayRuntime {
-  options: RelayOptionsState
-  trackedJobs: Map<string, TrackedJob>
-  cancelledLocally: Set<string>
-  pendingStarts: number
-  bufferedEvents: Map<string, Array<Record<string, unknown>>>
-  subscriber: SubscriberHandle | null
-  subSeq: number
-  epoch: number
-  lastRenderedStatus: string | undefined
-}
 
 const WORKER_START_SCHEMA = {
   type: 'object',
@@ -116,775 +91,6 @@ const WORKER_DOCTOR_SCHEMA = {
   additionalProperties: false,
 }
 
-const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err))
-const hasControlChars = (text: string): boolean => /[\r\n\0]/.test(text)
-
-function redact(text: string, secrets: Iterable<string>): string {
-  let out = text
-  for (const secret of secrets) {
-    if (!secret) continue
-    out = out.split(secret).join('[redacted]')
-    const jsonEscaped = JSON.stringify(secret).slice(1, -1)
-    if (jsonEscaped && jsonEscaped !== secret) {
-      out = out.split(jsonEscaped).join('[redacted]')
-    }
-  }
-  return out
-}
-
-function validateBaseUrl(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
-  if (typeof raw !== 'string') return { ok: false, error: 'base_url must be a string' }
-  if (hasControlChars(raw)) return { ok: false, error: 'base_url must not contain control characters' }
-  const trimmed = raw.trim().replace(/\/+$/, '')
-  if (!trimmed) return { ok: true, value: '' }
-  try {
-    const parsed = new URL(trimmed)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return { ok: false, error: 'base_url must start with http:// or https://' }
-    }
-    return { ok: true, value: trimmed }
-  } catch {
-    return { ok: false, error: `invalid base_url: ${trimmed}` }
-  }
-}
-
-function validateModel(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
-  if (typeof raw !== 'string') return { ok: false, error: 'model must be a string' }
-  if (hasControlChars(raw)) return { ok: false, error: 'model must not contain control characters' }
-  return { ok: true, value: raw.trim() }
-}
-
-function validateApiKey(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
-  if (typeof raw !== 'string') return { ok: false, error: 'api_key must be a string' }
-  if (hasControlChars(raw)) return { ok: false, error: 'api_key must not contain control characters' }
-  return { ok: true, value: raw.trim() }
-}
-
-function parseMaxConcurrent(raw: unknown): { ok: true; value: number | undefined } | { ok: false; error: string } {
-  if (raw === undefined || raw === null || raw === '') return { ok: true, value: undefined }
-  if (typeof raw === 'string') {
-    if (hasControlChars(raw)) return { ok: false, error: 'max_concurrent must not contain control characters' }
-    const s = raw.trim()
-    if (!/^-?\d+$/.test(s)) return { ok: false, error: 'max_concurrent must be an integer between 1 and 64' }
-    const num = Number(s)
-    if (!Number.isSafeInteger(num) || num < 1 || num > 64) {
-      return { ok: false, error: 'max_concurrent must be an integer between 1 and 64' }
-    }
-    return { ok: true, value: num }
-  }
-  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 1 || raw > 64) {
-    return { ok: false, error: 'max_concurrent must be an integer between 1 and 64' }
-  }
-  return { ok: true, value: raw }
-}
-
-function parseWireMode(raw: unknown): { ok: true; value: WireMode | undefined } | { ok: false; error: string } {
-  if (raw === undefined || raw === null || raw === '') return { ok: true, value: undefined }
-  if (typeof raw !== 'string') return { ok: false, error: 'wire_mode must be "chat_bridge" or "responses"' }
-  if (hasControlChars(raw)) return { ok: false, error: 'wire_mode must not contain control characters' }
-  const mode = raw.trim()
-  if (mode !== 'chat_bridge' && mode !== 'responses') {
-    return { ok: false, error: 'wire_mode must be "chat_bridge" or "responses"' }
-  }
-  return { ok: true, value: mode }
-}
-
-function resolvePath(base: string, target: string): string {
-  const combined = target.startsWith('/') ? target : `${base.replace(/\/+$/, '')}/${target}`
-  const parts: string[] = []
-  for (const seg of combined.split('/')) {
-    if (!seg || seg === '.') continue
-    if (seg === '..') {
-      if (parts.length > 0) parts.pop()
-      continue
-    }
-    parts.push(seg)
-  }
-  return '/' + parts.join('/')
-}
-
-function decodeBase64Utf8(b64: string): string {
-  const bin = atob(b64)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  return new TextDecoder().decode(bytes)
-}
-
-function truncateText(text: string, maxChars: number): string {
-  const flat = text.replace(/\s+/g, ' ').trim()
-  if (flat.length <= maxChars) return flat
-  return flat.slice(0, Math.max(0, maxChars - 1)) + '…'
-}
-
-function parseJsonObject(raw: string): Record<string, unknown> | null {
-  const trimmed = raw.trim()
-  if (!trimmed) return null
-  try {
-    const parsed = JSON.parse(trimmed) as unknown
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>
-    }
-  } catch { /* fall through */ }
-  return null
-}
-
-function buildChildEnv(state: RelayOptionsState): Record<string, string> | undefined {
-  if (!state.apiKey) return undefined
-  return {
-    ASV_API_KEY: state.apiKey,
-    RELAY_API_KEY: state.apiKey,
-  }
-}
-
-async function resolveRelayctl($: EngineInterface): Promise<string> {
-  const root = ($.plugin.root || '').replace(/\/+$/, '')
-  const inSkill = `${root}/skills/relay/bin/relayctl`
-  if (await $.fs.exists(inSkill).catch(() => false)) return inSkill
-  const inBin = `${root}/bin/relayctl`
-  if (await $.fs.exists(inBin).catch(() => false)) return inBin
-  return inSkill
-}
-
-async function readTrimmedEnv(p: Promise<string | undefined>): Promise<string> {
-  try {
-    const v = await p
-    return typeof v === 'string' ? v.trim() : ''
-  } catch {
-    return ''
-  }
-}
-
-async function seedKnownSecrets(rt: RelayRuntime, $: EngineInterface): Promise<void> {
-  const asvKey = await readTrimmedEnv($.env.get('ASV_API_KEY'))
-  if (asvKey) rt.options.knownSecrets.add(asvKey)
-  const relayKey = await readTrimmedEnv($.env.get('RELAY_API_KEY'))
-  if (relayKey) rt.options.knownSecrets.add(relayKey)
-
-  const home = await readTrimmedEnv($.env.get('HOME'))
-  const explicitCfg = await readTrimmedEnv($.env.get('RELAY_CONFIG'))
-  const explicitRelayHome = await readTrimmedEnv($.env.get('RELAY_HOME'))
-  const explicitJdHome = await readTrimmedEnv($.env.get('JUNK_DRAWER_HOME'))
-
-  const expandTilde = (p: string): string => {
-    if (!home) return p
-    if (p === '~') return home
-    if (p.startsWith('~/')) return `${home.replace(/\/+$/, '')}/${p.slice(2)}`
-    return p
-  }
-
-  let cfgPath = ''
-  if (explicitCfg) {
-    cfgPath = expandTilde(explicitCfg)
-  } else if (explicitRelayHome) {
-    cfgPath = `${expandTilde(explicitRelayHome).replace(/\/+$/, '')}/config.json`
-  } else if (explicitJdHome) {
-    cfgPath = `${expandTilde(explicitJdHome).replace(/\/+$/, '')}/relay/config.json`
-  } else if (home) {
-    cfgPath = `${home.replace(/\/+$/, '')}/.junk-drawer/relay/config.json`
-  }
-
-  if (cfgPath && (await $.fs.exists(cfgPath).catch(() => false))) {
-    const raw = await $.fs.read(cfgPath).catch(() => undefined)
-    const parsed = typeof raw === 'string' ? parseJsonObject(raw) : null
-    if (parsed) {
-      if (typeof parsed.api_key === 'string' && parsed.api_key.trim()) {
-        rt.options.knownSecrets.add(parsed.api_key.trim())
-      }
-      if (typeof parsed.api_key_file === 'string' && parsed.api_key_file.trim()) {
-        const rawKeyFile = expandTilde(parsed.api_key_file.trim())
-        const cfgDir = cfgPath.slice(0, cfgPath.lastIndexOf('/')) || '/'
-        const keyFilePath = rawKeyFile.startsWith('/') ? rawKeyFile : resolvePath(cfgDir, rawKeyFile)
-        if (await $.fs.exists(keyFilePath).catch(() => false)) {
-          const keyRaw = await $.fs.read(keyFilePath).catch(() => undefined)
-          if (typeof keyRaw === 'string' && keyRaw.trim()) {
-            rt.options.knownSecrets.add(keyRaw.trim())
-          }
-        }
-      }
-    }
-  }
-}
-
-async function buildConfigFlags(
-  _envHost: EngineInterface,
-  state: RelayOptionsState,
-  overrides: {
-    base_url?: unknown
-    model?: unknown
-    max_concurrent?: unknown
-    wire_mode?: unknown
-  } = {},
-): Promise<{ ok: true; flags: string[] } | { ok: false; error: string }> {
-  const flags: string[] = []
-
-  if (overrides.base_url !== undefined && overrides.base_url !== '') {
-    const v = validateBaseUrl(overrides.base_url)
-    if (!v.ok) return v
-    if (v.value) flags.push('--base-url', v.value)
-  } else if (state.baseUrlRaw !== undefined && state.baseUrlRaw !== '') {
-    const v = validateBaseUrl(state.baseUrlRaw)
-    if (!v.ok) return v
-    // Omit uncustomized manifest default so relayctl/relayd resolves env > ~/.junk-drawer/relay/config.json > default.
-    if (v.value && (state.baseUrlCustomized || v.value !== DEFAULT_BASE_URL)) {
-      flags.push('--base-url', v.value)
-    }
-  }
-
-  if (overrides.model !== undefined && overrides.model !== '') {
-    const v = validateModel(overrides.model)
-    if (!v.ok) return v
-    if (v.value) flags.push('--model', v.value)
-  } else if (state.modelRaw !== undefined && state.modelRaw !== '') {
-    const v = validateModel(state.modelRaw)
-    if (!v.ok) return v
-    if (v.value) flags.push('--model', v.value)
-  }
-
-  if (overrides.wire_mode !== undefined && overrides.wire_mode !== '') {
-    const v = parseWireMode(overrides.wire_mode)
-    if (!v.ok) return v
-    if (v.value) flags.push('--wire-mode', v.value)
-  } else if (state.wireModeRaw !== undefined && state.wireModeRaw !== '') {
-    const v = parseWireMode(state.wireModeRaw)
-    if (!v.ok) return v
-    if (v.value && (state.wireModeCustomized || v.value !== DEFAULT_WIRE_MODE)) {
-      flags.push('--wire-mode', v.value)
-    }
-  }
-
-  if (overrides.max_concurrent !== undefined && overrides.max_concurrent !== '') {
-    const v = parseMaxConcurrent(overrides.max_concurrent)
-    if (!v.ok) return v
-    if (v.value !== undefined) flags.push('--max-concurrent', String(v.value))
-  } else if (state.maxConcurrentRaw !== undefined && state.maxConcurrentRaw !== '') {
-    const v = parseMaxConcurrent(state.maxConcurrentRaw)
-    if (!v.ok) return v
-    if (v.value !== undefined && (state.maxConcurrentCustomized || v.value !== DEFAULT_MAX_CONCURRENT)) {
-      flags.push('--max-concurrent', String(v.value))
-    }
-  }
-
-  return { ok: true, flags }
-}
-
-const isActiveStatus = (status: string): boolean =>
-  status === 'queued' || status === 'running' || status === 'waiting_for_boss'
-
-function formatStatusLine(jobs: Iterable<TrackedJob>): string | undefined {
-  const active = [...jobs]
-    .filter(j => isActiveStatus(j.status))
-    .sort((a, b) => b.updatedAt - a.updatedAt)
-  if (active.length === 0) return undefined
-
-  const waiting = active.filter(j => j.status === 'waiting_for_boss').length
-  const queued = active.filter(j => j.status === 'queued').length
-  const counts: string[] = [`${active.length} active`]
-  if (waiting > 0) counts.push(`${waiting} waiting`)
-  if (queued > 0) counts.push(`${queued} queued`)
-
-  const latest = active[0]!
-  const shortId = latest.jobId.length > 16 ? latest.jobId.slice(0, 16) : latest.jobId
-  let activity: string
-  if (latest.status === 'waiting_for_boss') {
-    activity = `${shortId} ask_boss: ${truncateText(latest.pendingQuestion || 'question pending', 60)}`
-  } else if (latest.activeTool) {
-    activity = `${shortId} step ${latest.steps}: ${truncateText(latest.activeTool, 40)}`
-  } else if (latest.steps > 0) {
-    activity = `${shortId} step ${latest.steps}`
-  } else {
-    activity = `${shortId} ${latest.status}`
-  }
-
-  const line = `${counts.join(', ')} | ${activity}`
-  return line.length > MAX_STATUS_TEXT_CHARS ? line.slice(0, MAX_STATUS_TEXT_CHARS - 1) + '…' : line
-}
-
-function buildWakeMessage(
-  evType: 'job.ask_boss' | 'job.done' | 'job.failed' | 'job.cancelled',
-  ev: Record<string, unknown>,
-  job: TrackedJob,
-  secrets: Iterable<string>,
-): string {
-  const header = `[relay] Worker ${job.jobId}${job.threadId ? ` (thread ${job.threadId})` : ''}`
-  if (evType === 'job.ask_boss') {
-    const question = redact(String(ev.question ?? job.pendingQuestion ?? ''), secrets)
-    return `${header} is waiting_for_boss (ask_boss): ${question}\nReply via WorkerSend(job_id="${job.jobId}", message="<answer>") or stop via WorkerCancel(job_id="${job.jobId}").`
-  }
-  if (evType === 'job.done') {
-    const rawOut = typeof ev.output_text === 'string' ? ev.output_text : ''
-    const cleanOut = redact(rawOut, secrets)
-    const preview = cleanOut.length > MAX_WAKE_PREVIEW_CHARS
-      ? cleanOut.slice(0, MAX_WAKE_PREVIEW_CHARS) + `\n... [truncated; call WorkerStatus(job_id="${job.jobId}") for full output]`
-      : cleanOut
-    return `${header} finished (status: done).${preview ? `\nOutput:\n${preview}` : ''}`
-  }
-  if (evType === 'job.failed') {
-    const errText = redact(String(ev.error ?? 'Worker failed'), secrets)
-    return `${header} failed (status: failed): ${errText}`
-  }
-  return `${header} was cancelled (status: cancelled).`
-}
-
-function safeUiLog($: EngineInterface, text: string): void {
-  try {
-    $.ui.log(text, { to: 'debug' })
-  } catch { /* ignore when UI log is unavailable */ }
-}
-
-function syncStatusUi(rt: RelayRuntime, $: EngineInterface, force = false): void {
-  const rawText = formatStatusLine(rt.trackedJobs.values())
-  const nextText = rawText ? redact(rawText, rt.options.knownSecrets) : undefined
-  if (!force && nextText === rt.lastRenderedStatus) return
-  rt.lastRenderedStatus = nextText
-  try {
-    $.ui.status(nextText)
-  } catch { /* ignore when UI surface is absent */ }
-}
-
-async function runRelayctl(
-  rt: RelayRuntime,
-  $: EngineInterface,
-  args: string[],
-  opts: { cwd?: string; timeoutMs?: number; allowNonZeroJson?: boolean } = {},
-): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; deny: string }> {
-  await seedKnownSecrets(rt, $).catch(() => undefined)
-  const relayctl = await resolveRelayctl($)
-  const childEnv = buildChildEnv(rt.options)
-  try {
-    const res = await $.process.run([relayctl, ...args], {
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
-      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-      ...(childEnv ? { env: childEnv } : {}),
-    })
-    const parsed = parseJsonObject(res.stdout)
-    if (res.exitCode !== 0 && !(opts.allowNonZeroJson && parsed)) {
-      const detail = res.stderr.trim() || res.stdout.trim() || `relayctl exited ${res.exitCode}`
-      return { ok: false, deny: redact(`relay: ${detail}`, rt.options.knownSecrets) }
-    }
-    if (!parsed) {
-      const detail = res.stderr.trim() || 'relayctl returned invalid JSON'
-      return { ok: false, deny: redact(`relay: ${detail}`, rt.options.knownSecrets) }
-    }
-    return { ok: true, data: parsed }
-  } catch (err) {
-    return { ok: false, deny: redact(`relay: ${errorMessage(err)}`, rt.options.knownSecrets) }
-  }
-}
-
-async function submitPromptWakeup(
-  rt: RelayRuntime,
-  $: EngineInterface,
-  text: string,
-): Promise<boolean> {
-  try {
-    const r = await $.prompt.submit({ text, wait: false })
-    if (r && 'drop' in r && r.drop) {
-      safeUiLog($, `relay wakeup dropped: ${r.drop}`)
-      return false
-    }
-    return true
-  } catch (err) {
-    safeUiLog($, `relay wakeup failed: ${redact(errorMessage(err), rt.options.knownSecrets)}`)
-    return false
-  }
-}
-
-async function deliverWakeup(
-  rt: RelayRuntime,
-  $: EngineInterface,
-  evType: 'job.ask_boss' | 'job.done' | 'job.failed' | 'job.cancelled',
-  ev: Record<string, unknown>,
-  job: TrackedJob,
-): Promise<void> {
-  const askId = (typeof ev.call_id === 'string' && ev.call_id)
-    ? ev.call_id
-    : (typeof ev.pending_call_id === 'string' && ev.pending_call_id)
-      ? ev.pending_call_id
-      : (typeof ev.turn_id === 'string' && ev.turn_id)
-        ? ev.turn_id
-        : (job.turnId || `t${job.turnCount}-a${job.askCount}`)
-  const wakeKey = evType === 'job.ask_boss'
-    ? `ask:${askId}`
-    : `${evType}:${job.turnCount}`
-  if (job.lastWakeKey === wakeKey || job.inFlightWakeKey === wakeKey) return
-
-  job.inFlightWakeKey = wakeKey
-  let delivered = false
-  try {
-    const msg = buildWakeMessage(evType, ev, job, rt.options.knownSecrets)
-    if (job.callerAgentId) {
-      const targetAgentId = job.callerAgentId
-      try {
-        const res = await $.session.send({ to: { agentId: targetAgentId }, text: msg })
-        if (res?.isDelivered) {
-          delivered = true
-        } else {
-          job.callerAgentId = undefined
-          const fallback = `[relay] (subagent ${targetAgentId} unreachable${res?.reason ? `: ${res.reason}` : ''}) ${msg}`
-          delivered = await submitPromptWakeup(rt, $, fallback)
-        }
-      } catch (err) {
-        job.callerAgentId = undefined
-        const fallback = `[relay] (subagent ${targetAgentId} delivery error: ${redact(errorMessage(err), rt.options.knownSecrets)}) ${msg}`
-        delivered = await submitPromptWakeup(rt, $, fallback)
-      }
-    } else {
-      delivered = await submitPromptWakeup(rt, $, msg)
-    }
-    if (delivered) {
-      job.lastWakeKey = wakeKey
-    }
-  } finally {
-    if (job.inFlightWakeKey === wakeKey) {
-      job.inFlightWakeKey = null
-    }
-  }
-}
-
-function bufferEarlyEvent(rt: RelayRuntime, jobId: string, ev: Record<string, unknown>): void {
-  if (rt.pendingStarts <= 0) return
-  let queue = rt.bufferedEvents.get(jobId)
-  if (!queue) {
-    if (rt.bufferedEvents.size >= MAX_BUFFERED_JOBS) return
-    queue = []
-    rt.bufferedEvents.set(jobId, queue)
-  }
-  if (queue.length < MAX_BUFFERED_EVENTS_PER_JOB) {
-    queue.push(ev)
-  }
-}
-
-async function applyRelayEvent(rt: RelayRuntime, $: EngineInterface, ev: Record<string, unknown>): Promise<void> {
-  const type = typeof ev.type === 'string' ? ev.type : ''
-  const jobId = typeof ev.job_id === 'string' ? ev.job_id : ''
-  if (!type || !jobId) return
-  const job = rt.trackedJobs.get(jobId)
-  if (!job) {
-    bufferEarlyEvent(rt, jobId, ev)
-    return
-  }
-
-  job.updatedAt = Date.now()
-  if (typeof ev.thread_id === 'string' && ev.thread_id) job.threadId = ev.thread_id
-  if (typeof ev.turn_id === 'string' && ev.turn_id) job.turnId = ev.turn_id
-
-  switch (type) {
-    case 'job.queued': {
-      job.status = 'queued'
-      syncStatusUi(rt, $)
-      return
-    }
-    case 'job.started': {
-      job.status = 'running'
-      job.pendingQuestion = null
-      syncStatusUi(rt, $)
-      return
-    }
-    case 'job.step': {
-      if (typeof ev.step === 'number') job.steps = ev.step
-      const phase = typeof ev.phase === 'string' ? ev.phase : ''
-      if (phase === 'started') {
-        job.activeStep = typeof ev.item_type === 'string' ? ev.item_type : null
-        job.activeTool = typeof ev.tool === 'string' ? ev.tool : job.activeStep
-      } else if (phase === 'completed') {
-        job.activeTool = null
-      } else if (phase === 'delta' && !job.activeTool) {
-        job.activeTool = 'responding'
-      }
-      syncStatusUi(rt, $)
-      return
-    }
-    case 'job.ask_boss': {
-      job.status = 'waiting_for_boss'
-      job.activeStep = 'ask_boss'
-      job.activeTool = 'ask_boss'
-      job.pendingQuestion = typeof ev.question === 'string' ? ev.question : ''
-      syncStatusUi(rt, $)
-      await deliverWakeup(rt, $, 'job.ask_boss', ev, job)
-      return
-    }
-    case 'job.resumed': {
-      job.status = 'running'
-      job.pendingQuestion = null
-      job.activeTool = null
-      syncStatusUi(rt, $)
-      return
-    }
-    case 'job.steered': {
-      syncStatusUi(rt, $)
-      return
-    }
-    case 'job.done':
-    case 'job.failed':
-    case 'job.cancelled': {
-      job.status = type === 'job.done' ? 'done' : type === 'job.failed' ? 'failed' : 'cancelled'
-      job.activeStep = null
-      job.activeTool = null
-      job.pendingQuestion = null
-      syncStatusUi(rt, $)
-      if (type === 'job.cancelled' && rt.cancelledLocally.delete(jobId)) return
-      await deliverWakeup(rt, $, type, ev, job)
-      return
-    }
-  }
-}
-
-async function reconcileJobSnapshot(
-  rt: RelayRuntime,
-  $: EngineInterface,
-  snap: Record<string, unknown>,
-): Promise<void> {
-  const jobId = typeof snap.job_id === 'string' ? snap.job_id : ''
-  const job = rt.trackedJobs.get(jobId)
-  if (!job) return
-  const status = typeof snap.status === 'string' ? snap.status : ''
-  if (status === 'done') {
-    await applyRelayEvent(rt, $, {
-      type: 'job.done',
-      job_id: jobId,
-      thread_id: snap.thread_id,
-      turn_id: snap.turn_id,
-      output_text: snap.output_text,
-    })
-  } else if (status === 'failed') {
-    await applyRelayEvent(rt, $, {
-      type: 'job.failed',
-      job_id: jobId,
-      thread_id: snap.thread_id,
-      turn_id: snap.turn_id,
-      error: snap.error,
-    })
-  } else if (status === 'cancelled') {
-    await applyRelayEvent(rt, $, {
-      type: 'job.cancelled',
-      job_id: jobId,
-      thread_id: snap.thread_id,
-      turn_id: snap.turn_id,
-    })
-  } else if (status === 'waiting_for_boss') {
-    await applyRelayEvent(rt, $, {
-      type: 'job.ask_boss',
-      job_id: jobId,
-      thread_id: snap.thread_id,
-      turn_id: snap.turn_id,
-      call_id: snap.pending_call_id || snap.turn_id || undefined,
-      question: snap.pending_question,
-    })
-  } else if (status) {
-    job.status = status
-    if (typeof snap.steps === 'number') job.steps = snap.steps
-    job.activeTool = typeof snap.active_tool === 'string' ? snap.active_tool : null
-    syncStatusUi(rt, $)
-  }
-}
-
-async function reconcileSingleJob(rt: RelayRuntime, $: EngineInterface, jobId: string): Promise<void> {
-  const res = await runRelayctl(rt, $, ['status', '--job', jobId])
-  if (!res.ok) {
-    const job = rt.trackedJobs.get(jobId)
-    if (job && isActiveStatus(job.status) && /unknown job|not found/i.test(res.deny)) {
-      await applyRelayEvent(rt, $, {
-        type: 'job.failed',
-        job_id: jobId,
-        thread_id: job.threadId,
-        turn_id: job.turnId,
-        error: 'relayd restarted or job lost',
-      })
-    }
-    return
-  }
-  if (Array.isArray(res.data.jobs)) {
-    for (const raw of res.data.jobs) {
-      if (raw && typeof raw === 'object' && (raw as Record<string, unknown>).job_id === jobId) {
-        await reconcileJobSnapshot(rt, $, raw as Record<string, unknown>)
-      }
-    }
-  } else if (res.data.job_id === jobId) {
-    await reconcileJobSnapshot(rt, $, res.data)
-  }
-}
-
-async function reconcileActiveJobs(rt: RelayRuntime, $: EngineInterface): Promise<void> {
-  const res = await runRelayctl(rt, $, ['status'])
-  if (!res.ok) return
-  if (!Array.isArray(res.data.jobs)) return
-  const seenIds = new Set<string>()
-  for (const raw of res.data.jobs) {
-    if (!raw || typeof raw !== 'object') continue
-    const snap = raw as Record<string, unknown>
-    const jobId = typeof snap.job_id === 'string' ? snap.job_id : ''
-    if (jobId) seenIds.add(jobId)
-    await reconcileJobSnapshot(rt, $, snap)
-  }
-  for (const job of [...rt.trackedJobs.values()]) {
-    if (!isActiveStatus(job.status)) continue
-    if (seenIds.has(job.jobId)) continue
-    await applyRelayEvent(rt, $, {
-      type: 'job.failed',
-      job_id: job.jobId,
-      thread_id: job.threadId,
-      turn_id: job.turnId,
-      error: 'relayd restarted or job lost',
-    })
-  }
-}
-
-async function notifySubscriberExhausted(rt: RelayRuntime, $: EngineInterface, detail: string): Promise<void> {
-  const orphaned = [...rt.trackedJobs.values()].filter(j => isActiveStatus(j.status))
-  const list = orphaned.map(j => j.jobId).join(', ')
-  const cleanDetail = redact(detail, rt.options.knownSecrets)
-  const notice = `[relay] Event subscriber disconnected (${cleanDetail}); ${orphaned.length} active worker(s) may need WorkerStatus${list ? ` (${list})` : ''}.`
-  safeUiLog($, notice)
-  await submitPromptWakeup(rt, $, notice)
-}
-
-async function readSubscriberLoop(
-  rt: RelayRuntime,
-  $: EngineInterface,
-  sub: SubscriberHandle,
-  myEpoch: number,
-): Promise<void> {
-  let reconnects = 0
-  let activeSub = sub
-  while (rt.epoch === myEpoch && !activeSub.closed) {
-    let buf = ''
-    let sawData = false
-    try {
-      if (!activeSub.token) break
-      for (;;) {
-        if (rt.epoch !== myEpoch || activeSub.closed) break
-        const piece = await $.process.read({ token: activeSub.token })
-        if ('exit' in piece) break
-        const text = 'text' in piece && typeof piece.text === 'string'
-          ? piece.text
-          : 'base64' in piece && typeof piece.base64 === 'string'
-            ? decodeBase64Utf8(piece.base64)
-            : ''
-        if (!text) continue
-        if ('stream' in piece && piece.stream === 'stderr') {
-          const cleanErr = redact(text.trim(), rt.options.knownSecrets)
-          if (cleanErr) safeUiLog($, `relay subscribe stderr: ${cleanErr}`)
-          continue
-        }
-        buf += text
-        const lines = buf.split('\n')
-        buf = lines.pop() ?? ''
-        for (const line of lines) {
-          const ev = parseJsonObject(line)
-          if (ev && rt.epoch === myEpoch && !activeSub.closed) {
-            sawData = true
-            await applyRelayEvent(rt, $, ev)
-          }
-        }
-      }
-      if (buf.trim() && rt.epoch === myEpoch && !activeSub.closed) {
-        const tail = parseJsonObject(buf)
-        if (tail) {
-          sawData = true
-          await applyRelayEvent(rt, $, tail)
-        }
-      }
-    } catch (err) {
-      if (rt.epoch === myEpoch && !activeSub.closed) {
-        safeUiLog($, `relay subscribe stream error: ${redact(errorMessage(err), rt.options.knownSecrets)}`)
-      }
-    }
-
-    activeSub.closed = true
-    if (rt.subscriber === activeSub) rt.subscriber = null
-    if (rt.epoch !== myEpoch) return
-
-    if (![...rt.trackedJobs.values()].some(j => isActiveStatus(j.status))) return
-
-    await reconcileActiveJobs(rt, $)
-    if (rt.epoch !== myEpoch) return
-    if (![...rt.trackedJobs.values()].some(j => isActiveStatus(j.status))) return
-
-    reconnects = sawData ? 0 : reconnects + 1
-    if (reconnects > MAX_RECONNECT_ATTEMPTS) {
-      await notifySubscriberExhausted(rt, $, `exhausted ${MAX_RECONNECT_ATTEMPTS} reconnect attempts`)
-      return
-    }
-    await $.clock.sleep(250).catch(() => undefined)
-    if (rt.epoch !== myEpoch || rt.subscriber) return
-
-    const nextSub: SubscriberHandle = { id: ++rt.subSeq, token: null, closed: false, opening: null }
-    let resolveOpening!: () => void
-    let rejectOpening!: (err: unknown) => void
-    nextSub.opening = new Promise<void>((resolve, reject) => {
-      resolveOpening = resolve
-      rejectOpening = reject
-    })
-    nextSub.opening.catch(() => undefined)
-    rt.subscriber = nextSub
-    try {
-      const relayctl = await resolveRelayctl($)
-      const childEnv = buildChildEnv(rt.options)
-      const opened = await $.process.open({
-        argv: [relayctl, 'subscribe'],
-        ...(childEnv ? { env: childEnv } : {}),
-      })
-      if (rt.epoch !== myEpoch || nextSub.closed) {
-        await $.process.close({ token: opened.token }).catch(() => undefined)
-        nextSub.opening = null
-        resolveOpening()
-        return
-      }
-      nextSub.token = opened.token
-      nextSub.opening = null
-      resolveOpening()
-      activeSub = nextSub
-    } catch (err) {
-      nextSub.closed = true
-      nextSub.opening = null
-      if (rt.subscriber === nextSub) rt.subscriber = null
-      rejectOpening(err)
-      await notifySubscriberExhausted(rt, $, `reconnect failed: ${errorMessage(err)}`)
-      return
-    }
-  }
-}
-
-async function openSubscriber(
-  rt: RelayRuntime,
-  $: EngineInterface,
-  sub: SubscriberHandle,
-  myEpoch: number,
-): Promise<void> {
-  try {
-    const relayctl = await resolveRelayctl($)
-    const childEnv = buildChildEnv(rt.options)
-    const opened = await $.process.open({
-      argv: [relayctl, 'subscribe'],
-      ...(childEnv ? { env: childEnv } : {}),
-    })
-    if (rt.epoch !== myEpoch || sub.closed) {
-      await $.process.close({ token: opened.token }).catch(() => undefined)
-      return
-    }
-    sub.token = opened.token
-    sub.opening = null
-    void readSubscriberLoop(rt, $, sub, myEpoch)
-  } catch (err) {
-    sub.closed = true
-    sub.opening = null
-    if (rt.subscriber === sub) rt.subscriber = null
-    throw err
-  }
-}
-
-async function ensureSubscriber(rt: RelayRuntime, $: EngineInterface): Promise<void> {
-  if (rt.subscriber && !rt.subscriber.closed) {
-    if (rt.subscriber.opening) await rt.subscriber.opening
-    return
-  }
-  const myEpoch = rt.epoch
-  const sub: SubscriberHandle = { id: ++rt.subSeq, token: null, closed: false, opening: null }
-  rt.subscriber = sub
-  sub.opening = openSubscriber(rt, $, sub, myEpoch)
-  await sub.opening
-}
-
 export const register: Register = (on, options) => {
   const rawOpts = (options ?? {}) as Record<string, unknown>
   const initialKey = typeof rawOpts.api_key === 'string' ? rawOpts.api_key.trim() : ''
@@ -909,7 +115,23 @@ export const register: Register = (on, options) => {
     subSeq: 0,
     epoch: 0,
     lastRenderedStatus: undefined,
+    puppetsEnabled: false,
+    puppetsByAgent: new Map(),
+    puppetsByJob: new Map(),
+    puppetWaiters: new Map(),
+    pane: {
+      open: false,
+      filter: 'all',
+      selectedJobId: null,
+      expanded: false,
+      now: Date.now(),
+      timer: null,
+    },
   }
+
+  // Register interactive /ctasks Pane, Ctrl+X T shortcut, and native /tasks puppet hooks.
+  registerCtasksPane(on, rt)
+  registerPuppetHooks(on, rt)
 
   on('config.set', { key: 'relay.base_url' }, (_$, e, next) => {
     const v = validateBaseUrl(e.value)
@@ -955,7 +177,7 @@ export const register: Register = (on, options) => {
     await seedKnownSecrets(rt, $).catch(() => undefined)
     await $.tool.register({
       name: 'WorkerStart',
-      description: 'Launch a non-blocking background Codex worker via relayd and return { job_id, thread_id, status } immediately. Live progress renders in the status bar and completion or ask_boss pauses wake you automatically.',
+      description: 'Launch a non-blocking background Codex worker via relayd and return { job_id, thread_id, status } immediately. Live progress renders in /tasks and /ctasks (Ctrl+X T), and completion or ask_boss pauses wake you automatically.',
       isDeferred: false,
       isConcurrencySafe: true,
       isDestructive: true,
@@ -995,6 +217,8 @@ export const register: Register = (on, options) => {
       isReadOnly: true,
       inputSchema: WORKER_DOCTOR_SCHEMA,
     })
+    await initCtasksCommand(rt, $)
+    await initPuppets(rt, $)
     return started
   })
 
@@ -1030,6 +254,8 @@ export const register: Register = (on, options) => {
     })
     if (!cfgFlags.ok) return { deny: `relay: ${cfgFlags.error}` }
 
+    const readOnly = ev.read_only === true
+    let effectiveSandbox = readOnly ? 'read-only' : 'workspace-write'
     const args = [
       'start',
       '--prompt', prompt,
@@ -1038,12 +264,13 @@ export const register: Register = (on, options) => {
       '--caller', callerId,
       ...cfgFlags.flags,
     ]
-    if (ev.read_only === true) args.push('--read-only')
+    if (readOnly) args.push('--read-only')
     if (ev.sandbox !== undefined && ev.sandbox !== '') {
       if (typeof ev.sandbox !== 'string' || !ALLOWED_SANDBOXES.has(ev.sandbox.trim())) {
         return { deny: 'relay: sandbox must be one of "read-only", "workspace-write", or "danger-full-access"' }
       }
-      args.push('--sandbox', ev.sandbox.trim())
+      effectiveSandbox = ev.sandbox.trim()
+      args.push('--sandbox', effectiveSandbox)
     }
     if (typeof ev.instructions === 'string' && ev.instructions.trim()) args.push('--instructions', ev.instructions)
 
@@ -1065,23 +292,46 @@ export const register: Register = (on, options) => {
       jobId = typeof res.data.job_id === 'string' ? res.data.job_id : ''
       if (!jobId) return { deny: 'relay: start returned no job_id' }
 
+      const initialModel =
+        (typeof ev.model === 'string' && ev.model.trim()) ||
+        (typeof res.data.model === 'string' && res.data.model.trim()) ||
+        (typeof rt.options.modelRaw === 'string' && rt.options.modelRaw.trim()) ||
+        null
+      const initialLabel =
+        (typeof res.data.label === 'string' && res.data.label.trim()) ||
+        formatTaskLabel(prompt, 64)
+      const now = Date.now()
       const job: TrackedJob = {
         jobId,
         threadId: typeof res.data.thread_id === 'string' ? res.data.thread_id : null,
         turnId: null,
         status: typeof res.data.status === 'string' ? res.data.status : 'running',
+        label: initialLabel,
+        model: initialModel,
+        sandbox: effectiveSandbox,
+        readOnly: readOnly || effectiveSandbox === 'read-only',
         cwd: effectiveCwd,
         ...(callerAgentId ? { callerAgentId } : {}),
         steps: 0,
         activeStep: null,
         activeTool: null,
+        activeStepLabel: typeof res.data.status === 'string' && res.data.status === 'queued' ? 'queued' : 'thinking...',
         pendingQuestion: null,
+        outputText: '',
+        error: null,
+        toolCalls: [],
+        usage: null,
+        stepLog: [],
+        stepLogBase: 0,
         turnCount: 1,
         askCount: 0,
         lastWakeKey: null,
         inFlightWakeKey: null,
-        updatedAt: Date.now(),
+        startedAt: typeof res.data.created_at === 'number' ? res.data.created_at : now,
+        updatedAt: now,
+        completedAt: null,
       }
+      mergeMetadataIntoJob(job, res.data)
       rt.trackedJobs.set(jobId, job)
       bufferedForJob = rt.bufferedEvents.get(jobId) ?? []
       rt.bufferedEvents.delete(jobId)
@@ -1092,17 +342,31 @@ export const register: Register = (on, options) => {
       }
     }
 
+    const tracked = rt.trackedJobs.get(jobId)!
+    const myEpoch = rt.epoch
+    let puppetFallbackNeeded = false
+    if (rt.puppetsEnabled && !callerAgentId && isActiveStatus(tracked.status)) {
+      await spawnPuppetForJob(rt, $, tracked, () => {
+        puppetFallbackNeeded = true
+      })
+    }
+
     syncStatusUi(rt, $)
 
-    const myEpoch = rt.epoch
-    const initialStatus = rt.trackedJobs.get(jobId)!.status
+    const initialStatus = tracked.status
     const subChanged = !rt.subscriber || rt.subscriber.closed || rt.subscriber !== subBeforeStart
     await ensureSubscriber(rt, $).catch(() => undefined)
 
     // Defer buffered-event replay, immediate terminal wakeups, and post-start reconciliation until
     // right after this tool.run hook returns: Claude Code rejects $.prompt.submit called synchronously
     // inside an active tool.run hook.
-    if (bufferedForJob.length > 0 || !isActiveStatus(initialStatus) || initialStatus === 'waiting_for_boss' || subChanged) {
+    if (
+      bufferedForJob.length > 0 ||
+      !isActiveStatus(initialStatus) ||
+      initialStatus === 'waiting_for_boss' ||
+      subChanged ||
+      (puppetFallbackNeeded && !isActiveStatus(tracked.status))
+    ) {
       const startData = res.data
       void (async () => {
         await $.clock.sleep(0).catch(() => undefined)
@@ -1113,9 +377,13 @@ export const register: Register = (on, options) => {
         }
         const job = rt.trackedJobs.get(jobId)
         if (!job || rt.epoch !== myEpoch) return
-        if (bufferedForJob.length === 0 && !isActiveStatus(initialStatus)) {
-          const evType = initialStatus === 'done' ? 'job.done' : initialStatus === 'failed' ? 'job.failed' : 'job.cancelled'
-          await applyRelayEvent(rt, $, { ...startData, type: evType, job_id: jobId })
+        if (bufferedForJob.length === 0 && !isActiveStatus(job.status)) {
+          const evType = job.status === 'done' ? 'job.done' : job.status === 'failed' ? 'job.failed' : 'job.cancelled'
+          if (puppetFallbackNeeded) {
+            await deliverWakeup(rt, $, evType, { ...startData, output_text: job.outputText, error: job.error }, job)
+          } else if (!isActiveStatus(initialStatus)) {
+            await applyRelayEvent(rt, $, { ...startData, type: evType, job_id: jobId })
+          }
         } else if (bufferedForJob.length === 0 && initialStatus === 'waiting_for_boss') {
           await applyRelayEvent(rt, $, {
             ...startData,
@@ -1146,23 +414,37 @@ export const register: Register = (on, options) => {
     const nextStatus = typeof res.data.status === 'string' ? res.data.status : ''
     rt.cancelledLocally.delete(jobId)
     let job = rt.trackedJobs.get(jobId)
+    const now = Date.now()
     if (!job) {
       job = {
         jobId,
         threadId: typeof res.data.thread_id === 'string' ? res.data.thread_id : null,
         turnId: typeof res.data.turn_id === 'string' ? res.data.turn_id : null,
         status: nextStatus || 'running',
+        label: formatTaskLabel(ev.message, 64),
+        model: typeof rt.options.modelRaw === 'string' && rt.options.modelRaw.trim() ? rt.options.modelRaw.trim() : null,
+        sandbox: 'workspace-write',
+        readOnly: false,
         cwd: (await $.session.cwd().catch(() => undefined)) || '/',
         ...(callerAgentId ? { callerAgentId } : {}),
         steps: 0,
         activeStep: null,
         activeTool: null,
+        activeStepLabel: 'thinking...',
         pendingQuestion: null,
+        outputText: '',
+        error: null,
+        toolCalls: [],
+        usage: null,
+        stepLog: [],
+        stepLogBase: 0,
         turnCount: 1,
         askCount: 0,
         lastWakeKey: null,
         inFlightWakeKey: null,
-        updatedAt: Date.now(),
+        startedAt: now,
+        updatedAt: now,
+        completedAt: null,
       }
       rt.trackedJobs.set(jobId, job)
     } else {
@@ -1171,10 +453,25 @@ export const register: Register = (on, options) => {
         job.turnId = null
         job.lastWakeKey = null
         job.inFlightWakeKey = null
+        job.completedAt = null
+        job.error = null
+        job.outputText = ''
+        job.stepLog = []
+        job.stepLogBase = 0
+        job.activeStepLabel = nextStatus === 'queued' ? 'queued' : 'thinking...'
         job.callerAgentId = callerAgentId
+        // Previous turn's puppet has completed (or will finish); detach it before spawning a fresh puppet.
+        const prevAgentId = job.puppetAgentId ?? rt.puppetsByJob.get(jobId)
+        if (prevAgentId) {
+          const prevPuppet = rt.puppetsByAgent.get(prevAgentId)
+          if (prevPuppet && !prevPuppet.completed) prevPuppet.aborted = true
+        }
+        job.puppetAgentId = undefined
+        rt.puppetsByJob.delete(jobId)
       } else if (action === 'ask_boss_reply') {
         job.pendingQuestion = null
         job.activeTool = null
+        job.activeStepLabel = 'resumed'
         job.askCount += 1
         if (callerAgentId) job.callerAgentId = callerAgentId
       } else if (callerAgentId) {
@@ -1183,11 +480,28 @@ export const register: Register = (on, options) => {
       if (nextStatus) job.status = nextStatus
       if (typeof res.data.thread_id === 'string') job.threadId = res.data.thread_id
       if (typeof res.data.turn_id === 'string') job.turnId = res.data.turn_id
-      job.updatedAt = Date.now()
+      job.updatedAt = now
     }
     if (isActiveStatus(job.status)) {
       await ensureSubscriber(rt, $).catch(() => undefined)
+      if (action.startsWith('turn_followup') && rt.puppetsEnabled && !callerAgentId) {
+        let followupFallback = false
+        const myEpoch = rt.epoch
+        await spawnPuppetForJob(rt, $, job, () => {
+          followupFallback = true
+        })
+        if (followupFallback && !isActiveStatus(job.status)) {
+          const targetJob = job
+          void (async () => {
+            await $.clock.sleep(0).catch(() => undefined)
+            if (rt.epoch !== myEpoch) return
+            const evType = targetJob.status === 'done' ? 'job.done' : targetJob.status === 'failed' ? 'job.failed' : 'job.cancelled'
+            await deliverWakeup(rt, $, evType, { output_text: targetJob.outputText, error: targetJob.error }, targetJob)
+          })()
+        }
+      }
     }
+    notifyPuppetJobUpdate(rt, $, jobId)
     syncStatusUi(rt, $)
     return { result: redact(JSON.stringify(res.data), rt.options.knownSecrets) }
   }).catch((_$, _e, next) => ({ deny: redact(`relay: WorkerSend failed: ${next.error.message ?? next.error.kind}`, rt.options.knownSecrets) }))
@@ -1208,7 +522,9 @@ export const register: Register = (on, options) => {
       if (typeof snap.status === 'string') job.status = snap.status
       if (typeof snap.steps === 'number') job.steps = snap.steps
       job.activeTool = typeof snap.active_tool === 'string' ? snap.active_tool : null
+      job.activeStep = typeof snap.active_step === 'string' ? snap.active_step : job.activeStep
       job.pendingQuestion = typeof snap.pending_question === 'string' ? snap.pending_question : null
+      mergeMetadataIntoJob(job, snap)
       job.updatedAt = Date.now()
     }
     syncStatusUi(rt, $)
@@ -1220,22 +536,8 @@ export const register: Register = (on, options) => {
     const jobId = typeof ev.job_id === 'string' ? ev.job_id.trim() : ''
     if (!jobId) return { deny: 'relay: WorkerCancel requires job_id' }
 
-    rt.cancelledLocally.add(jobId)
-    const res = await runRelayctl(rt, $, ['cancel', '--job', jobId])
-    if (!res.ok) {
-      rt.cancelledLocally.delete(jobId)
-      return { deny: res.deny }
-    }
-
-    const job = rt.trackedJobs.get(jobId)
-    if (job) {
-      job.status = typeof res.data.status === 'string' ? res.data.status : 'cancelled'
-      job.activeStep = null
-      job.activeTool = null
-      job.pendingQuestion = null
-      job.updatedAt = Date.now()
-    }
-    syncStatusUi(rt, $)
+    const res = await cancelTrackedJob(rt, $, jobId, 'tool')
+    if (!res.ok) return { deny: res.deny }
     return { result: redact(JSON.stringify(res.data), rt.options.knownSecrets) }
   }).catch((_$, _e, next) => ({ deny: redact(`relay: WorkerCancel failed: ${next.error.message ?? next.error.kind}`, rt.options.knownSecrets) }))
 
@@ -1257,7 +559,7 @@ export const register: Register = (on, options) => {
     const reason = (e as { reason?: unknown }).reason
     if (reason === 'clear' || reason === 'resume') {
       // /clear (e.g. /junkd:ahandoff context rotation) and /resume keep the process alive with no new session.start:
-      // preserve subscriber, epoch, and active worker tracking so in-flight jobs still wake the rotated session.
+      // preserve subscriber, epoch, tracked jobs, puppets, and open /ctasks pane cleanly.
       const hasActive = [...rt.trackedJobs.values()].some(j => isActiveStatus(j.status))
       if (hasActive && (!rt.subscriber || rt.subscriber.closed)) {
         await ensureSubscriber(rt, $).catch(() => undefined)
@@ -1268,6 +570,13 @@ export const register: Register = (on, options) => {
     }
 
     rt.epoch += 1
+    const wasPaneOpen = rt.pane.open
+    markPaneClosed(rt)
+    if (wasPaneOpen) {
+      await $.ui.close({ id: CTASKS_PANE_ID }).catch(() => undefined)
+    }
+    cleanupPuppets(rt)
+
     const activeSub = rt.subscriber
     rt.subscriber = null
     if (activeSub) {

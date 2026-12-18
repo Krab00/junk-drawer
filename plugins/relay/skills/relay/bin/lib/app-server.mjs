@@ -393,6 +393,161 @@ function redactKnownSecrets(text, secrets) {
   return out;
 }
 
+function stripAnsiAndControl(raw) {
+  return String(raw || '')
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b[@-Z\\-_]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ');
+}
+
+export function formatTaskLabel(prompt, maxChars = 64) {
+  const flat = stripAnsiAndControl(prompt)
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!flat) return 'relay worker';
+  if (flat.length <= maxChars) return flat;
+  return `${flat.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+function formatCommandPreview(cmd, maxChars = 48) {
+  let raw = '';
+  if (Array.isArray(cmd)) {
+    if (
+      cmd.length >= 3 &&
+      /(?:^|\/)(?:ba|z)?sh$/.test(String(cmd[0] || '')) &&
+      /^-[a-z]*c$/.test(String(cmd[1] || ''))
+    ) {
+      raw = String(cmd[2] || '');
+    } else {
+      raw = cmd.map((part) => String(part ?? '')).join(' ');
+    }
+  } else if (typeof cmd === 'string') {
+    raw = cmd;
+    const unwrapped = /^(?:\/bin\/|\/usr\/bin\/)?(?:ba|z)?sh\s+-[a-z]*c\s+(?:'([^']+)'|"([^"]+)"|(.+))$/.exec(raw.trim());
+    if (unwrapped) {
+      raw = unwrapped[1] ?? unwrapped[2] ?? unwrapped[3] ?? raw;
+    }
+  }
+  const flat = stripAnsiAndControl(raw)
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!flat) return '';
+  if (flat.length <= maxChars) return flat;
+  return `${flat.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+export function formatStepLabel(item) {
+  if (!item || typeof item !== 'object') return null;
+  const type = typeof item.type === 'string' ? item.type : '';
+  if (type === 'userMessage') return null;
+  if (type === 'agentMessage') return 'writing answer...';
+  if (type === 'reasoning') return 'thinking...';
+
+  if (type === 'commandExecution') {
+    const cmd = formatCommandPreview(item.command || item.parsedCmd || item.tool || '', 44);
+    return cmd ? `bash: ${cmd}` : 'bash: running command';
+  }
+
+  if (type === 'mcpToolCall') {
+    const srv = typeof item.server === 'string' ? item.server.trim() : '';
+    const tl = typeof item.tool === 'string' ? item.tool.trim() : '';
+    if (srv && tl) return formatCommandPreview(`mcp: ${srv}/${tl}`, 48);
+    if (tl) return formatCommandPreview(`mcp: ${tl}`, 48);
+    return 'mcp: calling tool';
+  }
+
+  if (type === 'dynamicToolCall') {
+    const tl = typeof item.tool === 'string' ? item.tool.trim() : '';
+    if (tl === 'ask_boss') return 'ask_boss: waiting';
+    if (typeof item.namespace === 'string' && item.namespace && tl) {
+      const ns = item.namespace.replace(/^mcp_/, '');
+      return formatCommandPreview(`mcp: ${ns}/${tl}`, 48);
+    }
+    if (tl === 'mcp_call_tool') {
+      let args = item.arguments;
+      if (typeof args === 'string') {
+        try {
+          args = JSON.parse(args);
+        } catch {
+          args = null;
+        }
+      }
+      if (args && typeof args === 'object' && args.server && args.tool) {
+        return formatCommandPreview(`mcp: ${args.server}/${args.tool}`, 48);
+      }
+      return 'mcp: call_tool';
+    }
+    if (tl === 'mcp_list_tools') return 'mcp: list_tools';
+    const mcpMatch = /^mcp_([^_]+)__(.+)$/.exec(tl);
+    if (mcpMatch) return formatCommandPreview(`mcp: ${mcpMatch[1]}/${mcpMatch[2]}`, 48);
+    if (tl) return formatCommandPreview(`tool: ${tl}`, 48);
+    return 'tool: running';
+  }
+
+  if (type === 'fileChange') {
+    const file =
+      (typeof item.path === 'string' && item.path) ||
+      (typeof item.file === 'string' && item.file) ||
+      (Array.isArray(item.changes) && typeof item.changes[0]?.path === 'string' && item.changes[0].path) ||
+      '';
+    const cleanFile = formatCommandPreview(file, 44);
+    return cleanFile ? `edit: ${cleanFile}` : 'editing files...';
+  }
+
+  if (type === 'webSearch') {
+    const q = formatCommandPreview(item.query || '', 44);
+    return q ? `search: ${q}` : 'web search...';
+  }
+
+  if (typeof item.tool === 'string' && item.tool.trim() && item.tool.trim() !== 'agentMessage') {
+    return formatCommandPreview(`tool: ${item.tool.trim()}`, 48);
+  }
+  return type ? 'working...' : null;
+}
+
+export function normalizeUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const src = raw.total && typeof raw.total === 'object' ? raw.total : raw;
+  const num = (...vals) => {
+    for (const v of vals) {
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+    return undefined;
+  };
+  const input = num(src.input_tokens, src.inputTokens, src.prompt_tokens, src.promptTokens);
+  const output = num(src.output_tokens, src.outputTokens, src.completion_tokens, src.completionTokens);
+  const cached = num(
+    src.cached_tokens,
+    src.cachedInputTokens,
+    src.cached_input_tokens,
+    src.input_tokens_details?.cached_tokens,
+    src.prompt_tokens_details?.cached_tokens,
+  );
+  const total = num(
+    src.total_tokens,
+    src.totalTokens,
+    input !== undefined || output !== undefined ? (input ?? 0) + (output ?? 0) : undefined,
+  );
+  if (total === undefined && input === undefined && output === undefined && cached === undefined) {
+    return null;
+  }
+  return {
+    total_tokens: total ?? 0,
+    input_tokens: input ?? 0,
+    output_tokens: output ?? 0,
+    cached_tokens: cached ?? 0,
+  };
+}
+
+function sanitizeToolCalls(list, secrets, limit = 50) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  return list.slice(-limit).map((tc) => ({
+    ...tc,
+    tool: typeof tc.tool === 'string' ? redactKnownSecrets(tc.tool, secrets) : String(tc.tool ?? ''),
+  }));
+}
+
 function sanitizeJobSnapshot(job) {
   const secrets = job._knownSecrets || null;
   return {
@@ -401,23 +556,29 @@ function sanitizeJobSnapshot(job) {
     thread_id: job.thread_id,
     turn_id: job.turn_id,
     status: job.status,
+    label: redactKnownSecrets(job.label || formatTaskLabel(job.prompt), secrets),
     cwd: job.cwd,
     model: job.model || null,
     base_url: job.base_url,
     wire_mode: job.wire_mode,
     read_only: job.read_only,
+    sandbox: job.sandbox || (job.read_only ? 'read-only' : 'workspace-write'),
     steps: job.steps,
     active_step: job.active_step,
-    active_tool: job.active_tool,
-    pending_question: job.pending_ask_boss ? job.pending_ask_boss.question : null,
+    active_tool: redactKnownSecrets(
+      Array.isArray(job.active_tool) ? formatCommandPreview(job.active_tool, 120) : job.active_tool,
+      secrets,
+    ),
+    active_step_label: redactKnownSecrets(job.active_step_label || null, secrets),
+    pending_question: job.pending_ask_boss ? redactKnownSecrets(job.pending_ask_boss.question, secrets) : null,
     pending_call_id: job.pending_ask_boss ? (job.pending_ask_boss.callId ?? null) : null,
     skills_count: job.workspace_context?.skills?.length ?? 0,
     mcp_servers: job.mcp_servers_connected || [],
     output_text: redactKnownSecrets(job.output_text, secrets),
     reasoning_text: redactKnownSecrets(job.reasoning_text, secrets),
-    tool_calls: job.tool_calls.slice(-50),
+    tool_calls: sanitizeToolCalls(job.tool_calls, secrets, 50),
     error: redactKnownSecrets(job.error, secrets),
-    usage: job.usage,
+    usage: normalizeUsage(job.usage),
     created_at: job.created_at,
     started_at: job.started_at,
     updated_at: job.updated_at,
@@ -550,7 +711,7 @@ class CodexAppServerProcess extends EventEmitter {
     });
 
     await this.request('initialize', {
-      clientInfo: { name: 'relayd', version: '0.1.1' },
+      clientInfo: { name: 'relayd', version: '0.2.0' },
       capabilities: { experimentalApi: true },
     });
     this.notify('initialized', {});
@@ -860,6 +1021,19 @@ export class RelayJobManager extends EventEmitter {
     return redactKnownSecrets(text, this.knownSecrets);
   }
 
+  _jobEventMeta(job, { includeToolCalls = true } = {}) {
+    const meta = {
+      label: this._redact(job.label || formatTaskLabel(job.prompt)),
+      model: job.model || null,
+      active_step_label: this._redact(job.active_step_label || null),
+      usage: normalizeUsage(job.usage),
+    };
+    if (includeToolCalls) {
+      meta.tool_calls = sanitizeToolCalls(job.tool_calls, this.knownSecrets, 10);
+    }
+    return meta;
+  }
+
   _markAskBossInboxRead(jobId, callId = null) {
     for (const item of this.inbox) {
       if (
@@ -918,6 +1092,7 @@ export class RelayJobManager extends EventEmitter {
     job.error = msg;
     job.active_step = null;
     job.active_tool = null;
+    job.active_step_label = null;
     job._active_tools?.clear();
     job.completed_at = Date.now();
     job.updated_at = Date.now();
@@ -934,6 +1109,7 @@ export class RelayJobManager extends EventEmitter {
       job_id: job.job_id,
       thread_id: job.thread_id,
       error: job.error,
+      ...this._jobEventMeta(job),
     });
     this._wakeWaiters(job);
     this._pruneCompletedJobs();
@@ -1037,6 +1213,7 @@ export class RelayJobManager extends EventEmitter {
       caller_id: params.caller_id || 'default',
       caller_host: params.caller_host || 'auto',
       prompt,
+      label: formatTaskLabel(prompt, 64),
       cwd,
       model: jobCfg.model,
       base_url: jobCfg.base_url,
@@ -1059,6 +1236,7 @@ export class RelayJobManager extends EventEmitter {
       turn_id: null,
       active_step: null,
       active_tool: null,
+      active_step_label: null,
       _active_tools: new Map(),
       steps: 0,
       output_text: '',
@@ -1122,7 +1300,12 @@ export class RelayJobManager extends EventEmitter {
     }
 
     this.waitQueue.push({ job, kind: 'initial', promptText: job.prompt });
-    this._emitEvent({ type: 'job.queued', job_id: job.job_id, queue_position: this.waitQueue.length });
+    this._emitEvent({
+      type: 'job.queued',
+      job_id: job.job_id,
+      queue_position: this.waitQueue.length,
+      ...this._jobEventMeta(job),
+    });
     return {
       job_id: job.job_id,
       thread_id: null,
@@ -1198,6 +1381,13 @@ export class RelayJobManager extends EventEmitter {
 
       const res = await this.codex.request('thread/start', threadParams);
       job.thread_id = res.thread.id;
+      if (!job.model) {
+        const resolvedModel =
+          (typeof res.model === 'string' && res.model.trim()) ||
+          (typeof res.thread?.model === 'string' && res.thread.model.trim()) ||
+          '';
+        if (resolvedModel) job.model = resolvedModel;
+      }
       job._codexGeneration = this._codexGeneration;
       job.updated_at = Date.now();
       this.threadToJob.set(job.thread_id, job);
@@ -1249,12 +1439,14 @@ export class RelayJobManager extends EventEmitter {
         input: [{ type: 'text', text: promptText }],
       });
       job.turn_id = turnRes.turn.id;
+      job.active_step_label = job.active_step_label || 'thinking...';
       job.updated_at = Date.now();
       this._emitEvent({
         type: 'job.started',
         job_id: job.job_id,
         thread_id: job.thread_id,
         turn_id: job.turn_id,
+        ...this._jobEventMeta(job),
       });
 
       if (job._cancelRequested) {
@@ -1321,6 +1513,9 @@ export class RelayJobManager extends EventEmitter {
       job.pending_ask_boss = null;
       this._markAskBossInboxRead(job.job_id, pending.callId);
       job.status = 'running';
+      job.active_step = null;
+      job.active_tool = null;
+      job.active_step_label = 'resumed';
       job.updated_at = Date.now();
       this.codex.replyResult(pending.rpcId, {
         contentItems: [{ type: 'inputText', text: message }],
@@ -1331,7 +1526,8 @@ export class RelayJobManager extends EventEmitter {
         job_id: job.job_id,
         thread_id: job.thread_id,
         turn_id: job.turn_id,
-        answer: message,
+        answer: this._redact(message),
+        ...this._jobEventMeta(job),
       });
       return {
         job_id: job.job_id,
@@ -1391,7 +1587,8 @@ export class RelayJobManager extends EventEmitter {
               job_id: job.job_id,
               thread_id: job.thread_id,
               turn_id: job.turn_id,
-              message,
+              message: this._redact(message),
+              ...this._jobEventMeta(job),
             });
             return {
               job_id: job.job_id,
@@ -1474,7 +1671,12 @@ export class RelayJobManager extends EventEmitter {
     job.status = 'queued';
     job.updated_at = Date.now();
     this.waitQueue.push({ job, kind: 'followup', promptText: message });
-    this._emitEvent({ type: 'job.queued', job_id: job.job_id, queue_position: this.waitQueue.length });
+    this._emitEvent({
+      type: 'job.queued',
+      job_id: job.job_id,
+      queue_position: this.waitQueue.length,
+      ...this._jobEventMeta(job),
+    });
     return {
       job_id: job.job_id,
       thread_id: job.thread_id,
@@ -1612,6 +1814,7 @@ export class RelayJobManager extends EventEmitter {
     job.updated_at = Date.now();
     job.active_step = null;
     job.active_tool = null;
+    job.active_step_label = null;
     job._active_tools?.clear();
     this._releaseSlot(job);
     this._pushInbox({
@@ -1620,7 +1823,12 @@ export class RelayJobManager extends EventEmitter {
       job_id: job.job_id,
       thread_id: job.thread_id,
     });
-    this._emitEvent({ type: 'job.cancelled', job_id: job.job_id, thread_id: job.thread_id });
+    this._emitEvent({
+      type: 'job.cancelled',
+      job_id: job.job_id,
+      thread_id: job.thread_id,
+      ...this._jobEventMeta(job),
+    });
     this._wakeWaiters(job);
     this._pruneCompletedJobs();
   }
@@ -1703,6 +1911,7 @@ export class RelayJobManager extends EventEmitter {
         job.status = 'waiting_for_boss';
         job.active_step = 'ask_boss';
         job.active_tool = 'ask_boss';
+        job.active_step_label = 'ask_boss: waiting';
         job.updated_at = Date.now();
         job.pending_ask_boss = {
           rpcId: id,
@@ -1712,6 +1921,7 @@ export class RelayJobManager extends EventEmitter {
           arguments: params.arguments,
           askedAt: Date.now(),
         };
+        const safeQuestion = this._redact(question);
         this._pushInbox({
           type: 'ask_boss',
           caller_id: job.caller_id,
@@ -1719,7 +1929,7 @@ export class RelayJobManager extends EventEmitter {
           thread_id: job.thread_id,
           turn_id: params.turnId,
           call_id: params.callId,
-          question,
+          question: safeQuestion,
         });
         this._emitEvent({
           type: 'job.ask_boss',
@@ -1727,7 +1937,8 @@ export class RelayJobManager extends EventEmitter {
           thread_id: job.thread_id,
           turn_id: params.turnId,
           call_id: params.callId,
-          question,
+          question: safeQuestion,
+          ...this._jobEventMeta(job),
         });
         this._wakeWaiters(job);
         return;
@@ -1913,11 +2124,15 @@ export class RelayJobManager extends EventEmitter {
         job.steps += 1;
       }
       const toolLabel = item.tool || item.command || item.type || null;
+      const stepLabel = formatStepLabel(item);
       if (item.id && toolLabel) {
-        job._active_tools?.set(item.id, { tool: toolLabel, step: item.type || null });
+        job._active_tools?.set(item.id, { tool: toolLabel, step: item.type || null, label: stepLabel });
       }
       job.active_step = item.type || null;
       job.active_tool = toolLabel;
+      if (stepLabel) {
+        job.active_step_label = stepLabel;
+      }
       job.updated_at = Date.now();
 
       if (
@@ -1927,15 +2142,26 @@ export class RelayJobManager extends EventEmitter {
         item.type === 'dynamicToolCall' ||
         item.type === 'webSearch'
       ) {
+        const displayTool =
+          item.type === 'mcpToolCall' && item.server && item.tool
+            ? `${item.server}/${item.tool}`
+            : item.type === 'commandExecution' && item.command
+              ? formatCommandPreview(item.command, 120)
+              : item.tool || item.command || item.query || item.type;
         job.tool_calls.push({
           id: item.id,
           type: item.type,
-          tool: item.tool || item.command || item.query || item.type,
+          tool: displayTool,
           status: item.status || 'inProgress',
           started_at: Date.now(),
         });
       }
 
+      const safeActiveTool = typeof job.active_tool === 'string'
+        ? this._redact(job.active_tool)
+        : Array.isArray(job.active_tool)
+          ? this._redact(formatCommandPreview(job.active_tool, 120))
+          : job.active_tool;
       this._emitEvent({
         type: 'job.step',
         job_id: job.job_id,
@@ -1944,8 +2170,9 @@ export class RelayJobManager extends EventEmitter {
         phase: 'started',
         item_type: item.type,
         item_id: item.id,
-        tool: job.active_tool,
+        tool: safeActiveTool,
         step: job.steps,
+        ...this._jobEventMeta(job),
       });
       return;
     }
@@ -1953,6 +2180,7 @@ export class RelayJobManager extends EventEmitter {
     if (method === 'item/agentMessage/delta') {
       const delta = params.delta || '';
       job._streaming_text += delta;
+      job.active_step_label = 'writing answer...';
       job.updated_at = Date.now();
       this._emitEvent({
         type: 'job.step',
@@ -1962,13 +2190,17 @@ export class RelayJobManager extends EventEmitter {
         phase: 'delta',
         item_type: 'agentMessage',
         item_id: params.itemId,
-        delta,
+        delta: this._redact(delta),
+        ...this._jobEventMeta(job, { includeToolCalls: false }),
       });
       return;
     }
 
     if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
       job.reasoning_text += params.delta || '';
+      if (!job.active_step_label) {
+        job.active_step_label = 'thinking...';
+      }
       job.updated_at = Date.now();
       return;
     }
@@ -1984,7 +2216,11 @@ export class RelayJobManager extends EventEmitter {
           entry.status = item.status || 'completed';
           if (item.exitCode !== undefined) entry.exit_code = item.exitCode;
           if (item.success !== undefined) entry.success = item.success;
-          if (item.durationMs !== undefined) entry.duration_ms = item.durationMs;
+          if (item.durationMs !== undefined) {
+            entry.duration_ms = item.durationMs;
+          } else if (entry.started_at !== undefined) {
+            entry.duration_ms = Math.max(0, Date.now() - entry.started_at);
+          }
         }
       }
       if (item.id) {
@@ -1995,9 +2231,11 @@ export class RelayJobManager extends EventEmitter {
           const remaining = [...job._active_tools.values()].pop();
           job.active_step = remaining.step;
           job.active_tool = remaining.tool;
+          job.active_step_label = remaining.label || null;
         } else {
           job.active_step = null;
           job.active_tool = null;
+          job.active_step_label = null;
         }
       }
       job.updated_at = Date.now();
@@ -2010,12 +2248,13 @@ export class RelayJobManager extends EventEmitter {
         item_type: item.type,
         item_id: item.id,
         status: item.status || 'completed',
+        ...this._jobEventMeta(job),
       });
       return;
     }
 
     if (method === 'thread/tokenUsage/updated') {
-      job.usage = params.tokenUsage || null;
+      job.usage = normalizeUsage(params.tokenUsage) || params.tokenUsage || null;
       return;
     }
 
@@ -2035,6 +2274,7 @@ export class RelayJobManager extends EventEmitter {
       }
       job.active_step = null;
       job.active_tool = null;
+      job.active_step_label = null;
       job._active_tools?.clear();
       job.completed_at = Date.now();
       job.updated_at = Date.now();
@@ -2066,7 +2306,7 @@ export class RelayJobManager extends EventEmitter {
         thread_id: job.thread_id,
         turn_id: turn.id || job.turn_id,
         output_text: safeOutput,
-        usage: job.usage,
+        ...this._jobEventMeta(job),
       });
       this._wakeWaiters(job);
       this._pruneCompletedJobs();
