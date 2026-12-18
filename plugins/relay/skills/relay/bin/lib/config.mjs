@@ -4,6 +4,7 @@
  * Zero external dependencies — Node.js built-ins only.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,6 +19,162 @@ export const DEFAULT_RETRY_MAX_ATTEMPTS = 4;
 export const DEFAULT_RETRY_MAX_WAIT_MS = 60_000;
 export const DEFAULT_MCP_IDLE_TTL_MS = 600_000;
 export const DEFAULT_MCP_DIRECT_TOOL_LIMIT = 16;
+export const REDACTED_VALUE = '<redacted>';
+
+export const SUPPORTED_CONFIG_KEYS = Object.freeze([
+  'base_url',
+  'api_key',
+  'api_key_file',
+  'model',
+  'max_concurrent',
+  'wire_mode',
+  'retry_max_attempts',
+  'retry_max_wait_ms',
+  'mcp_idle_ttl_ms',
+  'mcp_idle_ttl_s',
+  'mcp_direct_tool_limit',
+]);
+export const SUPPORTED_CONFIG_KEY_SET = new Set(SUPPORTED_CONFIG_KEYS);
+
+/**
+ * Expand a leading `~` or `~/` path segment relative to `home`.
+ */
+export function expandHome(rawPath, home) {
+  if (typeof rawPath !== 'string') return rawPath;
+  if (rawPath === '~') return home;
+  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    return path.join(home, rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+function isSubpathOrSame(targetPath, parentPath) {
+  const rel = path.relative(parentPath, targetPath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function hasControlNewlineOrNull(str) {
+  return /[\r\n\0]/.test(str);
+}
+
+function parseStrictIntInRange(raw, min, max, name) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || !Number.isInteger(raw) || raw < min || raw > max) {
+      throw new Error(`Invalid ${name} "${raw}": expected an integer between ${min} and ${max}`);
+    }
+    return raw;
+  }
+  if (typeof raw !== 'string') {
+    throw new Error(`Invalid ${name} "${raw}": expected an integer between ${min} and ${max}`);
+  }
+  const s = raw.trim();
+  if (!/^-?\d+$/.test(s)) {
+    throw new Error(`Invalid ${name} "${raw}": expected an integer between ${min} and ${max}`);
+  }
+  const num = Number(s);
+  if (!Number.isSafeInteger(num) || num < min || num > max) {
+    throw new Error(`Invalid ${name} "${raw}": expected an integer between ${min} and ${max}`);
+  }
+  return num;
+}
+
+function parseStrictNumberInRange(raw, min, max, name) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < min || raw > max) {
+      throw new Error(`Invalid ${name} "${raw}": expected a number between ${min} and ${max}`);
+    }
+    return raw;
+  }
+  if (typeof raw !== 'string') {
+    throw new Error(`Invalid ${name} "${raw}": expected a number between ${min} and ${max}`);
+  }
+  const s = raw.trim();
+  if (!/^-?(?:\d+\.?\d*|\.\d+)$/.test(s)) {
+    throw new Error(`Invalid ${name} "${raw}": expected a number between ${min} and ${max}`);
+  }
+  const num = Number(s);
+  if (!Number.isFinite(num) || num < min || num > max) {
+    throw new Error(`Invalid ${name} "${raw}": expected a number between ${min} and ${max}`);
+  }
+  return num;
+}
+
+/**
+ * Validate and normalize a config key/value pair for `relayctl init` and `relayctl config set`.
+ */
+export function validateConfigEntry(key, rawValue) {
+  if (!SUPPORTED_CONFIG_KEY_SET.has(key)) {
+    throw new Error(`Unknown config key "${key}". Supported keys: ${SUPPORTED_CONFIG_KEYS.join(', ')}`);
+  }
+
+  switch (key) {
+    case 'base_url': {
+      if (typeof rawValue !== 'string') {
+        throw new Error('Invalid base_url: expected an http:// or https:// URL string');
+      }
+      return normalizeBaseUrl(rawValue);
+    }
+    case 'api_key': {
+      if (typeof rawValue !== 'string') {
+        throw new Error('Invalid api_key: expected a non-empty string');
+      }
+      const trimmed = rawValue.trim();
+      if (!trimmed) {
+        throw new Error('api_key must not be empty (use "relayctl config unset api_key" to clear)');
+      }
+      if (hasControlNewlineOrNull(trimmed)) {
+        throw new Error('Invalid api_key: must be a single-line secret');
+      }
+      return trimmed;
+    }
+    case 'api_key_file': {
+      if (typeof rawValue !== 'string') {
+        throw new Error('Invalid api_key_file: expected a non-empty path string');
+      }
+      const trimmed = rawValue.trim();
+      if (!trimmed) {
+        throw new Error('api_key_file must not be empty (use "relayctl config unset api_key_file" to clear)');
+      }
+      if (hasControlNewlineOrNull(trimmed)) {
+        throw new Error('Invalid api_key_file: must be a single-line path');
+      }
+      return trimmed;
+    }
+    case 'model': {
+      if (typeof rawValue !== 'string') {
+        throw new Error('Invalid model: expected a non-empty string');
+      }
+      const trimmed = rawValue.trim();
+      if (!trimmed) {
+        throw new Error('model must not be empty (use "relayctl config unset model" to clear)');
+      }
+      if (hasControlNewlineOrNull(trimmed)) {
+        throw new Error('Invalid model: must be a single-line model identifier');
+      }
+      return trimmed;
+    }
+    case 'max_concurrent':
+      return parseStrictIntInRange(rawValue, MIN_MAX_CONCURRENT, MAX_MAX_CONCURRENT, 'max_concurrent');
+    case 'wire_mode': {
+      if (typeof rawValue !== 'string' || !rawValue.trim()) {
+        throw new Error('Invalid wire_mode: expected "chat_bridge" or "responses"');
+      }
+      return parseWireMode(rawValue);
+    }
+    case 'retry_max_attempts':
+      return parseStrictIntInRange(rawValue, 0, 10, 'retry_max_attempts');
+    case 'retry_max_wait_ms':
+      return parseStrictIntInRange(rawValue, 0, 300_000, 'retry_max_wait_ms');
+    case 'mcp_idle_ttl_ms':
+      return parseStrictIntInRange(rawValue, 0, 86_400_000, 'mcp_idle_ttl_ms');
+    case 'mcp_idle_ttl_s':
+      return parseStrictNumberInRange(rawValue, 0, 86_400, 'mcp_idle_ttl_s');
+    case 'mcp_direct_tool_limit':
+      return parseStrictIntInRange(rawValue, 0, 128, 'mcp_direct_tool_limit');
+    default:
+      throw new Error(`Unsupported config key "${key}"`);
+  }
+}
 
 /**
  * Return the first non-empty string among candidates, or fallback.
@@ -94,32 +251,48 @@ export function parseWireMode(raw, fallback = DEFAULT_WIRE_MODE) {
 }
 
 /**
- * Resolve config/state paths for relayd and relayctl.
+ * Resolve config/state paths for relayd and relayctl under unified ~/.junk-drawer/relay/.
  */
 export function resolvePaths(options = {}, env = process.env) {
-  const home = env.HOME || os.homedir();
-  const configHome = firstNonEmpty(env.XDG_CONFIG_HOME) || path.join(home, '.config');
-  const configDir = path.join(configHome, 'relay');
-  const configFile = firstNonEmpty(options.config_path, env.RELAY_CONFIG) || path.join(configDir, 'config.json');
+  const home = path.resolve(firstNonEmpty(env.HOME) || os.homedir());
+  const explicitJunkDrawerHome = firstNonEmpty(options.junk_drawer_home, env.JUNK_DRAWER_HOME);
+  const junkDrawerHome = explicitJunkDrawerHome
+    ? path.resolve(expandHome(explicitJunkDrawerHome, home))
+    : path.join(home, '.junk-drawer');
+
+  const explicitRelayHome = firstNonEmpty(options.relay_home, env.RELAY_HOME);
+  const relayHome = explicitRelayHome
+    ? path.resolve(expandHome(explicitRelayHome, home))
+    : path.join(junkDrawerHome, 'relay');
+
+  const explicitConfigFile = firstNonEmpty(options.config_path, env.RELAY_CONFIG);
+  const configFile = explicitConfigFile
+    ? path.resolve(expandHome(explicitConfigFile, home))
+    : path.join(relayHome, 'config.json');
+  const configDir = path.dirname(configFile);
 
   const explicitSock = firstNonEmpty(options.socket_path, env.RELAY_SOCK);
   const explicitStateDir = firstNonEmpty(options.state_dir, env.RELAY_STATE_DIR);
 
   let stateDir;
   if (explicitStateDir) {
-    stateDir = path.resolve(explicitStateDir);
+    stateDir = path.resolve(expandHome(explicitStateDir, home));
   } else if (explicitSock) {
-    stateDir = path.dirname(path.resolve(explicitSock));
+    stateDir = path.dirname(path.resolve(expandHome(explicitSock, home)));
   } else {
-    const xdgState = firstNonEmpty(env.XDG_STATE_HOME) || path.join(home, '.local', 'state');
-    stateDir = path.join(xdgState, 'relay');
+    stateDir = path.join(relayHome, 'state');
   }
 
-  const socketPath = explicitSock ? path.resolve(explicitSock) : path.join(stateDir, 'relayd.sock');
+  const socketPath = explicitSock
+    ? path.resolve(expandHome(explicitSock, home))
+    : path.join(stateDir, 'relayd.sock');
 
   return {
+    home,
+    junkDrawerHome,
+    relayHome,
     configDir,
-    configFile: path.resolve(configFile),
+    configFile,
     stateDir,
     socketPath,
     pidPath: path.join(stateDir, 'relayd.pid'),
@@ -127,6 +300,75 @@ export function resolvePaths(options = {}, env = process.env) {
     logPath: path.join(stateDir, 'relayd.log'),
     codexHome: path.join(stateDir, 'codex-home'),
   };
+}
+
+/**
+ * Create relay home/config/state directories with strict 0700 permissions.
+ * Parent `junkDrawerHome` (~/.junk-drawer) is created with 0700 when needed.
+ */
+export function ensureRelayDirs(
+  paths,
+  { includeRelayHome = false, includeConfigDir = false, includeState = false } = {},
+) {
+  const targets = [];
+  if (includeRelayHome) targets.push(paths.relayHome);
+  if (includeConfigDir) targets.push(paths.configDir);
+  if (includeState) targets.push(paths.stateDir);
+
+  const touchesJunkDrawer = targets.some((t) => isSubpathOrSame(t, paths.junkDrawerHome));
+  if (touchesJunkDrawer && !fs.existsSync(paths.junkDrawerHome)) {
+    fs.mkdirSync(paths.junkDrawerHome, { recursive: true, mode: 0o700 });
+    fs.chmodSync(paths.junkDrawerHome, 0o700);
+  }
+
+  const touchesRelayHome = includeRelayHome || targets.some((t) => isSubpathOrSame(t, paths.relayHome));
+  if (touchesRelayHome) {
+    fs.mkdirSync(paths.relayHome, { recursive: true, mode: 0o700 });
+    fs.chmodSync(paths.relayHome, 0o700);
+  }
+
+  if (includeConfigDir && paths.configDir !== paths.relayHome) {
+    const existed = fs.existsSync(paths.configDir);
+    if (!existed) {
+      fs.mkdirSync(paths.configDir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(paths.configDir, 0o700);
+    }
+  }
+
+  if (includeState) {
+    fs.mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(paths.stateDir, 0o700);
+  }
+}
+
+/**
+ * Write config JSON atomically via temp file + rename in the same directory with 0600 permissions.
+ */
+export function writeConfigFileAtomic(configFile, data) {
+  const dir = path.dirname(configFile);
+  const content = `${JSON.stringify(data, null, 2)}\n`;
+  const tmpName = `.${path.basename(configFile)}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+  const tmpPath = path.join(dir, tmpName);
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+    fs.writeFileSync(fd, content, 'utf8');
+    fs.fchmodSync(fd, 0o600);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, configFile);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {}
+    throw err;
+  }
 }
 
 /**
@@ -158,6 +400,215 @@ export function readConfigFile(configFile) {
 }
 
 /**
+ * Resolve effective relay configuration alongside source metadata.
+ * When `tolerateMissingKeyFile` is true, an unreadable `api_key_file` yields `api_key_error`
+ * instead of throwing so inspection commands (`config show`/`config get`) remain usable.
+ */
+export function resolveConfigWithDetails(options = {}, env = process.env, { tolerateMissingKeyFile = false } = {}) {
+  const paths = resolvePaths(options, env);
+  const fileCfg = readConfigFile(paths.configFile);
+  const sources = {};
+
+  let rawBaseUrl;
+  if (firstNonEmpty(options.base_url)) {
+    rawBaseUrl = options.base_url;
+    sources.base_url = 'flag';
+  } else if (firstNonEmpty(env.RELAY_BASE_URL)) {
+    rawBaseUrl = env.RELAY_BASE_URL;
+    sources.base_url = 'env:RELAY_BASE_URL';
+  } else if (firstNonEmpty(env.ASV_BASE_URL)) {
+    rawBaseUrl = env.ASV_BASE_URL;
+    sources.base_url = 'env:ASV_BASE_URL';
+  } else if (firstNonEmpty(fileCfg.base_url)) {
+    rawBaseUrl = fileCfg.base_url;
+    sources.base_url = 'config_file';
+  } else {
+    rawBaseUrl = DEFAULT_BASE_URL;
+    sources.base_url = 'default';
+  }
+  const base_url = normalizeBaseUrl(rawBaseUrl);
+
+  let api_key = '';
+  let api_key_error = null;
+  if (options.api_key !== undefined && options.api_key !== null) {
+    api_key = String(options.api_key).trim();
+    sources.api_key = api_key ? 'flag' : 'none';
+  } else if (firstNonEmpty(env.ASV_API_KEY)) {
+    api_key = firstNonEmpty(env.ASV_API_KEY);
+    sources.api_key = 'env:ASV_API_KEY';
+  } else if (firstNonEmpty(env.RELAY_API_KEY)) {
+    api_key = firstNonEmpty(env.RELAY_API_KEY);
+    sources.api_key = 'env:RELAY_API_KEY';
+  } else if (firstNonEmpty(fileCfg.api_key)) {
+    api_key = firstNonEmpty(fileCfg.api_key);
+    sources.api_key = 'config_file';
+  } else if (typeof fileCfg.api_key_file === 'string' && fileCfg.api_key_file.trim()) {
+    const keyFile = path.resolve(path.dirname(paths.configFile), expandHome(fileCfg.api_key_file.trim(), paths.home));
+    try {
+      api_key = fs.readFileSync(keyFile, 'utf8').trim();
+      sources.api_key = api_key ? 'api_key_file' : 'none';
+    } catch (err) {
+      if (!tolerateMissingKeyFile) {
+        throw new Error(`Failed to read api_key_file ${keyFile}: ${err.message}`);
+      }
+      api_key_error = `Failed to read api_key_file ${keyFile}: ${err.message}`;
+      sources.api_key = 'api_key_file_error';
+    }
+  } else {
+    sources.api_key = 'none';
+  }
+
+  let model = '';
+  if (firstNonEmpty(options.model)) {
+    model = firstNonEmpty(options.model);
+    sources.model = 'flag';
+  } else if (firstNonEmpty(env.RELAY_MODEL)) {
+    model = firstNonEmpty(env.RELAY_MODEL);
+    sources.model = 'env:RELAY_MODEL';
+  } else if (firstNonEmpty(env.ASV_MODEL)) {
+    model = firstNonEmpty(env.ASV_MODEL);
+    sources.model = 'env:ASV_MODEL';
+  } else if (firstNonEmpty(fileCfg.model)) {
+    model = firstNonEmpty(fileCfg.model);
+    sources.model = 'config_file';
+  } else {
+    sources.model = 'unset';
+  }
+
+  let rawMaxConcurrent;
+  if (options.max_concurrent !== undefined && options.max_concurrent !== null && options.max_concurrent !== '') {
+    rawMaxConcurrent = options.max_concurrent;
+    sources.max_concurrent = 'flag';
+  } else if (firstNonEmpty(env.RELAY_MAX_CONCURRENT)) {
+    rawMaxConcurrent = firstNonEmpty(env.RELAY_MAX_CONCURRENT);
+    sources.max_concurrent = 'env:RELAY_MAX_CONCURRENT';
+  } else if (fileCfg.max_concurrent !== undefined && fileCfg.max_concurrent !== null && fileCfg.max_concurrent !== '') {
+    rawMaxConcurrent = fileCfg.max_concurrent;
+    sources.max_concurrent = 'config_file';
+  } else {
+    rawMaxConcurrent = undefined;
+    sources.max_concurrent = 'default';
+  }
+  const max_concurrent = parseMaxConcurrent(rawMaxConcurrent, DEFAULT_MAX_CONCURRENT);
+
+  let rawWireMode;
+  if (firstNonEmpty(options.wire_mode)) {
+    rawWireMode = options.wire_mode;
+    sources.wire_mode = 'flag';
+  } else if (firstNonEmpty(env.RELAY_WIRE_MODE)) {
+    rawWireMode = env.RELAY_WIRE_MODE;
+    sources.wire_mode = 'env:RELAY_WIRE_MODE';
+  } else if (firstNonEmpty(fileCfg.wire_mode)) {
+    rawWireMode = fileCfg.wire_mode;
+    sources.wire_mode = 'config_file';
+  } else {
+    rawWireMode = DEFAULT_WIRE_MODE;
+    sources.wire_mode = 'default';
+  }
+  const wire_mode = parseWireMode(rawWireMode, DEFAULT_WIRE_MODE);
+
+  const retry_max_attempts = parseBoundedInt(
+    options.retry_max_attempts ?? (firstNonEmpty(env.RELAY_RETRY_MAX_ATTEMPTS) || fileCfg.retry_max_attempts),
+    DEFAULT_RETRY_MAX_ATTEMPTS,
+    0,
+    10,
+    'retry_max_attempts',
+  );
+  sources.retry_max_attempts =
+    options.retry_max_attempts !== undefined
+      ? 'flag'
+      : firstNonEmpty(env.RELAY_RETRY_MAX_ATTEMPTS)
+        ? 'env:RELAY_RETRY_MAX_ATTEMPTS'
+        : fileCfg.retry_max_attempts !== undefined
+          ? 'config_file'
+          : 'default';
+
+  const retry_max_wait_ms = parseBoundedInt(
+    options.retry_max_wait_ms ?? (firstNonEmpty(env.RELAY_RETRY_MAX_WAIT_MS) || fileCfg.retry_max_wait_ms),
+    DEFAULT_RETRY_MAX_WAIT_MS,
+    0,
+    300_000,
+    'retry_max_wait_ms',
+  );
+  sources.retry_max_wait_ms =
+    options.retry_max_wait_ms !== undefined
+      ? 'flag'
+      : firstNonEmpty(env.RELAY_RETRY_MAX_WAIT_MS)
+        ? 'env:RELAY_RETRY_MAX_WAIT_MS'
+        : fileCfg.retry_max_wait_ms !== undefined
+          ? 'config_file'
+          : 'default';
+
+  let mcp_idle_ttl_ms = DEFAULT_MCP_IDLE_TTL_MS;
+  sources.mcp_idle_ttl_ms = 'default';
+  if (options.mcp_idle_ttl_ms !== undefined && options.mcp_idle_ttl_ms !== null && options.mcp_idle_ttl_ms !== '') {
+    mcp_idle_ttl_ms = parseBoundedInt(options.mcp_idle_ttl_ms, DEFAULT_MCP_IDLE_TTL_MS, 0, 86_400_000, 'mcp_idle_ttl_ms');
+    sources.mcp_idle_ttl_ms = 'flag';
+  } else if (options.mcp_idle_ttl_s !== undefined && options.mcp_idle_ttl_s !== null && options.mcp_idle_ttl_s !== '') {
+    const secs = Number(options.mcp_idle_ttl_s);
+    if (!Number.isFinite(secs) || secs < 0) {
+      throw new Error(`Invalid mcp_idle_ttl_s "${options.mcp_idle_ttl_s}": expected non-negative number`);
+    }
+    mcp_idle_ttl_ms = Math.min(86_400_000, Math.round(secs * 1000));
+    sources.mcp_idle_ttl_ms = 'flag';
+  } else if (firstNonEmpty(env.RELAY_MCP_IDLE_TTL_MS)) {
+    mcp_idle_ttl_ms = parseBoundedInt(env.RELAY_MCP_IDLE_TTL_MS, DEFAULT_MCP_IDLE_TTL_MS, 0, 86_400_000, 'RELAY_MCP_IDLE_TTL_MS');
+    sources.mcp_idle_ttl_ms = 'env:RELAY_MCP_IDLE_TTL_MS';
+  } else if (firstNonEmpty(env.RELAY_MCP_IDLE_TTL_S)) {
+    const secs = Number(env.RELAY_MCP_IDLE_TTL_S.trim());
+    if (!Number.isFinite(secs) || secs < 0) {
+      throw new Error(`Invalid RELAY_MCP_IDLE_TTL_S "${env.RELAY_MCP_IDLE_TTL_S}": expected non-negative number`);
+    }
+    mcp_idle_ttl_ms = Math.min(86_400_000, Math.round(secs * 1000));
+    sources.mcp_idle_ttl_ms = 'env:RELAY_MCP_IDLE_TTL_S';
+  } else if (fileCfg.mcp_idle_ttl_ms !== undefined && fileCfg.mcp_idle_ttl_ms !== null) {
+    mcp_idle_ttl_ms = parseBoundedInt(fileCfg.mcp_idle_ttl_ms, DEFAULT_MCP_IDLE_TTL_MS, 0, 86_400_000, 'mcp_idle_ttl_ms');
+    sources.mcp_idle_ttl_ms = 'config_file';
+  } else if (fileCfg.mcp_idle_ttl_s !== undefined && fileCfg.mcp_idle_ttl_s !== null) {
+    const secs = Number(fileCfg.mcp_idle_ttl_s);
+    if (!Number.isFinite(secs) || secs < 0) {
+      throw new Error(`Invalid mcp_idle_ttl_s "${fileCfg.mcp_idle_ttl_s}": expected non-negative number`);
+    }
+    mcp_idle_ttl_ms = Math.min(86_400_000, Math.round(secs * 1000));
+    sources.mcp_idle_ttl_ms = 'config_file';
+  }
+
+  const mcp_direct_tool_limit = parseBoundedInt(
+    options.mcp_direct_tool_limit ?? (firstNonEmpty(env.RELAY_MCP_DIRECT_TOOL_LIMIT) || fileCfg.mcp_direct_tool_limit),
+    DEFAULT_MCP_DIRECT_TOOL_LIMIT,
+    0,
+    128,
+    'mcp_direct_tool_limit',
+  );
+  sources.mcp_direct_tool_limit =
+    options.mcp_direct_tool_limit !== undefined
+      ? 'flag'
+      : firstNonEmpty(env.RELAY_MCP_DIRECT_TOOL_LIMIT)
+        ? 'env:RELAY_MCP_DIRECT_TOOL_LIMIT'
+        : fileCfg.mcp_direct_tool_limit !== undefined
+          ? 'config_file'
+          : 'default';
+
+  return {
+    config: {
+      base_url,
+      api_key,
+      model,
+      max_concurrent,
+      wire_mode,
+      retry_max_attempts,
+      retry_max_wait_ms,
+      mcp_idle_ttl_ms,
+      mcp_direct_tool_limit,
+      paths,
+    },
+    fileCfg,
+    sources,
+    api_key_error,
+  };
+}
+
+/**
  * Resolve effective relay configuration.
  *
  * Precedence:
@@ -168,104 +619,22 @@ export function readConfigFile(configFile) {
  * - wire_mode: options.wire_mode -> RELAY_WIRE_MODE -> config.wire_mode -> "chat_bridge"
  */
 export function resolveConfig(options = {}, env = process.env) {
-  const paths = resolvePaths(options, env);
-  const fileCfg = readConfigFile(paths.configFile);
+  return resolveConfigWithDetails(options, env).config;
+}
 
-  const rawBaseUrl =
-    firstNonEmpty(options.base_url, env.RELAY_BASE_URL, env.ASV_BASE_URL, fileCfg.base_url) ||
-    DEFAULT_BASE_URL;
-  const base_url = normalizeBaseUrl(rawBaseUrl);
-
-  let api_key = '';
-  if (options.api_key !== undefined && options.api_key !== null) {
-    api_key = String(options.api_key).trim();
-  } else {
-    api_key = firstNonEmpty(env.ASV_API_KEY, env.RELAY_API_KEY, fileCfg.api_key);
-    if (!api_key && typeof fileCfg.api_key_file === 'string' && fileCfg.api_key_file.trim()) {
-      const keyFile = path.resolve(path.dirname(paths.configFile), fileCfg.api_key_file.trim());
-      try {
-        api_key = fs.readFileSync(keyFile, 'utf8').trim();
-      } catch (err) {
-        throw new Error(`Failed to read api_key_file ${keyFile}: ${err.message}`);
-      }
+/**
+ * Return a redacted copy of raw stored config.json data.
+ */
+export function redactFileConfig(fileCfg) {
+  const out = {};
+  for (const [key, val] of Object.entries(fileCfg || {})) {
+    if (key === 'api_key') {
+      out[key] = typeof val === 'string' && val.trim() ? REDACTED_VALUE : null;
+    } else {
+      out[key] = val;
     }
   }
-
-  const model = firstNonEmpty(options.model, env.RELAY_MODEL, env.ASV_MODEL, fileCfg.model);
-
-  const rawMaxConcurrent =
-    options.max_concurrent !== undefined && options.max_concurrent !== null
-      ? options.max_concurrent
-      : firstNonEmpty(env.RELAY_MAX_CONCURRENT) || fileCfg.max_concurrent;
-  const max_concurrent = parseMaxConcurrent(rawMaxConcurrent, DEFAULT_MAX_CONCURRENT);
-
-  const rawWireMode =
-    firstNonEmpty(options.wire_mode, env.RELAY_WIRE_MODE, fileCfg.wire_mode) || DEFAULT_WIRE_MODE;
-  const wire_mode = parseWireMode(rawWireMode, DEFAULT_WIRE_MODE);
-
-  const retry_max_attempts = parseBoundedInt(
-    options.retry_max_attempts ?? (firstNonEmpty(env.RELAY_RETRY_MAX_ATTEMPTS) || fileCfg.retry_max_attempts),
-    DEFAULT_RETRY_MAX_ATTEMPTS,
-    0,
-    10,
-    'retry_max_attempts',
-  );
-
-  const retry_max_wait_ms = parseBoundedInt(
-    options.retry_max_wait_ms ?? (firstNonEmpty(env.RELAY_RETRY_MAX_WAIT_MS) || fileCfg.retry_max_wait_ms),
-    DEFAULT_RETRY_MAX_WAIT_MS,
-    0,
-    300_000,
-    'retry_max_wait_ms',
-  );
-
-  let mcp_idle_ttl_ms = DEFAULT_MCP_IDLE_TTL_MS;
-  if (options.mcp_idle_ttl_ms !== undefined && options.mcp_idle_ttl_ms !== null && options.mcp_idle_ttl_ms !== '') {
-    mcp_idle_ttl_ms = parseBoundedInt(options.mcp_idle_ttl_ms, DEFAULT_MCP_IDLE_TTL_MS, 0, 86_400_000, 'mcp_idle_ttl_ms');
-  } else if (options.mcp_idle_ttl_s !== undefined && options.mcp_idle_ttl_s !== null && options.mcp_idle_ttl_s !== '') {
-    const secs = Number(options.mcp_idle_ttl_s);
-    if (!Number.isFinite(secs) || secs < 0) {
-      throw new Error(`Invalid mcp_idle_ttl_s "${options.mcp_idle_ttl_s}": expected non-negative number`);
-    }
-    mcp_idle_ttl_ms = Math.min(86_400_000, Math.round(secs * 1000));
-  } else if (firstNonEmpty(env.RELAY_MCP_IDLE_TTL_MS)) {
-    mcp_idle_ttl_ms = parseBoundedInt(env.RELAY_MCP_IDLE_TTL_MS, DEFAULT_MCP_IDLE_TTL_MS, 0, 86_400_000, 'RELAY_MCP_IDLE_TTL_MS');
-  } else if (firstNonEmpty(env.RELAY_MCP_IDLE_TTL_S)) {
-    const secs = Number(env.RELAY_MCP_IDLE_TTL_S.trim());
-    if (!Number.isFinite(secs) || secs < 0) {
-      throw new Error(`Invalid RELAY_MCP_IDLE_TTL_S "${env.RELAY_MCP_IDLE_TTL_S}": expected non-negative number`);
-    }
-    mcp_idle_ttl_ms = Math.min(86_400_000, Math.round(secs * 1000));
-  } else if (fileCfg.mcp_idle_ttl_ms !== undefined && fileCfg.mcp_idle_ttl_ms !== null) {
-    mcp_idle_ttl_ms = parseBoundedInt(fileCfg.mcp_idle_ttl_ms, DEFAULT_MCP_IDLE_TTL_MS, 0, 86_400_000, 'mcp_idle_ttl_ms');
-  } else if (fileCfg.mcp_idle_ttl_s !== undefined && fileCfg.mcp_idle_ttl_s !== null) {
-    const secs = Number(fileCfg.mcp_idle_ttl_s);
-    if (!Number.isFinite(secs) || secs < 0) {
-      throw new Error(`Invalid mcp_idle_ttl_s "${fileCfg.mcp_idle_ttl_s}": expected non-negative number`);
-    }
-    mcp_idle_ttl_ms = Math.min(86_400_000, Math.round(secs * 1000));
-  }
-
-  const mcp_direct_tool_limit = parseBoundedInt(
-    options.mcp_direct_tool_limit ?? (firstNonEmpty(env.RELAY_MCP_DIRECT_TOOL_LIMIT) || fileCfg.mcp_direct_tool_limit),
-    DEFAULT_MCP_DIRECT_TOOL_LIMIT,
-    0,
-    128,
-    'mcp_direct_tool_limit',
-  );
-
-  return {
-    base_url,
-    api_key,
-    model,
-    max_concurrent,
-    wire_mode,
-    retry_max_attempts,
-    retry_max_wait_ms,
-    mcp_idle_ttl_ms,
-    mcp_direct_tool_limit,
-    paths,
-  };
+  return out;
 }
 
 /**
@@ -282,6 +651,7 @@ export function redactConfig(cfg) {
     retry_max_wait_ms: cfg.retry_max_wait_ms,
     mcp_idle_ttl_ms: cfg.mcp_idle_ttl_ms ?? DEFAULT_MCP_IDLE_TTL_MS,
     mcp_direct_tool_limit: cfg.mcp_direct_tool_limit ?? DEFAULT_MCP_DIRECT_TOOL_LIMIT,
+    relay_home: cfg.paths?.relayHome ?? null,
     config_file: cfg.paths?.configFile ?? null,
     state_dir: cfg.paths?.stateDir ?? null,
     socket_path: cfg.paths?.socketPath ?? null,

@@ -14,9 +14,15 @@ import {
   DEFAULT_BASE_URL,
   DEFAULT_MAX_CONCURRENT,
   DEFAULT_WIRE_MODE,
+  REDACTED_VALUE,
+  SUPPORTED_CONFIG_KEYS,
+  ensureRelayDirs,
   redactConfig,
+  redactFileConfig,
   resolveConfig,
   resolvePaths,
+  validateConfigEntry,
+  writeConfigFileAtomic,
 } from '../skills/relay/bin/lib/config.mjs';
 
 const tempDirs = [];
@@ -34,7 +40,7 @@ afterEach(() => {
 });
 
 describe('config.mjs', () => {
-  it('applies defaults and resolves XDG paths cleanly', () => {
+  it('resolves unified ~/.junk-drawer/relay defaults and ignores generic XDG dirs', () => {
     const tmp = makeTmpDir();
     const env = {
       HOME: tmp,
@@ -42,14 +48,46 @@ describe('config.mjs', () => {
       XDG_STATE_HOME: path.join(tmp, 'xdg-state'),
     };
     const cfg = resolveConfig({}, env);
+    const expectedRelayHome = path.join(tmp, '.junk-drawer', 'relay');
     assert.equal(cfg.base_url, DEFAULT_BASE_URL);
     assert.equal(cfg.api_key, '');
     assert.equal(cfg.model, '');
     assert.equal(cfg.max_concurrent, DEFAULT_MAX_CONCURRENT);
     assert.equal(cfg.wire_mode, DEFAULT_WIRE_MODE);
-    assert.equal(cfg.paths.configFile, path.join(tmp, 'xdg-cfg', 'relay', 'config.json'));
-    assert.equal(cfg.paths.stateDir, path.join(tmp, 'xdg-state', 'relay'));
-    assert.equal(cfg.paths.socketPath, path.join(tmp, 'xdg-state', 'relay', 'relayd.sock'));
+    assert.equal(cfg.paths.junkDrawerHome, path.join(tmp, '.junk-drawer'));
+    assert.equal(cfg.paths.relayHome, expectedRelayHome);
+    assert.equal(cfg.paths.configFile, path.join(expectedRelayHome, 'config.json'));
+    assert.equal(cfg.paths.stateDir, path.join(expectedRelayHome, 'state'));
+    assert.equal(cfg.paths.socketPath, path.join(expectedRelayHome, 'state', 'relayd.sock'));
+    assert.equal(cfg.paths.codexHome, path.join(expectedRelayHome, 'state', 'codex-home'));
+  });
+
+  it('honors JUNK_DRAWER_HOME, RELAY_HOME, RELAY_CONFIG, RELAY_STATE_DIR, and tilde expansion', () => {
+    const tmp = makeTmpDir();
+    const jdPaths = resolvePaths({}, { HOME: tmp, JUNK_DRAWER_HOME: path.join(tmp, 'jd-custom') });
+    assert.equal(jdPaths.junkDrawerHome, path.join(tmp, 'jd-custom'));
+    assert.equal(jdPaths.relayHome, path.join(tmp, 'jd-custom', 'relay'));
+    assert.equal(jdPaths.configFile, path.join(tmp, 'jd-custom', 'relay', 'config.json'));
+    assert.equal(jdPaths.stateDir, path.join(tmp, 'jd-custom', 'relay', 'state'));
+
+    const rhPaths = resolvePaths({}, {
+      HOME: tmp,
+      JUNK_DRAWER_HOME: path.join(tmp, 'jd-custom'),
+      RELAY_HOME: '~/my-relay-home',
+    });
+    assert.equal(rhPaths.relayHome, path.join(tmp, 'my-relay-home'));
+    assert.equal(rhPaths.configFile, path.join(tmp, 'my-relay-home', 'config.json'));
+    assert.equal(rhPaths.stateDir, path.join(tmp, 'my-relay-home', 'state'));
+
+    const explicitPaths = resolvePaths({}, {
+      HOME: tmp,
+      RELAY_HOME: path.join(tmp, 'rh'),
+      RELAY_CONFIG: path.join(tmp, 'alt-cfg.json'),
+      RELAY_STATE_DIR: path.join(tmp, 'alt-state'),
+    });
+    assert.equal(explicitPaths.configFile, path.join(tmp, 'alt-cfg.json'));
+    assert.equal(explicitPaths.stateDir, path.join(tmp, 'alt-state'));
+    assert.equal(explicitPaths.socketPath, path.join(tmp, 'alt-state', 'relayd.sock'));
   });
 
   it('derives stateDir from RELAY_SOCK when RELAY_STATE_DIR is unset', () => {
@@ -61,12 +99,79 @@ describe('config.mjs', () => {
     assert.equal(paths.codexHome, path.join(tmp, 'custom', 'codex-home'));
   });
 
+  it('creates ~/.junk-drawer/relay dirs with 0700 and writes config.json atomically with 0600', () => {
+    const tmp = makeTmpDir();
+    const paths = resolvePaths({}, { HOME: tmp });
+    ensureRelayDirs(paths, { includeRelayHome: true, includeConfigDir: true, includeState: true });
+
+    assert.equal(fs.statSync(paths.junkDrawerHome).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(paths.relayHome).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(paths.stateDir).mode & 0o777, 0o700);
+
+    // Pre-existing shared parent directory permissions must not be clobbered when RELAY_CONFIG points elsewhere.
+    const sharedDir = path.join(tmp, 'shared');
+    fs.mkdirSync(sharedDir, { mode: 0o755 });
+    fs.chmodSync(sharedDir, 0o755);
+    const customPaths = resolvePaths({}, { HOME: tmp, RELAY_CONFIG: path.join(sharedDir, 'custom.json') });
+    ensureRelayDirs(customPaths, { includeConfigDir: true });
+    assert.equal(fs.statSync(sharedDir).mode & 0o777, 0o755);
+
+    writeConfigFileAtomic(paths.configFile, { base_url: DEFAULT_BASE_URL, api_key: 'tok-atomic-1' });
+    assert.equal(fs.statSync(paths.configFile).mode & 0o777, 0o600);
+    const filesInRelayHome = fs.readdirSync(paths.relayHome);
+    assert.equal(filesInRelayHome.some((f) => f.includes('.tmp.')), false);
+
+    // Re-writing atomically replaces content and enforces 0600 even if previous file had 0644.
+    fs.chmodSync(paths.configFile, 0o644);
+    writeConfigFileAtomic(paths.configFile, { base_url: DEFAULT_BASE_URL, api_key: 'tok-atomic-2', max_concurrent: 4 });
+    assert.equal(fs.statSync(paths.configFile).mode & 0o777, 0o600);
+    assert.equal(JSON.parse(fs.readFileSync(paths.configFile, 'utf8')).max_concurrent, 4);
+  });
+
+  it('validates all supported config keys strictly and rejects unknown or out-of-range values', () => {
+    assert.equal(SUPPORTED_CONFIG_KEYS.length, 11);
+    assert.equal(validateConfigEntry('base_url', 'https://llm.elibra.ai/v1/'), 'https://llm.elibra.ai/v1');
+    assert.equal(validateConfigEntry('api_key', '  asv_tok_123 \n'), 'asv_tok_123');
+    assert.equal(validateConfigEntry('api_key_file', './asv.key'), './asv.key');
+    assert.equal(validateConfigEntry('model', 'qwen3-coder-next'), 'qwen3-coder-next');
+    assert.equal(validateConfigEntry('max_concurrent', '16'), 16);
+    assert.equal(validateConfigEntry('wire_mode', 'responses'), 'responses');
+    assert.equal(validateConfigEntry('retry_max_attempts', '0'), 0);
+    assert.equal(validateConfigEntry('retry_max_wait_ms', '300000'), 300000);
+    assert.equal(validateConfigEntry('mcp_idle_ttl_ms', '600000'), 600000);
+    assert.equal(validateConfigEntry('mcp_idle_ttl_s', '12.5'), 12.5);
+    assert.equal(validateConfigEntry('mcp_direct_tool_limit', '128'), 128);
+
+    assert.throws(() => validateConfigEntry('unknown_key', 'x'), /Unknown config key/);
+    assert.throws(() => validateConfigEntry('base_url', 'ftp://bad.invalid'), /Unsupported base_url/);
+    assert.throws(() => validateConfigEntry('base_url', ''), /must not be empty/);
+    assert.throws(() => validateConfigEntry('max_concurrent', '0'), /between 1 and 64/);
+    assert.throws(() => validateConfigEntry('max_concurrent', '65'), /between 1 and 64/);
+    assert.throws(() => validateConfigEntry('max_concurrent', '-1'), /between 1 and 64/);
+    assert.throws(() => validateConfigEntry('max_concurrent', '3.5'), /integer/);
+    assert.throws(() => validateConfigEntry('max_concurrent', 'abc'), /integer/);
+    assert.throws(() => validateConfigEntry('wire_mode', 'grpc'), /Invalid wire_mode/);
+    assert.throws(() => validateConfigEntry('retry_max_attempts', '11'), /between 0 and 10/);
+    assert.throws(() => validateConfigEntry('retry_max_wait_ms', '300001'), /between 0 and 300000/);
+    assert.throws(() => validateConfigEntry('mcp_idle_ttl_ms', '-5'), /between 0 and 86400000/);
+    assert.throws(() => validateConfigEntry('mcp_idle_ttl_s', '86401'), /between 0 and 86400/);
+    assert.throws(() => validateConfigEntry('mcp_direct_tool_limit', '129'), /between 0 and 128/);
+    assert.throws(() => validateConfigEntry('api_key', '   '), /must not be empty/);
+
+    // Multiline secret rejection must not echo the secret itself.
+    const multiSecret = 'secret-part-1\nsecret-part-2';
+    assert.throws(
+      () => validateConfigEntry('api_key', multiSecret),
+      (err) => err instanceof Error && /single-line/.test(err.message) && !err.message.includes('secret-part-1'),
+    );
+  });
+
   it('enforces exact precedence across options, env, and config.json', () => {
     const tmp = makeTmpDir();
-    const cfgDir = path.join(tmp, 'cfg', 'relay');
-    fs.mkdirSync(cfgDir, { recursive: true });
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true });
     fs.writeFileSync(
-      path.join(cfgDir, 'config.json'),
+      path.join(relayHome, 'config.json'),
       JSON.stringify({
         base_url: 'http://127.0.0.1:9001/v1/',
         api_key: 'cfg-key',
@@ -76,7 +181,7 @@ describe('config.mjs', () => {
       }),
     );
 
-    const baseEnv = { HOME: tmp, XDG_CONFIG_HOME: path.join(tmp, 'cfg') };
+    const baseEnv = { HOME: tmp };
     const fromFile = resolveConfig({}, baseEnv);
     assert.equal(fromFile.base_url, 'http://127.0.0.1:9001/v1');
     assert.equal(fromFile.api_key, 'cfg-key');
@@ -127,11 +232,16 @@ describe('config.mjs', () => {
     const redacted = redactConfig(fromOpt);
     assert.equal(redacted.api_key_configured, true);
     assert.equal('api_key' in redacted, false);
+    assert.equal(redacted.relay_home, relayHome);
+
+    const fileRedacted = redactFileConfig({ api_key: 'cfg-key', model: 'cfg-model' });
+    assert.equal(fileRedacted.api_key, REDACTED_VALUE);
+    assert.equal(fileRedacted.model, 'cfg-model');
   });
 
-  it('clamps max_concurrent to 1..64 and rejects invalid inputs', () => {
+  it('clamps max_concurrent in resolveConfig and rejects invalid inputs', () => {
     const tmp = makeTmpDir();
-    const env = { HOME: tmp, XDG_CONFIG_HOME: path.join(tmp, 'cfg') };
+    const env = { HOME: tmp };
     assert.equal(resolveConfig({ max_concurrent: 0 }, env).max_concurrent, 1);
     assert.equal(resolveConfig({ max_concurrent: 99 }, env).max_concurrent, 64);
     assert.throws(() => resolveConfig({ max_concurrent: 'not-a-num' }, env), /Invalid max_concurrent/);
@@ -141,7 +251,7 @@ describe('config.mjs', () => {
 
   it('resolves mcp_idle_ttl_ms and mcp_direct_tool_limit from options, env, and defaults', () => {
     const tmp = makeTmpDir();
-    const env = { HOME: tmp, XDG_CONFIG_HOME: path.join(tmp, 'cfg') };
+    const env = { HOME: tmp };
     const defCfg = resolveConfig({}, env);
     assert.equal(defCfg.mcp_idle_ttl_ms, 600_000);
     assert.equal(defCfg.mcp_direct_tool_limit, 16);

@@ -1,7 +1,7 @@
 ---
 name: relay
 description: Spawn, steer, monitor, pause/answer (ask_boss), and resume concurrent background worker jobs. Use when delegating non-blocking subtasks to parallel workers via relayctl/relayd or Claude Code WorkerStart/WorkerSend tools.
-argument-hint: "[start | send | status | wait | inbox | cancel | subscribe | doctor]"
+argument-hint: "[init | config | start | send | status | wait | inbox | cancel | subscribe | doctor]"
 ---
 
 # relay (0.1.0)
@@ -70,13 +70,21 @@ Every worker resolves Skills and MCP servers with **`Repo > Plugin > Global`** p
   - `./bin/relayctl context --cwd <dir> [--caller-host <auto|claude|codex|agy>]`
   - `./bin/relayctl mcp`
 
-## `asv2.5` Configuration & Precedence
+## `asv2.5` Configuration & Unified Home (`~/.junk-drawer/relay/`)
 
-- `base_url`: `--base-url` -> `RELAY_BASE_URL` -> `ASV_BASE_URL` -> `${XDG_CONFIG_HOME:-~/.config}/relay/config.json` -> `"https://llm.elibra.ai/v1"`
+Initialize or manage `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` (`0700` home/state dirs, `0600` atomic `config.json`) via `./bin/relayctl`:
+
+- `./bin/relayctl init [--base-url <url>] [--model <id>] [--max-concurrent <1..64>] [--wire-mode <chat_bridge|responses>] [--api-key-stdin | --api-key-file <path>] [--json]`
+- `./bin/relayctl config path [--json]` / `show [--json]` / `get <key> [--json]` / `set <key> <value>` / `set api_key --stdin` / `unset <key>` (strictly redacts `api_key` in all output)
+
+Precedence (highest to lowest):
+
+- `base_url`: `--base-url` -> `RELAY_BASE_URL` -> `ASV_BASE_URL` -> `${RELAY_CONFIG:-${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}/config.json}` -> `"https://llm.elibra.ai/v1"`
 - `api_key`: `--api-key` -> `ASV_API_KEY` -> `RELAY_API_KEY` -> `config.json` `api_key` / `api_key_file` -> empty (for unauthenticated local gateways)
 - `model`: `--model` -> `RELAY_MODEL` -> `ASV_MODEL` -> `config.json` `model` (any `asv2.5` Mac Studio or GX10 model ID returned by `GET <base_url>/models`)
 - `max_concurrent`: `--max-concurrent` -> `RELAY_MAX_CONCURRENT` -> `config.json` `max_concurrent` -> `8` (FIFO semaphore, `1..64`)
 - `wire_mode`: `--wire-mode` -> `RELAY_WIRE_MODE` -> `config.json` `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
+- State & socket: `${RELAY_STATE_DIR:-<relay_home>/state}` (`0700`) holding `relayd.sock` (`0600`), `relayd.pid`/`lock`/`log`, and isolated `codex-home/`
 
 ## Worker Rules
 

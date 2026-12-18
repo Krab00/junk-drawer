@@ -53,29 +53,39 @@ npx skills add Krab00/junk-drawer --skill relay
 
 ## `asv2.5` Setup & Configuration
 
-`relay` defaults to the `asv2.5` gateway (`https://llm.elibra.ai/v1`) and works out of the box with both **Mac Studio** models and **GX10** models exposed behind `asv2.5`'s `/v1/chat/completions` API:
+`relay` defaults to the `asv2.5` gateway (`https://llm.elibra.ai/v1`) and works out of the box with both **Mac Studio** models and **GX10** models exposed behind `asv2.5`'s `/v1/chat/completions` API.
+
+Initialize the unified `~/.junk-drawer/relay/` home (directories `0700`, `config.json` written atomically with `0600`) and inspect or update settings with `relayctl init` and `relayctl config`:
 
 ```bash
-export ASV_API_KEY="your-asv25-key"
-# Pick any Mac Studio or GX10 model served by asv2.5 (discover IDs via `doctor --probe`):
-export RELAY_MODEL="your-model-id"
+# Initialize ~/.junk-drawer/relay/ reading the API key safely from stdin (never touches shell history/argv):
+printf '%s\n' "$ASV_API_KEY" | ./plugins/relay/skills/relay/bin/relayctl init \
+  --model "qwen3-coder-next" --api-key-stdin --json
+
+# Or inspect / update individual config keys later:
+./plugins/relay/skills/relay/bin/relayctl config path
+./plugins/relay/skills/relay/bin/relayctl config show --json
+./plugins/relay/skills/relay/bin/relayctl config set max_concurrent 8
+./plugins/relay/skills/relay/bin/relayctl config set api_key --stdin < ./asv.key
 
 # Verify Node, codex app-server, relayd socket, and GET <base_url>/models:
 ./plugins/relay/skills/relay/bin/relayctl doctor --probe --json
 ```
 
-### Configuration Precedence (highest to lowest)
+Or use environment overrides per shell (`ASV_API_KEY`, `RELAY_MODEL`, `RELAY_BASE_URL`, `RELAY_HOME`, `JUNK_DRAWER_HOME`).
+
+### Unified Home & Configuration Precedence (highest to lowest)
 
 1. **Per-call CLI / RPC / Mod flags**: `--base-url`, `--api-key`, `--model`, `--max-concurrent`, `--wire-mode` (or `WorkerStart` arguments).
 2. **Environment variables**:
    - `base_url`: `RELAY_BASE_URL` -> `ASV_BASE_URL` -> config file -> `"https://llm.elibra.ai/v1"`
    - `api_key`: `ASV_API_KEY` -> `RELAY_API_KEY` -> config file `api_key` -> config file `api_key_file` -> `""` (optional for unauthenticated local gateways)
    - `model`: `RELAY_MODEL` -> `ASV_MODEL` -> config file `model` -> `""`
-   - `max_concurrent`: `RELAY_MAX_CONCURRENT` -> config file `max_concurrent` -> `8` (clamped integer `1..64`)
+   - `max_concurrent`: `RELAY_MAX_CONCURRENT` -> config file `max_concurrent` -> `8` (validated integer `1..64`)
    - `wire_mode`: `RELAY_WIRE_MODE` -> config file `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
-3. **Config file & Claude Code `userConfig`**: `${RELAY_CONFIG:-${XDG_CONFIG_HOME:-~/.config}/relay/config.json}` (Claude Code Mod options pass through when customized).
+3. **Config file & Claude Code `userConfig`**: `${RELAY_CONFIG:-<relay_home>/config.json}` where `<relay_home>` is `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` (Claude Code Mod options pass through when customized).
 
-Example `${XDG_CONFIG_HOME:-~/.config}/relay/config.json`:
+Example `~/.junk-drawer/relay/config.json` (`0600` permissions):
 
 ```json
 {
@@ -87,7 +97,9 @@ Example `${XDG_CONFIG_HOME:-~/.config}/relay/config.json`:
 }
 ```
 
-> **Security**: `api_key` is kept strictly in process memory (`ASV_API_KEY` / `RELAY_API_KEY` are scrubbed before spawning `codex app-server` and MCP servers) and is never written to `codex-home/config.toml` or echoed by `status` / `doctor` / error messages.
+Supported `relayctl config` keys: `base_url`, `api_key`, `api_key_file`, `model`, `max_concurrent`, `wire_mode`, `retry_max_attempts`, `retry_max_wait_ms`, `mcp_idle_ttl_ms`, `mcp_idle_ttl_s`, `mcp_direct_tool_limit`.
+
+> **Security**: `api_key` is kept strictly in process memory (`ASV_API_KEY` / `RELAY_API_KEY` are scrubbed before spawning `codex app-server` and MCP servers), stored only in `0600` `config.json` (or `api_key_file`), strictly redacted (`<redacted>`) by `init` / `config show` / `config get` / `config set` / `doctor` / `status`, and never written to `codex-home/config.toml`.
 
 ---
 
@@ -95,8 +107,8 @@ Example `${XDG_CONFIG_HOME:-~/.config}/relay/config.json`:
 
 1. **Single-daemon multiplexer (`relayd`)**:
    - Zero external npm dependencies (Node.js `>= 22.15` built-ins only).
-   - Listens on a `0600` Unix domain socket (`${RELAY_SOCK:-${XDG_STATE_HOME:-~/.local/state}/relay/relayd.sock}` inside a `0700` state directory), guarded by `relayd.lock` / `relayd.pid` and auto-spawned on demand by `relayctl`.
-   - Runs **one** `codex app-server --listen stdio://` child process (`capabilities: { experimentalApi: true }`) with an isolated `CODEX_HOME="${RELAY_STATE_DIR}/codex-home"` so your personal `~/.codex` sessions are never mutated.
+   - Listens on a `0600` Unix domain socket (`${RELAY_SOCK:-${RELAY_STATE_DIR:-<relay_home>/state}/relayd.sock}` inside a `0700` state directory under `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}/state`), guarded by `relayd.lock` / `relayd.pid` and auto-spawned on demand by `relayctl`.
+   - Runs **one** `codex app-server --listen stdio://` child process (`capabilities: { experimentalApi: true }`) with an isolated `CODEX_HOME="${RELAY_STATE_DIR:-<relay_home>/state}/codex-home"` so your personal `~/.codex` sessions are never mutated.
    - Enforces a strict FIFO concurrency semaphore (`max_concurrent`, `1..64`, default `8`): excess jobs return `{ status: "queued" }` immediately and promote in FIFO order as slots free.
 2. **Built-in `/v1/responses <-> /v1/chat/completions` streaming SSE bridge (`bridge.mjs`)**:
    - In `wire_mode = "chat_bridge"` (default), `relayd` starts an internal loopback HTTP server on `127.0.0.1:0` protected by a per-process 256-bit `RELAY_BRIDGE_TOKEN`.
@@ -210,6 +222,6 @@ Common checks and fixes:
 - **`node.ok: false`**: Upgrade Node.js to `>= 22.15.0` (only Node built-ins are required; `npm install` is never needed).
 - **`codex.ok: false`**: Install `codex-cli >= 0.145.0` on `PATH` or set `RELAY_CODEX_BIN=/path/to/codex`.
 - **`probe.ok: false` / HTTP `401`**: Verify `ASV_API_KEY` (or `RELAY_API_KEY`) is exported and `base_url` (`https://llm.elibra.ai/v1` for `asv2.5`) is reachable.
-- **Stale daemon or socket error**: Inspect `${RELAY_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/relay}/relayd.log`, then run `relayctl shutdown` to stop `relayd` cleanly; the next `relayctl` call respawns it.
+- **Stale daemon or socket error**: Inspect `${RELAY_STATE_DIR:-${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}/state}/relayd.log`, then run `relayctl shutdown` to stop `relayd` cleanly; the next `relayctl` call respawns it.
 - **Repo MCP server missing (`blocked_mcp_servers`)**: Run `relayctl context --cwd <repo> --caller-host <claude|codex|agy>` to see which host Trust Gate check rejected it.
 - **Rate limits (`429` / `529`)**: Tune `RELAY_RETRY_MAX_ATTEMPTS` (default `4`, `0..10`) and `RELAY_RETRY_MAX_WAIT_MS` (default `60000`, `0..300000`).

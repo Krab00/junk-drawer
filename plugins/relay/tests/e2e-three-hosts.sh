@@ -105,11 +105,9 @@ if [ "$node_maj" -lt 22 ] || { [ "$node_maj" -eq 22 ] && [ "$node_min" -lt 15 ];
 fi
 
 fake_home="$tmp/home"
-xdg_cfg="$tmp/xdg-config"
-xdg_state="$tmp/xdg-state"
 agy_data="$tmp/agy-data"
 claude_cfg="$tmp/claude-cfg"
-mkdir -p "$fake_home/.codex" "$xdg_cfg" "$xdg_state" "$agy_data" "$claude_cfg"
+mkdir -p "$fake_home/.codex" "$agy_data" "$claude_cfg"
 
 noh=(
     env
@@ -122,10 +120,9 @@ noh=(
     -u PLUGIN_ROOT -u PLUGIN_DATA -u AGY_PLUGINS_DIR
     -u RELAY_BASE_URL -u ASV_BASE_URL -u RELAY_API_KEY -u ASV_API_KEY
     -u RELAY_MODEL -u ASV_MODEL -u RELAY_WIRE_MODE -u RELAY_MAX_CONCURRENT
+    -u RELAY_HOME -u JUNK_DRAWER_HOME
     -u RELAY_CONFIG -u RELAY_SOCK -u RELAY_STATE_DIR
     HOME="$fake_home"
-    XDG_CONFIG_HOME="$xdg_cfg"
-    XDG_STATE_HOME="$xdg_state"
     ANTIGRAVITY_APP_DATA_DIR="$agy_data"
     CLAUDE_CONFIG_DIR="$claude_cfg"
 )
@@ -712,4 +709,114 @@ shut_res=$(
 jq -e '.ok == true' <<<"$shut_res" >/dev/null || fail "shutdown returned unexpected result: $shut_res"
 ok
 
-echo "relay 3-host E2E tests passed ($pass_n/10 checks)"
+# 2i. Unified ~/.junk-drawer/relay home, relayctl init --api-key-stdin, config CLI, permissions, redaction & doctor/relayd
+perm_of() {
+    node -e 'process.stdout.write((require("node:fs").statSync(process.argv[1]).mode & 0o777).toString(8))' "$1"
+}
+
+expected_jd_home="$fake_home/.junk-drawer"
+expected_relay_home="$expected_jd_home/relay"
+expected_cfg="$expected_relay_home/config.json"
+expected_state="$expected_relay_home/state"
+
+cfg_path_out=$(cd "$agy_skill_dir" && "${noh[@]}" ./bin/relayctl config path) || fail "relayctl config path failed"
+[ "$cfg_path_out" = "$expected_cfg" ] || fail "config path=$cfg_path_out, expected $expected_cfg"
+
+jd_override_path=$(cd "$agy_skill_dir" && "${noh[@]}" JUNK_DRAWER_HOME="$tmp/jd-override" ./bin/relayctl config path) ||
+    fail "config path with JUNK_DRAWER_HOME failed"
+[ "$jd_override_path" = "$tmp/jd-override/relay/config.json" ] ||
+    fail "JUNK_DRAWER_HOME config path mismatch: $jd_override_path"
+
+rh_override_path=$(cd "$agy_skill_dir" && "${noh[@]}" RELAY_HOME="$tmp/rh-override" ./bin/relayctl config path) ||
+    fail "config path with RELAY_HOME failed"
+[ "$rh_override_path" = "$tmp/rh-override/config.json" ] ||
+    fail "RELAY_HOME config path mismatch: $rh_override_path"
+
+init_out=$(
+    cd "$agy_skill_dir" &&
+        printf '%s\n' "$asv_key" | "${noh[@]}" ./bin/relayctl init \
+            --base-url "$mock_base_url" \
+            --model "qwen3-coder-asv" \
+            --max-concurrent 4 \
+            --wire-mode chat_bridge \
+            --api-key-stdin \
+            --json
+) || fail "relayctl init --api-key-stdin failed"
+
+if grep -qF "$asv_key" <<<"$init_out"; then
+    fail "relayctl init leaked api_key in stdout"
+fi
+jq -e --arg rh "$expected_relay_home" --arg st "$expected_state" --arg cf "$expected_cfg" '
+    .ok == true and
+    .relay_home == $rh and
+    .state_dir == $st and
+    .config_file == $cf and
+    .config.api_key == "<redacted>" and
+    .effective.api_key_configured == true and
+    .effective.api_key == "<redacted>"
+' <<<"$init_out" >/dev/null || fail "unexpected init JSON: $init_out"
+
+[ "$(perm_of "$expected_jd_home")" = "700" ] || fail "~/.junk-drawer mode != 700"
+[ "$(perm_of "$expected_relay_home")" = "700" ] || fail "~/.junk-drawer/relay mode != 700"
+[ "$(perm_of "$expected_state")" = "700" ] || fail "~/.junk-drawer/relay/state mode != 700"
+[ "$(perm_of "$expected_cfg")" = "600" ] || fail "~/.junk-drawer/relay/config.json mode != 600"
+ok
+
+show_out=$(cd "$codex_sim_skill" && "${noh[@]}" ./bin/relayctl config show --json) ||
+    fail "relayctl config show --json failed"
+if grep -qF "$asv_key" <<<"$show_out"; then
+    fail "relayctl config show leaked api_key"
+fi
+jq -e '.effective.api_key_configured == true and .effective.api_key == "<redacted>" and .file.api_key == "<redacted>"' <<<"$show_out" >/dev/null ||
+    fail "config show missing redacted api_key: $show_out"
+
+get_key_out=$(cd "$codex_sim_skill" && "${noh[@]}" ./bin/relayctl config get api_key) ||
+    fail "relayctl config get api_key failed"
+[ "$get_key_out" = "<redacted>" ] || fail "config get api_key returned unexpected output: $get_key_out"
+
+(cd "$agy_skill_dir" && "${noh[@]}" ./bin/relayctl config set max_concurrent 6 >/dev/null) ||
+    fail "config set max_concurrent 6 failed"
+(cd "$agy_skill_dir" && "${noh[@]}" ./bin/relayctl config set retry_max_attempts 2 >/dev/null) ||
+    fail "config set retry_max_attempts 2 failed"
+[ "$(cd "$agy_skill_dir" && "${noh[@]}" ./bin/relayctl config get max_concurrent)" = "6" ] ||
+    fail "config get max_concurrent != 6"
+(cd "$agy_skill_dir" && "${noh[@]}" ./bin/relayctl config unset retry_max_attempts >/dev/null) ||
+    fail "config unset retry_max_attempts failed"
+set_key_out=$(cd "$agy_skill_dir" && printf '%s\n' "$asv_key" | "${noh[@]}" ./bin/relayctl config set api_key --stdin --json) ||
+    fail "config set api_key --stdin failed"
+if grep -qF "$asv_key" <<<"$set_key_out"; then
+    fail "config set api_key --stdin leaked api_key"
+fi
+[ "$(perm_of "$expected_cfg")" = "600" ] || fail "config.json mode changed after config set"
+
+if (cd "$agy_skill_dir" && "${noh[@]}" ./bin/relayctl config set max_concurrent 99 >/dev/null 2>&1); then
+    fail "config set max_concurrent 99 should have failed"
+fi
+if (cd "$agy_skill_dir" && "${noh[@]}" ./bin/relayctl config set unknown_key val >/dev/null 2>&1); then
+    fail "config set unknown_key should have failed"
+fi
+
+# Verify relayd + doctor --probe load config purely from ~/.junk-drawer/relay/config.json with zero env overrides
+doc_home_cfg=$(cd "$codex_sim_skill" && "${noh[@]}" ./bin/relayctl doctor --probe --json) ||
+    fail "doctor --probe using initialized ~/.junk-drawer/relay/config.json failed: $doc_home_cfg"
+if grep -qF "$asv_key" <<<"$doc_home_cfg"; then
+    fail "doctor --probe leaked api_key from config.json"
+fi
+jq -e --arg url "$mock_base_url" --arg sock "$expected_state/relayd.sock" '
+    .ok == true and
+    .daemon.reachable == true and
+    .probe.ok == true and
+    .probe.status == 200 and
+    .config.base_url == $url and
+    .config.model == "qwen3-coder-asv" and
+    .config.max_concurrent == 6 and
+    .config.api_key_configured == true and
+    .config.socket_path == $sock
+' <<<"$doc_home_cfg" >/dev/null || fail "unexpected doctor report from ~/.junk-drawer/relay: $doc_home_cfg"
+[ "$(perm_of "$expected_state/relayd.sock")" = "600" ] || fail "unified home relayd.sock mode != 600"
+
+(cd "$codex_sim_skill" && "${noh[@]}" ./bin/relayctl shutdown >/dev/null) ||
+    fail "shutdown of unified home relayd failed"
+ok
+
+echo "relay 3-host E2E tests passed ($pass_n/12 checks)"

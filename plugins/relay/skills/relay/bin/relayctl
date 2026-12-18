@@ -10,7 +10,24 @@ import net from 'node:net';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
-import { redactConfig, resolveConfig } from './lib/config.mjs';
+import {
+  DEFAULT_BASE_URL,
+  DEFAULT_MAX_CONCURRENT,
+  DEFAULT_WIRE_MODE,
+  REDACTED_VALUE,
+  SUPPORTED_CONFIG_KEYS,
+  SUPPORTED_CONFIG_KEY_SET,
+  ensureRelayDirs,
+  expandHome,
+  readConfigFile,
+  redactConfig,
+  redactFileConfig,
+  resolveConfig,
+  resolveConfigWithDetails,
+  resolvePaths,
+  validateConfigEntry,
+  writeConfigFileAtomic,
+} from './lib/config.mjs';
 
 function parseDurationMs(raw, fallback = 30_000) {
   if (raw === undefined || raw === null || raw === '') return fallback;
@@ -40,7 +57,7 @@ function parseCliArgs(argv) {
       positionals.push(...args.slice(i + 1));
       break;
     }
-    if (!a.startsWith('-') || a === '-') {
+    if (!a.startsWith('-') || a === '-' || /^-\d+(?:\.\d+)?$/.test(a)) {
       positionals.push(a);
       continue;
     }
@@ -65,7 +82,10 @@ function parseCliArgs(argv) {
       key === 'no-spawn' ||
       key === 'until-terminal' ||
       key === 'json' ||
-      key === 'help'
+      key === 'help' ||
+      key === 'api-key-stdin' ||
+      key === 'stdin' ||
+      key === 'no-prompt'
     ) {
       flags[key] = hasInlineVal ? inlineVal !== 'false' && inlineVal !== '0' : true;
       continue;
@@ -208,14 +228,14 @@ async function ensureDaemon(cfg, env = process.env) {
     }
   }
 
-  fs.mkdirSync(cfg.paths.stateDir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(cfg.paths.stateDir, 0o700);
+  ensureRelayDirs(cfg.paths, { includeState: true });
   const selfDir = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
   const relaydPath = path.join(selfDir, 'relayd');
 
   const logFd = fs.openSync(cfg.paths.logPath, 'a', 0o600);
   const spawnEnv = {
     ...env,
+    RELAY_HOME: cfg.paths.relayHome,
     RELAY_SOCK: cfg.paths.socketPath,
     RELAY_STATE_DIR: cfg.paths.stateDir,
     RELAY_CONFIG: cfg.paths.configFile,
@@ -296,10 +316,486 @@ async function probeUpstream(cfg) {
   }
 }
 
+function readStdinUtf8() {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => chunks.push(chunk));
+    process.stdin.on('end', () => resolve(chunks.join('')));
+    process.stdin.on('error', (err) => reject(err));
+    process.stdin.resume();
+  });
+}
+
+function promptMaskedApiKey() {
+  return new Promise((resolve, reject) => {
+    const stdin = process.stdin;
+    const stderr = process.stderr;
+    stderr.write('API key (optional, Enter to skip): ');
+    const wasRaw = Boolean(stdin.isRaw);
+    let buf = '';
+
+    const cleanup = () => {
+      stdin.removeListener('data', onData);
+      try {
+        if (stdin.isTTY) stdin.setRawMode(wasRaw);
+      } catch {}
+      stdin.pause();
+    };
+
+    const onData = (chunk) => {
+      const str = chunk.toString('utf8');
+      for (const ch of str) {
+        if (ch === '\u0003') {
+          cleanup();
+          stderr.write('\n');
+          reject(new Error('Aborted by user'));
+          return;
+        }
+        if (ch === '\r' || ch === '\n' || ch === '\u0004') {
+          cleanup();
+          stderr.write('\n');
+          resolve(buf);
+          return;
+        }
+        if (ch === '\u007f' || ch === '\b') {
+          if (buf.length > 0) {
+            buf = buf.slice(0, -1);
+            stderr.write('\b \b');
+          }
+          continue;
+        }
+        if (ch >= ' ') {
+          buf += ch;
+          stderr.write('*');
+        }
+      }
+    };
+
+    try {
+      stdin.setRawMode(true);
+    } catch {
+      cleanup();
+      resolve('');
+      return;
+    }
+    stdin.resume();
+    stdin.on('data', onData);
+  });
+}
+
+function buildEffectiveRedactedView(details) {
+  return {
+    ...redactConfig(details.config),
+    api_key: details.config.api_key ? REDACTED_VALUE : null,
+    ...(details.api_key_error ? { api_key_error: details.api_key_error } : {}),
+    sources: details.sources,
+  };
+}
+
+async function handleInit(flags, positionals, cfgOptions, env = process.env) {
+  if (positionals.length > 0) {
+    throw new Error(`Unexpected positional arguments for init: ${positionals.join(' ')}`);
+  }
+
+  const keySources = [
+    flags['api-key'] !== undefined,
+    Boolean(flags['api-key-stdin']),
+    flags['api-key-file'] !== undefined,
+  ].filter(Boolean).length;
+  if (keySources > 1) {
+    throw new Error('Options --api-key, --api-key-stdin, and --api-key-file are mutually exclusive');
+  }
+
+  const paths = resolvePaths(cfgOptions, env);
+  const existed = fs.existsSync(paths.configFile);
+  const existing = readConfigFile(paths.configFile);
+  const nextCfg = { ...existing };
+
+  if (flags['base-url'] !== undefined) {
+    nextCfg.base_url = validateConfigEntry('base_url', flags['base-url']);
+  } else if (existing.base_url !== undefined) {
+    nextCfg.base_url = validateConfigEntry('base_url', existing.base_url);
+  } else {
+    nextCfg.base_url = DEFAULT_BASE_URL;
+  }
+
+  if (flags.model !== undefined) {
+    nextCfg.model = validateConfigEntry('model', flags.model);
+  } else if (existing.model !== undefined && String(existing.model).trim()) {
+    nextCfg.model = validateConfigEntry('model', String(existing.model));
+  }
+
+  if (flags['max-concurrent'] !== undefined) {
+    nextCfg.max_concurrent = validateConfigEntry('max_concurrent', flags['max-concurrent']);
+  } else if (existing.max_concurrent !== undefined) {
+    nextCfg.max_concurrent = validateConfigEntry('max_concurrent', existing.max_concurrent);
+  } else {
+    nextCfg.max_concurrent = DEFAULT_MAX_CONCURRENT;
+  }
+
+  if (flags['wire-mode'] !== undefined) {
+    nextCfg.wire_mode = validateConfigEntry('wire_mode', flags['wire-mode']);
+  } else if (existing.wire_mode !== undefined) {
+    nextCfg.wire_mode = validateConfigEntry('wire_mode', existing.wire_mode);
+  } else {
+    nextCfg.wire_mode = DEFAULT_WIRE_MODE;
+  }
+
+  let apiKeySource = 'none';
+  if (flags['api-key-stdin']) {
+    const rawKey = await readStdinUtf8();
+    nextCfg.api_key = validateConfigEntry('api_key', rawKey);
+    delete nextCfg.api_key_file;
+    apiKeySource = 'stdin';
+  } else if (flags['api-key'] !== undefined) {
+    nextCfg.api_key = validateConfigEntry('api_key', flags['api-key']);
+    delete nextCfg.api_key_file;
+    apiKeySource = 'flag';
+  } else if (flags['api-key-file'] !== undefined) {
+    const rawPath = validateConfigEntry('api_key_file', flags['api-key-file']);
+    const resolvedKeyFile = path.resolve(expandHome(rawPath, paths.home));
+    let keyContent;
+    try {
+      keyContent = fs.readFileSync(resolvedKeyFile, 'utf8');
+    } catch (err) {
+      throw new Error(`Failed to read --api-key-file ${resolvedKeyFile}: ${err.message}`);
+    }
+    validateConfigEntry('api_key', keyContent);
+    nextCfg.api_key_file = resolvedKeyFile;
+    delete nextCfg.api_key;
+    apiKeySource = 'api_key_file';
+  } else if (typeof existing.api_key === 'string' && existing.api_key.trim()) {
+    nextCfg.api_key = validateConfigEntry('api_key', existing.api_key);
+    apiKeySource = 'existing_config';
+  } else if (typeof existing.api_key_file === 'string' && existing.api_key_file.trim()) {
+    apiKeySource = 'existing_config_file';
+  } else if ((env.ASV_API_KEY || '').trim() || (env.RELAY_API_KEY || '').trim()) {
+    const fromAsv = Boolean((env.ASV_API_KEY || '').trim());
+    const envKey = fromAsv ? env.ASV_API_KEY : env.RELAY_API_KEY;
+    nextCfg.api_key = validateConfigEntry('api_key', envKey);
+    apiKeySource = fromAsv ? 'env:ASV_API_KEY' : 'env:RELAY_API_KEY';
+  } else if (process.stdin.isTTY && process.stdout.isTTY && !flags.json && !flags['no-prompt']) {
+    const entered = await promptMaskedApiKey();
+    if (entered && entered.trim()) {
+      nextCfg.api_key = validateConfigEntry('api_key', entered);
+      apiKeySource = 'prompt';
+    }
+  }
+
+  ensureRelayDirs(paths, { includeRelayHome: true, includeConfigDir: true, includeState: true });
+  writeConfigFileAtomic(paths.configFile, nextCfg);
+
+  const details = resolveConfigWithDetails(cfgOptions, env, { tolerateMissingKeyFile: true });
+  const effective = buildEffectiveRedactedView(details);
+  const fileRedacted = redactFileConfig(nextCfg);
+
+  if (flags.json) {
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          ok: true,
+          created: !existed,
+          junk_drawer_home: paths.junkDrawerHome,
+          relay_home: paths.relayHome,
+          state_dir: paths.stateDir,
+          config_file: paths.configFile,
+          api_key_source: apiKeySource,
+          config: fileRedacted,
+          effective,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return;
+  }
+
+  const apiKeySummary = effective.api_key_configured
+    ? `${REDACTED_VALUE} (${apiKeySource !== 'none' ? apiKeySource : details.sources.api_key})`
+    : '(not configured)';
+
+  process.stdout.write(
+    [
+      `Initialized relay home (${existed ? 'updated' : 'created'}):`,
+      `  relay_home:     ${paths.relayHome}`,
+      `  state_dir:      ${paths.stateDir}`,
+      `  config_file:    ${paths.configFile}`,
+      `  base_url:       ${effective.base_url}`,
+      `  model:          ${effective.model || '(unset)'}`,
+      `  max_concurrent: ${effective.max_concurrent}`,
+      `  wire_mode:      ${effective.wire_mode}`,
+      `  api_key:        ${apiKeySummary}`,
+      '',
+    ].join('\n'),
+  );
+}
+
+async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
+  const sub = positionals[0];
+  if (!sub) {
+    throw new Error('Missing config subcommand (expected: path, show, get, set, unset)');
+  }
+
+  const paths = resolvePaths(cfgOptions, env);
+
+  switch (sub) {
+    case 'path': {
+      if (positionals.length > 1) {
+        throw new Error(`Unexpected arguments for config path: ${positionals.slice(1).join(' ')}`);
+      }
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              config_file: paths.configFile,
+              relay_home: paths.relayHome,
+              junk_drawer_home: paths.junkDrawerHome,
+              state_dir: paths.stateDir,
+              socket_path: paths.socketPath,
+              exists: fs.existsSync(paths.configFile),
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        process.stdout.write(`${paths.configFile}\n`);
+      }
+      return;
+    }
+
+    case 'show': {
+      if (positionals.length > 1) {
+        throw new Error(`Unexpected arguments for config show: ${positionals.slice(1).join(' ')}`);
+      }
+      const details = resolveConfigWithDetails(cfgOptions, env, { tolerateMissingKeyFile: true });
+      const effective = buildEffectiveRedactedView(details);
+      const file = redactFileConfig(details.fileCfg);
+
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              paths: {
+                junk_drawer_home: paths.junkDrawerHome,
+                relay_home: paths.relayHome,
+                config_file: paths.configFile,
+                config_exists: fs.existsSync(paths.configFile),
+                state_dir: paths.stateDir,
+                socket_path: paths.socketPath,
+              },
+              effective,
+              file,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        return;
+      }
+
+      const lines = [
+        'Paths:',
+        `  relay_home:     ${paths.relayHome}`,
+        `  state_dir:      ${paths.stateDir}`,
+        `  config_file:    ${paths.configFile} (${fs.existsSync(paths.configFile) ? 'exists' : 'not created'})`,
+        `  socket_path:    ${paths.socketPath}`,
+        '',
+        'Effective config:',
+        `  base_url:              ${effective.base_url} (${details.sources.base_url})`,
+        `  api_key:               ${effective.api_key_configured ? REDACTED_VALUE : '(not configured)'} (${details.sources.api_key})`,
+        `  model:                 ${effective.model || '(unset)'} (${details.sources.model})`,
+        `  max_concurrent:        ${effective.max_concurrent} (${details.sources.max_concurrent})`,
+        `  wire_mode:             ${effective.wire_mode} (${details.sources.wire_mode})`,
+        `  retry_max_attempts:    ${effective.retry_max_attempts} (${details.sources.retry_max_attempts})`,
+        `  retry_max_wait_ms:     ${effective.retry_max_wait_ms} (${details.sources.retry_max_wait_ms})`,
+        `  mcp_idle_ttl_ms:       ${effective.mcp_idle_ttl_ms} (${details.sources.mcp_idle_ttl_ms})`,
+        `  mcp_direct_tool_limit: ${effective.mcp_direct_tool_limit} (${details.sources.mcp_direct_tool_limit})`,
+        '',
+        'Stored config.json:',
+        `  ${JSON.stringify(file, null, 2).split('\n').join('\n  ')}`,
+        '',
+      ];
+      process.stdout.write(lines.join('\n'));
+      return;
+    }
+
+    case 'get': {
+      if (positionals.length !== 2) {
+        throw new Error('Usage: relayctl config get <key> [--json]');
+      }
+      const key = positionals[1];
+      if (!SUPPORTED_CONFIG_KEY_SET.has(key)) {
+        throw new Error(`Unknown config key "${key}". Supported keys: ${SUPPORTED_CONFIG_KEYS.join(', ')}`);
+      }
+
+      const details = resolveConfigWithDetails(cfgOptions, env, { tolerateMissingKeyFile: true });
+      let effectiveVal;
+      let fileVal;
+      let configured;
+      let source;
+
+      if (key === 'api_key') {
+        configured = Boolean(details.config.api_key);
+        effectiveVal = configured ? REDACTED_VALUE : null;
+        fileVal =
+          typeof details.fileCfg.api_key === 'string' && details.fileCfg.api_key.trim() ? REDACTED_VALUE : null;
+        source = details.sources.api_key;
+      } else if (key === 'mcp_idle_ttl_s') {
+        effectiveVal = details.config.mcp_idle_ttl_ms / 1000;
+        fileVal = details.fileCfg.mcp_idle_ttl_s !== undefined ? details.fileCfg.mcp_idle_ttl_s : null;
+        configured = details.fileCfg.mcp_idle_ttl_s !== undefined || details.sources.mcp_idle_ttl_ms !== 'default';
+        source = details.sources.mcp_idle_ttl_ms;
+      } else if (key === 'api_key_file') {
+        fileVal = details.fileCfg.api_key_file !== undefined ? details.fileCfg.api_key_file : null;
+        effectiveVal = fileVal;
+        configured = Boolean(fileVal);
+        source = configured ? 'config_file' : 'unset';
+      } else if (key === 'model') {
+        effectiveVal = details.config.model || null;
+        fileVal = details.fileCfg.model !== undefined ? details.fileCfg.model : null;
+        configured = Boolean(effectiveVal);
+        source = details.sources.model;
+      } else {
+        effectiveVal = details.config[key];
+        fileVal = details.fileCfg[key] !== undefined ? details.fileCfg[key] : null;
+        configured = effectiveVal !== undefined && effectiveVal !== null && effectiveVal !== '';
+        source = details.sources[key] || 'default';
+      }
+
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              key,
+              value: effectiveVal,
+              effective_value: effectiveVal,
+              file_value: fileVal,
+              configured,
+              source,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        process.stdout.write(`${effectiveVal === null || effectiveVal === undefined ? '' : String(effectiveVal)}\n`);
+      }
+      return;
+    }
+
+    case 'set': {
+      if (positionals.length < 2) {
+        throw new Error('Usage: relayctl config set <key> <value> (or: relayctl config set api_key --stdin)');
+      }
+      const key = positionals[1];
+      if (!SUPPORTED_CONFIG_KEY_SET.has(key)) {
+        throw new Error(`Unknown config key "${key}". Supported keys: ${SUPPORTED_CONFIG_KEYS.join(', ')}`);
+      }
+
+      const useStdin = Boolean(flags.stdin || flags['api-key-stdin']);
+      let validatedValue;
+      if (useStdin) {
+        if (key !== 'api_key') {
+          throw new Error('Flag --stdin is only supported for key "api_key"');
+        }
+        if (positionals.length > 2) {
+          throw new Error('Cannot specify both <value> and --stdin');
+        }
+        const rawStdin = await readStdinUtf8();
+        validatedValue = validateConfigEntry('api_key', rawStdin);
+      } else {
+        if (positionals.length < 3) {
+          throw new Error(
+            `Missing value for "${key}" (usage: relayctl config set ${key} <value>${key === 'api_key' ? ' or --stdin' : ''})`,
+          );
+        }
+        if (positionals.length > 3) {
+          throw new Error(`Unexpected extra arguments for config set ${key}`);
+        }
+        validatedValue = validateConfigEntry(key, positionals[2]);
+      }
+
+      const fileCfg = readConfigFile(paths.configFile);
+      ensureRelayDirs(paths, { includeConfigDir: true });
+      fileCfg[key] = validatedValue;
+      writeConfigFileAtomic(paths.configFile, fileCfg);
+
+      const displayValue = key === 'api_key' ? REDACTED_VALUE : validatedValue;
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ok: true,
+              key,
+              value: displayValue,
+              config_file: paths.configFile,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        process.stdout.write(`Set ${key} = ${displayValue} (${paths.configFile})\n`);
+      }
+      return;
+    }
+
+    case 'unset': {
+      if (positionals.length !== 2) {
+        throw new Error('Usage: relayctl config unset <key> [--json]');
+      }
+      const key = positionals[1];
+      if (!SUPPORTED_CONFIG_KEY_SET.has(key)) {
+        throw new Error(`Unknown config key "${key}". Supported keys: ${SUPPORTED_CONFIG_KEYS.join(', ')}`);
+      }
+
+      let removed = false;
+      if (fs.existsSync(paths.configFile)) {
+        const fileCfg = readConfigFile(paths.configFile);
+        removed = Object.prototype.hasOwnProperty.call(fileCfg, key);
+        delete fileCfg[key];
+        writeConfigFileAtomic(paths.configFile, fileCfg);
+      }
+
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ok: true,
+              key,
+              removed,
+              config_file: paths.configFile,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        process.stdout.write(`${removed ? `Unset ${key}` : `Key ${key} was not set`} (${paths.configFile})\n`);
+      }
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown config subcommand "${sub}" (expected: path, show, get, set, unset)`);
+  }
+}
+
 function printHelp() {
   process.stdout.write(`relayctl — CLI client for relayd async Codex worker multiplexer
 
 Usage:
+  relayctl init [--base-url <url>] [--model <id>] [--max-concurrent <1..64>]
+                [--wire-mode <chat_bridge|responses>]
+                [--api-key <key> | --api-key-stdin | --api-key-file <path>] [--json]
+  relayctl config path [--json]
+  relayctl config show [--json]
+  relayctl config get <key> [--json]
+  relayctl config set <key> <value> [--json]
+  relayctl config set api_key --stdin [--json]
+  relayctl config unset <key> [--json]
   relayctl start --prompt <text> [--cwd <dir>] [--model <id>] [--base-url <url>]
                  [--api-key <key>] [--wire-mode <chat_bridge|responses>]
                  [--max-concurrent <1..64>] [--read-only] [--caller <id>]
@@ -325,6 +821,8 @@ async function main() {
   }
 
   const cfgOptions = {
+    relay_home: flags['relay-home'],
+    junk_drawer_home: flags['junk-drawer-home'],
     socket_path: flags.socket,
     state_dir: flags['state-dir'],
     config_path: flags.config,
@@ -336,6 +834,17 @@ async function main() {
     mcp_idle_ttl_s: flags['mcp-idle-ttl-s'] !== undefined ? Number(flags['mcp-idle-ttl-s']) : undefined,
     mcp_idle_ttl_ms: flags['mcp-idle-ttl-ms'] !== undefined ? Number(flags['mcp-idle-ttl-ms']) : undefined,
   };
+
+  if (command === 'init') {
+    await handleInit(flags, positionals, cfgOptions, process.env);
+    return;
+  }
+
+  if (command === 'config') {
+    await handleConfig(flags, positionals, cfgOptions, process.env);
+    return;
+  }
+
   const cfg = resolveConfig(cfgOptions, process.env);
 
   if (command === 'shutdown' || command === 'stop') {
