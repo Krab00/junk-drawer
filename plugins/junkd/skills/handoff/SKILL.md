@@ -12,7 +12,16 @@ Run the helpers from this skill directory as `./bin/handoff-path` and `./bin/han
 
 ## Codex checkpoint
 
-For the explicit `checkpoint` argument, compose the concrete Markdown described in Save, step 3. From the project working directory, pass it on standard input to the installed ahandoff skill’s `bin/codex-handoff save` using its absolute executable path. Report the returned id and `$junkd:handon <id>` for a fresh thread in the same project. Stop on failure.
+For the explicit `checkpoint` argument, compose the concrete Markdown described in Save, step 3. From the project working directory, pass it on standard input to the installed ahandoff skill’s `bin/codex-handoff save` using its absolute executable path. On a guarded root use this quoted delimiter so the shell treats the Markdown literally. Keep the closing delimiter on its own final line and use it only there.
+
+```bash
+"/absolute/installed/skills/ahandoff/bin/codex-handoff" save <<'JUNKD_CHECKPOINT'
+# Checkpoint title
+Replace this line with the composed Markdown.
+JUNKD_CHECKPOINT
+```
+
+Report the returned id and `$junkd:handon <id>` for a fresh thread in the same project. Stop on failure.
 
 ## Save
 

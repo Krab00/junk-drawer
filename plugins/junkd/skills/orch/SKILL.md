@@ -15,7 +15,7 @@ You are the root orchestrator. You must delegate implementation and verification
 
 ## Load the specification
 
-Read `./commands/orch.md` from this skill directory completely before acting. Treat it as the canonical workflow, with these host mappings:
+Read `./commands/orch.md` from this skill directory completely before acting. On a guarded Codex root, have a child read it and return the workflow for the requested mode. Treat it as the canonical workflow, with these host mappings:
 
 - The spec's `/junkd:orch` is this skill (`/junkd:orch` on Claude Code, `$orch` on Codex, `/skill:orch` on Kimi Code, `/orch` on OpenCode through the command wrapper `bin/opencode-commands.sh` generates, `/junkd:orch` on Antigravity CLI (`agy`), or "use the orch skill"), and its `/junkd:orch-init` the sibling `orch-init` skill (`/junkd:orch-init`, `$orch-init`, `/skill:orch-init`, `/orch-init`, and `/junkd:orch-init` on Antigravity CLI). When you tell the user a command, name the one of the host you run on.
 - `.orch/config.md` is primary; `.claude/orch.config.md` is a read-only compatibility fallback.
@@ -40,14 +40,16 @@ Read `./commands/orch.md` from this skill directory completely before acting. Tr
 
 ## Codex delegation rules
 
-- Optional delegation guard: `$junkd set orch_guard=always` opts in to native Codex hooks. Once trusted in Codex, an explicit `$orch` or `$junkd:orch` prompt activates the guard for that turn. It blocks root source patches and recognized direct implementation/test commands, permits `.orch` bookkeeping and child work, and becomes inactive on the next ordinary user prompt. After answering a criteria-freeze or task-draft question, prefix the reply with `$junkd:orch` to activate the guard for that reply. `$junkd set orch_guard=off` disables it immediately. This is a workflow restriction with limited shell command recognition.
-
-- Resolve the EGM setting via the installed task-draft skill's `bin/task-draft-state settings --host codex` (resolve that skill directory from the available skills) before processing free text. With `enabled=true`, follow §1b by reading and following the sibling task-draft skill with the chosen ID and input file before criteria freeze. With `enabled=false`, use the interactive freeze ladder. Explicit `$task-draft` is available in both states.
+- Trust the installed Codex `PreToolUse` hook. It guards Astra roots by default on all prompts, including replies to criteria-freeze questions. Set `orch_guard=always` to guard all root models. To disable the guard on user request, run the installed junkd skill's absolute `bin/junkd-cfg` path with `--codex set orch_guard=off` or `--codex set orch_enabled=false`.
+- A guarded root plans, asks the user and manages agents. Assign all direct tool work, including reading workflow files, resolving settings, invoking helpers and writing `.orch` records, to a child such as `orch-ops`. Have it return the facts and proposed transitions for root decisions.
+- Use the installed helpers by absolute path for current-thread Codex handoff, context usage and settings. Follow the relevant skill’s argument forms. Keep factory controls and other project queries delegated.
+- The configured exact `orch_delegate_tools` names also allow direct delegation. By default these are the Mutualist Agent and Doctor MCP tools and their corresponding standalone `mutualist run --input brief.json` and `mutualist doctor` CLI calls. Have a child prepare the input file when needed.
+- Have a child resolve the EGM setting with the installed task-draft skill's `bin/task-draft-state settings --host codex` before processing free text. With `enabled=true`, follow §1b and have a child run the sibling task-draft skill with the chosen ID and input file before criteria freeze. With `enabled=false`, use the interactive freeze ladder. Explicit `$task-draft` is available in both states.
 
 - Spawn independent task implementers in parallel only when their expected files do not overlap.
 - Spawn one `verify-coordinator` per implemented task and keep verification independent from implementation.
-- Current Codex defaults allow the root to spawn direct children. For deep mode, keep the root as the fan-out owner unless `agents.max_depth >= 2` is explicitly configured; do not assume a lead child can create grandchildren.
-- Give each agent a concrete worktree path, branch, acceptance criteria, config-derived commands, evidence destination, and return format.
+- Current Codex defaults allow the root to spawn direct children. For deep mode, keep the root as the fan-out owner unless `agents.max_depth >= 2` is explicitly configured.
+- Give each agent a concrete worktree path, branch, acceptance criteria, config-derived commands, evidence destination, and return format. Use `fork_turns="none"` (or `fork_context=false` on older agent tools) when the brief supplies the context. Choose an available lower-cost worker model when the task and host allow it.
 - Wait for all agents required by the selected mode, consume their summaries, and keep raw logs inside their threads.
 - The `security-auditor` spawns refuter helpers. Unless `agents.max_depth >= 2` it cannot, so a candidate at or above the threshold stays unrefuted and the Security gate reports INCOMPLETE (never a pass); say so when the config declares `security`.
 

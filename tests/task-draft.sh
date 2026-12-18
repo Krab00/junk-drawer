@@ -237,7 +237,7 @@ codex_settings set egm_enabled=true egm_answers=auto
 [ "$(codex_state)" = $'enabled=true\nmodels=false\nanswers=auto\nhost=codex' ] || fail "Codex enabled routing"
 codex_settings set egm_enabled=false
 [ "$(codex_state | head -1)" = 'enabled=false' ] || fail "Codex disabled routing"
-grep -qF 'With `enabled=true`, follow §1b by reading and following the sibling task-draft skill with the chosen ID and input file before criteria freeze.' "$plugin/skills/orch/SKILL.md" || fail "enabled Codex draft route"
+grep -qF 'With `enabled=true`, follow §1b and have a child run the sibling task-draft skill with the chosen ID and input file before criteria freeze.' "$plugin/skills/orch/SKILL.md" || fail "enabled Codex draft route"
 grep -qF 'While `enabled=false`, free-text mode runs `orch-state new` and the interactive criteria freeze ladder (§2), without automatically invoking task-draft.' "$plugin/skills/orch/commands/orch.md" || fail "disabled Codex freeze route"
 grep -qF 'On Codex, append `--host codex` to the `task-draft-state settings`, `egm` and `models` commands.' "$skill_md" || fail "Codex explicit dispatch host"
 grep -qF 'On Codex, the explicit `$task-draft` invocation works with either value of `enabled`.' "$skill_md" || fail "explicit task-draft Codex gate"

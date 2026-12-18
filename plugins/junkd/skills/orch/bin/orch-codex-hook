@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Opt-in, turn-scoped delegation guard for Codex's orch skill."""
+"""Delegation guard for Codex root sessions."""
 import json
-import os
 from pathlib import Path
 import re
 import shlex
@@ -10,67 +9,128 @@ import sys
 
 
 skills = Path(__file__).resolve().parents[2]
-data = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "junk-drawer"
+PLANNING_TOOLS = {
+    "update_plan", "get_goal", "create_goal", "update_goal",
+    "request_user_input", "request_user_input_async", "send_message_to_user_async",
+}
+AGENT_TOOLS = {
+    "spawn_agent", "send_input", "send_message", "followup_task", "resume_agent",
+    "wait_agent", "list_agents", "list_agent_models", "close_agent", "stop_agent", "interrupt_agent",
+}
+# Codex flattens the built-in agent namespaces in hook payloads.
+NATIVE_TOOLS = PLANNING_TOOLS | AGENT_TOOLS | {
+    "multi_agent_v1" + tool for tool in ("send_input", "resume_agent", "wait_agent", "close_agent")
+} | {
+    "collaboration" + tool
+    for tool in ("spawn_agent", "send_message", "followup_task", "list_agents",
+                 "wait_agent", "stop_agent", "interrupt_agent")
+}
+MUTUALIST_TOOLS = {"run": "mcp__mutualist__Agent", "doctor": "mcp__mutualist__Doctor"}
+# Shell punctuation and Unicode are literal within balanced quotes. Keep
+# expansion characters out of quoted arguments too.
+LITERAL_SHELL = re.compile(
+    r"""(?:[a-zA-Z0-9_./=,+:@ \t-]|'[^'\\$`!\x00\r\n]*'|"[^"\\$`!\x00\r\n]*")+"""
+)
 
 
-def enabled():
-    settings = json.loads(subprocess.check_output(
-        [skills / "junkd/bin/junkd-cfg", "--codex", "list", "--json"], text=True
-    ))
-    return settings["orch_enabled"] and settings["orch_guard"] == "always"
+def settings_args(args):
+    if args in (["list"], ["list", "--json"]):
+        return True
+    if not args:
+        return False
+    action, *operands = args
+    if action == "get":
+        return len(operands) == 1 and re.fullmatch(r"[a-zA-Z0-9_]+", operands[0])
+    if action == "set":
+        return len(operands) == 1 and re.fullmatch(r"[a-zA-Z0-9_]+=.*", operands[0])
+    if action == "reset":
+        return operands == ["--all"] or all(re.fullmatch(r"[a-zA-Z0-9_]+", key) for key in operands)
+    return False
 
 
-def orch_prompt(prompt):
-    return re.match(r"\s*(?:Use\s+)?(?:\$(?:junkd:)?orch(?=\s|$)|\[\$(?:junkd:)?orch\]\()", prompt)
+def session_dir(path, cwd):
+    return Path(path).is_absolute() and Path(path) == Path(cwd)
 
 
-def implementation(event):
-    tool = event.get("tool_name")
-    inputs = event.get("tool_input") or {}
-    if tool == "apply_patch":
-        patch = inputs.get("command", "")
-        paths = re.findall(r"^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$", patch, re.M)
-        cwd = Path(event["cwd"]).resolve()
-        # Task records remain editable by the orchestrator in its current project.
-        return not paths or any(cwd / ".orch" not in (cwd / path).resolve().parents for path in paths)
-    if tool != "Bash":
+def context_args(args, cwd):
+    if "--cwd" in args:
+        index = args.index("--cwd")
+        if index + 1 == len(args) or not session_dir(args[index + 1], cwd):
+            return False
+        args = args[:index] + args[index + 2:]
+    return all(flag in ("--codex", "-h", "--human", "--raw", "--json") for flag in args)
+
+
+def allowed_shell(command, cwd, delegates):
+    if not isinstance(command, str):
+        return False
+    header, newline, body = command.partition("\n")
+    # The checkpoint helper reads Markdown from stdin. Only its fixed, quoted
+    # delimiter lets the body contain arbitrary text without shell expansion.
+    marker = "JUNKD_CHECKPOINT"
+    heredoc = " <<'" + marker + "'"
+    if newline:
+        lines = body.removesuffix("\n").split("\n")
+        if not header.endswith(heredoc) or lines[-1] != marker or marker in lines[:-1]:
+            return False
+        header = header[:-len(heredoc)]
+
+    if not LITERAL_SHELL.fullmatch(header):
         return False
     try:
-        words = shlex.split(inputs.get("command", ""))
+        words = shlex.split(header)
     except ValueError:
         return False
-    # Recognize common direct implementation/verification commands. This is a workflow hint.
-    return bool(words) and (
-        (words[0] == "sed" and any(word.startswith("-i") for word in words[1:]))
-        or words[0] in ("pytest", "make")
-        or words[:2] in (["npm", "test"], ["cargo", "test"], ["go", "test"])
-        or (words[0] == "bash" and len(words) > 1 and words[1].startswith("tests/"))
-    )
+    if not words:
+        return False
+    command, *args = words
+    checkpoint = str(skills / "ahandoff/bin/codex-handoff")
+    if newline:
+        return command == checkpoint and args == ["save"]
+    if command == "mutualist":
+        return bool(args) and MUTUALIST_TOOLS.get(args[0]) in delegates
+    if command == str(skills / "ahandoff/bin/ahandoff-ctl"):
+        return (len(args) >= 2 and args[0] == "--repo" and session_dir(args[1], cwd)
+                and args[2:] in ([], ["arm"], ["disarm"], ["interactive", "status"], ["status"],
+                                  ["status", "--json"], ["factory", "status"]))
+    if command == checkpoint:
+        return (args in (["arm"], ["disarm"], ["status"], ["save"])
+                or (len(args) == 2 and args[0] == "load" and re.fullmatch(r"ah-[a-f0-9]{32}", args[1])))
+    if command in (str(skills / "handoff/bin/handoff-load"), str(skills / "handon/bin/handoff-load")):
+        return len(args) == 1 and re.fullmatch(r"ah-[a-f0-9]{32}", args[0])
+    if command == str(skills / "ctx-tokens/bin/ctx-tokens"):
+        return context_args(args, cwd)
+    if command == str(skills / "junkd/bin/junkd-cfg") and args[:1] == ["--codex"]:
+        return settings_args(args[1:])
+    return False
 
 
 def main():
     event = json.load(sys.stdin)
-    if event.get("agent_id") or event.get("agent_type") or not enabled():
+    if event.get("hook_event_name") != "PreToolUse" or event.get("agent_id") or event.get("agent_type"):
         return
-    session, turn = event.get("session_id", ""), event.get("turn_id", "")
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", session) or not turn:
+    tool = event.get("tool_name", "")
+    if tool in NATIVE_TOOLS:
         return
-    marker = data / "orch" / "codex-turns" / session
-    if event.get("hook_event_name") == "UserPromptSubmit":
-        if orch_prompt(event.get("prompt", "")):
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text(turn)
-        elif marker.exists():
-            marker.unlink()
+    settings = json.loads(subprocess.check_output(
+        [skills / "junkd/bin/junkd-cfg", "--codex", "list", "--json"], text=True
+    ))
+    mode = settings["orch_guard"]
+    # The shared settings schema names the host's default model mode "fable".
+    is_astra = re.search(r"(?<![a-z0-9])astra(?![a-z0-9])", event.get("model", ""), re.I)
+    if not settings["orch_enabled"] or mode == "off" or (mode != "always" and not is_astra):
         return
-    if event.get("hook_event_name") != "PreToolUse" or not marker.is_file() or marker.read_text() != turn:
+    delegates = settings["orch_delegate_tools"].split(",")
+    if tool.startswith("mcp__") and tool in delegates:
         return
-    if implementation(event):
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": "orch: delegate implementation or verification to a child agent. "
-            "Use $junkd set orch_guard=off to disable the delegation guard.",
-        }}))
+    if tool == "Bash" and allowed_shell((event.get("tool_input") or {}).get("command"), event["cwd"], delegates):
+        return
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": "orch: delegate implementation, verification, or other tool work to a child agent. "
+        "To disable the guard on user request, run the installed junkd skill’s absolute bin/junkd-cfg path "
+        "with --codex set orch_guard=off.",
+    }}))
 
 
 if __name__ == "__main__":
