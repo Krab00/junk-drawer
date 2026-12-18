@@ -1,0 +1,11 @@
+{
+  "extends": "./.claude-plugin/types/tsconfig.json",
+  "compilerOptions": {
+    "allowImportingTsExtensions": true
+  },
+  "exclude": [
+    "bin/**",
+    "skills/relay/bin/**",
+    "tests/**"
+  ]
+}
