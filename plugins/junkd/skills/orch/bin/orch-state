@@ -252,6 +252,93 @@ _task_files() {
   done
 }
 
+_dash_hash8() {
+  local txt="$1" h=""
+  if [ -n "${_jd_hostlib:-}" ] && [ -f "$_jd_hostlib" ]; then
+    h=$( . "$_jd_hostlib" 2>/dev/null && jd_hash8 "$txt" ) || h=""
+  fi
+  if [ -z "$h" ]; then
+    h=$(printf '%s' "$txt" | shasum -a 1 2>/dev/null) || h=""
+    [ -n "$h" ] || h=$(printf '%s' "$txt" | md5sum 2>/dev/null) || h=""
+    [ -n "$h" ] || h=$(printf '%s' "$txt" | md5 -q 2>/dev/null) || h=""
+    h="${h:0:8}"
+  fi
+  printf '%s' "$h"
+}
+
+# Trigger an asynchronous, non-blocking orch-status refresh when an open dashboard marker exists for this repo.
+_refresh_open_dashboard() {
+  [ "${ORCH_STATE_NO_REFRESH:-}" = 1 ] && return 0
+  local self link real_here hostlib orch_status
+  self="$0"
+  while [ -L "$self" ]; do
+    link=$(readlink "$self" 2>/dev/null) || break
+    case "$link" in /*) self="$link" ;; *) self="${self%/*}/$link" ;; esac
+  done
+  real_here=$(cd -P "${self%/*}" 2>/dev/null && pwd) || real_here=.
+  orch_status="$real_here/orch-status"
+  [ -x "$orch_status" ] || return 0
+  hostlib="$real_here/../../junkd:handoff/bin/host-lib"
+  [ -f "$hostlib" ] || hostlib="$real_here/../../handoff/bin/host-lib"
+  _jd_hostlib=""
+  [ -f "$hostlib" ] && _jd_hostlib="$hostlib"
+
+  local cfg agy_app jd_data is_codex=0 is_agy=0
+  cfg="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
+  agy_app="${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}"
+  jd_data="${JD_DATA:-$agy_app/junk-drawer}"
+  if [ "${JD_HOST:-}" = codex ] || [ "${JUNK_DRAWER_RUNTIME:-}" = codex ]; then
+    is_codex=1
+  elif [ -z "${JD_HOST:-}" ] && [ -z "${JUNK_DRAWER_RUNTIME:-}" ] && [ -n "$_jd_hostlib" ]; then
+    if ( . "$_jd_hostlib" 2>/dev/null && jd_host 2>/dev/null && [ "${JD_HOST:-}" = codex ] ); then is_codex=1; fi
+  fi
+  if [ "${JD_HOST:-}" = agy ] || [ "${JUNK_DRAWER_RUNTIME:-}" = agy ]; then
+    is_agy=1
+  elif [ -z "${JD_HOST:-}" ] && [ -z "${JUNK_DRAWER_RUNTIME:-}" ] && [ -z "${CLAUDECODE:-}" ] && [ -z "${CLAUDE_PLUGIN_ROOT:-}" ] && [ -n "$_jd_hostlib" ]; then
+    if ( . "$_jd_hostlib" 2>/dev/null && jd_host 2>/dev/null && [ "${JD_HOST:-}" = agy ] ); then is_agy=1; fi
+  fi
+
+  local top cand_hashes="" h h_root h_phys sid base d
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || top=""
+  if [ -z "$top" ]; then
+    cand_hashes="_none"
+  else
+    h=$(_dash_hash8 "$top")
+    [[ "$h" =~ ^[0-9a-f]{8}$ ]] && cand_hashes="$h"
+    if [ -n "${root:-}" ] && [ "$root" != "$top" ]; then
+      h_root=$(_dash_hash8 "$root")
+      [[ "$h_root" =~ ^[0-9a-f]{8}$ ]] && case " $cand_hashes " in *" $h_root "*) ;; *) cand_hashes="$cand_hashes $h_root" ;; esac
+    fi
+    h_phys=$(cd -P "$top" 2>/dev/null && pwd) || h_phys=""
+    if [ -n "$h_phys" ] && [ "$h_phys" != "$top" ]; then
+      h_phys=$(_dash_hash8 "$h_phys")
+      [[ "$h_phys" =~ ^[0-9a-f]{8}$ ]] && case " $cand_hashes " in *" $h_phys "*) ;; *) cand_hashes="$cand_hashes $h_phys" ;; esac
+    fi
+  fi
+
+  if [ "$is_codex" = 1 ]; then
+    sid="${ORCH_SESSION:-${CODEX_THREAD_ID:-}}"
+    [[ "$sid" =~ ^[A-Za-z0-9_-]+$ ]] || sid=_none
+    base="${CODEX_HOME:-${HOME:-}/.codex}/junk-drawer/orch/dashboard"
+  elif [ "$is_agy" = 1 ]; then
+    base="$jd_data/orch/dashboard"
+  else
+    base="$cfg/junkd/orch/dashboard"
+  fi
+
+  for h in $cand_hashes; do
+    if [ "$is_codex" = 1 ]; then
+      d="$base/$h/$sid"
+    else
+      d="$base/$h"
+    fi
+    if [ -f "$d/open" ] && [ ! -L "$d/open" ]; then
+      ( "$orch_status" --no-open --out "$d" </dev/null >/dev/null 2>&1 & ) 2>/dev/null || true
+    fi
+  done
+  return 0
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   cfg)
@@ -283,6 +370,7 @@ case "$cmd" in
     ' "$f" > "$tmp"
     mv "$tmp" "$f"
     echo "$id -> $st"
+    _refresh_open_dashboard
     ;;
   lock)
     [ $# -eq 1 ] || { echo "usage: orch-state lock <owner>" >&2; exit 1; }
@@ -293,6 +381,7 @@ case "$cmd" in
       printf '%s\n' "$owner" > "$tmp_own"
       mv "$tmp_own" "$ld/owner"
       echo "locked ($owner)"
+      _refresh_open_dashboard
     else
       [ ! -L "$ld" ] && [ -d "$ld" ] && [ ! -L "$ld/owner" ] || { echo "orch: lock path '$ld' is invalid" >&2; exit 1; }
       holder=""
@@ -324,6 +413,7 @@ case "$cmd" in
     fi
     rm -rf "$ld"
     echo "unlocked"
+    _refresh_open_dashboard
     ;;
   reset-stale)
     blocked=""
@@ -343,10 +433,14 @@ case "$cmd" in
       st=$(_fm_get "$f" status)
       if [ "$st" = in_progress ] || { [ "$st" = blocked ] && [ -n "$blocked" ]; }; then
         id=$(basename "$f" .md)
-        "$0" ${run:+--run} set "$id" todo >/dev/null; echo "reset $id ($st -> todo)"; n=$((n+1))
+        ORCH_STATE_NO_REFRESH=1 "$0" ${run:+--run} set "$id" todo >/dev/null; echo "reset $id ($st -> todo)"; n=$((n+1))
       fi
     done < <(_task_files)
-    [ "$n" -gt 0 ] || echo "no stale tasks"
+    if [ "$n" -gt 0 ]; then
+      _refresh_open_dashboard
+    else
+      echo "no stale tasks"
+    fi
     ;;
   new)
     id=$(_id "${1:?usage: orch-state new <id> [title...]}"); shift || true
@@ -382,6 +476,7 @@ EOF
 - stage: plan
 EOF
     echo "created $f"
+    _refresh_open_dashboard
     ;;
   *) echo "orch-state: unknown command '$cmd'" >&2; exit 1;;
 esac

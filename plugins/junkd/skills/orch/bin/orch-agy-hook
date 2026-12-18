@@ -1812,14 +1812,19 @@ def refresh_open_dashboard(
             env["ANTIGRAVITY_CONVERSATION_ID"] = root_id
 
         for d in target_dirs:
-            subprocess.run(
-                [str(orch_status_bin), "--no-open", "--out", d],
-                cwd=eff_cwd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-            )
+            try:
+                subprocess.Popen(
+                    [str(orch_status_bin), "--no-open", "--out", d],
+                    cwd=eff_cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except Exception:
+                pass
     except Exception:
         pass
 

@@ -238,7 +238,8 @@ printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/mv.log"\nexec %s "$@"\n' "$tmp" "$
 chmod +x "$spy/mv"
 (cd "$proj" && PATH="$spy:$PATH" "$bin" --out "$tmp/outa" >/dev/null 2>&1); rc=$?
 ok "$rc" "through the mv spy: exit 0"
-[ "$(cat "$tmp/mv.log" 2>/dev/null)" = "-f $tmp/outa/status.js.tmp $tmp/outa/status.js" ]; ok $? "status.js is written as status.js.tmp, then mv -f onto status.js ($(cat "$tmp/mv.log" 2>/dev/null))"
+mv_line=$(cat "$tmp/mv.log" 2>/dev/null)
+[[ "$mv_line" == "-f $tmp/outa/status.js.tmp."* ]] && [[ "$mv_line" == *" $tmp/outa/status.js" ]]; ok $? "status.js is written to a unique status.js.tmp.*, then mv -f onto status.js ($mv_line)"
 expect "$tmp/outa/status.js" 'S.tasks.length >= 3' "the moved file is the whole status"
 # an mv that refuses: the status.js already there is left whole, no .tmp, exit 1 with the reason
 refuse="$tmp/refuse"
@@ -249,7 +250,7 @@ printf 'window.ORCH = {"mock":false,"generatedAt":1,"tasks":[]};\n' >"$tmp/outa/
 err=$(cd "$proj" && PATH="$refuse:$PATH" "$bin" --out "$tmp/outa" 2>&1 >/dev/null); rc=$?
 [ "$rc" = 1 ] && [[ "$err" == *"cannot write $tmp/outa/status.js"* ]]; ok $? "a refused mv: exit 1, cannot write (rc $rc, $err)"
 [ "$(cat "$tmp/outa/status.js")" = 'window.ORCH = {"mock":false,"generatedAt":1,"tasks":[]};' ]; ok $? "a refused mv: the previous status.js untouched, never half a new one"
-[ ! -e "$tmp/outa/status.js.tmp" ]; ok $? "a refused mv: no .tmp left"
+[ -z "$(ls -A "$tmp/outa" | grep -F .tmp)" ]; ok $? "a refused mv: no .tmp left"
 # a folder it cannot write in: exit 1, nothing there
 if [ "$(id -u)" != 0 ]; then
   mkdir -p "$tmp/ro" && chmod 555 "$tmp/ro"
@@ -330,7 +331,7 @@ cmp -s "$tmp/outso/status.js" "$junkd/skills/orch/dashboard/status.sample.js" &&
 # no opener at all: the path on stderr, still exit 0 (PATH of links to the tools it needs)
 lim="$tmp/lim"
 mkdir -p "$lim"
-for tool in bash git jq cat mkdir mv rm cp dirname readlink ls date printf tail awk sed shasum md5 md5sum env sh; do
+for tool in bash git jq cat mkdir mv rm cp chmod mktemp stat dirname readlink ls date printf tail awk sed shasum md5 md5sum env sh sleep; do
   p=$(command -v "$tool" 2>/dev/null) && [ -n "$p" ] && [ "${p#/}" != "$p" ] && ln -sf "$p" "$lim/$tool"
 done
 ln -sf "$stub/uname" "$lim/uname"
@@ -525,6 +526,128 @@ out=$(codex_watch "$proj")
 # ---------------------------------------------------------------- the layout
 [ -f "$junkd/skills/orch/bin/orch-status" ] && [ ! -L "$junkd/skills/orch/bin/orch-status" ] && [ -x "$junkd/skills/orch/bin/orch-status" ]; ok $? "a real executable in skills/orch/bin"
 [ "$(readlink "$junkd/skills/junkd/bin/orch-status")" = ../../orch/bin/orch-status ]; ok $? "skills/junkd/bin/orch-status links ../../orch/bin/orch-status"
+
+# ---------------------------------------------------------------- event-driven orch-state refresh, concurrency, stale lock & large transcript
+state_bin="$junkd/bin/orch-state"
+wait_js() {
+  local file="$1" expr="$2" i=0
+  while [ "$i" -lt 60 ]; do
+    if [ -f "$file" ] && js "$file" "$expr" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.05
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# Claude open dashboard: orch-state new / set / reset-stale / lock / unlock refresh status.js automatically without blocking
+auto_proj="$tmp/auto-proj"
+mkdir -p "$auto_proj/.orch/tasks"
+git -C "$auto_proj" init -q -b main
+git -C "$auto_proj" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+printf -- '---\ntasks_dir: .orch/tasks\n---\n' >"$auto_proj/.orch/config.md"
+auto_hash=$(. "$junkd/skills/handoff/bin/host-lib" && jd_hash8 "$auto_proj")
+claude_dash="$CLAUDE_CONFIG_DIR/junkd/orch/dashboard/$auto_hash"
+mkdir -p "$claude_dash"
+: > "$claude_dash/open"
+(cd "$auto_proj" && "$state_bin" new T99 "Auto refreshed" >/dev/null)
+wait_js "$claude_dash/status.js" 'S.tasks.some(t => t.id === "T99" && t.column === "todo")'
+ok $? "orch-state new refreshes open Claude dashboard automatically"
+(cd "$auto_proj" && "$state_bin" set T99 in_progress >/dev/null)
+wait_js "$claude_dash/status.js" 'S.tasks.some(t => t.id === "T99" && t.column === "in_progress")'
+ok $? "orch-state set refreshes open Claude dashboard automatically"
+(cd "$auto_proj" && "$state_bin" reset-stale >/dev/null)
+wait_js "$claude_dash/status.js" 'S.tasks.some(t => t.id === "T99" && t.column === "todo")'
+ok $? "orch-state reset-stale refreshes open Claude dashboard automatically"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$claude_dash/.write.lock" ] && break; sleep 0.05; done
+rm -f "$claude_dash/status.js"
+(cd "$auto_proj" && "$state_bin" lock owner-1 >/dev/null)
+wait_js "$claude_dash/status.js" 'S.tasks.some(t => t.id === "T99")'
+ok $? "orch-state lock refreshes open Claude dashboard automatically"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$claude_dash/.write.lock" ] && break; sleep 0.05; done
+rm -f "$claude_dash/status.js"
+(cd "$auto_proj" && "$state_bin" unlock owner-1 >/dev/null)
+wait_js "$claude_dash/status.js" 'S.tasks.some(t => t.id === "T99")'
+ok $? "orch-state unlock refreshes open Claude dashboard automatically"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$claude_dash/.write.lock" ] && break; sleep 0.05; done
+
+# agy open dashboard: orch-state set refreshes $JD_DATA/orch/dashboard/<hash>/status.js
+agy_auto_dir="$agy_jd/orch/dashboard/$auto_hash"
+mkdir -p "$agy_auto_dir"
+: > "$agy_auto_dir/open"
+rm -f "$agy_auto_dir/status.js"
+(cd "$auto_proj" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" "$state_bin" set T99 done >/dev/null)
+wait_js "$agy_auto_dir/status.js" 'S.tasks.some(t => t.id === "T99" && t.column === "done")'
+ok $? "orch-state set refreshes open agy dashboard automatically"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$agy_auto_dir/.write.lock" ] && break; sleep 0.05; done
+
+# Codex open dashboard: orch-state set refreshes $CODEX_HOME/junk-drawer/orch/dashboard/<hash>/<sid>/status.js
+codex_auto_dir="$codex_home/junk-drawer/orch/dashboard/$auto_hash/root-a"
+mkdir -p "$codex_auto_dir"
+: > "$codex_auto_dir/open"
+rm -f "$codex_auto_dir/status.js"
+(cd "$auto_proj" && JUNK_DRAWER_RUNTIME=codex CODEX_HOME="$codex_home" CODEX_THREAD_ID=root-a "$state_bin" set T99 blocked >/dev/null)
+wait_js "$codex_auto_dir/status.js" 'S.tasks.some(t => t.id === "T99" && t.column === "blocked")'
+ok $? "orch-state set refreshes open Codex dashboard automatically"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$codex_auto_dir/.write.lock" ] && break; sleep 0.05; done
+rm -f "$claude_dash/open" "$agy_auto_dir/open" "$codex_auto_dir/open"
+
+# Concurrent orch-status invocations serialize/coalesce cleanly without clobbering .tmp files or leaving lock/dirty markers
+conc_out="$tmp/out-conc"
+conc_pids=""
+for _ in 1 2 3 4 5 6 7 8; do
+  (cd "$proj" && "$bin" --no-open --out "$conc_out" >/dev/null 2>&1) &
+  conc_pids="$conc_pids $!"
+done
+conc_rc=0
+for pid in $conc_pids; do
+  wait "$pid" || conc_rc=1
+done
+[ "$conc_rc" = 0 ]; ok $? "concurrent orch-status runs all exit 0"
+expect "$conc_out/status.js" 'S.tasks.length >= 3' "concurrent orch-status leaves valid status.js"
+[ "$(ls -A "$conc_out")" = status.js ]; ok $? "concurrent orch-status leaves only status.js (no .tmp, .write.lock, or .dirty)"
+
+# Stale lock (>15s) recovery
+stale_out="$tmp/out-stale"
+mkdir -p "$stale_out/.write.lock"
+echo $(( $(date +%s) - 20 )) > "$stale_out/.write.lock/ts"
+(cd "$proj" && "$bin" --no-open --out "$stale_out" >/dev/null 2>&1); rc=$?
+ok "$rc" "stale lock recovery exits 0"
+expect "$stale_out/status.js" 'S.tasks.length >= 3' "stale lock recovery writes valid status.js"
+[ "$(ls -A "$stale_out")" = status.js ]; ok $? "stale lock recovery cleans up lock directory"
+
+# Large (> 4 MB) transcript.jsonl stays fast (< 2s) and captures tail token/model record
+big_app="$tmp/big-agy-app"
+big_jd="$big_app/junk-drawer"
+mkdir -p "$big_jd/orch/_agents/root-big" "$big_app/brain/big-sub/.system_generated/logs"
+printf '{"id":"big-sub","type":"implementer","role":"Impl Big","status":"running","spawned_at":1800000000000}\n' \
+  >"$big_jd/orch/_agents/root-big/big-sub.json"
+python3 - "$big_app/brain/big-sub/.system_generated/logs/transcript.jsonl" <<'PY'
+import sys
+p = sys.argv[1]
+pad_line = '{"step_index":0,"source":"TOOL","type":"TOOL_RESULT","content":"' + ('x' * 1000) + '"}\n'
+with open(p, "w", encoding="utf-8") as f:
+    for _ in range(4500):
+        f.write(pad_line)
+    f.write('{"step_index":4501,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-2.5-pro","input_tokens":45000,"cache_read_tokens":55000}\n')
+PY
+big_res=$(python3 - "$bin" "$proj" "$big_app" "$big_jd" "$tmp/out-big" <<'PY'
+import os, subprocess, sys, time
+bin_p, proj, app, jd, out = sys.argv[1:]
+env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CONFIG_DIR")}
+env.update({"ANTIGRAVITY_APP_DATA_DIR": app, "JD_DATA": jd, "JUNK_DRAWER_RUNTIME": "agy", "ORCH_STATUS_NO_USAGE": "1", "ORCH_SESSION": "root-big"})
+t0 = time.monotonic()
+r = subprocess.run([bin_p, "--no-open", "--out", out], cwd=proj, env=env, capture_output=True, text=True)
+dt = time.monotonic() - t0
+print(f"{r.returncode} {dt:.3f}")
+PY
+)
+big_rc=${big_res%% *}
+big_dt=${big_res##* }
+[ "$big_rc" = 0 ]; ok $? "large transcript orch-status exits 0"
+python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 2.0 else 1)' "$big_dt"; ok $? "large >4MB transcript finishes fast (${big_dt}s < 2.0s)"
+expect "$tmp/out-big/status.js" 'S.agents.some(a => a.name === "Impl Big" && a.ctx === "100k" && a.model === "gemini-2.5-pro")' "large transcript captures tail tokens and model"
 
 echo "orch-status tests: $pass passed, $fails failed"
 [ "$fails" = 0 ] || exit 1

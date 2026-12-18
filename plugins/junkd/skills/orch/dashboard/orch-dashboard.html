@@ -381,7 +381,7 @@ function nameLink(name,ak){
   var b=el("button","lnk",name);b.type="button";b.dataset.ak=ak;
   b.addEventListener("click",function(){openAgent(name,b)});return b}
 function findAgent(name){
-  var O=window.ORCH,a=null;
+  var O=window.ORCH||{tasks:[],agents:[]},a=null;
   O.agents.forEach(function(x){if(x.name===name)a=x});
   if(a)return a;
   O.tasks.forEach(function(t){(t.phases||[]).forEach(function(p){
@@ -425,10 +425,11 @@ setBoard(store("orch.board.open")==="1");
 bt.addEventListener("click",function(){var o=b.hidden;setBoard(o);store("orch.board.open",o?"1":"0")});
 
 /* age ticker */
-function tickAge(){var O=window.ORCH;mAge.textContent="updated "+Math.max(0,Math.round((Date.now()-O.generatedAt)/1000))+" s ago"}
+function tickAge(){var O=window.ORCH;if(!O)return;mAge.textContent="updated "+Math.max(0,Math.round((Date.now()-O.generatedAt)/1000))+" s ago"}
 setInterval(tickAge,1000);
 
 function render(){
+  if(!window.ORCH)return;
   var O=norm(window.ORCH),nRun=0,nDead=0,isCodex=O.agentStatusSource==="codex";
   O.agents.forEach(function(a){if(a.status==="running")nRun++;if(a.status==="dead")nDead++});
 
@@ -661,18 +662,43 @@ function render(){
   renderDetail();
 }
 
+function stateSig(O){
+  if(!O||typeof O!=="object")return "";
+  var copy={},k;
+  for(k in O)if(Object.prototype.hasOwnProperty.call(O,k)&&k!=="generatedAt"&&k!=="window")copy[k]=O[k];
+  var w=O.window;
+  if(w&&typeof w==="object")copy._ws=(typeof w.end==="number"&&typeof w.start==="number")?(w.end-w.start):w;
+  return JSON.stringify(copy);
+}
+var busy=false,lastSig=ORCH_UNREACHABLE?null:stateSig(window.ORCH);
 render();
 
-/* poll: reload status.js every 5 s (file:// safe), re-render in place */
-var busy=false;
+/* poll: reload status.js every 1.5 s (file:// safe), re-render only when state changes */
 function poll(){
   if(busy)return;busy=true;
-  var s=document.createElement("script");
+  var prev=window.ORCH,done=false,s=document.createElement("script"),wd;
+  function finish(ok){
+    if(done)return;done=true;clearTimeout(wd);
+    s.onload=s.onerror=null;s.remove();busy=false;
+    if(!ok||!window.ORCH){window.ORCH=prev;mUn.hidden=false;tickAge();return}
+    mUn.hidden=true;tickAge();
+    var sig=stateSig(window.ORCH);
+    if(sig!==lastSig){
+      lastSig=sig;
+      var fa=document.activeElement,ak=fa&&fa.dataset?fa.dataset.ak:null;
+      render();
+      if(ak){var nn=document.querySelector('[data-ak="'+ak+'"]');if(nn&&nn!==document.activeElement)nn.focus()}
+    }
+  }
+  window.ORCH=null;
   s.src="status.js?t="+Date.now();
-  s.onload=function(){s.remove();busy=false;mUn.hidden=true;if(window.ORCH){var fa=document.activeElement,ak=fa&&fa.dataset?fa.dataset.ak:null;render();if(ak){var nn=document.querySelector('[data-ak="'+ak+'"]');if(nn&&nn!==document.activeElement)nn.focus()}}};
-  s.onerror=function(){s.remove();busy=false;mUn.hidden=false};
+  s.onload=function(){finish(true)};
+  s.onerror=function(){finish(false)};
+  wd=setTimeout(function(){finish(false)},4000);
   document.head.appendChild(s)}
-setInterval(poll,5000);
+setInterval(poll,1500);
+document.addEventListener("visibilitychange",function(){if(!document.hidden)poll()});
+window.addEventListener("focus",poll);
 })();
 </script>
 </body>

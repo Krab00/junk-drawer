@@ -92,9 +92,100 @@ mkdir -p "$out" || { echo "orch-status: cannot create $out" >&2; exit 1; }
 now="${ORCH_NOW_MS:-}"
 [[ "$now" =~ ^[0-9]+$ ]] || now=$(( $(date +%s) * 1000 ))
 
-# write <name> <text>: atomically (a .tmp beside it, then mv), so the page never reads half a file.
+# write <name> <text>: atomically (unique temp file beside it, chmod 0644, then mv -f), so concurrent writers never
+# race and the page never reads half a file.
+_write_tmp=""
+_lock_dir=""
+_lock_owner="$$.${RANDOM:-0}"
+_cleanup_tmp() {
+  [ -n "${_write_tmp:-}" ] && rm -f "$_write_tmp" 2>/dev/null || true
+  _write_tmp=""
+}
+_release_lock() {
+  [ -n "${_lock_dir:-}" ] || return 0
+  if [ -f "$_lock_dir/owner" ] && [ "$(cat "$_lock_dir/owner" 2>/dev/null || true)" = "$_lock_owner" ]; then
+    rm -rf "$_lock_dir" 2>/dev/null || true
+  fi
+  _lock_dir=""
+}
+trap '_cleanup_tmp; _release_lock' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 write() {
-  printf '%s' "$2" >"$out/$1.tmp" && mv -f "$out/$1.tmp" "$out/$1" || { rm -f "$out/$1.tmp"; echo "orch-status: cannot write $out/$1" >&2; exit 1; }
+  local target="$out/$1" tmpf
+  if command -v mktemp >/dev/null 2>&1; then
+    tmpf=$(mktemp "$out/$1.tmp.XXXXXX" 2>/dev/null) || { echo "orch-status: cannot write $target" >&2; exit 1; }
+  else
+    tmpf="$out/$1.tmp.$$.${RANDOM:-0}"
+  fi
+  _write_tmp="$tmpf"
+  if printf '%s' "$2" >"$tmpf" && { chmod 0644 "$tmpf" 2>/dev/null || true; } && mv -f "$tmpf" "$target"; then
+    _write_tmp=""
+    return 0
+  fi
+  rm -f "$tmpf" 2>/dev/null || true
+  _write_tmp=""
+  echo "orch-status: cannot write $target" >&2
+  exit 1
+}
+
+_lock_age() {
+  local d="$1" ts="" now_s=""
+  now_s=$(date +%s 2>/dev/null) || return 1
+  [ -f "$d/ts" ] && ts=$(cat "$d/ts" 2>/dev/null || true)
+  if ! [[ "$ts" =~ ^[0-9]+$ ]]; then
+    if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+      ts=$(stat -f %m "$d" 2>/dev/null || true)
+    else
+      ts=$(stat -c %Y "$d" 2>/dev/null || true)
+    fi
+  fi
+  [[ "$ts" =~ ^[0-9]+$ ]] || return 1
+  echo $((now_s - ts))
+}
+
+_lock_init() {
+  _lock_dir="$1"
+  printf '%s\n' "$_lock_owner" > "$_lock_dir/owner" 2>/dev/null || true
+  date +%s > "$_lock_dir/ts" 2>/dev/null || true
+}
+
+_acquire_lock() {
+  local lockdir="$out/.write.lock" tries=0 age stale
+  while true; do
+    if mkdir "$lockdir" 2>/dev/null; then
+      _lock_init "$lockdir"
+      return 0
+    fi
+    if [ ! -d "$lockdir" ]; then
+      if mkdir "$lockdir" 2>/dev/null; then
+        _lock_init "$lockdir"
+        return 0
+      fi
+      [ -d "$lockdir" ] || { echo "orch-status: cannot write $out/$name" >&2; exit 1; }
+    fi
+    age=$(_lock_age "$lockdir" 2>/dev/null) || age=0
+    if [ "${age:-0}" -ge 15 ]; then
+      stale="$out/.write.lock.stale.$$.${RANDOM:-0}"
+      if mv "$lockdir" "$stale" 2>/dev/null; then
+        rm -rf "$stale" 2>/dev/null || true
+      fi
+      continue
+    fi
+    if [ "$open" = 0 ] && [ "$sample" = 0 ]; then
+      : > "$out/.dirty" 2>/dev/null || true
+      if mkdir "$lockdir" 2>/dev/null; then
+        _lock_init "$lockdir"
+        return 0
+      fi
+      echo "$out/$name"
+      exit 0
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -lt 60 ] || { echo "orch-status: lock busy ($lockdir)" >&2; exit 1; }
+    sleep 0.05 2>/dev/null || sleep 1
+  done
 }
 
 # The orch root (orch-state's `root`): the toplevel, or inside a task worktree with no .orch/ of its own the nearest
@@ -132,7 +223,8 @@ _agy_emit_agent() {
   if [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] && [ "$(jq -r 'if type == "object" and (.tokens == null or (.status == "running" and .stopped_at == null) or ((.model // "") == "")) then "yes" else "no" end' <<<"$rec" 2>/dev/null)" = yes ]; then
     tr="$agy_app/brain/$id/.system_generated/logs/transcript.jsonl"
     if [ -f "$tr" ]; then
-      tr_info=$(jq -sc '
+      tr_info=$(tail -c 262144 "$tr" 2>/dev/null | jq -Rsc '
+        [ split("\n")[] | select(length > 0) | try fromjson catch empty ] |
         {
           tokens: ([ .[] | select((.type // "") == "PLANNER_RESPONSE" or .plannerResponse != null)
             | ((.plannerResponse.tokenUsage.inputTokens // .plannerResponse.tokenUsage.input_tokens // .tokenUsage.inputTokens // .input_tokens // 0)
@@ -142,7 +234,7 @@ _agy_emit_agent() {
             | (.plannerResponse.model // .model // "")
             | select(type == "string" and . != "") ] | last // null)
         }
-      ' "$tr" 2>/dev/null) || tr_info=""
+      ' 2>/dev/null) || tr_info=""
       if [ -n "$tr_info" ]; then
         rec=$(jq -c --argjson ti "$tr_info" '
           (if (.tokens == null or (.status == "running" and .stopped_at == null)) and ($ti.tokens | type) == "number" then .tokens = $ti.tokens else . end)
@@ -381,20 +473,43 @@ build() {
 }
 
 name=status.js
-if [ "$sample" = 1 ]; then
-  text=$(cat "$dash/status.sample.js") || { echo "orch-status: no $dash/status.sample.js" >&2; exit 1; }
-  # $(...) drops the trailing newline: the copy keeps the file's own bytes
-  [ -n "$(tail -c1 "$dash/status.sample.js")" ] || text="$text"$'\n'
-  write "$name" "$text"
-else
-  if command -v jq >/dev/null 2>&1 && json=$(build) && [ -n "$json" ]; then
-    write "$name" "window.ORCH = $json;"$'\n'
+write_once() {
+  now="${ORCH_NOW_MS:-}"
+  [[ "$now" =~ ^[0-9]+$ ]] || now=$(( $(date +%s) * 1000 ))
+  if [ "$sample" = 1 ]; then
+    text=$(cat "$dash/status.sample.js") || { echo "orch-status: no $dash/status.sample.js" >&2; exit 1; }
+    # $(...) drops the trailing newline: the copy keeps the file's own bytes
+    [ -n "$(tail -c1 "$dash/status.sample.js")" ] || text="$text"$'\n'
+    write "$name" "$text"
   else
-    command -v jq >/dev/null 2>&1 || echo "orch-status: jq is not installed: status.js holds no tasks or agents (install jq)" >&2
-    command -v jq >/dev/null 2>&1 && echo "orch-status: the status could not be built: status.js holds an empty status" >&2
-    write "$name" 'window.ORCH = {"mock":false,"generatedAt":'"$now"',"tasks":[],"agents":[],"events":[],"usage":{},"watchdog":{}};'$'\n'
+    if command -v jq >/dev/null 2>&1 && json=$(build) && [ -n "$json" ]; then
+      write "$name" "window.ORCH = $json;"$'\n'
+    else
+      command -v jq >/dev/null 2>&1 || echo "orch-status: jq is not installed: status.js holds no tasks or agents (install jq)" >&2
+      command -v jq >/dev/null 2>&1 && echo "orch-status: the status could not be built: status.js holds an empty status" >&2
+      write "$name" 'window.ORCH = {"mock":false,"generatedAt":'"$now"',"tasks":[],"agents":[],"events":[],"usage":{},"watchdog":{}};'$'\n'
+    fi
   fi
-fi
+}
+
+_acquire_lock
+passes=0
+while true; do
+  rm -f "$out/.dirty" 2>/dev/null || true
+  write_once
+  passes=$((passes + 1))
+  if [ -e "$out/.dirty" ] && [ "$passes" -lt 5 ]; then
+    continue
+  fi
+  _release_lock
+  if [ -e "$out/.dirty" ] && [ "$passes" -lt 5 ]; then
+    if mkdir "$out/.write.lock" 2>/dev/null; then
+      _lock_init "$out/.write.lock"
+      continue
+    fi
+  fi
+  break
+done
 
 if [ "$open" = 1 ]; then
   cp -f "$dash/orch-dashboard.html" "$out/index.html" && cp -f "$dash/scale.js" "$out/scale.js" ||

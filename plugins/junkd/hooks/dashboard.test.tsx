@@ -215,7 +215,7 @@ test('openArgv: open on macOS, xdg-open elsewhere', () => {
 // the module --------------------------------------------------------------------------------------------------------
 
 type Opts = { os?: string; cwd?: string; top?: Record<string, string> }
-type Fail = { mv?: boolean | 'throw'; open?: 'exit' | 'deny'; hash?: boolean; list?: boolean; read?: string; agents?: boolean; usage?: boolean; write?: string }
+type Fail = { mv?: boolean | 'throw'; open?: 'exit' | 'deny'; hash?: boolean; list?: boolean; read?: string; agents?: boolean; usage?: boolean; write?: string | ((path: string) => boolean) }
 type Rec = ReturnType<typeof world>
 const TASK = (id: string, status: string, more = '') => `---\nid: ${id}\ntitle: task ${id}\nstatus: ${status}\ndeps: []\n---\n${more}`
 
@@ -253,6 +253,7 @@ function world(on: On, o: Opts = {}) {
     tokens: undefined as number | undefined,
     window: 1_000_000,
     onClear: undefined as (() => Promise<void>) | undefined,
+    onWrite: undefined as ((path: string) => Promise<void> | void) | undefined,
     fail: {} as Fail,
     hashes: {} as Record<string, string>, // a toplevel's own folder hash (else HASH)
   }
@@ -263,8 +264,9 @@ function world(on: On, o: Opts = {}) {
     if (!(e.path in files)) throw new Error(`ENOENT ${e.path}`)
     return { value: files[e.path]! }
   })
-  on('fs.write', (_$, e) => {
-    if (rec.fail.write === e.path) throw new Error(`ENOSPC ${e.path}`)
+  on('fs.write', async (_$, e) => {
+    if (typeof rec.fail.write === 'function' ? rec.fail.write(e.path) : rec.fail.write === e.path) throw new Error(`ENOSPC ${e.path}`)
+    if (rec.onWrite) await rec.onWrite(e.path)
     rec.writes.push(e.path)
     files[e.path] = e.text
     return { value: undefined }
@@ -396,21 +398,30 @@ test('/junkd:dashboard: the flag, the page copied, status.js from the task store
   expect(rec.opened).toEqual([])
 })
 
-test('the write is atomic: status.js.tmp then mv, no .tmp left; a refused mv writes the file whole and removes the .tmp', async ($, on) => {
+const TMP_RE = new RegExp(`^${STATUS.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.\\d+\\.[a-z0-9]+\\.tmp$`)
+const isTmpWrite = (p: string) => p.startsWith(`${STATUS}.`) && p.endsWith('.tmp')
+
+test('the write is atomic: unique temp file then mv, no .tmp left; a refused mv preserves previous status.js and removes the .tmp', async ($, on) => {
   const rec = world(on)
   await start($)
   await dash($)
-  expect(rec.writes.filter(p => p.startsWith(`${STATUS}`))).toEqual([`${STATUS}.tmp`]) // never status.js itself
-  expect(rec.runs.find(r => r[0] === 'mv')).toEqual(['mv', '-f', `${STATUS}.tmp`, STATUS])
-  expect(`${STATUS}.tmp` in rec.files).toBe(false)
+  const w1 = rec.writes.filter(p => p.startsWith(STATUS))
+  expect(w1.length).toBe(1)
+  expect(TMP_RE.test(w1[0]!)).toBe(true) // never status.js itself or fixed .tmp
+  expect(rec.runs.find(r => r[0] === 'mv')).toEqual(['mv', '-f', w1[0]!, STATUS])
+  expect(Object.keys(rec.files).some(isTmpWrite)).toBe(false)
   expect(status(rec).generatedAt).toBe(T0)
   rec.fail.mv = true
   await rec.clock.advance(30 * SEC)
   await rec.clock.settle()
-  expect(rec.writes.slice(-2)).toEqual([`${STATUS}.tmp`, STATUS])
-  expect(rec.runs.at(-1)).toEqual(['rm', '-f', `${STATUS}.tmp`])
-  expect(`${STATUS}.tmp` in rec.files).toBe(false)
-  expect(status(rec).generatedAt).toBe(T0 + 30 * SEC)
+  const w2 = rec.writes.filter(p => p.startsWith(STATUS))
+  expect(w2.length).toBe(2)
+  expect(TMP_RE.test(w2[1]!)).toBe(true)
+  expect(w2[1]).not.toBe(w2[0]) // unique per-write temp filename
+  expect(rec.writes.includes(STATUS)).toBe(false) // never non-atomic direct write to status.js
+  expect(rec.runs.at(-1)).toEqual(['rm', '-f', w2[1]!])
+  expect(Object.keys(rec.files).some(isTmpWrite)).toBe(false)
+  expect(status(rec).generatedAt).toBe(T0)
 })
 
 test('xdg-open off macOS; an open that fails or is refused toasts the path to open by hand', async ($, on) => {
@@ -912,7 +923,7 @@ test('usage that cannot be read: status.js is written with no usage', async ($, 
 test('a write that fails is `failed`: the open still answers, the timer keeps going and the next tick writes', async ($, on) => {
   const rec = world(on)
   await start($)
-  rec.fail.write = `${STATUS}.tmp`
+  rec.fail.write = isTmpWrite
   expect(await dash($)).toEqual({})
   expect(STATUS in rec.files).toBe(false)
   expect(rec.toasts).toEqual([`✓ dashboard: ${PAGE}`])
@@ -935,14 +946,17 @@ test('a page that cannot be copied: the answer is ✗ dashboard with the error, 
   expect(rec.toasts).toEqual([])
 })
 
-test('an mv that throws (no such tool) writes status.js whole and removes the .tmp', async ($, on) => {
+test('an mv that throws (no such tool) cleans up the .tmp and never writes status.js non-atomically', async ($, on) => {
   const rec = world(on)
   rec.fail.mv = 'throw'
   await start($)
   await dash($)
-  expect(rec.writes.filter(p => p.startsWith(STATUS))).toEqual([`${STATUS}.tmp`, STATUS])
-  expect(`${STATUS}.tmp` in rec.files).toBe(false)
-  expect(status(rec).tasks.length).toBe(4)
+  const w = rec.writes.filter(p => p.startsWith(STATUS))
+  expect(w.length).toBe(1)
+  expect(TMP_RE.test(w[0]!)).toBe(true)
+  expect(rec.writes.includes(STATUS)).toBe(false)
+  expect(Object.keys(rec.files).some(isTmpWrite)).toBe(false)
+  expect(STATUS in rec.files).toBe(false)
 })
 
 test('only this folder\'s own flag opens it: another repo\'s open dashboard writes nothing here', async ($, on) => {
@@ -1092,7 +1106,7 @@ test('a subagent\'s denied call is a fail event; its events stop at MAX_AGENT_EV
 test('a failed write at session start starts no timer: with the write fixed, nothing writes until a turn ends', async ($, on) => {
   const rec = world(on)
   rec.files[FLAG] = ''
-  rec.fail.write = `${STATUS}.tmp`
+  rec.fail.write = isTmpWrite
   await start($)
   await rec.clock.settle()
   expect(STATUS in rec.files).toBe(false)
@@ -1113,7 +1127,7 @@ test('a failed write at a turn\'s end after session.end restarts no timer', asyn
   await start($)
   await dash($)
   await $.session.end({ sessionId: SID, reason: 'other' } as never)
-  rec.fail.write = `${STATUS}.tmp`
+  rec.fail.write = isTmpWrite
   await turnEnd($)
   await rec.clock.settle()
   delete rec.fail.write
@@ -1247,4 +1261,104 @@ test('when open exists without an active timer (e.g. external orch-status --open
   await rec.clock.advance(30 * SEC)
   await rec.clock.settle()
   expect(statusWrites(rec)).toBe(2)
+})
+
+// debounced dashboardToolCall & single-flight write coalescing --------------------------------------------------------
+
+test('dashboardToolCall triggers debounced 250ms status.js writes for subagent calls and main-loop .orch/ or orch-state calls without waiting 30s', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  rec.nextAgent = 's1'
+  rec.agents = [{ id: 's1', type: 'junkd:implementer', name: 'impl-T3', description: '', status: 'running' }]
+  await spawn($, { name: 'impl-T3' })
+  expect(statusWrites(rec)).toBe(2)
+
+  // Rapid subagent tool calls coalesce into a single write at 250ms (far sooner than the 30s D.timer)
+  await $.tool.call({ tool: 'Read', file_path: '/x/a.ts', agentId: 's1' } as never)
+  await rec.clock.advance(100)
+  await $.tool.call({ tool: 'Edit', file_path: '/x/b.ts', agentId: 's1' } as never)
+  expect(statusWrites(rec)).toBe(2)
+  await rec.clock.advance(249)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(2)
+  await rec.clock.advance(1)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(3)
+  expect(status(rec).agents.find(a => a.id === 's1')).toMatchObject({ lastStep: 'Edit b.ts' })
+
+  // Main-loop read outside .orch/ does not trigger unnecessary status.js writes
+  await $.tool.call({ tool: 'Read', file_path: `${REPO}/src/app.ts` } as never)
+  await rec.clock.advance(500)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(3)
+
+  // Main-loop Edit to .orch/tasks/T3.md schedules a 250ms write that reflects the updated task status
+  rec.files[`${TASKS}/T3.md`] = TASK('T3', 'in_progress')
+  await $.tool.call({ tool: 'Edit', file_path: `${TASKS}/T3.md` } as never)
+  await rec.clock.advance(250)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(4)
+  expect(task(rec, 'T3')!.column).toBe('in_progress')
+
+  // Main-loop Bash invoking orch-state / orch-worktree / gh pr also schedules a 250ms write
+  rec.files[`${TASKS}/T3.md`] = TASK('T3', 'done')
+  await $.tool.call({ tool: 'Bash', command: './bin/orch-state set T3 done' } as never)
+  await rec.clock.advance(250)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(5)
+  expect(task(rec, 'T3')!.column).toBe('done')
+})
+
+test('concurrent dashboard writes serialize and coalesce cleanly via unique .tmp filenames without racing or truncating', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  expect(statusWrites(rec)).toBe(1)
+
+  let markStarted!: () => void
+  const started = new Promise<void>(resolve => { markStarted = resolve })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let pausedOnce = false
+  rec.onWrite = async p => {
+    if (!pausedOnce && isTmpWrite(p)) {
+      pausedOnce = true
+      markStarted()
+      await gate
+    }
+  }
+
+  rec.nextAgent = 'w1'
+  rec.agents = [{ id: 'w1', type: 'junkd:implementer', name: 'impl-T1', description: '', status: 'running' }]
+  const p1 = spawn($, { name: 'impl-T1' })
+  await started
+  expect(pausedOnce).toBe(true)
+
+  // Two overlapping callers arrive while p1 is still paused inside writeAtomic
+  rec.nextAgent = 'w2'
+  rec.agents = [...rec.agents, { id: 'w2', type: 'junkd:implementer', name: 'impl-T2', description: '', status: 'running' }]
+  const p2 = spawn($, { name: 'impl-T2' })
+  rec.files['/t/w1.jsonl'] = `${JSON.stringify({ message: { usage: { input_tokens: 12_000 } } })}\n`
+  const p3 = stop($, 'w1')
+
+  // Let p2 and p3 finish their pre-write hook calls and queue onto D.writing while p1 holds gate
+  await new Promise(resolve => setTimeout(resolve, 25))
+
+  // No overlapping mv occurred while p1 was in flight
+  expect(statusWrites(rec)).toBe(1)
+
+  release()
+  await Promise.all([p1, p2, p3])
+  await rec.clock.settle()
+
+  // Initial dash($) write (1) + p1 write (2) + 1 coalesced trailing write (3) covering both p2 & p3
+  expect(statusWrites(rec)).toBe(3)
+  const tmpWrites = rec.writes.filter(isTmpWrite)
+  expect(tmpWrites.length).toBe(3)
+  expect(new Set(tmpWrites).size).toBe(3) // every temp file name is unique
+  expect(Object.keys(rec.files).some(isTmpWrite)).toBe(false)
+  const s = status(rec)
+  expect(s.agents.find(a => a.name === 'impl-T1')!.ctx).toBe('12k')
+  expect(s.agents.some(a => a.name === 'impl-T2')).toBe(true)
 })
