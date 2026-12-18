@@ -449,7 +449,7 @@ if (scriptMatch) {
     tasks: [],
     agents: [
       {
-        id: 'job_1', name: 'audit-auth', role: 'relay', model: 'swift-qwen4-35b-a3b', status: 'running',
+        id: 'job_1', name: 'audit-auth', role: 'relay', model: 'coder-35b', status: 'running',
         lastStep: 'Scanning middleware', startedAt: NOW - 120_000, endedAt: null, tokens: 18400, ctx: '18k',
         lastCallSec: 5, worktree: '/repo', source: 'relay',
         events: [
@@ -458,7 +458,7 @@ if (scriptMatch) {
         ],
       },
       {
-        id: 'job_2', name: 'job_2', role: 'relay', model: 'asv2.5-coder', status: 'waiting',
+        id: 'job_2', name: 'job_2', role: 'relay', model: 'openai-compat', status: 'waiting',
         lastStep: 'ask_boss: Drop legacy table?', startedAt: NOW - 240_000, endedAt: null, tokens: 9200, ctx: '9k',
         lastCallSec: 20, worktree: '/repo/.worktrees/T2', source: 'relay', events: [],
       },
@@ -536,7 +536,7 @@ if (scriptMatch) {
   const waitCard = cards.find(c => c.textContent.includes('job_2'))
   const failCard = cards.find(c => c.textContent.includes('cancelled-job'))
   ok(runCard && runCard.classList.contains('relay') && walk(runCard, n => n.classList && n.classList.contains('rbadge') && n.classList.contains('relay')).length === 1, 'running relay card has .rbadge.relay')
-  ok(runCard && runCard.textContent.includes('swift-qwen4-35b-a3b') && runCard.textContent.includes('18k'), 'running relay card shows model and tokens')
+  ok(runCard && runCard.textContent.includes('coder-35b') && runCard.textContent.includes('18k'), 'running relay card shows model and tokens')
   ok(waitCard && waitCard.classList.contains('waiting') && waitCard.textContent.includes('ask_boss') && waitCard.textContent.includes('Drop legacy table?'), 'waiting relay card shows amber ask_boss badge and question')
   ok(failCard && failCard.classList.contains('failed') && failCard.textContent.includes('✖ failed') && failCard.textContent.includes('Cancelled by user') && !failCard.textContent.includes('SendMessage resumes'), 'failed relay card shows ✖ failed + deadNote without SendMessage hint')
 
@@ -544,7 +544,7 @@ if (scriptMatch) {
   runCard.click()
   ok(byId.dt.classList.contains('open'), 'clicking relay card opens detail drawer')
   ok(byId.dname.textContent === 'audit-auth', `detail drawer title is audit-auth (${byId.dname.textContent})`)
-  ok(byId.dinfo.textContent.includes('swift-qwen4-35b-a3b') && byId.dinfo.textContent.includes('18400 tok') && byId.dinfo.textContent.includes('2 m'), `detail drawer shows model, tokens, and elapsed duration (${byId.dinfo.textContent})`)
+  ok(byId.dinfo.textContent.includes('coder-35b') && byId.dinfo.textContent.includes('18400 tok') && byId.dinfo.textContent.includes('2 m'), `detail drawer shows model, tokens, and elapsed duration (${byId.dinfo.textContent})`)
   ok(byId.aev.children.length === 2 && byId.aev.textContent.includes('rg auth src/ (exit 0)') && byId.aev.textContent.includes('npm test (exit 1)'), `detail drawer renders tool_calls events (${byId.aev.textContent})`)
 }
 if (failed) { console.log(`${failed} relay rendering check(s) failed`); process.exit(1) }

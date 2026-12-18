@@ -11,9 +11,9 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import {
-  DEFAULT_BASE_URL,
   DEFAULT_MAX_CONCURRENT,
   DEFAULT_WIRE_MODE,
+  MISSING_BASE_URL_ERROR,
   REDACTED_VALUE,
   SUPPORTED_CONFIG_KEYS,
   SUPPORTED_CONFIG_KEY_SET,
@@ -407,6 +407,14 @@ function checkCodexBinary(codexBin) {
 }
 
 async function probeUpstream(cfg) {
+  if (!cfg.base_url) {
+    return {
+      ok: false,
+      url: null,
+      latency_ms: 0,
+      error: MISSING_BASE_URL_ERROR,
+    };
+  }
   const t0 = Date.now();
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 5000);
@@ -537,10 +545,12 @@ async function handleInit(flags, positionals, cfgOptions, env = process.env) {
 
   if (flags['base-url'] !== undefined) {
     nextCfg.base_url = validateConfigEntry('base_url', flags['base-url']);
-  } else if (existing.base_url !== undefined) {
+  } else if (typeof env.RELAY_BASE_URL === 'string' && env.RELAY_BASE_URL.trim()) {
+    nextCfg.base_url = validateConfigEntry('base_url', env.RELAY_BASE_URL);
+  } else if (typeof existing.base_url === 'string' && existing.base_url.trim()) {
     nextCfg.base_url = validateConfigEntry('base_url', existing.base_url);
   } else {
-    nextCfg.base_url = DEFAULT_BASE_URL;
+    delete nextCfg.base_url;
   }
 
   if (flags.model !== undefined) {
@@ -593,11 +603,9 @@ async function handleInit(flags, positionals, cfgOptions, env = process.env) {
     apiKeySource = 'existing_config';
   } else if (typeof existing.api_key_file === 'string' && existing.api_key_file.trim()) {
     apiKeySource = 'existing_config_file';
-  } else if ((env.ASV_API_KEY || '').trim() || (env.RELAY_API_KEY || '').trim()) {
-    const fromAsv = Boolean((env.ASV_API_KEY || '').trim());
-    const envKey = fromAsv ? env.ASV_API_KEY : env.RELAY_API_KEY;
-    nextCfg.api_key = validateConfigEntry('api_key', envKey);
-    apiKeySource = fromAsv ? 'env:ASV_API_KEY' : 'env:RELAY_API_KEY';
+  } else if ((env.RELAY_API_KEY || '').trim()) {
+    nextCfg.api_key = validateConfigEntry('api_key', env.RELAY_API_KEY);
+    apiKeySource = 'env:RELAY_API_KEY';
   } else if (process.stdin.isTTY && process.stdout.isTTY && !flags.json && !flags['no-prompt']) {
     const entered = await promptMaskedApiKey();
     if (entered && entered.trim()) {
@@ -638,20 +646,25 @@ async function handleInit(flags, positionals, cfgOptions, env = process.env) {
     ? `${REDACTED_VALUE} (${apiKeySource !== 'none' ? apiKeySource : details.sources.api_key})`
     : '(not configured)';
 
-  process.stdout.write(
-    [
-      `Initialized relay home (${existed ? 'updated' : 'created'}):`,
-      `  relay_home:     ${paths.relayHome}`,
-      `  state_dir:      ${paths.stateDir}`,
-      `  config_file:    ${paths.configFile}`,
-      `  base_url:       ${effective.base_url}`,
-      `  model:          ${effective.model || '(unset)'}`,
-      `  max_concurrent: ${effective.max_concurrent}`,
-      `  wire_mode:      ${effective.wire_mode}`,
-      `  api_key:        ${apiKeySummary}`,
+  const lines = [
+    `Initialized relay home (${existed ? 'updated' : 'created'}):`,
+    `  relay_home:     ${paths.relayHome}`,
+    `  state_dir:      ${paths.stateDir}`,
+    `  config_file:    ${paths.configFile}`,
+    `  base_url:       ${effective.base_url || '(unset)'}`,
+    `  model:          ${effective.model || '(unset)'}`,
+    `  max_concurrent: ${effective.max_concurrent}`,
+    `  wire_mode:      ${effective.wire_mode}`,
+    `  api_key:        ${apiKeySummary}`,
+  ];
+  if (!effective.base_url) {
+    lines.push(
       '',
-    ].join('\n'),
-  );
+      'Next step: configure your OpenAI-compatible API endpoint with `relayctl config set base_url <url>` (or `RELAY_BASE_URL`).',
+    );
+  }
+  lines.push('');
+  process.stdout.write(lines.join('\n'));
 }
 
 async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
@@ -726,7 +739,7 @@ async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
         `  socket_path:    ${paths.socketPath}`,
         '',
         'Effective config:',
-        `  base_url:              ${effective.base_url} (${details.sources.base_url})`,
+        `  base_url:              ${effective.base_url || '(unset)'} (${details.sources.base_url})`,
         `  api_key:               ${effective.api_key_configured ? REDACTED_VALUE : '(not configured)'} (${details.sources.api_key})`,
         `  model:                 ${effective.model || '(unset)'} (${details.sources.model})`,
         `  max_concurrent:        ${effective.max_concurrent} (${details.sources.max_concurrent})`,
@@ -919,9 +932,7 @@ function collectKnownSecrets(cfgDetails, env = process.env) {
   const candidates = [
     cfgDetails?.config?.api_key,
     cfgDetails?.fileCfg?.api_key,
-    env?.ASV_API_KEY,
     env?.RELAY_API_KEY,
-    env?.ASV2_API_KEY,
   ];
   for (const c of candidates) {
     if (typeof c === 'string' && c.trim().length >= 4) {
@@ -1351,12 +1362,20 @@ async function main() {
       }
     }
 
+    const baseUrlConfigured = Boolean(cfg.base_url);
+    const issues = [];
+    if (!baseUrlConfigured) {
+      issues.push(MISSING_BASE_URL_ERROR);
+    }
+
     const report = {
-      ok: Boolean(nodeInfo.ok && codexInfo.ok && daemonInfo.reachable && daemonInfo.ok !== false),
+      ok: Boolean(nodeInfo.ok && codexInfo.ok && daemonInfo.reachable && daemonInfo.ok !== false && baseUrlConfigured),
       node: nodeInfo,
       codex: codexInfo,
       daemon: daemonInfo,
       config: redactConfig(cfg),
+      base_url_configured: baseUrlConfigured,
+      ...(issues.length > 0 ? { issues } : {}),
     };
 
     if (flags.probe) {
@@ -1373,48 +1392,68 @@ async function main() {
     return;
   }
 
+  if (command === 'start') {
+    const prompt = flags.prompt ?? positionals.join(' ');
+    if (!prompt || !String(prompt).trim()) {
+      throw new Error('start requires --prompt <text> or a positional prompt');
+    }
+    let validatedSandbox;
+    if (flags.sandbox !== undefined) {
+      const sb = String(flags.sandbox).trim();
+      if (!ALLOWED_SANDBOXES.has(sb)) {
+        throw new Error(`Invalid sandbox "${flags.sandbox}" (expected read-only, workspace-write, or danger-full-access)`);
+      }
+      validatedSandbox = sb;
+    }
+    if (!cfg.base_url) {
+      // Only proceed if an already-running daemon is reachable (it may have been started with --base-url).
+      // Never auto-spawn a fresh daemon only to fail closed on missing base_url.
+      let daemonReachable = false;
+      try {
+        const pingRes = await rpcCall(cfg.paths.socketPath, 'ping', {}, 1500);
+        daemonReachable = Boolean(pingRes?.ok);
+      } catch {}
+      if (!daemonReachable) {
+        throw new Error(MISSING_BASE_URL_ERROR);
+      }
+    } else {
+      await ensureDaemon(cfg);
+    }
+
+    const rpcParams = {
+      prompt: String(prompt),
+      cwd: path.resolve(flags.cwd || process.cwd()),
+      read_only: Boolean(flags['read-only']),
+      caller_id: flags.caller || 'default',
+    };
+    if (cfgDetails.sources.base_url !== 'unset' && cfg.base_url) {
+      rpcParams.base_url = cfg.base_url;
+    }
+    if (cfgDetails.sources.api_key !== 'none' && cfg.api_key) {
+      rpcParams.api_key = cfg.api_key;
+    }
+    if (cfgDetails.sources.model !== 'unset' && cfg.model) {
+      rpcParams.model = cfg.model;
+    }
+    if (cfgDetails.sources.wire_mode !== 'default') {
+      rpcParams.wire_mode = cfg.wire_mode;
+    }
+    if (cfgDetails.sources.max_concurrent !== 'default') {
+      rpcParams.max_concurrent = cfg.max_concurrent;
+    }
+    if (validatedSandbox !== undefined) {
+      rpcParams.sandbox = validatedSandbox;
+    }
+    if (flags.instructions) rpcParams.developer_instructions = flags.instructions;
+    if (flags['caller-host']) rpcParams.caller_host = flags['caller-host'];
+    const result = await rpcCall(cfg.paths.socketPath, 'start', rpcParams, 15_000);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return;
+  }
+
   await ensureDaemon(cfg);
 
   switch (command) {
-    case 'start': {
-      const prompt = flags.prompt ?? positionals.join(' ');
-      if (!prompt || !String(prompt).trim()) {
-        throw new Error('start requires --prompt <text> or a positional prompt');
-      }
-      const rpcParams = {
-        prompt: String(prompt),
-        cwd: path.resolve(flags.cwd || process.cwd()),
-        read_only: Boolean(flags['read-only']),
-        caller_id: flags.caller || 'default',
-      };
-      if (cfgDetails.sources.base_url !== 'default') {
-        rpcParams.base_url = cfg.base_url;
-      }
-      if (cfgDetails.sources.api_key !== 'none' && cfg.api_key) {
-        rpcParams.api_key = cfg.api_key;
-      }
-      if (cfgDetails.sources.model !== 'unset' && cfg.model) {
-        rpcParams.model = cfg.model;
-      }
-      if (cfgDetails.sources.wire_mode !== 'default') {
-        rpcParams.wire_mode = cfg.wire_mode;
-      }
-      if (cfgDetails.sources.max_concurrent !== 'default') {
-        rpcParams.max_concurrent = cfg.max_concurrent;
-      }
-      if (flags.sandbox !== undefined) {
-        const sb = String(flags.sandbox).trim();
-        if (!ALLOWED_SANDBOXES.has(sb)) {
-          throw new Error(`Invalid sandbox "${flags.sandbox}" (expected read-only, workspace-write, or danger-full-access)`);
-        }
-        rpcParams.sandbox = sb;
-      }
-      if (flags.instructions) rpcParams.developer_instructions = flags.instructions;
-      if (flags['caller-host']) rpcParams.caller_host = flags['caller-host'];
-      const result = await rpcCall(cfg.paths.socketPath, 'start', rpcParams, 15_000);
-      process.stdout.write(`${JSON.stringify(result)}\n`);
-      return;
-    }
 
     case 'send': {
       const jobId = flags.job || positionals[0];

@@ -173,7 +173,7 @@ relay="$root/plugins/relay"
 [ -f "$relay/tests/e2e-three-hosts.sh" ] && [ -x "$relay/tests/e2e-three-hosts.sh" ] ||
     { echo "relay: tests/e2e-three-hosts.sh is missing or not executable"; exit 1; }
 for doc in "$relay/README.md" "$relay/skills/relay/SKILL.md"; do
-    for needle in 'https://llm.elibra.ai/v1' 'ASV_API_KEY' 'Claude Code' 'Antigravity CLI' 'Codex'; do
+    for needle in 'RELAY_BASE_URL' 'RELAY_API_KEY' 'Claude Code' 'Antigravity CLI' 'Codex'; do
         rg -qF -- "$needle" "$doc" || { echo "relay: $doc lacks '$needle'"; exit 1; }
     done
 done
@@ -288,6 +288,8 @@ done
 # hosts/claude-code/ (ignoring generated .claude-plugin/types/), and zero Node imports inside hosts/claude-code/register.ts.
 jq -e '.userConfig | has("base_url") and has("api_key") and has("model") and has("max_concurrent") and has("wire_mode")' "$relay/.claude-plugin/plugin.json" >/dev/null ||
     { echo "relay: .claude-plugin/plugin.json is missing required userConfig keys"; exit 1; }
+jq -e '(.userConfig.base_url | has("default") | not) or (.userConfig.base_url.default == "")' "$relay/.claude-plugin/plugin.json" >/dev/null ||
+    { echo "relay: .claude-plugin/plugin.json userConfig.base_url must not hardcode a default URL"; exit 1; }
 jq -e '.modules == ["../hosts/claude-code/register.ts"]' "$relay/hooks/hooks.json" >/dev/null &&
     [ -f "$relay/hosts/claude-code/register.ts" ] && [ -f "$relay/tsconfig.json" ] ||
     { echo "relay: hooks/hooks.json, hosts/claude-code/register.ts, or tsconfig.json is missing/invalid"; exit 1; }
@@ -316,6 +318,54 @@ hits=$(relay_host_hits "$relay")
 [ -z "$hits" ] || { echo "relay: \$. or claude-code import outside hosts/claude-code/:"; printf '%s\n' "$hits"; exit 1; }
 hits=$(relay_mod_node_hits "$relay/hosts/claude-code/register.ts")
 [ -z "$hits" ] || { echo "relay: hosts/claude-code/register.ts must not import Node modules:"; printf '%s\n' "$hits"; exit 1; }
+
+# Public-repo regression guard for relay (modeled on mutualist_leak_hits): block private gateway/hardware names,
+# RFC 1918 addresses, tokens, Claude session links, and any http(s):// URL outside the explicit placeholder allowlist.
+# Patterns use single-char brackets and fixtures use printf so this script never holds the forbidden literals itself.
+relay_leak_re='[e]libra|[a]sv2|[A]SV_API_KEY|[A]SV_BASE_URL|[A]SV_MODEL|[a]sv\.key|[M]ac[-_ ]?[S]tudio|[G]X10|[s]wift-qwen4|[q]wen4-35b'
+relay_leak_re+='|\b(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}|192\.168\.[0-9]{1,3})\b'
+relay_leak_re+='|\bsk-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bBearer +[A-Za-z0-9._~+/=-]{16,}|\bxox[abp]-[A-Za-z0-9-]{10,}|\bhf_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|claude\.ai/'
+relay_url_re='https?://[^[:space:]\x22\x27`)<>]+'
+relay_url_ok='^(localhost|127\.0\.0\.1|openrouter\.ai|api\.openai\.com|([A-Za-z0-9-]+\.)*example\.(invalid|com))(:([0-9]+|\$\{[^/]*))?(/.*)?$|^github\.com/Krab00/junk-drawer(\.git)?(/.*)?$'
+relay_leak_hits() {
+    rg -n -i -uu -e "$relay_leak_re" "$1" || true
+    rg -o -N -uu --no-filename -e "$relay_url_re" "$1" | sed -E 's#^https?://##; s#^[^/@]*@##' | rg -v -e "$relay_url_ok" || true
+}
+relay_leak_fix="$tmp/relay-leak-fixtures"
+mkdir -p "$relay_leak_fix"
+n=0
+for line in \
+    "base https://llm.$(printf '%s%s' eli bra).ai/v1" \
+    "gateway $(printf '%s%s' as v2).5" \
+    "export $(printf '%s_%s' ASV API_KEY)=tok" \
+    "export $(printf '%s_%s' ASV BASE_URL)=http://localhost:4000/v1" \
+    "export $(printf '%s_%s' ASV MODEL)=coder" \
+    "key_file ./$(printf '%s.%s' asv key)" \
+    "host $(printf '%s%s %s' Ma c Studio)" \
+    "node $(printf '%s%s' GX 10)" \
+    "base $(printf '%s.%s' 10 1).2.3" \
+    "base $(printf '%s.%s' 172 20).0.5" \
+    "base $(printf '%s.%s' 192 168).0.10" \
+    "base https://gateway.internal.lan/v1" \
+    "repo https://github.com/other/private-repo" \
+    "base http://user@$(printf '%s.%s' 10 0).0.1/v1"; do
+    n=$((n + 1))
+    printf '%s\n' "$line" >"$relay_leak_fix/bad-$n.md"
+    [ -n "$(relay_leak_hits "$relay_leak_fix/bad-$n.md")" ] || { echo "relay: the leak check misses: $line"; exit 1; }
+done
+printf '%s\n' \
+    'base http://localhost:4000/v1' \
+    'base http://127.0.0.1:4000/v1' \
+    'base http://127.0.0.1:${port}/v1' \
+    'base https://openrouter.ai/api/v1' \
+    'base https://api.openai.com/v1' \
+    'base https://api.example.invalid/v1' \
+    'base https://api.example.com/v1' \
+    'repo https://github.com/Krab00/junk-drawer' \
+    'Authorization: Bearer <api_key>' >"$relay_leak_fix/ok.md"
+[ -z "$(relay_leak_hits "$relay_leak_fix/ok.md")" ] || { echo "relay: the leak check hits clean text:"; relay_leak_hits "$relay_leak_fix/ok.md"; exit 1; }
+hits=$(relay_leak_hits "$relay")
+[ -z "$hits" ] || { echo "relay: private reference, RFC 1918 address, token, or non-placeholder URL:"; printf '%s\n' "$hits"; exit 1; }
 
 # Every command is a skill of junkd's (/junkd:<name>); no plugin-root commands/ (it would add /junkd:init and a
 # second /junkd:orch from skills/orch/commands).

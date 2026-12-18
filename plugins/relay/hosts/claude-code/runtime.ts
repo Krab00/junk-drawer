@@ -20,7 +20,6 @@ import {
 } from './types'
 import { abortPuppetForJob, hasActivePuppet, notifyPuppetJobUpdate } from './puppet-ops'
 
-const DEFAULT_BASE_URL = 'https://llm.elibra.ai/v1'
 const DEFAULT_MAX_CONCURRENT = 8
 const DEFAULT_WIRE_MODE = 'chat_bridge'
 const MAX_STATUS_TEXT_CHARS = 180
@@ -121,7 +120,6 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
 function buildChildEnv(state: RelayOptionsState): Record<string, string> | undefined {
   if (!state.apiKey) return undefined
   return {
-    ASV_API_KEY: state.apiKey,
     RELAY_API_KEY: state.apiKey,
   }
 }
@@ -145,8 +143,6 @@ async function readTrimmedEnv(p: Promise<string | undefined>): Promise<string> {
 }
 
 export async function seedKnownSecrets(rt: RelayRuntime, $: EngineInterface): Promise<void> {
-  const asvKey = await readTrimmedEnv($.env.get('ASV_API_KEY'))
-  if (asvKey) rt.options.knownSecrets.add(asvKey)
   const relayKey = await readTrimmedEnv($.env.get('RELAY_API_KEY'))
   if (relayKey) rt.options.knownSecrets.add(relayKey)
 
@@ -214,7 +210,7 @@ export async function buildConfigFlags(
   } else if (state.baseUrlRaw !== undefined && state.baseUrlRaw !== '') {
     const v = validateBaseUrl(state.baseUrlRaw)
     if (!v.ok) return v
-    if (v.value && (state.baseUrlCustomized || v.value !== DEFAULT_BASE_URL)) {
+    if (v.value) {
       flags.push('--base-url', v.value)
     }
   }

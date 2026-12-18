@@ -12,13 +12,11 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { parseMaxConcurrent, resolveConfig } from './config.mjs';
+import { MISSING_BASE_URL_ERROR, parseMaxConcurrent, resolveConfig } from './config.mjs';
 import { resolveWorkspaceContext } from './discovery.mjs';
 import { DEFAULT_MCP_IDLE_TTL_MS, McpHub, normalizeMcpInputSchema } from './mcp-hub.mjs';
 
 const SENSITIVE_ENV_KEYS = [
-  'ASV_API_KEY',
-  'ASV2_API_KEY',
   'RELAY_API_KEY',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
@@ -711,7 +709,7 @@ class CodexAppServerProcess extends EventEmitter {
     });
 
     await this.request('initialize', {
-      clientInfo: { name: 'relayd', version: '0.2.0' },
+      clientInfo: { name: 'relayd', version: '0.2.1' },
       capabilities: { experimentalApi: true },
     });
     this.notify('initialized', {});
@@ -880,7 +878,7 @@ export class RelayJobManager extends EventEmitter {
       : 200;
 
     this.knownSecrets = new Set();
-    for (const candidate of [config.api_key, bridge?.token, this.env.ASV_API_KEY, this.env.RELAY_API_KEY]) {
+    for (const candidate of [config.api_key, bridge?.token, this.env.RELAY_API_KEY]) {
       if (typeof candidate === 'string' && candidate.trim().length >= 4) {
         this.knownSecrets.add(candidate.trim());
       }
@@ -1188,6 +1186,9 @@ export class RelayJobManager extends EventEmitter {
       },
       this.env,
     );
+    if (!jobCfg.base_url) {
+      throw new Error(MISSING_BASE_URL_ERROR);
+    }
     this._registerSecret(jobCfg.api_key);
 
     const cwd = path.resolve(params.cwd || process.cwd());

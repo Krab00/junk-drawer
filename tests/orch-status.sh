@@ -851,7 +851,7 @@ jobs = [
         "label": "audit-auth",
         "status": "running",
         "cwd": proj,
-        "model": "swift-qwen4-35b-a3b",
+        "model": "coder-35b",
         "steps": 4,
         "active_step_label": "Scanning auth middleware",
         "usage": {"total_tokens": 18400},
@@ -867,7 +867,7 @@ jobs = [
         "job_id": "job_wait_2",
         "status": "waiting_for_boss",
         "cwd": wt,
-        "model": "asv2.5-coder",
+        "model": "openai-compat",
         "steps": 3,
         "pending_question": "Drop legacy table?",
         "started_at": 1799999900000,
@@ -947,7 +947,7 @@ expect "$tmp/out-relay-live/status.js" '
   const r4 = rel.find(a => a.id === "job_cancel_4");
   rel.length === 4 &&
   !rel.some(a => a.id === "job_other_5") &&
-  r1 && r1.name === "audit-auth" && r1.role === "relay" && r1.model === "swift-qwen4-35b-a3b" &&
+  r1 && r1.name === "audit-auth" && r1.role === "relay" && r1.model === "coder-35b" &&
     r1.status === "running" && r1.lastStep === "Scanning auth middleware" &&
     r1.tokens === 18400 && r1.ctx === "18k" && r1.startedAt === 1799999940000 && r1.endedAt === null &&
     r1.lastCallSec === 10 && r1.events.length === 2 &&

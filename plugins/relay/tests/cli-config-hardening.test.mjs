@@ -124,11 +124,11 @@ describe('RLY-06 Slice B: config.mjs hardening', () => {
     assert.equal(resolveConfig({ api_key: '' }, { HOME: tmp }).api_key, 'from-config-secret');
     assert.equal(resolveConfig({ api_key: '   ' }, { HOME: tmp }).api_key, 'from-config-secret');
     assert.equal(
-      resolveConfig({ api_key: '' }, { HOME: tmp, ASV_API_KEY: 'from-env-secret' }).api_key,
+      resolveConfig({ api_key: '' }, { HOME: tmp, RELAY_API_KEY: 'from-env-secret' }).api_key,
       'from-env-secret',
     );
     assert.equal(
-      resolveConfig({ api_key: 'from-flag-secret' }, { HOME: tmp, ASV_API_KEY: 'from-env-secret' }).api_key,
+      resolveConfig({ api_key: 'from-flag-secret' }, { HOME: tmp, RELAY_API_KEY: 'from-env-secret' }).api_key,
       'from-flag-secret',
     );
   });
@@ -354,9 +354,9 @@ describe('relayctl ps', () => {
     const stateDir = path.join(tmp, '.junk-drawer', 'relay', 'state');
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     const sock = path.join(stateDir, 'relayd.sock');
-    const secret = 'asv-super-secret-token-9876';
+    const secret = 'relay-super-secret-token-9876';
     const now = Date.now();
-    const env = { HOME: tmp, ASV_API_KEY: secret };
+    const env = { HOME: tmp, RELAY_API_KEY: secret };
 
     const mockJobs = [
       {
@@ -482,5 +482,65 @@ describe('relayctl ps', () => {
     assert.equal(direct.includes(secret), false);
     assert.match(direct, /● run/);
     assert.match(direct, /❓ ask/);
+  });
+});
+
+describe('fail-closed unconfigured base_url behavior', () => {
+  it('handles passive commands cleanly and fails closed on start and doctor --probe when base_url is unset', async () => {
+    const tmp = makeTmpDir('relay-fail-closed-');
+    const env = { HOME: tmp, RELAY_CODEX_BIN: '/nonexistent-relay-codex-bin' };
+    const stateDir = path.join(tmp, '.junk-drawer', 'relay', 'state');
+
+    // Passive commands work cleanly with empty base_url (no throw)
+    const showRes = await runRelayctl(['config', 'show', '--json'], env);
+    assert.equal(showRes.code, 0, showRes.stderr);
+    const showData = JSON.parse(showRes.stdout);
+    assert.equal(showData.effective.base_url, '');
+    assert.equal(showData.effective.base_url_configured, false);
+    assert.equal(showData.effective.sources.base_url, 'unset');
+
+    const getRes = await runRelayctl(['config', 'get', 'base_url', '--json'], env);
+    assert.equal(getRes.code, 0, getRes.stderr);
+    const getData = JSON.parse(getRes.stdout);
+    assert.equal(getData.value, '');
+    assert.equal(getData.configured, false);
+    assert.equal(getData.source, 'unset');
+
+    // init without --base-url or RELAY_BASE_URL leaves base_url unset and prints next-step hint
+    const initPlain = await runRelayctl(['init', '--no-prompt'], env);
+    assert.equal(initPlain.code, 0, initPlain.stderr);
+    assert.match(initPlain.stdout, /base_url:\s+\(unset\)/);
+    assert.match(initPlain.stdout, /relayctl config set base_url/);
+    const storedCfg = JSON.parse(fs.readFileSync(path.join(tmp, '.junk-drawer', 'relay', 'config.json'), 'utf8'));
+    assert.equal(storedCfg.base_url, undefined);
+
+    // start fails closed without spawning relayd
+    const startFail = await runRelayctl(['start', '--prompt', 'hello'], env);
+    assert.notEqual(startFail.code, 0);
+    assert.match(startFail.stderr, /base_url is not configured/);
+    assert.match(startFail.stderr, /RELAY_BASE_URL/);
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.sock')), false);
+
+    // doctor --no-spawn --probe fails closed with structured JSON (no fetch crash)
+    const docProbe = await runRelayctl(['doctor', '--no-spawn', '--probe', '--json'], env);
+    assert.notEqual(docProbe.code, 0);
+    const docJson = JSON.parse(docProbe.stdout);
+    assert.equal(docJson.ok, false);
+    assert.equal(docJson.base_url_configured, false);
+    assert.equal(docJson.config.base_url, '');
+    assert.equal(docJson.config.base_url_configured, false);
+    assert.ok(Array.isArray(docJson.issues) && docJson.issues.some((m) => /base_url is not configured/.test(m)));
+    assert.equal(docJson.probe.ok, false);
+    assert.match(docJson.probe.error, /base_url is not configured/);
+
+    // init picks up RELAY_BASE_URL when set
+    const initEnv = await runRelayctl(['init', '--no-prompt', '--json'], {
+      ...env,
+      RELAY_BASE_URL: 'http://127.0.0.1:4000/v1/',
+    });
+    assert.equal(initEnv.code, 0, initEnv.stderr);
+    const initEnvJson = JSON.parse(initEnv.stdout);
+    assert.equal(initEnvJson.config.base_url, 'http://127.0.0.1:4000/v1');
+    assert.equal(initEnvJson.effective.base_url_configured, true);
   });
 });

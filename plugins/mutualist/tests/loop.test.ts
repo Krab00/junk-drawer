@@ -1531,7 +1531,7 @@ test('AC3 + AC4 + AC6 + AC7 (G3, G4/R6-3, G6, G7, G10, G11, G13): 503 node_unava
     status(503, {}, JSON.stringify({
       error: {
         code: 'node_unavailable',
-        message: 'Node "mac-studio" serving "qwen4-35b-a3b" is unavailable; key=' + KEY,
+        message: 'Node "gpu-node-a" serving "coder-35b" is unavailable; key=' + KEY,
       },
     })),
     reply({ content: 'never called' }),
@@ -1543,7 +1543,7 @@ test('AC3 + AC4 + AC6 + AC7 (G3, G4/R6-3, G6, G7, G10, G11, G13): 503 node_unava
   expect(err3.kind).toBe('model_unavailable')
   expect(err3.http_status).toBe(503)
   expect(err3.server_code).toBe('node_unavailable')
-  expect(err3.message).toContain('Node "mac-studio" serving "qwen4-35b-a3b" is unavailable')
+  expect(err3.message).toContain('Node "gpu-node-a" serving "coder-35b" is unavailable')
   expect(err3.message).not.toContain(KEY)
 
   // G6 (R6-LIVE-2): write_root missing or file returns validation deny with 0 requests

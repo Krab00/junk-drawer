@@ -1,7 +1,7 @@
 {
   "name": "relay",
-  "version": "0.2.0",
-  "description": "Non-blocking async worker orchestration via relayd/relayctl over codex app-server with mid-turn steering, ask_boss callbacks, and a streaming asv2.5 chat/completions bridge.",
+  "version": "0.2.1",
+  "description": "Non-blocking async worker orchestration via relayd/relayctl over codex app-server with mid-turn steering, ask_boss callbacks, and a streaming /v1/responses <-> /v1/chat/completions SSE bridge.",
   "author": {
     "name": "Krab00"
   },
@@ -11,13 +11,13 @@
     "subagents",
     "async",
     "codex",
-    "asv2.5",
+    "openai-compatible",
     "orchestration"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Relay",
-    "shortDescription": "Non-blocking async worker relay and asv2.5 bridge",
+    "shortDescription": "Non-blocking async worker relay and chat/completions bridge",
     "longDescription": "Spawn, steer, wait on, and resume concurrent codex app-server worker jobs via relayd and relayctl, with ask_boss callbacks and streaming /v1/responses <-> /v1/chat/completions translation.",
     "developerName": "Krab00",
     "category": "Developer Tools",

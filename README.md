@@ -6,7 +6,7 @@ plugin with durable handoffs (an automatic context-limit continuation and 5h-rat
 Antigravity CLI), a project-agnostic task orchestrator (*orch*) that delegates implementation and verification to subagents and gates
 acceptance criteria on real tool evidence, TL;DR summaries and terse mode, a context-size guard (*ctx-limit*) and
 reader (*ctx-tokens*), a colored status line for Claude Code and Antigravity CLI, and the `/junkd` frame and Duet UI over the marketplace;
-**junk-drawer**, the marketplace's cheatsheet; **relay**, a non-blocking async worker daemon (`relayd`/`relayctl`) multiplexing `codex app-server` threads with mid-turn steering, `ask_boss` callbacks, and a streaming `/v1/responses <-> /v1/chat/completions` bridge (`asv2.5` compatible, see `plugins/relay/README.md`); and **mutualist** (Claude Code only), an `Agent` tool that hands a
+**junk-drawer**, the marketplace's cheatsheet; **relay**, a non-blocking async worker daemon (`relayd`/`relayctl`) multiplexing `codex app-server` threads with mid-turn steering, `ask_boss` callbacks, and a streaming `/v1/responses <-> /v1/chat/completions` bridge (for any OpenAI-compatible gateway, see `plugins/relay/README.md`); and **mutualist** (Claude Code only), an `Agent` tool that hands a
 self-contained subtask to a non-Anthropic model over an OpenAI-format endpoint (see `plugins/mutualist/README.md`).
 
 ## Install in Antigravity CLI (`agy`)
@@ -337,7 +337,7 @@ Known limits of the skills-only install:
 |---|---|---|
 | `junk-drawer` | Runtime catalog of the marketplace | `/junk-drawer:junk-drawer` (`agy`) / `$junk-drawer` / `/skill:junk-drawer` |
 | `junkd` | handoff (`/junkd:handoff`, `/junkd:handon`; `/junkd:ahandoff` continues past a context threshold and resumes after the 5h rate limit on Claude Code and Antigravity CLI), orch (`/junkd:orch-init`, then `/junkd:orch`: implementation and independent verification through subagents; `/junkd:direction` scores the code against the spec files), tldr (`/junkd:tldr`: summarize on demand, optional persistent terse mode), ctx-limit (`/junkd:ctx-limit`: a context threshold hook that blocks, warns or runs a command), ctx-tokens (`/junkd:ctx-tokens`: context usage from Claude, Antigravity CLI, Codex or Kimi transcripts), statusline (`/junkd:statusline`: the Claude Code and Antigravity CLI status line with a switch per segment; Codex footer configuration; Kimi footer notes), on Claude Code the `/junkd` frame, and on Antigravity CLI the `/junkd:junkd` Duet UI (arrow menu + 6-tab `junkd-web` panel with SSH tunnel fallback) | `/junkd:<name>` (`agy`), `$handoff`, `$orch-init`, `$orch`, `$direction`, `$tldr`, `$ctx-limit`, `$ctx-tokens`, `$statusline` / `/skill:<name>` |
-| `relay` | Non-blocking async worker daemon (`relayd`/`relayctl`) multiplexing `codex app-server` threads with mid-turn steering, `ask_boss` callbacks, and streaming `/v1/responses <-> /v1/chat/completions` translation (`asv2.5` compatible) | `/relay:relay` (`agy`) / `$relay` (Codex) |
+| `relay` | Non-blocking async worker daemon (`relayd`/`relayctl`) multiplexing `codex app-server` threads with mid-turn steering, `ask_boss` callbacks, and streaming `/v1/responses <-> /v1/chat/completions` translation for any OpenAI-compatible gateway | `/relay:relay` (`agy`) / `$relay` (Codex) |
 
 ## Layout
 

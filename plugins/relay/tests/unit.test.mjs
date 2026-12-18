@@ -26,6 +26,7 @@ import {
   redactConfig,
   redactFileConfig,
   resolveConfig,
+  resolveConfigWithDetails,
   resolvePaths,
   validateConfigEntry,
   writeConfigFileAtomic,
@@ -53,13 +54,18 @@ describe('config.mjs', () => {
       XDG_CONFIG_HOME: path.join(tmp, 'xdg-cfg'),
       XDG_STATE_HOME: path.join(tmp, 'xdg-state'),
     };
-    const cfg = resolveConfig({}, env);
+    const details = resolveConfigWithDetails({}, env);
+    const cfg = details.config;
     const expectedRelayHome = path.join(tmp, '.junk-drawer', 'relay');
-    assert.equal(cfg.base_url, DEFAULT_BASE_URL);
+    assert.equal(DEFAULT_BASE_URL, '');
+    assert.equal(cfg.base_url, '');
+    assert.equal(details.sources.base_url, 'unset');
     assert.equal(cfg.api_key, '');
     assert.equal(cfg.model, '');
     assert.equal(cfg.max_concurrent, DEFAULT_MAX_CONCURRENT);
     assert.equal(cfg.wire_mode, DEFAULT_WIRE_MODE);
+    assert.equal(redactConfig(cfg).base_url, '');
+    assert.equal(redactConfig(cfg).base_url_configured, false);
     assert.equal(cfg.paths.junkDrawerHome, path.join(tmp, '.junk-drawer'));
     assert.equal(cfg.paths.relayHome, expectedRelayHome);
     assert.equal(cfg.paths.configFile, path.join(expectedRelayHome, 'config.json'));
@@ -122,23 +128,23 @@ describe('config.mjs', () => {
     ensureRelayDirs(customPaths, { includeConfigDir: true });
     assert.equal(fs.statSync(sharedDir).mode & 0o777, 0o755);
 
-    writeConfigFileAtomic(paths.configFile, { base_url: DEFAULT_BASE_URL, api_key: 'tok-atomic-1' });
+    writeConfigFileAtomic(paths.configFile, { base_url: 'https://api.example.invalid/v1', api_key: 'tok-atomic-1' });
     assert.equal(fs.statSync(paths.configFile).mode & 0o777, 0o600);
     const filesInRelayHome = fs.readdirSync(paths.relayHome);
     assert.equal(filesInRelayHome.some((f) => f.includes('.tmp.')), false);
 
     // Re-writing atomically replaces content and enforces 0600 even if previous file had 0644.
     fs.chmodSync(paths.configFile, 0o644);
-    writeConfigFileAtomic(paths.configFile, { base_url: DEFAULT_BASE_URL, api_key: 'tok-atomic-2', max_concurrent: 4 });
+    writeConfigFileAtomic(paths.configFile, { base_url: 'https://api.example.invalid/v1', api_key: 'tok-atomic-2', max_concurrent: 4 });
     assert.equal(fs.statSync(paths.configFile).mode & 0o777, 0o600);
     assert.equal(JSON.parse(fs.readFileSync(paths.configFile, 'utf8')).max_concurrent, 4);
   });
 
   it('validates all supported config keys strictly and rejects unknown or out-of-range values', () => {
     assert.equal(SUPPORTED_CONFIG_KEYS.length, 11);
-    assert.equal(validateConfigEntry('base_url', 'https://llm.elibra.ai/v1/'), 'https://llm.elibra.ai/v1');
-    assert.equal(validateConfigEntry('api_key', '  asv_tok_123 \n'), 'asv_tok_123');
-    assert.equal(validateConfigEntry('api_key_file', './asv.key'), './asv.key');
+    assert.equal(validateConfigEntry('base_url', 'https://api.example.invalid/v1/'), 'https://api.example.invalid/v1');
+    assert.equal(validateConfigEntry('api_key', '  relay_tok_123 \n'), 'relay_tok_123');
+    assert.equal(validateConfigEntry('api_key_file', './relay.key'), './relay.key');
     assert.equal(validateConfigEntry('model', 'qwen3-coder-next'), 'qwen3-coder-next');
     assert.equal(validateConfigEntry('max_concurrent', '16'), 16);
     assert.equal(validateConfigEntry('wire_mode', 'responses'), 'responses');
@@ -195,20 +201,17 @@ describe('config.mjs', () => {
     assert.equal(fromFile.max_concurrent, 3);
     assert.equal(fromFile.wire_mode, 'responses');
 
-    // ASV_* vs RELAY_* precedence: RELAY_BASE_URL > ASV_BASE_URL; ASV_API_KEY > RELAY_API_KEY
+    // RELAY_* env vars override config.json
     const fromEnv = resolveConfig({}, {
       ...baseEnv,
-      ASV_BASE_URL: 'http://127.0.0.1:9002/v1',
       RELAY_BASE_URL: 'http://127.0.0.1:9003/v1',
       RELAY_API_KEY: 'relay-key',
-      ASV_API_KEY: 'asv-key',
-      ASV_MODEL: 'asv-model',
       RELAY_MODEL: 'relay-model',
       RELAY_MAX_CONCURRENT: '12',
       RELAY_WIRE_MODE: 'chat_bridge',
     });
     assert.equal(fromEnv.base_url, 'http://127.0.0.1:9003/v1');
-    assert.equal(fromEnv.api_key, 'asv-key');
+    assert.equal(fromEnv.api_key, 'relay-key');
     assert.equal(fromEnv.model, 'relay-model');
     assert.equal(fromEnv.max_concurrent, 12);
     assert.equal(fromEnv.wire_mode, 'chat_bridge');
@@ -225,7 +228,7 @@ describe('config.mjs', () => {
       {
         ...baseEnv,
         RELAY_BASE_URL: 'http://127.0.0.1:9003/v1',
-        ASV_API_KEY: 'asv-key',
+        RELAY_API_KEY: 'relay-key',
         RELAY_MODEL: 'relay-model',
       },
     );
@@ -236,6 +239,7 @@ describe('config.mjs', () => {
     assert.equal(fromOpt.wire_mode, 'responses');
 
     const redacted = redactConfig(fromOpt);
+    assert.equal(redacted.base_url_configured, true);
     assert.equal(redacted.api_key_configured, true);
     assert.equal('api_key' in redacted, false);
     assert.equal(redacted.relay_home, relayHome);
@@ -678,7 +682,7 @@ describe('app-server.mjs 0.2.0 metadata enrichment', () => {
         params: {
           threadId: 'thr_meta_1',
           turnId: 'turn_meta_1',
-          item: { id: 'cmd_secret', type: 'commandExecution', command: ['bash', '-lc', 'curl -H top-secret-xyz https://x'] },
+          item: { id: 'cmd_secret', type: 'commandExecution', command: ['bash', '-lc', 'curl -H top-secret-xyz https://api.example.invalid'] },
         },
       });
       const secretSnap = manager.status(started.job_id);
@@ -703,6 +707,39 @@ describe('app-server.mjs 0.2.0 metadata enrichment', () => {
     } finally {
       unsub();
       await manager.shutdown();
+    }
+  });
+
+  it('fails closed on RelayJobManager.start() and bridge requests when base_url is unset (both chat_bridge and responses)', async () => {
+    const tmp = makeTmpDir('relay-unconfigured-');
+    const cfg = resolveConfig({}, { HOME: tmp });
+    assert.equal(cfg.base_url, '');
+
+    const bridge = await createBridgeServer({ defaultConfig: cfg });
+    try {
+      for (const wireMode of ['chat_bridge', 'responses']) {
+        const routeUrl = bridge.registerRoute(`rt-${wireMode}`, { ...cfg, wire_mode: wireMode });
+        const res = await fetch(`${routeUrl}/responses`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${bridge.token}`,
+          },
+          body: JSON.stringify({ model: 'm', input: 'hi' }),
+        });
+        assert.equal(res.status, 400);
+        const body = await res.json();
+        assert.match(body.error.message, /base_url is not configured/);
+      }
+
+      const manager = new RelayJobManager({ config: cfg, bridge, env: { HOME: tmp } });
+      await assert.rejects(
+        () => manager.start({ prompt: 'Should fail without base_url' }),
+        /base_url is not configured/,
+      );
+      await manager.shutdown();
+    } finally {
+      await bridge.close();
     }
   });
 });

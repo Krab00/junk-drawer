@@ -587,7 +587,7 @@ test('AC3 (G3 / R6-LIVE-1): 503 with non-transient error.code fails immediately 
   const errBody = JSON.stringify({
     error: {
       code: 'node_unavailable',
-      message: 'Node "mac-studio" serving "qwen4-35b-a3b" is unavailable; send X-Allow-Fallback: true to allow a fallback model; api=' + CFG.apiKey,
+      message: 'Node "gpu-node-a" serving "coder-35b" is unavailable; send X-Allow-Fallback: true to allow a fallback model; api=' + CFG.apiKey,
     },
   })
   f.replies.push(status(503, {}, errBody), reply({ content: 'must not retry' }))
@@ -600,7 +600,7 @@ test('AC3 (G3 / R6-LIVE-1): 503 with non-transient error.code fails immediately 
     expect(res.retryable).toBe(false)
     expect(res.httpStatus).toBe(503)
     expect(res.serverCode).toBe('node_unavailable')
-    expect(res.serverMessage).toContain('Node "mac-studio" serving "qwen4-35b-a3b" is unavailable')
+    expect(res.serverMessage).toContain('Node "gpu-node-a" serving "coder-35b" is unavailable')
     expect(res.serverMessage).not.toContain(CFG.apiKey)
     expect(res.error).not.toContain(CFG.apiKey)
   }

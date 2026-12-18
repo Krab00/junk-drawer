@@ -1,6 +1,6 @@
-# relay (0.2.0)
+# relay (0.2.1)
 
-Non-blocking async subagent orchestration plugin (`relayd` / `relayctl`) multiplexing **one** `codex app-server` child process across concurrent worker threads, with a built-in streaming `/v1/responses <-> /v1/chat/completions` SSE bridge for `asv2.5` (`https://llm.elibra.ai/v1`), 3-layer `Repo > Plugin > Global` Skill & MCP Hub discovery, a fail-closed Trust Gate, and native host workflows for **Claude Code**, **Antigravity CLI (`agy`)**, and **Codex CLI**.
+Non-blocking async subagent orchestration plugin (`relayd` / `relayctl`) multiplexing **one** `codex app-server` child process across concurrent worker threads, with a built-in streaming `/v1/responses <-> /v1/chat/completions` SSE bridge for any OpenAI-compatible API endpoint, 3-layer `Repo > Plugin > Global` Skill & MCP Hub discovery, a fail-closed Trust Gate, and native host workflows for **Claude Code**, **Antigravity CLI (`agy`)**, and **Codex CLI**.
 
 ## Installation
 
@@ -51,47 +51,48 @@ npx skills add Krab00/junk-drawer --skill relay
 
 ---
 
-## `asv2.5` Setup & Configuration
+## Setup & Configuration
 
-`relay` defaults to the `asv2.5` gateway (`https://llm.elibra.ai/v1`) and works out of the box with both **Mac Studio** models and **GX10** models exposed behind `asv2.5`'s `/v1/chat/completions` API.
+`relay` works with any OpenAI-compatible `/v1/chat/completions` (default `wire_mode = "chat_bridge"`) or `/v1/responses` (`wire_mode = "responses"`) endpoint (for example a local gateway at `http://localhost:4000/v1`, `https://openrouter.ai/api/v1`, or `https://api.openai.com/v1`). `base_url` is unset by default and fails closed on worker launch or `--probe` until configured.
 
 Initialize the unified `~/.junk-drawer/relay/` home (directories `0700`, `config.json` written atomically with `0600`) and inspect or update settings with `relayctl init` and `relayctl config`:
 
 ```bash
 # Initialize ~/.junk-drawer/relay/ reading the API key safely from stdin (never touches shell history/argv):
-printf '%s\n' "$ASV_API_KEY" | ./plugins/relay/skills/relay/bin/relayctl init \
-  --model "qwen3-coder-next" --api-key-stdin --json
+printf '%s\n' "$RELAY_API_KEY" | ./plugins/relay/skills/relay/bin/relayctl init \
+  --base-url "http://localhost:4000/v1" --model "coder-35b" --api-key-stdin --json
 
 # Or inspect / update individual config keys later:
 ./plugins/relay/skills/relay/bin/relayctl config path
 ./plugins/relay/skills/relay/bin/relayctl config show --json
+./plugins/relay/skills/relay/bin/relayctl config set base_url "http://localhost:4000/v1"
 ./plugins/relay/skills/relay/bin/relayctl config set max_concurrent 8
-./plugins/relay/skills/relay/bin/relayctl config set api_key --stdin < ./asv.key
+./plugins/relay/skills/relay/bin/relayctl config set api_key --stdin < ./relay.key
 
 # Verify Node, codex app-server, relayd socket, and GET <base_url>/models:
 ./plugins/relay/skills/relay/bin/relayctl doctor --probe --json
 ```
 
-Or use environment overrides per shell (`ASV_API_KEY`, `RELAY_MODEL`, `RELAY_BASE_URL`, `RELAY_HOME`, `JUNK_DRAWER_HOME`).
+Or use environment overrides per shell (`RELAY_BASE_URL`, `RELAY_API_KEY`, `RELAY_MODEL`, `RELAY_HOME`, `JUNK_DRAWER_HOME`).
 
 ### Unified Home & Configuration Precedence (highest to lowest)
 
 1. **Per-call CLI / RPC / Mod flags**: CLI/RPC flags `--base-url`, `--api-key`, `--model`, `--max-concurrent`, `--wire-mode` (or `WorkerStart` arguments `base_url`, `model`, `max_concurrent`, `wire_mode`, `sandbox` — `api_key` is never a `WorkerStart` argument and is resolved strictly from Claude Code `userConfig`, environment variables, or `config.json`).
 2. **Environment variables**:
-   - `base_url`: `RELAY_BASE_URL` -> `ASV_BASE_URL` -> config file -> `"https://llm.elibra.ai/v1"`
-   - `api_key`: `ASV_API_KEY` -> `RELAY_API_KEY` -> config file `api_key` -> config file `api_key_file` -> `""` (optional for unauthenticated local gateways)
-   - `model`: `RELAY_MODEL` -> `ASV_MODEL` -> config file `model` -> `""`
+   - `base_url`: `RELAY_BASE_URL` -> config file `base_url` -> `""` (unset; fails closed until configured)
+   - `api_key`: `RELAY_API_KEY` -> config file `api_key` -> config file `api_key_file` -> `""` (optional for unauthenticated local gateways)
+   - `model`: `RELAY_MODEL` -> config file `model` -> `""`
    - `max_concurrent`: `RELAY_MAX_CONCURRENT` -> config file `max_concurrent` -> `8` (validated integer `1..64`)
    - `wire_mode`: `RELAY_WIRE_MODE` -> config file `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
-3. **Config file & Claude Code `userConfig`**: `${RELAY_CONFIG:-<relay_home>/config.json}` where `<relay_home>` is `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` (Claude Code Mod options pass through when customized).
+3. **Config file & Claude Code `userConfig`**: `${RELAY_CONFIG:-<relay_home>/config.json}` where `<relay_home>` is `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` (Claude Code Mod options pass through when set).
 
 Example `~/.junk-drawer/relay/config.json` (`0600` permissions):
 
 ```json
 {
-  "base_url": "https://llm.elibra.ai/v1",
-  "api_key_file": "./asv.key",
-  "model": "qwen3-coder-next",
+  "base_url": "http://localhost:4000/v1",
+  "api_key_file": "./relay.key",
+  "model": "coder-35b",
   "max_concurrent": 8,
   "wire_mode": "chat_bridge"
 }
@@ -99,7 +100,7 @@ Example `~/.junk-drawer/relay/config.json` (`0600` permissions):
 
 Supported `relayctl config` keys: `base_url`, `api_key`, `api_key_file`, `model`, `max_concurrent`, `wire_mode`, `retry_max_attempts`, `retry_max_wait_ms`, `mcp_idle_ttl_ms`, `mcp_idle_ttl_s`, `mcp_direct_tool_limit`.
 
-> **Security**: `api_key` is kept strictly in process memory (`ASV_API_KEY` / `RELAY_API_KEY` are scrubbed before spawning `codex app-server` and MCP servers), stored only in `0600` `config.json` (or `api_key_file`), strictly redacted (`<redacted>`) by `init` / `config show` / `config get` / `config set` / `doctor` / `status`, and never written to `codex-home/config.toml`.
+> **Security**: `api_key` is kept strictly in process memory (`RELAY_API_KEY` is scrubbed before spawning `codex app-server` and MCP servers), stored only in `0600` `config.json` (or `api_key_file`), strictly redacted (`<redacted>`) by `init` / `config show` / `config get` / `config set` / `doctor` / `status`, and never written to `codex-home/config.toml`.
 
 ---
 
@@ -112,7 +113,7 @@ Supported `relayctl config` keys: `base_url`, `api_key`, `api_key_file`, `model`
    - Enforces a strict FIFO concurrency semaphore (`max_concurrent`, `1..64`, default `8`): excess jobs return `{ status: "queued" }` immediately and promote in FIFO order as slots free.
 2. **Built-in `/v1/responses <-> /v1/chat/completions` streaming SSE bridge (`bridge.mjs`)**:
    - In `wire_mode = "chat_bridge"` (default), `relayd` starts an internal loopback HTTP server on `127.0.0.1:0` protected by a per-process 256-bit `RELAY_BRIDGE_TOKEN`.
-   - Translates `codex app-server` `POST /v1/responses` requests (`instructions`, `input` messages, `function_call`, `function_call_output`, `tools`, `reasoning.effort`) into `POST <base_url>/chat/completions` with `stream: true` and `stream_options: { include_usage: true }` — seamlessly supporting both Mac Studio and GX10 models behind `asv2.5`.
+   - Translates `codex app-server` `POST /v1/responses` requests (`instructions`, `input` messages, `function_call`, `function_call_output`, `tools`, `reasoning.effort`) into `POST <base_url>/chat/completions` with `stream: true` and `stream_options: { include_usage: true }` for any OpenAI-compatible backend.
    - Translates streaming Chat Completions chunks (`delta.content`, `delta.reasoning_content` / `delta.reasoning`, incremental `delta.tool_calls`, `usage`, `finish_reason`) back into Responses API SSE events (`response.created`, `response.in_progress`, `response.output_item.added`, `response.output_text.delta`, `response.reasoning_summary_text.delta`, `response.function_call_arguments.delta`, `response.output_item.done`, `response.completed`).
    - Honors HTTP `429` and `529` `Retry-After` headers (integer seconds or HTTP-date) with bounded jittered backoff (`RELAY_RETRY_MAX_ATTEMPTS`, `RELAY_RETRY_MAX_WAIT_MS`).
    - In `wire_mode = "responses"`, forwards `/v1/responses` directly to `<base_url>/responses`.
@@ -138,7 +139,7 @@ Loaded via `hooks/hooks.json`, the Claude Code Mod registers five concurrency-sa
 
 `relay` integrates with Claude Code's UI using a hybrid model:
 
-- **`/ctasks` & `Ctrl+X T` (dedicated Relay Agents panel)**: Press `Ctrl+X T` from the prompt or run `/ctasks` to toggle an interactive pane dedicated exclusively to your `relay` workers. Each row shows status (`●` running, `❓` `waiting_for_boss`, `⏳` queued, `✓` done, `✗` failed/cancelled), task label, true `asv2.5` model badge, human-readable current step (e.g., `bash: ls plugins/`, `mcp: okf/search`, `thinking...`, `writing answer...`), elapsed timer, and token count. Select a worker with `↑`/`↓` (`Enter` expands output & recent tool calls, `x` cancels the selected worker, `f` cycles `All | Active | Done`, `r` refreshes from `relayd`, `q` closes the pane).
+- **`/ctasks` & `Ctrl+X T` (dedicated Relay Agents panel)**: Press `Ctrl+X T` from the prompt or run `/ctasks` to toggle an interactive pane dedicated exclusively to your `relay` workers. Each row shows status (`●` running, `❓` `waiting_for_boss`, `⏳` queued, `✓` done, `✗` failed/cancelled), task label, upstream model badge, human-readable current step (e.g., `bash: ls plugins/`, `mcp: okf/search`, `thinking...`, `writing answer...`), elapsed timer, and token count. Select a worker with `↑`/`↓` (`Enter` expands output & recent tool calls, `x` cancels the selected worker, `f` cycles `All | Active | Done`, `r` refreshes from `relayd`, `q` closes the pane).
 - **Native `/tasks` ("Agents") integration**: Every main-loop relay worker is mirrored as a zero-token background subagent (`relay:runner`, hidden from the model's `Agent` picker) so it appears natively under the prompt (`Shift+↓`) and inside `/tasks` with customized `AgentRow` progress (`● relay: <label> [<model>] · <step> · <elapsed>`). Press `Enter` in `/tasks` to inspect the live step transcript, or press `x` (`Ctrl+X Ctrl+K` for all) to stop the underlying `relayd` worker immediately.
 - **Automatic wakeup (zero polling)**: Terminal completions deliver natively to the main loop via `SubagentHandback` (or fall back to non-blocking prompt submission in headless/unsupported hosts), while mid-turn `ask_boss` pauses wake the main loop immediately so you can reply via `WorkerSend` while the worker remains live in `/tasks`. CC subagent callers receive wakeups directly via agent messaging (falling back to the main loop if unreachable). State and open panels survive `/clear` and `/resume`.
 
@@ -229,7 +230,7 @@ Common checks and fixes:
 
 - **`node.ok: false`**: Upgrade Node.js to `>= 22.15.0` (only Node built-ins are required; `npm install` is never needed).
 - **`codex.ok: false`**: Install `codex-cli >= 0.145.0` on `PATH` or set `RELAY_CODEX_BIN=/path/to/codex`.
-- **`probe.ok: false` / HTTP `401`**: Verify `ASV_API_KEY` (or `RELAY_API_KEY`) is exported and `base_url` (`https://llm.elibra.ai/v1` for `asv2.5`) is reachable.
+- **`base_url_configured: false` / `probe.ok: false` / HTTP `401`**: Configure `base_url` via `relayctl init --base-url <url>`, `relayctl config set base_url <url>`, or `RELAY_BASE_URL`, verify `RELAY_API_KEY` (if required by your gateway), and confirm `<base_url>/models` is reachable.
 - **Stale daemon or socket error**: Inspect `${RELAY_STATE_DIR:-${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}/state}/relayd.log`, then run `relayctl shutdown` to stop `relayd` cleanly; the next `relayctl` call respawns it.
 - **Repo MCP server missing (`blocked_mcp_servers`)**: Run `relayctl context --cwd <repo> --caller-host <claude|codex|agy>` to see which host Trust Gate check rejected it.
 - **Rate limits (`429` / `529`)**: Tune `RELAY_RETRY_MAX_ATTEMPTS` (default `4`, `0..10`) and `RELAY_RETRY_MAX_WAIT_MS` (default `60000`, `0..300000`).
