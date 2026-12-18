@@ -15,10 +15,6 @@
           {
             "type": "command",
             "command": "\"$PLUGIN_ROOT/skills/ahandoff/bin/codex-handoff\" hook"
-          },
-          {
-            "type": "command",
-            "command": "\"$PLUGIN_ROOT/skills/orch/bin/orch-codex-hook\""
           }
         ]
       }
@@ -35,7 +31,6 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^(apply_patch|Bash)$",
         "hooks": [
           {
             "type": "command",

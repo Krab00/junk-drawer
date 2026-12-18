@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Opt-in, turn-scoped delegation guard for Codex's orch skill."""
+"""Delegation guard for Codex root sessions."""
 import json
-import os
 from pathlib import Path
 import re
 import shlex
@@ -10,67 +9,63 @@ import sys
 
 
 skills = Path(__file__).resolve().parents[2]
-data = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "junk-drawer"
+PLANNING_TOOLS = {
+    "update_plan", "get_goal", "create_goal", "update_goal",
+    "request_user_input", "request_user_input_async", "send_message_to_user_async",
+}
+AGENT_TOOLS = {
+    "spawn_agent", "send_input", "send_message", "followup_task", "resume_agent",
+    "wait_agent", "list_agents", "list_agent_models", "close_agent", "stop_agent", "interrupt_agent",
+}
+# Codex flattens the built-in agent namespaces in hook payloads.
+NATIVE_TOOLS = PLANNING_TOOLS | AGENT_TOOLS | {
+    "multi_agent_v1" + tool for tool in ("send_input", "resume_agent", "wait_agent", "close_agent")
+} | {
+    "collaboration" + tool
+    for tool in ("spawn_agent", "send_message", "followup_task", "list_agents",
+                 "wait_agent", "stop_agent", "interrupt_agent")
+}
+MUTUALIST_TOOLS = {"run": "mcp__mutualist__Agent", "doctor": "mcp__mutualist__Doctor"}
 
 
-def enabled():
-    settings = json.loads(subprocess.check_output(
-        [skills / "junkd/bin/junkd-cfg", "--codex", "list", "--json"], text=True
-    ))
-    return settings["orch_enabled"] and settings["orch_guard"] == "always"
-
-
-def orch_prompt(prompt):
-    return re.match(r"\s*(?:Use\s+)?(?:\$(?:junkd:)?orch(?=\s|$)|\[\$(?:junkd:)?orch\]\()", prompt)
-
-
-def implementation(event):
-    tool = event.get("tool_name")
-    inputs = event.get("tool_input") or {}
-    if tool == "apply_patch":
-        patch = inputs.get("command", "")
-        paths = re.findall(r"^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$", patch, re.M)
-        cwd = Path(event["cwd"]).resolve()
-        # Task records remain editable by the orchestrator in its current project.
-        return not paths or any(cwd / ".orch" not in (cwd / path).resolve().parents for path in paths)
-    if tool != "Bash":
-        return False
+def shell_delegate(command):
+    # Admit only a single literal command, without shell expansion or redirection.
+    if not isinstance(command, str) or not re.fullmatch(r"""[a-zA-Z0-9_./=,+:@ '"\t-]+""", command):
+        return None
     try:
-        words = shlex.split(inputs.get("command", ""))
+        words = shlex.split(command)
     except ValueError:
-        return False
-    # Recognize common direct implementation/verification commands. This is a workflow hint.
-    return bool(words) and (
-        (words[0] == "sed" and any(word.startswith("-i") for word in words[1:]))
-        or words[0] in ("pytest", "make")
-        or words[:2] in (["npm", "test"], ["cargo", "test"], ["go", "test"])
-        or (words[0] == "bash" and len(words) > 1 and words[1].startswith("tests/"))
-    )
+        return None
+    if len(words) >= 2 and words[0] == "mutualist":
+        return MUTUALIST_TOOLS.get(words[1])
+    return None
 
 
 def main():
     event = json.load(sys.stdin)
-    if event.get("agent_id") or event.get("agent_type") or not enabled():
+    if event.get("hook_event_name") != "PreToolUse" or event.get("agent_id") or event.get("agent_type"):
         return
-    session, turn = event.get("session_id", ""), event.get("turn_id", "")
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", session) or not turn:
+    tool = event.get("tool_name", "")
+    if tool in NATIVE_TOOLS:
         return
-    marker = data / "orch" / "codex-turns" / session
-    if event.get("hook_event_name") == "UserPromptSubmit":
-        if orch_prompt(event.get("prompt", "")):
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text(turn)
-        elif marker.exists():
-            marker.unlink()
+    settings = json.loads(subprocess.check_output(
+        [skills / "junkd/bin/junkd-cfg", "--codex", "list", "--json"], text=True
+    ))
+    mode = settings["orch_guard"]
+    # The shared settings schema names the host's default model mode "fable".
+    is_astra = re.search(r"(?:^|[-_])astra(?:[-_]|$)", event.get("model", ""), re.I)
+    if not settings["orch_enabled"] or mode == "off" or (mode != "always" and not is_astra):
         return
-    if event.get("hook_event_name") != "PreToolUse" or not marker.is_file() or marker.read_text() != turn:
+    delegates = settings["orch_delegate_tools"].split(",")
+    if tool.startswith("mcp__") and tool in delegates:
         return
-    if implementation(event):
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": "orch: delegate implementation or verification to a child agent. "
-            "Use $junkd set orch_guard=off to disable the delegation guard.",
-        }}))
+    if tool == "Bash" and shell_delegate((event.get("tool_input") or {}).get("command")) in delegates:
+        return
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": "orch: delegate implementation, verification, or other tool work to a child agent. "
+        "To disable the guard, run junkd-cfg --codex set orch_guard=off from your shell.",
+    }}))
 
 
 if __name__ == "__main__":

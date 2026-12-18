@@ -1,4 +1,4 @@
-"""Exercise the published Codex 0.174 hook in a throwaway local hello-world project."""
+"""Exercise the published Codex hook in a throwaway local hello-world project."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -10,17 +10,10 @@ import threading
 
 class Model(BaseHTTPRequestHandler):
     def do_POST(self):
-        self.server.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(request)
         n = len(self.server.requests)
-        if n % 3 == 1:
-            item = {"type": "function_call", "call_id": "hello-edit", "name": "exec_command",
-                    "arguments": json.dumps({"cmd": "sed -i.bak s/hello/goodbye/ hello.txt"})}
-        elif n % 3 == 2:
-            item = {"type": "custom_tool_call", "call_id": "hello-patch", "name": "apply_patch",
-                    "input": "*** Begin Patch\n*** Add File: greeting.txt\n+hello world\n*** End Patch"}
-        else:
-            item = {"type": "message", "role": "assistant", "id": "done",
-                    "content": [{"type": "output_text", "text": "Done"}]}
+        item = self.next_item(request)
         events = [
             {"type": "response.created", "response": {"id": str(n)}},
             {"type": "response.output_item.done", "item": item},
@@ -34,6 +27,42 @@ class Model(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+    def next_item(self, request):
+        def call(name, call_id, arguments, namespace=None):
+            item = {"type": "function_call", "call_id": call_id, "name": name,
+                    "arguments": json.dumps(arguments)}
+            if namespace:
+                item["namespace"] = namespace
+            return item
+
+        messages = request["input"]
+        outputs = {item.get("call_id") for item in messages
+                   if item["type"] in ("function_call_output", "custom_tool_call_output")}
+        user_messages = [message for message in messages if message.get("role") == "user"]
+        latest_prompt = json.dumps(user_messages[-1]) if user_messages else ""
+        if request.get("client_metadata", {}).get("x-openai-subagent") == "collab_spawn":
+            if "child-read" not in outputs:
+                return call("exec_command", "child-read", {"cmd": "cat hello.txt"})
+        elif "Check again" in latest_prompt:
+            if "second-shell" not in outputs:
+                return call("exec_command", "second-shell", {"cmd": "touch second-turn.txt"})
+        else:
+            if "root-read" not in outputs:
+                return call("exec_command", "root-read", {"cmd": "cat hello.txt"})
+            if "root-patch" not in outputs:
+                return {"type": "custom_tool_call", "call_id": "root-patch", "name": "apply_patch",
+                        "input": "*** Begin Patch\n*** Add File: greeting.txt\n+hello world\n*** End Patch"}
+            if "Ordinary trusted prompt" in latest_prompt:
+                if "root-spawn" not in outputs:
+                    return call("spawn_agent", "root-spawn", {
+                        "message": "fixture-child-read", "task_name": "fixture_child", "fork_turns": "none",
+                    }, "collaboration")
+                if "root-wait" not in outputs:
+                    return call("wait_agent", "root-wait", {"timeout_ms": 10000}, "collaboration")
+        return {"type": "message", "role": "assistant", "id": "done",
+                "content": [{"type": "output_text", "text": "Done"}]}
 
 
 def review(project, env, trust):
@@ -59,7 +88,7 @@ def review(project, env, trust):
         rpc("initialize", clientInfo={"name": "junkd-orch-test", "version": "1"},
             capabilities={"experimentalApi": True})
         selected = hooks()
-        assert {h["eventName"] for h in selected} == {"preToolUse", "userPromptSubmit"}
+        assert [h["eventName"] for h in selected] == ["preToolUse"]
         assert all(h["trustStatus"] == "untrusted" for h in selected)
         if trust:
             # This is the test client's explicit native review action in the throwaway home only.
@@ -78,10 +107,11 @@ def check(base, model):
         directory.mkdir()
     env = {"HOME": str(home), "CODEX_HOME": str(codex), "PATH": os.environ["PATH"]}
     config = codex / "config.toml"
-    # The fixed offline fixture performs a single hello-world edit. CI may have no functional OS sandbox.
+    # The fixed offline fixture uses a throwaway project. CI may have no functional OS sandbox.
     config.write_text(
         'approval_policy="never"\nsandbox_mode="danger-full-access"\n'
-        'model_provider="fixture"\nmodel="gpt-5.5"\n'
+        'model_provider="fixture"\nmodel="gpt-6.2-astra"\n'
+        '[features]\nmulti_agent_v2=true\n'
         '[model_providers.fixture]\nname="offline"\n'
         f'base_url="http://127.0.0.1:{model.server_port}/v1"\n'
         'wire_api="responses"\nrequest_max_retries=0\nstream_max_retries=0\n'
@@ -90,31 +120,53 @@ def check(base, model):
     for args in (["marketplace", "add", str(repo)], ["add", "junkd@junk-drawer"]):
         subprocess.run(["codex", "plugin", *args], cwd=project, env=env, check=True,
                        stdout=subprocess.PIPE, timeout=30)
-    [bundle] = (codex / "plugins/cache/junk-drawer/junkd").iterdir()
-    cfg = bundle / "skills/junkd/bin/junkd-cfg"
-    subprocess.run([cfg, "--codex", "set", "orch_guard=always"], env=env, check=True)
-    for trusted in (False, True):
-        review(project, env, trusted)
-        path = project / "hello.txt"
-        path.write_text("hello world\n")
-        greeting = project / "greeting.txt"
-        greeting.unlink(missing_ok=True)
-        before = config.read_bytes()
-        subprocess.run(["codex", "exec", "--skip-git-repo-check", "--json", "$junkd:orch say hello"],
-                       cwd=project, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True, timeout=30)
-        [patch_output] = [item for item in model.requests[-1]["input"]
-                          if item.get("type") == "custom_tool_call_output" and item.get("call_id") == "hello-patch"]
-        [output] = [item for item in model.requests[-1]["input"]
-                    if item.get("type") == "function_call_output" and item.get("call_id") == "hello-edit"]
-        if trusted:
-            assert "Command blocked by PreToolUse hook: orch: delegate implementation" in output["output"]
-            assert path.read_text() == "hello world\n"
-            assert "Command blocked by PreToolUse hook: orch: delegate implementation" in patch_output["output"]
-            assert not greeting.exists()
-        else:
-            assert path.read_text() == "goodbye world\n"
-            assert greeting.read_text() == "hello world\n"
-        assert config.read_bytes() == before
+    path = project / "hello.txt"
+    path.write_text("hello world\n")
+    greeting = project / "greeting.txt"
+    deny_reason = "Command blocked by PreToolUse hook: orch: delegate implementation"
+
+    def run(*args):
+        process = subprocess.run(
+            ["codex", "exec", *args], cwd=project, env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=30
+        )
+        assert process.returncode == 0, (process.stdout, process.stderr)
+        return [json.loads(line) for line in process.stdout.splitlines()]
+
+    def output(call_id):
+        # Codex repeats history on each request. The latest one carrying this output is sufficient.
+        for request in reversed(model.requests):
+            for item in request["input"]:
+                if item.get("call_id") == call_id and item["type"] in (
+                    "function_call_output", "custom_tool_call_output"
+                ):
+                    return item["output"]
+        raise AssertionError(f"Missing native result for {call_id}")
+
+    review(project, env, trust=False)
+    before = config.read_bytes()
+    run("--skip-git-repo-check", "--json", "Ordinary untrusted prompt")
+    assert "hello world" in output("root-read")
+    assert greeting.read_text() == "hello world\n"
+    assert config.read_bytes() == before
+
+    review(project, env, trust=True)
+    before = config.read_bytes()
+    greeting.unlink()
+    model.requests.clear()
+    [thread] = [item["thread_id"] for item in run("--skip-git-repo-check", "--json", "Ordinary trusted prompt")
+                if item["type"] == "thread.started"]
+    assert deny_reason in output("root-read")
+    assert deny_reason in output("root-patch")
+    assert not greeting.exists()
+    assert json.loads(output("root-spawn"))["task_name"] == "/root/fixture_child"
+    assert "hello world" in output("child-read")
+    assert json.loads(output("root-wait"))["timed_out"] is False
+
+    run("resume", "--skip-git-repo-check", "--json", thread, "Check again")
+    assert deny_reason in output("second-shell")
+    assert not (project / "second-turn.txt").exists()
+    assert config.read_bytes() == before
 
 
 if __name__ == "__main__":
@@ -127,4 +179,4 @@ if __name__ == "__main__":
         finally:
             server.shutdown()
             thread.join(timeout=10)
-    print("Native Codex 0.174.0 allowed the edit before trust and denied it after trust")
+    print("Native Codex guard passed trust, root denial across turns, and child delegation checks")

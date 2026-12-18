@@ -647,11 +647,11 @@ rg -qF "Show the exact proposed list and obtain the user's approval before writi
 
 # Public host documentation contract: compare the actual declared events and catalog,
 # and pin the complete capability rows (including their limits and evidence links).
-parity=$(sed -n '/^### Codex CLI 0.174.0 parity$/,/^### Hosts and data roots$/p' "$root/plugins/junkd/README.md")
+parity=$(sed -n '/^### Codex CLI parity$/,/^### Hosts and data roots$/p' "$root/plugins/junkd/README.md")
 manifest="$root/plugins/junkd/.codex-plugin/plugin.json"
 hooks=$(jq -r .hooks "$manifest")
 [ "$(jq -cr '.hooks | keys' "$root/plugins/junkd/$hooks")" = '["PreCompact","PreToolUse","UserPromptSubmit"]' ] || fail "Codex events no longer match parity documentation"
-[ "$(jq -r '.hooks.PreToolUse[].matcher' "$root/plugins/junkd/$hooks")" = '^(apply_patch|Bash)$' ] || fail "Codex tool matcher no longer matches parity documentation"
+jq -e '.hooks.PreToolUse | length == 1 and (.[0] | has("matcher") | not)' "$root/plugins/junkd/$hooks" >/dev/null || fail "Codex tool matcher no longer matches parity documentation"
 while IFS= read -r row; do
     rg -qxF "$row" <<<"$parity" || fail "missing or inaccurate Codex parity row: $row"
 done <<'ROWS'
@@ -661,13 +661,13 @@ done <<'ROWS'
 | Codex factory | Starts fresh Astra orchestration, checks the active thread context and rotates through a durable checkpoint; verifies the canonical task store before declaring DRAINED | `tests/codex-factory.py` |
 | Settings and EGM | Separate Codex settings and model ladder; automatic drafting defaults off | `tests/hosts.sh`, `tests/task-draft.sh` |
 | Doctor | Read-only working-directory inventory of listed hooks and trust; unavailable inventory reported as unknown | `tests/doctor.sh`, `tests/ahandoff-codex-native.py` |
-| Delegation guard | Trusted `UserPromptSubmit` activates an opted-in root orch turn; `PreToolUse` matches `apply_patch` and `Bash`; common direct commands only | `tests/orch.sh`, `tests/orch-codex-native.py` |
+| Delegation guard | Trusted `PreToolUse` guards Astra roots by default on ordinary prompts and across turns | `tests/orch-codex-guard.sh`, `tests/orch-codex-native.py` |
 | Dashboard and watchdog | Read-only scoped spawn edges (open/closed) and Git metadata for recorded launch cwd; refresh explicitly; no agent control | `tests/dashboard.sh`, `tests/orch-status.sh` |
 | Native footer | CLI `tui.status_line` items, optional remaining quota percentages; absent quota snapshot hides the item | `tests/hosts.sh` |
 | Cross-host fixture isolation | Smoke runs the orch suite with `CODEX_THREAD_ID` present; fake Antigravity explicitly clears the ambient Codex identity | `tests/smoke.sh`, `tests/orch.sh` |
 | CLI-only limits | No Claude hooks module, TSX panes, tools pane, Duet control panel, automatic 5h quota recovery, or Desktop parity claim | `tests/hosts.sh` (documentation contract) |
 ROWS
-for evidence in hosts.sh smoke.sh ctx.sh ahandoff-codex.sh codex-factory.py task-draft.sh doctor.sh ahandoff-codex-native.py orch.sh orch-codex-native.py dashboard.sh orch-status.sh; do
+for evidence in hosts.sh smoke.sh ctx.sh ahandoff-codex.sh codex-factory.py task-draft.sh doctor.sh ahandoff-codex-native.py orch-codex-guard.sh orch-codex-native.py dashboard.sh orch-status.sh; do
     [ -f "$root/tests/$evidence" ] || fail "parity evidence missing: $evidence"
 done
 rg -qF 'Codex CLI must trust these plugin hooks before dispatch; interactive sessions can review trust, while `codex exec` does not prompt for trust.' <<<"$parity" || fail "Codex hook trust contract missing"

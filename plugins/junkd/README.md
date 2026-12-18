@@ -91,11 +91,11 @@ checkout's plugin-root `bin`, `agents` and `scripts` links resolving, and this s
 FAIL, when no subagent stopped yet). It reads `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`, writes nothing and exits 1 on
 any FAIL. Run it through the Bash tool of a session, so it sees `CLAUDE_CODE_SESSION_ID`.
 
-### Codex CLI 0.174.0 parity
+### Codex CLI parity
 
 The following matrix records the CLI behavior exercised by the repository suites. Native hook dispatch tests run when the installed CLI reports `codex-cli 0.174.0`; other checks use fixtures. Desktop hook dispatch, settings and factory integration have not been verified. Codex Desktop does not render the native CLI footer.
 
-| Capability | Codex CLI 0.174.0 | Verification |
+| Capability | Codex CLI behavior | Verification |
 |---|---|---|
 | Manual handoff | `$junkd:handoff` saves durable Markdown; `$junkd:handon <id>` loads it in a user-opened fresh thread | `tests/hosts.sh`, `tests/smoke.sh` |
 | Context and terse hooks | Trusted `UserPromptSubmit`; context lookup uses the active thread, and lets the prompt through if usage is unavailable | `tests/ctx.sh`, `tests/smoke.sh` |
@@ -103,7 +103,7 @@ The following matrix records the CLI behavior exercised by the repository suites
 | Codex factory | Starts fresh Astra orchestration, checks the active thread context and rotates through a durable checkpoint; verifies the canonical task store before declaring DRAINED | `tests/codex-factory.py` |
 | Settings and EGM | Separate Codex settings and model ladder; automatic drafting defaults off | `tests/hosts.sh`, `tests/task-draft.sh` |
 | Doctor | Read-only working-directory inventory of listed hooks and trust; unavailable inventory reported as unknown | `tests/doctor.sh`, `tests/ahandoff-codex-native.py` |
-| Delegation guard | Trusted `UserPromptSubmit` activates an opted-in root orch turn; `PreToolUse` matches `apply_patch` and `Bash`; common direct commands only | `tests/orch.sh`, `tests/orch-codex-native.py` |
+| Delegation guard | Trusted `PreToolUse` guards Astra roots by default on ordinary prompts and across turns | `tests/orch-codex-guard.sh`, `tests/orch-codex-native.py` |
 | Dashboard and watchdog | Read-only scoped spawn edges (open/closed) and Git metadata for recorded launch cwd; refresh explicitly; no agent control | `tests/dashboard.sh`, `tests/orch-status.sh` |
 | Native footer | CLI `tui.status_line` items, optional remaining quota percentages; absent quota snapshot hides the item | `tests/hosts.sh` |
 | Cross-host fixture isolation | Smoke runs the orch suite with `CODEX_THREAD_ID` present; fake Antigravity explicitly clears the ambient Codex identity | `tests/smoke.sh`, `tests/orch.sh` |
@@ -115,7 +115,19 @@ Shared orch task files, worktrees, role prompts and helpers work across hosts. C
 
 With `handoff_enabled=true` (the default), for interactive checkpoint requests use `$junkd:ahandoff arm`, `disarm` or `interactive status` in the project. Save a requested checkpoint with `$junkd:handoff checkpoint` and use its `ah-` id with `$junkd:handon <id>` once in a fresh thread in that project. Continue a selected task with `$junkd:orch <id>`. The default checkpoint threshold is 300k tokens, designed for a 1M context window. It remains the configured token count on smaller windows, without automatic clamping; normal Codex compaction can occur earlier and trigger the checkpoint reminder. Start the backlog factory explicitly with `$junkd:ahandoff start [--base <branch>]` or the installed ahandoff helper `bin/ahandoff-ctl --repo <project> start [--base <branch>]` in Codex. Bare `$junkd:ahandoff` or the helper without arguments shows status. Use `status`, `pause`, `resume`, or `answer "<text>"` after a completed worker reports BACKLOG: WAITING. The explicit `codex <action>` helper prefix is available from external shells. The factory runs `$junkd:orch all` with `gpt-6.3-astra` by default and rotates automatically at the configured threshold after preserving a durable checkpoint. Set `$junkd:junkd set factory_model=<model-id>` to select the model for backlog workers and checkpoint summaries on the next start or resume. DRAINED requires a successful worker report and verified canonical task state. To operate on one explicit task append `--task <id>`; a fresh replacement uses `resume --task <id> --fresh <checkpoint-id>`. Approval failures require interactive handling before retry; the adapter honors Codex approval and sandbox configuration. No automatic quota sleep or reset is implemented for Codex.
 
-The delegation guard defaults off. `$junkd:junkd set orch_guard=always` enables the guard on explicit `$orch` or `$junkd:orch` turns, until an ordinary user prompt or `orch_guard=off`.
+After installing or updating, review and trust the `PreToolUse` hook in an interactive Codex session.
+It checks each tool event using the active model and agent identity. The default `orch_guard=fable` setting
+selects Astra on Codex, regardless of version or reasoning effort. All child sessions and non-Astra roots pass
+under the default. Set `orch_guard=always` to guard every root, or set `orch_guard=off` or `orch_enabled=false`
+to disable the guard. Run `junkd-cfg --codex set orch_guard=off` from your shell if the active root is guarded.
+
+A guarded root can plan, interact with the user and manage native agents. Delegate tool work, including
+`.orch/` bookkeeping, to children. `orch_delegate_tools` allows exact MCP tool names and defaults to
+`mcp__mutualist__Agent,mcp__mutualist__Doctor`. Those names also enable standalone
+`mutualist run --input brief.json` and `mutualist doctor` shell calls, respectively. Have a child prepare the
+input file if needed. The shell exceptions accept literal commands and arguments, without chaining, redirection or
+expansion. Removing a name disables its MCP and CLI entry points. Set `orch_delegate_tools=` to clear the list.
+The guard acts on tool events dispatched by Codex and uses the shell command text Codex provides.
 
 ### Hosts and data roots
 
@@ -443,7 +455,7 @@ controlled via `bin/ahandoff-ctl` or the `/junkd:ahandoff` interactive arrow-key
   live `Factory 24/7 Live Telemetry`, one-click Pause/Resume/Stop, pending question replies, and SSH tunnel fallback.
 
 Pair unattended 24/7 Factory runs with interactive upfront `/junkd:task-draft` — see
-[Workflow: draft upfront, then run the 24/7 Factory](#workflow-draft-upfront-then-run-the-247-factory). On Codex CLI, use the interactive checkpoint and factory controls in [Codex CLI parity](#codex-cli-01740-parity). Kimi Code and OpenCode support manual `handoff`/`handon`.
+[Workflow: draft upfront, then run the 24/7 Factory](#workflow-draft-upfront-then-run-the-247-factory). On Codex CLI, use the interactive checkpoint and factory controls in [Codex CLI parity](#codex-cli-parity). Kimi Code and OpenCode support manual `handoff`/`handon`.
 
 Loop: every `checkEvery` tool calls the hook reads context usage. Past `threshold` it denies every tool
 except the handoff itself and tells the model to call the `junkd:handoff` skill and write one. When that
@@ -873,7 +885,7 @@ while `junkd/orch-off` is there), nor while `settings.json` is missing or does n
 
 ### The Claude Code hooks-module main-loop guard
 
-For the separate opt-in Codex delegation guard, see [Codex CLI parity](#codex-cli-01740-parity).
+For the Codex delegation guard, see [Codex CLI parity](#codex-cli-parity).
 
 `hooks/orch.tsx` is orch's part of junkd's hooks module (`hooks/index.tsx`). On a Fable main loop the rule
 sheet says "plan and delegate"; the guard enforces it. It checks the main loop's own tool calls only: a
@@ -1002,7 +1014,7 @@ as `Junkd`) beside the API reference, typed. The orch part:
 The former `$.orch.show` and `hide` are gone from the noun: the /junkd set opens and closes the orch pane
 inside the module, marked as its own, and leaves it up when the person reopened it since.
 
-The module is Claude-only. Codex runs shared skills and bin scripts with the native events listed in the [CLI matrix](#codex-cli-01740-parity); it has no junkd SessionStart hook. Kimi runs shared skills and bin scripts.
+The module is Claude-only. Codex runs shared skills and bin scripts with the native events listed in the [CLI matrix](#codex-cli-parity); it has no junkd SessionStart hook. Kimi runs shared skills and bin scripts.
 
 ### Under the hood
 

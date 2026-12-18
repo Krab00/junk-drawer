@@ -95,8 +95,8 @@ source it fails with "not configured as a Git marketplace".
 
 Invoke Codex workflows by their qualified skill names, for example `$junkd:orch-init`, `$junkd:orch`, `$junkd:tldr`,
 or `$junkd:handoff` (bare names also work when resolved uniquely). Save an interactive checkpoint with `$junkd:handoff checkpoint`, open a fresh thread, and invoke
-`$junkd:handon <id>` to load it. Resume a selected orch task with `$junkd:orch <id>` when ready. For detached backlog orchestration, use `$junkd:ahandoff start [--base <branch>]`; bare `$junkd:ahandoff` shows status. The tested host is Codex CLI 0.174.0. See the
-[junkd host parity matrix](plugins/junkd/README.md#codex-cli-01740-parity) for tests and limits. Desktop integration
+`$junkd:handon <id>` to load it. Resume a selected orch task with `$junkd:orch <id>` when ready. For detached backlog orchestration, use `$junkd:ahandoff start [--base <branch>]`; bare `$junkd:ahandoff` shows status. The host parity baseline is Codex CLI 0.174.0. See the
+[junkd host parity matrix](plugins/junkd/README.md#codex-cli-parity) for tests and limits. Desktop integration
 is unverified, and Desktop does not render the native CLI footer.
 
 Codex notes:
@@ -104,10 +104,10 @@ Codex notes:
 - Codex's installer drops every symlink: junkd's plugin-root `bin/`, `agents/` and `scripts/`, and orch-init's
   sibling links. The skills' own `bin/` are real files and work; orch-init falls back to the `orch` skill's copies.
 - junkd's hooks are in `.codex-plugin/hooks.json` (the manifest names it): `UserPromptSubmit`, `PreCompact` and
-  `PreToolUse` (matched `apply_patch` and `Bash`).
-  Codex refuses the Claude Code-only `modules` key of `hooks/hooks.json`. Codex runs a plugin hook only
-  once you trust it: a new session asks you to review the plugin's hooks ("Trust all and continue"). `codex exec` never asks, so an
-  untrusted hook stays silent there.
+  `PreToolUse` (all tool events exposed to the hook).
+  Codex refuses the Claude Code-only `modules` key of `hooks/hooks.json`. Review and trust the plugin hooks in
+  an interactive session ("Trust all and continue"), including the updated `PreToolUse` entry after upgrading.
+  `codex exec` does not prompt for trust and only runs previously trusted hooks.
 - Skills in `~/.agents/skills` shadow the plugin's skills of the same name here too: a stale `npx skills add -g`
   copy wins over the installed plugin.
 - junkd keeps its Codex data (handoffs, the terse flag, ctx-limit's `junkd/ctx-limit-*`) in
@@ -174,10 +174,12 @@ Unavailable inventory is reported as unknown. `$junkd set egm_enabled=true` enab
 criteria freeze (default off). Codex requires `EGM_ROOT` pointing to the folder holding `skills/egm-draft/SKILL.md`.
 The settings file is `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`, managed by
 `junkd-cfg --codex`. Explicit `$task-draft` works in either state.
-With trusted Codex hooks, `$junkd set orch_guard=always` opts in to the root delegation guard for turns initiated with
-`$orch` or `$junkd:orch`. It blocks root source patches and recognized direct implementation/test commands while
-allowing children and orchestration bookkeeping. A new ordinary user turn deactivates it; `$junkd set orch_guard=off`
-disables it. Shell recognition is limited to common direct commands. Interactive checkpoint requests require explicit
+Trusted Codex hooks guard Astra root sessions by default, including ordinary prompts and later turns.
+The guard permits planning, user interaction and native agent management. Delegate direct reads, shell work,
+patches, tests and other MCP calls to a child agent. To guard all root models, run
+`junkd-cfg --codex set orch_guard=always` from your shell. Set `orch_guard=off` or `orch_enabled=false` to
+disable the guard. See the [Codex delegation settings](plugins/junkd/README.md#codex-cli-parity) for
+Mutualist exceptions. Interactive checkpoint requests require explicit
 arming with `$junkd:ahandoff arm`; inspect it with `$junkd:ahandoff interactive status`. Control the detected Codex factory with `start`, `status`, `pause`, `resume` or `answer "<text>"` after a recorded worker question. Automatic
 quota recovery is unavailable on Codex. The dashboard and watchdog report scoped spawn edges and Git metadata from recorded launch directories,
 with explicit refresh.

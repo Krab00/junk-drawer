@@ -363,7 +363,7 @@ st, state_raw, _ = req("/api/state")
 assert st == 200, state_raw
 state = json.loads(state_raw)
 assert state["ok"] is True
-assert state["version"] == "0.16.5", f"expected version 0.16.5, got {state['version']}"
+assert state["version"] == "0.16.6", f"expected version 0.16.6, got {state['version']}"
 csrf = state["csrf_token"]
 assert len(csrf) == 32
 assert state["settings"]["core_output_style"] == "off"

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+tmp=$(cd "$(mktemp -d)" && pwd -P)
+trap 'rm -rf "$tmp"' EXIT
+export CODEX_HOME="$tmp/codex" PLUGIN_ROOT="$root/plugins/junkd"
+cfg="$PLUGIN_ROOT/skills/junkd/bin/junkd-cfg"
+hook=$(jq -er '.hooks.PreToolUse[] | select(.matcher == null) | .hooks[] |
+    select(.command | contains("orch-codex-hook")) | .command' "$PLUGIN_ROOT/.codex-plugin/hooks.json")
+cd "$tmp"
+
+decide() {
+    local expected=$1 tool=$2 extra=${3:-'{}'} output
+    output=$(jq -cn --arg tool "$tool" --arg cwd "$PWD" --argjson extra "$extra" \
+        '{hook_event_name:"PreToolUse",session_id:"root",turn_id:"one",cwd:$cwd,
+          model:"gpt-6.3-astra",tool_name:$tool,tool_input:{}}+$extra' | bash -c "$hook")
+    if [ "$expected" = "deny" ]; then
+        jq -e '.hookSpecificOutput | .hookEventName == "PreToolUse" and .permissionDecision == "deny"
+          and (.permissionDecisionReason | contains("delegate implementation"))' <<<"$output" >/dev/null && return
+    elif [ -z "$output" ]; then
+        return
+    fi
+    printf 'Codex guard expected %s for %s %s, got %s\n' "$expected" "$tool" "$extra" "$output" >&2
+    exit 1
+}
+
+shell() {
+    decide "$1" Bash "$(jq -cn --arg command "$2" '{tool_input:{command:$command}}')"
+}
+
+# Default Astra root policy is independent of task paths, prompt triggers and turn markers.
+for tool in read_file Bash apply_patch mcp__example__read; do decide deny "$tool"; done
+decide deny apply_patch '{"turn_id":"two","model":"gpt-7.2-astra-xhigh","tool_input":{"command":"*** Begin Patch\n*** Add File: .orch/tasks/ADHOC-1.md\n+hello\n*** End Patch"}}'
+for tool in update_plan request_user_input spawn_agent send_message followup_task multi_agent_v1wait_agent list_agents; do
+    decide allow "$tool"
+done
+
+decide deny apply_patch &
+root_check=$!
+decide allow apply_patch '{"session_id":"child","agent_id":"one","agent_type":"worker"}' &
+child_check=$!
+wait "$root_check"
+wait "$child_check"
+decide allow apply_patch '{"model":"gpt-6.3-sol"}'
+"$cfg" --codex set orch_guard=always >/dev/null
+decide deny apply_patch '{"model":"gpt-6.3-sol"}'
+decide allow apply_patch '{"session_id":"child","agent_type":"worker"}'
+"$cfg" --codex set orch_guard=off >/dev/null
+decide allow apply_patch
+"$cfg" --codex set orch_guard=fable orch_enabled=false >/dev/null
+decide allow apply_patch
+"$cfg" --codex set orch_enabled=true >/dev/null
+
+decide allow mcp__mutualist__Agent
+decide allow mcp__mutualist__Doctor
+decide deny mcp__mutualist__AgentExtra
+shell allow "mutualist run --input 'delegation brief.json'"
+shell allow "mutualist doctor --probe-model"
+shell deny 'cat hello.txt'
+shell deny 'mutualist run --input brief.json && touch ran'
+shell deny 'mutualist doctor --endpoint "$(touch ran)"'
+shell deny 'mutualist doctor --endpoint `touch ran`'
+shell deny $'mutualist doctor\ntouch ran'
+shell deny 'mutualist doctor > ran'
+shell deny 'mutualist run --input "unclosed.json'
+shell deny './mutualist doctor'
+shell deny 'mutualist source list'
+
+"$cfg" --codex set orch_delegate_tools=mcp__mutualist__Doctor,Bash,mcp__example__delegate >/dev/null
+decide deny mcp__mutualist__Agent
+decide allow mcp__mutualist__Doctor
+decide allow mcp__example__delegate
+shell deny 'mutualist run --input brief.json'
+shell allow 'mutualist doctor'
+shell deny 'cat hello.txt'
+
+"$cfg" --codex set orch_delegate_tools=mcp__mutualist__Agent >/dev/null
+decide allow mcp__mutualist__Agent
+decide deny mcp__mutualist__Doctor
+shell allow 'mutualist run --input brief.json'
+shell deny 'mutualist doctor'
+
+"$cfg" --codex set orch_delegate_tools= >/dev/null
+decide deny mcp__mutualist__Agent
+decide deny mcp__mutualist__Doctor
+shell deny 'mutualist run --input brief.json'
+shell deny 'mutualist doctor'
+
+[ ! -e "$CODEX_HOME/config.toml" ] || { echo "Codex guard changed hook trust" >&2; exit 1; }
+echo "Codex guard payload checks passed"
