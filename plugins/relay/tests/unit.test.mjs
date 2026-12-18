@@ -138,6 +138,22 @@ describe('config.mjs', () => {
     assert.throws(() => resolveConfig({ wire_mode: 'grpc' }, env), /Invalid wire_mode/);
     assert.throws(() => resolveConfig({ base_url: 'ftp://bad.invalid' }, env), /Unsupported base_url/);
   });
+
+  it('resolves mcp_idle_ttl_ms and mcp_direct_tool_limit from options, env, and defaults', () => {
+    const tmp = makeTmpDir();
+    const env = { HOME: tmp, XDG_CONFIG_HOME: path.join(tmp, 'cfg') };
+    const defCfg = resolveConfig({}, env);
+    assert.equal(defCfg.mcp_idle_ttl_ms, 600_000);
+    assert.equal(defCfg.mcp_direct_tool_limit, 16);
+
+    const envCfg = resolveConfig({}, { ...env, RELAY_MCP_IDLE_TTL_S: '12', RELAY_MCP_DIRECT_TOOL_LIMIT: '4' });
+    assert.equal(envCfg.mcp_idle_ttl_ms, 12_000);
+    assert.equal(envCfg.mcp_direct_tool_limit, 4);
+
+    const optCfg = resolveConfig({ mcp_idle_ttl_ms: 250, mcp_direct_tool_limit: 8 }, { ...env, RELAY_MCP_IDLE_TTL_S: '12' });
+    assert.equal(optCfg.mcp_idle_ttl_ms, 250);
+    assert.equal(optCfg.mcp_direct_tool_limit, 8);
+  });
 });
 
 describe('bridge.mjs', () => {

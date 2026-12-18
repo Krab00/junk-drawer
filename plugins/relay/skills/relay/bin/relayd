@@ -87,6 +87,14 @@ function parseArgs(argv) {
       opts.wire_mode = argv[++i];
     } else if (arg.startsWith('--wire-mode=')) {
       opts.wire_mode = arg.slice('--wire-mode='.length);
+    } else if (arg === '--mcp-idle-ttl-s' && argv[i + 1]) {
+      opts.mcp_idle_ttl_s = Number(argv[++i]);
+    } else if (arg.startsWith('--mcp-idle-ttl-s=')) {
+      opts.mcp_idle_ttl_s = Number(arg.slice('--mcp-idle-ttl-s='.length));
+    } else if (arg === '--mcp-idle-ttl-ms' && argv[i + 1]) {
+      opts.mcp_idle_ttl_ms = Number(argv[++i]);
+    } else if (arg.startsWith('--mcp-idle-ttl-ms=')) {
+      opts.mcp_idle_ttl_ms = Number(arg.slice('--mcp-idle-ttl-ms='.length));
     } else if (arg === '--help' || arg === '-h') {
       opts.help = true;
     }
@@ -131,6 +139,7 @@ export async function startRelayDaemon(options = {}, env = process.env) {
       config,
       bridge,
       codexBin: options.codexBin || env.RELAY_CODEX_BIN || 'codex',
+      env,
       logger,
     });
 
@@ -296,6 +305,35 @@ export async function startRelayDaemon(options = {}, env = process.env) {
                 init_error: initError,
                 ...manager.getStats(),
                 config: redactConfig(config),
+              },
+            });
+            return;
+          }
+          case 'mcp_status': {
+            sendLine({ id, result: manager.mcpHub.getStats() });
+            return;
+          }
+          case 'workspace_context': {
+            const ctx = manager.getWorkspaceContext(params.cwd || process.cwd(), params.caller_host || 'auto');
+            const redactedServers = ctx.mcp_servers.map((s) => ({
+              name: s.name,
+              scope_key: s.scope_key,
+              layer: s.layer,
+              host: s.host,
+              source: s.source,
+              transport: s.transport,
+              command: s.command || null,
+              args_count: Array.isArray(s.args) ? s.args.length : 0,
+              url: s.url || null,
+              env_keys: s.env ? Object.keys(s.env) : [],
+              header_keys: s.headers ? Object.keys(s.headers) : [],
+              has_headers_helper: Boolean(s.headers_helper),
+            }));
+            sendLine({
+              id,
+              result: {
+                ...ctx,
+                mcp_servers: redactedServers,
               },
             });
             return;

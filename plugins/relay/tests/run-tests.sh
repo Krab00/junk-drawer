@@ -21,7 +21,7 @@ if [ "$node_maj" -lt 22 ] || { [ "$node_maj" -eq 22 ] && [ "$node_min" -lt 15 ];
     exit 0
 fi
 
-node --test "$here/unit.test.mjs"
+node --test "$here/unit.test.mjs" "$here/discovery.test.mjs" "$here/mcp-hub.test.mjs"
 
 if [ "$unit_only" -eq 0 ]; then
     if command -v codex >/dev/null 2>&1; then

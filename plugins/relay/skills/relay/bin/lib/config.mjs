@@ -16,6 +16,8 @@ export const DEFAULT_WIRE_MODE = 'chat_bridge';
 export const VALID_WIRE_MODES = new Set(['chat_bridge', 'responses']);
 export const DEFAULT_RETRY_MAX_ATTEMPTS = 4;
 export const DEFAULT_RETRY_MAX_WAIT_MS = 60_000;
+export const DEFAULT_MCP_IDLE_TTL_MS = 600_000;
+export const DEFAULT_MCP_DIRECT_TOOL_LIMIT = 16;
 
 /**
  * Return the first non-empty string among candidates, or fallback.
@@ -217,6 +219,41 @@ export function resolveConfig(options = {}, env = process.env) {
     'retry_max_wait_ms',
   );
 
+  let mcp_idle_ttl_ms = DEFAULT_MCP_IDLE_TTL_MS;
+  if (options.mcp_idle_ttl_ms !== undefined && options.mcp_idle_ttl_ms !== null && options.mcp_idle_ttl_ms !== '') {
+    mcp_idle_ttl_ms = parseBoundedInt(options.mcp_idle_ttl_ms, DEFAULT_MCP_IDLE_TTL_MS, 0, 86_400_000, 'mcp_idle_ttl_ms');
+  } else if (options.mcp_idle_ttl_s !== undefined && options.mcp_idle_ttl_s !== null && options.mcp_idle_ttl_s !== '') {
+    const secs = Number(options.mcp_idle_ttl_s);
+    if (!Number.isFinite(secs) || secs < 0) {
+      throw new Error(`Invalid mcp_idle_ttl_s "${options.mcp_idle_ttl_s}": expected non-negative number`);
+    }
+    mcp_idle_ttl_ms = Math.min(86_400_000, Math.round(secs * 1000));
+  } else if (firstNonEmpty(env.RELAY_MCP_IDLE_TTL_MS)) {
+    mcp_idle_ttl_ms = parseBoundedInt(env.RELAY_MCP_IDLE_TTL_MS, DEFAULT_MCP_IDLE_TTL_MS, 0, 86_400_000, 'RELAY_MCP_IDLE_TTL_MS');
+  } else if (firstNonEmpty(env.RELAY_MCP_IDLE_TTL_S)) {
+    const secs = Number(env.RELAY_MCP_IDLE_TTL_S.trim());
+    if (!Number.isFinite(secs) || secs < 0) {
+      throw new Error(`Invalid RELAY_MCP_IDLE_TTL_S "${env.RELAY_MCP_IDLE_TTL_S}": expected non-negative number`);
+    }
+    mcp_idle_ttl_ms = Math.min(86_400_000, Math.round(secs * 1000));
+  } else if (fileCfg.mcp_idle_ttl_ms !== undefined && fileCfg.mcp_idle_ttl_ms !== null) {
+    mcp_idle_ttl_ms = parseBoundedInt(fileCfg.mcp_idle_ttl_ms, DEFAULT_MCP_IDLE_TTL_MS, 0, 86_400_000, 'mcp_idle_ttl_ms');
+  } else if (fileCfg.mcp_idle_ttl_s !== undefined && fileCfg.mcp_idle_ttl_s !== null) {
+    const secs = Number(fileCfg.mcp_idle_ttl_s);
+    if (!Number.isFinite(secs) || secs < 0) {
+      throw new Error(`Invalid mcp_idle_ttl_s "${fileCfg.mcp_idle_ttl_s}": expected non-negative number`);
+    }
+    mcp_idle_ttl_ms = Math.min(86_400_000, Math.round(secs * 1000));
+  }
+
+  const mcp_direct_tool_limit = parseBoundedInt(
+    options.mcp_direct_tool_limit ?? (firstNonEmpty(env.RELAY_MCP_DIRECT_TOOL_LIMIT) || fileCfg.mcp_direct_tool_limit),
+    DEFAULT_MCP_DIRECT_TOOL_LIMIT,
+    0,
+    128,
+    'mcp_direct_tool_limit',
+  );
+
   return {
     base_url,
     api_key,
@@ -225,6 +262,8 @@ export function resolveConfig(options = {}, env = process.env) {
     wire_mode,
     retry_max_attempts,
     retry_max_wait_ms,
+    mcp_idle_ttl_ms,
+    mcp_direct_tool_limit,
     paths,
   };
 }
@@ -241,6 +280,8 @@ export function redactConfig(cfg) {
     wire_mode: cfg.wire_mode,
     retry_max_attempts: cfg.retry_max_attempts,
     retry_max_wait_ms: cfg.retry_max_wait_ms,
+    mcp_idle_ttl_ms: cfg.mcp_idle_ttl_ms ?? DEFAULT_MCP_IDLE_TTL_MS,
+    mcp_direct_tool_limit: cfg.mcp_direct_tool_limit ?? DEFAULT_MCP_DIRECT_TOOL_LIMIT,
     config_file: cfg.paths?.configFile ?? null,
     state_dir: cfg.paths?.stateDir ?? null,
     socket_path: cfg.paths?.socketPath ?? null,

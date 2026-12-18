@@ -303,12 +303,15 @@ Usage:
   relayctl start --prompt <text> [--cwd <dir>] [--model <id>] [--base-url <url>]
                  [--api-key <key>] [--wire-mode <chat_bridge|responses>]
                  [--max-concurrent <1..64>] [--read-only] [--caller <id>]
+                 [--caller-host <auto|claude|codex|agy>]
   relayctl send <job_id> <message>
   relayctl status [job_id]
   relayctl wait [--any <job_ids...>] [--timeout <ms|Ns>]
   relayctl inbox [--peek] [--caller <id>] [--all]
   relayctl cancel <job_id>
   relayctl subscribe [job_id] [--until-terminal]
+  relayctl context [--cwd <dir>] [--caller-host <auto|claude|codex|agy>]
+  relayctl mcp
   relayctl doctor [--probe] [--no-spawn]
   relayctl shutdown
 `);
@@ -330,6 +333,8 @@ async function main() {
     model: flags.model,
     wire_mode: flags['wire-mode'],
     max_concurrent: flags['max-concurrent'] !== undefined ? Number(flags['max-concurrent']) : undefined,
+    mcp_idle_ttl_s: flags['mcp-idle-ttl-s'] !== undefined ? Number(flags['mcp-idle-ttl-s']) : undefined,
+    mcp_idle_ttl_ms: flags['mcp-idle-ttl-ms'] !== undefined ? Number(flags['mcp-idle-ttl-ms']) : undefined,
   };
   const cfg = resolveConfig(cfgOptions, process.env);
 
@@ -421,6 +426,7 @@ async function main() {
       }
       if (flags.sandbox) rpcParams.sandbox = flags.sandbox;
       if (flags.instructions) rpcParams.developer_instructions = flags.instructions;
+      if (flags['caller-host']) rpcParams.caller_host = flags['caller-host'];
       const result = await rpcCall(cfg.paths.socketPath, 'start', rpcParams, 15_000);
       process.stdout.write(`${JSON.stringify(result)}\n`);
       return;
@@ -491,6 +497,26 @@ async function main() {
           process.stdout.write(`${JSON.stringify(ev)}\n`);
         },
       );
+      return;
+    }
+
+    case 'context': {
+      const result = await rpcCall(
+        cfg.paths.socketPath,
+        'workspace_context',
+        {
+          cwd: path.resolve(flags.cwd || process.cwd()),
+          caller_host: flags['caller-host'] || 'auto',
+        },
+        10_000,
+      );
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return;
+    }
+
+    case 'mcp': {
+      const result = await rpcCall(cfg.paths.socketPath, 'mcp_status', {}, 10_000);
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       return;
     }
 

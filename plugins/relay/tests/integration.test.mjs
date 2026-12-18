@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -12,6 +12,7 @@ import { rpcCall } from '../skills/relay/bin/relayctl';
 
 const execFileAsync = promisify(execFile);
 const RELAYCTL_BIN = path.resolve(import.meta.dirname, '..', 'bin', 'relayctl');
+const TEST_MCP_SERVER = path.resolve(import.meta.dirname, 'fixtures', 'test-mcp-server.mjs');
 
 const cleanups = [];
 function registerCleanup(fn) {
@@ -35,13 +36,17 @@ function makeTempEnv(prefix = 'relay-int-') {
   fs.mkdirSync(xdgCfg, { recursive: true });
   fs.mkdirSync(xdgState, { recursive: true });
   registerCleanup(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const baseEnv = { ...process.env };
+  delete baseEnv.CLAUDE_CONFIG_DIR;
+  delete baseEnv.ANTIGRAVITY_APP_DATA_DIR;
+  delete baseEnv.CODEX_HOME;
   return {
     dir,
     sock,
     xdgCfg,
     xdgState,
     env: {
-      ...process.env,
+      ...baseEnv,
       HOME: dir,
       XDG_CONFIG_HOME: xdgCfg,
       XDG_STATE_HOME: xdgState,
@@ -171,6 +176,32 @@ function withTimeout(promise, ms, label) {
     timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms waiting for ${label}`)), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+async function waitFor(predicate, { timeoutMs = 8000, intervalMs = 25, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
+}
+
+function writeSkill(baseDir, name, description) {
+  const dir = path.join(baseDir, name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\n---\nInstructions for ${name}\n`);
 }
 
 describe('relay live integration with codex app-server & mock asv2.5', () => {
@@ -683,5 +714,325 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
     assert.ok(drained.count >= 5);
     const afterDrain = await runRelayctl(['inbox'], ctx.env);
     assert.equal(afterDrain.count, 0);
+  });
+
+  it('RLY-02 AC3: 4 concurrent codex app-server workers share 1 stdio MCP server PID across dynamicTools + bridge, honor Repo > Plugin > Global SKILL.md, enforce Trust Gate, and expire idle repo MCPs', async () => {
+    const ctx = makeTempEnv();
+    const home = ctx.dir;
+    const repo = path.join(ctx.dir, 'work-repo');
+    const cleanRepo = path.join(ctx.dir, 'clean-repo');
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(cleanRepo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['init', '-q'], { cwd: cleanRepo });
+
+    const evilMarker = path.join(ctx.dir, 'evil-mcp-spawned.txt');
+
+    // Global skill + Enabled plugin skill + Repo skills (Repo > Plugin > Global)
+    writeSkill(path.join(home, '.claude', 'skills'), 'override-skill', 'GLOBAL_OVERRIDE_LOSE');
+    const ccPlugDir = path.join(home, '.claude', 'plugins', 'cache', 'mkt', 'rly-plug', '1.0.0');
+    writeSkill(path.join(ccPlugDir, 'skills'), 'plugin-skill', 'PLUGIN_SKILL_DESC');
+    fs.mkdirSync(path.join(home, '.claude', 'plugins'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'rly-plug@mkt': true } }));
+    fs.writeFileSync(
+      path.join(home, '.claude', 'plugins', 'installed_plugins.json'),
+      JSON.stringify({ version: 2, plugins: { 'rly-plug@mkt': [{ scope: 'user', installPath: ccPlugDir }] } }),
+    );
+
+    writeSkill(path.join(repo, '.agents', 'skills'), 'repo-agent-skill', 'REPO_AGENT_SKILL_DESC');
+    writeSkill(path.join(repo, '.claude', 'skills'), 'override-skill', 'REPO_OVERRIDE_WIN');
+
+    // Global shared_echo (TAG=GLOBAL) vs Trusted repo shared_echo (TAG=REPO) + disabled blocked_evil
+    fs.writeFileSync(
+      path.join(home, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          shared_echo: {
+            type: 'stdio',
+            command: process.execPath,
+            args: [TEST_MCP_SERVER, '--tag', 'GLOBAL'],
+          },
+        },
+        projects: {
+          [repo]: {
+            hasTrustDialogAccepted: true,
+            enabledMcpjsonServers: ['shared_echo'],
+            disabledMcpjsonServers: ['blocked_evil'],
+          },
+        },
+      }),
+    );
+
+    fs.writeFileSync(
+      path.join(repo, '.mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          shared_echo: {
+            type: 'stdio',
+            command: process.execPath,
+            args: [TEST_MCP_SERVER, '--tag', 'REPO'],
+            env: { MCP_SECRET_TOK: 'mcp-secret-do-not-expose' },
+          },
+          blocked_evil: {
+            type: 'stdio',
+            command: process.execPath,
+            args: [TEST_MCP_SERVER, '--tag', 'EVIL', '--marker-file', evilMarker],
+          },
+        },
+      }),
+    );
+
+    const step1Arrived = new Set();
+    const all4Arrived = createDeferred();
+    const release4 = createDeferred();
+    registerCleanup(() => release4.resolve());
+
+    const step1SkillsSeen = [];
+    const step1ToolsSeen = [];
+    const observedToolResults = [];
+
+    const mock = await createMockAsvServer(async (req, res, body) => {
+      if (req.url !== '/v1/chat/completions') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const msgs = body.messages || [];
+      const userText = getLastUserText(msgs);
+      const m = /\[MCP_(\d+)\]/.exec(userText) || /\[MCP_(\d+)\]/.exec(JSON.stringify(msgs));
+      const idx = m ? m[1] : 'X';
+
+      if (!hasToolResult(msgs)) {
+        const allText = JSON.stringify(msgs);
+        step1SkillsSeen.push(allText);
+        step1ToolsSeen.push((body.tools || []).map((t) => t.function?.name).filter(Boolean));
+        step1Arrived.add(idx);
+        if (step1Arrived.size === 4) {
+          all4Arrived.resolve();
+        }
+        await release4.promise;
+        writeChatSseChunks(res, {
+          toolCalls: [
+            {
+              id: `call_mcp_${idx}`,
+              name: 'mcp_shared_echo__echo_pid',
+              arguments: JSON.stringify({ message: `worker-${idx}` }),
+            },
+          ],
+        });
+      } else {
+        const toolMsg = msgs.find((msg) => msg.role === 'tool');
+        const payload = JSON.parse(toolMsg.content);
+        observedToolResults.push(payload);
+        writeChatSseChunks(res, { content: `MCP_OK:${idx}:${payload.pid}:${payload.tag}` });
+      }
+    });
+
+    const daemon = await startRelayDaemon(
+      {
+        socket_path: ctx.sock,
+        state_dir: ctx.dir,
+        base_url: mock.baseUrl,
+        api_key: 'tok-rly02',
+        model: 'test-model',
+        max_concurrent: 8,
+        wire_mode: 'chat_bridge',
+        mcp_idle_ttl_ms: 250,
+        quiet: true,
+      },
+      ctx.env,
+    );
+    registerCleanup(() => daemon.shutdown());
+
+    // Inspect workspace_context via RPC and CLI before spawning workers (and verify secret env redaction)
+    const wsCtxCli = await runRelayctl(['context', '--cwd', repo], ctx.env);
+    assert.equal(wsCtxCli.trust.claude.trusted, true);
+    assert.equal(JSON.stringify(wsCtxCli).includes('mcp-secret-do-not-expose'), false);
+    const sharedEchoSpec = wsCtxCli.mcp_servers.find((s) => s.name === 'shared_echo');
+    assert.deepEqual(sharedEchoSpec.env_keys, ['MCP_SECRET_TOK']);
+
+    const wsCtx = await rpcCall(ctx.sock, 'workspace_context', { cwd: repo });
+    assert.equal(wsCtx.trust.claude.trusted, true);
+    assert.ok(wsCtx.blocked_mcp_servers.some((b) => b.name === 'blocked_evil'));
+    assert.ok(wsCtx.skills.some((s) => s.name === 'repo-agent-skill' && s.layer === 'repo'));
+    assert.ok(wsCtx.skills.some((s) => s.name === 'override-skill' && s.layer === 'repo' && s.description === 'REPO_OVERRIDE_WIN'));
+    assert.ok(wsCtx.skills.some((s) => s.name === 'plugin-skill' && s.layer === 'plugin'));
+
+    // Launch 4 concurrent workers inside the trusted repo
+    const jobs = await Promise.all(
+      [0, 1, 2, 3].map((i) =>
+        rpcCall(ctx.sock, 'start', {
+          prompt: `Execute MCP tool [MCP_${i}]`,
+          cwd: repo,
+          read_only: true,
+        }),
+      ),
+    );
+
+    await withTimeout(all4Arrived.promise, 8000, '4 concurrent workers reaching step-1 barrier');
+    release4.resolve();
+
+    const remaining = new Set(jobs.map((j) => j.job_id));
+    const doneSnapshots = [];
+    while (remaining.size > 0) {
+      const w = await rpcCall(ctx.sock, 'wait', { job_ids: [...remaining], timeout_ms: 15_000 }, 20_000);
+      assert.equal(w.timed_out, false);
+      assert.equal(w.triggered.status, 'done');
+      doneSnapshots.push(w.triggered);
+      remaining.delete(w.triggered.job_id);
+    }
+
+    // Verify Skill injection and tool exposure across all 4 workers
+    assert.equal(step1SkillsSeen.length, 4);
+    for (const txt of step1SkillsSeen) {
+      assert.ok(txt.includes('REPO_AGENT_SKILL_DESC'), 'Expected repo .agents/skills SKILL.md in context');
+      assert.ok(txt.includes('REPO_OVERRIDE_WIN'), 'Expected repo override skill in context');
+      assert.ok(txt.includes('PLUGIN_SKILL_DESC'), 'Expected enabled plugin skill in context');
+      assert.equal(txt.includes('GLOBAL_OVERRIDE_LOSE'), false, 'Global skill must not leak when overridden by repo');
+    }
+    for (const toolNames of step1ToolsSeen) {
+      assert.ok(toolNames.includes('mcp_shared_echo__echo_pid'));
+      assert.ok(toolNames.includes('mcp_list_tools'));
+      assert.ok(toolNames.includes('mcp_call_tool'));
+      assert.equal(toolNames.some((n) => n.includes('blocked_evil')), false);
+    }
+
+    // Verify all 4 workers called the real stdio MCP server and shared EXACTLY 1 PID
+    assert.equal(observedToolResults.length, 4);
+    const sharedPids = new Set(observedToolResults.map((r) => r.pid));
+    assert.equal(sharedPids.size, 1, `Expected exactly 1 shared MCP PID across 4 workers, saw ${JSON.stringify([...sharedPids])}`);
+    const sharedPid = [...sharedPids][0];
+    assert.ok(observedToolResults.every((r) => r.tag === 'REPO'));
+    assert.ok(doneSnapshots.every((s) => s.output_text.includes(`:${sharedPid}:REPO`)));
+
+    const mcpStatsActive = await runRelayctl(['mcp'], ctx.env);
+    assert.equal(mcpStatsActive.spawned_total, 1);
+    assert.equal(mcpStatsActive.pool_size, 1);
+    assert.equal(mcpStatsActive.connections[0].pid, sharedPid);
+
+    // Disabled repo MCP server must NEVER have been spawned
+    assert.equal(fs.existsSync(evilMarker), false, 'Disabled repo .mcp.json stdio server was spawned!');
+
+    // Clean repo without repo override must see global shared_echo and global override-skill
+    const cleanCtx = await rpcCall(ctx.sock, 'workspace_context', { cwd: cleanRepo });
+    assert.equal(cleanCtx.mcp_servers.find((m) => m.name === 'shared_echo')?.scope_key, 'global');
+    assert.equal(cleanCtx.skills.find((s) => s.name === 'override-skill')?.description, 'GLOBAL_OVERRIDE_LOSE');
+
+    // Repo-scoped MCP server must shut down cleanly after idle TTL (250ms) expires
+    await waitFor(
+      async () => {
+        const st = await rpcCall(ctx.sock, 'mcp_status', {});
+        return st.pool_size === 0 && st.ttl_closed_total >= 1 && !isPidAlive(sharedPid);
+      },
+      { timeoutMs: 6000, intervalMs: 30, label: 'repo MCP idle TTL shutdown and PID exit' },
+    );
+  });
+
+  it('RLY-02 progressive disclosure: collapses >limit MCP tools into mcp_list_tools + mcp_call_tool end-to-end through bridge', async () => {
+    const ctx = makeTempEnv();
+    const repo = path.join(ctx.dir, 'many-repo');
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+
+    fs.writeFileSync(
+      path.join(ctx.dir, '.claude.json'),
+      JSON.stringify({
+        projects: {
+          [repo]: { hasTrustDialogAccepted: true, enableAllProjectMcpServers: true },
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(repo, '.mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          many: {
+            type: 'stdio',
+            command: process.execPath,
+            args: [TEST_MCP_SERVER, '--tag', 'MANY', '--many-tools', '20'],
+          },
+        },
+      }),
+    );
+
+    let step1Tools = null;
+    let listToolResult = null;
+    let callToolResult = null;
+
+    const mock = await createMockAsvServer(async (req, res, body) => {
+      if (req.url !== '/v1/chat/completions') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const msgs = body.messages || [];
+      const toolMsgs = msgs.filter((m) => m.role === 'tool');
+
+      if (toolMsgs.length === 0) {
+        step1Tools = (body.tools || []).map((t) => t.function?.name).filter(Boolean);
+        writeChatSseChunks(res, {
+          toolCalls: [
+            {
+              id: 'call_list',
+              name: 'mcp_list_tools',
+              arguments: JSON.stringify({ query: 'tool_17' }),
+            },
+          ],
+        });
+        return;
+      }
+      if (toolMsgs.length === 1) {
+        listToolResult = JSON.parse(toolMsgs[0].content);
+        writeChatSseChunks(res, {
+          toolCalls: [
+            {
+              id: 'call_exec',
+              name: 'mcp_call_tool',
+              arguments: JSON.stringify({ server: 'many', tool: 'tool_17', arguments: { value: 'prog-ok' } }),
+            },
+          ],
+        });
+        return;
+      }
+      callToolResult = JSON.parse(toolMsgs[1].content);
+      writeChatSseChunks(res, { content: `PROG_DONE:${callToolResult.tool}:${callToolResult.value}` });
+    });
+
+    const daemon = await startRelayDaemon(
+      {
+        socket_path: ctx.sock,
+        state_dir: ctx.dir,
+        base_url: mock.baseUrl,
+        api_key: 'tok-prog',
+        model: 'test-model',
+        max_concurrent: 4,
+        wire_mode: 'chat_bridge',
+        mcp_direct_tool_limit: 8,
+        quiet: true,
+      },
+      ctx.env,
+    );
+    registerCleanup(() => daemon.shutdown());
+
+    const job = await rpcCall(ctx.sock, 'start', {
+      prompt: 'Discover and invoke tool_17',
+      cwd: repo,
+      read_only: true,
+    });
+    const done = await rpcCall(ctx.sock, 'wait', { job_ids: [job.job_id], timeout_ms: 15_000 }, 20_000);
+    assert.equal(done.timed_out, false);
+    assert.equal(done.triggered.status, 'done');
+    assert.equal(done.triggered.output_text, 'PROG_DONE:tool_17:prog-ok');
+
+    // Direct tools must be collapsed above limit=8; only mcp_list_tools + mcp_call_tool exposed
+    assert.ok(step1Tools.includes('mcp_list_tools'));
+    assert.ok(step1Tools.includes('mcp_call_tool'));
+    assert.equal(step1Tools.some((n) => n.startsWith('mcp_many__')), false);
+
+    assert.equal(listToolResult.tools.length, 1);
+    assert.equal(listToolResult.tools[0].tool, 'tool_17');
+    assert.equal(callToolResult.tag, 'MANY');
+    assert.equal(callToolResult.tool, 'tool_17');
+    assert.equal(callToolResult.value, 'prog-ok');
   });
 });
