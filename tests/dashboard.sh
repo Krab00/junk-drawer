@@ -378,4 +378,177 @@ node -e '
   const need = ["tasks", "agents", "events"].filter(k => !(Array.isArray(O[k]) && O[k].length))
   if (need.length || !O.window || !O.usage || !O.watchdog) { console.log("status.sample.js lacks " + need.join(" ")); process.exit(1) }
 ' "$dash/status.sample.js"
+# Relay workers rendering: role: "relay", status: "waiting" (ask_boss), status: "failed", timeline bars, cards, and detail drawer
+node - "$dash/scale.js" "$dash/orch-dashboard.html" <<'JS'
+const fs = require('fs')
+const vm = require('vm')
+const S = require(process.argv[2])
+const page = fs.readFileSync(process.argv[3], 'utf8')
+let failed = 0
+const ok = (cond, what) => { if (!cond) { failed++; console.log('FAIL', what) } }
+
+const scriptMatch = /<script src="scale\.js"><\/script>\s*<script>([\s\S]*?)<\/script>/.exec(page)
+ok(scriptMatch, 'inline dashboard script extracted')
+if (scriptMatch) {
+  function makeNode(tag, id) {
+    const listeners = {}
+    const classes = new Set()
+    const attrs = {}
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: id || '',
+      children: [],
+      dataset: {},
+      style: {
+        setProperty(k, v) { this[k] = v },
+      },
+      hidden: false,
+      tabIndex: -1,
+      title: '',
+      clientWidth: 1000,
+      scrollLeft: 0,
+      scrollTop: 0,
+      offsetTop: 0,
+      classList: {
+        add(c) { String(c).split(/\s+/).filter(Boolean).forEach(x => classes.add(x)) },
+        remove(c) { String(c).split(/\s+/).filter(Boolean).forEach(x => classes.delete(x)) },
+        toggle(c, f) { if (f) classes.add(c); else classes.delete(c) },
+        contains(c) { return classes.has(c) },
+      },
+      get className() { return [...classes].join(' ') },
+      set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach(x => classes.add(x)) },
+      _text: '',
+      get textContent() {
+        if (this.children.length === 0) return this._text
+        return this.children.map(c => c.textContent).join('')
+      },
+      set textContent(v) { this.children = []; this._text = v == null ? '' : String(v) },
+      appendChild(ch) { this.children.push(ch); return ch },
+      setAttribute(k, v) { attrs[k] = String(v); if (k === 'data-ak') this.dataset.ak = String(v) },
+      getAttribute(k) { if (k === 'data-ak' && this.dataset.ak != null) return this.dataset.ak; return attrs[k] ?? null },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn) },
+      click() { (listeners.click || []).forEach(fn => fn({ preventDefault() {} })) },
+      focus() {},
+      remove() {},
+      getBoundingClientRect() { return { left: 0, top: 0, width: 600, height: 56 } },
+      querySelectorAll() { return [] },
+    }
+    return node
+  }
+  const byId = {}
+  for (const id of ['hdr', 'wlbl', 'mm', 'ctl', 'bnow', 'gw', 'gantt', 'legend', 'btog', 'bcnt', 'board', 'events', 'ov', 'otitle', 'oclose', 'agents', 'dt', 'dbd', 'detail', 'dname', 'dtclose', 'dinfo', 'evn', 'evwrap', 'aev']) {
+    byId[id] = makeNode('div', id)
+  }
+  const NOW = 1_800_000_000_000
+  const orchData = {
+    mock: false,
+    generatedAt: NOW,
+    repo: 'junk-drawer',
+    branch: 'main',
+    window: { start: NOW - 3 * 3600_000, end: NOW },
+    tasks: [],
+    agents: [
+      {
+        id: 'job_1', name: 'audit-auth', role: 'relay', model: 'swift-qwen4-35b-a3b', status: 'running',
+        lastStep: 'Scanning middleware', startedAt: NOW - 120_000, endedAt: null, tokens: 18400, ctx: '18k',
+        lastCallSec: 5, worktree: '/repo', source: 'relay',
+        events: [
+          { t: NOW - 5_000, text: 'rg auth src/ (exit 0)', kind: 'pass' },
+          { t: NOW - 15_000, text: 'npm test (exit 1)', kind: 'fail' },
+        ],
+      },
+      {
+        id: 'job_2', name: 'job_2', role: 'relay', model: 'asv2.5-coder', status: 'waiting',
+        lastStep: 'ask_boss: Drop legacy table?', startedAt: NOW - 240_000, endedAt: null, tokens: 9200, ctx: '9k',
+        lastCallSec: 20, worktree: '/repo/.worktrees/T2', source: 'relay', events: [],
+      },
+      {
+        id: 'job_3', name: 'cancelled-job', role: 'relay', model: 'relay', status: 'failed',
+        lastStep: 'step 2', startedAt: NOW - 300_000, endedAt: NOW - 180_000, tokens: 3200, ctx: '3k',
+        lastCallSec: 180, worktree: '/repo', deadNote: 'Cancelled by user', source: 'relay', events: [],
+      },
+    ],
+    events: [],
+    usage: {},
+    watchdog: {},
+  }
+  const win = {
+    ORCH: orchData,
+    OrchScale: S,
+    addEventListener() {},
+  }
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    body: makeNode('body'),
+    head: makeNode('head'),
+    documentElement: makeNode('html'),
+    getElementById(id) { return byId[id] || null },
+    createElement(tag) { return makeNode(tag) },
+    createTextNode(txt) { return { textContent: String(txt), children: [] } },
+    querySelectorAll() { return [] },
+    addEventListener() {},
+  }
+  const sandbox = {
+    window: win,
+    document: doc,
+    OrchScale: S,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    isFinite,
+    parseFloat,
+    getComputedStyle() { return { getPropertyValue() { return '220' } } },
+    localStorage: { getItem() { return null }, setItem() {} },
+    setInterval() { return 1 },
+    setTimeout() { return 1 },
+    clearTimeout() {},
+  }
+  vm.runInNewContext(scriptMatch[1], sandbox)
+
+  function walk(node, pred, out = []) {
+    if (!node) return out
+    if (pred(node)) out.push(node)
+    for (const ch of node.children || []) walk(ch, pred, out)
+    return out
+  }
+
+  ok(byId.hdr.textContent.includes('1 running') && byId.hdr.textContent.includes('1 waiting') && byId.hdr.textContent.includes('1 dead'),
+    `header shows running, waiting, and dead/failed counts (${byId.hdr.textContent})`)
+  ok(byId.otitle.textContent.includes('1 waiting'), `overlay title shows waiting count (${byId.otitle.textContent})`)
+
+  // Timeline renders relay rows & bars even with no orch tasks
+  const relayBars = walk(byId.gantt, n => n.classList && n.classList.contains('bar'))
+  ok(relayBars.length === 3, `gantt renders 3 relay timeline bars (got ${relayBars.length})`)
+  ok(relayBars.some(b => b.classList.contains('relay') && b.classList.contains('live')), 'running relay bar has .relay.live')
+  ok(relayBars.some(b => b.classList.contains('relay-wait') && b.classList.contains('live')), 'waiting relay bar has .relay-wait.live')
+  ok(relayBars.some(b => b.classList.contains('dead')), 'failed relay bar has .dead')
+  ok(!byId.gantt.textContent.includes('no tasks in the store'), 'relay rows suppress empty timeline placeholder')
+
+  // Agents overlay cards
+  const cards = walk(byId.agents, n => n.classList && n.classList.contains('agent'))
+  ok(cards.length === 3, `agents overlay renders 3 relay cards (got ${cards.length})`)
+  const runCard = cards.find(c => c.textContent.includes('audit-auth'))
+  const waitCard = cards.find(c => c.textContent.includes('job_2'))
+  const failCard = cards.find(c => c.textContent.includes('cancelled-job'))
+  ok(runCard && runCard.classList.contains('relay') && walk(runCard, n => n.classList && n.classList.contains('rbadge') && n.classList.contains('relay')).length === 1, 'running relay card has .rbadge.relay')
+  ok(runCard && runCard.textContent.includes('swift-qwen4-35b-a3b') && runCard.textContent.includes('18k'), 'running relay card shows model and tokens')
+  ok(waitCard && waitCard.classList.contains('waiting') && waitCard.textContent.includes('ask_boss') && waitCard.textContent.includes('Drop legacy table?'), 'waiting relay card shows amber ask_boss badge and question')
+  ok(failCard && failCard.classList.contains('failed') && failCard.textContent.includes('✖ failed') && failCard.textContent.includes('Cancelled by user') && !failCard.textContent.includes('SendMessage resumes'), 'failed relay card shows ✖ failed + deadNote without SendMessage hint')
+
+  // Clicking relay card opens detail drawer with model, duration, tokens, and tool_calls events
+  runCard.click()
+  ok(byId.dt.classList.contains('open'), 'clicking relay card opens detail drawer')
+  ok(byId.dname.textContent === 'audit-auth', `detail drawer title is audit-auth (${byId.dname.textContent})`)
+  ok(byId.dinfo.textContent.includes('swift-qwen4-35b-a3b') && byId.dinfo.textContent.includes('18400 tok') && byId.dinfo.textContent.includes('2 m'), `detail drawer shows model, tokens, and elapsed duration (${byId.dinfo.textContent})`)
+  ok(byId.aev.children.length === 2 && byId.aev.textContent.includes('rg auth src/ (exit 0)') && byId.aev.textContent.includes('npm test (exit 1)'), `detail drawer renders tool_calls events (${byId.aev.textContent})`)
+}
+if (failed) { console.log(`${failed} relay rendering check(s) failed`); process.exit(1) }
+console.log('page: relay workers rendering checks passed')
+JS
+
 echo "dashboard tests passed"

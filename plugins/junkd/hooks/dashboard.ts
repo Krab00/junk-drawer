@@ -7,7 +7,7 @@ import type { AgentInfo } from 'claude-code'
 export type Column = 'todo' | 'in_progress' | 'verify' | 'done' | 'blocked'
 export type Kind = 'implement' | 'verify' | 'fix' | 'done'
 export type EventKind = 'info' | 'pass' | 'fail'
-export type AgentState = 'running' | 'waiting' | 'done' | 'dead' | 'queued'
+export type AgentState = 'running' | 'waiting' | 'done' | 'dead' | 'failed' | 'queued'
 
 // `id` (the agent's) and `open` are the writers' own: an open phase is drawn live (end = the write's time) and closed
 // at the agent's end; a status.js read back after a /reload-plugins keeps both.
@@ -43,6 +43,10 @@ export type DashAgent = {
   deadNote?: string
   events?: DashEvent[]
   id?: string
+  startedAt?: number | null
+  endedAt?: number | null
+  tokens?: number | null
+  source?: string
 }
 export type Status = {
   mock: false
@@ -337,3 +341,185 @@ export function buildStatus(i: BuildInput): Status {
 
 // The command that opens the page: `open` on macOS (`uname -s` Darwin), `xdg-open` elsewhere.
 export const openArgv = (os: string, file: string): string[] => (os.trim() === 'Darwin' ? ['open', file] : ['xdg-open', file])
+
+// relay workers -----------------------------------------------------------------------------------------------------
+
+export type RelayEnv = {
+  RELAY_SOCK?: string
+  RELAY_STATE_DIR?: string
+  RELAY_HOME?: string
+  JUNK_DRAWER_HOME?: string
+  HOME?: string
+}
+
+// Resolve relayd.sock using the exact same default hierarchy as plugins/relay:
+// ${RELAY_SOCK:-${RELAY_STATE_DIR:-${RELAY_HOME:-${JUNK_DRAWER_HOME:-$HOME/.junk-drawer}/relay}/state}/relayd.sock}
+export function relaySocketPath(env: RelayEnv): string {
+  const trim = (s: string | undefined) => (typeof s === 'string' ? s.trim() : '')
+  const home = trim(env.HOME).replace(/\/+$/, '')
+  const expand = (p: string) => (p.startsWith('~/') && home ? `${home}/${p.slice(2)}` : p)
+  const explicitSock = trim(env.RELAY_SOCK)
+  if (explicitSock) return expand(explicitSock)
+  const stateDir = trim(env.RELAY_STATE_DIR).replace(/\/+$/, '')
+  if (stateDir) return expand(`${stateDir}/relayd.sock`)
+  const relayHome = trim(env.RELAY_HOME).replace(/\/+$/, '')
+  if (relayHome) return expand(`${relayHome}/state/relayd.sock`)
+  const jdh = (trim(env.JUNK_DRAWER_HOME) || (home ? `${home}/.junk-drawer` : '')).replace(/\/+$/, '')
+  if (!jdh) return ''
+  return expand(`${jdh}/relay/state/relayd.sock`)
+}
+
+function flatRelayText(v: unknown, limit = 120): string {
+  if (typeof v !== 'string') return ''
+  const s = v.replace(/\s+/g, ' ').trim()
+  return s.length > limit ? `${s.slice(0, limit - 1)}…` : s
+}
+
+function toMsRelay(v: unknown): number | null {
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v) || v <= 0) return null
+    return v < 1e11 ? Math.round(v * 1000) : Math.round(v)
+  }
+  if (typeof v === 'string') {
+    const s = v.trim()
+    if (!s) return null
+    const n = Number(s)
+    if (Number.isFinite(n) && n > 0) return n < 1e11 ? Math.round(n * 1000) : Math.round(n)
+    const parsed = Date.parse(s)
+    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null
+  }
+  return null
+}
+
+function normPath(p: string): string {
+  const clean = p.replace(/\/+$/, '')
+  return clean || '/'
+}
+
+function matchesRoots(cwd: string, roots: readonly string[]): boolean {
+  if (!cwd.trim() || roots.length === 0) return true
+  const c = normPath(cwd)
+  for (const r of roots) {
+    const nr = normPath(r)
+    if (c === nr || c.startsWith(`${nr}/`)) return true
+  }
+  return false
+}
+
+const RELAY_STATUS_MAP: Record<string, AgentState> = {
+  running: 'running',
+  queued: 'running',
+  waiting_for_boss: 'waiting',
+  done: 'done',
+  completed: 'done',
+  failed: 'failed',
+  cancelled: 'failed',
+  canceled: 'failed',
+  error: 'failed',
+}
+
+// Map raw relayd `status` jobs into DashAgent[] scoped to the given repo/worktree roots.
+export function mapRelayJobs(jobs: readonly unknown[], opts: { now: number; roots: readonly string[] }): DashAgent[] {
+  const roots = opts.roots.filter(Boolean)
+  const out: DashAgent[] = []
+  for (const raw of jobs) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) continue
+    const job = raw as Record<string, unknown>
+    const jid = typeof job.job_id === 'string' ? job.job_id.trim() : ''
+    if (!jid) continue
+    const jobCwd = typeof job.cwd === 'string' ? job.cwd : ''
+    const canonCwd = typeof job._canon_cwd === 'string' ? job._canon_cwd : ''
+    if (roots.length > 0 && jobCwd.trim() !== '') {
+      const ok = matchesRoots(jobCwd, roots) || (canonCwd !== '' && matchesRoots(canonCwd, roots))
+      if (!ok) continue
+    }
+    const label = flatRelayText(job.label, 80)
+    const model = flatRelayText(job.model, 100) || 'relay'
+    const stRaw = typeof job.status === 'string' ? job.status.trim().toLowerCase() : ''
+    const status: AgentState = RELAY_STATUS_MAP[stRaw] ?? 'done'
+    const pq = flatRelayText(job.pending_question, 120)
+    const stepLabel = flatRelayText(job.active_step_label, 120)
+    const activeTool = flatRelayText(job.active_tool, 120)
+    const activeStep = flatRelayText(job.active_step, 120)
+    const steps = typeof job.steps === 'number' && Number.isFinite(job.steps) && job.steps > 0 ? Math.floor(job.steps) : 0
+    const lastStep = pq
+      ? `ask_boss: ${pq}`
+      : stepLabel || activeTool || activeStep || (steps > 0 ? `step ${steps}` : '')
+    const startedAt = toMsRelay(job.started_at) ?? toMsRelay(job.created_at)
+    const endedAt = toMsRelay(job.completed_at)
+    const updatedAt = toMsRelay(job.updated_at)
+    const usage = typeof job.usage === 'object' && job.usage !== null && !Array.isArray(job.usage) ? (job.usage as Record<string, unknown>) : null
+    let tokens: number | null = null
+    if (usage) {
+      if (typeof usage.total_tokens === 'number' && Number.isFinite(usage.total_tokens)) {
+        tokens = Math.round(usage.total_tokens)
+      } else if (
+        typeof usage.input_tokens === 'number' && Number.isFinite(usage.input_tokens) &&
+        typeof usage.output_tokens === 'number' && Number.isFinite(usage.output_tokens)
+      ) {
+        tokens = Math.round(usage.input_tokens + usage.output_tokens)
+      }
+    }
+    const rawTcs = Array.isArray(job.tool_calls) ? job.tool_calls.slice(-MAX_AGENT_EVENTS) : []
+    const events: DashEvent[] = []
+    let latestTcMs: number | null = null
+    for (let i = rawTcs.length - 1; i >= 0; i--) {
+      const tcRaw = rawTcs[i]
+      if (typeof tcRaw !== 'object' || tcRaw === null || Array.isArray(tcRaw)) continue
+      const tc = tcRaw as Record<string, unknown>
+      const tname = flatRelayText(tc.tool ?? tc.cmd ?? tc.command ?? tc.name ?? tc.type ?? 'tool', 100) || 'tool'
+      const ecRaw = 'exit_code' in tc ? tc.exit_code : tc.exitCode
+      const ec = typeof ecRaw === 'number' && Number.isFinite(ecRaw) ? Math.trunc(ecRaw) : null
+      const tcSt = typeof tc.status === 'string' ? tc.status.trim() : ''
+      const tcStL = tcSt.toLowerCase()
+      const text = ec !== null ? `${tname} (exit ${ec})` : tcSt && tcStL !== 'completed' ? `${tname} (${tcSt})` : tname
+      const kind: EventKind =
+        (ec !== null && ec !== 0) || tc.success === false || tcStL === 'failed' || tcStL === 'error'
+          ? 'fail'
+          : (ec !== null && ec === 0) || tc.success === true || tcStL === 'completed'
+            ? 'pass'
+            : 'info'
+      const tcMs = toMsRelay(tc.started_at ?? tc.completed_at ?? tc.timestamp ?? tc.t)
+      if (tcMs !== null && (latestTcMs === null || tcMs > latestTcMs)) latestTcMs = tcMs
+      events.push({ t: tcMs ?? updatedAt ?? startedAt ?? opts.now, text, kind })
+    }
+    const tsCandidates = [latestTcMs, updatedAt, endedAt, startedAt].filter((x): x is number => x !== null)
+    const lastCallSec = tsCandidates.length > 0 ? Math.max(0, Math.round((opts.now - Math.max(...tsCandidates)) / 1000)) : null
+    const agent: DashAgent = {
+      id: jid,
+      name: label || jid,
+      role: 'relay',
+      model,
+      status,
+      lastCallSec,
+      ctx: ctxText(tokens ?? undefined),
+      tokens,
+      startedAt,
+      endedAt,
+      worktree: jobCwd,
+      lastStep,
+      events,
+      source: 'relay',
+    }
+    const errTxt = flatRelayText(job.error, 140)
+    if (status === 'failed' && errTxt) agent.deadNote = errTxt
+    out.push(agent)
+  }
+  return out
+}
+
+// True when a native CC subagent is a `relay:runner` puppet whose prompt/description/name matches one of the live relay job_ids.
+export function isRelayPuppet(
+  agent: { type?: string; role?: string; name?: string; description?: string; prompt?: string; lastStep?: string },
+  relayJobIds: ReadonlySet<string>,
+): boolean {
+  if (relayJobIds.size === 0) return false
+  const isRunner = agent.type === 'relay:runner' || agent.role === 'relay:runner'
+  if (!isRunner) return false
+  const hay = [agent.name, agent.description, agent.prompt, agent.lastStep].filter(Boolean).join('\n')
+  if (!hay) return false
+  for (const jid of relayJobIds) {
+    if (jid && hay.includes(jid)) return true
+  }
+  return false
+}

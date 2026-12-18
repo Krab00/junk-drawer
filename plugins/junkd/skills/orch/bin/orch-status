@@ -276,8 +276,278 @@ _agy_emit_agent() {
   jq -cn --arg id "$id" --argjson rec "$rec" '{kind: "agent", id: $id, rec: $rec}' 2>/dev/null
 }
 
+_relay_sock_path() {
+  local sock="" rh="" jdh=""
+  if [ -n "${RELAY_SOCK:-}" ]; then
+    sock="$RELAY_SOCK"
+  elif [ -n "${RELAY_STATE_DIR:-}" ]; then
+    sock="${RELAY_STATE_DIR%/}/relayd.sock"
+  else
+    if [ -n "${RELAY_HOME:-}" ]; then
+      rh="${RELAY_HOME%/}"
+    else
+      jdh="${JUNK_DRAWER_HOME:-${HOME:-}/.junk-drawer}"
+      rh="${jdh%/}/relay"
+    fi
+    sock="$rh/state/relayd.sock"
+  fi
+  case "$sock" in
+    "~/"*) [ -n "${HOME:-}" ] && sock="${HOME%/}/${sock#\~/}" ;;
+  esac
+  printf '%s' "$sock"
+}
+
+_emit_relay_agents() {
+  local sock wt_list=""
+  sock=$(_relay_sock_path)
+  [ -n "$sock" ] && [ -S "$sock" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  if [ -n "$top" ]; then
+    wt_list=$(git -C "$top" worktree list --porcelain 2>/dev/null | awk '/^worktree /{sub(/^worktree /,""); print}') || wt_list=""
+  fi
+  python3 - "$sock" "$now" "$top" "$root" "$PWD" "$wt_list" <<'PY' 2>/dev/null || true
+import datetime, json, math, os, socket, sys, time
+
+sock_path, now_raw, top, root, pwd, wt_raw = sys.argv[1:7]
+try:
+    now_ms = int(now_raw)
+except Exception:
+    now_ms = int(time.time() * 1000)
+
+def canon(p):
+    if not p or not isinstance(p, str):
+        return ""
+    p = os.path.normpath(os.path.abspath(p))
+    cur = p
+    tail = []
+    while cur and not os.path.exists(cur):
+        parent, name = os.path.split(cur)
+        if parent == cur:
+            break
+        tail.append(name)
+        cur = parent
+    base = os.path.realpath(cur) if cur else ""
+    if tail:
+        return os.path.normpath(os.path.join(base, *reversed(tail)))
+    return base
+
+def flat(v, limit=120):
+    if not isinstance(v, str):
+        return ""
+    s = " ".join(v.split()).strip()
+    if len(s) > limit:
+        return s[: limit - 1] + "\u2026"
+    return s
+
+def to_ms(v):
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        if not math.isfinite(v) or v <= 0:
+            return None
+        return int(round(v * 1000)) if v < 1e11 else int(round(v))
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return None
+        try:
+            n = float(s)
+            if math.isfinite(n) and n > 0:
+                return int(round(n * 1000)) if n < 1e11 else int(round(n))
+        except Exception:
+            pass
+        try:
+            dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+            return int(round(dt.timestamp() * 1000))
+        except Exception:
+            return None
+    return None
+
+def ctx_text(tok):
+    if tok is None or isinstance(tok, bool) or not isinstance(tok, (int, float)) or not math.isfinite(tok):
+        return "\u2014"
+    if tok < 1000:
+        return str(int(round(tok)))
+    return f"{int(round(tok / 1000.0))}k"
+
+def query_jobs(path):
+    deadline = time.monotonic() + 0.5
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(0.4)
+        s.connect(path)
+        s.sendall(b'{"id":1,"method":"status","params":{}}\n')
+        buf = bytearray()
+        while len(buf) < 4 * 1024 * 1024:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            s.settimeout(min(0.4, max(0.01, rem)))
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            nl = chunk.find(b"\n")
+            if nl >= 0:
+                buf.extend(chunk[:nl])
+                break
+            buf.extend(chunk)
+        if not buf:
+            return []
+        res = json.loads(buf.decode("utf-8", "replace"))
+        if not isinstance(res, dict):
+            return []
+        result = res.get("result")
+        if not isinstance(result, dict):
+            return []
+        jobs = result.get("jobs")
+        return jobs if isinstance(jobs, list) else []
+    except Exception:
+        return []
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+jobs = query_jobs(sock_path)
+if not jobs:
+    sys.exit(0)
+
+roots = set()
+if top:
+    for p in [top, root] + [ln.strip() for ln in wt_raw.splitlines() if ln.strip()]:
+        c = canon(p)
+        if c:
+            roots.add(c)
+elif pwd:
+    c = canon(pwd)
+    if c:
+        roots.add(c)
+
+def matches_repo(job_cwd):
+    if not job_cwd or not isinstance(job_cwd, str) or not job_cwd.strip():
+        return True
+    if not roots:
+        return True
+    c = canon(job_cwd)
+    if not c:
+        return False
+    for r in roots:
+        if c == r or c.startswith(r + os.sep):
+            return True
+    return False
+
+status_map = {
+    "running": "running",
+    "queued": "running",
+    "waiting_for_boss": "waiting",
+    "done": "done",
+    "completed": "done",
+    "failed": "failed",
+    "cancelled": "failed",
+    "canceled": "failed",
+    "error": "failed",
+}
+
+for job in jobs:
+    if not isinstance(job, dict):
+        continue
+    jid = job.get("job_id")
+    if not isinstance(jid, str) or not jid.strip():
+        continue
+    jid = jid.strip()
+    job_cwd = job.get("cwd") if isinstance(job.get("cwd"), str) else ""
+    if not matches_repo(job_cwd):
+        continue
+    label = flat(job.get("label"), 80)
+    model = flat(job.get("model"), 100) or "relay"
+    st_raw = str(job.get("status") or "").strip().lower()
+    st = status_map.get(st_raw, "done")
+    pq = flat(job.get("pending_question"), 120)
+    steps = job.get("steps")
+    if pq:
+        last_step = "ask_boss: " + pq
+    elif flat(job.get("active_step_label"), 120):
+        last_step = flat(job.get("active_step_label"), 120)
+    elif flat(job.get("active_tool"), 120):
+        last_step = flat(job.get("active_tool"), 120)
+    elif flat(job.get("active_step"), 120):
+        last_step = flat(job.get("active_step"), 120)
+    elif isinstance(steps, (int, float)) and not isinstance(steps, bool) and steps > 0:
+        last_step = f"step {int(steps)}"
+    else:
+        last_step = ""
+    started_ms = to_ms(job.get("started_at")) or to_ms(job.get("created_at"))
+    ended_ms = to_ms(job.get("completed_at"))
+    updated_ms = to_ms(job.get("updated_at"))
+    usage = job.get("usage") if isinstance(job.get("usage"), dict) else None
+    tokens = None
+    if usage:
+        tt = usage.get("total_tokens")
+        if isinstance(tt, (int, float)) and not isinstance(tt, bool) and math.isfinite(tt):
+            tokens = int(round(tt))
+        else:
+            it = usage.get("input_tokens")
+            ot = usage.get("output_tokens")
+            if (
+                isinstance(it, (int, float)) and not isinstance(it, bool) and math.isfinite(it)
+                and isinstance(ot, (int, float)) and not isinstance(ot, bool) and math.isfinite(ot)
+            ):
+                tokens = int(round(it + ot))
+    raw_tcs = job.get("tool_calls") if isinstance(job.get("tool_calls"), list) else []
+    events = []
+    latest_tc_ms = None
+    for tc in reversed(raw_tcs[-40:]):
+        if not isinstance(tc, dict):
+            continue
+        tname = flat(tc.get("tool") or tc.get("cmd") or tc.get("command") or tc.get("name") or tc.get("type") or "tool", 100)
+        ec = tc.get("exit_code") if "exit_code" in tc else tc.get("exitCode")
+        ec_num = ec if isinstance(ec, (int, float)) and not isinstance(ec, bool) and math.isfinite(ec) else None
+        tc_st = str(tc.get("status") or "").strip()
+        tc_st_l = tc_st.lower()
+        if ec_num is not None:
+            txt = f"{tname} (exit {int(ec_num)})"
+        elif tc_st and tc_st_l != "completed":
+            txt = f"{tname} ({tc_st})"
+        else:
+            txt = tname
+        if (ec_num is not None and ec_num != 0) or tc.get("success") is False or tc_st_l in ("failed", "error"):
+            kind = "fail"
+        elif (ec_num is not None and ec_num == 0) or tc.get("success") is True or tc_st_l == "completed":
+            kind = "pass"
+        else:
+            kind = "info"
+        tc_ms = to_ms(tc.get("started_at") or tc.get("completed_at") or tc.get("timestamp") or tc.get("t"))
+        if tc_ms is not None and (latest_tc_ms is None or tc_ms > latest_tc_ms):
+            latest_tc_ms = tc_ms
+        events.append({"t": tc_ms if tc_ms is not None else (updated_ms or started_ms or now_ms), "text": txt, "kind": kind})
+    ts_candidates = [x for x in (latest_tc_ms, updated_ms, ended_ms, started_ms) if x is not None]
+    last_call_sec = max(0, int(round((now_ms - max(ts_candidates)) / 1000.0))) if ts_candidates else None
+    rec = {
+        "id": jid,
+        "name": label or jid,
+        "role": "relay",
+        "model": model,
+        "status": st,
+        "lastStep": last_step,
+        "startedAt": started_ms,
+        "endedAt": ended_ms,
+        "tokens": tokens,
+        "ctx": ctx_text(tokens),
+        "lastCallSec": last_call_sec,
+        "worktree": job_cwd,
+        "events": events,
+        "source": "relay",
+    }
+    err_txt = flat(job.get("error"), 140)
+    if st == "failed" and err_txt:
+        rec["deadNote"] = err_txt
+    print(json.dumps({"kind": "relay", "rec": rec}, separators=(",", ":")))
+PY
+}
+
 # One JSON line per input: {kind: "task", name, text} for each task-dir file that reads, {kind: "agent", id, rec} for
-# each agent record that parses.
+# each agent record that parses, {kind: "relay", rec} for live/recent relay jobs matching this repo.
 inputs() {
   local f n adir sid seen=" "
   if [ "$sample" = 0 ] && [ -f "$out/$name" ] && [ ! -L "$out/$name" ]; then
@@ -299,24 +569,45 @@ inputs() {
     if command -v python3 >/dev/null 2>&1; then
       python3 "$here/orch-codex-status" "${ORCH_SESSION:-${CODEX_THREAD_ID:-}}" | jq -c '.[] | {kind: "codex", rec: .}'
     fi
-    return 0
-  fi
-  if [ "$is_agy" = 1 ]; then
+  elif [ "$is_agy" = 1 ]; then
     adir="$jd_data/orch/_agents"
     sid="${ORCH_SESSION:-}"
     if [ -n "$sid" ]; then
-      [[ "$sid" =~ ^[A-Za-z0-9_-]+$ ]] || return 0
-      if [ -d "$adir/$sid" ]; then
+      if [[ "$sid" =~ ^[A-Za-z0-9_-]+$ ]] && [ -d "$adir/$sid" ]; then
         for f in "$adir/$sid"/*.json; do
           [ -f "$f" ] || continue
           n=${f##*/}
           _agy_emit_agent "$f" "${n%.json}"
         done
       fi
-      return 0
+    else
+      if [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] && [[ "${ANTIGRAVITY_CONVERSATION_ID}" =~ ^[A-Za-z0-9_-]+$ ]] && [ -d "$adir/$ANTIGRAVITY_CONVERSATION_ID" ]; then
+        sid="$ANTIGRAVITY_CONVERSATION_ID"
+      elif [ -d "$adir" ]; then
+        sid=$(ls -t "$adir" 2>/dev/null | while IFS= read -r d; do [ -d "$adir/$d" ] && { echo "$d"; break; }; done)
+      fi
+      if [ -n "$sid" ] && [ -d "$adir/$sid" ]; then
+        for f in "$adir/$sid"/*.json; do
+          [ -f "$f" ] || continue
+          n=${f##*/}
+          seen+="${n%.json} "
+          _agy_emit_agent "$f" "${n%.json}"
+        done
+      fi
+      if [ -d "$adir" ]; then
+        for f in "$adir"/*.json; do
+          [ -f "$f" ] || continue
+          n=${f##*/}
+          case "$seen" in *" ${n%.json} "*) continue ;; esac
+          _agy_emit_agent "$f" "${n%.json}"
+        done
+      fi
     fi
-    if [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] && [[ "${ANTIGRAVITY_CONVERSATION_ID}" =~ ^[A-Za-z0-9_-]+$ ]] && [ -d "$adir/$ANTIGRAVITY_CONVERSATION_ID" ]; then
-      sid="$ANTIGRAVITY_CONVERSATION_ID"
+  else
+    adir="$cfg/junkd/orch/_agents"
+    sid="${ORCH_SESSION:-}"
+    if [ -n "$sid" ]; then
+      [[ "$sid" =~ ^[A-Za-z0-9_-]+$ ]] || sid=""
     elif [ -d "$adir" ]; then
       sid=$(ls -t "$adir" 2>/dev/null | while IFS= read -r d; do [ -d "$adir/$d" ] && { echo "$d"; break; }; done)
     fi
@@ -324,34 +615,11 @@ inputs() {
       for f in "$adir/$sid"/*.json; do
         [ -f "$f" ] || continue
         n=${f##*/}
-        seen+="${n%.json} "
-        _agy_emit_agent "$f" "${n%.json}"
+        jq -c --arg id "${n%.json}" '{kind: "agent", id: $id, rec: .}' "$f" 2>/dev/null
       done
     fi
-    if [ -d "$adir" ]; then
-      for f in "$adir"/*.json; do
-        [ -f "$f" ] || continue
-        n=${f##*/}
-        case "$seen" in *" ${n%.json} "*) continue ;; esac
-        _agy_emit_agent "$f" "${n%.json}"
-      done
-    fi
-    return 0
   fi
-  adir="$cfg/junkd/orch/_agents"
-  sid="${ORCH_SESSION:-}"
-  if [ -n "$sid" ]; then
-    [[ "$sid" =~ ^[A-Za-z0-9_-]+$ ]] || sid=""
-  elif [ -d "$adir" ]; then
-    sid=$(ls -t "$adir" 2>/dev/null | while IFS= read -r d; do [ -d "$adir/$d" ] && { echo "$d"; break; }; done)
-  fi
-  if [ -n "$sid" ] && [ -d "$adir/$sid" ]; then
-    for f in "$adir/$sid"/*.json; do
-      [ -f "$f" ] || continue
-      n=${f##*/}
-      jq -c --arg id "${n%.json}" '{kind: "agent", id: $id, rec: .}' "$f" 2>/dev/null
-    done
-  fi
+  _emit_relay_agents
 }
 
 # >>> jd-rule: which pluginConfigs entry holds junkd's options. The same block is in every reader of settings.json
@@ -480,8 +748,8 @@ build() {
     | (map(select(.kind == "prev")) | first | .doc // null) as $prev_raw
     | (if ($prev_raw | type) == "object" and (($prev_raw.repo // "") == "" or $prev_raw.repo == $repo) then $prev_raw else null end) as $prev
     | (($prev.tasks // []) | map(select(type == "object" and (.id? | type) == "string") | {key: .id, value: .}) | from_entries) as $ptasks
-    | [.[] | select(.kind == "codex" or (.kind == "agent" and (.rec | type) == "object"))
-        | if .kind == "codex" then .rec
+    | [.[] | select(.kind == "codex" or .kind == "relay" or (.kind == "agent" and (.rec | type) == "object"))
+        | if .kind == "codex" or .kind == "relay" then .rec
           elif $is_agy == "1" then
             {name: (((if (.rec.name? | type) == "string" and .rec.name != "" then .rec.name
                       elif (.rec.role? | type) == "string" and .rec.role != "" and (((.rec.type? | type) == "string" and .rec.type != "") or .rec.status == "running" or .rec.id != null) then .rec.role
@@ -500,6 +768,7 @@ build() {
     | ($built_agents | map(.name)) as $built_names
     | (if $is_codex != "1" and $is_agy != "1" and $prev != null then
          (($prev.agents // []) | map(select(type == "object"
+           and (.source? != "relay")
            and (.status? == "running" or .status? == "waiting" or .status? == "queued")
            and (([.name?, (.id? // empty)] | map(strings) | any(. as $k | $built_names | index($k) != null)) | not))))
        else [] end) as $live_prev
