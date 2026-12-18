@@ -120,7 +120,7 @@ noh=(
     -u PLUGIN_ROOT -u PLUGIN_DATA -u AGY_PLUGINS_DIR
     -u RELAY_BASE_URL -u ASV_BASE_URL -u RELAY_API_KEY -u ASV_API_KEY
     -u RELAY_MODEL -u ASV_MODEL -u RELAY_WIRE_MODE -u RELAY_MAX_CONCURRENT
-    -u RELAY_HOME -u JUNK_DRAWER_HOME
+    -u RELAY_HOME -u JUNK_DRAWER_HOME -u RELAY_LINUX_SANDBOX
     -u RELAY_CONFIG -u RELAY_SOCK -u RELAY_STATE_DIR
     HOME="$fake_home"
     ANTIGRAVITY_APP_DATA_DIR="$agy_data"
@@ -446,6 +446,8 @@ jq -e '
     .ok == true and
     .codex.ok == true and
     .daemon.reachable == true and
+    (.daemon.linux_sandbox.mode | type == "string") and
+    (.daemon.linux_sandbox.reason | type == "string") and
     .config.base_url == "https://llm.elibra.ai/v1" and
     .config.api_key_configured == true and
     .config.wire_mode == "chat_bridge"

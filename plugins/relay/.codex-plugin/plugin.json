@@ -1,6 +1,6 @@
 {
   "name": "relay",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Non-blocking async worker orchestration via relayd/relayctl over codex app-server with mid-turn steering, ask_boss callbacks, and a streaming asv2.5 chat/completions bridge.",
   "author": {
     "name": "Krab00"

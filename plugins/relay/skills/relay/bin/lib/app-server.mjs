@@ -6,7 +6,7 @@
  * Zero external dependencies — Node.js built-ins only.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -263,8 +263,97 @@ function tomlString(value) {
   return JSON.stringify(String(value));
 }
 
-function buildCodexConfigToml(bridgeUrl) {
-  return [
+const BWRAP_BLOCKED_RE = /bwrap:|RTM_NEWADDR|uid map|Operation not permitted|Permission denied/i;
+const VALID_LINUX_SANDBOX_MODES = new Set(['auto', 'bwrap', 'landlock']);
+
+function normalizeProbeResult(res) {
+  const status = res?.status ?? res?.code ?? res?.exitCode ?? (res?.error ? 1 : null);
+  return {
+    status,
+    stdout: typeof res?.stdout === 'string' ? res.stdout : '',
+    stderr: typeof res?.stderr === 'string' ? res.stderr : '',
+    error: res?.error || null,
+  };
+}
+
+/**
+ * Detect whether `codex sandbox` can use bubblewrap (`bwrap`) on Linux or must
+ * fall back to Codex's legacy Landlock sandbox (`features.use_legacy_landlock=true`).
+ * Never disables sandboxing.
+ */
+export function detectLinuxSandboxMode({
+  codexBin = 'codex',
+  env = process.env,
+  platform = process.platform,
+  runProbe = null,
+} = {}) {
+  if (platform !== 'linux') {
+    return { mode: 'default', useLegacyLandlock: false, reason: 'non_linux' };
+  }
+
+  const rawOverride = typeof env?.RELAY_LINUX_SANDBOX === 'string' ? env.RELAY_LINUX_SANDBOX.trim() : '';
+  const override = rawOverride.toLowerCase();
+  if (override) {
+    if (!VALID_LINUX_SANDBOX_MODES.has(override)) {
+      throw new Error(`Invalid RELAY_LINUX_SANDBOX "${rawOverride}": expected auto, bwrap, or landlock`);
+    }
+    if (override === 'bwrap') {
+      return { mode: 'bwrap', useLegacyLandlock: false, reason: 'override_bwrap' };
+    }
+    if (override === 'landlock') {
+      return { mode: 'landlock', useLegacyLandlock: true, reason: 'override_landlock' };
+    }
+  }
+
+  const bin =
+    (typeof codexBin === 'string' && codexBin.trim()) ||
+    (typeof env?.RELAY_CODEX_BIN === 'string' && env.RELAY_CODEX_BIN.trim()) ||
+    'codex';
+
+  const probeEnv = { ...(env || {}) };
+  for (const key of SENSITIVE_ENV_KEYS) {
+    delete probeEnv[key];
+  }
+  delete probeEnv.RELAY_BRIDGE_TOKEN;
+
+  const invokeProbe = (args) => {
+    const probeOpts = {
+      env: probeEnv,
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    };
+    try {
+      const raw = typeof runProbe === 'function' ? runProbe(bin, args, probeOpts) : spawnSync(bin, args, probeOpts);
+      return normalizeProbeResult(raw);
+    } catch (err) {
+      return { status: null, stdout: '', stderr: err?.message || '', error: err };
+    }
+  };
+
+  const bwrapRes = invokeProbe(['sandbox', '--', '/bin/true']);
+  if (!bwrapRes.error && bwrapRes.status === 0) {
+    return { mode: 'bwrap', useLegacyLandlock: false, reason: 'bwrap_ok' };
+  }
+
+  const bwrapOutput = `${bwrapRes.stderr}\n${bwrapRes.stdout}`;
+  if (BWRAP_BLOCKED_RE.test(bwrapOutput)) {
+    const landlockRes = invokeProbe(['sandbox', '-c', 'features.use_legacy_landlock=true', '--', '/bin/true']);
+    if (!landlockRes.error && landlockRes.status === 0) {
+      return { mode: 'landlock', useLegacyLandlock: true, reason: 'bwrap_blocked_fallback_landlock' };
+    }
+    return { mode: 'default', useLegacyLandlock: false, reason: 'landlock_probe_failed' };
+  }
+
+  return {
+    mode: 'default',
+    useLegacyLandlock: false,
+    reason: bwrapRes.error ? 'probe_error' : 'bwrap_probe_failed',
+  };
+}
+
+export function buildCodexConfigToml(bridgeUrl, { useLegacyLandlock = false } = {}) {
+  const lines = [
     'model_provider = "relay"',
     'approval_policy = "never"',
     '',
@@ -274,8 +363,12 @@ function buildCodexConfigToml(bridgeUrl) {
     'wire_api = "responses"',
     'env_key = "RELAY_BRIDGE_TOKEN"',
     'supports_websockets = false',
-    '',
-  ].join('\n');
+  ];
+  if (useLegacyLandlock) {
+    lines.push('', '[features]', 'use_legacy_landlock = true');
+  }
+  lines.push('');
+  return lines.join('\n');
 }
 
 function extractQuestion(args) {
@@ -336,13 +429,24 @@ function sanitizeJobSnapshot(job) {
  * Low-level stdio JSON-RPC client for one `codex app-server --listen stdio://` process.
  */
 class CodexAppServerProcess extends EventEmitter {
-  constructor({ codexHome, bridgeBaseUrl, bridgeToken, codexBin = 'codex', env = process.env, logger = () => {} }) {
+  constructor({
+    codexHome,
+    bridgeBaseUrl,
+    bridgeToken,
+    codexBin = 'codex',
+    env = process.env,
+    platform = process.platform,
+    runProbe = null,
+    logger = () => {},
+  }) {
     super();
     this.codexHome = codexHome;
     this.bridgeBaseUrl = bridgeBaseUrl;
     this.bridgeToken = bridgeToken;
     this.codexBin = codexBin;
     this.env = env || process.env;
+    this.platform = platform;
+    this.runProbe = runProbe;
     this.logger = logger;
 
     this.child = null;
@@ -350,6 +454,7 @@ class CodexAppServerProcess extends EventEmitter {
     this.pending = new Map();
     this.readyPromise = null;
     this.closed = false;
+    this.linuxSandbox = null;
   }
 
   async ensureStarted() {
@@ -366,11 +471,10 @@ class CodexAppServerProcess extends EventEmitter {
   async _spawnAndInit() {
     fs.mkdirSync(this.codexHome, { recursive: true, mode: 0o700 });
     fs.chmodSync(this.codexHome, 0o700);
-    fs.writeFileSync(
-      path.join(this.codexHome, 'config.toml'),
-      buildCodexConfigToml(`${this.bridgeBaseUrl}/v1`),
-      { mode: 0o600 },
-    );
+    const bridgeV1Url = `${this.bridgeBaseUrl}/v1`;
+    const configTomlPath = path.join(this.codexHome, 'config.toml');
+    // Write base config without [features] first so probing tests actual bwrap availability.
+    fs.writeFileSync(configTomlPath, buildCodexConfigToml(bridgeV1Url), { mode: 0o600 });
 
     const childEnv = { ...this.env };
     for (const key of SENSITIVE_ENV_KEYS) {
@@ -379,8 +483,29 @@ class CodexAppServerProcess extends EventEmitter {
     childEnv.CODEX_HOME = this.codexHome;
     childEnv.RELAY_BRIDGE_TOKEN = this.bridgeToken;
 
+    this.linuxSandbox = detectLinuxSandboxMode({
+      codexBin: this.codexBin,
+      env: childEnv,
+      platform: this.platform,
+      runProbe: this.runProbe,
+    });
+    if (this.linuxSandbox.useLegacyLandlock) {
+      fs.writeFileSync(
+        configTomlPath,
+        buildCodexConfigToml(bridgeV1Url, { useLegacyLandlock: true }),
+        { mode: 0o600 },
+      );
+      this.logger(`linux sandbox fallback active: mode=${this.linuxSandbox.mode} (${this.linuxSandbox.reason})`);
+    }
+
+    const appServerArgs = ['app-server'];
+    if (this.linuxSandbox.useLegacyLandlock) {
+      appServerArgs.push('-c', 'features.use_legacy_landlock=true');
+    }
+    appServerArgs.push('--listen', 'stdio://');
+
     this.closed = false;
-    this.child = spawn(this.codexBin, ['app-server', '--listen', 'stdio://'], {
+    this.child = spawn(this.codexBin, appServerArgs, {
       env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -425,7 +550,7 @@ class CodexAppServerProcess extends EventEmitter {
     });
 
     await this.request('initialize', {
-      clientInfo: { name: 'relayd', version: '0.1.0' },
+      clientInfo: { name: 'relayd', version: '0.1.1' },
       capabilities: { experimentalApi: true },
     });
     this.notify('initialized', {});
@@ -569,6 +694,8 @@ export class RelayJobManager extends EventEmitter {
     bridge,
     codexBin = process.env.RELAY_CODEX_BIN || 'codex',
     env = process.env,
+    platform = process.platform,
+    runProbe = null,
     mcpHub = null,
     logger = () => {},
   }) {
@@ -618,6 +745,8 @@ export class RelayJobManager extends EventEmitter {
       bridgeToken: bridge.token,
       codexBin,
       env: this.env,
+      platform,
+      runProbe,
       logger,
     });
 
@@ -663,6 +792,7 @@ export class RelayJobManager extends EventEmitter {
   }
 
   getStats() {
+    const sb = this.codex.linuxSandbox;
     return {
       codex_pid: this.codex.child?.pid ?? null,
       bridge_port: this.bridge.port,
@@ -670,6 +800,13 @@ export class RelayJobManager extends EventEmitter {
       queued_count: this.waitQueue.length,
       max_concurrent: this.maxConcurrent,
       total_jobs: this.jobs.size,
+      linux_sandbox: sb
+        ? {
+            mode: sb.mode,
+            use_legacy_landlock: Boolean(sb.useLegacyLandlock),
+            reason: sb.reason,
+          }
+        : null,
       mcp_hub: this.mcpHub.getStats(),
     };
   }

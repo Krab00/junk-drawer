@@ -4,7 +4,7 @@ description: Spawn, steer, monitor, pause/answer (ask_boss), and resume concurre
 argument-hint: "[init | config | start | send | status | wait | inbox | cancel | subscribe | context | mcp | doctor | shutdown]"
 ---
 
-# relay (0.1.0)
+# relay (0.1.1)
 
 `relay` orchestrates concurrent, non-blocking background workers multiplexed over a single `codex app-server` daemon (`./bin/relayd`) driven by `./bin/relayctl`. Its built-in loopback HTTP bridge translates OpenAI Responses API calls (`POST /v1/responses`) into streaming `/v1/chat/completions` SSE for `asv2.5` (`https://llm.elibra.ai/v1`, routing across both Mac Studio and GX10 models) or passes `/v1/responses` through directly (`wire_mode = "responses"`).
 
@@ -84,7 +84,7 @@ Precedence (highest to lowest):
 - `model`: `--model` -> `RELAY_MODEL` -> `ASV_MODEL` -> `config.json` `model` (any `asv2.5` Mac Studio or GX10 model ID returned by `GET <base_url>/models`)
 - `max_concurrent`: `--max-concurrent` -> `RELAY_MAX_CONCURRENT` -> `config.json` `max_concurrent` -> `8` (FIFO semaphore, `1..64`)
 - `wire_mode`: `--wire-mode` -> `RELAY_WIRE_MODE` -> `config.json` `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
-- State & socket: `${RELAY_STATE_DIR:-<relay_home>/state}` (`0700`) holding `relayd.sock` (`0600`), `relayd.pid`/`lock`/`log`, and isolated `codex-home/`
+- State & socket: `${RELAY_STATE_DIR:-<relay_home>/state}` (`0700`) holding `relayd.sock` (`0600`), `relayd.pid`/`lock`/`log`, and isolated `codex-home/` (on Linux, auto-falls back to `features.use_legacy_landlock = true` when AppArmor/userns blocks `bwrap`; override with `RELAY_LINUX_SANDBOX=auto|bwrap|landlock`)
 
 ## Worker Rules
 

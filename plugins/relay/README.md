@@ -1,4 +1,4 @@
-# relay (0.1.0)
+# relay (0.1.1)
 
 Non-blocking async subagent orchestration plugin (`relayd` / `relayctl`) multiplexing **one** `codex app-server` child process across concurrent worker threads, with a built-in streaming `/v1/responses <-> /v1/chat/completions` SSE bridge for `asv2.5` (`https://llm.elibra.ai/v1`), 3-layer `Repo > Plugin > Global` Skill & MCP Hub discovery, a fail-closed Trust Gate, and native host workflows for **Claude Code**, **Antigravity CLI (`agy`)**, and **Codex CLI**.
 
@@ -225,3 +225,4 @@ Common checks and fixes:
 - **Stale daemon or socket error**: Inspect `${RELAY_STATE_DIR:-${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}/state}/relayd.log`, then run `relayctl shutdown` to stop `relayd` cleanly; the next `relayctl` call respawns it.
 - **Repo MCP server missing (`blocked_mcp_servers`)**: Run `relayctl context --cwd <repo> --caller-host <claude|codex|agy>` to see which host Trust Gate check rejected it.
 - **Rate limits (`429` / `529`)**: Tune `RELAY_RETRY_MAX_ATTEMPTS` (default `4`, `0..10`) and `RELAY_RETRY_MAX_WAIT_MS` (default `60000`, `0..300000`).
+- **Linux sandbox (`bwrap` vs Landlock)**: On Linux, `relayd` automatically probes `codex sandbox -- /bin/true` and falls back to `features.use_legacy_landlock = true` when AppArmor/userns blocks bubblewrap (`bwrap`); check `daemon.linux_sandbox` in `relayctl doctor` or override via `RELAY_LINUX_SANDBOX=auto|bwrap|landlock`.
