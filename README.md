@@ -1,17 +1,17 @@
 # junk-drawer
 
 A multi-host marketplace of independently installable plugins for **Claude Code, Antigravity CLI (`agy`), Codex, and Kimi
-Code CLI** — plus a skills-only install path for **OpenCode** and other agents. It holds three plugins: **junkd**, one
+Code CLI** — plus a skills-only install path for **OpenCode** and other agents. It holds four plugins: **junkd**, one
 plugin with durable handoffs (an automatic context-limit continuation and 5h-rate-limit resume on Claude Code and
 Antigravity CLI), a project-agnostic task orchestrator (*orch*) that delegates implementation and verification to subagents and gates
 acceptance criteria on real tool evidence, TL;DR summaries and terse mode, a context-size guard (*ctx-limit*) and
 reader (*ctx-tokens*), a colored status line for Claude Code and Antigravity CLI, and the `/junkd` frame and Duet UI over the marketplace;
-**junk-drawer**, the marketplace's cheatsheet; and **mutualist** (Claude Code only), an `Agent` tool that hands a
+**junk-drawer**, the marketplace's cheatsheet; **relay**, a non-blocking async worker daemon (`relayd`/`relayctl`) multiplexing `codex app-server` threads with mid-turn steering, `ask_boss` callbacks, and a streaming `/v1/responses <-> /v1/chat/completions` bridge (`asv2.5` compatible, see `plugins/relay/README.md`); and **mutualist** (Claude Code only), an `Agent` tool that hands a
 self-contained subtask to a non-Anthropic model over an OpenAI-format endpoint (see `plugins/mutualist/README.md`).
 
 ## Install in Antigravity CLI (`agy`)
 
-Build and install the native Antigravity CLI packages (`junkd` and `junk-drawer`) from a local clone into
+Build and install the native Antigravity CLI packages (`junkd`, `junk-drawer`, and `relay`) from a local clone into
 `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}`:
 
 ```bash
@@ -24,12 +24,12 @@ git clone https://github.com/Krab00/junk-drawer.git ~/src/junk-drawer
 ```
 
 `bin/agy-plugin.sh` builds dereferenced native bundles (`.antigravity-plugin/plugin.json`, root `hooks.json`, all
-eighteen skills across both plugins, and all 11 orchestrator roles converted into `agents/*.md` with `inherit` / `pro` /
+nineteen skills across all three plugins, and all 11 orchestrator roles converted into `agents/*.md` with `inherit` / `pro` /
 `flash` / `flash_lite` tiers and YAML array `tools: [...]` validated by `agy plugin validate --strict`).
 
 Antigravity CLI notes:
 
-- **All 18 skills** are namespaced as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`, `/junkd:orch`, `/junkd:orch-init`, `/junkd:direction`, `/junkd:tldr`, `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:tools`, `/junkd:explain`, `/junkd:dashboard`, `/junkd:task-draft`, `/junkd:deep-research`, `/junkd:security-audit`) and `/junk-drawer:junk-drawer`.
+- **All 19 skills** are namespaced as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`, `/junkd:orch`, `/junkd:orch-init`, `/junkd:direction`, `/junkd:tldr`, `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:tools`, `/junkd:explain`, `/junkd:dashboard`, `/junkd:task-draft`, `/junkd:deep-research`, `/junkd:security-audit`), `/junk-drawer:junk-drawer`, and `/relay:relay`.
 - **Default `core_output_style: "off"`**: unlike Claude Code, Antigravity CLI leaves Simplified Technical English off by
   default so non-English sessions are never forced into English prose; enable it anytime with
   `junkd-cfg set core_output_style=ste` or `/junkd:junkd`.
@@ -85,6 +85,7 @@ Kimi notes:
 codex plugin marketplace add Krab00/junk-drawer
 codex plugin add junk-drawer@junk-drawer
 codex plugin add junkd@junk-drawer
+codex plugin add relay@junk-drawer
 ```
 
 For local development, run `codex plugin marketplace add .` from the repository root. After an update,
@@ -119,6 +120,7 @@ Codex notes:
 /plugin marketplace add Krab00/junk-drawer
 /plugin install junk-drawer@junk-drawer
 /plugin install junkd@junk-drawer
+/plugin install relay@junk-drawer
 ```
 
 mutualist is optional and installed on purpose: its agent writes files and runs shell commands, and prompts and file
@@ -281,7 +283,7 @@ lifecycle hooks, so `tldr` and `ctx-limit` lose their automatic hook behavior an
 them explicitly instead.
 
 ```bash
-npx skills add Krab00/junk-drawer                     # all nineteen skills
+npx skills add Krab00/junk-drawer                     # all twenty skills
 npx skills add Krab00/junk-drawer --skill orch        # just one
 npx skills add Krab00/junk-drawer --list              # preview, install nothing
 ```
@@ -333,6 +335,7 @@ Known limits of the skills-only install:
 |---|---|---|
 | `junk-drawer` | Runtime catalog of the marketplace | `/junk-drawer:junk-drawer` (`agy`) / `$junk-drawer` / `/skill:junk-drawer` |
 | `junkd` | handoff (`/junkd:handoff`, `/junkd:handon`; `/junkd:ahandoff` continues past a context threshold and resumes after the 5h rate limit on Claude Code and Antigravity CLI), orch (`/junkd:orch-init`, then `/junkd:orch`: implementation and independent verification through subagents; `/junkd:direction` scores the code against the spec files), tldr (`/junkd:tldr`: summarize on demand, optional persistent terse mode), ctx-limit (`/junkd:ctx-limit`: a context threshold hook that blocks, warns or runs a command), ctx-tokens (`/junkd:ctx-tokens`: context usage from Claude, Antigravity CLI, Codex or Kimi transcripts), statusline (`/junkd:statusline`: the Claude Code and Antigravity CLI status line with a switch per segment; Codex footer configuration; Kimi footer notes), on Claude Code the `/junkd` frame, and on Antigravity CLI the `/junkd:junkd` Duet UI (arrow menu + 6-tab `junkd-web` panel with SSH tunnel fallback) | `/junkd:<name>` (`agy`), `$handoff`, `$orch-init`, `$orch`, `$direction`, `$tldr`, `$ctx-limit`, `$ctx-tokens`, `$statusline` / `/skill:<name>` |
+| `relay` | Non-blocking async worker daemon (`relayd`/`relayctl`) multiplexing `codex app-server` threads with mid-turn steering, `ask_boss` callbacks, and streaming `/v1/responses <-> /v1/chat/completions` translation (`asv2.5` compatible) | `/relay:relay` (`agy`) / `$relay` (Codex) |
 
 ## Layout
 

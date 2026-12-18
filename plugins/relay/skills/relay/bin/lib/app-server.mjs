@@ -1,0 +1,1236 @@
+#!/usr/bin/env node
+/**
+ * Multiplexer over a single `codex app-server --listen stdio://` child process,
+ * managing worker jobs, FIFO concurrency throttling, turn/steer, ask_boss callbacks,
+ * follow-up turns, inbox notifications, wait --any barriers, and live JSONL events.
+ * Zero external dependencies — Node.js built-ins only.
+ */
+
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { parseMaxConcurrent, resolveConfig } from './config.mjs';
+
+const SENSITIVE_ENV_KEYS = [
+  'ASV_API_KEY',
+  'RELAY_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
+  'CLAUDE_API_KEY',
+];
+
+const ASK_BOSS_TOOL_SPEC = {
+  type: 'function',
+  name: 'ask_boss',
+  description:
+    'Ask the orchestrator/boss a clarifying question and pause until the boss responds. Use when blocked on missing requirements, ambiguous scope, or an important decision.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      question: {
+        type: 'string',
+        description: 'Clear, concise question for the boss.',
+      },
+      context: {
+        type: 'string',
+        description: 'Optional brief context or candidate options.',
+      },
+    },
+    required: ['question'],
+    additionalProperties: false,
+  },
+};
+
+function makeId(prefix) {
+  return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function tomlString(value) {
+  return JSON.stringify(String(value));
+}
+
+function buildCodexConfigToml(bridgeUrl) {
+  return [
+    'model_provider = "relay"',
+    'approval_policy = "never"',
+    '',
+    '[model_providers.relay]',
+    'name = "Relay"',
+    `base_url = ${tomlString(bridgeUrl)}`,
+    'wire_api = "responses"',
+    'env_key = "RELAY_BRIDGE_TOKEN"',
+    'supports_websockets = false',
+    '',
+  ].join('\n');
+}
+
+function extractQuestion(args) {
+  if (typeof args === 'string') return args;
+  if (args && typeof args === 'object') {
+    if (typeof args.question === 'string' && args.question.trim()) {
+      return args.question;
+    }
+    return JSON.stringify(args);
+  }
+  return '';
+}
+
+function sanitizeJobSnapshot(job) {
+  return {
+    job_id: job.job_id,
+    caller_id: job.caller_id,
+    thread_id: job.thread_id,
+    turn_id: job.turn_id,
+    status: job.status,
+    cwd: job.cwd,
+    model: job.model || null,
+    base_url: job.base_url,
+    wire_mode: job.wire_mode,
+    read_only: job.read_only,
+    steps: job.steps,
+    active_step: job.active_step,
+    active_tool: job.active_tool,
+    pending_question: job.pending_ask_boss ? job.pending_ask_boss.question : null,
+    output_text: job.output_text,
+    reasoning_text: job.reasoning_text,
+    tool_calls: job.tool_calls.slice(-50),
+    error: job.error,
+    usage: job.usage,
+    created_at: job.created_at,
+    started_at: job.started_at,
+    updated_at: job.updated_at,
+    completed_at: job.completed_at,
+  };
+}
+
+/**
+ * Low-level stdio JSON-RPC client for one `codex app-server --listen stdio://` process.
+ */
+class CodexAppServerProcess extends EventEmitter {
+  constructor({ codexHome, bridgeBaseUrl, bridgeToken, codexBin = 'codex', logger = () => {} }) {
+    super();
+    this.codexHome = codexHome;
+    this.bridgeBaseUrl = bridgeBaseUrl;
+    this.bridgeToken = bridgeToken;
+    this.codexBin = codexBin;
+    this.logger = logger;
+
+    this.child = null;
+    this.nextRpcId = 1;
+    this.pending = new Map();
+    this.readyPromise = null;
+    this.closed = false;
+  }
+
+  async ensureStarted() {
+    if (this.readyPromise) {
+      return this.readyPromise;
+    }
+    this.readyPromise = this._spawnAndInit().catch((err) => {
+      this.readyPromise = null;
+      throw err;
+    });
+    return this.readyPromise;
+  }
+
+  async _spawnAndInit() {
+    fs.mkdirSync(this.codexHome, { recursive: true, mode: 0o700 });
+    fs.chmodSync(this.codexHome, 0o700);
+    fs.writeFileSync(
+      path.join(this.codexHome, 'config.toml'),
+      buildCodexConfigToml(`${this.bridgeBaseUrl}/v1`),
+      { mode: 0o600 },
+    );
+
+    const childEnv = { ...process.env };
+    for (const key of SENSITIVE_ENV_KEYS) {
+      delete childEnv[key];
+    }
+    childEnv.CODEX_HOME = this.codexHome;
+    childEnv.RELAY_BRIDGE_TOKEN = this.bridgeToken;
+
+    this.closed = false;
+    this.child = spawn(this.codexBin, ['app-server', '--listen', 'stdio://'], {
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const decoder = new StringDecoder('utf8');
+    let lineBuf = '';
+
+    this.child.stdout.on('data', (chunk) => {
+      lineBuf += decoder.write(chunk);
+      let nl;
+      while ((nl = lineBuf.indexOf('\n')) !== -1) {
+        const line = lineBuf.slice(0, nl).trim();
+        lineBuf = lineBuf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          this.logger(`codex stdout non-JSON: ${line}`);
+          continue;
+        }
+        this._dispatchIncoming(msg);
+      }
+    });
+
+    this.child.stderr.on('data', (chunk) => {
+      const text = chunk.toString('utf8').trim();
+      if (text) this.logger(`codex stderr: ${text}`);
+    });
+
+    this.child.on('error', (err) => {
+      this._handleExit(null, null, err);
+    });
+
+    this.child.on('exit', (code, signal) => {
+      this._handleExit(code, signal, null);
+    });
+
+    await this.request('initialize', {
+      clientInfo: { name: 'relayd', version: '0.1.0' },
+      capabilities: { experimentalApi: true },
+    });
+    this.notify('initialized', {});
+
+    // Warm up one ephemeral thread at startup so the first user job does not pay cold skill-scan latency.
+    try {
+      await this.request('thread/start', {
+        cwd: this.codexHome,
+        approvalPolicy: 'never',
+        sandbox: 'read-only',
+        ephemeral: true,
+      });
+    } catch (err) {
+      this.logger(`warmup thread/start skipped: ${err.message}`);
+    }
+  }
+
+  _dispatchIncoming(msg) {
+    if (msg.id !== undefined && msg.method === undefined) {
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+      if (msg.error) {
+        const err = new Error(msg.error.message || JSON.stringify(msg.error));
+        err.code = msg.error.code;
+        err.data = msg.error.data;
+        entry.reject(err);
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+
+    if (msg.id !== undefined && typeof msg.method === 'string') {
+      this.emit('serverRequest', msg);
+      return;
+    }
+
+    if (typeof msg.method === 'string') {
+      this.emit('notification', msg);
+    }
+  }
+
+  _handleExit(code, signal, err) {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyPromise = null;
+    const reason = err
+      ? `codex app-server error: ${err.message}`
+      : `codex app-server exited (code=${code}, signal=${signal})`;
+
+    for (const entry of this.pending.values()) {
+      entry.reject(new Error(reason));
+    }
+    this.pending.clear();
+    this.emit('exit', { code, signal, error: reason });
+  }
+
+  request(method, params) {
+    if (!this.child || this.closed || !this.child.stdin.writable) {
+      return Promise.reject(new Error('codex app-server is not running'));
+    }
+    const id = this.nextRpcId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+    });
+  }
+
+  notify(method, params = {}) {
+    if (!this.child || this.closed || !this.child.stdin.writable) return;
+    this.child.stdin.write(`${JSON.stringify({ method, params })}\n`);
+  }
+
+  replyResult(id, result) {
+    if (!this.child || this.closed || !this.child.stdin.writable) return;
+    this.child.stdin.write(`${JSON.stringify({ id, result })}\n`);
+  }
+
+  replyError(id, code, message) {
+    if (!this.child || this.closed || !this.child.stdin.writable) return;
+    this.child.stdin.write(`${JSON.stringify({ id, error: { code, message } })}\n`);
+  }
+
+  async shutdown() {
+    this.closed = true;
+    this.readyPromise = null;
+    for (const entry of this.pending.values()) {
+      entry.reject(new Error('codex app-server shutting down'));
+    }
+    this.pending.clear();
+
+    if (!this.child) return;
+    const proc = this.child;
+    this.child = null;
+    if (proc.exitCode === null && proc.signalCode === null) {
+      proc.kill('SIGTERM');
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          try {
+            proc.kill('SIGKILL');
+          } catch {}
+          resolve();
+        }, 1500);
+        proc.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+}
+
+/**
+ * Job multiplexer orchestrating concurrent Codex threads/turns behind a FIFO semaphore.
+ */
+export class RelayJobManager extends EventEmitter {
+  constructor({ config, bridge, codexBin = process.env.RELAY_CODEX_BIN || 'codex', logger = () => {} }) {
+    super();
+    this.config = config;
+    this.bridge = bridge;
+    this.codexBin = codexBin;
+    this.logger = logger;
+
+    this.maxConcurrent = config.max_concurrent;
+    this.activeSlots = 0;
+    this.waitQueue = [];
+
+    this.jobs = new Map();
+    this.threadToJob = new Map();
+    this.inbox = [];
+    this.waiters = new Set();
+    this.subscribers = new Set();
+
+    this.codex = new CodexAppServerProcess({
+      codexHome: config.paths.codexHome,
+      bridgeBaseUrl: bridge.baseUrl,
+      bridgeToken: bridge.token,
+      codexBin,
+      logger,
+    });
+
+    this.codex.on('serverRequest', (msg) => this._handleServerRequest(msg));
+    this.codex.on('notification', (msg) => this._handleNotification(msg));
+    this.codex.on('exit', ({ error }) => this._handleCodexCrash(error));
+  }
+
+  async init() {
+    await this.codex.ensureStarted();
+  }
+
+  getStats() {
+    return {
+      codex_pid: this.codex.child?.pid ?? null,
+      bridge_port: this.bridge.port,
+      active_count: this.activeSlots,
+      queued_count: this.waitQueue.length,
+      max_concurrent: this.maxConcurrent,
+      total_jobs: this.jobs.size,
+    };
+  }
+
+  setMaxConcurrent(limit) {
+    this.maxConcurrent = parseMaxConcurrent(limit, this.maxConcurrent);
+    this._pumpQueue();
+  }
+
+  _emitEvent(event) {
+    const payload = { ts: Date.now(), ...event };
+    for (const sub of this.subscribers) {
+      if (sub.jobId && sub.jobId !== payload.job_id) continue;
+      try {
+        sub.onEvent(payload);
+      } catch {}
+    }
+    this.emit('jobEvent', payload);
+  }
+
+  _pushInbox(entry) {
+    const record = {
+      id: makeId('msg'),
+      read: false,
+      created_at: Date.now(),
+      ...entry,
+    };
+    this.inbox.push(record);
+    if (this.inbox.length > 2000) {
+      this.inbox.splice(0, this.inbox.length - 2000);
+    }
+    return record;
+  }
+
+  _wakeWaiters(job) {
+    const snap = sanitizeJobSnapshot(job);
+    for (const waiter of [...this.waiters]) {
+      if (waiter.matches(snap)) {
+        waiter.resolve(snap);
+      }
+    }
+  }
+
+  _releaseSlot(job) {
+    if (!job._holdingSlot) return;
+    job._holdingSlot = false;
+    this.activeSlots = Math.max(0, this.activeSlots - 1);
+    this._pumpQueue();
+  }
+
+  _pumpQueue() {
+    while (this.activeSlots < this.maxConcurrent && this.waitQueue.length > 0) {
+      const nextItem = this.waitQueue.shift();
+      if (!nextItem || nextItem.job.status === 'cancelled') continue;
+      const { job, kind, promptText } = nextItem;
+      this.activeSlots += 1;
+      job._holdingSlot = true;
+      job.status = 'running';
+      if (!job.started_at) job.started_at = Date.now();
+      job.updated_at = Date.now();
+
+      if (kind === 'followup') {
+        void this._runFollowupTurn(job, promptText);
+      } else {
+        void this._launchNewJob(job);
+      }
+    }
+  }
+
+  /**
+   * Start a new non-blocking worker job.
+   */
+  async start(params = {}) {
+    const prompt = typeof params.prompt === 'string' ? params.prompt : '';
+    if (!prompt.trim()) {
+      throw new Error('start requires a non-empty prompt');
+    }
+
+    if (params.max_concurrent !== undefined && params.max_concurrent !== null) {
+      this.setMaxConcurrent(params.max_concurrent);
+    }
+
+    const jobCfg = resolveConfig({
+      base_url: params.base_url ?? this.config.base_url,
+      api_key: params.api_key !== undefined ? params.api_key : this.config.api_key,
+      model: params.model ?? this.config.model,
+      wire_mode: params.wire_mode ?? this.config.wire_mode,
+      max_concurrent: this.maxConcurrent,
+      retry_max_attempts: params.retry_max_attempts ?? this.config.retry_max_attempts,
+      retry_max_wait_ms: params.retry_max_wait_ms ?? this.config.retry_max_wait_ms,
+      config_path: this.config.paths.configFile,
+      state_dir: this.config.paths.stateDir,
+      socket_path: this.config.paths.socketPath,
+    });
+
+    const cwd = path.resolve(params.cwd || process.cwd());
+    const readOnly = Boolean(params.read_only);
+    const jobId = makeId('job');
+    const routeId = makeId('rt');
+    const routeUrl = this.bridge.registerRoute(routeId, jobCfg);
+
+    const dynamicTools = [ASK_BOSS_TOOL_SPEC];
+    if (Array.isArray(params.dynamic_tools)) {
+      for (const dt of params.dynamic_tools) {
+        if (dt && typeof dt === 'object' && dt.name && dt.name !== 'ask_boss') {
+          dynamicTools.push(dt);
+        }
+      }
+    }
+
+    const job = {
+      job_id: jobId,
+      route_id: routeId,
+      route_url: routeUrl,
+      route_cfg: jobCfg,
+      caller_id: params.caller_id || 'default',
+      prompt,
+      cwd,
+      model: jobCfg.model,
+      base_url: jobCfg.base_url,
+      wire_mode: jobCfg.wire_mode,
+      read_only: readOnly,
+      sandbox: params.sandbox || (readOnly ? 'read-only' : 'workspace-write'),
+      developer_instructions: typeof params.developer_instructions === 'string' ? params.developer_instructions : null,
+      dynamic_tools: dynamicTools,
+      status: 'queued',
+      thread_id: null,
+      turn_id: null,
+      active_step: null,
+      active_tool: null,
+      steps: 0,
+      output_text: '',
+      _streaming_text: '',
+      reasoning_text: '',
+      tool_calls: [],
+      pending_ask_boss: null,
+      error: null,
+      usage: null,
+      created_at: Date.now(),
+      started_at: null,
+      updated_at: Date.now(),
+      completed_at: null,
+      _holdingSlot: false,
+      _cancelRequested: false,
+      _pendingSteers: [],
+      _turnPromise: null,
+    };
+
+    this.jobs.set(jobId, job);
+
+    // Enforce FIFO fairness: queue whenever activeSlots >= maxConcurrent OR earlier jobs are waiting.
+    if (this.activeSlots < this.maxConcurrent && this.waitQueue.length === 0) {
+      this.activeSlots += 1;
+      job._holdingSlot = true;
+      job.status = 'running';
+      job.started_at = Date.now();
+      job.updated_at = Date.now();
+
+      await this._createThread(job);
+      if (job.status === 'failed') {
+        throw new Error(job.error || 'Failed to create Codex thread');
+      }
+      job._turnPromise = this._startTurn(job, job.prompt);
+      return {
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        status: job.status,
+        created_at: job.created_at,
+      };
+    }
+
+    this.waitQueue.push({ job, kind: 'initial', promptText: job.prompt });
+    this._emitEvent({ type: 'job.queued', job_id: job.job_id, queue_position: this.waitQueue.length });
+    return {
+      job_id: job.job_id,
+      thread_id: null,
+      status: 'queued',
+      queue_position: this.waitQueue.length,
+      created_at: job.created_at,
+    };
+  }
+
+  async _createThread(job) {
+    await this.codex.ensureStarted();
+    const providerId = `relay_${job.route_id}`;
+    const threadParams = {
+      cwd: job.cwd,
+      modelProvider: providerId,
+      approvalPolicy: 'never',
+      sandbox: job.sandbox,
+      dynamicTools: job.dynamic_tools,
+      config: {
+        [`model_providers.${providerId}.name`]: 'Relay',
+        [`model_providers.${providerId}.base_url`]: job.route_url,
+        [`model_providers.${providerId}.wire_api`]: 'responses',
+        [`model_providers.${providerId}.env_key`]: 'RELAY_BRIDGE_TOKEN',
+        [`model_providers.${providerId}.supports_websockets`]: false,
+      },
+    };
+    if (job.model) {
+      threadParams.model = job.model;
+    }
+    if (job.developer_instructions) {
+      threadParams.developerInstructions = job.developer_instructions;
+    }
+
+    try {
+      const res = await this.codex.request('thread/start', threadParams);
+      job.thread_id = res.thread.id;
+      job.updated_at = Date.now();
+      this.threadToJob.set(job.thread_id, job);
+      this.bridge.bindThread(job.thread_id, job.route_cfg);
+    } catch (err) {
+      job.status = 'failed';
+      job.error = err.message;
+      job.completed_at = Date.now();
+      job.updated_at = Date.now();
+      this._releaseSlot(job);
+      this._pushInbox({
+        type: 'failed',
+        caller_id: job.caller_id,
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        error: job.error,
+      });
+      this._emitEvent({ type: 'job.failed', job_id: job.job_id, thread_id: job.thread_id, error: job.error });
+      this._wakeWaiters(job);
+    }
+  }
+
+  async _startTurn(job, promptText) {
+    if (job._cancelRequested || job.status === 'cancelled' || job.status === 'failed') {
+      return;
+    }
+    try {
+      const turnRes = await this.codex.request('turn/start', {
+        threadId: job.thread_id,
+        input: [{ type: 'text', text: promptText }],
+      });
+      job.turn_id = turnRes.turn.id;
+      job.updated_at = Date.now();
+      this._emitEvent({
+        type: 'job.started',
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        turn_id: job.turn_id,
+      });
+
+      if (job._cancelRequested) {
+        await this.codex.request('turn/interrupt', {
+          threadId: job.thread_id,
+          turnId: job.turn_id,
+        }).catch(() => {});
+        return;
+      }
+
+      if (job._pendingSteers.length > 0) {
+        const queued = job._pendingSteers.splice(0, job._pendingSteers.length);
+        for (const text of queued) {
+          await this.codex.request('turn/steer', {
+            threadId: job.thread_id,
+            expectedTurnId: job.turn_id,
+            input: [{ type: 'text', text }],
+          }).catch(() => {});
+        }
+      }
+    } catch (err) {
+      if (job.status === 'cancelled') return;
+      job.status = 'failed';
+      job.error = err.message;
+      job.completed_at = Date.now();
+      job.updated_at = Date.now();
+      this._releaseSlot(job);
+      this._pushInbox({
+        type: 'failed',
+        caller_id: job.caller_id,
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        error: job.error,
+      });
+      this._emitEvent({ type: 'job.failed', job_id: job.job_id, thread_id: job.thread_id, error: job.error });
+      this._wakeWaiters(job);
+    }
+  }
+
+  async _launchNewJob(job) {
+    await this._createThread(job);
+    if (job.status === 'failed' || job.status === 'cancelled' || job._cancelRequested) {
+      if (job._cancelRequested && job.status !== 'cancelled') {
+        this._finalizeCancelled(job);
+      }
+      return;
+    }
+    job._turnPromise = this._startTurn(job, job.prompt);
+    await job._turnPromise;
+  }
+
+  async _runFollowupTurn(job, promptText) {
+    if (!job.thread_id) {
+      await this._createThread(job);
+      if (job.status === 'failed' || job.status === 'cancelled') return;
+    }
+    job._turnPromise = this._startTurn(job, promptText);
+    await job._turnPromise;
+  }
+
+  /**
+   * Deliver a mid-turn steer, ask_boss answer, or post-done follow-up turn.
+   */
+  async send(jobId, message) {
+    const job = this.jobs.get(jobId);
+    if (!job) {
+      throw new Error(`Unknown job_id: ${jobId}`);
+    }
+    if (typeof message !== 'string') {
+      throw new Error('send requires a string message');
+    }
+
+    if (job.status === 'waiting_for_boss' && job.pending_ask_boss) {
+      const pending = job.pending_ask_boss;
+      job.pending_ask_boss = null;
+      job.status = 'running';
+      job.updated_at = Date.now();
+      this.codex.replyResult(pending.rpcId, {
+        contentItems: [{ type: 'inputText', text: message }],
+        success: true,
+      });
+      this._emitEvent({
+        type: 'job.resumed',
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        turn_id: job.turn_id,
+        answer: message,
+      });
+      return {
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        turn_id: job.turn_id,
+        status: job.status,
+        action: 'ask_boss_reply',
+      };
+    }
+
+    if (job.status === 'queued') {
+      job._pendingSteers.push(message);
+      job.updated_at = Date.now();
+      return {
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        status: job.status,
+        action: 'queued_steer',
+      };
+    }
+
+    if (job.status === 'running') {
+      if (job._turnPromise) {
+        await job._turnPromise;
+      }
+      // State may have transitioned while waiting for turn_id.
+      if (job.status === 'waiting_for_boss' && job.pending_ask_boss) {
+        return this.send(jobId, message);
+      }
+      if (job.status === 'running' && job.thread_id && job.turn_id) {
+        try {
+          await this.codex.request('turn/steer', {
+            threadId: job.thread_id,
+            expectedTurnId: job.turn_id,
+            input: [{ type: 'text', text: message }],
+          });
+          job.updated_at = Date.now();
+          this._emitEvent({
+            type: 'job.steered',
+            job_id: job.job_id,
+            thread_id: job.thread_id,
+            turn_id: job.turn_id,
+            message,
+          });
+          return {
+            job_id: job.job_id,
+            thread_id: job.thread_id,
+            turn_id: job.turn_id,
+            status: job.status,
+            action: 'turn_steer',
+          };
+        } catch (err) {
+          // If the turn transitioned while turn/steer was in flight, dispatch accordingly.
+          if (job.status === 'waiting_for_boss' && job.pending_ask_boss) {
+            return this.send(jobId, message);
+          }
+          if (job.status === 'running') {
+            throw err;
+          }
+        }
+      }
+    }
+
+    // Terminal state ('done' | 'failed' | 'cancelled'): start a follow-up turn on the same thread.
+    job.error = null;
+    job.turn_id = null;
+    job.completed_at = null;
+    job.output_text = '';
+    job._streaming_text = '';
+    job._cancelRequested = false;
+
+    if (this.activeSlots < this.maxConcurrent && this.waitQueue.length === 0) {
+      this.activeSlots += 1;
+      job._holdingSlot = true;
+      job.status = 'running';
+      job.updated_at = Date.now();
+      if (!job.thread_id) {
+        await this._createThread(job);
+        if (job.status === 'failed') {
+          throw new Error(job.error || 'Failed to create Codex thread');
+        }
+      }
+      job._turnPromise = this._startTurn(job, message);
+      return {
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        turn_id: job.turn_id,
+        status: job.status,
+        action: 'turn_followup',
+      };
+    }
+
+    job.status = 'queued';
+    job.updated_at = Date.now();
+    this.waitQueue.push({ job, kind: 'followup', promptText: message });
+    this._emitEvent({ type: 'job.queued', job_id: job.job_id, queue_position: this.waitQueue.length });
+    return {
+      job_id: job.job_id,
+      thread_id: job.thread_id,
+      status: 'queued',
+      queue_position: this.waitQueue.length,
+      action: 'turn_followup_queued',
+    };
+  }
+
+  status(jobId = null) {
+    if (jobId) {
+      const job = this.jobs.get(jobId);
+      if (!job) {
+        throw new Error(`Unknown job_id: ${jobId}`);
+      }
+      return sanitizeJobSnapshot(job);
+    }
+    return {
+      jobs: [...this.jobs.values()].map(sanitizeJobSnapshot),
+      ...this.getStats(),
+    };
+  }
+
+  /**
+   * Wait until any target job enters a terminal state or `waiting_for_boss`.
+   */
+  wait({ job_ids = [], timeout_ms = 30_000 } = {}) {
+    const ids = Array.isArray(job_ids) ? job_ids.filter(Boolean) : [];
+    for (const id of ids) {
+      if (!this.jobs.has(id)) {
+        return Promise.reject(new Error(`Unknown job_id: ${id}`));
+      }
+    }
+
+    const targets = ids.length > 0 ? ids.map((id) => this.jobs.get(id)) : [...this.jobs.values()];
+    const isTriggerState = (s) => s === 'done' || s === 'failed' || s === 'cancelled' || s === 'waiting_for_boss';
+
+    // Prefer already-triggered job if one matches immediately.
+    const already = targets.find((j) => isTriggerState(j.status));
+    if (already) {
+      return Promise.resolve({
+        timed_out: false,
+        triggered: sanitizeJobSnapshot(already),
+      });
+    }
+
+    const targetSet = ids.length > 0 ? new Set(ids) : null;
+    const timeout = Math.max(0, Number(timeout_ms) || 30_000);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const waiter = {
+        matches(snap) {
+          if (!isTriggerState(snap.status)) return false;
+          if (targetSet && !targetSet.has(snap.job_id)) return false;
+          return true;
+        },
+        resolve(snap) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          this.waitersCleanup();
+          resolve({ timed_out: false, triggered: snap });
+        },
+        waitersCleanup: () => {
+          this.waiters.delete(waiter);
+        },
+      };
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.waiters.delete(waiter);
+        const currentJobs = (targetSet ? [...targetSet].map((id) => this.jobs.get(id)) : [...this.jobs.values()])
+          .filter(Boolean)
+          .map(sanitizeJobSnapshot);
+        resolve({ timed_out: true, triggered: null, jobs: currentJobs });
+      }, timeout);
+
+      this.waiters.add(waiter);
+    });
+  }
+
+  /**
+   * List or drain inbox items (completion notifications and ask_boss questions).
+   */
+  getInbox({ caller_id = null, peek = false, include_all = false } = {}) {
+    const items = this.inbox.filter((item) => {
+      if (!include_all && caller_id && item.caller_id !== caller_id) return false;
+      return !item.read;
+    });
+    if (!peek) {
+      for (const item of items) {
+        item.read = true;
+      }
+    }
+    return {
+      items: items.map(({ read, ...rest }) => rest),
+      count: items.length,
+    };
+  }
+
+  _finalizeCancelled(job) {
+    if (job.status === 'cancelled') return;
+    job.status = 'cancelled';
+    job.completed_at = Date.now();
+    job.updated_at = Date.now();
+    job.active_step = null;
+    job.active_tool = null;
+    this._releaseSlot(job);
+    this._pushInbox({
+      type: 'cancelled',
+      caller_id: job.caller_id,
+      job_id: job.job_id,
+      thread_id: job.thread_id,
+    });
+    this._emitEvent({ type: 'job.cancelled', job_id: job.job_id, thread_id: job.thread_id });
+    this._wakeWaiters(job);
+  }
+
+  async cancel(jobId) {
+    const job = this.jobs.get(jobId);
+    if (!job) {
+      throw new Error(`Unknown job_id: ${jobId}`);
+    }
+    if (job.status === 'done' || job.status === 'failed' || job.status === 'cancelled') {
+      return { job_id: job.job_id, status: job.status, already_terminal: true };
+    }
+
+    job._cancelRequested = true;
+
+    if (job.status === 'queued') {
+      const idx = this.waitQueue.findIndex((q) => q.job.job_id === jobId);
+      if (idx !== -1) this.waitQueue.splice(idx, 1);
+      this._finalizeCancelled(job);
+      return { job_id: job.job_id, status: 'cancelled' };
+    }
+
+    if (job.status === 'waiting_for_boss' && job.pending_ask_boss) {
+      const pending = job.pending_ask_boss;
+      job.pending_ask_boss = null;
+      this.codex.replyResult(pending.rpcId, {
+        contentItems: [{ type: 'inputText', text: 'Cancelled by boss.' }],
+        success: false,
+      });
+    }
+
+    if (job._turnPromise) {
+      await job._turnPromise.catch(() => {});
+    }
+
+    if (job.thread_id && job.turn_id) {
+      await this.codex
+        .request('turn/interrupt', {
+          threadId: job.thread_id,
+          turnId: job.turn_id,
+        })
+        .catch(() => {});
+    }
+
+    this._finalizeCancelled(job);
+    return { job_id: job.job_id, status: 'cancelled' };
+  }
+
+  subscribe({ jobId = null, onEvent }) {
+    const sub = { jobId, onEvent };
+    this.subscribers.add(sub);
+    return () => {
+      this.subscribers.delete(sub);
+    };
+  }
+
+  _handleServerRequest(msg) {
+    const { id, method, params = {} } = msg;
+    if (method === 'item/tool/call') {
+      const job = this.threadToJob.get(params.threadId);
+      if (!job) {
+        this.codex.replyResult(id, {
+          contentItems: [{ type: 'inputText', text: `Unknown thread ${params.threadId}` }],
+          success: false,
+        });
+        return;
+      }
+
+      if (params.tool === 'ask_boss') {
+        const question = extractQuestion(params.arguments);
+        job.status = 'waiting_for_boss';
+        job.active_step = 'ask_boss';
+        job.active_tool = 'ask_boss';
+        job.updated_at = Date.now();
+        job.pending_ask_boss = {
+          rpcId: id,
+          callId: params.callId,
+          turnId: params.turnId,
+          question,
+          arguments: params.arguments,
+          askedAt: Date.now(),
+        };
+        this._pushInbox({
+          type: 'ask_boss',
+          caller_id: job.caller_id,
+          job_id: job.job_id,
+          thread_id: job.thread_id,
+          turn_id: params.turnId,
+          call_id: params.callId,
+          question,
+        });
+        this._emitEvent({
+          type: 'job.ask_boss',
+          job_id: job.job_id,
+          thread_id: job.thread_id,
+          turn_id: params.turnId,
+          call_id: params.callId,
+          question,
+        });
+        this._wakeWaiters(job);
+        return;
+      }
+
+      this.codex.replyResult(id, {
+        contentItems: [{ type: 'inputText', text: `Dynamic tool "${params.tool}" is not registered` }],
+        success: false,
+      });
+      return;
+    }
+
+    if (
+      method === 'item/commandExecution/requestApproval' ||
+      method === 'item/fileChange/requestApproval' ||
+      method === 'applyPatchApproval' ||
+      method === 'execCommandApproval'
+    ) {
+      this.codex.replyResult(id, { decision: 'decline' });
+      return;
+    }
+    if (method === 'item/permissions/requestApproval') {
+      this.codex.replyResult(id, { permissions: {}, scope: 'turn' });
+      return;
+    }
+    if (method === 'item/tool/requestUserInput') {
+      this.codex.replyResult(id, { answers: {} });
+      return;
+    }
+    this.codex.replyError(id, -32601, `Unsupported server request: ${method}`);
+  }
+
+  _handleNotification(msg) {
+    const { method, params = {} } = msg;
+    const threadId = params.threadId;
+    if (!threadId) return;
+    const job = this.threadToJob.get(threadId);
+    if (!job) return;
+
+    if (method === 'turn/started') {
+      if (params.turn?.id) job.turn_id = params.turn.id;
+      job.updated_at = Date.now();
+      return;
+    }
+
+    if (method === 'item/started') {
+      const item = params.item || {};
+      if (item.type !== 'userMessage') {
+        job.steps += 1;
+      }
+      job.active_step = item.type || null;
+      job.active_tool = item.tool || item.command || item.type || null;
+      job.updated_at = Date.now();
+
+      if (
+        item.type === 'commandExecution' ||
+        item.type === 'fileChange' ||
+        item.type === 'mcpToolCall' ||
+        item.type === 'dynamicToolCall' ||
+        item.type === 'webSearch'
+      ) {
+        job.tool_calls.push({
+          id: item.id,
+          type: item.type,
+          tool: item.tool || item.command || item.query || item.type,
+          status: item.status || 'inProgress',
+          started_at: Date.now(),
+        });
+      }
+
+      this._emitEvent({
+        type: 'job.step',
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        turn_id: params.turnId || job.turn_id,
+        phase: 'started',
+        item_type: item.type,
+        item_id: item.id,
+        tool: job.active_tool,
+        step: job.steps,
+      });
+      return;
+    }
+
+    if (method === 'item/agentMessage/delta') {
+      const delta = params.delta || '';
+      job._streaming_text += delta;
+      job.updated_at = Date.now();
+      this._emitEvent({
+        type: 'job.step',
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        turn_id: params.turnId || job.turn_id,
+        phase: 'delta',
+        item_type: 'agentMessage',
+        item_id: params.itemId,
+        delta,
+      });
+      return;
+    }
+
+    if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
+      job.reasoning_text += params.delta || '';
+      job.updated_at = Date.now();
+      return;
+    }
+
+    if (method === 'item/completed') {
+      const item = params.item || {};
+      if (item.type === 'agentMessage') {
+        job.output_text = typeof item.text === 'string' && item.text.length > 0 ? item.text : job._streaming_text;
+        job._streaming_text = '';
+      } else {
+        const entry = job.tool_calls.find((t) => t.id === item.id);
+        if (entry) {
+          entry.status = item.status || 'completed';
+          if (item.exitCode !== undefined) entry.exit_code = item.exitCode;
+          if (item.success !== undefined) entry.success = item.success;
+          if (item.durationMs !== undefined) entry.duration_ms = item.durationMs;
+        }
+      }
+      if (job.status !== 'waiting_for_boss') {
+        job.active_step = null;
+        job.active_tool = null;
+      }
+      job.updated_at = Date.now();
+      this._emitEvent({
+        type: 'job.step',
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        turn_id: params.turnId || job.turn_id,
+        phase: 'completed',
+        item_type: item.type,
+        item_id: item.id,
+        status: item.status || 'completed',
+      });
+      return;
+    }
+
+    if (method === 'thread/tokenUsage/updated') {
+      job.usage = params.tokenUsage || null;
+      return;
+    }
+
+    if (method === 'turn/completed') {
+      const turn = params.turn || {};
+      if (job.turn_id && turn.id && turn.id !== job.turn_id) {
+        return;
+      }
+
+      if (!job.output_text && job._streaming_text) {
+        job.output_text = job._streaming_text;
+        job._streaming_text = '';
+      }
+      job.pending_ask_boss = null;
+      job.active_step = null;
+      job.active_tool = null;
+      job.completed_at = Date.now();
+      job.updated_at = Date.now();
+
+      if (job.status === 'cancelled' || turn.status === 'interrupted') {
+        this._finalizeCancelled(job);
+        return;
+      }
+
+      if (turn.status === 'failed') {
+        job.status = 'failed';
+        job.error = turn.error?.message || 'Turn failed';
+        this._releaseSlot(job);
+        this._pushInbox({
+          type: 'failed',
+          caller_id: job.caller_id,
+          job_id: job.job_id,
+          thread_id: job.thread_id,
+          error: job.error,
+        });
+        this._emitEvent({
+          type: 'job.failed',
+          job_id: job.job_id,
+          thread_id: job.thread_id,
+          turn_id: turn.id || job.turn_id,
+          error: job.error,
+        });
+        this._wakeWaiters(job);
+        return;
+      }
+
+      job.status = 'done';
+      this._releaseSlot(job);
+      this._pushInbox({
+        type: 'done',
+        caller_id: job.caller_id,
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        output_text: job.output_text,
+      });
+      this._emitEvent({
+        type: 'job.done',
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        turn_id: turn.id || job.turn_id,
+        output_text: job.output_text,
+        usage: job.usage,
+      });
+      this._wakeWaiters(job);
+    }
+  }
+
+  _handleCodexCrash(reason) {
+    for (const job of this.jobs.values()) {
+      if (job.status === 'running' || job.status === 'waiting_for_boss') {
+        job.pending_ask_boss = null;
+        job.status = 'failed';
+        job.error = reason;
+        job.completed_at = Date.now();
+        job.updated_at = Date.now();
+        this._releaseSlot(job);
+        this._pushInbox({
+          type: 'failed',
+          caller_id: job.caller_id,
+          job_id: job.job_id,
+          thread_id: job.thread_id,
+          error: reason,
+        });
+        this._emitEvent({ type: 'job.failed', job_id: job.job_id, thread_id: job.thread_id, error: reason });
+        this._wakeWaiters(job);
+      }
+    }
+  }
+
+  async shutdown() {
+    for (const waiter of [...this.waiters]) {
+      this.waiters.delete(waiter);
+    }
+    this.subscribers.clear();
+    await this.codex.shutdown();
+  }
+}

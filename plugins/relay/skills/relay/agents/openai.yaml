@@ -1,0 +1,4 @@
+interface:
+  display_name: "Relay"
+  short_description: "Non-blocking async worker orchestration via relayd and relayctl"
+  default_prompt: "Use $relay to spawn, monitor, steer, and resume concurrent background workers."
