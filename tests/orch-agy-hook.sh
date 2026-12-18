@@ -781,4 +781,81 @@ jq -e '(.injectSteps | length == 2) and (.injectSteps[1].systemMessage.metadata.
     <<<"$inst_ss" >/dev/null || fail "installed orch-agy-hook did not invoke skills/junkd:junkd/scripts/cache-check.sh: $inst_ss"
 ok
 
-echo "orch-agy-hook tests passed ($pass_n/9 groups)"
+# ---------------------------------------------------------------- 9. Cross-worktree cwd preservation & PostToolUse throttling
+git -C "$dash_repo" add -A
+git -C "$dash_repo" -c user.email=t@t -c user.name=t commit -qm "track orch for worktree"
+wt_t1="$dash_repo/.worktrees/T1"
+git -C "$dash_repo" worktree add -q "$wt_t1" -b task/T1 main
+printf -- '---\nid: T2\ntitle: Updated in main\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+
+# Subagent Stop in .worktrees/T1 (with stale tracked .orch and branch task/T1) refreshes main dashboard using main cwd
+run_hook stop "$(jq -cn --arg cwd "$wt_t1" '{
+    conversationId: "sub-conv-1",
+    cwd: $cwd,
+    hookEventName: "Stop",
+    terminationReason: "NO_TOOL_CALL"
+}')" >/dev/null
+
+poll_dash '
+  S.branch === "main" &&
+  S.tasks.some(t => t.id === "T2" && t.title === "Updated in main")
+' || fail "Subagent Stop in .worktrees/T1 overwrote main branch header or read stale worktree tasks"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+
+# Routine PostToolUse (read_file / grep_search) is throttled within 1.5s, while .orch write / invoke_subagent / Stop refresh immediately
+printf -- '---\nid: T2\ntitle: Throttle Check 1\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-1", name: "read_file", args: {Path: "README.md"}}
+}')" >/dev/null
+sleep 0.3
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Updated in main")' ||
+    fail "Routine read_file PostToolUse should have been throttled within 1.5s"
+
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-2", name: "write_file", args: {Path: ".orch/tasks/T2.md", Content: "..."}}
+}')" >/dev/null
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 1")' ||
+    fail ".orch/ mutation PostToolUse did not refresh immediately"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+
+printf -- '---\nid: T2\ntitle: Throttle Check 2\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-3", name: "grep_search", args: {SearchPath: "src", Query: "x"}}
+}')" >/dev/null
+sleep 0.3
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 1")' ||
+    fail "Routine grep_search PostToolUse should have been throttled within 1.5s"
+
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-4", name: "invoke_subagent", args: {TypeName: "research", Role: "Checker", Prompt: "check"}},
+    toolResult: {conversationId: "sub-conv-1"}
+}')" >/dev/null
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 2")' ||
+    fail "invoke_subagent PostToolUse did not refresh immediately"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+
+printf -- '---\nid: T2\ntitle: Throttle Check 3\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+run_hook stop "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "Stop",
+    terminationReason: "NO_TOOL_CALL"
+}')" >/dev/null
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 3")' ||
+    fail "Stop hook did not refresh immediately"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+ok
+
+echo "orch-agy-hook tests passed ($pass_n/10 groups)"

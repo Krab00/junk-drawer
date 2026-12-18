@@ -172,24 +172,32 @@ if (pollBlock) {
   }
   const clone = x => JSON.parse(JSON.stringify(x))
 
+  let focusedEl = null
+  const akNodes = []
   const sandbox = {
     Date: { now: () => now },
     ORCH_UNREACHABLE: false,
+    cur: clone(initialData),
     window: {
       ORCH: clone(initialData),
       addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn) },
     },
     mUn,
+    byAk(ak) {
+      if (!ak) return null
+      return akNodes.find(n => n.getAttribute('data-ak') === ak) || null
+    },
     render() {
       renderCount++
-      // Simulate norm() mutating window.ORCH in place (like real render() does)
-      if (sandbox.window.ORCH && sandbox.window.ORCH.tasks) {
-        sandbox.window.ORCH.tasks.forEach(t => { if (t.column === 'in_progress') t.column = 'progress' })
+      // Verify real render() reads cur even while window.ORCH is null during poll()
+      if (!sandbox.cur) throw new Error('render saw blank cur')
+      if (sandbox.cur.tasks) {
+        sandbox.cur.tasks.forEach(t => { if (t.column === 'in_progress') t.column = 'progress' })
       }
     },
     tickAge() {
       tickCount++
-      if (sandbox.window.ORCH) mAge.textContent = 'updated ' + Math.round((now - sandbox.window.ORCH.generatedAt) / 1000) + ' s ago'
+      if (sandbox.cur) mAge.textContent = 'updated ' + Math.round((now - sandbox.cur.generatedAt) / 1000) + ' s ago'
     },
     setInterval(fn, ms) { intervals.push({ fn, ms }); return nextTid++ },
     setTimeout(fn, ms) { const id = nextTid++; timeouts.set(id, { fn, at: now + ms }); return id },
@@ -197,7 +205,8 @@ if (pollBlock) {
     document: {
       hidden: false,
       activeElement: null,
-      querySelector() { return null },
+      querySelector() { throw new Error('querySelector should not be called for data-ak') },
+      querySelectorAll() { return akNodes },
       addEventListener(ev, fn) { (docListeners[ev] = docListeners[ev] || []).push(fn) },
       createElement(tag) {
         return {
@@ -221,47 +230,75 @@ if (pollBlock) {
   ok(Array.isArray(docListeners.visibilitychange) && docListeners.visibilitychange.length === 1, 'visibilitychange listener registered')
   ok(Array.isArray(winListeners.focus) && winListeners.focus.length === 1, 'focus listener registered')
 
-  // 1. Change-aware rendering: same state with newer generatedAt & window.end updates freshness without calling render()
+  // 1. Change-aware rendering: same state with newer generatedAt & window.end inside SAME minute skips render()
   now = 105_000
   intervals[0].fn()
   ok(appendedScripts.length === 1, 'poll appends script tag')
+  ok(/status\.js\?t=\d+&n=1$/.test(appendedScripts[0].src), `poll src has monotonic &n=1 (${appendedScripts[0].src})`)
   ok(sandbox.window.ORCH === null, 'window.ORCH cleared to null sentinel before load')
-  // Concurrent poll while busy is ignored
+  // Concurrent poll while busy is ignored; cur remains intact while window.ORCH === null
   intervals[0].fn()
   ok(appendedScripts.length === 1, 'busy prevents concurrent script tag')
+  ok(sandbox.cur && sandbox.cur.tasks[0].id === 'T1', 'cur keeps active snapshot while window.ORCH === null')
+  sandbox.tickAge()
+  sandbox.render()
+  ok(renderCount === 2, 'cur lets render() and tickAge() work while window.ORCH === null')
   const sameState = clone(initialData)
   sameState.generatedAt = 105_000
   sameState.window = { start: 105_000 - 3600_000, end: 105_000 }
   sandbox.window.ORCH = sameState
   const ticksBefore = tickCount
   appendedScripts.at(-1).onload()
-  ok(renderCount === 1, 'identical state skips redundant render() DOM rebuild')
+  ok(renderCount === 2, 'identical state within same minute skips redundant render() DOM rebuild')
   ok(tickCount === ticksBefore + 1 && mAge.textContent === 'updated 0 s ago', 'fresh generatedAt immediately updates freshness badge')
   ok(mUn.hidden === true && appendedScripts.at(-1).removed === true, 'script cleaned up and reachable')
 
-  // 2. State change triggers render()
-  now = 106_500
+  // 1b. 1-minute window.end rollover triggers render() even if tasks/agents/events are unchanged
+  const minSame = clone(sameState)
+  minSame.window = { start: 119_000 - 3600_000, end: 119_000 } // still Math.floor(119_000/60000) === 1
+  ok(sandbox.stateSig(minSame) === sandbox.stateSig(sameState), 'stateSig unchanged within same minute')
+  now = 120_000
   intervals[0].fn()
-  const changed = clone(initialData)
-  changed.generatedAt = 106_500
+  const minRoll = clone(sameState)
+  minRoll.generatedAt = 120_000
+  minRoll.window = { start: 120_000 - 3600_000, end: 120_000 } // Math.floor(120_000/60000) === 2
+  ok(sandbox.stateSig(minRoll) !== sandbox.stateSig(sameState), 'stateSig changes across 1-minute window.end rollover')
+  sandbox.window.ORCH = minRoll
+  appendedScripts.at(-1).onload()
+  ok(renderCount === 3, '1-minute window.end rollover triggers render()')
+
+  // 2. State change triggers render() + safe refocus with quoted/backslash data-ak
+  const quotedAk = 'bar:T1:impl "a"\\b@1000'
+  const akTarget = { dataset: { ak: quotedAk }, getAttribute(k) { return k === 'data-ak' ? quotedAk : null }, focus() { focusedEl = this } }
+  akNodes.push(akTarget)
+  sandbox.document.activeElement = { dataset: { ak: quotedAk } }
+  now = 122_000
+  intervals[0].fn()
+  const changed = clone(minRoll)
+  changed.generatedAt = 122_000
   changed.tasks[0].column = 'in_progress'
   sandbox.window.ORCH = changed
   appendedScripts.at(-1).onload()
-  ok(renderCount === 2, 'changed task state triggers render()')
+  ok(renderCount === 4, 'changed task state triggers render()')
+  ok(focusedEl === akTarget, 'quoted/backslash data-ak refocuses without throwing SyntaxError')
+  sandbox.document.activeElement = null
 
   // 3. Parse error / truncated file (onload runs with window.ORCH still null): restores prev, marks unreachable, no crash
-  now = 108_000
+  now = 124_000
   intervals[0].fn()
   ok(sandbox.window.ORCH === null, 'sentinel cleared before parse-error load')
   appendedScripts.at(-1).onload()
   ok(sandbox.window.ORCH && sandbox.window.ORCH.tasks[0].id === 'T1', 'parse error restores previous window.ORCH')
   ok(mUn.hidden === false, 'parse error marks status.js unreachable')
-  ok(renderCount === 2, 'parse error does not wipe/rebuild DOM')
+  ok(renderCount === 4, 'parse error does not wipe/rebuild DOM')
 
-  // 4. Busy watchdog recovery: hung <script> clears busy after 4000 ms so subsequent polls continue
-  now = 110_000
+  // 4. Busy watchdog recovery & monotonic generation guard against late script callback
+  now = 126_000
   intervals[0].fn()
   const hungScript = appendedScripts.at(-1)
+  const hungOnload = hungScript.onload
+  const hungOnerror = hungScript.onerror
+  ok(/&n=5$/.test(hungScript.src), `hung script got monotonic seq (${hungScript.src})`)
   ok(timeouts.size === 1, 'watchdog timeout scheduled for hung script')
   // Advance past 4000 ms and fire watchdog timeout
   now += 4000
@@ -269,29 +306,62 @@ if (pollBlock) {
     if (t.at <= now) { timeouts.delete(id); t.fn() }
   }
   ok(hungScript.removed === true, 'watchdog removes stalled script tag')
+  ok(hungScript.onload === null && hungScript.onerror === null, 'watchdog detaches late callbacks')
   ok(sandbox.window.ORCH && sandbox.window.ORCH.tasks[0].id === 'T1', 'watchdog restores previous window.ORCH')
   ok(mUn.hidden === false, 'watchdog marks unreachable when stalled')
 
   // Polling is un-wedged! visibilitychange (hidden=true ignored, hidden=false triggers) and focus trigger poll()
   sandbox.document.hidden = true
   docListeners.visibilitychange[0]()
-  ok(appendedScripts.length === 4, 'visibilitychange while hidden=true does not poll')
+  ok(appendedScripts.length === 5, 'visibilitychange while hidden=true does not poll')
   sandbox.document.hidden = false
   docListeners.visibilitychange[0]()
-  ok(appendedScripts.length === 5, 'visibilitychange to visible triggers immediate poll() after watchdog recovery')
-  const recovered = clone(initialData)
+  ok(appendedScripts.length === 6, 'visibilitychange to visible triggers immediate poll() after watchdog recovery')
+  ok(/&n=6$/.test(appendedScripts.at(-1).src), `next poll increments monotonic seq (${appendedScripts.at(-1).src})`)
+  // Simulate late callback from hung poll #5 firing while poll #6 is active (even if callback wasn't nulled)
+  if (hungOnload) hungOnload()
+  if (hungOnerror) hungOnerror()
+  ok(sandbox.window.ORCH === null, 'late hung script callback cannot clobber subsequent active poll')
+  const recovered = clone(minRoll)
   recovered.tasks[0].column = 'in_progress'
-  recovered.generatedAt = 114_000
+  recovered.generatedAt = 130_000
   sandbox.window.ORCH = recovered
   appendedScripts.at(-1).onload()
-  ok(mUn.hidden === true && renderCount === 2, 'recovered identical state clears unreachable without extra DOM rebuild')
+  ok(mUn.hidden === true && renderCount === 4, 'recovered identical state clears unreachable without extra DOM rebuild')
   winListeners.focus[0]()
-  ok(appendedScripts.length === 6, 'window focus triggers immediate poll()')
+  ok(appendedScripts.length === 7, 'window focus triggers immediate poll()')
   appendedScripts.at(-1).onerror()
   ok(mUn.hidden === false && sandbox.window.ORCH && sandbox.window.ORCH.tasks[0].id === 'T1', 'onerror restores prev and clears busy')
 }
 if (failed) { console.log(`${failed} poll check(s) failed`); process.exit(1) }
 console.log('page: polling, watchdog, change-detection and parse-error checks passed')
+JS
+
+# Real closure cur snapshot (zoom, findAgent, tickAge, resize, byAk) verified directly on orch-dashboard.html source
+node - "$dash/orch-dashboard.html" <<'JS'
+const fs = require('fs')
+const page = fs.readFileSync(process.argv[2], 'utf8')
+let failed = 0
+const ok = (cond, what) => { if (!cond) { failed++; console.log('FAIL', what) } }
+
+ok(/var cur=window\.ORCH;/.test(page), 'page stores active snapshot in closure var cur')
+ok(/function findAgent\(name\)\{\s*var O=cur\|\|/.test(page), 'findAgent reads closure var cur')
+ok(/function tickAge\(\)\{var O=cur;/.test(page), 'tickAge reads closure var cur')
+ok(/function render\(\)\{\s*if\(!cur\)return;\s*var O=norm\(cur\)/.test(page), 'render reads closure var cur')
+ok(/function byAk\(ak\)\{[\s\S]*?getAttribute\("data-ak"\)===ak/.test(page), 'byAk compares getAttribute("data-ak") without selector interpolation')
+ok(!/querySelector\(['"]\[data-ak=/.test(page), 'no unsafe querySelector("[data-ak=...") remains')
+const byAkMatch = /(function byAk\(ak\)\{[\s\S]*?\})\s*function refocus/.exec(page)
+ok(byAkMatch, 'byAk helper extracted from page')
+if (byAkMatch) {
+  let focused = null
+  const special = 'bar:T1:agent "q"\\x@123'
+  const el = { getAttribute(k) { return k === 'data-ak' ? special : null }, focus() { focused = this } }
+  const fn = new Function('document', `${byAkMatch[1]}; return byAk`)({ querySelectorAll() { return [el] } })
+  ok(fn(special) === el, 'real byAk matches special chars (" and \\) without throwing SyntaxError')
+  ok(fn('missing') === null, 'real byAk returns null on miss')
+}
+if (failed) { console.log(`${failed} closure/selector check(s) failed`); process.exit(1) }
+console.log('page: closure cur & safe data-ak selector checks passed')
 JS
 
 page="$dash/orch-dashboard.html"
@@ -301,7 +371,7 @@ if grep -Eq 'https?://' "$page"; then echo "dashboard.sh: the page names an http
 if grep -Eq 'type="module"|fetch\(|XMLHttpRequest|import\(' "$page"; then echo "dashboard.sh: the page uses a module, fetch or XHR"; exit 1; fi
 grep -qF 'status.js unreachable' "$page" || { echo "dashboard.sh: the page lost the unreachable note"; exit 1; }
 if grep -qF 'mockPast' "$page"; then echo "dashboard.sh: the mock data is back in the page"; exit 1; fi
-grep -qF 's.src="status.js?t="+Date.now();' "$page" && grep -qF 'setInterval(poll,1500);' "$page" ||
+grep -qF 's.src="status.js?t="+Date.now()+"&n="+seq;' "$page" && grep -qF 'setInterval(poll,1500);' "$page" ||
     { echo "dashboard.sh: the page does not re-read status.js every 1.5 s"; exit 1; }
 node -e '
   global.window = {}; require(process.argv[1]); const O = window.ORCH

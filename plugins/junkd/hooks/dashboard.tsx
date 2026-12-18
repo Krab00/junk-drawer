@@ -65,6 +65,7 @@ const D = {
   debounce: null as { cancel(): void } | null,
   writing: null as Promise<WriteResult> | null,
   dirty: false,
+  ended: false,
   epoch: 0,
 }
 function resetDashboard(): void {
@@ -72,7 +73,7 @@ function resetDashboard(): void {
   D.debounce?.cancel()
   Object.assign(D, {
     dir: '', phases: Object.create(null), seen: new Map(), events: [], before: [], ids: [],
-    sids: new Set(), timer: null, debounce: null, writing: null, dirty: false, epoch: D.epoch + 1,
+    sids: new Set(), timer: null, debounce: null, writing: null, dirty: false, ended: false, epoch: D.epoch + 1,
   })
 }
 
@@ -400,12 +401,12 @@ export async function dashboardWrite($: $): Promise<WriteResult> {
 
 // Debounced write trigger (250 ms default) coalesced into the single-flight writer.
 export function scheduleDashboardWrite($: $, delayMs = WRITE_DEBOUNCE_MS): void {
-  if (!O.enabled) return
+  if (!O.enabled || D.ended) return
   cancelScheduledWrite()
   const myEpoch = D.epoch
   D.debounce = $.clock.after(delayMs, () => {
     D.debounce = null
-    if (D.epoch !== myEpoch || !O.enabled) return
+    if (D.epoch !== myEpoch || !O.enabled || D.ended) return
     void dashboardWrite($)
   })
 }
@@ -414,13 +415,17 @@ function stopTimer(): void {
   D.timer?.cancel()
   D.timer = null
 }
-async function tick($: $): Promise<void> {
+async function tick($: $, t: { cancel(): void }): Promise<void> {
   const r = await dashboardWrite($)
-  if (r === 'off' || r === 'closed') stopTimer()
+  if ((r === 'off' || r === 'closed') && D.timer === t) stopTimer()
 }
 function startTimer($: $): void {
   stopTimer()
-  D.timer = $.clock.every(O.dashboard_refresh * 1000, () => void tick($))
+  let t: { cancel(): void } | null = null
+  t = $.clock.every(O.dashboard_refresh * 1000, () => {
+    if (t) void tick($, t)
+  })
+  D.timer = t
 }
 
 // what the other files call -----------------------------------------------------------------------------------------
@@ -430,6 +435,7 @@ function startTimer($: $): void {
 // path either way. The answer is the command's text, '' when the toast said it.
 export async function dashboardOpen($: $): Promise<string> {
   if (!O.enabled) return DASH_OFF
+  D.ended = false
   try {
     const where = await dashDir($)
     if (!where) return '✗ dashboard: the repo folder could not be hashed (host-lib: no shasum, md5sum or md5)'
@@ -462,6 +468,7 @@ export function dashboardRetime($: $): void {
 }
 // The flag left by an earlier session (or bin/orch-status --open): the cadence starts again.
 export async function dashboardStart($: $): Promise<void> {
+  D.ended = false
   if ((await dashboardWrite($)) === 'written') startTimer($)
 }
 // A turn's end writes; one after a session.end (which cancelled the timer) starts the timer again.
@@ -472,9 +479,11 @@ export async function dashboardTurnEnd($: $): Promise<void> {
 // dashboard timer stays alive (and re-arms if `open` exists without a timer); any other session end stops the timer.
 export async function dashboardSessionEnd($: $, why?: string): Promise<void> {
   if (why === 'clear' || why === 'resume') {
+    D.ended = false
     if (!D.timer) await dashboardStart($)
     return
   }
+  D.ended = true
   stopTimer()
   cancelScheduledWrite()
   D.dirty = false
@@ -521,19 +530,19 @@ function mainCallMutatesDashboard(e: ToolCallInput): boolean {
   }
   if (e.tool === 'Bash') {
     const cmd = String(inp.command ?? inp.CommandLine ?? '')
-    return /\b(orch-state|orch-worktree)\b|\bgh\s+pr\b|(?:^|[\s/"'=])\.orch(?:\/|$|\s|["'])/.test(cmd)
+    return /\b(orch-state|orch-worktree|orch-sync|task-from-spec)\b|\bgh\s+pr\b|\bgit\s+(?:-C\s+\S+\s+)?(checkout|switch)\b|(?:^|[\s/"'=])\.orch(?:\/|$|\s|["'])/.test(cmd)
   }
   return false
 }
 // index.tsx's tool.call: subagents update last call/step/events and schedule a debounced dashboard write; main-loop
-// calls that mutate .orch/ or invoke orch-state/orch-worktree/gh pr also schedule a debounced write.
-// Never throws (tool.call's .catch would run the tool a second time).
+// calls that mutate .orch/ or invoke orch-state/orch-worktree/orch-sync/task-from-spec/gh pr/git checkout|switch also
+// schedule a debounced write. Never throws (tool.call's .catch would run the tool a second time).
 export async function dashboardToolCall($: $, e: ToolCallInput, r: ToolCallResult): Promise<void> {
   try {
     if (!O.enabled) return
     const id = (e as { agentId?: string }).agentId
     if (id === undefined) {
-      if (mainCallMutatesDashboard(e)) scheduleDashboardWrite($)
+      if (r.deny === undefined && mainCallMutatesDashboard(e)) scheduleDashboardWrite($)
       return
     }
     const now = await $.clock.now()
@@ -543,7 +552,7 @@ export async function dashboardToolCall($: $, e: ToolCallInput, r: ToolCallResul
     s.lastStep = stepOf(e.tool, e as unknown as Record<string, unknown>)
     s.events.unshift({ t: now, text: s.lastStep, kind: r.deny !== undefined ? 'fail' : 'info' })
     s.events.length = Math.min(s.events.length, MAX_AGENT_EVENTS)
-    scheduleDashboardWrite($)
+    if (r.deny === undefined) scheduleDashboardWrite($)
   } catch {}
 }
 

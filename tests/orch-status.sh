@@ -18,6 +18,7 @@ tmp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/cfg" ORCH_STATUS_NO_USAGE=1 ORCH_NOW_MS=1800000000000
 unset CODEX_THREAD_ID CODEX_HOME ORCH_SESSION ORCH_DASHBOARD_WINDOW_H JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+  CLAUDECODE CLAUDE_PLUGIN_ROOT \
   ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
   ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA SSH_CONNECTION SSH_TTY
 mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR"
@@ -648,6 +649,162 @@ big_dt=${big_res##* }
 [ "$big_rc" = 0 ]; ok $? "large transcript orch-status exits 0"
 python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 2.0 else 1)' "$big_dt"; ok $? "large >4MB transcript finishes fast (${big_dt}s < 2.0s)"
 expect "$tmp/out-big/status.js" 'S.agents.some(a => a.name === "Impl Big" && a.ctx === "100k" && a.model === "gemini-2.5-pro")' "large transcript captures tail tokens and model"
+
+# > 512 KiB TOOL_RESULT line after PLANNER_RESPONSE still reports tokens and model (2 MiB window vs old 256 KiB)
+mkdir -p "$big_app/brain/big-tail/.system_generated/logs"
+printf '{"id":"big-tail","type":"implementer","role":"Impl Tail","status":"running","spawned_at":1800000000000}\n' \
+  >"$big_jd/orch/_agents/root-big/big-tail.json"
+python3 - "$big_app/brain/big-tail/.system_generated/logs/transcript.jsonl" <<'PY'
+import sys
+p = sys.argv[1]
+with open(p, "w", encoding="utf-8") as f:
+    f.write('{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-2.5-flash","input_tokens":33000,"cache_read_tokens":44000}\n')
+    f.write('{"step_index":2,"source":"TOOL","type":"TOOL_RESULT","content":"' + ('y' * 700000) + '"}\n')
+PY
+(cd "$proj" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT ANTIGRAVITY_APP_DATA_DIR="$big_app" JD_DATA="$big_jd" JUNK_DRAWER_RUNTIME=agy ORCH_STATUS_NO_USAGE=1 ORCH_SESSION="root-big" "$bin" --no-open --out "$tmp/out-big-tail" >/dev/null 2>&1)
+expect "$tmp/out-big-tail/status.js" 'S.agents.some(a => a.name === "Impl Tail" && a.ctx === "77k" && a.model === "gemini-2.5-flash")' "transcript with >512 KiB trailing TOOL_RESULT still captures tokens and model"
+
+# ---------------------------------------------------------------- Blocker 1: Claude hooks skip & live status.js preservation
+mkdir -p "$claude_dash" "$CLAUDE_CONFIG_DIR/junkd/orch/_agents/sid-live"
+: > "$claude_dash/open"
+printf '{"type":"junkd:verify-coordinator","tokens":30000}\n' >"$CLAUDE_CONFIG_DIR/junkd/orch/_agents/sid-live/ver-T99.json"
+cat > "$claude_dash/status.js" <<'JS'
+window.ORCH = {"mock":false,"generatedAt":1799999900000,"repo":"auto-proj","branch":"main","window":{"start":1799913500000,"end":1799999900000},"tasks":[{"id":"T99","title":"Auto refreshed","column":"in_progress","implementer":"impl-T99","verifier":"ver-T99","worktree":".worktrees/T99","lastActivity":1799999900000,"phases":[{"agent":"impl-T99","model":"opus","kind":"implement","start":1799999800000,"end":1799999900000,"ctx":"42k","id":"a-live","open":true}]}],"agents":[{"id":"a-live","name":"impl-T99","role":"implementer","model":"opus","status":"running","lastCallSec":1,"ctx":"42k","events":[{"t":1799999850000,"text":"Edit foo.ts","kind":"info"}]},{"id":"a-stop","name":"ver-T99","role":"verify-coordinator","model":"sonnet","status":"running","lastCallSec":5,"ctx":"30k"}],"events":[{"t":1799999800000,"text":"impl-T99 started","kind":"info"}],"usage":{},"watchdog":{}};
+JS
+before_claude=$(cat "$claude_dash/status.js")
+(cd "$auto_proj" && CLAUDECODE=1 CLAUDE_PLUGIN_ROOT="$junkd" "$state_bin" set T99 in_progress >/dev/null)
+sleep 0.3
+[ "$(cat "$claude_dash/status.js")" = "$before_claude" ]; ok $? "orch-state inside active Claude hooks session skips clobbering Claude status.js"
+
+# External orch-status --no-open preserves phases, implementer, verifier, worktree, lastActivity, events, and running live agents not yet stopped
+(cd "$auto_proj" && ORCH_SESSION=sid-live "$bin" --no-open --out "$claude_dash" >/dev/null 2>&1)
+expect "$claude_dash/status.js" '
+  S.tasks.find(t => t.id === "T99").column === "in_progress" &&
+  S.tasks.find(t => t.id === "T99").implementer === "impl-T99" &&
+  S.tasks.find(t => t.id === "T99").verifier === "ver-T99" &&
+  S.tasks.find(t => t.id === "T99").worktree === ".worktrees/T99" &&
+  S.tasks.find(t => t.id === "T99").lastActivity === 1799999900000 &&
+  Array.isArray(S.tasks.find(t => t.id === "T99").phases) &&
+  S.tasks.find(t => t.id === "T99").phases[0].agent === "impl-T99" &&
+  S.events.length === 1 && S.events[0].text === "impl-T99 started" &&
+  S.agents.some(a => a.name === "impl-T99" && a.status === "running") &&
+  !S.agents.some(a => a.name === "ver-T99" && a.status === "running") &&
+  S.agents.some(a => a.name === "ver-T99" && a.status === "done")
+' "external orch-status preserves live phases, task metadata, events, and unstopped agents"
+rm -f "$claude_dash/open"
+
+# ---------------------------------------------------------------- Blocker 2: sha1sum fallback & cross-worktree refresh
+sha1_only="$tmp/sha1-only"
+mkdir -p "$sha1_only"
+for tool in bash printf md5sum sha1sum; do
+  p=$(command -v "$tool" 2>/dev/null) && [ -n "$p" ] && ln -sf "$p" "$sha1_only/$tool"
+done
+if [ -x "$sha1_only/sha1sum" ]; then
+  h_sha1=$(PATH="$sha1_only" bash -c '. "$1" && jd_hash8 "$2"' _ "$junkd/bin/host-lib" "/sample/repo")
+  h_py=$(python3 -c 'import hashlib,sys; print(hashlib.sha1(sys.argv[1].encode()).hexdigest()[:8])' "/sample/repo")
+  [ "$h_sha1" = "$h_py" ]; ok $? "host-lib jd_hash8 uses sha1sum when shasum is absent (matches hashlib.sha1)"
+fi
+
+cw_repo="$tmp/cw-repo"
+cw_sib="$tmp/cw-sib"
+mkdir -p "$cw_repo/.orch/tasks"
+git -C "$cw_repo" init -q -b main
+printf -- '---\ntasks_dir: .orch/tasks\n---\n' >"$cw_repo/.orch/config.md"
+printf -- '---\nid: CW1\ntitle: Cross worktree\nstatus: todo\n---\n' >"$cw_repo/.orch/tasks/CW1.md"
+git -C "$cw_repo" add -A
+git -C "$cw_repo" -c user.email=t@t -c user.name=t commit -qm "track orch"
+git -C "$cw_repo" worktree add -q "$cw_repo/.worktrees/orch" -b orch/run main
+git -C "$cw_repo" worktree add -q "$cw_sib" -b feat/sib main
+[ -f "$cw_repo/.worktrees/orch/.orch/tasks/CW1.md" ] && [ -f "$cw_sib/.orch/tasks/CW1.md" ]; ok $? "cross-worktree fixture has tracked .orch in worktrees"
+cw_hash=$(. "$junkd/bin/host-lib" && jd_hash8 "$cw_repo")
+cw_dash="$CLAUDE_CONFIG_DIR/junkd/orch/dashboard/$cw_hash"
+mkdir -p "$cw_dash"
+: > "$cw_dash/open"
+(cd "$cw_repo/.worktrees/orch" && "$state_bin" set CW1 in_progress >/dev/null)
+wait_js "$cw_dash/status.js" 'S.branch === "main" && S.tasks.some(t => t.id === "CW1" && t.column === "in_progress")'
+ok $? "orch-state inside .worktrees/orch (tracked .orch) refreshes main dashboard with main branch header"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$cw_dash/.write.lock" ] && break; sleep 0.05; done
+(cd "$cw_sib" && "$state_bin" set CW1 done >/dev/null)
+wait_js "$cw_dash/status.js" 'S.branch === "main" && S.tasks.some(t => t.id === "CW1" && t.column === "done")'
+ok $? "orch-state inside sibling worktree refreshes main dashboard with main branch header"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$cw_dash/.write.lock" ] && break; sleep 0.05; done
+rm -f "$cw_dash/open"
+
+# ---------------------------------------------------------------- Major 3: unset env vars & Codex child thread discovery
+auto_home="$tmp/auto-home"
+auto_hash2=$(. "$junkd/bin/host-lib" && jd_hash8 "$cw_repo")
+mkdir -p "$auto_home/.gemini/antigravity-cli/junk-drawer/orch/dashboard/$auto_hash2"
+: > "$auto_home/.gemini/antigravity-cli/junk-drawer/orch/dashboard/$auto_hash2/open"
+mkdir -p "$auto_home/.codex/junk-drawer/orch/dashboard/$auto_hash2/root-thr"
+: > "$auto_home/.codex/junk-drawer/orch/dashboard/$auto_hash2/root-thr/open"
+python3 - "$auto_home/.codex/state_5.sqlite" "$cw_repo" <<'PY'
+import sqlite3, sys
+db, repo = sys.argv[1], sys.argv[2]
+with sqlite3.connect(db) as c:
+    c.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, agent_nickname TEXT, agent_role TEXT, model TEXT, title TEXT, first_user_message TEXT)")
+    c.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)")
+    c.execute("INSERT INTO threads VALUES ('root-thr', ?, '', 'orchestrator', 'gpt-5', 'root', 'hi')", (repo,))
+    c.execute("INSERT INTO threads VALUES ('child-thr', ?, 'Worker', 'implementer', 'gpt-5', 'child', 'work')", (repo,))
+    c.execute("INSERT INTO thread_spawn_edges VALUES ('root-thr', 'child-thr', 'open')")
+    c.commit()
+PY
+(cd "$cw_repo" && env -u ANTIGRAVITY_APP_DATA_DIR -u JD_DATA -u CODEX_HOME -u JUNK_DRAWER_RUNTIME -u JD_HOST -u CLAUDE_CONFIG_DIR -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT \
+  HOME="$auto_home" CODEX_THREAD_ID="child-thr" "$state_bin" set CW1 blocked >/dev/null)
+wait_js "$auto_home/.gemini/antigravity-cli/junk-drawer/orch/dashboard/$auto_hash2/status.js" 'S.tasks.some(t => t.id === "CW1" && t.column === "blocked")'
+ok $? "orch-state with unset ANTIGRAVITY_APP_DATA_DIR refreshes default agy dashboard"
+wait_js "$auto_home/.codex/junk-drawer/orch/dashboard/$auto_hash2/root-thr/status.js" 'S.tasks.some(t => t.id === "CW1" && t.column === "blocked") && S.agents.length === 1 && S.agents[0].name.includes("child-thr")'
+ok $? "orch-state from Codex child thread with unset CODEX_HOME refreshes root dashboard with root ORCH_SESSION agents"
+for d in "$auto_home/.gemini/antigravity-cli/junk-drawer/orch/dashboard/$auto_hash2" "$auto_home/.codex/junk-drawer/orch/dashboard/$auto_hash2/root-thr"; do
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$d/.write.lock" ] && break; sleep 0.05; done
+done
+
+# ---------------------------------------------------------------- Major 6: >6 .dirty drain & Darwin GNU stat _lock_age
+dirty_out="$tmp/out-dirty"
+dirty_spy="$tmp/dirty-spy"
+mkdir -p "$dirty_spy" "$dirty_out"
+printf '0\n' > "$tmp/dirty.cnt"
+cat > "$dirty_spy/mv" <<SH
+#!/bin/sh
+n=\$(cat "$tmp/dirty.cnt")
+n=\$((n + 1))
+printf '%s\n' "\$n" > "$tmp/dirty.cnt"
+if [ "\$n" -le 7 ]; then
+  : > "$dirty_out/.dirty"
+fi
+exec $(command -v mv) "\$@"
+SH
+chmod +x "$dirty_spy/mv"
+(cd "$proj" && PATH="$dirty_spy:$PATH" "$bin" --no-open --out "$dirty_out" >/dev/null 2>&1); rc=$?
+ok "$rc" ">6 .dirty signals: initial orch-status exits 0"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+  [ "$(cat "$tmp/dirty.cnt")" -ge 8 ] && [ ! -e "$dirty_out/.dirty" ] && [ ! -d "$dirty_out/.write.lock" ] && break
+  sleep 0.05
+done
+[ "$(cat "$tmp/dirty.cnt")" -ge 8 ] && [ ! -e "$dirty_out/.dirty" ] && [ "$(ls -A "$dirty_out")" = status.js ]; ok $? ">6 .dirty signals drain via trailing refresh and leave no .dirty or lock stranded"
+expect "$dirty_out/status.js" 'S.tasks.length >= 3' ">6 .dirty drain writes final valid status.js"
+
+# Darwin GNU stat fallback in _lock_age (no ts file, uname=Darwin, stat rejects -f %m and supports -c %Y)
+gstat_spy="$tmp/gstat-spy"
+gstat_out="$tmp/out-gstat"
+mkdir -p "$gstat_spy" "$gstat_out/.write.lock"
+printf '#!/bin/sh\necho Darwin\n' > "$gstat_spy/uname"
+cat > "$gstat_spy/stat" <<'SH'
+#!/bin/sh
+if [ "$1" = "-f" ]; then
+  echo "stat: invalid option or filesystem info" >&2
+  exit 1
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%Y" ]; then
+  echo $(( $(date +%s) - 25 ))
+  exit 0
+fi
+exit 1
+SH
+chmod +x "$gstat_spy"/*
+(cd "$proj" && PATH="$gstat_spy:$PATH" "$bin" --no-open --out "$gstat_out" >/dev/null 2>&1); rc=$?
+ok "$rc" "Darwin GNU stat fallback in _lock_age recovers stale lock without ts file"
+expect "$gstat_out/status.js" 'S.tasks.length >= 3' "Darwin GNU stat fallback writes valid status.js"
+[ "$(ls -A "$gstat_out")" = status.js ]; ok $? "Darwin GNU stat fallback cleans up lock directory"
 
 echo "orch-status tests: $pass passed, $fails failed"
 [ "$fails" = 0 ] || exit 1

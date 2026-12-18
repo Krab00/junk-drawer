@@ -402,7 +402,7 @@
   <p>Every run ends with <strong>exactly one</strong> of these — an outer <code>/loop</code> driver
   keys off it:</p>
   <pre><code>BACKLOG: DRAINED   — no todo tasks remain
-BACKLOG: REMAINING — &lt;count&gt; (&lt;ids&gt;); resume: /junkd:orch &lt;mode&gt; [N] --base &lt;last-finished-branch&gt;
+BACKLOG: REMAINING — &lt;count&gt; (&lt;ids&gt;); resume: /junkd:orch &lt;mode&gt; [N] --base &lt;base | last-finished-branch&gt;
 BACKLOG: BLOCKED   — remaining tasks need a human: &lt;ids + one-line reasons&gt;</code></pre>
   <p><code>BLOCKED</code> (not <code>REMAINING</code>) is used when every remaining task is
   ineligible for a <em>human</em> reason — <code>blocked</code> after the round cap, or a

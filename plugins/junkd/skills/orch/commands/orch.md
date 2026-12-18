@@ -172,7 +172,7 @@ readiness are human decisions. The one exception is `auto_merge` on (§0): a tas
 To keep the base checkout clean, run the loop from an orchestrator worktree: if you are on the
 base branch, `git worktree add .worktrees/orch -b orch/run <base>` and `cd` there; do all
 bookkeeping (status edits, evidence, verification tables, PRs) from it. Task CODE still branches
-from `<base>` (or, in `chain`, the previous task's branch; after an auto-merge, the refreshed `origin/<base>`, §6) — **never** from `orch/run`. End of
+from `<base>` (or, in serial `chain` / a serial fallback, the previous task's branch; in `batch` and parallel `all` waves, `<base>` or after an auto-merge the refreshed `origin/<base>`, §6) — **never** from `orch/run`. End of
 run: if the backend pushes status upstream (`linear-mcp`), the orch branch is
 throwaway scratch — remove the worktree. If the backend is `adhoc`/`manifest` (the task files are
 the sole record), commit the task-file + evidence changes on `orch/run` and open a **draft** PR
@@ -545,7 +545,7 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
   `<base>` is never merged: it stays draft with the reason `stacked on unmerged <id>`. After a merge every diff and
   scope uses `origin/<base>`, never a stale local `<base>`. `<base>` is never a task branch: a run whose `--base`
   starts with the config's `branch_prefix` (a resume onto a held task) has auto-merge off.
-- **Direction check, `all` or `--single-pr` only, end of run:** when `.orch/config.md` declares `specs:`, run the direction check (`/junkd:direction`; `$direction` on Codex, `/skill:direction` on Kimi Code, `/direction` on OpenCode) after the last task resolves and before the PR step and the push, with `--head` the branch that holds the run's code (in `batch --single-pr` or parallel `all --single-pr`, the integration branch once merged; in serial `chain`, the last finished branch; in parallel `all` without `--single-pr`, `<base>` after auto-merge or the latest finished / integration branch). `batch`, `chain` and single-task runs do not run it unless the user asks. Its decisions stay open for the human; §7 quotes its last line. With the `direction` stage skipped (§0a) it does not run.
+- **Direction check, `all` or `--single-pr` only, end of run:** when `.orch/config.md` declares `specs:`, run the direction check (`/junkd:direction`; `$direction` on Codex, `/skill:direction` on Kimi Code, `/direction` on OpenCode) after the last task resolves and before the PR step and the push, with `--head` the branch that holds the run's code (in `batch --single-pr` or parallel `all --single-pr`, the integration branch once merged, or the last finished branch when `all` ran strictly as a serial `chain`; in serial `chain`, the last finished branch; in parallel `all` without `--single-pr`, `origin/<base>` after auto-merge, or per finished task branch / a temporary combined ref from `<base>` when `auto_merge` is off — never assuming an integration branch exists without `--single-pr`). `batch`, `chain` and single-task runs do not run it unless the user asks. Its decisions stay open for the human; §7 quotes its last line. With the `direction` stage skipped (§0a) it does not run.
 - **`--single-pr` only, end of run:** build the single PR (see **Single-PR mode**) before the push.
 - **Security gate, end of run (all modes):** when `.orch/config.md` declares `capabilities.security` and the `security` stage is on (§0a), run the **Security gate** after every task of this invocation is resolved, after the single-PR build and before the push.
 - **End of run (all modes):** `orch-sync push` — reflect statuses + post the verification tables
@@ -801,13 +801,13 @@ When stages were skipped (§0a), print `Stages skipped (user): <ids>` in the sum
 
 ```
 BACKLOG: DRAINED — no `todo` tasks remain
-BACKLOG: REMAINING — <count> (<ids>); resume: /junkd:orch <mode> [N] --base <last-finished-branch>
+BACKLOG: REMAINING — <count> (<ids>); resume: /junkd:orch <mode> [N] --base <base | last-finished-branch>
 BACKLOG: BLOCKED — remaining tasks need a human: <ids + one-line reasons>
 BACKLOG: WAITING — <id>: <N> questions in .orch/taskdraft/<id>/questions.md
 BACKLOG: BLOCKED — config: <the line of orch-state tasks-dir> (§0)
 ```
 
-The `REMAINING` resume command follows §6: `--base <base>` after an auto-merge of the last finished task, and the run's `--auto-merge` or `--no-auto-merge`.
+The `REMAINING` resume command follows §6: `--base <base>` in parallel `all` waves without `auto_merge` or after an auto-merge of the last finished task (and `--base <last-finished-branch>` when resuming a held serial `chain` or serial fallback), plus the run's `--auto-merge` or `--no-auto-merge`.
 
 `BLOCKED` (not `REMAINING`) when every remaining non-`done` task is ineligible for human reasons
 — `blocked` after the round cap, or a non-task-id `deps` prerequisite. A `/loop` driver must STOP on `DRAINED`, `BLOCKED` and `WAITING`; a human may ask for a retry (then §1 runs `reset-stale --blocked`,

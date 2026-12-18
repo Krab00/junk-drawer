@@ -305,7 +305,7 @@ Every run ends with **exactly one** of these — an outer `/loop` driver keys of
 
 ```
 BACKLOG: DRAINED   — no todo tasks remain
-BACKLOG: REMAINING — <count> (<ids>); resume: /junkd:orch <mode> [N] --base <last-finished-branch>
+BACKLOG: REMAINING — <count> (<ids>); resume: /junkd:orch <mode> [N] --base <base | last-finished-branch>
 BACKLOG: BLOCKED   — remaining tasks need a human: <ids + one-line reasons>
 ```
 

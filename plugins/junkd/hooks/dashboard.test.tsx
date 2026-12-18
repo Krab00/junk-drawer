@@ -254,6 +254,8 @@ function world(on: On, o: Opts = {}) {
     window: 1_000_000,
     onClear: undefined as (() => Promise<void>) | undefined,
     onWrite: undefined as ((path: string) => Promise<void> | void) | undefined,
+    onList: undefined as ((path: string) => Promise<void> | void) | undefined,
+    denyTool: undefined as ((e: unknown) => boolean) | undefined,
     fail: {} as Fail,
     hashes: {} as Record<string, string>, // a toplevel's own folder hash (else HASH)
   }
@@ -273,7 +275,8 @@ function world(on: On, o: Opts = {}) {
   })
   on('fs.exists', (_$, e) => ({ value: e.path in files || isDir(e.path) }))
   on('fs.stat', (_$, e) => ({ value: { kind: isDir(e.path) ? ('dir' as const) : ('file' as const), size: 0, mtimeMs: 0, isLink: false, realPath: e.path } }))
-  on('fs.list', (_$, e) => {
+  on('fs.list', async (_$, e) => {
+    if (rec.onList) await rec.onList(e.path)
     if (rec.fail.list && e.path === TASKS) throw new Error('EACCES')
     const base = `${e.path.replace(/\/+$/, '')}/`
     const names = new Map<string, 'file' | 'dir'>()
@@ -345,7 +348,7 @@ function world(on: On, o: Opts = {}) {
     return { value: rec.agents }
   })
   on('agent.spawn', (_$, e) => ({ model: e.model ?? rec.spawnModel, agentId: rec.nextAgent }))
-  on('tool.call', (_$, e) => ((e as { tool?: string }).tool === 'Denied' ? { deny: 'refused' } : { result: 'ok', text: 'ok' }) as never)
+  on('tool.call', (_$, e) => ((e as { tool?: string }).tool === 'Denied' || rec.denyTool?.(e) ? { deny: 'refused' } : { result: 'ok', text: 'ok' }) as never)
   on('command.run', async (_$, e) => {
     if (e.command === 'clear' && rec.onClear) {
       await rec.onClear()
@@ -1361,4 +1364,127 @@ test('concurrent dashboard writes serialize and coalesce cleanly via unique .tmp
   const s = status(rec)
   expect(s.agents.find(a => a.name === 'impl-T1')!.ctx).toBe('12k')
   expect(s.agents.some(a => a.name === 'impl-T2')).toBe(true)
+})
+
+test('r.deny skips redundant debounced writes while mainCallMutatesDashboard triggers on orch-sync, task-from-spec, and git checkout/switch', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  rec.nextAgent = 'r1'
+  rec.agents = [{ id: 'r1', type: 'junkd:implementer', name: 'impl-T3', description: '', status: 'running' }]
+  await spawn($, { name: 'impl-T3' })
+  expect(statusWrites(rec)).toBe(2)
+
+  // Denied main-loop orch-state and .orch/ Edit do not schedule writes
+  rec.denyTool = () => true
+  await $.tool.call({ tool: 'Bash', command: './bin/orch-state set T3 done' } as never)
+  await $.tool.call({ tool: 'Edit', file_path: `${TASKS}/T3.md` } as never)
+  // Denied subagent call still records fail event in memory without scheduling a redundant write
+  await $.tool.call({ tool: 'Bash', command: 'echo fail', agentId: 'r1' } as never)
+  await rec.clock.advance(500)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(2)
+
+  // Allowed orch-sync, task-from-spec, git checkout, and git switch each schedule debounced writes
+  rec.denyTool = undefined
+  let expected = 2
+  for (const command of [
+    './bin/orch-sync pull',
+    './bin/task-from-spec T3',
+    'git checkout -b task/T3',
+    'git -C /repo switch main',
+  ]) {
+    await $.tool.call({ tool: 'Bash', command } as never)
+    await rec.clock.advance(250)
+    await rec.clock.settle()
+    expected++
+    expect(statusWrites(rec), command).toBe(expected)
+  }
+  expect(status(rec).agents.find(a => a.id === 'r1')!.events).toEqual([{ t: T0, text: 'Bash echo fail', kind: 'fail' }])
+})
+
+test('D.ended blocks post-exit debounce timers and resets on session.start, clear, or resume', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  expect(statusWrites(rec)).toBe(1)
+
+  // Pending 250ms debounce scheduled before real session.end is cancelled and blocked on exit
+  rec.files[`${TASKS}/T3.md`] = TASK('T3', 'in_progress')
+  await $.tool.call({ tool: 'Edit', file_path: `${TASKS}/T3.md` } as never)
+  await rec.clock.advance(100)
+  await $.session.end({ sessionId: SID, reason: 'other' } as never)
+  await rec.clock.advance(500)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(1)
+
+  // Post-exit tool.call cannot schedule a debounce write while D.ended is true
+  await $.tool.call({ tool: 'Bash', command: './bin/orch-state set T3 done' } as never)
+  await rec.clock.advance(500)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(1)
+
+  // session.end('clear') resets D.ended and restarts updates
+  await $.session.end({ sessionId: SID, reason: 'clear' } as never)
+  expect(statusWrites(rec)).toBe(2)
+  await $.tool.call({ tool: 'Bash', command: './bin/orch-state set T3 done' } as never)
+  await rec.clock.advance(250)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(3)
+
+  // Real exit sets D.ended again; session.start resets it
+  await $.session.end({ sessionId: SID, reason: 'prompt_input_exit' } as never)
+  await $.tool.call({ tool: 'Edit', file_path: `${TASKS}/T3.md` } as never)
+  await rec.clock.advance(500)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(3)
+  await start($)
+  expect(statusWrites(rec)).toBe(4)
+  await $.tool.call({ tool: 'Edit', file_path: `${TASKS}/T3.md` } as never)
+  await rec.clock.advance(250)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(5)
+})
+
+test('rapid close and open while a timer tick is in flight does not kill the new timer', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  expect(statusWrites(rec)).toBe(1)
+
+  let markPaused!: () => void
+  const paused = new Promise<void>(resolve => { markPaused = resolve })
+  let releaseList!: () => void
+  const gate = new Promise<void>(resolve => { releaseList = resolve })
+  let pauseNextList = true
+  rec.onList = async p => {
+    if (pauseNextList && p === `${CFG}/junkd/orch/dashboard`) {
+      pauseNextList = false
+      markPaused()
+      await gate
+    }
+  }
+
+  // Advance 30s so the initial timer tick starts and pauses inside anyOpen()
+  await rec.clock.advance(30 * SEC)
+  await paused
+
+  // Close removes open and clears timer, then reopen immediately while the old tick is still in flight
+  await dash($, 'close')
+  expect(FLAG in rec.files).toBe(false)
+  const reopenP = dash($)
+  releaseList()
+  await reopenP
+  await rec.clock.settle()
+
+  const afterReopen = statusWrites(rec)
+  expect(FLAG in rec.files).toBe(true)
+
+  // The new timer must still be alive and keep ticking every 30s
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(afterReopen + 1)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(afterReopen + 2)
 })
