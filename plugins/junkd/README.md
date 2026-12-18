@@ -126,8 +126,11 @@ to disable the guard. Run the installed junkd skill’s `bin/junkd-cfg` by absol
 A guarded root can plan, interact with the user and manage native agents. Delegate tool work, including
 `.orch/` bookkeeping, to children. Exact installed helper paths permit current-project `ahandoff-ctl` arming,
 disarming and status, checkpoint save and load, current-thread `ctx-tokens`, and `junkd-cfg --codex` settings.
-Use the checkpoint skill’s quoted `JUNKD_CHECKPOINT` delimiter when saving Markdown. Factory controls and
-other project or transcript queries go to a child.
+Quote literal paths that contain spaces or shell punctuation. The guard checks explicit directory arguments against
+the working directory reported by the Codex hook. Run checkpoint save and load from the intended project directory,
+since the checkpoint helper uses the working directory where it runs. Use the checkpoint skill’s quoted
+`JUNKD_CHECKPOINT` delimiter when saving Markdown. Delegate factory controls and other project or transcript
+queries to a child.
 
 `orch_delegate_tools` allows exact MCP tool names and defaults to
 `mcp__mutualist__Agent,mcp__mutualist__Doctor`. Those names also enable standalone

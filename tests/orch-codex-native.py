@@ -111,7 +111,9 @@ def review(project, env, trust):
 
 
 def check(base, model):
-    home, codex, project = (base / name for name in ("home", "codex", "project"))
+    home = base / "home"
+    codex = base / "codex (cache) & 東京"
+    project = base / "client (archive) R&D 東京"
     for directory in (home, codex, project):
         directory.mkdir()
     env = {"HOME": str(home), "CODEX_HOME": str(codex), "PATH": os.environ["PATH"]}

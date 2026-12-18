@@ -79,6 +79,15 @@ checkpoint_id=ah-0123456789abcdef0123456789abcdef
 for action in arm disarm "interactive status" status; do
     shell allow "'$controller' --repo '$PWD' $action"
 done
+project="$tmp/client (archive) R&D 東京"
+mkdir "$project"
+(
+    cd "$project"
+    shell allow "'$controller' --repo '$project' arm"
+    shell allow "\"$tokens\" --codex --cwd \"$project\" -h"
+    shell deny "'$controller' --repo $project arm"
+)
+
 shell deny "'$controller' --repo '$PWD' start"
 shell deny "'$controller' --repo '$PWD' resume"
 shell deny "'$controller' --repo / status"
@@ -99,6 +108,7 @@ shell allow "'$cfg' --codex list --json"
 shell allow "'$cfg' --codex get handoff_threshold"
 shell allow "'$cfg' --codex set orch_guard=off"
 shell allow "'$cfg' --codex reset handoff_threshold"
+shell deny "'$cfg' --agy list"
 shell deny "'$cfg' --data-dir '$tmp' set orch_guard=off"
 shell deny "'$cfg' --codex set orch_guard=off; touch ran"
 for model in gpt-6.3-astra:high gpt-6.3-astra.1 astra@2026; do

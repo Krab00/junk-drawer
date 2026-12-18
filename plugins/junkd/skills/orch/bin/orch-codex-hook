@@ -26,6 +26,11 @@ NATIVE_TOOLS = PLANNING_TOOLS | AGENT_TOOLS | {
                  "wait_agent", "stop_agent", "interrupt_agent")
 }
 MUTUALIST_TOOLS = {"run": "mcp__mutualist__Agent", "doctor": "mcp__mutualist__Doctor"}
+# Shell punctuation and Unicode are literal within balanced quotes. Keep
+# expansion characters out of quoted arguments too.
+LITERAL_SHELL = re.compile(
+    r"""(?:[a-zA-Z0-9_./=,+:@ \t-]|'[^'\\$`!\x00\r\n]*'|"[^"\\$`!\x00\r\n]*")+"""
+)
 
 
 def settings_args(args):
@@ -70,7 +75,7 @@ def allowed_shell(command, cwd, delegates):
             return False
         header = header[:-len(heredoc)]
 
-    if not re.fullmatch(r"""[a-zA-Z0-9_./=,+:@ '"\t-]+""", header):
+    if not LITERAL_SHELL.fullmatch(header):
         return False
     try:
         words = shlex.split(header)
@@ -123,7 +128,8 @@ def main():
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny",
         "permissionDecisionReason": "orch: delegate implementation, verification, or other tool work to a child agent. "
-        "To disable the guard, run junkd-cfg --codex set orch_guard=off from your shell.",
+        "To disable the guard on user request, run the installed junkd skill’s absolute bin/junkd-cfg path "
+        "with --codex set orch_guard=off.",
     }}))
 
 
