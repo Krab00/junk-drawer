@@ -35,14 +35,16 @@ decide deny apply_patch '{"turn_id":"two","model":"gpt-7.2-astra-xhigh","tool_in
 for tool in update_plan request_user_input spawn_agent send_message followup_task multi_agent_v1wait_agent list_agents; do
     decide allow "$tool"
 done
+decide deny spawn_agent_exec
 
 decide deny apply_patch &
 root_check=$!
-decide allow apply_patch '{"session_id":"child","agent_id":"one","agent_type":"worker"}' &
+decide allow apply_patch '{"session_id":"child","agent_id":"one"}' &
 child_check=$!
 wait "$root_check"
 wait "$child_check"
 decide allow apply_patch '{"model":"gpt-6.3-sol"}'
+decide allow apply_patch '{"model":"gpt-6.3-astral"}'
 "$cfg" --codex set orch_guard=always >/dev/null
 decide deny apply_patch '{"model":"gpt-6.3-sol"}'
 decide allow apply_patch '{"session_id":"child","agent_type":"worker"}'
