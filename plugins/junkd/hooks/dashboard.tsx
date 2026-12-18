@@ -6,8 +6,8 @@
 //   folder); a session in no repo uses `_none`.
 // - When: only while the dashboard is open (the `open` flag file: /junkd:dashboard writes it, `close` removes it,
 //   bin/orch-status --open writes it too), at each spawn, each agent's end and each turn's end, and every
-//   orch_dashboard_refresh seconds (5-600) on a timer the module owns, cancelled on session.end and on close. Nothing
-//   while orch_enabled is off.
+//   orch_dashboard_refresh seconds (5-600) on a timer the module owns, cancelled on session exit (`session.end` other
+//   than `clear`/`resume`) and on close. Nothing while orch_enabled is off.
 // - What: the phases each spawn opens on its task (implement, verify, fix, done; dashboard.ts kindOf) and its end
 //   closes (killed when it failed, was killed, or left the list with no SubagentStop record), kept in status.js
 //   itself: the first write of a module reads the file back and merges, so a /reload-plugins keeps the history.
@@ -58,11 +58,12 @@ const D = {
   events: [] as DashEvent[],
   before: [] as DashAgent[], // the agents of the status.js read back
   ids: [] as string[], // the task ids of the last store read
+  sids: new Set<string>(), // session ids seen in this process (survives /clear so hasRecord still finds prior stops)
   timer: null as { cancel(): void } | null,
 }
 function resetDashboard(): void {
   D.timer?.cancel()
-  Object.assign(D, { dir: '', phases: Object.create(null), seen: new Map(), events: [], before: [], ids: [], timer: null })
+  Object.assign(D, { dir: '', phases: Object.create(null), seen: new Map(), events: [], before: [], ids: [], sids: new Set(), timer: null })
 }
 
 let home = ''
@@ -111,17 +112,22 @@ async function dashDir($: $): Promise<{ dir: string; top: string } | undefined> 
 // writes a record of its own at the same path when it declares an agent dead (a deadNote): that marks a death, not a
 // stop, as watchdog.tsx's savedAt reads it. So a record that is not JSON, or has a deadNote, is none.
 async function hasRecord($: $, id: string): Promise<boolean> {
-  const sid = await $.session.id().catch(() => '')
-  if (!/^[A-Za-z0-9_-]+$/.test(sid) || !/^[A-Za-z0-9_-]+$/.test(id)) return false
-  const text = await $.fs.read(`${await configDir($)}/junkd/orch/_agents/${sid}/${id}.json`).catch(() => undefined)
-  if (text === undefined) return false
-  // ponytail: a record that exists but does not parse is none, as in the watchdog (the stop script always writes JSON)
-  try {
-    const saved = JSON.parse(text) as unknown
-    return typeof saved === 'object' && saved !== null && !('deadNote' in saved)
-  } catch {
-    return false
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) return false
+  const cur = await $.session.id().catch(() => '')
+  if (/^[A-Za-z0-9_-]+$/.test(cur)) D.sids.add(cur)
+  const candidates = /^[A-Za-z0-9_-]+$/.test(cur) ? [cur, ...[...D.sids].filter(s => s !== cur)] : [...D.sids]
+  if (!candidates.length) return false
+  const cfg = await configDir($)
+  for (const sid of candidates) {
+    const text = await $.fs.read(`${cfg}/junkd/orch/_agents/${sid}/${id}.json`).catch(() => undefined)
+    if (text === undefined) continue
+    // ponytail: a record that exists but does not parse (or has a deadNote) is none, as in the watchdog (the stop script always writes JSON)
+    try {
+      const saved = JSON.parse(text) as unknown
+      if (typeof saved === 'object' && saved !== null && !('deadNote' in saved)) return true
+    } catch {}
   }
+  return false
 }
 
 // the store ---------------------------------------------------------------------------------------------------------
@@ -318,6 +324,8 @@ export async function dashboardWrite($: $): Promise<WriteResult> {
     if (!where) return 'nowhere'
     if (!(await $.fs.exists(`${where.dir}/open`).catch(() => false))) return 'closed'
     await loadPrevious($, where.dir)
+    const sid = await $.session.id().catch(() => '')
+    if (/^[A-Za-z0-9_-]+$/.test(sid)) D.sids.add(sid)
     const now = await $.clock.now()
     const listed = await $.agent.list().catch(() => undefined)
     if (listed) await noteAgents($, listed, now)
@@ -403,7 +411,13 @@ export async function dashboardStart($: $): Promise<void> {
 export async function dashboardTurnEnd($: $): Promise<void> {
   if ((await dashboardWrite($)) === 'written' && !D.timer) startTimer($)
 }
-export function dashboardSessionEnd(): void {
+// tools-pane.tsx's session.end: /clear and /resume continue in the same process (no session.start), so the
+// dashboard timer stays alive (and re-arms if `open` exists without a timer); any other session end stops the timer.
+export async function dashboardSessionEnd($: $, why?: string): Promise<void> {
+  if (why === 'clear' || why === 'resume') {
+    if (!D.timer) await dashboardStart($)
+    return
+  }
   stopTimer()
 }
 
@@ -412,6 +426,8 @@ export function dashboardSessionEnd(): void {
 export async function dashboardSpawned($: $, e: AgentSpawnInput, r: AgentSpawnResult): Promise<void> {
   try {
     if (!O.enabled || r.agentId === undefined) return
+    const sid = await $.session.id().catch(() => '')
+    if (/^[A-Za-z0-9_-]+$/.test(sid)) D.sids.add(sid)
     const now = await $.clock.now()
     const cwd = e.cwd ?? (await $.session.cwd().catch(() => ''))
     const name = e.name || e.description || r.agentId

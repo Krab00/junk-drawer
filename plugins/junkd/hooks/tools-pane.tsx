@@ -286,7 +286,7 @@ export function registerTools(on: On, options: Record<string, unknown>): void {
   // A /clear or a /resume ends the session and the process goes on under another, with no session.start: the counters
   // and the agents seen start over. The folds and the selection stay.
   on('session.end', async ($, end, next) => {
-    dashboardSessionEnd() // the module's one session.end hook: the orch dashboard's timer stops too
+    await dashboardSessionEnd($, end.reason) // /clear and /resume keep the orch dashboard alive; any other end stops its timer
     if (end.reason === 'resume' || end.reason === 'clear') {
       T.counters = emptyCounters()
       T.seen = Object.create(null)

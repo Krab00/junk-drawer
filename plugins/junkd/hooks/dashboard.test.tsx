@@ -249,6 +249,10 @@ function world(on: On, o: Opts = {}) {
     nextAgent: 'a1',
     spawnModel: 'claude-haiku-5-5',
     rateLimits: [{ kind: 'five_hour', percentUsed: 41.6 }, { kind: 'seven_day', percentUsed: 12 }],
+    sid: SID,
+    tokens: undefined as number | undefined,
+    window: 1_000_000,
+    onClear: undefined as (() => Promise<void>) | undefined,
     fail: {} as Fail,
     hashes: {} as Record<string, string>, // a toplevel's own folder hash (else HASH)
   }
@@ -324,11 +328,14 @@ function world(on: On, o: Opts = {}) {
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, ev) => ({ sessionId: ev.sessionId }))
   on('session.cwd', () => ({ value: rec.cwd }))
-  on('session.id', () => ({ value: SID }))
+  on('session.id', () => ({ value: rec.sid }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
   on('session.usage', () => {
     if (rec.fail.usage) throw new Error('no usage')
-    return { value: { startedAt: 0, context: { breakdown: { mcpTools: [] } }, rateLimits: rec.rateLimits } as never }
+    const ctx = rec.tokens === undefined
+      ? { breakdown: { mcpTools: [] } }
+      : { tokens: rec.tokens, window: rec.window, percent: Math.round((rec.tokens / rec.window) * 100), breakdown: { mcpTools: [] } }
+    return { value: { startedAt: 0, context: ctx, rateLimits: rec.rateLimits } as never }
   })
   on('turn.complete', (_$, e) => ({ text: e.answer }) as never)
   on('agent.list', () => {
@@ -337,7 +344,13 @@ function world(on: On, o: Opts = {}) {
   })
   on('agent.spawn', (_$, e) => ({ model: e.model ?? rec.spawnModel, agentId: rec.nextAgent }))
   on('tool.call', (_$, e) => ((e as { tool?: string }).tool === 'Denied' ? { deny: 'refused' } : { result: 'ok', text: 'ok' }) as never)
-  on('command.run', (_$, e) => ({ text: `ran ${e.command}` }))
+  on('command.run', async (_$, e) => {
+    if (e.command === 'clear' && rec.onClear) {
+      await rec.onClear()
+      return { text: '' }
+    }
+    return { text: `ran ${e.command}` }
+  })
   on('classic.SubagentStop', () => ({}))
   on('ui.render', ($, e) => $.ui.resolve(e).Box({ key: 'engine' }))
   return rec
@@ -1139,4 +1152,99 @@ test('the orch pane\'s dashboard fields: a number is set (clamped), "abc" and ""
   } finally {
     await ui.unmount()
   }
+})
+
+// /clear and /resume survival (ahandoff rotation & manual clear/resume) ------------------------------------------------
+
+test('session.end with reason clear or resume keeps the dashboard open and refreshing on its timer without turn.complete; real exit stops it', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  rec.nextAgent = 'c1'
+  rec.agents = [{ id: 'c1', type: 'junkd:implementer', name: 'impl-T3', description: '', status: 'running' }]
+  await spawn($, { name: 'impl-T3' })
+  const beforeClear = statusWrites(rec)
+  expect(beforeClear).toBe(2)
+
+  // Manual /clear: open flag stays, timer keeps firing without any turn.complete
+  await $.session.end({ sessionId: SID, reason: 'clear' } as never)
+  expect(FLAG in rec.files).toBe(true)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(beforeClear + 1)
+  expect(status(rec).generatedAt).toBe(T0 + 30 * SEC)
+  expect(task(rec, 'T3')!.phases![0]!.agent).toBe('impl-T3')
+
+  // /resume: open flag stays, timer keeps firing without any turn.complete
+  await $.session.end({ sessionId: SID, reason: 'resume' } as never)
+  expect(FLAG in rec.files).toBe(true)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(beforeClear + 2)
+  expect(status(rec).generatedAt).toBe(T0 + 60 * SEC)
+
+  // Real session exit (other and prompt_input_exit) stops the timer
+  await $.session.end({ sessionId: SID, reason: 'prompt_input_exit' } as never)
+  await rec.clock.advance(5 * 60 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(beforeClear + 2)
+})
+
+test('active ahandoff /clear rotation keeps the dashboard open, keeps phases, and refreshes status.js on timer ticks without turn.complete', async ($, on) => {
+  const rec = world(on)
+  const handoffPath = `${CFG}/handoffs/2026-12-18_07-00_abcdef12.md`
+  rec.onClear = async () => {
+    const oldSid = rec.sid
+    rec.sid = 'sess-2'
+    await $.session.end({ sessionId: oldSid, reason: 'clear' } as never)
+  }
+  await start($)
+  await dash($)
+  rec.nextAgent = 'a1'
+  rec.agents = [{ id: 'a1', type: 'junkd:implementer', name: 'impl-T3', description: '', status: 'running' }]
+  await spawn($, { name: 'impl-T3' })
+
+  // Arm ahandoff, hit the 300k threshold, write the handoff file, and end the turn so continueFrom issues /clear
+  await run($, 'junkd:ahandoff')
+  rec.tokens = 350_000
+  await turnEnd($)
+  await rec.clock.settle()
+  await $.tool.call({ tool: 'Write', file_path: handoffPath, content: '# handoff\n' } as never)
+  rec.files[handoffPath] = '# handoff\n'
+  await turnEnd($)
+  // Let continueFrom's sleep(0) -> /clear -> session.end('clear') -> handon run (no turnEnd after /clear)
+  await rec.clock.advance(1)
+  await rec.clock.settle()
+
+  expect(rec.sid).toBe('sess-2')
+  expect(FLAG in rec.files).toBe(true)
+  const afterClear = statusWrites(rec)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(afterClear + 1)
+  expect(status(rec).generatedAt).toBe(T0 + 30 * SEC)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(afterClear + 2)
+  expect(status(rec).generatedAt).toBe(T0 + 60 * SEC)
+  expect(task(rec, 'T3')!.phases![0]!.agent).toBe('impl-T3')
+
+  // An agent from the pre-/clear session whose SubagentStop record sits under the old sid is still recognized as done, not dead
+  rec.files[`${CFG}/junkd/orch/_agents/${SID}/a1.json`] = record(42_000)
+  rec.agents = []
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(status(rec).agents.find(a => a.id === 'a1')!.status).toBe('done')
+})
+
+test('when open exists without an active timer (e.g. external orch-status --open), session.end clear re-arms the timer', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  expect(statusWrites(rec)).toBe(0)
+  rec.files[FLAG] = ''
+  await $.session.end({ sessionId: SID, reason: 'clear' } as never)
+  expect(statusWrites(rec)).toBe(1)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(2)
 })
