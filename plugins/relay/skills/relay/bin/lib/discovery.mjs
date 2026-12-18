@@ -49,8 +49,6 @@ export const INJECTION_OVERLAY_KEYS = new Set([
 ]);
 
 export const RELAY_SECRET_ENV_KEYS = new Set([
-  'ASV_API_KEY',
-  'ASV2_API_KEY',
   'RELAY_API_KEY',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',

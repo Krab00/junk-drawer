@@ -1514,12 +1514,12 @@ test('relaySocketPath: follows exact RELAY_SOCK > RELAY_STATE_DIR > RELAY_HOME >
 test('mapRelayJobs & isRelayPuppet: maps relay 0.1.1 and 0.2.0 fields, scopes to repo/worktrees, and identifies relay:runner puppets', () => {
   const jobs = [
     {
-      job_id: 'job_1', label: 'lint-fix', status: 'running', cwd: '/repo', model: 'swift-qwen4-35b-a3b',
+      job_id: 'job_1', label: 'lint-fix', status: 'running', cwd: '/repo', model: 'coder-35b',
       active_step_label: 'Running eslint', usage: { total_tokens: 14_200 }, started_at: T0 - 30_000, updated_at: T0 - 5_000,
       tool_calls: [{ tool: 'npm run lint', exit_code: 0, started_at: T0 - 10_000 }],
     },
     {
-      job_id: 'job_2', status: 'waiting_for_boss', cwd: '/repo/.worktrees/T2', model: 'asv2.5-coder',
+      job_id: 'job_2', status: 'waiting_for_boss', cwd: '/repo/.worktrees/T2', model: 'openai-compat',
       pending_question: 'Proceed with migration?', steps: 2, started_at: T0 - 60_000, updated_at: T0 - 15_000,
     },
     {
@@ -1532,7 +1532,7 @@ test('mapRelayJobs & isRelayPuppet: maps relay 0.1.1 and 0.2.0 fields, scopes to
   const mapped = mapRelayJobs(jobs, { now: T0, roots: ['/repo'] })
   expect(mapped.map(a => a.id)).toEqual(['job_1', 'job_2', 'job_3'])
   expect(mapped[0]).toMatchObject({
-    id: 'job_1', name: 'lint-fix', role: 'relay', model: 'swift-qwen4-35b-a3b', status: 'running',
+    id: 'job_1', name: 'lint-fix', role: 'relay', model: 'coder-35b', status: 'running',
     lastStep: 'Running eslint', tokens: 14_200, ctx: '14k', lastCallSec: 5, source: 'relay',
     events: [{ t: T0 - 10_000, text: 'npm run lint (exit 0)', kind: 'pass' }],
   })
@@ -1565,13 +1565,13 @@ test('dashboard.tsx merges live relay jobs when relayd.sock exists and deduplica
   rec.worktrees = [REPO, `${REPO}/.worktrees/T2`]
   rec.relayJobs = [
     {
-      job_id: 'job_r1', label: 'audit-sql', status: 'running', cwd: REPO, model: 'asv2.5-coder',
+      job_id: 'job_r1', label: 'audit-sql', status: 'running', cwd: REPO, model: 'openai-compat',
       active_step_label: 'Inspect queries', usage: { total_tokens: 22_000 },
       started_at: T0 - 20_000, updated_at: T0 - 3_000,
       tool_calls: [{ id: 'tc1', tool: 'rg SELECT src/', status: 'completed', exit_code: 0, started_at: T0 - 8_000 }],
     },
     {
-      job_id: 'job_r2', status: 'waiting_for_boss', cwd: `${REPO}/.worktrees/T2`, model: 'swift-qwen4-35b-a3b',
+      job_id: 'job_r2', status: 'waiting_for_boss', cwd: `${REPO}/.worktrees/T2`, model: 'coder-35b',
       pending_question: 'Rewrite index?', started_at: T0 - 40_000, updated_at: T0 - 10_000,
     },
     {
@@ -1604,12 +1604,12 @@ test('dashboard.tsx merges live relay jobs when relayd.sock exists and deduplica
   expect(agents.some(a => a.id === 'i1' && a.name === 'impl-T2')).toBe(true) // normal subagent kept
   expect(agents.some(a => a.id === 'job_foreign')).toBe(false) // foreign repo excluded
   expect(agents.find(a => a.id === 'job_r1')).toMatchObject({
-    name: 'audit-sql', role: 'relay', model: 'asv2.5-coder', status: 'running',
+    name: 'audit-sql', role: 'relay', model: 'openai-compat', status: 'running',
     lastStep: 'Inspect queries', tokens: 22_000, ctx: '22k', source: 'relay',
     events: [{ t: T0 - 8_000, text: 'rg SELECT src/ (exit 0)', kind: 'pass' }],
   })
   expect(agents.find(a => a.id === 'job_r2')).toMatchObject({
-    name: 'job_r2', role: 'relay', model: 'swift-qwen4-35b-a3b', status: 'waiting',
+    name: 'job_r2', role: 'relay', model: 'coder-35b', status: 'waiting',
     lastStep: 'ask_boss: Rewrite index?', source: 'relay',
   })
 
@@ -1628,7 +1628,7 @@ test('dashboard.tsx does not resurrect stale source=relay agents from previous s
   rec.files[STATUS] = `window.ORCH = ${JSON.stringify({
     mock: false, generatedAt: T0 - 10_000, repo: 'repo', branch: 'main',
     window: { start: T0 - 24 * HOUR, end: T0 - 10_000 }, tasks: [], events: [], usage: {}, watchdog: {},
-    agents: [{ id: 'old_relay', name: 'old-relay', role: 'relay', model: 'asv2.5', status: 'running', lastCallSec: 5, ctx: '10k', source: 'relay' }],
+    agents: [{ id: 'old_relay', name: 'old-relay', role: 'relay', model: 'openai-compat', status: 'running', lastCallSec: 5, ctx: '10k', source: 'relay' }],
   })};\n`
   await start($)
   await rec.clock.settle()

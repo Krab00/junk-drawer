@@ -4,9 +4,9 @@ description: Spawn, steer, monitor, pause/answer (ask_boss), and resume concurre
 argument-hint: "[init | config | ps | start | send | status | wait | inbox | cancel | subscribe | context | mcp | doctor | shutdown]"
 ---
 
-# relay (0.2.0)
+# relay (0.2.1)
 
-`relay` orchestrates concurrent, non-blocking background workers multiplexed over a single `codex app-server` daemon (`./bin/relayd`) driven by `./bin/relayctl`. Its built-in loopback HTTP bridge translates OpenAI Responses API calls (`POST /v1/responses`) into streaming `/v1/chat/completions` SSE for `asv2.5` (`https://llm.elibra.ai/v1`, routing across both Mac Studio and GX10 models) or passes `/v1/responses` through directly (`wire_mode = "responses"`).
+`relay` orchestrates concurrent, non-blocking background workers multiplexed over a single `codex app-server` daemon (`./bin/relayd`) driven by `./bin/relayctl`. Its built-in loopback HTTP bridge translates OpenAI Responses API calls (`POST /v1/responses`) into streaming `/v1/chat/completions` SSE for any configured OpenAI-compatible gateway or passes `/v1/responses` through directly (`wire_mode = "responses"`).
 
 ## Host Workflows (Non-Blocking)
 
@@ -30,7 +30,7 @@ Invoke `./bin/relayctl` directly from this skill directory (`/relay:relay`, wher
    ```bash
    ./bin/relayctl start --cwd <dir> --caller-host agy --prompt "<task>"
    ```
-   Add `--read-only` for parallel audits/reviews in a shared directory, `--model <id>` to select a Mac Studio or GX10 model on `asv2.5`, or `--max-concurrent <1..64>` to throttle.
+   Add `--read-only` for parallel audits/reviews in a shared directory, `--model <id>` to select a model exposed by your configured gateway, or `--max-concurrent <1..64>` to throttle.
 2. **Reactive wakeup (never `sleep`-poll)**:
    Run the barrier in the background with `run_command` setting `WaitMsBeforeAsync: 500`:
    ```bash
@@ -75,7 +75,7 @@ Every worker resolves Skills and MCP servers with **`Repo > Plugin > Global`** p
   - `./bin/relayctl context --cwd <dir> [--caller-host <auto|claude|codex|agy>]`
   - `./bin/relayctl mcp`
 
-## `asv2.5` Configuration & Unified Home (`~/.junk-drawer/relay/`)
+## Configuration & Unified Home (`~/.junk-drawer/relay/`)
 
 Initialize or manage `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` (`0700` home/state dirs, `0600` atomic `config.json`) via `./bin/relayctl`:
 
@@ -84,9 +84,9 @@ Initialize or manage `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` 
 
 Precedence (highest to lowest):
 
-- `base_url`: `--base-url` -> `RELAY_BASE_URL` -> `ASV_BASE_URL` -> `${RELAY_CONFIG:-${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}/config.json}` -> `"https://llm.elibra.ai/v1"`
-- `api_key`: `--api-key` -> `ASV_API_KEY` -> `RELAY_API_KEY` -> `config.json` `api_key` / `api_key_file` -> empty (for unauthenticated local gateways)
-- `model`: `--model` -> `RELAY_MODEL` -> `ASV_MODEL` -> `config.json` `model` (any `asv2.5` Mac Studio or GX10 model ID returned by `GET <base_url>/models`)
+- `base_url`: `--base-url` -> `RELAY_BASE_URL` -> `${RELAY_CONFIG:-${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}/config.json}` -> `""` (unset; fails closed on worker launch or `--probe` until configured, e.g. `http://localhost:4000/v1` or `https://openrouter.ai/api/v1`)
+- `api_key`: `--api-key` -> `RELAY_API_KEY` -> `config.json` `api_key` / `api_key_file` -> empty (for unauthenticated local gateways)
+- `model`: `--model` -> `RELAY_MODEL` -> `config.json` `model` (any model ID returned by `GET <base_url>/models`)
 - `max_concurrent`: `--max-concurrent` -> `RELAY_MAX_CONCURRENT` -> `config.json` `max_concurrent` -> `8` (FIFO semaphore, `1..64`)
 - `wire_mode`: `--wire-mode` -> `RELAY_WIRE_MODE` -> `config.json` `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
 - State & socket: `${RELAY_STATE_DIR:-<relay_home>/state}` (`0700`) holding `relayd.sock` (`0600`), `relayd.pid`/`lock`/`log`, and isolated `codex-home/` (on Linux, auto-falls back to `features.use_legacy_landlock = true` when AppArmor/userns blocks `bwrap`; override with `RELAY_LINUX_SANDBOX=auto|bwrap|landlock`)
@@ -95,5 +95,5 @@ Precedence (highest to lowest):
 
 1. Concurrent write workers **must** target disjoint working directories (such as separate git worktrees via `--cwd`); concurrent `--read-only` workers may share a directory.
 2. Never busy-poll with `sleep`; rely on Claude Code Mod auto-wakeup, background `wait --any` (`WaitMsBeforeAsync: 500` on `agy`), or blocking `wait --any` on Codex.
-3. Run `./bin/relayctl doctor --probe --json` (or `WorkerDoctor`) whenever daemon startup, `codex` binary availability, or `asv2.5` connectivity is unclear.
-4. Never echo, log, or commit `ASV_API_KEY` / `RELAY_API_KEY` in prompts, transcripts, or repository files.
+3. Run `./bin/relayctl doctor --probe --json` (or `WorkerDoctor`) whenever daemon startup, `codex` binary availability, or upstream gateway connectivity is unclear.
+4. Never echo, log, or commit `RELAY_API_KEY` in prompts, transcripts, or repository files.

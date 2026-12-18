@@ -106,7 +106,7 @@ test('AC2: WorkerStart is non-blocking, runs concurrently, shares one subscriber
   expect(w.opens).toHaveLength(1)
   expect(w.opens[0]!.closed).toBe(false)
   expect(w.opens[0]!.argv).toEqual([RELAYCTL, 'subscribe'])
-  expect(w.opens[0]!.env).toEqual({ ASV_API_KEY: KEY, RELAY_API_KEY: KEY })
+  expect(w.opens[0]!.env).toEqual({ RELAY_API_KEY: KEY })
 
   expect(w.runs).toHaveLength(2)
   const run1 = w.runs.find(r => r.argv.includes('Audit auth'))!
@@ -124,7 +124,7 @@ test('AC2: WorkerStart is non-blocking, runs concurrently, shares one subscriber
   expect(run1.argv).toContain('--read-only')
   expect(run1.argv[run1.argv.indexOf('--instructions') + 1]).toBe('Focus on sessions')
   expect(run1.argv.join(' ')).not.toContain(KEY)
-  expect(run1.env).toEqual({ ASV_API_KEY: KEY, RELAY_API_KEY: KEY })
+  expect(run1.env).toEqual({ RELAY_API_KEY: KEY })
 
   const run2 = w.runs.find(r => r.argv.includes('Check bridge'))!
   expect(run2.argv[run2.argv.indexOf('--base-url') + 1]).toBe('https://override.example.invalid/v1')
@@ -141,7 +141,6 @@ test('AC2: WorkerStart is non-blocking, runs concurrently, shares one subscriber
 
 test('AC2: resolves bin/relayctl fallback when skills/relay/bin/relayctl is absent, and honors env overrides when plugin defaults are unchanged', {
   options: {
-    base_url: 'https://llm.elibra.ai/v1',
     max_concurrent: 8,
     wire_mode: 'chat_bridge',
   },
@@ -186,7 +185,7 @@ test('AC2: resolves bin/relayctl fallback when skills/relay/bin/relayctl is abse
   expect(run2.argv[run2.argv.indexOf('--model') + 1]).toBe('model-v2')
   expect(run2.argv[run2.argv.indexOf('--max-concurrent') + 1]).toBe('3')
   expect(run2.argv[run2.argv.indexOf('--wire-mode') + 1]).toBe('responses')
-  expect(run2.env).toEqual({ ASV_API_KEY: 'new-secret-xyz', RELAY_API_KEY: 'new-secret-xyz' })
+  expect(run2.env).toEqual({ RELAY_API_KEY: 'new-secret-xyz' })
 
   await endSession($)
 })
@@ -450,7 +449,7 @@ test('AC2: WorkerSend follow-up turn resets wake state; WorkerStatus, WorkerCanc
   expect(docRun.argv).toContain('--probe')
   expect(docRun.argv).toContain('--no-spawn')
   expect(docRun.argv.join(' ')).not.toContain(KEY)
-  expect(docRun.env).toEqual({ ASV_API_KEY: KEY, RELAY_API_KEY: KEY })
+  expect(docRun.env).toEqual({ RELAY_API_KEY: KEY })
 
   await endSession($)
 })
@@ -593,7 +592,6 @@ test('AC2: invalid initial plugin options fail closed on WorkerStart and WorkerD
 })
 
 test('RLY-06 BLOCKER 4: WorkerStart, WorkerSend, WorkerStatus, and WorkerCancel redact knownSecrets from userConfig, config.set, env, and config.json', OPTS, async ($, on) => {
-  const ENV_ASV_SECRET = 'env-asv-secret-999'
   const ENV_RELAY_SECRET = 'env-relay-secret-888'
   const CFG_FILE_SECRET = 'cfg-file-secret-777'
   const SET_SECRET = 'config-set-secret-666'
@@ -603,7 +601,6 @@ test('RLY-06 BLOCKER 4: WorkerStart, WorkerSend, WorkerStatus, and WorkerCancel 
     existingFiles: [RELAYCTL, cfgPath],
     env: {
       HOME: '/tmp/relay-test-home',
-      ASV_API_KEY: ENV_ASV_SECRET,
       RELAY_API_KEY: ENV_RELAY_SECRET,
     },
   })
@@ -614,7 +611,7 @@ test('RLY-06 BLOCKER 4: WorkerStart, WorkerSend, WorkerStatus, and WorkerCancel 
 
   w.exec = (argv) => {
     const cmd = argv[1]
-    const leaked = `keys: ${KEY} ${ENV_ASV_SECRET} ${ENV_RELAY_SECRET} ${CFG_FILE_SECRET} ${SET_SECRET}`
+    const leaked = `keys: ${KEY} ${ENV_RELAY_SECRET} ${CFG_FILE_SECRET} ${SET_SECRET}`
     if (cmd === 'start') {
       return { exitCode: 0, stdout: JSON.stringify({ job_id: 'job_sec_1', thread_id: 'thr_sec', status: 'running', note: leaked }), stderr: '' }
     }
@@ -633,7 +630,7 @@ test('RLY-06 BLOCKER 4: WorkerStart, WorkerSend, WorkerStatus, and WorkerCancel 
   await startSession($)
   await $.config.set({ key: 'relay.api_key', value: SET_SECRET })
 
-  const allSecrets = [KEY, ENV_ASV_SECRET, ENV_RELAY_SECRET, CFG_FILE_SECRET, SET_SECRET]
+  const allSecrets = [KEY, ENV_RELAY_SECRET, CFG_FILE_SECRET, SET_SECRET]
   const results = [
     await callTool($, 'WorkerStart', { prompt: 'Check secrets' }),
     await callTool($, 'WorkerSend', { job_id: 'job_sec_1', message: 'Steer check' }),
@@ -652,9 +649,8 @@ test('RLY-06 BLOCKER 4: WorkerStart, WorkerSend, WorkerStatus, and WorkerCancel 
   await endSession($)
 })
 
-test('RLY-06 BLOCKER 5: uncustomized manifest defaults omit --base-url/--wire-mode/--max-concurrent even without env vars (preserving config.json), while customized values emit flags', {
+test('RLY-06 BLOCKER 5: unset base_url and uncustomized manifest defaults omit --base-url/--wire-mode/--max-concurrent even without env vars (preserving config.json), while customized values emit flags', {
   options: {
-    base_url: 'https://llm.elibra.ai/v1',
     max_concurrent: 8,
     wire_mode: 'chat_bridge',
   },
@@ -676,13 +672,13 @@ test('RLY-06 BLOCKER 5: uncustomized manifest defaults omit --base-url/--wire-mo
   }
 
   // Once explicitly customized via config.set (even to a manifest-default value), flags ARE emitted.
-  await $.config.set({ key: 'relay.base_url', value: 'https://llm.elibra.ai/v1' })
+  await $.config.set({ key: 'relay.base_url', value: 'https://custom.example.invalid/v1' })
   await $.config.set({ key: 'relay.wire_mode', value: 'chat_bridge' })
   await $.config.set({ key: 'relay.max_concurrent', value: 8 })
   await callTool($, 'WorkerStart', { prompt: 'Explicitly customized' })
 
   const customRun = w.runs.at(-1)!
-  expect(customRun.argv[customRun.argv.indexOf('--base-url') + 1]).toBe('https://llm.elibra.ai/v1')
+  expect(customRun.argv[customRun.argv.indexOf('--base-url') + 1]).toBe('https://custom.example.invalid/v1')
   expect(customRun.argv[customRun.argv.indexOf('--wire-mode') + 1]).toBe('chat_bridge')
   expect(customRun.argv[customRun.argv.indexOf('--max-concurrent') + 1]).toBe('8')
 

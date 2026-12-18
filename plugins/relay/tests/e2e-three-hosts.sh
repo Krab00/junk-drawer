@@ -2,8 +2,8 @@
 # End-to-end 3-host packaging & live CLI verification for plugins/relay:
 #   Test 1: Claude Code manifest/mod validation, Antigravity CLI (agy) staging + strict validation,
 #           Codex CLI plugin install + symlink-free skill cache copy, and direct ./bin/relayctl parity.
-#   Test 2: Live relayctl CLI workflow against real `codex app-server` + loopback mock `asv2.5`:
-#           doctor --json default https://llm.elibra.ai/v1 + ASV_API_KEY + --probe override,
+#   Test 2: Live relayctl CLI workflow against real `codex app-server` + loopback mock gateway:
+#           doctor --json fail-closed default (unset base_url) + RELAY_API_KEY + --probe override,
 #           non-blocking start, mid-turn send (turn/steer), ask_boss -> background wait --any
 #           reactive wakeup -> send reply -> done, 3-host shared SKILL.md + trusted repo .mcp.json
 #           single-PID pooling across --caller-host agy & codex, fail-closed Trust Gate, and inbox drain.
@@ -118,8 +118,8 @@ noh=(
     -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID
     -u ANTIGRAVITY_APP_DATA_DIR -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA
     -u PLUGIN_ROOT -u PLUGIN_DATA -u AGY_PLUGINS_DIR
-    -u RELAY_BASE_URL -u ASV_BASE_URL -u RELAY_API_KEY -u ASV_API_KEY
-    -u RELAY_MODEL -u ASV_MODEL -u RELAY_WIRE_MODE -u RELAY_MAX_CONCURRENT
+    -u RELAY_BASE_URL -u RELAY_API_KEY
+    -u RELAY_MODEL -u RELAY_WIRE_MODE -u RELAY_MAX_CONCURRENT
     -u RELAY_HOME -u JUNK_DRAWER_HOME -u RELAY_LINUX_SANDBOX
     -u RELAY_CONFIG -u RELAY_SOCK -u RELAY_STATE_DIR
     HOME="$fake_home"
@@ -207,13 +207,13 @@ fi
 ok
 
 # ---------------------------------------------------------------------------
-# Test 2: Live 3-Host E2E against real `codex app-server` + loopback mock asv2.5
+# Test 2: Live 3-Host E2E against real `codex app-server` + loopback mock gateway
 # ---------------------------------------------------------------------------
 
-# 2a. Loopback mock asv2.5 server (/v1/models + /v1/chat/completions SSE + file latches)
+# 2a. Loopback mock gateway server (/v1/models + /v1/chat/completions SSE + file latches)
 ctrl_dir="$tmp/mock-ctrl"
 mkdir -p "$ctrl_dir"
-mock_script="$tmp/mock-asv.mjs"
+mock_script="$tmp/mock-gateway.mjs"
 cat >"$mock_script" <<'JS'
 import fs from 'node:fs';
 import http from 'node:http';
@@ -292,7 +292,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ data: [{ id: 'qwen3-coder-asv' }, { id: 'glm-gx10' }] }));
+    res.end(JSON.stringify({ data: [{ id: 'coder-35b' }, { id: 'fast-model' }] }));
     return;
   }
 
@@ -427,53 +427,63 @@ process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 JS
 
-asv_key="asv-e2e-secret-do-not-leak-04"
-node "$mock_script" "$ctrl_dir" "$asv_key" &
+relay_key="relay-e2e-secret-do-not-leak-04"
+node "$mock_script" "$ctrl_dir" "$relay_key" &
 mock_pid=$!
-wait_for_file "$ctrl_dir/port" 250 || fail "mock asv2.5 server did not write port file"
+wait_for_file "$ctrl_dir/port" 250 || fail "mock gateway server did not write port file"
 mock_port=$(cat "$ctrl_dir/port" | tr -d '[:space:]')
 mock_base_url="http://127.0.0.1:${mock_port}/v1"
 
-# 2b. doctor --json verifying default https://llm.elibra.ai/v1 + ASV_API_KEY recognition (no leakage)
+# 2b. doctor --json verifying fail-closed unset base_url + RELAY_API_KEY recognition (no leakage)
 state_doc="$tmp/state-doc"
+set +e
 doc_default=$(
     cd "$agy_skill_dir" &&
-        "${noh[@]}" RELAY_STATE_DIR="$state_doc" RELAY_SOCK="$state_doc/relayd.sock" ASV_API_KEY="$asv_key" \
-        ./bin/relayctl doctor --json
-) || fail "relayctl doctor --json failed: $doc_default"
+        "${noh[@]}" RELAY_STATE_DIR="$state_doc" RELAY_SOCK="$state_doc/relayd.sock" RELAY_API_KEY="$relay_key" \
+        ./bin/relayctl doctor --probe --json
+)
+doc_rc=$?
+set -e
+[ "$doc_rc" -ne 0 ] || fail "doctor --probe with unset base_url unexpectedly exited 0: $doc_default"
 
 jq -e '
-    .ok == true and
+    .ok == false and
+    .base_url_configured == false and
     .codex.ok == true and
     .daemon.reachable == true and
     (.daemon.linux_sandbox.mode | type == "string") and
     (.daemon.linux_sandbox.reason | type == "string") and
-    .config.base_url == "https://llm.elibra.ai/v1" and
+    .config.base_url == "" and
+    .config.base_url_configured == false and
     .config.api_key_configured == true and
-    .config.wire_mode == "chat_bridge"
-' <<<"$doc_default" >/dev/null || fail "unexpected default doctor report: $doc_default"
-if grep -qF "$asv_key" <<<"$doc_default"; then
-    fail "doctor --json leaked ASV_API_KEY"
+    .config.wire_mode == "chat_bridge" and
+    .probe.ok == false and
+    (.probe.error | test("base_url is not configured"))
+' <<<"$doc_default" >/dev/null || fail "unexpected unconfigured doctor report: $doc_default"
+if grep -qF "$relay_key" <<<"$doc_default"; then
+    fail "doctor --json leaked RELAY_API_KEY"
 fi
 (cd "$agy_skill_dir" && "${noh[@]}" RELAY_STATE_DIR="$state_doc" RELAY_SOCK="$state_doc/relayd.sock" ./bin/relayctl shutdown >/dev/null) ||
     fail "failed to shut down state_doc daemon"
 ok
 
-# 2c. doctor --probe --json against loopback mock asv2.5 override
+# 2c. doctor --probe --json against loopback mock gateway override
 state_live="$tmp/state-live"
 doc_probe=$(
     cd "$agy_skill_dir" &&
         "${noh[@]}" RELAY_STATE_DIR="$state_live" RELAY_SOCK="$state_live/relayd.sock" \
-        ASV_API_KEY="$asv_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="qwen3-coder-asv" \
+        RELAY_API_KEY="$relay_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="coder-35b" \
         ./bin/relayctl doctor --probe --json
 ) || fail "relayctl doctor --probe --json failed: $doc_probe"
 
 jq -e --arg url "$mock_base_url" '
     .ok == true and
+    .base_url_configured == true and
     .daemon.reachable == true and
     .config.base_url == $url and
+    .config.base_url_configured == true and
     .config.api_key_configured == true and
-    .config.model == "qwen3-coder-asv" and
+    .config.model == "coder-35b" and
     .probe.ok == true and
     .probe.status == 200
 ' <<<"$doc_probe" >/dev/null || fail "unexpected doctor --probe report: $doc_probe"
@@ -536,13 +546,13 @@ printf '[projects.%s]\ntrust_level = "trusted"\n' "$(jq -Rn --arg ws "$workspace
 ctx_agy=$(
     cd "$agy_skill_dir" &&
         "${noh[@]}" RELAY_STATE_DIR="$state_live" RELAY_SOCK="$state_live/relayd.sock" \
-        ASV_API_KEY="$asv_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="qwen3-coder-asv" \
+        RELAY_API_KEY="$relay_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="coder-35b" \
         ./bin/relayctl context --cwd "$workspace" --caller-host agy
 )
 ctx_codex=$(
     cd "$codex_sim_skill" &&
         "${noh[@]}" RELAY_STATE_DIR="$state_live" RELAY_SOCK="$state_live/relayd.sock" \
-        ASV_API_KEY="$asv_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="qwen3-coder-asv" \
+        RELAY_API_KEY="$relay_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="coder-35b" \
         ./bin/relayctl context --cwd "$workspace" --caller-host codex
 )
 for ctx_out in "$ctx_agy" "$ctx_codex"; do
@@ -569,7 +579,7 @@ ok
 steer_start=$(
     cd "$agy_skill_dir" &&
         "${noh[@]}" RELAY_STATE_DIR="$state_live" RELAY_SOCK="$state_live/relayd.sock" \
-        ASV_API_KEY="$asv_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="qwen3-coder-asv" \
+        RELAY_API_KEY="$relay_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="coder-35b" \
         ./bin/relayctl start --cwd "$workspace" --read-only --caller-host agy --prompt "Execute [E2E_STEER]"
 ) || fail "relayctl start (steer) failed"
 jq -e '.status == "running" and (.job_id | length > 0) and (.thread_id | length > 0)' <<<"$steer_start" >/dev/null ||
@@ -600,7 +610,7 @@ ok
 boss_start=$(
     cd "$agy_skill_dir" &&
         "${noh[@]}" RELAY_STATE_DIR="$state_live" RELAY_SOCK="$state_live/relayd.sock" \
-        ASV_API_KEY="$asv_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="qwen3-coder-asv" \
+        RELAY_API_KEY="$relay_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="coder-35b" \
         ./bin/relayctl start --cwd "$workspace" --read-only --caller-host agy --prompt "Execute [E2E_BOSS_MCP]"
 ) || fail "relayctl start (boss_mcp) failed"
 jq -e '.status == "running"' <<<"$boss_start" >/dev/null || fail "boss_mcp start not running: $boss_start"
@@ -668,7 +678,7 @@ ok
 codex_start=$(
     cd "$codex_sim_skill" &&
         "${noh[@]}" RELAY_STATE_DIR="$state_live" RELAY_SOCK="$state_live/relayd.sock" \
-        ASV_API_KEY="$asv_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="glm-gx10" \
+        RELAY_API_KEY="$relay_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="fast-model" \
         ./bin/relayctl start --cwd "$workspace" --read-only --caller-host codex --prompt "Execute [E2E_CODEX_MCP]"
 ) || fail "codex skill relayctl start failed"
 jq -e '.status == "running"' <<<"$codex_start" >/dev/null || fail "codex_mcp start not running: $codex_start"
@@ -746,16 +756,16 @@ rh_override_path=$(cd "$agy_skill_dir" && "${noh[@]}" RELAY_HOME="$tmp/rh-overri
 
 init_out=$(
     cd "$agy_skill_dir" &&
-        printf '%s\n' "$asv_key" | "${noh[@]}" ./bin/relayctl init \
+        printf '%s\n' "$relay_key" | "${noh[@]}" ./bin/relayctl init \
             --base-url "$mock_base_url" \
-            --model "qwen3-coder-asv" \
+            --model "coder-35b" \
             --max-concurrent 4 \
             --wire-mode chat_bridge \
             --api-key-stdin \
             --json
 ) || fail "relayctl init --api-key-stdin failed"
 
-if grep -qF "$asv_key" <<<"$init_out"; then
+if grep -qF "$relay_key" <<<"$init_out"; then
     fail "relayctl init leaked api_key in stdout"
 fi
 jq -e --arg rh "$expected_relay_home" --arg st "$expected_state" --arg cf "$expected_cfg" '
@@ -776,7 +786,7 @@ ok
 
 show_out=$(cd "$codex_sim_skill" && "${noh[@]}" ./bin/relayctl config show --json) ||
     fail "relayctl config show --json failed"
-if grep -qF "$asv_key" <<<"$show_out"; then
+if grep -qF "$relay_key" <<<"$show_out"; then
     fail "relayctl config show leaked api_key"
 fi
 jq -e '.effective.api_key_configured == true and .effective.api_key == "<redacted>" and .file.api_key == "<redacted>"' <<<"$show_out" >/dev/null ||
@@ -794,9 +804,9 @@ get_key_out=$(cd "$codex_sim_skill" && "${noh[@]}" ./bin/relayctl config get api
     fail "config get max_concurrent != 6"
 (cd "$agy_skill_dir" && "${noh[@]}" ./bin/relayctl config unset retry_max_attempts >/dev/null) ||
     fail "config unset retry_max_attempts failed"
-set_key_out=$(cd "$agy_skill_dir" && printf '%s\n' "$asv_key" | "${noh[@]}" ./bin/relayctl config set api_key --stdin --json) ||
+set_key_out=$(cd "$agy_skill_dir" && printf '%s\n' "$relay_key" | "${noh[@]}" ./bin/relayctl config set api_key --stdin --json) ||
     fail "config set api_key --stdin failed"
-if grep -qF "$asv_key" <<<"$set_key_out"; then
+if grep -qF "$relay_key" <<<"$set_key_out"; then
     fail "config set api_key --stdin leaked api_key"
 fi
 [ "$(perm_of "$expected_cfg")" = "600" ] || fail "config.json mode changed after config set"
@@ -811,7 +821,7 @@ fi
 # Verify relayd + doctor --probe load config purely from ~/.junk-drawer/relay/config.json with zero env overrides
 doc_home_cfg=$(cd "$codex_sim_skill" && "${noh[@]}" ./bin/relayctl doctor --probe --json) ||
     fail "doctor --probe using initialized ~/.junk-drawer/relay/config.json failed: $doc_home_cfg"
-if grep -qF "$asv_key" <<<"$doc_home_cfg"; then
+if grep -qF "$relay_key" <<<"$doc_home_cfg"; then
     fail "doctor --probe leaked api_key from config.json"
 fi
 jq -e --arg url "$mock_base_url" --arg sock "$expected_state/relayd.sock" '
@@ -820,7 +830,7 @@ jq -e --arg url "$mock_base_url" --arg sock "$expected_state/relayd.sock" '
     .probe.ok == true and
     .probe.status == 200 and
     .config.base_url == $url and
-    .config.model == "qwen3-coder-asv" and
+    .config.model == "coder-35b" and
     .config.max_concurrent == 6 and
     .config.api_key_configured == true and
     .config.socket_path == $sock

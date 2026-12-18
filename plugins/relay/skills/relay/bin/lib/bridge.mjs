@@ -9,6 +9,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { StringDecoder } from 'node:string_decoder';
+import { MISSING_BASE_URL_ERROR } from './config.mjs';
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 
@@ -970,6 +971,19 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
     });
 
     try {
+      if (!routeCfg.base_url || typeof routeCfg.base_url !== 'string' || !routeCfg.base_url.trim()) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: MISSING_BASE_URL_ERROR,
+              type: 'configuration_error',
+            },
+          }),
+        );
+        return;
+      }
+
       const headers = { 'content-type': 'application/json' };
       if (routeCfg.api_key) {
         headers.authorization = `Bearer ${routeCfg.api_key}`;

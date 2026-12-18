@@ -464,7 +464,7 @@ test('AC3 (G3 / R6-LIVE-1): [dead, healthy] fails over immediately after 1 reque
   const err503 = status(503, {}, JSON.stringify({
     error: {
       code: 'node_unavailable',
-      message: 'Node "mac-studio" serving "qwen4-35b-a3b" is unavailable; send X-Allow-Fallback: true to allow a fallback model',
+      message: 'Node "gpu-node-a" serving "coder-35b" is unavailable; send X-Allow-Fallback: true to allow a fallback model',
     },
   }))
   f.replies.push(err503, reply({ content: 'answered by second' }), reply({ content: 'continued on second' }))

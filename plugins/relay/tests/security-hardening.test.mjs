@@ -648,7 +648,7 @@ describe('Slice A — app-server.mjs concurrency, EPIPE, crash recovery & snapsh
   it('BLOCKER 3: releases semaphore slot on _createThread failure and prevents send() fall-through during startup', async () => {
     const tmp = makeTmpDir();
     const env = { HOME: tmp };
-    const cfg = resolveConfig({ max_concurrent: 1, api_key: 'super-secret-token-999' }, env);
+    const cfg = resolveConfig({ base_url: 'http://127.0.0.1:12345/v1', max_concurrent: 1, api_key: 'super-secret-token-999' }, env);
     const fakeBridge = {
       port: 12345,
       baseUrl: 'http://127.0.0.1:12345',
@@ -1044,8 +1044,8 @@ describe('Slice A — relayd lock/socket race, 0600 umask & already-terminal sub
     );
     assert.equal(fs.existsSync(sock), true);
 
-    // Start a job that finishes immediately, then subscribe --until-terminal -> must return immediately!
-    const started = await daemon.manager.start({ prompt: 'instant', cwd: tmp });
+    // Start a job that finishes immediately (providing per-job base_url to a daemon booted without default base_url), then subscribe --until-terminal -> must return immediately!
+    const started = await daemon.manager.start({ prompt: 'instant', cwd: tmp, base_url: 'http://127.0.0.1:12345/v1' });
     await daemon.manager.wait({ job_ids: [started.job_id], timeout_ms: 2000 });
     assert.equal(daemon.manager.status(started.job_id).status, 'done');
 
@@ -1109,7 +1109,7 @@ describe('Linux sandbox mode detection & Landlock fallback', () => {
     const bwrapRes = detectLinuxSandboxMode({
       codexBin: '/usr/bin/codex',
       platform: 'linux',
-      env: { PATH: '/usr/bin', ASV_API_KEY: 'secret-1', RELAY_BRIDGE_TOKEN: 'secret-2' },
+      env: { PATH: '/usr/bin', RELAY_API_KEY: 'secret-1', RELAY_BRIDGE_TOKEN: 'secret-2' },
       runProbe: trackingProbe([{ status: 0, stdout: '', stderr: '' }]),
     });
     assert.deepEqual(bwrapRes, { mode: 'bwrap', useLegacyLandlock: false, reason: 'bwrap_ok' });
@@ -1118,7 +1118,7 @@ describe('Linux sandbox mode detection & Landlock fallback', () => {
     assert.deepEqual(calls[0].args, ['sandbox', '--', '/bin/true']);
     assert.equal(calls[0].opts.timeout, 3000);
     assert.deepEqual(calls[0].opts.stdio, ['ignore', 'pipe', 'pipe']);
-    assert.equal(calls[0].opts.env.ASV_API_KEY, undefined);
+    assert.equal(calls[0].opts.env.RELAY_API_KEY, undefined);
     assert.equal(calls[0].opts.env.RELAY_BRIDGE_TOKEN, undefined);
 
     // 3. AppArmor/userns bwrap failure falls back cleanly to Landlock when second probe passes.

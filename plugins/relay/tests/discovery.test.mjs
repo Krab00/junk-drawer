@@ -47,14 +47,14 @@ describe('discovery.mjs TOML parser & 3-layer workspace resolution', () => {
 # comment
 model = "gpt-5.6-sol"
 
-[projects."/home/kris/my.repo"]
+[projects."/home/user/my.repo"]
 trust_level = "trusted"
 
 [plugins."junkd@junk-drawer"]
 enabled = true
 
 [mcp_servers.okf]
-url = "http://127.0.0.1:8080/api/mcp"
+url = "http://127.0.0.1:4100/api/mcp"
 bearer_token_env_var = "OKF_TOKEN"
 http_headers = { "X-Custom" = "abc" }
 
@@ -75,9 +75,9 @@ enabled = false
 `);
 
     assert.equal(parsed.model, 'gpt-5.6-sol');
-    assert.equal(parsed.projects['/home/kris/my.repo'].trust_level, 'trusted');
+    assert.equal(parsed.projects['/home/user/my.repo'].trust_level, 'trusted');
     assert.equal(parsed.plugins['junkd@junk-drawer'].enabled, true);
-    assert.equal(parsed.mcp_servers.okf.url, 'http://127.0.0.1:8080/api/mcp');
+    assert.equal(parsed.mcp_servers.okf.url, 'http://127.0.0.1:4100/api/mcp');
     assert.equal(parsed.mcp_servers.okf.http_headers['X-Custom'], 'abc');
     assert.deepEqual(parsed.mcp_servers.local_stdio.args, ['server.mjs', '--flag']);
     assert.equal(parsed.mcp_servers.local_stdio.env.FOO, 'bar');
@@ -395,7 +395,7 @@ enabled = false
       {
         PATH: '/usr/bin',
         LD_PRELOAD: '/bad.so',
-        ASV_API_KEY: 'secret-1',
+        RELAY_API_KEY: 'secret-1',
         RELAY_BRIDGE_TOKEN: 'secret-2',
         OPENAI_API_KEY: 'secret-3',
       },
@@ -405,7 +405,7 @@ enabled = false
     assert.equal(clean.NORMAL_KEY, 'ok');
     assert.equal('LD_PRELOAD' in clean, false);
     assert.equal('NODE_OPTIONS' in clean, false);
-    assert.equal('ASV_API_KEY' in clean, false);
+    assert.equal('RELAY_API_KEY' in clean, false);
     assert.equal('RELAY_BRIDGE_TOKEN' in clean, false);
     assert.equal('OPENAI_API_KEY' in clean, false);
   });

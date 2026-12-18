@@ -71,11 +71,8 @@ function cleanIsolatedEnv(extra = {}) {
     'RELAY_STATE_DIR',
     'RELAY_SOCK',
     'RELAY_BASE_URL',
-    'ASV_BASE_URL',
     'RELAY_API_KEY',
-    'ASV_API_KEY',
     'RELAY_MODEL',
-    'ASV_MODEL',
     'RELAY_WIRE_MODE',
     'RELAY_MAX_CONCURRENT',
     'RELAY_LINUX_SANDBOX',
@@ -166,7 +163,7 @@ function writeResponsesSse(res, text) {
   res.end();
 }
 
-async function createMockAsvServer(handler) {
+async function createMockGatewayServer(handler) {
   const srv = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -250,11 +247,11 @@ function writeSkill(baseDir, name, description) {
   fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\n---\nInstructions for ${name}\n`);
 }
 
-describe('relay live integration with codex app-server & mock asv2.5', () => {
+describe('relay live integration with codex app-server & mock OpenAI-compatible gateway', () => {
   it('auto-spawns relayd via relayctl CLI, enforces 0700/0600 permissions, passes doctor --probe, and never leaks api_key', async () => {
     const ctx = makeTempEnv();
-    const secretKey = 'asv-secret-key-do-not-leak-999';
-    const mock = await createMockAsvServer((req, res) => {
+    const secretKey = 'relay-secret-key-do-not-leak-999';
+    const mock = await createMockGatewayServer((req, res) => {
       if (req.url === '/v1/models') {
         assert.equal(req.headers.authorization, `Bearer ${secretKey}`);
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -267,7 +264,7 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
 
     const cliEnv = {
       ...ctx.env,
-      ASV_API_KEY: secretKey,
+      RELAY_API_KEY: secretKey,
       RELAY_BASE_URL: mock.baseUrl,
       RELAY_MODEL: 'test-model',
     };
@@ -326,7 +323,7 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
       }
     });
 
-    const mock = await createMockAsvServer(async (req, res, body) => {
+    const mock = await createMockGatewayServer(async (req, res, body) => {
       if (req.url !== '/v1/chat/completions') {
         res.writeHead(404);
         res.end();
@@ -530,7 +527,7 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
       bossStep1Resolve = r;
     });
 
-    const mock = await createMockAsvServer(async (req, res, body) => {
+    const mock = await createMockGatewayServer(async (req, res, body) => {
       if (req.url === '/v1/responses') {
         writeResponsesSse(res, 'Direct responses OK');
         return;
@@ -849,7 +846,7 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
     const step1ToolsSeen = [];
     const observedToolResults = [];
 
-    const mock = await createMockAsvServer(async (req, res, body) => {
+    const mock = await createMockGatewayServer(async (req, res, body) => {
       if (req.url !== '/v1/chat/completions') {
         res.writeHead(404);
         res.end();
@@ -1017,7 +1014,7 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
     let listToolResult = null;
     let callToolResult = null;
 
-    const mock = await createMockAsvServer(async (req, res, body) => {
+    const mock = await createMockGatewayServer(async (req, res, body) => {
       if (req.url !== '/v1/chat/completions') {
         res.writeHead(404);
         res.end();
@@ -1150,6 +1147,9 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
     assert.equal(firstInit.ok, true);
     assert.equal(firstInit.created, true);
     assert.equal(firstInit.config_file, expectedConfigFile);
+    assert.equal(firstInit.config.base_url, undefined);
+    assert.equal(firstInit.effective.base_url, '');
+    assert.equal(firstInit.effective.base_url_configured, false);
     assert.equal(fs.statSync(expectedJdHome).mode & 0o777, 0o700);
     assert.equal(fs.statSync(expectedRelayHome).mode & 0o777, 0o700);
     assert.equal(fs.statSync(expectedStateDir).mode & 0o777, 0o700);
@@ -1157,11 +1157,11 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
     assert.equal(fs.existsSync(path.join(tmpHome, 'decoy-xdg-cfg')), false);
     assert.equal(fs.existsSync(path.join(tmpHome, 'decoy-xdg-state')), false);
 
-    // 3. Mock asv2.5 server + init --api-key-stdin + merge preserving existing fields
-    const secretA = 'asv-rly05-secret-alpha-777';
-    const secretB = 'asv-rly05-secret-beta-888';
+    // 3. Mock gateway server + init --api-key-stdin + merge preserving existing fields
+    const secretA = 'relay-rly05-secret-alpha-777';
+    const secretB = 'relay-rly05-secret-beta-888';
     let activeExpectedKey = secretA;
-    const mock = await createMockAsvServer((req, res) => {
+    const mock = await createMockGatewayServer((req, res) => {
       if (req.url === '/v1/models') {
         if (req.headers.authorization !== `Bearer ${activeExpectedKey}`) {
           res.writeHead(401, { 'content-type': 'application/json' });
@@ -1271,7 +1271,7 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
     }
     assert.equal(fs.readFileSync(expectedConfigFile, 'utf8'), beforeBad);
 
-    // 6. Launch relayd & doctor --probe purely from ~/.junk-drawer/relay/config.json (no RELAY_* / ASV_* env vars)
+    // 6. Launch relayd & doctor --probe purely from ~/.junk-drawer/relay/config.json (no RELAY_* env vars)
     activeExpectedKey = secretB;
     try {
       const docRes = await runRelayctlWithStdin(['doctor', '--probe', '--json'], isoEnv);
@@ -1294,8 +1294,8 @@ describe('relay live integration with codex app-server & mock asv2.5', () => {
     }
 
     // 7. init --api-key-file switches cleanly from inline api_key to file-backed key
-    const keyFilePath = path.join(tmpHome, 'asv.key');
-    const secretFile = 'asv-file-secret-999';
+    const keyFilePath = path.join(tmpHome, 'relay.key');
+    const secretFile = 'relay-file-secret-999';
     fs.writeFileSync(keyFilePath, `${secretFile}\n`, { mode: 0o600 });
     const initFileRes = await runRelayctlWithStdin(
       ['init', '--api-key-file', keyFilePath, '--json'],

@@ -1,7 +1,7 @@
 {
   "name": "relay",
-  "description": "Non-blocking async worker orchestration daemon (relayd/relayctl) multiplexing codex app-server threads with mid-turn turn/steer, ask_boss callbacks, and a streaming /v1/responses <-> /v1/chat/completions SSE bridge for asv2.5.",
-  "version": "0.2.0",
+  "description": "Non-blocking async worker orchestration daemon (relayd/relayctl) multiplexing codex app-server threads with mid-turn turn/steer, ask_boss callbacks, and a streaming /v1/responses <-> /v1/chat/completions SSE bridge.",
+  "version": "0.2.1",
   "author": {
     "name": "Krab00"
   },
@@ -9,19 +9,18 @@
     "base_url": {
       "type": "string",
       "title": "Base URL",
-      "description": "OpenAI-compatible API base URL (POSTs to <base_url>/chat/completions in chat_bridge mode or <base_url>/responses in responses mode).",
-      "default": "https://llm.elibra.ai/v1"
+      "description": "OpenAI-compatible API base URL (POSTs to <base_url>/chat/completions in chat_bridge mode or <base_url>/responses in responses mode, e.g. http://localhost:4000/v1 or https://openrouter.ai/api/v1). Leave empty to use ~/.junk-drawer/relay/config.json or RELAY_BASE_URL."
     },
     "api_key": {
       "type": "string",
       "title": "API key",
-      "description": "Bearer API key sent upstream (or via ASV_API_KEY / RELAY_API_KEY); leave empty for unauthenticated local gateways.",
+      "description": "Bearer API key sent upstream (or via RELAY_API_KEY); leave empty for unauthenticated local gateways.",
       "sensitive": true
     },
     "model": {
       "type": "string",
       "title": "Default model",
-      "description": "Default model ID for relay worker threads (overridable via RELAY_MODEL, ASV_MODEL, or --model)."
+      "description": "Default model ID for relay worker threads (overridable via RELAY_MODEL or --model)."
     },
     "max_concurrent": {
       "type": "number",

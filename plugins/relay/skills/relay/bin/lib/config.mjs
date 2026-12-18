@@ -9,7 +9,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const DEFAULT_BASE_URL = 'https://llm.elibra.ai/v1';
+export const DEFAULT_BASE_URL = '';
+export const MISSING_BASE_URL_ERROR =
+  'base_url is not configured. Set it via `relayctl init --base-url <url>`, `relayctl config set base_url <url>`, or `RELAY_BASE_URL`.';
 export const DEFAULT_MAX_CONCURRENT = 8;
 export const MIN_MAX_CONCURRENT = 1;
 export const MAX_MAX_CONCURRENT = 64;
@@ -454,33 +456,26 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
   const fileCfg = readConfigFile(paths.configFile);
   const sources = {};
 
-  let rawBaseUrl;
+  let base_url = '';
   if (firstNonEmpty(options.base_url)) {
-    rawBaseUrl = options.base_url;
+    base_url = normalizeBaseUrl(options.base_url);
     sources.base_url = 'flag';
   } else if (firstNonEmpty(env.RELAY_BASE_URL)) {
-    rawBaseUrl = env.RELAY_BASE_URL;
+    base_url = normalizeBaseUrl(env.RELAY_BASE_URL);
     sources.base_url = 'env:RELAY_BASE_URL';
-  } else if (firstNonEmpty(env.ASV_BASE_URL)) {
-    rawBaseUrl = env.ASV_BASE_URL;
-    sources.base_url = 'env:ASV_BASE_URL';
   } else if (firstNonEmpty(fileCfg.base_url)) {
-    rawBaseUrl = fileCfg.base_url;
+    base_url = normalizeBaseUrl(fileCfg.base_url);
     sources.base_url = 'config_file';
   } else {
-    rawBaseUrl = DEFAULT_BASE_URL;
-    sources.base_url = 'default';
+    base_url = DEFAULT_BASE_URL;
+    sources.base_url = 'unset';
   }
-  const base_url = normalizeBaseUrl(rawBaseUrl);
 
   let api_key = '';
   let api_key_error = null;
   if (firstNonEmpty(options.api_key)) {
     api_key = firstNonEmpty(options.api_key);
     sources.api_key = 'flag';
-  } else if (firstNonEmpty(env.ASV_API_KEY)) {
-    api_key = firstNonEmpty(env.ASV_API_KEY);
-    sources.api_key = 'env:ASV_API_KEY';
   } else if (firstNonEmpty(env.RELAY_API_KEY)) {
     api_key = firstNonEmpty(env.RELAY_API_KEY);
     sources.api_key = 'env:RELAY_API_KEY';
@@ -510,9 +505,6 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
   } else if (firstNonEmpty(env.RELAY_MODEL)) {
     model = firstNonEmpty(env.RELAY_MODEL);
     sources.model = 'env:RELAY_MODEL';
-  } else if (firstNonEmpty(env.ASV_MODEL)) {
-    model = firstNonEmpty(env.ASV_MODEL);
-    sources.model = 'env:ASV_MODEL';
   } else if (firstNonEmpty(fileCfg.model)) {
     model = firstNonEmpty(fileCfg.model);
     sources.model = 'config_file';
@@ -657,9 +649,9 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
  * Resolve effective relay configuration.
  *
  * Precedence:
- * - base_url: options.base_url -> RELAY_BASE_URL -> ASV_BASE_URL -> config.base_url -> DEFAULT_BASE_URL
- * - api_key:  options.api_key (when non-empty) -> ASV_API_KEY -> RELAY_API_KEY -> config.api_key -> config.api_key_file -> ""
- * - model:    options.model -> RELAY_MODEL -> ASV_MODEL -> config.model -> ""
+ * - base_url: options.base_url -> RELAY_BASE_URL -> config.base_url -> "" (unset)
+ * - api_key:  options.api_key (when non-empty) -> RELAY_API_KEY -> config.api_key -> config.api_key_file -> ""
+ * - model:    options.model -> RELAY_MODEL -> config.model -> ""
  * - max_concurrent: options.max_concurrent -> RELAY_MAX_CONCURRENT -> config.max_concurrent -> 8
  * - wire_mode: options.wire_mode -> RELAY_WIRE_MODE -> config.wire_mode -> "chat_bridge"
  */
@@ -687,7 +679,8 @@ export function redactFileConfig(fileCfg) {
  */
 export function redactConfig(cfg) {
   return {
-    base_url: cfg.base_url,
+    base_url: cfg.base_url || '',
+    base_url_configured: Boolean(cfg.base_url),
     api_key_configured: Boolean(cfg.api_key),
     model: cfg.model || null,
     max_concurrent: cfg.max_concurrent,
