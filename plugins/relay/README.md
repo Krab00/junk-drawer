@@ -1,60 +1,215 @@
 # relay (0.1.0)
 
-Non-blocking async subagent orchestration plugin (`relayd` / `relayctl`) multiplexing **one** `codex app-server` child process across concurrent worker threads, with a built-in streaming `/v1/responses <-> /v1/chat/completions` SSE bridge for `asv2.5` (`https://llm.elibra.ai/v1`).
+Non-blocking async subagent orchestration plugin (`relayd` / `relayctl`) multiplexing **one** `codex app-server` child process across concurrent worker threads, with a built-in streaming `/v1/responses <-> /v1/chat/completions` SSE bridge for `asv2.5` (`https://llm.elibra.ai/v1`), 3-layer `Repo > Plugin > Global` Skill & MCP Hub discovery, a fail-closed Trust Gate, and native host workflows for **Claude Code**, **Antigravity CLI (`agy`)**, and **Codex CLI**.
 
-## Features
+## Installation
 
-- **Single-daemon multiplexer (`relayd`)**: Listens on a `0600` Unix domain socket (`${RELAY_SOCK:-${XDG_STATE_HOME:-~/.local/state}/relay/relayd.sock}` inside a `0700` state directory), auto-spawned on demand by `relayctl` with a `relayd.lock` guard and isolated `CODEX_HOME`.
-- **Non-blocking launch & FIFO semaphore**: `start` returns immediately with `{ job_id, thread_id, status }` (`"running"` or `"queued"` when throttled at `max_concurrent`, `1..64`, default `8`).
-- **Bidirectional mid-turn communication (`send`)**:
-  - `running` -> `turn/steer` injects guidance into the active turn.
-  - `waiting_for_boss` -> answers the worker's open `ask_boss` dynamic tool call and resumes the turn.
-  - `done` / `failed` / `cancelled` -> starts a follow-up `turn/start` on the same `thread_id`.
-- **Built-in `asv2.5` streaming SSE bridge**:
-  - Ephemeral `127.0.0.1:0` HTTP server protected by a per-process 256-bit bearer token.
-  - Translates OpenAI Responses API `POST /v1/responses` (`instructions`, `input` messages, `function_call`, `function_call_output`, `tools`) to `POST <base_url>/chat/completions` with `stream: true`, streaming reasoning, assistant text, and incremental tool calls back as Responses SSE events.
-  - Honors HTTP `429` and `529` `Retry-After` headers (seconds or HTTP-date) with bounded retry/backoff.
-  - Supports `wire_mode = "responses"` for direct `/v1/responses` pass-through.
+### Claude Code
 
-## Configuration
-
-Resolution precedence (highest to lowest):
-
-1. CLI / RPC flags (`--base-url`, `--api-key`, `--model`, `--max-concurrent`, `--wire-mode`)
-2. Environment variables:
-   - `base_url`: `RELAY_BASE_URL` -> `ASV_BASE_URL` -> `config.json` -> `"https://llm.elibra.ai/v1"`
-   - `api_key`: `ASV_API_KEY` -> `RELAY_API_KEY` -> `config.json` `api_key` -> empty
-   - `model`: `RELAY_MODEL` -> `ASV_MODEL` -> `config.json` `model`
-   - `max_concurrent`: `RELAY_MAX_CONCURRENT` -> `config.json` `max_concurrent` -> `8`
-   - `wire_mode`: `RELAY_WIRE_MODE` -> `config.json` `wire_mode` -> `"chat_bridge"`
-3. Config file: `${XDG_CONFIG_HOME:-~/.config}/relay/config.json`
-
-## Quick Start
-
-```bash
-export ASV_API_KEY="..."
-export RELAY_MODEL="gpt-5.6-sol"
-
-# Verify codex binary, daemon health, and upstream connectivity
-./plugins/relay/bin/relayctl doctor --probe
-
-# Start two workers non-blocking
-./plugins/relay/bin/relayctl start --read-only --cwd . --prompt "Audit auth module"
-./plugins/relay/bin/relayctl start --read-only --cwd . --prompt "Review test coverage"
-
-# Wait for whichever finishes or asks a question first
-./plugins/relay/bin/relayctl wait --any --timeout 60s
-
-# Answer ask_boss or steer mid-turn
-./plugins/relay/bin/relayctl send <job_id> "Focus on session validation"
-
-# Drain notifications or shut down daemon
-./plugins/relay/bin/relayctl inbox
-./plugins/relay/bin/relayctl shutdown
+```text
+/plugin marketplace add Krab00/junk-drawer
+/plugin install relay@junk-drawer
+/reload-plugins
 ```
 
-## Troubleshooting
+Or install in one step on Claude Code 2.1.275+:
 
-- **`codex` binary missing**: Ensure `codex` (`codex-cli >= 0.145.0`) is installed and on `PATH` (or set `RELAY_CODEX_BIN`).
-- **Socket or daemon issues**: Run `relayctl doctor` or check `${XDG_STATE_HOME:-~/.local/state}/relay/relayd.log`. Use `relayctl shutdown` to stop a stale daemon cleanly.
-- **Rate limits (`429` / `529`)**: Tune `RELAY_RETRY_MAX_ATTEMPTS` (default `4`) and `RELAY_RETRY_MAX_WAIT_MS` (default `60000`).
+```text
+/plugin install relay --marketplace Krab00/junk-drawer
+```
+
+For local checkout development, use `/plugin marketplace add /abs/path/to/junk-drawer` then `/plugin install relay@junk-drawer`. Configure `base_url`, `api_key`, `model`, `max_concurrent`, and `wire_mode` in `/config` under `relay` (backed by `.claude-plugin/plugin.json` `userConfig`) or via environment variables.
+
+### Antigravity CLI (`agy`)
+
+Build and install the dereferenced native `agy` package (`.antigravity-plugin/plugin.json` + `skills/relay:relay/`) into `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}`:
+
+```bash
+bin/agy-plugin.sh --plugin relay --validate
+```
+
+Pass `--out <dir>` (or `--dest <dir>`) to stage into a custom directory and validate strictly with `agy plugin validate <dir>/relay --strict`. Invoke the skill as `/relay:relay`.
+
+### Codex CLI
+
+```bash
+codex plugin marketplace add Krab00/junk-drawer
+codex plugin add relay@junk-drawer
+```
+
+For a local checkout, run `codex plugin marketplace add .` from the repo root, then `codex plugin add relay@junk-drawer`. Invoke the skill as `$relay`.
+
+> **Note:** Codex drops plugin-root symlinks (`plugins/relay/bin`) during installation, while preserving real files under `skills/relay/bin/`. Both `SKILL.md` and Codex invocations always execute `./bin/relayctl` directly inside the skill directory.
+
+### Skills-only (`npx skills`)
+
+```bash
+npx skills add Krab00/junk-drawer --skill relay
+```
+
+`skills/relay/` is self-contained (zero `../` references, zero external npm dependencies).
+
+---
+
+## `asv2.5` Setup & Configuration
+
+`relay` defaults to the `asv2.5` gateway (`https://llm.elibra.ai/v1`) and works out of the box with both **Mac Studio** models and **GX10** models exposed behind `asv2.5`'s `/v1/chat/completions` API:
+
+```bash
+export ASV_API_KEY="your-asv25-key"
+# Pick any Mac Studio or GX10 model served by asv2.5 (discover IDs via `doctor --probe`):
+export RELAY_MODEL="your-model-id"
+
+# Verify Node, codex app-server, relayd socket, and GET <base_url>/models:
+./plugins/relay/skills/relay/bin/relayctl doctor --probe --json
+```
+
+### Configuration Precedence (highest to lowest)
+
+1. **Per-call CLI / RPC / Mod flags**: `--base-url`, `--api-key`, `--model`, `--max-concurrent`, `--wire-mode` (or `WorkerStart` arguments).
+2. **Environment variables**:
+   - `base_url`: `RELAY_BASE_URL` -> `ASV_BASE_URL` -> config file -> `"https://llm.elibra.ai/v1"`
+   - `api_key`: `ASV_API_KEY` -> `RELAY_API_KEY` -> config file `api_key` -> config file `api_key_file` -> `""` (optional for unauthenticated local gateways)
+   - `model`: `RELAY_MODEL` -> `ASV_MODEL` -> config file `model` -> `""`
+   - `max_concurrent`: `RELAY_MAX_CONCURRENT` -> config file `max_concurrent` -> `8` (clamped integer `1..64`)
+   - `wire_mode`: `RELAY_WIRE_MODE` -> config file `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
+3. **Config file & Claude Code `userConfig`**: `${RELAY_CONFIG:-${XDG_CONFIG_HOME:-~/.config}/relay/config.json}` (Claude Code Mod options pass through when customized).
+
+Example `${XDG_CONFIG_HOME:-~/.config}/relay/config.json`:
+
+```json
+{
+  "base_url": "https://llm.elibra.ai/v1",
+  "api_key_file": "./asv.key",
+  "model": "qwen3-coder-next",
+  "max_concurrent": 8,
+  "wire_mode": "chat_bridge"
+}
+```
+
+> **Security**: `api_key` is kept strictly in process memory (`ASV_API_KEY` / `RELAY_API_KEY` are scrubbed before spawning `codex app-server` and MCP servers) and is never written to `codex-home/config.toml` or echoed by `status` / `doctor` / error messages.
+
+---
+
+## Architecture
+
+1. **Single-daemon multiplexer (`relayd`)**:
+   - Zero external npm dependencies (Node.js `>= 22.15` built-ins only).
+   - Listens on a `0600` Unix domain socket (`${RELAY_SOCK:-${XDG_STATE_HOME:-~/.local/state}/relay/relayd.sock}` inside a `0700` state directory), guarded by `relayd.lock` / `relayd.pid` and auto-spawned on demand by `relayctl`.
+   - Runs **one** `codex app-server --listen stdio://` child process (`capabilities: { experimentalApi: true }`) with an isolated `CODEX_HOME="${RELAY_STATE_DIR}/codex-home"` so your personal `~/.codex` sessions are never mutated.
+   - Enforces a strict FIFO concurrency semaphore (`max_concurrent`, `1..64`, default `8`): excess jobs return `{ status: "queued" }` immediately and promote in FIFO order as slots free.
+2. **Built-in `/v1/responses <-> /v1/chat/completions` streaming SSE bridge (`bridge.mjs`)**:
+   - In `wire_mode = "chat_bridge"` (default), `relayd` starts an internal loopback HTTP server on `127.0.0.1:0` protected by a per-process 256-bit `RELAY_BRIDGE_TOKEN`.
+   - Translates `codex app-server` `POST /v1/responses` requests (`instructions`, `input` messages, `function_call`, `function_call_output`, `tools`, `reasoning.effort`) into `POST <base_url>/chat/completions` with `stream: true` and `stream_options: { include_usage: true }` — seamlessly supporting both Mac Studio and GX10 models behind `asv2.5`.
+   - Translates streaming Chat Completions chunks (`delta.content`, `delta.reasoning_content` / `delta.reasoning`, incremental `delta.tool_calls`, `usage`, `finish_reason`) back into Responses API SSE events (`response.created`, `response.in_progress`, `response.output_item.added`, `response.output_text.delta`, `response.reasoning_summary_text.delta`, `response.function_call_arguments.delta`, `response.output_item.done`, `response.completed`).
+   - Honors HTTP `429` and `529` `Retry-After` headers (integer seconds or HTTP-date) with bounded jittered backoff (`RELAY_RETRY_MAX_ATTEMPTS`, `RELAY_RETRY_MAX_WAIT_MS`).
+   - In `wire_mode = "responses"`, forwards `/v1/responses` directly to `<base_url>/responses`.
+3. **Job state machine & `ask_boss`**:
+   - States: `queued` -> `running` <-> `waiting_for_boss` -> `done` | `failed` | `cancelled`.
+   - `send` on `running` calls `turn/steer` mid-turn; `send` on `waiting_for_boss` resolves the open `ask_boss` `item/tool/call` RPC and resumes execution; `send` on terminal jobs (`done` / `failed` / `cancelled`) starts a follow-up `turn/start` on the same `thread_id`.
+
+---
+
+## Non-Blocking Host Workflows
+
+### Claude Code (`hosts/claude-code/register.ts`)
+
+Loaded via `hooks/hooks.json`, the Claude Code Mod registers five concurrency-safe tools (`isConcurrencySafe: true`):
+
+- `mcp__relay__WorkerStart`: Launches a worker asynchronously and returns `{ job_id, thread_id, status }` immediately.
+- `mcp__relay__WorkerSend`: Steers a `running` turn, answers `waiting_for_boss` (`ask_boss`), or starts a follow-up turn.
+- `mcp__relay__WorkerStatus`: Inspects job progress, active step/tool, pending question, and output.
+- `mcp__relay__WorkerCancel`: Interrupts an active or queued worker.
+- `mcp__relay__WorkerDoctor`: Checks `node`, `codex`, `relayd`, redacted config, and optional `/models` probe.
+
+Live status renders in `$.ui.status` (`<n> active | <job> step <k>: <tool>` or `ask_boss: <question>`). When a worker enters `waiting_for_boss` or reaches a terminal state, the Mod wakes main-loop callers via `$.prompt.submit({ wait: false })` and CC subagents via `$.session.send({ to: { agentId } })` (falling back to main loop if unreachable) — no polling loops required.
+
+### Antigravity CLI (`agy`)
+
+Invoke `/relay:relay` (staged under `skills/relay:relay/`). Use `./bin/relayctl` from the skill directory:
+
+```bash
+# 1. Start workers non-blocking (returns immediately with job_id + thread_id)
+./bin/relayctl start --read-only --cwd /path/to/repo --caller-host agy --prompt "Audit auth flow"
+./bin/relayctl start --read-only --cwd /path/to/repo --caller-host agy --prompt "Audit test gaps"
+
+# 2. Launch reactive wait in background via run_command (WaitMsBeforeAsync: 500; NO sleep loops)
+./bin/relayctl wait --any <job_1> <job_2> --timeout 60s
+
+# 3. When woken on waiting_for_boss or running steer:
+./bin/relayctl send <job_id> "Proceed with option B"
+
+# 4. Drain queued events or inspect status:
+./bin/relayctl inbox
+./bin/relayctl status <job_id>
+```
+
+### Codex CLI (`$relay`)
+
+Invoke `$relay` and run `./bin/relayctl` inside the installed skill directory (`skills/relay/`):
+
+```bash
+# Launch non-blocking worker(s)
+./bin/relayctl start --read-only --cwd /path/to/repo --caller-host codex --prompt "Review module boundaries"
+
+# Block reactively until any worker needs ask_boss or completes
+./bin/relayctl wait --any <job_id> --timeout 60s
+
+# Steer mid-turn, answer ask_boss, or run a follow-up turn on the same thread
+./bin/relayctl send <job_id> "Use the strict validator"
+
+# Inspect / drain / cancel
+./bin/relayctl status [job_id]
+./bin/relayctl inbox [--peek]
+./bin/relayctl cancel <job_id>
+```
+
+---
+
+## 3-Layer Discovery (`Repo > Plugin > Global`), Trust Gate & Pooled MCP Hub
+
+Every job resolves Skills and MCP servers through `resolveWorkspaceContext(cwd, callerHost)` with strict **`Repo > Plugin > Global`** precedence:
+
+- **Skills**:
+  - **Global**: `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`
+  - **Enabled Plugins**: Claude Code (`~/.claude/settings.json` + `installed_plugins.json`), Codex (`~/.codex/config.toml` + `plugins/cache`), `agy` (`~/.gemini/config/plugins/*/.in_use` or `.antigravity-plugin/plugin.json`)
+  - **Repo**: Walks git top-level down to `cwd` collecting `.{agents,claude,codex,gemini}/skills`
+  - Deduplicated by skill `name`; shadowed global/plugin skills are disabled per thread via `skills.config`.
+- **MCP Sources**:
+  - **Global / Plugin (`scope_key = "global"`)**: `~/.claude.json` (`mcpServers`), `~/.codex/config.toml` (`[mcp_servers.*]`), `~/.gemini/config/mcp_config.json`, and enabled plugin MCP configs.
+  - **Repo (`scope_key = canonicalRepoRoot`)**: `~/.claude.json` (`projects[repo].mcpServers`), `<repo>/.mcp.json`, `<repo>/.codex/config.toml`, `<repo>/.agents/mcp_config.json`.
+- **Fail-Closed Trust Gate**:
+  - **Claude Code**: `projects[repo].hasTrustDialogAccepted === true`; `.mcp.json` servers must appear in `enabledMcpjsonServers` (or `enableAllProjectMcpServers === true`) and never in `disabledMcpjsonServers`.
+  - **Antigravity CLI (`agy`)**: `<repo>` (or ancestor) must be listed in `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/settings.json` (`trustedWorkspaces`).
+  - **Codex CLI**: `[projects."<repo>"]` must have `trust_level = "trusted"` in `~/.codex/config.toml`.
+  - Untrusted repo stdio MCP commands are **never executed** and appear under `blocked_mcp_servers`.
+- **Pooled MCP Hub (`mcp-hub.mjs`)**:
+  - Supports `stdio` (NDJSON) and `Streamable HTTP` (`POST` + SSE/JSON) servers, pooled by `(scope_key, server_name)` so many concurrent workers share **1** MCP server PID.
+  - Repo-scoped connections shut down cleanly after idle TTL (`RELAY_MCP_IDLE_TTL_S`, default `600s`).
+  - Exposes `mcp_list_tools` + `mcp_call_tool` (plus direct `mcp_<server>__<tool>` when total tools <= `RELAY_MCP_DIRECT_TOOL_LIMIT`, default `16`, or native `deferLoading: true` namespaces in `responses` mode on `gpt-5*`).
+
+Inspect discovery, Trust Gate status, and live pooled connections at any time:
+
+```bash
+./plugins/relay/skills/relay/bin/relayctl context --cwd . --caller-host auto
+./plugins/relay/skills/relay/bin/relayctl mcp
+```
+
+---
+
+## Troubleshooting (`doctor`)
+
+Run the diagnostic command (or `mcp__relay__WorkerDoctor` in Claude Code):
+
+```bash
+./plugins/relay/skills/relay/bin/relayctl doctor --probe --json
+```
+
+Common checks and fixes:
+
+- **`node.ok: false`**: Upgrade Node.js to `>= 22.15.0` (only Node built-ins are required; `npm install` is never needed).
+- **`codex.ok: false`**: Install `codex-cli >= 0.145.0` on `PATH` or set `RELAY_CODEX_BIN=/path/to/codex`.
+- **`probe.ok: false` / HTTP `401`**: Verify `ASV_API_KEY` (or `RELAY_API_KEY`) is exported and `base_url` (`https://llm.elibra.ai/v1` for `asv2.5`) is reachable.
+- **Stale daemon or socket error**: Inspect `${RELAY_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/relay}/relayd.log`, then run `relayctl shutdown` to stop `relayd` cleanly; the next `relayctl` call respawns it.
+- **Repo MCP server missing (`blocked_mcp_servers`)**: Run `relayctl context --cwd <repo> --caller-host <claude|codex|agy>` to see which host Trust Gate check rejected it.
+- **Rate limits (`429` / `529`)**: Tune `RELAY_RETRY_MAX_ATTEMPTS` (default `4`, `0..10`) and `RELAY_RETRY_MAX_WAIT_MS` (default `60000`, `0..300000`).

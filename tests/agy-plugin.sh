@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bin/agy-plugin.sh over isolated temp dirs (including paths with spaces and trailing-slash TMPDIR):
-# builds junkd and junk-drawer native Antigravity CLI packages, verifies manifests, 17+1 skills,
+# builds junkd, junk-drawer, and relay native Antigravity CLI packages, verifies manifests, 17+1+1 skills,
 # 11 converted agent roles, root hooks.json, zero symlinks, idempotent rebuild/uninstall, source repo
 # untouched, and real `agy plugin validate --strict --json` with 0 errors and 0 warnings.
 # Run: bash tests/agy-plugin.sh. Every check is an explicit `if`/`[ ]` so `set -e` catches it.
@@ -46,30 +46,41 @@ fi
 [ ! -e "$fake_home/.gemini" ] || fail "--help or error path touched HOME/.gemini"
 ok
 
-# 2. Build both packages into a path with spaces (and trailing slash on --out)
+# 2. Build all three packages into a path with spaces (and trailing slash on --out)
 out_dir="$tmp/out with spaces"
 build_out=$("${noh[@]}" "$gen" --out "$out_dir/" --validate) || fail "build with --out and --validate failed"
 [ -d "$out_dir/junkd" ] || fail "junkd package dir was not created"
 [ -d "$out_dir/junk-drawer" ] || fail "junk-drawer package dir was not created"
+[ -d "$out_dir/relay" ] || fail "relay package dir was not created"
 [ ! -e "$fake_home/.gemini" ] || fail "--out build touched HOME/.gemini"
 rg -qF "installed $out_dir/junkd" <<<"$build_out" || fail "missing install line for junkd"
 rg -qF "installed $out_dir/junk-drawer" <<<"$build_out" || fail "missing install line for junk-drawer"
+rg -qF "installed $out_dir/relay" <<<"$build_out" || fail "missing install line for relay"
 ok
 
 # 3. Manifest checks: versions match .claude-plugin/plugin.json; no Claude/Codex/Kimi artifacts leaked
 jd_ver_expected=$(jq -r .version "$root/plugins/junkd/.claude-plugin/plugin.json")
 jdr_ver_expected=$(jq -r .version "$root/plugins/junk-drawer/.claude-plugin/plugin.json")
+relay_ver_expected=$(jq -r .version "$root/plugins/relay/.claude-plugin/plugin.json")
 jd_manifest="$out_dir/junkd/.antigravity-plugin/plugin.json"
 jdr_manifest="$out_dir/junk-drawer/.antigravity-plugin/plugin.json"
+relay_manifest="$out_dir/relay/.antigravity-plugin/plugin.json"
 [ -f "$jd_manifest" ] || fail "missing $jd_manifest"
 [ -f "$jdr_manifest" ] || fail "missing $jdr_manifest"
+[ -f "$relay_manifest" ] || fail "missing $relay_manifest"
 [ "$(jq -r .name "$jd_manifest")" = "junkd" ] || fail "junkd manifest name mismatch"
 [ "$(jq -r .version "$jd_manifest")" = "$jd_ver_expected" ] || fail "junkd manifest version != $jd_ver_expected"
 rg -qF '/junkd:junkd' <<<"$(jq -r .description "$jd_manifest")" || fail "junkd manifest description missing /junkd:junkd"
 [ "$(jq -r .name "$jdr_manifest")" = "junk-drawer" ] || fail "junk-drawer manifest name mismatch"
 [ "$(jq -r .version "$jdr_manifest")" = "$jdr_ver_expected" ] || fail "junk-drawer manifest version != $jdr_ver_expected"
+[ "$(jq -r .name "$relay_manifest")" = "relay" ] || fail "relay manifest name mismatch"
+[ "$(jq -r .version "$relay_manifest")" = "$relay_ver_expected" ] || fail "relay manifest version != $relay_ver_expected"
 for bad_key in agents userConfig types modules; do
     jq -e --arg k "$bad_key" 'has($k) | not' "$jd_manifest" >/dev/null || fail "junkd manifest kept unsupported key $bad_key"
+    jq -e --arg k "$bad_key" 'has($k) | not' "$relay_manifest" >/dev/null || fail "relay manifest kept unsupported key $bad_key"
+done
+for leak in .claude-plugin .codex-plugin .kimi-plugin hooks/index.tsx output-styles hooks hosts bin; do
+    [ ! -e "$out_dir/relay/$leak" ] || fail "relay package leaked $leak"
 done
 for leak in .claude-plugin .codex-plugin .kimi-plugin hooks/index.tsx output-styles; do
     [ ! -e "$out_dir/junkd/$leak" ] || fail "junkd package leaked $leak"
@@ -94,6 +105,18 @@ jdr_skill_count=$(find "$out_dir/junk-drawer/skills" -mindepth 1 -maxdepth 1 -ty
 [ -f "$out_dir/junk-drawer/skills/junk-drawer:junk-drawer/SKILL.md" ] || fail "junk-drawer missing skills/junk-drawer:junk-drawer/SKILL.md"
 jdr_staged_name=$(awk '/^name:[[:space:]]*/ { sub(/^name:[[:space:]]*/, ""); print; exit }' "$out_dir/junk-drawer/skills/junk-drawer:junk-drawer/SKILL.md")
 [ "$jdr_staged_name" = "junk-drawer:junk-drawer" ] || fail "junk-drawer staged SKILL.md name=$jdr_staged_name"
+relay_skill_count=$(find "$out_dir/relay/skills" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
+[ "$relay_skill_count" = "1" ] || fail "expected 1 skill in relay/skills, got $relay_skill_count"
+[ ! -e "$out_dir/relay/skills/relay" ] || fail "relay kept unprefixed skills/relay"
+[ -f "$out_dir/relay/skills/relay:relay/SKILL.md" ] || fail "relay missing skills/relay:relay/SKILL.md"
+relay_staged_name=$(awk '/^name:[[:space:]]*/ { sub(/^name:[[:space:]]*/, ""); print; exit }' "$out_dir/relay/skills/relay:relay/SKILL.md")
+[ "$relay_staged_name" = "relay:relay" ] || fail "relay staged SKILL.md name=$relay_staged_name"
+relay_src_name=$(awk '/^name:[[:space:]]*/ { sub(/^name:[[:space:]]*/, ""); print; exit }' "$root/plugins/relay/skills/relay/SKILL.md")
+[ "$relay_src_name" = "relay" ] || fail "source plugins/relay/skills/relay/SKILL.md name mutated to $relay_src_name"
+for libf in config.mjs bridge.mjs app-server.mjs discovery.mjs mcp-hub.mjs; do
+    [ -f "$out_dir/relay/skills/relay:relay/bin/lib/$libf" ] && [ ! -L "$out_dir/relay/skills/relay:relay/bin/lib/$libf" ] ||
+        fail "missing real bin/lib/$libf in staged relay skill"
+done
 
 for exe in \
     "$out_dir/junkd/skills/junkd:tldr/bin/tldr-flag" \
@@ -104,13 +127,20 @@ for exe in \
     "$out_dir/junkd/skills/junkd:orch/bin/orch-state" \
     "$out_dir/junkd/skills/junkd:orch-init/bin/orch-state" \
     "$out_dir/junkd/skills/junkd:junkd/bin/junkd-doctor" \
-    "$out_dir/junk-drawer/skills/junk-drawer:junk-drawer/bin/junk-drawer"; do
+    "$out_dir/junk-drawer/skills/junk-drawer:junk-drawer/bin/junk-drawer" \
+    "$out_dir/relay/skills/relay:relay/bin/relayctl" \
+    "$out_dir/relay/skills/relay:relay/bin/relayd"; do
     [ -f "$exe" ] && [ ! -L "$exe" ] && [ -x "$exe" ] || fail "expected real executable file: $exe"
 done
+if command -v node >/dev/null 2>&1; then
+    relay_help=$(cd "$out_dir/relay/skills/relay:relay" && "${noh[@]}" ./bin/relayctl --help) ||
+        fail "staged relay ./bin/relayctl --help failed"
+    rg -qF 'relayctl' <<<"$relay_help" || fail "staged relayctl --help missing header"
+fi
 ok
 
-# 5. Zero symlinks anywhere in either built package
-links=$(find "$out_dir/junkd" "$out_dir/junk-drawer" -type l)
+# 5. Zero symlinks anywhere in any built package
+links=$(find "$out_dir/junkd" "$out_dir/junk-drawer" "$out_dir/relay" -type l)
 [ -z "$links" ] || fail "built packages contain symlink(s): $links"
 ok
 
@@ -234,7 +264,7 @@ stop_out=$(printf '{"hookEventName":"Stop"}\n' | "$out_dir/junkd/skills/junkd:or
 jq -e 'has("decision")' <<<"$stop_out" >/dev/null || fail "orch-agy-hook stop did not return decision JSON"
 ok
 
-# 8. Real `agy plugin validate --strict --json` on both packages
+# 8. Real `agy plugin validate --strict --json` on all three packages
 command -v agy >/dev/null 2>&1 || fail "agy binary not found on PATH"
 
 jd_val=$("${noh[@]}" agy plugin validate "$out_dir/junkd" --strict --json) ||
@@ -256,6 +286,16 @@ jq -e '
     .components.agents == 0 and
     .components.hooks == 0
 ' <<<"$jdr_val" >/dev/null || fail "unexpected junk-drawer validation report: $jdr_val"
+
+relay_val=$("${noh[@]}" agy plugin validate "$out_dir/relay" --strict --json) ||
+    fail "agy plugin validate --strict failed on relay: $relay_val"
+jq -e '
+    ([.findings[]? | select(.severity == "error")] | length == 0) and
+    ([.findings[]? | select(.severity == "warning")] | length == 0) and
+    .components.skills == 1 and
+    .components.agents == 0 and
+    .components.hooks == 0
+' <<<"$relay_val" >/dev/null || fail "unexpected relay validation report: $relay_val"
 ok
 
 # 9. Idempotent rebuild, --plugin selection, default HOME/.gemini/config/plugins, AGY_PLUGINS_DIR, and --uninstall
@@ -288,6 +328,14 @@ env_dir="$tmp/env plugins dir"
 [ -d "$env_dir/junk-drawer" ] || fail "AGY_PLUGINS_DIR override was ignored"
 "${noh[@]}" env AGY_PLUGINS_DIR="$env_dir" "$gen" --uninstall >/dev/null || fail "AGY_PLUGINS_DIR uninstall failed"
 [ ! -e "$env_dir/junk-drawer" ] || fail "AGY_PLUGINS_DIR uninstall left junk-drawer behind"
+
+# --dest alias and --plugin relay selection
+dest_dir="$tmp/dest relay dir"
+"${noh[@]}" "$gen" --dest "$dest_dir" --plugin relay --validate >/dev/null || fail "--dest --plugin relay failed"
+[ -d "$dest_dir/relay" ] && [ ! -e "$dest_dir/junkd" ] && [ ! -e "$dest_dir/junk-drawer" ] ||
+    fail "--dest --plugin relay wrote unexpected packages"
+"${noh[@]}" "$gen" --uninstall --dest "$dest_dir" --plugin relay >/dev/null || fail "--uninstall --dest --plugin relay failed"
+[ ! -e "$dest_dir/relay" ] || fail "--uninstall --dest --plugin relay left relay behind"
 ok
 
 echo "agy-plugin tests passed ($pass_n/10 checks)"

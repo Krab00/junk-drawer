@@ -1,43 +1,86 @@
 ---
 name: relay
-description: Spawn, steer, monitor, pause/answer (ask_boss), and resume concurrent background worker jobs. Use when delegating non-blocking subtasks to parallel workers via relayctl and relayd.
+description: Spawn, steer, monitor, pause/answer (ask_boss), and resume concurrent background worker jobs. Use when delegating non-blocking subtasks to parallel workers via relayctl/relayd or Claude Code WorkerStart/WorkerSend tools.
 argument-hint: "[start | send | status | wait | inbox | cancel | subscribe | doctor]"
 ---
 
 # relay (0.1.0)
 
-`relay` runs concurrent, non-blocking worker sessions multiplexed over a single `codex app-server` daemon (`./bin/relayd`) driven by `./bin/relayctl`. It bridges OpenAI Responses API traffic to `/v1/chat/completions` gateways such as `asv2.5` (`https://llm.elibra.ai/v1`) or passes `/v1/responses` through directly.
+`relay` orchestrates concurrent, non-blocking background workers multiplexed over a single `codex app-server` daemon (`./bin/relayd`) driven by `./bin/relayctl`. Its built-in loopback HTTP bridge translates OpenAI Responses API calls (`POST /v1/responses`) into streaming `/v1/chat/completions` SSE for `asv2.5` (`https://llm.elibra.ai/v1`, routing across both Mac Studio and GX10 models) or passes `/v1/responses` through directly (`wire_mode = "responses"`).
 
-## Host Workflows
+## Host Workflows (Non-Blocking)
 
-- **Codex (`$relay`) / Antigravity CLI (`agy`) / OpenCode / generic shell**:
-  Run `./bin/relayctl` directly from this skill directory (auto-spawns `./bin/relayd` on demand).
-  - **Non-blocking launch**: `./bin/relayctl start --cwd <dir> --prompt "<task>"` (add `--read-only` for inspection/reviews; `--max-concurrent <1..64>` to throttle). Returns `{ job_id, thread_id, status }` immediately (`"running"` or `"queued"`).
-  - **Reactive wait (never busy-poll)**: `./bin/relayctl wait --any <job_ids...> --timeout 60s` (on Antigravity CLI, run via `run_command` with `WaitMsBeforeAsync: 500` so the system wakes you when any worker finishes or enters `waiting_for_boss`).
-  - **Mid-turn steer / `ask_boss` answer / follow-up**:
-    `./bin/relayctl send <job_id> "<message>"`
-    - When `running`: injects instructions mid-turn via `turn/steer`.
-    - When `waiting_for_boss`: resolves the worker's open `ask_boss` tool call and resumes execution.
-    - When `done` / `failed` / `cancelled`: starts a follow-up turn on the same `thread_id`.
-  - **Inspect & drain**:
-    - `./bin/relayctl status [job_id]`
-    - `./bin/relayctl inbox [--peek]`
-    - `./bin/relayctl cancel <job_id>`
-    - `./bin/relayctl subscribe [job_id] [--until-terminal]`
-    - `./bin/relayctl doctor [--probe]`
-- **Claude Code**:
-  In `0.1.0`, use `./bin/relayctl` from the skill directory (or plugin `bin/relayctl`).
+### Claude Code
 
-## Configuration & Precedence
+Use the registered concurrency-safe Mod tools (`isConcurrencySafe: true`) instead of shell polling:
+
+1. **Preflight**: Call `mcp__relay__WorkerDoctor` (`{ probe: true }`) if endpoint or `codex` health is unverified.
+2. **Launch non-blocking**: Call `mcp__relay__WorkerStart` (`{ prompt, cwd, read_only, model, base_url, wire_mode, max_concurrent, instructions }`). Returns `{ job_id, thread_id, status }` (`"running"` or `"queued"`) immediately while live progress renders in the `$.ui.status` bar.
+3. **Wait via automatic wakeup**: End your turn or continue independent work — never poll in a loop. When any worker hits `ask_boss`, completes (`done`), fails, or is cancelled, the Mod wakes main-loop callers via `$.prompt.submit({ wait: false })` and CC subagents via `$.session.send({ to: { agentId } })`.
+4. **Steer / answer / continue**: Call `mcp__relay__WorkerSend` (`{ job_id, message }`) to steer a `running` turn (`turn/steer`), answer a `waiting_for_boss` `ask_boss` pause, or start a follow-up turn on a finished thread. Use `mcp__relay__WorkerStatus` to inspect full output and `mcp__relay__WorkerCancel` to interrupt a job.
+
+### Antigravity CLI (`agy`)
+
+Invoke `./bin/relayctl` directly from this skill directory (`/relay:relay`, where `./bin/relayctl` and `./bin/relayd` are staged without symlinks):
+
+1. **Launch non-blocking**:
+   ```bash
+   ./bin/relayctl start --cwd <dir> --caller-host agy --prompt "<task>"
+   ```
+   Add `--read-only` for parallel audits/reviews in a shared directory, `--model <id>` to select a Mac Studio or GX10 model on `asv2.5`, or `--max-concurrent <1..64>` to throttle.
+2. **Reactive wakeup (never `sleep`-poll)**:
+   Run the barrier in the background with `run_command` setting `WaitMsBeforeAsync: 500`:
+   ```bash
+   ./bin/relayctl wait --any <active_job_ids...> --timeout 60s
+   ```
+   End your turn (or work on other tasks) while it waits; the system wakes you as soon as any worker finishes or calls `ask_boss` (`status: "waiting_for_boss"`).
+3. **Respond & resume**:
+   - If `triggered.status === "waiting_for_boss"`, reply via `./bin/relayctl send <job_id> "<answer>"`, then launch another background `./bin/relayctl wait --any <remaining_job_ids...> --timeout 60s` (`WaitMsBeforeAsync: 500`).
+   - While `running`, steer mid-turn anytime via `./bin/relayctl send <job_id> "<directive>"`.
+   - After `done`/`failed`/`cancelled`, send a follow-up turn on the same `thread_id` via `./bin/relayctl send <job_id> "<prompt>"`.
+4. **Inspect & drain**:
+   - `./bin/relayctl status [job_id]`
+   - `./bin/relayctl inbox [--peek]`
+   - `./bin/relayctl cancel <job_id>`
+   - `./bin/relayctl subscribe [job_id] [--until-terminal]`
+   - `./bin/relayctl doctor --probe --json`
+
+### Codex CLI (`$relay`)
+
+Codex drops plugin-root symlinks on install, so always run `./bin/relayctl` directly from this skill directory:
+
+1. **Launch non-blocking**:
+   ```bash
+   ./bin/relayctl start --cwd <dir> --caller-host codex --prompt "<task>"
+   ```
+   (`--read-only` for safe parallel read-only tasks; returns `{ job_id, thread_id, status }` immediately.)
+2. **Reactive wait & inbox**:
+   - `./bin/relayctl wait --any <active_job_ids...> --timeout 60s` — returns as soon as any target worker reaches `waiting_for_boss`, `done`, `failed`, or `cancelled`.
+   - `./bin/relayctl inbox` (or `--peek`) — read and drain queued `ask_boss` questions and completion notifications.
+3. **Steer / answer / follow up / cancel**:
+   - `./bin/relayctl send <job_id> "<message>"` — mid-turn `turn/steer` when `running`, `ask_boss` answer when `waiting_for_boss`, or follow-up `turn/start` after completion.
+   - `./bin/relayctl status [job_id]`, `./bin/relayctl cancel <job_id>`, `./bin/relayctl doctor [--probe --json]`.
+
+## 3-Layer Discovery, Trust Gate & Pooled MCP Hub
+
+Every worker resolves Skills and MCP servers with **`Repo > Plugin > Global`** precedence:
+- **Skills**: Global (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`) < Enabled Plugins < Repo (`.{agents,claude,codex,gemini}/skills`), deduplicated by skill name.
+- **Pooled MCP Hub & Trust Gate**: Repo MCP sources (`.mcp.json`, `~/.claude.json` project servers, `.codex/config.toml`, `.agents/mcp_config.json`) are gated fail-closed by the caller host's workspace trust (`hasTrustDialogAccepted` + `enabledMcpjsonServers` for Claude Code, `trustedWorkspaces` for `agy`, `trust_level = "trusted"` for Codex). Trusted servers share 1 pooled stdio/HTTP connection per `(scope_key, server_name)`.
+- Inspect resolved workspace context and live MCP pool stats with:
+  - `./bin/relayctl context --cwd <dir> [--caller-host <auto|claude|codex|agy>]`
+  - `./bin/relayctl mcp`
+
+## `asv2.5` Configuration & Precedence
 
 - `base_url`: `--base-url` -> `RELAY_BASE_URL` -> `ASV_BASE_URL` -> `${XDG_CONFIG_HOME:-~/.config}/relay/config.json` -> `"https://llm.elibra.ai/v1"`
-- `api_key`: `--api-key` -> `ASV_API_KEY` -> `RELAY_API_KEY` -> `config.json` `api_key` -> empty (for unauthenticated local gateways)
-- `model`: `--model` -> `RELAY_MODEL` -> `ASV_MODEL` -> `config.json` `model`
+- `api_key`: `--api-key` -> `ASV_API_KEY` -> `RELAY_API_KEY` -> `config.json` `api_key` / `api_key_file` -> empty (for unauthenticated local gateways)
+- `model`: `--model` -> `RELAY_MODEL` -> `ASV_MODEL` -> `config.json` `model` (any `asv2.5` Mac Studio or GX10 model ID returned by `GET <base_url>/models`)
 - `max_concurrent`: `--max-concurrent` -> `RELAY_MAX_CONCURRENT` -> `config.json` `max_concurrent` -> `8` (FIFO semaphore, `1..64`)
 - `wire_mode`: `--wire-mode` -> `RELAY_WIRE_MODE` -> `config.json` `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
 
 ## Worker Rules
 
-1. Concurrent write workers **must** target disjoint working directories (for example separate git worktrees via `--cwd`); concurrent `--read-only` workers may share a directory.
-2. Always run `./bin/relayctl doctor` if daemon startup or upstream connectivity is unclear.
-3. Never echo or log API keys in prompts, transcripts, or config files inside repositories.
+1. Concurrent write workers **must** target disjoint working directories (such as separate git worktrees via `--cwd`); concurrent `--read-only` workers may share a directory.
+2. Never busy-poll with `sleep`; rely on Claude Code Mod auto-wakeup, background `wait --any` (`WaitMsBeforeAsync: 500` on `agy`), or blocking `wait --any` on Codex.
+3. Run `./bin/relayctl doctor --probe --json` (or `WorkerDoctor`) whenever daemon startup, `codex` binary availability, or `asv2.5` connectivity is unclear.
+4. Never echo, log, or commit `ASV_API_KEY` / `RELAY_API_KEY` in prompts, transcripts, or repository files.

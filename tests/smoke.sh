@@ -170,6 +170,13 @@ relay="$root/plugins/relay"
 [ "$(awk -F': *' '$1 == "name" { print $2; exit }' "$relay/skills/relay/SKILL.md")" = relay ] &&
     rg -q '^description: .+' "$relay/skills/relay/SKILL.md" ||
     { echo "relay: skills/relay/SKILL.md is missing or lacks name/description"; exit 1; }
+[ -f "$relay/tests/e2e-three-hosts.sh" ] && [ -x "$relay/tests/e2e-three-hosts.sh" ] ||
+    { echo "relay: tests/e2e-three-hosts.sh is missing or not executable"; exit 1; }
+for doc in "$relay/README.md" "$relay/skills/relay/SKILL.md"; do
+    for needle in 'https://llm.elibra.ai/v1' 'ASV_API_KEY' 'Claude Code' 'Antigravity CLI' 'Codex'; do
+        rg -qF -- "$needle" "$doc" || { echo "relay: $doc lacks '$needle'"; exit 1; }
+    done
+done
 relay_bin_bad=$({ rg -n -e "(from|import|require)\\s*\\(?\\s*['\"][^'\"]+['\"]" "$relay/skills/relay/bin" || true; } | rg -v -e "['\"](node:[a-z_]+|\\./[^'\"]+)['\"]" || true)
 [ -z "$relay_bin_bad" ] || { echo "relay: skills/relay/bin/ uses non-builtin external import:"; printf '%s\n' "$relay_bin_bad"; exit 1; }
 
@@ -903,7 +910,7 @@ if command -v node >/dev/null 2>&1; then
         printf '%s\n' "$node_tests_out" | rg '^node tests:' || true
         relay_tests_out=$(bash "$root/plugins/relay/tests/run-tests.sh" 2>&1) ||
             { echo "plugins/relay/tests/run-tests.sh failed; run it alone for the reason"; printf '%s\n' "$relay_tests_out"; exit 1; }
-        printf '%s\n' "$relay_tests_out" | rg '^(SKIP|ℹ (tests|pass|fail))' || true
+        printf '%s\n' "$relay_tests_out" | rg '^(SKIP|ℹ (tests|pass|fail)|relay 3-host E2E)' || true
     else
         echo "SKIP run-node-tests.mjs: node $node_ver (< 22.15)"
     fi
