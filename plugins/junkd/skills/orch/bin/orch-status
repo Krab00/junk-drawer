@@ -75,7 +75,7 @@ if [ -z "$out" ]; then
     # shellcheck source=/dev/null
     ( . "$hostlib" 2>/dev/null && jd_hash8 "$top" ) > /dev/null 2>&1 || true
     hash=$( . "$hostlib" 2>/dev/null && jd_hash8 "$top" ) || hash=""
-    [[ "$hash" =~ ^[0-9a-f]{8}$ ]] || { echo "orch-status: the repo folder could not be hashed (host-lib: no shasum, md5sum or md5)" >&2; exit 1; }
+    [[ "$hash" =~ ^[0-9a-f]{8}$ ]] || { echo "orch-status: the repo folder could not be hashed (host-lib: no shasum, sha1sum, md5sum or md5)" >&2; exit 1; }
   fi
   if [ "$is_codex" = 1 ]; then
     sid="${ORCH_SESSION:-${CODEX_THREAD_ID:-}}"
@@ -92,9 +92,130 @@ mkdir -p "$out" || { echo "orch-status: cannot create $out" >&2; exit 1; }
 now="${ORCH_NOW_MS:-}"
 [[ "$now" =~ ^[0-9]+$ ]] || now=$(( $(date +%s) * 1000 ))
 
-# write <name> <text>: atomically (a .tmp beside it, then mv), so the page never reads half a file.
+# write <name> <text>: atomically (unique temp file beside it, chmod 0644, then mv -f), so concurrent writers never
+# race and the page never reads half a file.
+name=status.js
+_write_tmp=""
+_lock_dir=""
+_steal_dir=""
+_lock_owner="$$-$(date +%s)-${RANDOM:-0}"
+_cleanup_tmp() {
+  [ -n "${_write_tmp:-}" ] && rm -f "$_write_tmp" 2>/dev/null || true
+  _write_tmp=""
+}
+_release_lock() {
+  [ -n "${_steal_dir:-}" ] && rm -rf "$_steal_dir" 2>/dev/null || true
+  _steal_dir=""
+  [ -n "${_lock_dir:-}" ] || return 0
+  if [ -f "$_lock_dir/owner" ] && [ "$(cat "$_lock_dir/owner" 2>/dev/null || true)" = "$_lock_owner" ]; then
+    rm -rf "$_lock_dir" 2>/dev/null || true
+  fi
+  _lock_dir=""
+}
+_cleanup_on_exit() {
+  local rc=$?
+  _cleanup_tmp
+  if [ "$rc" -ne 0 ] && [ -n "${_lock_dir:-}" ] && [ -f "$_lock_dir/owner" ] && [ "$(cat "$_lock_dir/owner" 2>/dev/null || true)" = "$_lock_owner" ]; then
+    rm -f "$out/.dirty" 2>/dev/null || true
+  fi
+  _release_lock
+}
+trap '_cleanup_on_exit' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 write() {
-  printf '%s' "$2" >"$out/$1.tmp" && mv -f "$out/$1.tmp" "$out/$1" || { rm -f "$out/$1.tmp"; echo "orch-status: cannot write $out/$1" >&2; exit 1; }
+  local target="$out/$1" tmpf
+  if command -v mktemp >/dev/null 2>&1; then
+    tmpf=$(mktemp "$out/$1.tmp.XXXXXX" 2>/dev/null) || { echo "orch-status: cannot write $target" >&2; exit 1; }
+  else
+    tmpf="$out/$1.tmp.$$.${RANDOM:-0}"
+  fi
+  _write_tmp="$tmpf"
+  if printf '%s' "$2" >"$tmpf" && { chmod 0644 "$tmpf" 2>/dev/null || true; } && mv -f "$tmpf" "$target"; then
+    _write_tmp=""
+    return 0
+  fi
+  rm -f "$tmpf" 2>/dev/null || true
+  _write_tmp=""
+  echo "orch-status: cannot write $target" >&2
+  exit 1
+}
+
+_lock_age() {
+  local d="$1" ts="" now_s=""
+  now_s=$(date +%s 2>/dev/null) || return 1
+  [ -f "$d/ts" ] && ts=$(cat "$d/ts" 2>/dev/null || true)
+  if ! [[ "$ts" =~ ^[0-9]+$ ]]; then
+    if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+      ts=$(stat -f %m "$d" 2>/dev/null || true)
+      [[ "$ts" =~ ^[0-9]+$ ]] || ts=$(stat -c %Y "$d" 2>/dev/null || true)
+    else
+      ts=$(stat -c %Y "$d" 2>/dev/null || true)
+      [[ "$ts" =~ ^[0-9]+$ ]] || ts=$(stat -f %m "$d" 2>/dev/null || true)
+    fi
+    if ! [[ "$ts" =~ ^[0-9]+$ ]] && command -v python3 >/dev/null 2>&1; then
+      ts=$(python3 -c 'import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))' "$d" 2>/dev/null || true)
+    fi
+  fi
+  [[ "$ts" =~ ^[0-9]+$ ]] || return 1
+  echo $((now_s - ts))
+}
+
+_lock_init() {
+  _lock_dir="$1"
+  printf '%s\n' "$_lock_owner" > "$_lock_dir/owner" 2>/dev/null || true
+  date +%s > "$_lock_dir/ts" 2>/dev/null || true
+}
+
+_acquire_lock() {
+  local lockdir="$out/.write.lock" steal_lock="$out/.write.lock.steal" tries=0 age stale o1 o2 steal_age
+  while true; do
+    if mkdir "$lockdir" 2>/dev/null; then
+      _lock_init "$lockdir"
+      return 0
+    fi
+    if [ ! -d "$lockdir" ]; then
+      if mkdir "$lockdir" 2>/dev/null; then
+        _lock_init "$lockdir"
+        return 0
+      fi
+      [ -d "$lockdir" ] || { echo "orch-status: cannot write $out/$name" >&2; exit 1; }
+    fi
+    age=$(_lock_age "$lockdir" 2>/dev/null) || age=0
+    if [ "${age:-0}" -ge 15 ]; then
+      o1=$(cat "$lockdir/owner" 2>/dev/null || true)
+      if mkdir "$steal_lock" 2>/dev/null; then
+        _steal_dir="$steal_lock"
+        age=$(_lock_age "$lockdir" 2>/dev/null) || age=0
+        o2=$(cat "$lockdir/owner" 2>/dev/null || true)
+        if [ "${age:-0}" -ge 15 ] && [ "$o2" = "$o1" ]; then
+          stale="$out/.write.lock.stale.$$.${RANDOM:-0}"
+          if mv "$lockdir" "$stale" 2>/dev/null; then
+            rm -rf "$stale" 2>/dev/null || true
+          fi
+        fi
+        rm -rf "$steal_lock" 2>/dev/null || true
+        _steal_dir=""
+      else
+        steal_age=$(_lock_age "$steal_lock" 2>/dev/null) || steal_age=0
+        [ "${steal_age:-0}" -ge 15 ] && rm -rf "$steal_lock" 2>/dev/null || true
+      fi
+      continue
+    fi
+    if [ "$open" = 0 ] && [ "$sample" = 0 ]; then
+      : > "$out/.dirty" 2>/dev/null || true
+      if mkdir "$lockdir" 2>/dev/null; then
+        _lock_init "$lockdir"
+        return 0
+      fi
+      echo "$out/$name"
+      exit 0
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -lt 60 ] || { echo "orch-status: lock busy ($lockdir)" >&2; exit 1; }
+    sleep 0.05 2>/dev/null || sleep 1
+  done
 }
 
 # The orch root (orch-state's `root`): the toplevel, or inside a task worktree with no .orch/ of its own the nearest
@@ -132,7 +253,8 @@ _agy_emit_agent() {
   if [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] && [ "$(jq -r 'if type == "object" and (.tokens == null or (.status == "running" and .stopped_at == null) or ((.model // "") == "")) then "yes" else "no" end' <<<"$rec" 2>/dev/null)" = yes ]; then
     tr="$agy_app/brain/$id/.system_generated/logs/transcript.jsonl"
     if [ -f "$tr" ]; then
-      tr_info=$(jq -sc '
+      tr_info=$(tail -c 2097152 "$tr" 2>/dev/null | jq -Rsc '
+        [ split("\n")[] | select(length > 0) | try fromjson catch empty ] |
         {
           tokens: ([ .[] | select((.type // "") == "PLANNER_RESPONSE" or .plannerResponse != null)
             | ((.plannerResponse.tokenUsage.inputTokens // .plannerResponse.tokenUsage.input_tokens // .tokenUsage.inputTokens // .input_tokens // 0)
@@ -142,7 +264,7 @@ _agy_emit_agent() {
             | (.plannerResponse.model // .model // "")
             | select(type == "string" and . != "") ] | last // null)
         }
-      ' "$tr" 2>/dev/null) || tr_info=""
+      ' 2>/dev/null) || tr_info=""
       if [ -n "$tr_info" ]; then
         rec=$(jq -c --argjson ti "$tr_info" '
           (if (.tokens == null or (.status == "running" and .stopped_at == null)) and ($ti.tokens | type) == "number" then .tokens = $ti.tokens else . end)
@@ -158,6 +280,14 @@ _agy_emit_agent() {
 # each agent record that parses.
 inputs() {
   local f n adir sid seen=" "
+  if [ "$sample" = 0 ] && [ -f "$out/$name" ] && [ ! -L "$out/$name" ]; then
+    jq -Rsc '
+      sub("^\\s*window\\.ORCH\\s*=\\s*"; "") | sub(";\\s*$"; "")
+      | try fromjson catch null
+      | select(type == "object" and .mock != true)
+      | {kind: "prev", doc: .}
+    ' "$out/$name" 2>/dev/null || true
+  fi
   if [ -n "$tasks_dir" ] && [ -d "$tasks_dir" ]; then
     for f in "$tasks_dir"/*; do
       [ -f "$f" ] || continue
@@ -253,11 +383,14 @@ jd_warn() {
 # <<< jd-rule
 
 build() {
-  local config="" settings="null" branch=""
+  local config="" settings="null" branch="" tasks_root="$root"
   tasks_dir=""
-  if [ -n "$root" ]; then
-    config=$(cat "$root/.orch/config.md" 2>/dev/null) || config=""
-    tasks_dir="$root/$(jq -rn --arg c "$config" '
+  if [ -n "${ORCH_TASKS_ROOT:-}" ] && [ ! -L "$ORCH_TASKS_ROOT/.orch" ] && [ -d "$ORCH_TASKS_ROOT/.orch" ]; then
+    tasks_root="$ORCH_TASKS_ROOT"
+  fi
+  if [ -n "$tasks_root" ]; then
+    config=$(cat "$tasks_root/.orch/config.md" 2>/dev/null) || config=""
+    tasks_dir="$tasks_root/$(jq -rn --arg c "$config" '
       def unquote: sub("^\\s+"; "") | sub("\\s+$"; "") | if length >= 2 and (test("^\".*\"$") or test("^'"'"'.*'"'"'$")) then .[1:-1] else . end;
       ($c | gsub("\r\n?"; "\n") | split("\n") | map(select(test("^tasks_dir:"))) | first // null) as $l
       | (if $l == null then "" else $l | sub("^tasks_dir:\\s*"; "") | sub("\\s+#.*$"; "") | unquote | sub("/+$"; "") end) as $d
@@ -344,20 +477,10 @@ build() {
      elif $is_agy == "1" then (($settings | objects) // {} | (.orch_dashboard_window_h // (((.pluginConfigs? | objects) // {}) | (jd_opts($mk)?).orch_dashboard_window_h?)) // null)
      else (($settings | objects) // {} | ((.pluginConfigs? | objects) // {}) | (jd_opts($mk)?).orch_dashboard_window_h? // null) end
       | hours) as $h
-    | (if $is_codex == "1" then {agentStatusSource: "codex"} else {} end) + {
-      mock: false,
-      generatedAt: $now,
-      repo: $repo,
-      branch: $branch,
-      window: {start: ($now - $h * 3600000), end: $now},
-      tasks: [map(select(.kind == "task" and (.name | test("\\.md$"; "i")) and (.name | startswith("_") | not)))
-        | sort_by(.name | bykey)[]
-        | (. as $f | [$f.text | task($f.name)] | .[0]) as $t | select($t != null)
-        | (.text | verdicts) as $v
-        | {id: $t.id, title: $t.title, column: ($t.status | column)}
-          + (if ($t.deps | length) > 0 then {deps: $t.deps} else {} end)
-          + (if $v != null then $v else {} end)],
-      agents: [.[] | select(.kind == "codex" or (.kind == "agent" and (.rec | type) == "object"))
+    | (map(select(.kind == "prev")) | first | .doc // null) as $prev_raw
+    | (if ($prev_raw | type) == "object" and (($prev_raw.repo // "") == "" or $prev_raw.repo == $repo) then $prev_raw else null end) as $prev
+    | (($prev.tasks // []) | map(select(type == "object" and (.id? | type) == "string") | {key: .id, value: .}) | from_entries) as $ptasks
+    | [.[] | select(.kind == "codex" or (.kind == "agent" and (.rec | type) == "object"))
         | if .kind == "codex" then .rec
           elif $is_agy == "1" then
             {name: (((if (.rec.name? | type) == "string" and .rec.name != "" then .rec.name
@@ -373,28 +496,94 @@ build() {
           else
             {name: .id, role: ((.rec.type // "") | tostring | sub("^.*:"; "")), model: "—", status: "done", lastCallSec: null,
              ctx: (.rec.tokens | ctx)}
-          end],
-      events: [],
+          end] as $built_agents
+    | ($built_agents | map(.name)) as $built_names
+    | (if $is_codex != "1" and $is_agy != "1" and $prev != null then
+         (($prev.agents // []) | map(select(type == "object"
+           and (.status? == "running" or .status? == "waiting" or .status? == "queued")
+           and (([.name?, (.id? // empty)] | map(strings) | any(. as $k | $built_names | index($k) != null)) | not))))
+       else [] end) as $live_prev
+    | (if $is_codex == "1" then {agentStatusSource: "codex"} else {} end) + {
+      mock: false,
+      generatedAt: $now,
+      repo: $repo,
+      branch: $branch,
+      window: {start: ($now - $h * 3600000), end: $now},
+      tasks: [map(select(.kind == "task" and (.name | test("\\.md$"; "i")) and (.name | startswith("_") | not)))
+        | sort_by(.name | bykey)[]
+        | (. as $f | [$f.text | task($f.name)] | .[0]) as $t | select($t != null)
+        | (.text | verdicts) as $v
+        | ($ptasks[$t.id] // null) as $pt
+        | (if $pt != null and ($pt.phases? | type) == "array" and ($pt.phases | length) > 0 then $pt.phases else null end) as $ph
+        | (($t.status | column) as $c
+           | if $c == "in_progress" and $ph != null and (($ph | sort_by(.start) | last | .kind? // "") == "verify") then "verify" else $c end) as $col
+        | {id: $t.id, title: $t.title, column: $col}
+          + (if ($t.deps | length) > 0 then {deps: $t.deps} else {} end)
+          + (if $v != null then $v else {} end)
+          + (if $pt != null and ($pt.implementer? | type) == "string" and $pt.implementer != "" then {implementer: $pt.implementer} else {} end)
+          + (if $pt != null and ($pt.verifier? | type) == "string" and $pt.verifier != "" then {verifier: $pt.verifier} else {} end)
+          + (if $pt != null and ($pt.worktree? | type) == "string" and $pt.worktree != "" then {worktree: $pt.worktree} else {} end)
+          + (if $pt != null and ($pt.lastActivity? | type) == "number" then {lastActivity: $pt.lastActivity} else {} end)
+          + (if $ph != null then {phases: $ph} else {} end)],
+      agents: ($built_agents + $live_prev),
+      events: (if $prev != null and ($prev.events? | type) == "array" and ($prev.events | length) > 0 then $prev.events else [] end),
       usage: $usage,
       watchdog: {}
     }'
 }
 
-name=status.js
-if [ "$sample" = 1 ]; then
-  text=$(cat "$dash/status.sample.js") || { echo "orch-status: no $dash/status.sample.js" >&2; exit 1; }
-  # $(...) drops the trailing newline: the copy keeps the file's own bytes
-  [ -n "$(tail -c1 "$dash/status.sample.js")" ] || text="$text"$'\n'
-  write "$name" "$text"
-else
-  if command -v jq >/dev/null 2>&1 && json=$(build) && [ -n "$json" ]; then
-    write "$name" "window.ORCH = $json;"$'\n'
+write_once() {
+  now="${ORCH_NOW_MS:-}"
+  [[ "$now" =~ ^[0-9]+$ ]] || now=$(( $(date +%s) * 1000 ))
+  if [ "$sample" = 1 ]; then
+    text=$(cat "$dash/status.sample.js") || { echo "orch-status: no $dash/status.sample.js" >&2; exit 1; }
+    # $(...) drops the trailing newline: the copy keeps the file's own bytes
+    [ -n "$(tail -c1 "$dash/status.sample.js")" ] || text="$text"$'\n'
+    write "$name" "$text"
   else
-    command -v jq >/dev/null 2>&1 || echo "orch-status: jq is not installed: status.js holds no tasks or agents (install jq)" >&2
-    command -v jq >/dev/null 2>&1 && echo "orch-status: the status could not be built: status.js holds an empty status" >&2
-    write "$name" 'window.ORCH = {"mock":false,"generatedAt":'"$now"',"tasks":[],"agents":[],"events":[],"usage":{},"watchdog":{}};'$'\n'
+    if command -v jq >/dev/null 2>&1 && json=$(build) && [ -n "$json" ]; then
+      write "$name" "window.ORCH = $json;"$'\n'
+    else
+      command -v jq >/dev/null 2>&1 || echo "orch-status: jq is not installed: status.js holds no tasks or agents (install jq)" >&2
+      command -v jq >/dev/null 2>&1 && echo "orch-status: the status could not be built: status.js holds an empty status" >&2
+      write "$name" 'window.ORCH = {"mock":false,"generatedAt":'"$now"',"tasks":[],"agents":[],"events":[],"usage":{},"watchdog":{}};'$'\n'
+    fi
   fi
-fi
+}
+
+_acquire_lock
+passes=0
+while true; do
+  rm -f "$out/.dirty" 2>/dev/null || true
+  write_once
+  passes=$((passes + 1))
+  if [ -e "$out/.dirty" ]; then
+    if [ "$passes" -lt 5 ]; then
+      continue
+    fi
+    rm -f "$out/.dirty" 2>/dev/null || true
+    _release_lock
+    if [ "${ORCH_STATUS_TRAILING:-0}" -lt 5 ] 2>/dev/null; then
+      ( ORCH_STATUS_TRAILING=$(( ${ORCH_STATUS_TRAILING:-0} + 1 )) "$self" --no-open --out "$out" </dev/null >/dev/null 2>&1 & ) 2>/dev/null || true
+    fi
+    break
+  fi
+  _release_lock
+  if [ -e "$out/.dirty" ]; then
+    if [ "$passes" -lt 5 ]; then
+      if mkdir "$out/.write.lock" 2>/dev/null; then
+        _lock_init "$out/.write.lock"
+        continue
+      fi
+    else
+      rm -f "$out/.dirty" 2>/dev/null || true
+      if [ "${ORCH_STATUS_TRAILING:-0}" -lt 5 ] 2>/dev/null; then
+        ( ORCH_STATUS_TRAILING=$(( ${ORCH_STATUS_TRAILING:-0} + 1 )) "$self" --no-open --out "$out" </dev/null >/dev/null 2>&1 & ) 2>/dev/null || true
+      fi
+    fi
+  fi
+  break
+done
 
 if [ "$open" = 1 ]; then
   cp -f "$dash/orch-dashboard.html" "$out/index.html" && cp -f "$dash/scale.js" "$out/scale.js" ||

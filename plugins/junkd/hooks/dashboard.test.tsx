@@ -215,7 +215,7 @@ test('openArgv: open on macOS, xdg-open elsewhere', () => {
 // the module --------------------------------------------------------------------------------------------------------
 
 type Opts = { os?: string; cwd?: string; top?: Record<string, string> }
-type Fail = { mv?: boolean | 'throw'; open?: 'exit' | 'deny'; hash?: boolean; list?: boolean; read?: string; agents?: boolean; usage?: boolean; write?: string }
+type Fail = { mv?: boolean | 'throw'; open?: 'exit' | 'deny'; hash?: boolean; list?: boolean; read?: string; agents?: boolean; usage?: boolean; write?: string | ((path: string) => boolean) }
 type Rec = ReturnType<typeof world>
 const TASK = (id: string, status: string, more = '') => `---\nid: ${id}\ntitle: task ${id}\nstatus: ${status}\ndeps: []\n---\n${more}`
 
@@ -249,6 +249,13 @@ function world(on: On, o: Opts = {}) {
     nextAgent: 'a1',
     spawnModel: 'claude-haiku-5-5',
     rateLimits: [{ kind: 'five_hour', percentUsed: 41.6 }, { kind: 'seven_day', percentUsed: 12 }],
+    sid: SID,
+    tokens: undefined as number | undefined,
+    window: 1_000_000,
+    onClear: undefined as (() => Promise<void>) | undefined,
+    onWrite: undefined as ((path: string) => Promise<void> | void) | undefined,
+    onList: undefined as ((path: string) => Promise<void> | void) | undefined,
+    denyTool: undefined as ((e: unknown) => boolean) | undefined,
     fail: {} as Fail,
     hashes: {} as Record<string, string>, // a toplevel's own folder hash (else HASH)
   }
@@ -259,15 +266,17 @@ function world(on: On, o: Opts = {}) {
     if (!(e.path in files)) throw new Error(`ENOENT ${e.path}`)
     return { value: files[e.path]! }
   })
-  on('fs.write', (_$, e) => {
-    if (rec.fail.write === e.path) throw new Error(`ENOSPC ${e.path}`)
+  on('fs.write', async (_$, e) => {
+    if (typeof rec.fail.write === 'function' ? rec.fail.write(e.path) : rec.fail.write === e.path) throw new Error(`ENOSPC ${e.path}`)
+    if (rec.onWrite) await rec.onWrite(e.path)
     rec.writes.push(e.path)
     files[e.path] = e.text
     return { value: undefined }
   })
   on('fs.exists', (_$, e) => ({ value: e.path in files || isDir(e.path) }))
   on('fs.stat', (_$, e) => ({ value: { kind: isDir(e.path) ? ('dir' as const) : ('file' as const), size: 0, mtimeMs: 0, isLink: false, realPath: e.path } }))
-  on('fs.list', (_$, e) => {
+  on('fs.list', async (_$, e) => {
+    if (rec.onList) await rec.onList(e.path)
     if (rec.fail.list && e.path === TASKS) throw new Error('EACCES')
     const base = `${e.path.replace(/\/+$/, '')}/`
     const names = new Map<string, 'file' | 'dir'>()
@@ -324,11 +333,14 @@ function world(on: On, o: Opts = {}) {
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, ev) => ({ sessionId: ev.sessionId }))
   on('session.cwd', () => ({ value: rec.cwd }))
-  on('session.id', () => ({ value: SID }))
+  on('session.id', () => ({ value: rec.sid }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
   on('session.usage', () => {
     if (rec.fail.usage) throw new Error('no usage')
-    return { value: { startedAt: 0, context: { breakdown: { mcpTools: [] } }, rateLimits: rec.rateLimits } as never }
+    const ctx = rec.tokens === undefined
+      ? { breakdown: { mcpTools: [] } }
+      : { tokens: rec.tokens, window: rec.window, percent: Math.round((rec.tokens / rec.window) * 100), breakdown: { mcpTools: [] } }
+    return { value: { startedAt: 0, context: ctx, rateLimits: rec.rateLimits } as never }
   })
   on('turn.complete', (_$, e) => ({ text: e.answer }) as never)
   on('agent.list', () => {
@@ -336,8 +348,14 @@ function world(on: On, o: Opts = {}) {
     return { value: rec.agents }
   })
   on('agent.spawn', (_$, e) => ({ model: e.model ?? rec.spawnModel, agentId: rec.nextAgent }))
-  on('tool.call', (_$, e) => ((e as { tool?: string }).tool === 'Denied' ? { deny: 'refused' } : { result: 'ok', text: 'ok' }) as never)
-  on('command.run', (_$, e) => ({ text: `ran ${e.command}` }))
+  on('tool.call', (_$, e) => ((e as { tool?: string }).tool === 'Denied' || rec.denyTool?.(e) ? { deny: 'refused' } : { result: 'ok', text: 'ok' }) as never)
+  on('command.run', async (_$, e) => {
+    if (e.command === 'clear' && rec.onClear) {
+      await rec.onClear()
+      return { text: '' }
+    }
+    return { text: `ran ${e.command}` }
+  })
   on('classic.SubagentStop', () => ({}))
   on('ui.render', ($, e) => $.ui.resolve(e).Box({ key: 'engine' }))
   return rec
@@ -383,21 +401,30 @@ test('/junkd:dashboard: the flag, the page copied, status.js from the task store
   expect(rec.opened).toEqual([])
 })
 
-test('the write is atomic: status.js.tmp then mv, no .tmp left; a refused mv writes the file whole and removes the .tmp', async ($, on) => {
+const TMP_RE = new RegExp(`^${STATUS.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.\\d+\\.[a-z0-9]+\\.tmp$`)
+const isTmpWrite = (p: string) => p.startsWith(`${STATUS}.`) && p.endsWith('.tmp')
+
+test('the write is atomic: unique temp file then mv, no .tmp left; a refused mv preserves previous status.js and removes the .tmp', async ($, on) => {
   const rec = world(on)
   await start($)
   await dash($)
-  expect(rec.writes.filter(p => p.startsWith(`${STATUS}`))).toEqual([`${STATUS}.tmp`]) // never status.js itself
-  expect(rec.runs.find(r => r[0] === 'mv')).toEqual(['mv', '-f', `${STATUS}.tmp`, STATUS])
-  expect(`${STATUS}.tmp` in rec.files).toBe(false)
+  const w1 = rec.writes.filter(p => p.startsWith(STATUS))
+  expect(w1.length).toBe(1)
+  expect(TMP_RE.test(w1[0]!)).toBe(true) // never status.js itself or fixed .tmp
+  expect(rec.runs.find(r => r[0] === 'mv')).toEqual(['mv', '-f', w1[0]!, STATUS])
+  expect(Object.keys(rec.files).some(isTmpWrite)).toBe(false)
   expect(status(rec).generatedAt).toBe(T0)
   rec.fail.mv = true
   await rec.clock.advance(30 * SEC)
   await rec.clock.settle()
-  expect(rec.writes.slice(-2)).toEqual([`${STATUS}.tmp`, STATUS])
-  expect(rec.runs.at(-1)).toEqual(['rm', '-f', `${STATUS}.tmp`])
-  expect(`${STATUS}.tmp` in rec.files).toBe(false)
-  expect(status(rec).generatedAt).toBe(T0 + 30 * SEC)
+  const w2 = rec.writes.filter(p => p.startsWith(STATUS))
+  expect(w2.length).toBe(2)
+  expect(TMP_RE.test(w2[1]!)).toBe(true)
+  expect(w2[1]).not.toBe(w2[0]) // unique per-write temp filename
+  expect(rec.writes.includes(STATUS)).toBe(false) // never non-atomic direct write to status.js
+  expect(rec.runs.at(-1)).toEqual(['rm', '-f', w2[1]!])
+  expect(Object.keys(rec.files).some(isTmpWrite)).toBe(false)
+  expect(status(rec).generatedAt).toBe(T0)
 })
 
 test('xdg-open off macOS; an open that fails or is refused toasts the path to open by hand', async ($, on) => {
@@ -899,7 +926,7 @@ test('usage that cannot be read: status.js is written with no usage', async ($, 
 test('a write that fails is `failed`: the open still answers, the timer keeps going and the next tick writes', async ($, on) => {
   const rec = world(on)
   await start($)
-  rec.fail.write = `${STATUS}.tmp`
+  rec.fail.write = isTmpWrite
   expect(await dash($)).toEqual({})
   expect(STATUS in rec.files).toBe(false)
   expect(rec.toasts).toEqual([`✓ dashboard: ${PAGE}`])
@@ -922,14 +949,17 @@ test('a page that cannot be copied: the answer is ✗ dashboard with the error, 
   expect(rec.toasts).toEqual([])
 })
 
-test('an mv that throws (no such tool) writes status.js whole and removes the .tmp', async ($, on) => {
+test('an mv that throws (no such tool) cleans up the .tmp and never writes status.js non-atomically', async ($, on) => {
   const rec = world(on)
   rec.fail.mv = 'throw'
   await start($)
   await dash($)
-  expect(rec.writes.filter(p => p.startsWith(STATUS))).toEqual([`${STATUS}.tmp`, STATUS])
-  expect(`${STATUS}.tmp` in rec.files).toBe(false)
-  expect(status(rec).tasks.length).toBe(4)
+  const w = rec.writes.filter(p => p.startsWith(STATUS))
+  expect(w.length).toBe(1)
+  expect(TMP_RE.test(w[0]!)).toBe(true)
+  expect(rec.writes.includes(STATUS)).toBe(false)
+  expect(Object.keys(rec.files).some(isTmpWrite)).toBe(false)
+  expect(STATUS in rec.files).toBe(false)
 })
 
 test('only this folder\'s own flag opens it: another repo\'s open dashboard writes nothing here', async ($, on) => {
@@ -1079,7 +1109,7 @@ test('a subagent\'s denied call is a fail event; its events stop at MAX_AGENT_EV
 test('a failed write at session start starts no timer: with the write fixed, nothing writes until a turn ends', async ($, on) => {
   const rec = world(on)
   rec.files[FLAG] = ''
-  rec.fail.write = `${STATUS}.tmp`
+  rec.fail.write = isTmpWrite
   await start($)
   await rec.clock.settle()
   expect(STATUS in rec.files).toBe(false)
@@ -1100,7 +1130,7 @@ test('a failed write at a turn\'s end after session.end restarts no timer', asyn
   await start($)
   await dash($)
   await $.session.end({ sessionId: SID, reason: 'other' } as never)
-  rec.fail.write = `${STATUS}.tmp`
+  rec.fail.write = isTmpWrite
   await turnEnd($)
   await rec.clock.settle()
   delete rec.fail.write
@@ -1139,4 +1169,322 @@ test('the orch pane\'s dashboard fields: a number is set (clamped), "abc" and ""
   } finally {
     await ui.unmount()
   }
+})
+
+// /clear and /resume survival (ahandoff rotation & manual clear/resume) ------------------------------------------------
+
+test('session.end with reason clear or resume keeps the dashboard open and refreshing on its timer without turn.complete; real exit stops it', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  rec.nextAgent = 'c1'
+  rec.agents = [{ id: 'c1', type: 'junkd:implementer', name: 'impl-T3', description: '', status: 'running' }]
+  await spawn($, { name: 'impl-T3' })
+  const beforeClear = statusWrites(rec)
+  expect(beforeClear).toBe(2)
+
+  // Manual /clear: open flag stays, timer keeps firing without any turn.complete
+  await $.session.end({ sessionId: SID, reason: 'clear' } as never)
+  expect(FLAG in rec.files).toBe(true)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(beforeClear + 1)
+  expect(status(rec).generatedAt).toBe(T0 + 30 * SEC)
+  expect(task(rec, 'T3')!.phases![0]!.agent).toBe('impl-T3')
+
+  // /resume: open flag stays, timer keeps firing without any turn.complete
+  await $.session.end({ sessionId: SID, reason: 'resume' } as never)
+  expect(FLAG in rec.files).toBe(true)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(beforeClear + 2)
+  expect(status(rec).generatedAt).toBe(T0 + 60 * SEC)
+
+  // Real session exit (other and prompt_input_exit) stops the timer
+  await $.session.end({ sessionId: SID, reason: 'prompt_input_exit' } as never)
+  await rec.clock.advance(5 * 60 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(beforeClear + 2)
+})
+
+test('active ahandoff /clear rotation keeps the dashboard open, keeps phases, and refreshes status.js on timer ticks without turn.complete', async ($, on) => {
+  const rec = world(on)
+  const handoffPath = `${CFG}/handoffs/2026-12-18_07-00_abcdef12.md`
+  rec.onClear = async () => {
+    const oldSid = rec.sid
+    rec.sid = 'sess-2'
+    await $.session.end({ sessionId: oldSid, reason: 'clear' } as never)
+  }
+  await start($)
+  await dash($)
+  rec.nextAgent = 'a1'
+  rec.agents = [{ id: 'a1', type: 'junkd:implementer', name: 'impl-T3', description: '', status: 'running' }]
+  await spawn($, { name: 'impl-T3' })
+
+  // Arm ahandoff, hit the 300k threshold, write the handoff file, and end the turn so continueFrom issues /clear
+  await run($, 'junkd:ahandoff')
+  rec.tokens = 350_000
+  await turnEnd($)
+  await rec.clock.settle()
+  await $.tool.call({ tool: 'Write', file_path: handoffPath, content: '# handoff\n' } as never)
+  rec.files[handoffPath] = '# handoff\n'
+  await turnEnd($)
+  // Let continueFrom's sleep(0) -> /clear -> session.end('clear') -> handon run (no turnEnd after /clear)
+  await rec.clock.advance(1)
+  await rec.clock.settle()
+
+  expect(rec.sid).toBe('sess-2')
+  expect(FLAG in rec.files).toBe(true)
+  const afterClear = statusWrites(rec)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(afterClear + 1)
+  expect(status(rec).generatedAt).toBe(T0 + 30 * SEC)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(afterClear + 2)
+  expect(status(rec).generatedAt).toBe(T0 + 60 * SEC)
+  expect(task(rec, 'T3')!.phases![0]!.agent).toBe('impl-T3')
+
+  // An agent from the pre-/clear session whose SubagentStop record sits under the old sid is still recognized as done, not dead
+  rec.files[`${CFG}/junkd/orch/_agents/${SID}/a1.json`] = record(42_000)
+  rec.agents = []
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(status(rec).agents.find(a => a.id === 'a1')!.status).toBe('done')
+})
+
+test('when open exists without an active timer (e.g. external orch-status --open), session.end clear re-arms the timer', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  expect(statusWrites(rec)).toBe(0)
+  rec.files[FLAG] = ''
+  await $.session.end({ sessionId: SID, reason: 'clear' } as never)
+  expect(statusWrites(rec)).toBe(1)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(2)
+})
+
+// debounced dashboardToolCall & single-flight write coalescing --------------------------------------------------------
+
+test('dashboardToolCall triggers debounced 250ms status.js writes for subagent calls and main-loop .orch/ or orch-state calls without waiting 30s', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  rec.nextAgent = 's1'
+  rec.agents = [{ id: 's1', type: 'junkd:implementer', name: 'impl-T3', description: '', status: 'running' }]
+  await spawn($, { name: 'impl-T3' })
+  expect(statusWrites(rec)).toBe(2)
+
+  // Rapid subagent tool calls coalesce into a single write at 250ms (far sooner than the 30s D.timer)
+  await $.tool.call({ tool: 'Read', file_path: '/x/a.ts', agentId: 's1' } as never)
+  await rec.clock.advance(100)
+  await $.tool.call({ tool: 'Edit', file_path: '/x/b.ts', agentId: 's1' } as never)
+  expect(statusWrites(rec)).toBe(2)
+  await rec.clock.advance(249)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(2)
+  await rec.clock.advance(1)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(3)
+  expect(status(rec).agents.find(a => a.id === 's1')).toMatchObject({ lastStep: 'Edit b.ts' })
+
+  // Main-loop read outside .orch/ does not trigger unnecessary status.js writes
+  await $.tool.call({ tool: 'Read', file_path: `${REPO}/src/app.ts` } as never)
+  await rec.clock.advance(500)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(3)
+
+  // Main-loop Edit to .orch/tasks/T3.md schedules a 250ms write that reflects the updated task status
+  rec.files[`${TASKS}/T3.md`] = TASK('T3', 'in_progress')
+  await $.tool.call({ tool: 'Edit', file_path: `${TASKS}/T3.md` } as never)
+  await rec.clock.advance(250)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(4)
+  expect(task(rec, 'T3')!.column).toBe('in_progress')
+
+  // Main-loop Bash invoking orch-state / orch-worktree / gh pr also schedules a 250ms write
+  rec.files[`${TASKS}/T3.md`] = TASK('T3', 'done')
+  await $.tool.call({ tool: 'Bash', command: './bin/orch-state set T3 done' } as never)
+  await rec.clock.advance(250)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(5)
+  expect(task(rec, 'T3')!.column).toBe('done')
+})
+
+test('concurrent dashboard writes serialize and coalesce cleanly via unique .tmp filenames without racing or truncating', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  expect(statusWrites(rec)).toBe(1)
+
+  let markStarted!: () => void
+  const started = new Promise<void>(resolve => { markStarted = resolve })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let pausedOnce = false
+  rec.onWrite = async p => {
+    if (!pausedOnce && isTmpWrite(p)) {
+      pausedOnce = true
+      markStarted()
+      await gate
+    }
+  }
+
+  rec.nextAgent = 'w1'
+  rec.agents = [{ id: 'w1', type: 'junkd:implementer', name: 'impl-T1', description: '', status: 'running' }]
+  const p1 = spawn($, { name: 'impl-T1' })
+  await started
+  expect(pausedOnce).toBe(true)
+
+  // Two overlapping callers arrive while p1 is still paused inside writeAtomic
+  rec.nextAgent = 'w2'
+  rec.agents = [...rec.agents, { id: 'w2', type: 'junkd:implementer', name: 'impl-T2', description: '', status: 'running' }]
+  const p2 = spawn($, { name: 'impl-T2' })
+  rec.files['/t/w1.jsonl'] = `${JSON.stringify({ message: { usage: { input_tokens: 12_000 } } })}\n`
+  const p3 = stop($, 'w1')
+
+  // Let p2 and p3 finish their pre-write hook calls and queue onto D.writing while p1 holds gate
+  await new Promise(resolve => setTimeout(resolve, 25))
+
+  // No overlapping mv occurred while p1 was in flight
+  expect(statusWrites(rec)).toBe(1)
+
+  release()
+  await Promise.all([p1, p2, p3])
+  await rec.clock.settle()
+
+  // Initial dash($) write (1) + p1 write (2) + 1 coalesced trailing write (3) covering both p2 & p3
+  expect(statusWrites(rec)).toBe(3)
+  const tmpWrites = rec.writes.filter(isTmpWrite)
+  expect(tmpWrites.length).toBe(3)
+  expect(new Set(tmpWrites).size).toBe(3) // every temp file name is unique
+  expect(Object.keys(rec.files).some(isTmpWrite)).toBe(false)
+  const s = status(rec)
+  expect(s.agents.find(a => a.name === 'impl-T1')!.ctx).toBe('12k')
+  expect(s.agents.some(a => a.name === 'impl-T2')).toBe(true)
+})
+
+test('r.deny skips redundant debounced writes while mainCallMutatesDashboard triggers on orch-sync, task-from-spec, and git checkout/switch', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  rec.nextAgent = 'r1'
+  rec.agents = [{ id: 'r1', type: 'junkd:implementer', name: 'impl-T3', description: '', status: 'running' }]
+  await spawn($, { name: 'impl-T3' })
+  expect(statusWrites(rec)).toBe(2)
+
+  // Denied main-loop orch-state and .orch/ Edit do not schedule writes
+  rec.denyTool = () => true
+  await $.tool.call({ tool: 'Bash', command: './bin/orch-state set T3 done' } as never)
+  await $.tool.call({ tool: 'Edit', file_path: `${TASKS}/T3.md` } as never)
+  // Denied subagent call still records fail event in memory without scheduling a redundant write
+  await $.tool.call({ tool: 'Bash', command: 'echo fail', agentId: 'r1' } as never)
+  await rec.clock.advance(500)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(2)
+
+  // Allowed orch-sync, task-from-spec, git checkout, and git switch each schedule debounced writes
+  rec.denyTool = undefined
+  let expected = 2
+  for (const command of [
+    './bin/orch-sync pull',
+    './bin/task-from-spec T3',
+    'git checkout -b task/T3',
+    'git -C /repo switch main',
+  ]) {
+    await $.tool.call({ tool: 'Bash', command } as never)
+    await rec.clock.advance(250)
+    await rec.clock.settle()
+    expected++
+    expect(statusWrites(rec), command).toBe(expected)
+  }
+  expect(status(rec).agents.find(a => a.id === 'r1')!.events).toEqual([{ t: T0, text: 'Bash echo fail', kind: 'fail' }])
+})
+
+test('D.ended blocks post-exit debounce timers and resets on session.start, clear, or resume', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  expect(statusWrites(rec)).toBe(1)
+
+  // Pending 250ms debounce scheduled before real session.end is cancelled and blocked on exit
+  rec.files[`${TASKS}/T3.md`] = TASK('T3', 'in_progress')
+  await $.tool.call({ tool: 'Edit', file_path: `${TASKS}/T3.md` } as never)
+  await rec.clock.advance(100)
+  await $.session.end({ sessionId: SID, reason: 'other' } as never)
+  await rec.clock.advance(500)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(1)
+
+  // Post-exit tool.call cannot schedule a debounce write while D.ended is true
+  await $.tool.call({ tool: 'Bash', command: './bin/orch-state set T3 done' } as never)
+  await rec.clock.advance(500)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(1)
+
+  // session.end('clear') resets D.ended and restarts updates
+  await $.session.end({ sessionId: SID, reason: 'clear' } as never)
+  expect(statusWrites(rec)).toBe(2)
+  await $.tool.call({ tool: 'Bash', command: './bin/orch-state set T3 done' } as never)
+  await rec.clock.advance(250)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(3)
+
+  // Real exit sets D.ended again; session.start resets it
+  await $.session.end({ sessionId: SID, reason: 'prompt_input_exit' } as never)
+  await $.tool.call({ tool: 'Edit', file_path: `${TASKS}/T3.md` } as never)
+  await rec.clock.advance(500)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(3)
+  await start($)
+  expect(statusWrites(rec)).toBe(4)
+  await $.tool.call({ tool: 'Edit', file_path: `${TASKS}/T3.md` } as never)
+  await rec.clock.advance(250)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(5)
+})
+
+test('rapid close and open while a timer tick is in flight does not kill the new timer', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  await dash($)
+  expect(statusWrites(rec)).toBe(1)
+
+  let markPaused!: () => void
+  const paused = new Promise<void>(resolve => { markPaused = resolve })
+  let releaseList!: () => void
+  const gate = new Promise<void>(resolve => { releaseList = resolve })
+  let pauseNextList = true
+  rec.onList = async p => {
+    if (pauseNextList && p === `${CFG}/junkd/orch/dashboard`) {
+      pauseNextList = false
+      markPaused()
+      await gate
+    }
+  }
+
+  // Advance 30s so the initial timer tick starts and pauses inside anyOpen()
+  await rec.clock.advance(30 * SEC)
+  await paused
+
+  // Close removes open and clears timer, then reopen immediately while the old tick is still in flight
+  await dash($, 'close')
+  expect(FLAG in rec.files).toBe(false)
+  const reopenP = dash($)
+  releaseList()
+  await reopenP
+  await rec.clock.settle()
+
+  const afterReopen = statusWrites(rec)
+  expect(FLAG in rec.files).toBe(true)
+
+  // The new timer must still be alive and keep ticking every 30s
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(afterReopen + 1)
+  await rec.clock.advance(30 * SEC)
+  await rec.clock.settle()
+  expect(statusWrites(rec)).toBe(afterReopen + 2)
 })

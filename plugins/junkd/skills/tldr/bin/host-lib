@@ -120,9 +120,10 @@ jd_host() {
     return 0
 }
 
-jd_hash8() { # <text>: the first 8 hex chars of its SHA-1 (MD5 where shasum is missing)
+jd_hash8() { # <text>: the first 8 hex chars of its SHA-1 (MD5 where shasum/sha1sum is missing)
     local h=""
     h=$(printf '%s' "$1" | shasum -a 1 2>/dev/null) || h=""
+    [ -n "$h" ] || h=$(printf '%s' "$1" | sha1sum 2>/dev/null) || h=""
     [ -n "$h" ] || h=$(printf '%s' "$1" | md5sum 2>/dev/null) || h=""
     [ -n "$h" ] || h=$(printf '%s' "$1" | md5 -q 2>/dev/null) || h=""
     printf '%s' "${h:0:8}"

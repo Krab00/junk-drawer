@@ -285,11 +285,11 @@
                     │  6. DRAFT PR       │  gh pr create --draft  (humans merge; orch only with orch_auto_merge, after its gate)
                     └─────────┬──────────┘
                               │
-                  next task (chain/batch/all)  … then  BACKLOG: DRAINED | REMAINING | BLOCKED</code></pre>
+                  next wave / task (batch/all/chain)  … then  BACKLOG: DRAINED | REMAINING | BLOCKED</code></pre>
 
   <p>Step by step, as the shipped <code>commands/orch.md</code> runs it:</p>
   <ol>
-    <li><strong>Sync + select.</strong> <code>orch-sync pull</code> refreshes the store from the backend. <code>orch-state reset-stale</code> returns any leftover <code>in_progress</code> task to <code>todo</code> (a killed run). A <code>blocked</code> task stays blocked until the user asks for a retry; then <code>reset-stale --blocked</code> gives it a fresh attempt. The selectable pool is every <code>todo</code> row whose <code>deps</code> are all <code>done</code>. <strong>Two tasks that touch the same files are never batched together</strong> — they split across batches or run as a chain. Picked tasks are set <code>in_progress</code>.</li>
+    <li><strong>Sync + select.</strong> <code>orch-sync pull</code> refreshes the store from the backend. <code>orch-state reset-stale</code> returns any leftover <code>in_progress</code> task to <code>todo</code> (a killed run). A <code>blocked</code> task stays blocked until the user asks for a retry; then <code>reset-stale --blocked</code> gives it a fresh attempt. The selectable pool is every <code>todo</code> row whose <code>deps</code> are all <code>done</code>. <strong>Two tasks that touch the same files are never batched in the same parallel wave</strong> — they split across waves/batches or fall back to serial <code>chain</code> (parallelism is preferred wherever safe). Picked tasks are set <code>in_progress</code>.</li>
     <li><strong>Freeze the criteria.</strong> Before <em>any</em> code, the acceptance criteria are settled once and made immutable for the rest of the loop — see <a href="#s3">§3</a>.</li>
     <li><strong>Plan + delegate.</strong> The orchestrator writes a short implementation plan (files to touch, contracts, any spec to follow) and hands it to an implementer. It chooses <code>lead-implementer</code> when the work cuts into ≥2 file-disjoint slices (or <code>--deep</code> is passed), else the plain <code>implementer</code>. The agent is spawned worktree-isolated and fed the <strong>config facts it needs</strong> — dev-server commands, ports, test commands — because the agent itself assumes no stack.</li>
     <li><strong>Verify — via <code>verify-coordinator</code>.</strong> The orchestrator never verifies; it delegates the whole thing. The coordinator builds the verify env, runs the checks, collects evidence, and returns <strong>one merged verdict table plus a <code>FAILING:</code> list</strong>.</li>
@@ -301,7 +301,7 @@
         <li><strong>Still failing after round R</strong> → the task is <code>blocked</code>, the escalation reason is appended, and the loop moves on.</li>
       </ul>
     </li>
-    <li><strong>Draft PR + iterate.</strong> In <code>chain</code>/<code>all</code> the next task branches off the one just finished; in <code>batch</code> verdicts are consumed as coordinators finish. At end of run <code>orch-sync push</code> reflects statuses to the backend, and the run prints its <code>BACKLOG:</code> line.</li>
+    <li><strong>Draft PR + iterate.</strong> In <code>batch</code> and parallel <code>all</code> waves, verdicts are consumed as coordinators finish and the next wave starts once newly unblocked, file-disjoint tasks are ready; in serial <code>chain</code> (or a serial fallback in <code>all</code>) the next task branches off the one just finished. At end of run <code>orch-sync push</code> reflects statuses to the backend, and the run prints its <code>BACKLOG:</code> line.</li>
   </ol>
 
   <h3>The subagents — who does what, and what each guarantees</h3>
@@ -366,7 +366,7 @@
       <tr><td><code>/junkd:orch &lt;ID&gt; [&lt;ID&gt;…]</code></td><td>Run <strong>explicit tasks</strong> already in the store (skips selection; still enforces <code>deps</code>).</td></tr>
       <tr><td><code>/junkd:orch batch [N]</code></td><td>Up to <strong>N independent tasks in parallel</strong> (default N=3). Picks tasks with no unsatisfied deps and no shared files; spawns all implementers, then all verify-coordinators.</td></tr>
       <tr><td><code>/junkd:orch chain [N]</code></td><td><strong>Task-by-task</strong>, each branch <strong>stacked</strong> on the previous finished branch.</td></tr>
-      <tr><td><code>/junkd:orch all</code></td><td><code>chain</code> with no limit — <strong>drain</strong> until no <code>todo</code> remains.</td></tr>
+      <tr><td><code>/junkd:orch all</code></td><td><strong>Parallelism-first wave drain</strong> until no eligible <code>todo</code> remains — runs <strong>parallel waves</strong> (like repeated <code>batch</code> waves over independent, file-disjoint tasks) wherever possible, falling back to serial <code>chain</code> only on deps, file overlap, or genuine high risk.</td></tr>
     </tbody>
   </table></div>
   <p><strong>Flags</strong> (any mode):</p>
@@ -380,7 +380,7 @@
       <tr><td><code>--auto-merge</code> / <code>--no-auto-merge</code></td><td>The run's <code>orch_auto_merge</code>, overriding the setting for this run; <code>--no-auto-merge</code> beats a setting of true.</td></tr>
     </tbody>
   </table></div>
-  <p><strong>Auto-merge (opt-in, off by default):</strong> with the <code>orch_auto_merge</code> setting on, or <code>--auto-merge</code> for one run (<code>--no-auto-merge</code> beats a setting of true), a task PR is marked ready and merged (<code>gh pr merge &lt;pr&gt; --&lt;orch_merge_method&gt; --match-head-commit &lt;sha&gt;</code>, <code>merge</code> by default, the task branch kept) only after a fail-closed pre-merge gate: every criterion PASS (a <code>PM-REVIEW</code> row blocks unless <code>orch_auto_merge_allow_pm_review</code> is on), the security gate and the direction check before the merge when the run has them, <code>pr-wait</code> exit 0, and a read of the PR's head sha and merge state after it is marked ready. A PR that reports no checks, on a base that requires none, skips <code>pr-wait</code> and gets the line <code>checks: none</code>; a check read that fails is a gap. <code>bin/pr-checks</code> makes that check. On a private GitHub Free repo, whose rulesets read answers 403 with GitHub's plan-upgrade message, the base requires none only when its branch read shows it unprotected with no required checks; the line is then <code>checks: none (no rulesets on this plan)</code>. Any other 403 or failed read is a gap. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to draft. In <code>chain</code> and <code>all</code> the next task then branches from the refreshed base. The <code>orch/run</code> task-files PR is never merged, and a <code>free</code> run never auto-merges.</p>
+  <p><strong>Auto-merge (opt-in, off by default):</strong> with the <code>orch_auto_merge</code> setting on, or <code>--auto-merge</code> for one run (<code>--no-auto-merge</code> beats a setting of true), a task PR is marked ready and merged (<code>gh pr merge &lt;pr&gt; --&lt;orch_merge_method&gt; --match-head-commit &lt;sha&gt;</code>, <code>merge</code> by default, the task branch kept) only after a fail-closed pre-merge gate: every criterion PASS (a <code>PM-REVIEW</code> row blocks unless <code>orch_auto_merge_allow_pm_review</code> is on), the security gate and the direction check before the merge when the run has them, <code>pr-wait</code> exit 0, and a read of the PR's head sha and merge state after it is marked ready. A PR that reports no checks, on a base that requires none, skips <code>pr-wait</code> and gets the line <code>checks: none</code>; a check read that fails is a gap. <code>bin/pr-checks</code> makes that check. On a private GitHub Free repo, whose rulesets read answers 403 with GitHub's plan-upgrade message, the base requires none only when its branch read shows it unprotected with no required checks; the line is then <code>checks: none (no rulesets on this plan)</code>. Any other 403 or failed read is a gap. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to draft. In <code>chain</code> and <code>all</code> the next task or wave then branches from the refreshed base. The <code>orch/run</code> task-files PR is never merged, and a <code>free</code> run never auto-merges.</p>
   <p><strong>Autonomous drain:</strong> <code>/loop /junkd:orch all</code> runs a fresh cycle each
   iteration, keying off the final <code>BACKLOG:</code> line and stopping on <code>DRAINED</code> or
   <code>BLOCKED</code>.</p>
@@ -393,7 +393,7 @@
       <tr><td>One big task that splits into layers</td><td><code>/junkd:orch &lt;ID&gt; --deep</code> (or <code>/junkd:orch "&lt;text&gt;" --deep</code>)</td></tr>
       <tr><td>Several independent tasks, want speed</td><td><code>/junkd:orch batch [N]</code></td></tr>
       <tr><td>Several tasks that build on each other</td><td><code>/junkd:orch chain [N]</code></td></tr>
-      <tr><td>Drain the whole backlog, hands-off</td><td><code>/loop /junkd:orch all</code></td></tr>
+      <tr><td>Drain the whole backlog (parallel waves where safe), hands-off</td><td><code>/loop /junkd:orch all</code> (or <code>/junkd:orch all</code>)</td></tr>
       <tr><td>Everything should land as one PR</td><td>add <code>--single-pr</code> to any mode</td></tr>
     </tbody>
   </table></div>
@@ -402,7 +402,7 @@
   <p>Every run ends with <strong>exactly one</strong> of these — an outer <code>/loop</code> driver
   keys off it:</p>
   <pre><code>BACKLOG: DRAINED   — no todo tasks remain
-BACKLOG: REMAINING — &lt;count&gt; (&lt;ids&gt;); resume: /junkd:orch &lt;mode&gt; [N] --base &lt;last-finished-branch&gt;
+BACKLOG: REMAINING — &lt;count&gt; (&lt;ids&gt;); resume: /junkd:orch &lt;mode&gt; [N] --base &lt;base | last-finished-branch&gt;
 BACKLOG: BLOCKED   — remaining tasks need a human: &lt;ids + one-line reasons&gt;</code></pre>
   <p><code>BLOCKED</code> (not <code>REMAINING</code>) is used when every remaining task is
   ineligible for a <em>human</em> reason — <code>blocked</code> after the round cap, or a
@@ -543,7 +543,7 @@ calibration values that must never be guessed, etc.</code></pre>
   <ul>
     <li><strong><code>linear-mcp</code> is thin.</strong> The sync runs in-conversation through the Linear MCP; <code>bin/orch-sync</code> is only a stub for that backend.</li>
     <li><strong>No Jira backend</strong> yet.</li>
-    <li><strong><code>--single-pr</code> <code>batch</code> integration resolves only <em>trivial</em> structural conflicts</strong> — it keeps both sides' entries in a shared registration file (a module registry, router, or barrel <code>index.ts</code>). Any conflict touching real task logic <strong>stops and is reported, never guessed</strong>.</li>
+    <li><strong><code>--single-pr</code> <code>batch</code> / <code>all</code> integration resolves only <em>trivial</em> structural conflicts</strong> — it keeps both sides' entries in a shared registration file (a module registry, router, or barrel <code>index.ts</code>). Any conflict touching real task logic <strong>stops and is reported, never guessed</strong>.</li>
   </ul>
 </main>
 </div>

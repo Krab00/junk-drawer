@@ -1,6 +1,6 @@
 /* status.sample.js: demo data for the orch dashboard (orch-dashboard.html), also what `orch-status --sample` writes
    as status.js, and what tests/dashboard.sh loads. The page reads `window.ORCH` from a status.js beside it (a plain
-   <script>, re-read every 5 s; no fetch, so file:// works).
+   <script>, re-read every 1.5 s; no fetch, so file:// works).
 
    The data contract. Every field is optional: the page draws an empty state per section and never throws.
      generatedAt  epoch ms of the write; "updated N s ago" counts from it

@@ -323,6 +323,12 @@ jq -e '
     (.stopped_at > 0)
 ' "$jd_data/orch/_agents/root-conv-1/offline-sub-99.json" >/dev/null ||
     fail "Stop record did not capture final tokens: $(cat "$jd_data/orch/_agents/root-conv-1/offline-sub-99.json")"
+for _ in $(seq 60); do
+    [ -f "$jd_data/orch/dashboard/$repo_hash/status.js" ] &&
+        { rg -qF '"id": "T1"' "$jd_data/orch/dashboard/$repo_hash/status.js" || rg -qF '"id":"T1"' "$jd_data/orch/dashboard/$repo_hash/status.js"; } &&
+        [ ! -d "$jd_data/orch/dashboard/$repo_hash/.write.lock" ] && break
+    sleep 0.05
+done
 [ -f "$jd_data/orch/dashboard/$repo_hash/status.js" ] || fail "Stop did not refresh open dashboard status.js"
 rg -qF '"id": "T1"' "$jd_data/orch/dashboard/$repo_hash/status.js" ||
     rg -qF '"id":"T1"' "$jd_data/orch/dashboard/$repo_hash/status.js" ||
@@ -684,7 +690,7 @@ cat > "$dash_sub_tx" <<'JSONL'
 {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T02:00:00Z","model":"gemini-2.5-pro","input_tokens":20000,"cache_read_tokens":12000,"output_tokens":400}
 JSONL
 
-# Fire PostToolUse on root-conv-1 spawning sub-dash-10
+# Fire PostToolUse on root-conv-1 spawning sub-dash-10 (non-blocking detached refresh)
 run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
     conversationId: "root-conv-1",
     cwd: $cwd,
@@ -697,25 +703,43 @@ run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
     toolResult: {conversationId: "sub-dash-10"}
 }')" >/dev/null
 
-node -e '
-  const fs = require("fs")
-  const m = /^window\.ORCH = ([\s\S]*);\n$/.exec(fs.readFileSync(process.argv[1], "utf8"))
-  if (!m) process.exit(2)
-  const S = JSON.parse(m[1])
-  if (JSON.stringify(S.tasks.map(t => t.id)) !== JSON.stringify(["T2", "T10"])) process.exit(3)
-  const t10 = S.tasks[1]
-  if (t10.round !== 2 || JSON.stringify(t10.ac) !== "[1,2]" || JSON.stringify(t10.acx) !== "[0,1]" || t10.note !== "round 2: FAIL: AC2 · PM-REVIEW: ACX1") process.exit(4)
-  const ag = S.agents.find(a => a.name === "Implementer T10")
-  if (!ag || ag.role !== "implementer" || ag.status !== "running" || ag.ctx !== "32k" || ag.model !== "gemini-2.5-pro") {
-    console.error("unexpected running agent:", JSON.stringify(S.agents))
-    process.exit(5)
-  }
-' "$dash_status_js" || fail "PostToolUse dashboard refresh clobbered numeric order, Verification table, or live running agent tokens"
+poll_dash() { # <node_check_expr>
+    local expr="$1" i=0
+    while [ "$i" -lt 60 ]; do
+        if node -e '
+            const fs = require("fs")
+            const m = /^window\.ORCH = ([\s\S]*);\n$/.exec(fs.readFileSync(process.argv[1], "utf8"))
+            if (!m) process.exit(2)
+            const S = JSON.parse(m[1])
+            process.exit(eval(process.argv[2]) ? 0 : 1)
+        ' "$dash_status_js" "$expr" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.05
+        i=$((i + 1))
+    done
+    return 1
+}
 
-# Update transcript with final tokens (88k) and fire Stop hook for sub-dash-10
-cat >> "$dash_sub_tx" <<'JSONL'
-{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T02:05:00Z","model":"gemini-2.5-pro","input_tokens":28000,"cache_read_tokens":60000,"output_tokens":800}
-JSONL
+poll_dash '
+  JSON.stringify(S.tasks.map(t => t.id)) === JSON.stringify(["T2", "T10"]) &&
+  S.tasks[1].round === 2 &&
+  JSON.stringify(S.tasks[1].ac) === "[1,2]" &&
+  JSON.stringify(S.tasks[1].acx) === "[0,1]" &&
+  S.tasks[1].note === "round 2: FAIL: AC2 · PM-REVIEW: ACX1" &&
+  S.agents.some(a => a.name === "Implementer T10" && a.role === "implementer" && a.status === "running" && a.ctx === "32k" && a.model === "gemini-2.5-pro")
+' || fail "PostToolUse dashboard refresh clobbered numeric order, Verification table, or live running agent tokens"
+
+# Pad transcript with >4 MB of prior tool output and append final tokens (88k) to verify fast tail scan + non-blocking Stop refresh
+python3 - "$dash_sub_tx" <<'PY'
+import sys
+p = sys.argv[1]
+pad_line = '{"step_index":1,"source":"TOOL","type":"TOOL_RESULT","content":"' + ('z' * 1024) + '"}\n'
+with open(p, "a", encoding="utf-8") as f:
+    for _ in range(4200):
+        f.write(pad_line)
+    f.write('{"step_index":4202,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T02:05:00Z","model":"gemini-2.5-pro","input_tokens":28000,"cache_read_tokens":60000,"output_tokens":800}\n')
+PY
 
 run_hook stop "$(jq -cn --arg cwd "$dash_repo" --arg tp "$dash_sub_tx" '{
     conversationId: "sub-dash-10",
@@ -725,20 +749,16 @@ run_hook stop "$(jq -cn --arg cwd "$dash_repo" --arg tp "$dash_sub_tx" '{
     terminationReason: "NO_TOOL_CALL"
 }')" >/dev/null
 
-node -e '
-  const fs = require("fs")
-  const m = /^window\.ORCH = ([\s\S]*);\n$/.exec(fs.readFileSync(process.argv[1], "utf8"))
-  if (!m) process.exit(2)
-  const S = JSON.parse(m[1])
-  if (JSON.stringify(S.tasks.map(t => t.id)) !== JSON.stringify(["T2", "T10"])) process.exit(3)
-  const t10 = S.tasks[1]
-  if (t10.round !== 2 || JSON.stringify(t10.ac) !== "[1,2]" || JSON.stringify(t10.acx) !== "[0,1]" || t10.note !== "round 2: FAIL: AC2 · PM-REVIEW: ACX1") process.exit(4)
-  const ag = S.agents.find(a => a.name === "Implementer T10")
-  if (!ag || ag.role !== "implementer" || ag.status !== "done" || ag.ctx !== "88k" || ag.model !== "gemini-2.5-pro") {
-    console.error("unexpected stopped agent:", JSON.stringify(S.agents))
-    process.exit(5)
-  }
-' "$dash_status_js" || fail "Stop dashboard refresh clobbered numeric order, Verification table, or final agent tokens"
+poll_dash '
+  JSON.stringify(S.tasks.map(t => t.id)) === JSON.stringify(["T2", "T10"]) &&
+  S.tasks[1].round === 2 &&
+  JSON.stringify(S.tasks[1].ac) === "[1,2]" &&
+  JSON.stringify(S.tasks[1].acx) === "[0,1]" &&
+  S.tasks[1].note === "round 2: FAIL: AC2 · PM-REVIEW: ACX1" &&
+  S.agents.some(a => a.name === "Implementer T10" && a.role === "implementer" && a.status === "done" && a.ctx === "88k" && a.model === "gemini-2.5-pro")
+' || fail "Stop dashboard refresh clobbered numeric order, Verification table, or final agent tokens"
+# Wait briefly for any lock cleanup before finishing group 7
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
 ok
 
 # ---------------------------------------------------------------- 8. Installed bin/agy-plugin.sh cache-check lookup (skills/junkd:junkd/scripts/cache-check.sh)
@@ -761,4 +781,81 @@ jq -e '(.injectSteps | length == 2) and (.injectSteps[1].systemMessage.metadata.
     <<<"$inst_ss" >/dev/null || fail "installed orch-agy-hook did not invoke skills/junkd:junkd/scripts/cache-check.sh: $inst_ss"
 ok
 
-echo "orch-agy-hook tests passed ($pass_n/9 groups)"
+# ---------------------------------------------------------------- 9. Cross-worktree cwd preservation & PostToolUse throttling
+git -C "$dash_repo" add -A
+git -C "$dash_repo" -c user.email=t@t -c user.name=t commit -qm "track orch for worktree"
+wt_t1="$dash_repo/.worktrees/T1"
+git -C "$dash_repo" worktree add -q "$wt_t1" -b task/T1 main
+printf -- '---\nid: T2\ntitle: Updated in main\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+
+# Subagent Stop in .worktrees/T1 (with stale tracked .orch and branch task/T1) refreshes main dashboard using main cwd
+run_hook stop "$(jq -cn --arg cwd "$wt_t1" '{
+    conversationId: "sub-conv-1",
+    cwd: $cwd,
+    hookEventName: "Stop",
+    terminationReason: "NO_TOOL_CALL"
+}')" >/dev/null
+
+poll_dash '
+  S.branch === "main" &&
+  S.tasks.some(t => t.id === "T2" && t.title === "Updated in main")
+' || fail "Subagent Stop in .worktrees/T1 overwrote main branch header or read stale worktree tasks"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+
+# Routine PostToolUse (read_file / grep_search) is throttled within 1.5s, while .orch write / invoke_subagent / Stop refresh immediately
+printf -- '---\nid: T2\ntitle: Throttle Check 1\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-1", name: "read_file", args: {Path: "README.md"}}
+}')" >/dev/null
+sleep 0.3
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Updated in main")' ||
+    fail "Routine read_file PostToolUse should have been throttled within 1.5s"
+
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-2", name: "write_file", args: {Path: ".orch/tasks/T2.md", Content: "..."}}
+}')" >/dev/null
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 1")' ||
+    fail ".orch/ mutation PostToolUse did not refresh immediately"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+
+printf -- '---\nid: T2\ntitle: Throttle Check 2\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-3", name: "grep_search", args: {SearchPath: "src", Query: "x"}}
+}')" >/dev/null
+sleep 0.3
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 1")' ||
+    fail "Routine grep_search PostToolUse should have been throttled within 1.5s"
+
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-4", name: "invoke_subagent", args: {TypeName: "research", Role: "Checker", Prompt: "check"}},
+    toolResult: {conversationId: "sub-conv-1"}
+}')" >/dev/null
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 2")' ||
+    fail "invoke_subagent PostToolUse did not refresh immediately"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+
+printf -- '---\nid: T2\ntitle: Throttle Check 3\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+run_hook stop "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "Stop",
+    terminationReason: "NO_TOOL_CALL"
+}')" >/dev/null
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 3")' ||
+    fail "Stop hook did not refresh immediately"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+ok
+
+echo "orch-agy-hook tests passed ($pass_n/10 groups)"

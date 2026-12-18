@@ -6,13 +6,14 @@
 //   folder); a session in no repo uses `_none`.
 // - When: only while the dashboard is open (the `open` flag file: /junkd:dashboard writes it, `close` removes it,
 //   bin/orch-status --open writes it too), at each spawn, each agent's end and each turn's end, and every
-//   orch_dashboard_refresh seconds (5-600) on a timer the module owns, cancelled on session.end and on close. Nothing
-//   while orch_enabled is off.
+//   orch_dashboard_refresh seconds (5-600) on a timer the module owns, cancelled on session exit (`session.end` other
+//   than `clear`/`resume`) and on close. Nothing while orch_enabled is off.
 // - What: the phases each spawn opens on its task (implement, verify, fix, done; dashboard.ts kindOf) and its end
 //   closes (killed when it failed, was killed, or left the list with no SubagentStop record), kept in status.js
 //   itself: the first write of a module reads the file back and merges, so a /reload-plugins keeps the history.
-// - The write is atomic: status.js.tmp, then `mv` (the engine's fs has no rename); a refused mv writes the file
-//   whole and removes the .tmp.
+// - The write is atomic and serialized: a unique per-write temp file (`status.js.<ts>.<rand>.tmp`), then `mv -f`; concurrent
+//   writes coalesce through a single-flight in-process queue (`writing` + `dirty`), and failures clean up `.tmp` without
+//   ever overwriting `status.js` non-atomically. Tool calls debounce via `scheduleDashboardWrite` (250 ms).
 // index.tsx calls dashboardStart and dashboardToolCall, orch.tsx dashboardSpawned, dashboardAgentStop, dashboardOpen,
 // dashboardClose and dashboardRetime, handoff.tsx dashboardTurnEnd, tools-pane.tsx dashboardSessionEnd.
 import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, On, ToolCallInput, ToolCallResult } from 'claude-code'
@@ -51,6 +52,7 @@ type Seen = {
 }
 
 // ponytail: module state, a fresh one per load (register); status.js carries the history across loads.
+const WRITE_DEBOUNCE_MS = 250
 const D = {
   dir: '', // the folder the history below belongs to
   phases: Object.create(null) as Record<string, Phase[]>,
@@ -58,11 +60,21 @@ const D = {
   events: [] as DashEvent[],
   before: [] as DashAgent[], // the agents of the status.js read back
   ids: [] as string[], // the task ids of the last store read
+  sids: new Set<string>(), // session ids seen in this process (survives /clear so hasRecord still finds prior stops)
   timer: null as { cancel(): void } | null,
+  debounce: null as { cancel(): void } | null,
+  writing: null as Promise<WriteResult> | null,
+  dirty: false,
+  ended: false,
+  epoch: 0,
 }
 function resetDashboard(): void {
   D.timer?.cancel()
-  Object.assign(D, { dir: '', phases: Object.create(null), seen: new Map(), events: [], before: [], ids: [], timer: null })
+  D.debounce?.cancel()
+  Object.assign(D, {
+    dir: '', phases: Object.create(null), seen: new Map(), events: [], before: [], ids: [],
+    sids: new Set(), timer: null, debounce: null, writing: null, dirty: false, ended: false, epoch: D.epoch + 1,
+  })
 }
 
 let home = ''
@@ -111,17 +123,22 @@ async function dashDir($: $): Promise<{ dir: string; top: string } | undefined> 
 // writes a record of its own at the same path when it declares an agent dead (a deadNote): that marks a death, not a
 // stop, as watchdog.tsx's savedAt reads it. So a record that is not JSON, or has a deadNote, is none.
 async function hasRecord($: $, id: string): Promise<boolean> {
-  const sid = await $.session.id().catch(() => '')
-  if (!/^[A-Za-z0-9_-]+$/.test(sid) || !/^[A-Za-z0-9_-]+$/.test(id)) return false
-  const text = await $.fs.read(`${await configDir($)}/junkd/orch/_agents/${sid}/${id}.json`).catch(() => undefined)
-  if (text === undefined) return false
-  // ponytail: a record that exists but does not parse is none, as in the watchdog (the stop script always writes JSON)
-  try {
-    const saved = JSON.parse(text) as unknown
-    return typeof saved === 'object' && saved !== null && !('deadNote' in saved)
-  } catch {
-    return false
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) return false
+  const cur = await $.session.id().catch(() => '')
+  if (/^[A-Za-z0-9_-]+$/.test(cur)) D.sids.add(cur)
+  const candidates = /^[A-Za-z0-9_-]+$/.test(cur) ? [cur, ...[...D.sids].filter(s => s !== cur)] : [...D.sids]
+  if (!candidates.length) return false
+  const cfg = await configDir($)
+  for (const sid of candidates) {
+    const text = await $.fs.read(`${cfg}/junkd/orch/_agents/${sid}/${id}.json`).catch(() => undefined)
+    if (text === undefined) continue
+    // ponytail: a record that exists but does not parse (or has a deadNote) is none, as in the watchdog (the stop script always writes JSON)
+    try {
+      const saved = JSON.parse(text) as unknown
+      if (typeof saved === 'object' && saved !== null && !('deadNote' in saved)) return true
+    } catch {}
   }
+  return false
 }
 
 // the store ---------------------------------------------------------------------------------------------------------
@@ -300,17 +317,25 @@ async function anyOpen($: $): Promise<boolean> {
 // the write ---------------------------------------------------------------------------------------------------------
 
 async function writeAtomic($: $, path: string, text: string): Promise<void> {
-  const tmp = `${path}.tmp`
-  await $.fs.write(tmp, text)
-  const mv = await $.process.run(['mv', '-f', tmp, path]).catch(() => undefined)
-  if (mv?.exitCode === 0) return
-  await $.fs.write(path, text)
-  await $.process.run(['rm', '-f', tmp]).catch(() => undefined)
+  const tmp = `${path}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+  try {
+    await $.fs.write(tmp, text)
+    const mv = await $.process.run(['mv', '-f', tmp, path])
+    if (mv.exitCode !== 0) throw new Error(`mv failed (${mv.exitCode})`)
+  } catch (err) {
+    await $.process.run(['rm', '-f', tmp]).catch(() => undefined)
+    throw err
+  }
+}
+
+function cancelScheduledWrite(): void {
+  D.debounce?.cancel()
+  D.debounce = null
 }
 
 export type WriteResult = 'off' | 'closed' | 'nowhere' | 'written' | 'failed'
-// One status.js, while orch is enabled and the dashboard is open. Never throws: a failure is `failed`.
-export async function dashboardWrite($: $): Promise<WriteResult> {
+// One status.js write pass, while orch is enabled and the dashboard is open. Never throws: a failure is `failed`.
+async function performDashboardWrite($: $): Promise<WriteResult> {
   try {
     if (!O.enabled) return 'off'
     if (!(await anyOpen($))) return 'closed' // no git, no store read in a session no dashboard watches
@@ -318,6 +343,8 @@ export async function dashboardWrite($: $): Promise<WriteResult> {
     if (!where) return 'nowhere'
     if (!(await $.fs.exists(`${where.dir}/open`).catch(() => false))) return 'closed'
     await loadPrevious($, where.dir)
+    const sid = await $.session.id().catch(() => '')
+    if (/^[A-Za-z0-9_-]+$/.test(sid)) D.sids.add(sid)
     const now = await $.clock.now()
     const listed = await $.agent.list().catch(() => undefined)
     if (listed) await noteAgents($, listed, now)
@@ -347,17 +374,58 @@ export async function dashboardWrite($: $): Promise<WriteResult> {
   }
 }
 
+// Serialized, coalescing writer: concurrent callers share the in-flight pass and set `dirty` so the latest state
+// always flushes once the current write finishes. Never throws.
+export async function dashboardWrite($: $): Promise<WriteResult> {
+  if (D.writing) {
+    D.dirty = true
+    return D.writing
+  }
+  const myEpoch = D.epoch
+  const run = (async (): Promise<WriteResult> => {
+    let result: WriteResult = 'written'
+    try {
+      do {
+        D.dirty = false
+        cancelScheduledWrite()
+        result = await performDashboardWrite($)
+      } while (D.dirty && D.epoch === myEpoch)
+      return result
+    } finally {
+      if (D.writing === run) D.writing = null
+    }
+  })()
+  D.writing = run
+  return run
+}
+
+// Debounced write trigger (250 ms default) coalesced into the single-flight writer.
+export function scheduleDashboardWrite($: $, delayMs = WRITE_DEBOUNCE_MS): void {
+  if (!O.enabled || D.ended) return
+  cancelScheduledWrite()
+  const myEpoch = D.epoch
+  D.debounce = $.clock.after(delayMs, () => {
+    D.debounce = null
+    if (D.epoch !== myEpoch || !O.enabled || D.ended) return
+    void dashboardWrite($)
+  })
+}
+
 function stopTimer(): void {
   D.timer?.cancel()
   D.timer = null
 }
-async function tick($: $): Promise<void> {
+async function tick($: $, t: { cancel(): void }): Promise<void> {
   const r = await dashboardWrite($)
-  if (r === 'off' || r === 'closed') stopTimer()
+  if ((r === 'off' || r === 'closed') && D.timer === t) stopTimer()
 }
 function startTimer($: $): void {
   stopTimer()
-  D.timer = $.clock.every(O.dashboard_refresh * 1000, () => void tick($))
+  let t: { cancel(): void } | null = null
+  t = $.clock.every(O.dashboard_refresh * 1000, () => {
+    if (t) void tick($, t)
+  })
+  D.timer = t
 }
 
 // what the other files call -----------------------------------------------------------------------------------------
@@ -367,6 +435,7 @@ function startTimer($: $): void {
 // path either way. The answer is the command's text, '' when the toast said it.
 export async function dashboardOpen($: $): Promise<string> {
   if (!O.enabled) return DASH_OFF
+  D.ended = false
   try {
     const where = await dashDir($)
     if (!where) return '✗ dashboard: the repo folder could not be hashed (host-lib: no shasum, md5sum or md5)'
@@ -386,6 +455,8 @@ export async function dashboardOpen($: $): Promise<string> {
 // The flag gone and the timer stopped: nothing writes status.js until the next open (the page keeps its last data).
 export async function dashboardClose($: $): Promise<string> {
   stopTimer()
+  cancelScheduledWrite()
+  D.dirty = false
   const where = await dashDir($).catch(() => undefined)
   if (where) await $.process.run(['rm', '-f', `${where.dir}/open`]).catch(() => undefined)
   $.ui.toast('dashboard: closed, status.js is no longer written')
@@ -397,14 +468,25 @@ export function dashboardRetime($: $): void {
 }
 // The flag left by an earlier session (or bin/orch-status --open): the cadence starts again.
 export async function dashboardStart($: $): Promise<void> {
+  D.ended = false
   if ((await dashboardWrite($)) === 'written') startTimer($)
 }
 // A turn's end writes; one after a session.end (which cancelled the timer) starts the timer again.
 export async function dashboardTurnEnd($: $): Promise<void> {
   if ((await dashboardWrite($)) === 'written' && !D.timer) startTimer($)
 }
-export function dashboardSessionEnd(): void {
+// tools-pane.tsx's session.end: /clear and /resume continue in the same process (no session.start), so the
+// dashboard timer stays alive (and re-arms if `open` exists without a timer); any other session end stops the timer.
+export async function dashboardSessionEnd($: $, why?: string): Promise<void> {
+  if (why === 'clear' || why === 'resume') {
+    D.ended = false
+    if (!D.timer) await dashboardStart($)
+    return
+  }
+  D.ended = true
   stopTimer()
+  cancelScheduledWrite()
+  D.dirty = false
 }
 
 // orch.tsx's agent.spawn, once the agent started: the agent, and what a write needs to place it on its task. Never
@@ -412,6 +494,8 @@ export function dashboardSessionEnd(): void {
 export async function dashboardSpawned($: $, e: AgentSpawnInput, r: AgentSpawnResult): Promise<void> {
   try {
     if (!O.enabled || r.agentId === undefined) return
+    const sid = await $.session.id().catch(() => '')
+    if (/^[A-Za-z0-9_-]+$/.test(sid)) D.sids.add(sid)
     const now = await $.clock.now()
     const cwd = e.cwd ?? (await $.session.cwd().catch(() => ''))
     const name = e.name || e.description || r.agentId
@@ -438,12 +522,29 @@ export async function dashboardAgentStop($: $, id: string, tokens: number | unde
     await dashboardWrite($)
   } catch {}
 }
-// index.tsx's tool.call, for a subagent's own calls: its last call and step, and the call as one of its events.
-// Never throws (tool.call's .catch would run the tool a second time).
+function mainCallMutatesDashboard(e: ToolCallInput): boolean {
+  const inp = e as unknown as Record<string, unknown>
+  if (e.tool === 'Write' || e.tool === 'Edit' || e.tool === 'MultiEdit') {
+    const p = String(inp.file_path ?? inp.path ?? inp.TargetFile ?? inp.Path ?? '')
+    return /(^|\/)\.orch(\/|$)/.test(p)
+  }
+  if (e.tool === 'Bash') {
+    const cmd = String(inp.command ?? inp.CommandLine ?? '')
+    return /\b(orch-state|orch-worktree|orch-sync|task-from-spec)\b|\bgh\s+pr\b|\bgit\s+(?:-C\s+\S+\s+)?(checkout|switch)\b|(?:^|[\s/"'=])\.orch(?:\/|$|\s|["'])/.test(cmd)
+  }
+  return false
+}
+// index.tsx's tool.call: subagents update last call/step/events and schedule a debounced dashboard write; main-loop
+// calls that mutate .orch/ or invoke orch-state/orch-worktree/orch-sync/task-from-spec/gh pr/git checkout|switch also
+// schedule a debounced write. Never throws (tool.call's .catch would run the tool a second time).
 export async function dashboardToolCall($: $, e: ToolCallInput, r: ToolCallResult): Promise<void> {
   try {
+    if (!O.enabled) return
     const id = (e as { agentId?: string }).agentId
-    if (!O.enabled || id === undefined) return
+    if (id === undefined) {
+      if (r.deny === undefined && mainCallMutatesDashboard(e)) scheduleDashboardWrite($)
+      return
+    }
     const now = await $.clock.now()
     let s = D.seen.get(id)
     if (!s) D.seen.set(id, (s = { id, name: id, type: '', model: '—', cwd: '', events: [] }))
@@ -451,6 +552,7 @@ export async function dashboardToolCall($: $, e: ToolCallInput, r: ToolCallResul
     s.lastStep = stepOf(e.tool, e as unknown as Record<string, unknown>)
     s.events.unshift({ t: now, text: s.lastStep, kind: r.deny !== undefined ? 'fail' : 'info' })
     s.events.length = Math.min(s.events.length, MAX_AGENT_EVENTS)
+    if (r.deny === undefined) scheduleDashboardWrite($)
   } catch {}
 }
 

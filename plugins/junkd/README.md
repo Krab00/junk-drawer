@@ -695,8 +695,8 @@ calibration values that must never be guessed).
 `severity: high` when the repo has a web app, an api, or a file whose name matches
 `auth|login|session|token|secret|upload|exec|spawn|sql|query`. Declared (and the `security` stage not
 skipped), once every task of the run is verified and `done`, one `security-auditor` audits the combined
-diff against the base (`<base>...<integration-branch>` with `--single-pr`, `<base>...<last branch>` in
-`chain`/`all`, every done branch's range in a `batch`, `<base>...<branch>` for one task or a `free` run) and
+diff against the base (`<base>...<integration-branch>` with `--single-pr` in `batch`/`all`, `<base>...<last branch>` in
+`chain`, every done branch's range in a `batch` or non-`--single-pr` `all`, `<base>...<branch>` for one task or a `free` run) and
 `bin/security-gate` gives the verdict; the model never decides it. PASS is a line in each task's
 verification section. FAIL sends the task that changed the file back from `done` to a security fix round
 (same implementer, fresh `verify-coordinator`, the gate again), within the task's rounds and at least one;
@@ -725,7 +725,7 @@ above is the run's security verdict.
 | `/junkd:orch <ID> [<ID>…]` | Run explicit tasks from the store |
 | `/junkd:orch batch [N]` | Up to N independent tasks in **parallel** (default N=3) |
 | `/junkd:orch chain [N]` | Task-by-task, each branch **stacked** on the previous |
-| `/junkd:orch all` | Drain the backlog (chain until no `todo` remains) |
+| `/junkd:orch all` | **Parallelism-first wave drain** until no eligible `todo` remains — runs parallel waves (like repeated `batch` waves over file-disjoint tasks) wherever possible; serial `chain` only on deps, overlapping files, or high risk |
 
 Flags (any mode): `--rounds R` (fix-loop cap, default the `rounds` setting) · `--base <branch>` · `--deep` (fan-out a
 big task via `lead-implementer`) · `--single-pr[=<branch>]` (one integration branch + one draft PR
@@ -764,7 +764,7 @@ a check read that fails is a gap. `bin/pr-checks` makes that check. On a private
 answers 403 with GitHub's plan-upgrade message, the base requires none only when its branch read shows it unprotected
 with no required checks; the line is then `checks: none (no rulesets on this plan)`. Any other 403 or failed read is a
 gap. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to draft. In `chain` and `all` the next
-task then branches from the refreshed base. The `orch/run` task-files PR is never merged, and a `free` run never
+task or wave then branches from the refreshed base. The `orch/run` task-files PR is never merged, and a `free` run never
 auto-merges. Off (the default), nothing changes.
 
 ### Autonomous drain
@@ -773,7 +773,7 @@ auto-merges. Off (the default), nothing changes.
 
 ```
 BACKLOG: DRAINED   — no todo tasks remain
-BACKLOG: REMAINING — <count> (<ids>); resume: /junkd:orch <mode> [N] --base <last-finished-branch>
+BACKLOG: REMAINING — <count> (<ids>); resume: /junkd:orch <mode> [N] --base <base | last-finished-branch>
 BACKLOG: BLOCKED   — remaining tasks need a human: <ids + reasons>
 ```
 

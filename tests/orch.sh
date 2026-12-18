@@ -564,9 +564,9 @@ needs "orch.md Security gate" "$sgate" \
     'Skipped by the user → it does not run: each task this invocation finished gets the line `security: SKIPPED (user)` in its verification section, and §7 prints `SECURITY: SKIPPED (user)`.' \
     'A `severity` that is missing or not one of `low`, `medium`, `high` is read as `high`, with the note `security: severity <value> read as high` in the summary.' \
     'so in `/loop /junkd:orch all` each invocation gates the tasks it finished:' \
-    '- `--single-pr` in `batch` → `diff <base>...<integration-branch>`, after the single-PR build.' \
-    '- `chain` / `all` (with or without `--single-pr`) → `diff <base>...<last finished branch>` (the last `done` one).' \
-    "one auditor run whose scope is the list of the done branches' ranges: \`diff <base>...<branch-1> <base>...<branch-2> ...\`." \
+    '- `--single-pr` in `batch` / `all` → `diff <base>...<integration-branch>`, after the single-PR build' \
+    '- `chain` (with or without `--single-pr`) → `diff <base>...<last finished branch>` (the last `done` one).' \
+    '- `batch` or `all` without `--single-pr`, or several explicit ids → one auditor run whose scope is the list of the done branches'"'"' ranges: `diff <base>...<branch-1> <base>...<branch-2> ...`' \
     '- a single task (one id, adhoc free text) or a `free` run → `diff <base>...<branch>`, after verify PASS.' \
     '1. `${CLAUDE_PLUGIN_ROOT}/bin/security-checkpoint init` → prints the run dir `.orch/security/runs/<UTC timestamp>-<short sha>/`; `.orch/security/.gitignore` keeps `runs/` out of git.' \
     '2. Spawn ONE `security-auditor` (model pinned in its definition)' \
@@ -880,8 +880,8 @@ done
 rg -qF '`gh pr merge <pr> --<merge_method> --match-head-commit <sha>`' "$orch_md" || fail "orch.md: no exact gh pr merge command"
 # AC9: chain / all after a merge
 needs "orch.md §6 (auto-merge)" "$s6" \
-    '- **After an auto-merge** (`chain`, `all`): `orch-ops` runs `git fetch origin <base>`, and the next task branches from `origin/<base>` (its PR'"'"'s base is `<base>`), not from the merged branch.' \
-    'The previous task was not merged (held as draft) → the next task stacks on the previous branch as before.' \
+    '- **After an auto-merge** (`chain`, `all`): `orch-ops` runs `git fetch origin <base>` before the next wave or task starts, and the next wave or task branches from `origin/<base>` (its PR'"'"'s base is `<base>`), not from the merged branch.' \
+    'In serial `chain` (or a serial fallback), if the previous task was not merged (held as draft) → the next task stacks on the previous branch as before;' \
     'Under auto-merge a PR whose base is not `<base>` is never merged: it stays draft with the reason `stacked on unmerged <id>`.' \
     'After a merge every diff and scope uses `origin/<base>`, never a stale local `<base>`.' \
     '`<base>` is never a task branch: a run whose `--base` starts with the config'"'"'s `branch_prefix` (a resume onto a held task) has auto-merge off.' \
@@ -2302,5 +2302,31 @@ needs "orch.md §3 (FREE-1 AC8)" "$s3" \
     'choose serial `chain` or a single serial `implementer` ONLY when parallel execution carries genuine high risk of breaking shared state, hard sequential dependencies, or severe conflicting edits.'
 needs "orch.md Free mode (FREE-1 AC8)" "$sfree" \
     '**default to parallel execution wherever possible** — dispatch `lead-implementer` with file-disjoint slice worktrees + merge at the end whenever work can split into 2+ independent or file-disjoint areas, and choose a single serial `implementer` ONLY when parallel execution carries genuine high risk of breaking shared state, hard sequential dependencies, or severe conflicting edits'
+
+# /junkd:orch all defaults to parallelism-first wave drain (not sequential chain) across spec, guides and README
+needs "orch.md Modes (all parallel waves)" "$modes" \
+    '- **`/junkd:orch all`** — **parallelism-first wave drain**: drain until no eligible `todo` task remains by running **parallel waves** (like repeated `batch` waves over independent, file-disjoint eligible tasks, parallel worktrees by default) wherever possible. Fall back to serial `chain` (or a single-task wave) **only** when remaining tasks have unsatisfied `deps`, overlapping files, or genuine high risk of breaking shared state or severe merge conflicts. Parallelism is preferred wherever safe.'
+lacks "orch.md Modes (all not chain)" "$modes" '`chain` with no limit'
+needs "orch.md §1 (all parallel waves)" "$(flat "$(section "$orch_md" '^### 1[.] Sync' '^### 1b[.] ')")" \
+    'prefer parallel waves wherever safe' \
+    'in `all`, pick a full wave of eligible file-disjoint tasks'
+needs "orch.md §5 (all sequential merges)" "$s5" \
+    '- In `all` parallel waves with `auto_merge` on, merges likewise run sequentially one at a time, each with its own brief 1 read (never concurrently).'
+needs "orch.md §6 (all parallel waves)" "$s6" \
+    '- `all`: **parallelism-first wave drain** — drain until no eligible `todo` remains by running **parallel waves** (like repeated `batch` waves over independent, file-disjoint eligible tasks) wherever possible'
+lacks "orch.md §6 (all not chain)" "$s6" '- `all`: like `chain`, drain until no eligible `todo` remains.'
+needs "orch.md Single-PR (all parallel waves)" "$spr" \
+    '- `batch` / `all` (parallel waves): create the integration branch (`<branch>` or default `orch-integration/<base>`) from `<base>` in its own worktree, `git merge` each `done` task branch in wave/task order.'
+needs "orch-guide.md (all parallel waves)" "$(flat "$(cat "$plugin/docs/orch-guide.md")")" \
+    '| `/junkd:orch all` | **Parallelism-first wave drain** until no eligible `todo` remains — runs **parallel waves** (like repeated `batch` waves over independent, file-disjoint tasks) wherever possible, falling back to serial `chain` only on deps, file overlap, or genuine high risk. |' \
+    'In `batch` and parallel `all` waves, verdicts are consumed as coordinators finish'
+lacks "orch-guide.md (all not chain)" "$(flat "$(cat "$plugin/docs/orch-guide.md")")" '`chain` with no limit — **drain**'
+needs "orch-guide.html (all parallel waves)" "$(flat "$(cat "$plugin/docs/orch-guide.html")")" \
+    '<tr><td><code>/junkd:orch all</code></td><td><strong>Parallelism-first wave drain</strong> until no eligible <code>todo</code> remains — runs <strong>parallel waves</strong> (like repeated <code>batch</code> waves over independent, file-disjoint tasks) wherever possible, falling back to serial <code>chain</code> only on deps, file overlap, or genuine high risk.</td></tr>' \
+    'In <code>batch</code> and parallel <code>all</code> waves, verdicts are consumed as coordinators finish'
+lacks "orch-guide.html (all not chain)" "$(flat "$(cat "$plugin/docs/orch-guide.html")")" '<code>chain</code> with no limit — <strong>drain</strong>'
+needs "README.md (all parallel waves)" "$readme" \
+    '| `/junkd:orch all` | **Parallelism-first wave drain** until no eligible `todo` remains — runs parallel waves (like repeated `batch` waves over file-disjoint tasks) wherever possible; serial `chain` only on deps, overlapping files, or high risk |'
+lacks "README.md (all not chain)" "$readme" 'Drain the backlog (chain until no `todo` remains)'
 
 echo "orch tests passed"

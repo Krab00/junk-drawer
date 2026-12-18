@@ -1743,6 +1743,120 @@ def _hash8(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
 
 
+DASH_THROTTLE_SEC = 1.5
+_ORCH_PATH_RE = re.compile(r"(^|/)\.orch(/|$)")
+_ORCH_CMD_MUTATE_RE = re.compile(
+    r"\b(orch-state|orch-worktree|orch-sync|gh\s+pr)\b|(?:^|[\s/\"'=])\.orch(?:/|$|\s|[\"'])"
+)
+
+
+def post_tool_requires_immediate_refresh(
+    tool_name: str, tool_args: Dict[str, Any], cwd: str
+) -> bool:
+    if tool_name in ("invoke_subagent", "Agent"):
+        return True
+    if tool_name in (
+        "write_file",
+        "edit_file",
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "replace_file_content",
+        "multi_replace_file_content",
+    ):
+        raw_p = str(
+            tool_args.get("Path")
+            or tool_args.get("TargetFile")
+            or tool_args.get("file_path")
+            or ""
+        )
+        if raw_p and _ORCH_PATH_RE.search(raw_p):
+            return True
+        resolved = resolve_target_paths(raw_p, cwd) if raw_p else None
+        if resolved is not None:
+            return any(_ORCH_PATH_RE.search(p) for p in resolved)
+        return False
+    if tool_name in ("run_command", "Bash"):
+        cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        return bool(cmd and _ORCH_CMD_MUTATE_RE.search(cmd))
+    return False
+
+
+def _collect_repo_candidates(cwd: str) -> List[Tuple[str, str]]:
+    """Returns ordered unique (hash8, repo_dir) pairs across all registered worktrees."""
+    run_cwd = cwd if (cwd and os.path.isdir(cwd)) else ""
+    git_top = ""
+    if run_cwd:
+        try:
+            gres = subprocess.run(
+                ["git", "-C", run_cwd, "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if gres.returncode == 0 and gres.stdout.strip():
+                git_top = gres.stdout.strip()
+        except Exception:
+            git_top = ""
+
+    repo = find_repo_root(cwd)
+    raw_dirs: List[str] = []
+    for d in (git_top, repo):
+        if d and os.path.isdir(d):
+            raw_dirs.append(d)
+
+    git_base = run_cwd or git_top
+    if git_base and os.path.isdir(git_base):
+        try:
+            wres = subprocess.run(
+                ["git", "-C", git_base, "worktree", "list", "--porcelain", "-z"],
+                capture_output=True,
+                timeout=1.5,
+            )
+            if wres.returncode == 0 and wres.stdout:
+                for entry in wres.stdout.split(b"\x00\x00"):
+                    for field in entry.split(b"\x00"):
+                        if field.startswith(b"worktree "):
+                            wt = field[9:].decode("utf-8", errors="replace")
+                            if wt and os.path.isdir(wt):
+                                raw_dirs.append(wt)
+                            break
+        except Exception:
+            pass
+        try:
+            cres = subprocess.run(
+                ["git", "-C", git_base, "rev-parse", "--git-common-dir"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if cres.returncode == 0 and cres.stdout.strip():
+                common = cres.stdout.strip()
+                if not os.path.isabs(common):
+                    common = os.path.join(git_base, common)
+                parent = os.path.normpath(os.path.join(common, ".."))
+                if os.path.isdir(parent):
+                    raw_dirs.append(parent)
+        except Exception:
+            pass
+
+    pairs: List[Tuple[str, str]] = []
+    seen_hashes = set()
+    for d in raw_dirs:
+        for variant in (d, os.path.realpath(d)):
+            if not variant or not os.path.isdir(variant):
+                continue
+            h = _hash8(variant)
+            if h not in seen_hashes:
+                seen_hashes.add(h)
+                pairs.append((h, variant))
+
+    if not pairs:
+        eff = run_cwd or (repo if (repo and os.path.isdir(repo)) else os.getcwd())
+        pairs.append(("_none", eff))
+    return pairs
+
+
 def refresh_open_dashboard(
     cwd: str,
     root_id: str,
@@ -1750,6 +1864,7 @@ def refresh_open_dashboard(
     app_dir: str,
     script_real: pathlib.Path,
     settings: Dict[str, Any],
+    force: bool = False,
 ) -> None:
     """Refreshes status.js via canonical sibling orch-status if an open dashboard marker exists."""
     try:
@@ -1759,30 +1874,8 @@ def refresh_open_dashboard(
         if not os.path.isdir(dash_base) or os.path.islink(dash_base):
             return
 
-        run_cwd = cwd if (cwd and os.path.isdir(cwd)) else ""
-        git_top = ""
-        if run_cwd:
-            try:
-                gres = subprocess.run(
-                    ["git", "-C", run_cwd, "rev-parse", "--show-toplevel"],
-                    capture_output=True,
-                    text=True,
-                    timeout=1.5,
-                )
-                if gres.returncode == 0 and gres.stdout.strip():
-                    git_top = gres.stdout.strip()
-            except Exception:
-                git_top = ""
-
-        cand_hashes: List[str] = [_hash8(git_top) if git_top else "_none"]
-        repo = find_repo_root(cwd)
-        if repo:
-            for alt in (_hash8(repo), _hash8(os.path.realpath(repo))):
-                if alt not in cand_hashes:
-                    cand_hashes.append(alt)
-
-        target_dirs: List[str] = []
-        for h in cand_hashes:
+        targets: List[Tuple[str, str]] = []
+        for h, repo_dir in _collect_repo_candidates(cwd):
             cand_dir = os.path.join(dash_base, h)
             open_flag = os.path.join(cand_dir, "open")
             if (
@@ -1792,15 +1885,14 @@ def refresh_open_dashboard(
                 and os.path.isfile(open_flag)
                 and not os.path.islink(open_flag)
             ):
-                target_dirs.append(cand_dir)
-        if not target_dirs:
+                targets.append((cand_dir, repo_dir))
+        if not targets:
             return
 
         orch_status_bin = script_real.parent / "orch-status"
         if not orch_status_bin.is_file() or not os.access(str(orch_status_bin), os.X_OK):
             return
 
-        eff_cwd = run_cwd or (repo if (repo and os.path.isdir(repo)) else os.getcwd())
         env = dict(os.environ)
         env["JD_HOST"] = "agy"
         env["JUNK_DRAWER_RUNTIME"] = "agy"
@@ -1811,15 +1903,43 @@ def refresh_open_dashboard(
             env["ORCH_SESSION"] = root_id
             env["ANTIGRAVITY_CONVERSATION_ID"] = root_id
 
-        for d in target_dirs:
-            subprocess.run(
-                [str(orch_status_bin), "--no-open", "--out", d],
-                cwd=eff_cwd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-            )
+        now_s = time.time()
+        for d, target_cwd in targets:
+            ts_path = os.path.join(d, ".hook_ts")
+            ts_safe = not os.path.islink(ts_path) and not has_symlink_under(jd_data, ts_path)
+            if not force and ts_safe and os.path.isfile(ts_path):
+                try:
+                    if now_s - os.stat(ts_path).st_mtime < DASH_THROTTLE_SEC:
+                        continue
+                except OSError:
+                    pass
+            if ts_safe:
+                try:
+                    fd = os.open(ts_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                    try:
+                        os.utime(fd, None)
+                    except Exception:
+                        try:
+                            os.utime(ts_path, None)
+                        except Exception:
+                            pass
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
+            try:
+                subprocess.Popen(
+                    [str(orch_status_bin), "--no-open", "--out", d],
+                    cwd=target_cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -1838,11 +1958,12 @@ def handle_post_tool_use(
     first_ws = ws_paths[0] if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str) else ""
     cwd = str(data.get("cwd") or first_ws or os.getcwd())
 
+    tool_call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+    tool_name = str(tool_call.get("name") or "").strip()
+    tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+
     if not is_subagent and not data.get("error"):
-        tool_call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
-        tool_name = str(tool_call.get("name") or "").strip()
         if tool_name in ("invoke_subagent", "Agent"):
-            tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
             type_name = str(tool_args.get("TypeName") or tool_args.get("subagent_type") or "").strip()
             role_label = str(tool_args.get("Role") or tool_args.get("description") or "").strip()
             raw_model = tool_args.get("Model") if "Model" in tool_args else tool_args.get("model")
@@ -1885,7 +2006,8 @@ def handle_post_tool_use(
                     root_check=jd_data,
                 )
 
-    refresh_open_dashboard(cwd, root_id or conv_id, jd_data, app_dir, script_real, settings)
+    force_refresh = post_tool_requires_immediate_refresh(tool_name, tool_args, cwd)
+    refresh_open_dashboard(cwd, root_id or conv_id, jd_data, app_dir, script_real, settings, force=force_refresh)
     return {}
 
 
@@ -1938,7 +2060,7 @@ def handle_stop(
             rec["spawned_at"] = now_ms
         atomic_write_json(rec_path, rec, root_check=jd_data)
 
-    refresh_open_dashboard(cwd, root_id or conv_id, jd_data, app_dir, script_real, settings)
+    refresh_open_dashboard(cwd, root_id or conv_id, jd_data, app_dir, script_real, settings, force=True)
     return {"decision": "stop"}
 
 

@@ -82,7 +82,7 @@ Two more principles hold the whole thing together:
                     │  6. DRAFT PR        │  gh pr create --draft  (humans merge; orch only with orch_auto_merge, after its gate)
                     └─────────┬──────────┘
                               │
-                  next task (chain/batch/all)  … then  BACKLOG: DRAINED | REMAINING | BLOCKED
+                  next wave / task (batch/all/chain)  … then  BACKLOG: DRAINED | REMAINING | BLOCKED
 ```
 
 Step by step, as the shipped `commands/orch.md` runs it:
@@ -90,8 +90,8 @@ Step by step, as the shipped `commands/orch.md` runs it:
 1. **Sync + select.** `orch-sync pull` refreshes the store from the backend. `orch-state
    reset-stale` returns any leftover `in_progress` task to `todo` (a killed run). A `blocked` task
    stays blocked until the user asks for a retry; then `reset-stale --blocked` gives it a fresh attempt. The selectable pool is every `todo` row whose
-   `deps` are all `done`. **Two tasks that touch the same files are never batched together** —
-   they split across batches or run as a chain. Picked tasks are set `in_progress`.
+   `deps` are all `done`. **Two tasks that touch the same files are never batched in the same parallel wave** —
+   they split across waves/batches or fall back to serial `chain` (parallelism is preferred wherever safe). Picked tasks are set `in_progress`.
 
 2. **Freeze the criteria.** Before *any* code, the acceptance criteria are settled once and made
    immutable for the rest of the loop — see [§3](#3-the-criteria-freeze-ladder).
@@ -116,8 +116,9 @@ Step by step, as the shipped `commands/orch.md` runs it:
    - **Still failing after round R** → the task is `blocked`, the escalation reason is appended,
      and the loop moves on.
 
-6. **Draft PR + iterate.** In `chain`/`all` the next task branches off the one just finished; in
-   `batch` verdicts are consumed as coordinators finish. At end of run `orch-sync push` reflects
+6. **Draft PR + iterate.** In `batch` and parallel `all` waves, verdicts are consumed as coordinators
+   finish and the next wave starts once newly unblocked, file-disjoint tasks are ready; in serial `chain`
+   (or a serial fallback in `all`) the next task branches off the one just finished. At end of run `orch-sync push` reflects
    statuses to the backend, and the run prints its `BACKLOG:` line.
 
 ### The subagents — who does what, and what each guarantees
@@ -209,8 +210,8 @@ it when the repo has a web app, an api, or a file named like
 `auth|login|session|token|secret|upload|exec|spawn|sql|query`) and the `security` stage not skipped, the
 orchestrator waits until every task of the invocation is verified and `done`, then spawns ONE
 `security-auditor` over the combined diff against the base: `<base>...<integration-branch>` with
-`--single-pr` (after the single-PR build), `<base>...<last finished branch>` in `chain` and `all`, the list
-of every done branch's range in a `batch`, `<base>...<branch>` for one task or a `free` run. Its files go to
+`--single-pr` in `batch`/`all` (after the single-PR build), `<base>...<last finished branch>` in `chain`, the list
+of every done branch's range in a `batch` and non-`--single-pr` `all`, `<base>...<branch>` for one task or a `free` run. Its files go to
 the git-ignored `.orch/security/runs/<UTC timestamp>-<short sha>/`, and `bin/security-gate` gives the
 verdict: the model never decides pass or fail.
 
@@ -258,7 +259,7 @@ rule adds its check in the same branch. The loop never edits the config silently
 | `/junkd:orch <ID> [<ID>…]` | Run **explicit tasks** already in the store (skips selection; still enforces `deps`). |
 | `/junkd:orch batch [N]` | Up to **N independent tasks in parallel** (default N=3). Picks tasks with no unsatisfied deps and no shared files; spawns all implementers, then all verify-coordinators. |
 | `/junkd:orch chain [N]` | **Task-by-task**, each branch **stacked** on the previous finished branch. |
-| `/junkd:orch all` | `chain` with no limit — **drain** until no `todo` remains. |
+| `/junkd:orch all` | **Parallelism-first wave drain** until no eligible `todo` remains — runs **parallel waves** (like repeated `batch` waves over independent, file-disjoint tasks) wherever possible, falling back to serial `chain` only on deps, file overlap, or genuine high risk. |
 
 **Flags** (any mode):
 
@@ -281,7 +282,7 @@ reports no checks, on a base that requires none, skips `pr-wait` and gets the li
 fails is a gap. `bin/pr-checks` makes that check. On a private GitHub Free repo, whose rulesets read answers 403 with
 GitHub's plan-upgrade message, the base requires none only when its branch read shows it unprotected with no required
 checks; the line is then `checks: none (no rulesets on this plan)`. Any other 403 or failed read is a gap. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to
-draft. In `chain` and `all` the next task then branches from the refreshed base. The `orch/run` task-files PR is
+draft. In `chain` and `all` the next task or wave then branches from the refreshed base. The `orch/run` task-files PR is
 never merged, and a `free` run never auto-merges.
 
 **Autonomous drain:** `/loop /junkd:orch all` runs a fresh cycle each iteration, keying off the final
@@ -295,7 +296,7 @@ never merged, and a `free` run never auto-merges.
 | One big task that splits into layers | `/junkd:orch <ID> --deep` (or `/junkd:orch "<text>" --deep`) |
 | Several independent tasks, want speed | `/junkd:orch batch [N]` |
 | Several tasks that build on each other | `/junkd:orch chain [N]` |
-| Drain the whole backlog, hands-off | `/loop /junkd:orch all` |
+| Drain the whole backlog (parallel waves where safe), hands-off | `/loop /junkd:orch all` (or `/junkd:orch all`) |
 | Everything should land as one PR | add `--single-pr` to any mode |
 
 ### The `BACKLOG:` line
@@ -304,7 +305,7 @@ Every run ends with **exactly one** of these — an outer `/loop` driver keys of
 
 ```
 BACKLOG: DRAINED   — no todo tasks remain
-BACKLOG: REMAINING — <count> (<ids>); resume: /junkd:orch <mode> [N] --base <last-finished-branch>
+BACKLOG: REMAINING — <count> (<ids>); resume: /junkd:orch <mode> [N] --base <base | last-finished-branch>
 BACKLOG: BLOCKED   — remaining tasks need a human: <ids + one-line reasons>
 ```
 
@@ -533,6 +534,6 @@ far enough apart that a few parallel tasks won't collide (e.g. `5180` web / `318
 - **`linear-mcp` is thin.** The sync runs in-conversation through the Linear MCP; `bin/orch-sync`
   is only a stub for that backend.
 - **No Jira backend** yet.
-- **`--single-pr` `batch` integration resolves only *trivial* structural conflicts** — it keeps
+- **`--single-pr` `batch` / `all` integration resolves only *trivial* structural conflicts** — it keeps
   both sides' entries in a shared registration file (a module registry, router, or barrel
   `index.ts`). Any conflict touching real task logic **stops and is reported, never guessed**.
