@@ -1,10 +1,10 @@
 ---
 name: relay
 description: Spawn, steer, monitor, pause/answer (ask_boss), and resume concurrent background worker jobs. Use when delegating non-blocking subtasks to parallel workers via relayctl/relayd or Claude Code WorkerStart/WorkerSend tools.
-argument-hint: "[init | config | ps | start | send | status | wait | inbox | cancel | subscribe | context | mcp | doctor | shutdown]"
+argument-hint: "[init | config | models | ps | start | send | status | wait | inbox | cancel | subscribe | context | mcp | doctor | shutdown]"
 ---
 
-# relay (0.2.1)
+# relay (0.3.0)
 
 `relay` orchestrates concurrent, non-blocking background workers multiplexed over a single `codex app-server` daemon (`./bin/relayd`) driven by `./bin/relayctl`. Its built-in loopback HTTP bridge translates OpenAI Responses API calls (`POST /v1/responses`) into streaming `/v1/chat/completions` SSE for any configured OpenAI-compatible gateway or passes `/v1/responses` through directly (`wire_mode = "responses"`).
 
@@ -15,7 +15,7 @@ argument-hint: "[init | config | ps | start | send | status | wait | inbox | can
 Use the registered concurrency-safe Mod tools (`isConcurrencySafe: true`) instead of shell polling:
 
 1. **Preflight**: Call `mcp__relay__WorkerDoctor` (`{ probe: true }`) if endpoint or `codex` health is unverified.
-2. **Launch non-blocking**: Call `mcp__relay__WorkerStart` (`{ prompt, cwd, read_only, sandbox, model, base_url, wire_mode, max_concurrent, instructions }`). Returns `{ job_id, thread_id, status }` (`"running"` or `"queued"`) immediately.
+2. **Launch non-blocking**: Call `mcp__relay__WorkerStart` (`{ prompt, cwd, read_only, sandbox, model, base_url, wire_mode, max_concurrent, instructions }`). Configured models and their descriptions from `~/.junk-drawer/relay/config.json` are automatically shown in `WorkerStart`, and `model` accepts either an alias from the catalog or a raw model ID. Returns `{ job_id, thread_id, status }` (`"running"` or `"queued"`) immediately.
 3. **Monitor & stop natively**:
    - Press **`Ctrl+X T`** or run **`/ctasks`** to open the dedicated interactive Relay Agents panel (shows only `relay` workers with true model badge, human-readable step, elapsed time, token usage, `ask_boss` question box, tool call history, and output preview; hotkeys: `↑`/`↓` select, `Enter` expand, `x` cancel, `f` filter, `r` refresh, `q` close).
    - Main-loop workers also appear natively in **`/tasks`** and under the prompt (**`Shift+↓`**) via zero-token mirror subagents; press **`Enter`** to view live steps or **`x`** to stop a worker immediately.
@@ -24,13 +24,13 @@ Use the registered concurrency-safe Mod tools (`isConcurrencySafe: true`) instea
 
 ### Antigravity CLI (`agy`)
 
-Invoke `./bin/relayctl` directly from this skill directory (`/relay:relay`, where `./bin/relayctl` and `./bin/relayd` are staged without symlinks):
+Invoke `./bin/relayctl` directly from this skill directory (`/relay:relay`, where `./bin/relayctl` and `./bin/relayd` are staged without symlinks). When `models` are configured in `~/.junk-drawer/relay/config.json`, the `SessionStart` hook automatically injects the model catalog and descriptions into session context (and `./bin/relayctl models` inspects or updates it anytime):
 
 1. **Launch non-blocking**:
    ```bash
-   ./bin/relayctl start --cwd <dir> --caller-host agy --prompt "<task>"
+   ./bin/relayctl start --cwd <dir> --caller-host agy --model <name> --prompt "<task>"
    ```
-   Add `--read-only` for parallel audits/reviews in a shared directory, `--model <id>` to select a model exposed by your configured gateway, or `--max-concurrent <1..64>` to throttle.
+   Pass `--model <name>` (a catalog alias or raw model ID; omit to use the configured default), `--read-only` for parallel audits/reviews in a shared directory, or `--max-concurrent <1..64>` to throttle.
 2. **Reactive wakeup (never `sleep`-poll)**:
    Run the barrier in the background with `run_command` setting `WaitMsBeforeAsync: 500`:
    ```bash
@@ -53,9 +53,11 @@ Invoke `./bin/relayctl` directly from this skill directory (`/relay:relay`, wher
 
 Codex drops plugin-root symlinks on install, so always run `./bin/relayctl` directly from this skill directory:
 
-1. **Launch non-blocking**:
+1. **Check configured models & launch non-blocking**:
+   Run `./bin/relayctl models` first to see configured models and what each is for, then pass `--model <name>` (alias or raw model ID; omit for default) to `start`:
    ```bash
-   ./bin/relayctl start --cwd <dir> --caller-host codex --prompt "<task>"
+   ./bin/relayctl models
+   ./bin/relayctl start --cwd <dir> --caller-host codex --model <name> --prompt "<task>"
    ```
    (`--read-only` for safe parallel read-only tasks; returns `{ job_id, thread_id, status }` immediately.)
 2. **Reactive wait & inbox**:
@@ -81,14 +83,16 @@ Initialize or manage `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` 
 
 - `./bin/relayctl init [--base-url <url>] [--model <id>] [--max-concurrent <1..64>] [--wire-mode <chat_bridge|responses>] [--api-key-stdin | --api-key-file <path>] [--json]`
 - `./bin/relayctl config path [--json]` / `show [--json]` / `get <key> [--json]` / `set <key> <value>` / `set api_key --stdin` / `unset <key>` (strictly redacts `api_key` in all output)
+- `./bin/relayctl models [list] [--json]` / `add <name> --model <id> --description "<text>" [--base-url <url>] [--api-key-file <path> | --api-key-stdin] [--wire-mode <chat_bridge|responses>] [--default]` / `rm <name>` / `default <name>`
+  Example: `./bin/relayctl models add fast --model "coder-fast" --description "Quick audits and small edits" --base-url "http://127.0.0.1:8000/v1"` (or `--base-url "https://api.example.com/v1"`).
 
-Precedence (highest to lowest):
+Precedence (highest to lowest — explicit flag > matched model profile > env var > top-level `config.json` default):
 
-- `base_url`: `--base-url` -> `RELAY_BASE_URL` -> `${RELAY_CONFIG:-${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}/config.json}` -> `""` (unset; fails closed on worker launch or `--probe` until configured, e.g. `http://localhost:4000/v1` or `https://openrouter.ai/api/v1`)
-- `api_key`: `--api-key` -> `RELAY_API_KEY` -> `config.json` `api_key` / `api_key_file` -> empty (for unauthenticated local gateways)
-- `model`: `--model` -> `RELAY_MODEL` -> `config.json` `model` (any model ID returned by `GET <base_url>/models`)
+- `base_url`: `--base-url` -> matched `models.<name>.base_url` -> `RELAY_BASE_URL` -> `${RELAY_CONFIG:-${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}/config.json}` -> `""` (unset; fails closed on worker launch or `--probe` until configured, e.g. `http://localhost:4000/v1` or `https://openrouter.ai/api/v1`)
+- `api_key`: `--api-key` -> matched `models.<name>.api_key` / `api_key_file` -> `RELAY_API_KEY` -> `config.json` `api_key` / `api_key_file` -> empty (for unauthenticated local gateways)
+- `model`: `--model` -> `RELAY_MODEL` -> `config.json` `model` (resolved via `models.<name>.model` when `<name>` matches a catalog alias, or passed through as a raw model ID returned by `GET <base_url>/models`)
 - `max_concurrent`: `--max-concurrent` -> `RELAY_MAX_CONCURRENT` -> `config.json` `max_concurrent` -> `8` (FIFO semaphore, `1..64`)
-- `wire_mode`: `--wire-mode` -> `RELAY_WIRE_MODE` -> `config.json` `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
+- `wire_mode`: `--wire-mode` -> matched `models.<name>.wire_mode` -> `RELAY_WIRE_MODE` -> `config.json` `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
 - State & socket: `${RELAY_STATE_DIR:-<relay_home>/state}` (`0700`) holding `relayd.sock` (`0600`), `relayd.pid`/`lock`/`log`, and isolated `codex-home/` (on Linux, auto-falls back to `features.use_legacy_landlock = true` when AppArmor/userns blocks `bwrap`; override with `RELAY_LINUX_SANDBOX=auto|bwrap|landlock`)
 
 ## Worker Rules

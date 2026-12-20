@@ -1,4 +1,4 @@
-# relay (0.2.1)
+# relay (0.3.0)
 
 Non-blocking async subagent orchestration plugin (`relayd` / `relayctl`) multiplexing **one** `codex app-server` child process across concurrent worker threads, with a built-in streaming `/v1/responses <-> /v1/chat/completions` SSE bridge for any OpenAI-compatible API endpoint, 3-layer `Repo > Plugin > Global` Skill & MCP Hub discovery, a fail-closed Trust Gate, and native host workflows for **Claude Code**, **Antigravity CLI (`agy`)**, and **Codex CLI**.
 
@@ -22,7 +22,7 @@ For local checkout development, use `/plugin marketplace add /abs/path/to/junk-d
 
 ### Antigravity CLI (`agy`)
 
-Build and install the dereferenced native `agy` package (`.antigravity-plugin/plugin.json` + `skills/relay:relay/`) into `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}`:
+Build and install the dereferenced native `agy` package (`.antigravity-plugin/plugin.json` + `skills/relay:relay/` + root `hooks.json`) into `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}`:
 
 ```bash
 bin/agy-plugin.sh --plugin relay --validate
@@ -77,14 +77,15 @@ Or use environment overrides per shell (`RELAY_BASE_URL`, `RELAY_API_KEY`, `RELA
 
 ### Unified Home & Configuration Precedence (highest to lowest)
 
-1. **Per-call CLI / RPC / Mod flags**: CLI/RPC flags `--base-url`, `--api-key`, `--model`, `--max-concurrent`, `--wire-mode` (or `WorkerStart` arguments `base_url`, `model`, `max_concurrent`, `wire_mode`, `sandbox` — `api_key` is never a `WorkerStart` argument and is resolved strictly from Claude Code `userConfig`, environment variables, or `config.json`).
-2. **Environment variables**:
+1. **Per-call CLI / RPC / Mod flags**: CLI/RPC flags `--base-url`, `--api-key`, `--model`, `--max-concurrent`, `--wire-mode` (or `WorkerStart` arguments `base_url`, `model`, `max_concurrent`, `wire_mode`, `sandbox` — `api_key` is never a `WorkerStart` argument and is resolved strictly from Claude Code `userConfig`, matched model profile, environment variables, or `config.json`).
+2. **Matched model profile (`config.json` `models.<name>`)**: When the selected model matches an alias in `models`, its `model` ID and any profile-level `base_url`, `api_key` / `api_key_file`, and `wire_mode` override environment and top-level defaults.
+3. **Environment variables**:
    - `base_url`: `RELAY_BASE_URL` -> config file `base_url` -> `""` (unset; fails closed until configured)
    - `api_key`: `RELAY_API_KEY` -> config file `api_key` -> config file `api_key_file` -> `""` (optional for unauthenticated local gateways)
    - `model`: `RELAY_MODEL` -> config file `model` -> `""`
    - `max_concurrent`: `RELAY_MAX_CONCURRENT` -> config file `max_concurrent` -> `8` (validated integer `1..64`)
    - `wire_mode`: `RELAY_WIRE_MODE` -> config file `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
-3. **Config file & Claude Code `userConfig`**: `${RELAY_CONFIG:-<relay_home>/config.json}` where `<relay_home>` is `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` (Claude Code Mod options pass through when set).
+4. **Top-level config file & Claude Code `userConfig`**: `${RELAY_CONFIG:-<relay_home>/config.json}` where `<relay_home>` is `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` (Claude Code Mod options pass through when set).
 
 Example `~/.junk-drawer/relay/config.json` (`0600` permissions):
 
@@ -100,7 +101,58 @@ Example `~/.junk-drawer/relay/config.json` (`0600` permissions):
 
 Supported `relayctl config` keys: `base_url`, `api_key`, `api_key_file`, `model`, `max_concurrent`, `wire_mode`, `retry_max_attempts`, `retry_max_wait_ms`, `mcp_idle_ttl_ms`, `mcp_idle_ttl_s`, `mcp_direct_tool_limit`.
 
-> **Security**: `api_key` is kept strictly in process memory (`RELAY_API_KEY` is scrubbed before spawning `codex app-server` and MCP servers), stored only in `0600` `config.json` (or `api_key_file`), strictly redacted (`<redacted>`) by `init` / `config show` / `config get` / `config set` / `doctor` / `status`, and never written to `codex-home/config.toml`.
+> **Security**: `api_key` is kept strictly in process memory (`RELAY_API_KEY` is scrubbed before spawning `codex app-server` and MCP servers), stored only in `0600` `config.json` (or `api_key_file`), strictly redacted (`<redacted>`) by `init` / `config show` / `config get` / `config set` / `models` / `doctor` / `status`, and never written to `codex-home/config.toml`.
+
+### Multiple Models & Descriptions (`models` catalog)
+
+Define named model aliases in `~/.junk-drawer/relay/config.json` under `models` so orchestrating agents can pick the right model for each subtask (including per-model endpoints, credentials, or wire modes):
+
+```json
+{
+  "base_url": "http://localhost:4000/v1",
+  "api_key_file": "./relay.key",
+  "model": "fast",
+  "max_concurrent": 8,
+  "wire_mode": "chat_bridge",
+  "models": {
+    "fast": {
+      "model": "coder-fast",
+      "description": "Fast local model for read-only audits, search, and small edits",
+      "base_url": "http://127.0.0.1:8000/v1"
+    },
+    "deep": {
+      "model": "reasoning-large",
+      "description": "Stronger reasoning model for complex refactors and architecture reviews",
+      "base_url": "https://api.example.com/v1",
+      "api_key_file": "./deep.key",
+      "wire_mode": "responses"
+    }
+  }
+}
+```
+
+Manage the catalog from the CLI:
+
+```bash
+# List configured model aliases, descriptions, and default marker
+./plugins/relay/skills/relay/bin/relayctl models list
+
+# Add or update a model profile (optional --base-url, --api-key-file/--api-key-stdin, --wire-mode, --default)
+./plugins/relay/skills/relay/bin/relayctl models add fast \
+  --model "coder-fast" \
+  --description "Fast local model for read-only audits, search, and small edits" \
+  --base-url "http://127.0.0.1:8000/v1"
+
+# Set the default alias or remove an entry
+./plugins/relay/skills/relay/bin/relayctl models default deep
+./plugins/relay/skills/relay/bin/relayctl models rm fast
+```
+
+- **Precedence**: explicit CLI/tool flag (`--base-url`, `--wire-mode`, `--api-key`) > matched `models.<name>` profile > environment variables (`RELAY_*`) > top-level `config.json` defaults. Raw model IDs not listed in `models` still pass through unchanged.
+- **How each host surfaces model descriptions**:
+  - **Claude Code**: dynamically embeds the configured model catalog and descriptions into the `mcp__relay__WorkerStart` tool description so the agent sees every alias and its purpose when launching workers.
+  - **Antigravity CLI (`agy`)**: injects the configured model catalog at session startup via the packaged root `hooks.json` `SessionStart` hook (`./skills/relay:relay/bin/relayctl agy-hook SessionStart`), paired with `SKILL.md`.
+  - **Codex CLI**: guided by `SKILL.md` to run `./bin/relayctl models` to inspect available aliases and descriptions before calling `./bin/relayctl start --model <name>`.
 
 ---
 
@@ -148,8 +200,11 @@ Loaded via `hooks/hooks.json`, the Claude Code Mod registers five concurrency-sa
 Invoke `/relay:relay` (staged under `skills/relay:relay/`). Use `./bin/relayctl` from the skill directory:
 
 ```bash
+# 0. Inspect configured model catalog (also auto-injected by the agy SessionStart hook)
+./bin/relayctl models
+
 # 1. Start workers non-blocking (returns immediately with job_id + thread_id)
-./bin/relayctl start --read-only --cwd /path/to/repo --caller-host agy --prompt "Audit auth flow"
+./bin/relayctl start --read-only --cwd /path/to/repo --caller-host agy --model fast --prompt "Audit auth flow"
 ./bin/relayctl start --read-only --cwd /path/to/repo --caller-host agy --prompt "Audit test gaps"
 
 # 2. Launch reactive wait in background via run_command (WaitMsBeforeAsync: 500; NO sleep loops)
@@ -169,8 +224,9 @@ Invoke `/relay:relay` (staged under `skills/relay:relay/`). Use `./bin/relayctl`
 Invoke `$relay` and run `./bin/relayctl` inside the installed skill directory (`skills/relay/`):
 
 ```bash
-# Launch non-blocking worker(s)
-./bin/relayctl start --read-only --cwd /path/to/repo --caller-host codex --prompt "Review module boundaries"
+# Inspect configured models and their descriptions, then launch non-blocking worker(s)
+./bin/relayctl models
+./bin/relayctl start --read-only --cwd /path/to/repo --caller-host codex --model fast --prompt "Review module boundaries"
 
 # Block reactively until any worker needs ask_boss or completes
 ./bin/relayctl wait --any <job_id> --timeout 60s

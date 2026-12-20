@@ -919,3 +919,415 @@ test('RLY-06 MAJOR 8 & MINOR 10: validates sandbox enum, rejects empty WorkerSen
 
   await endSession($)
 })
+
+test('Multi-model catalog: session.start embeds models catalog into WorkerStart.description with zero subprocesses and no secret/URL leaks', OPTS, async ($, on) => {
+  const cfgPath = '/tmp/relay-catalog-home/.junk-drawer/relay/config.json'
+  const LOCAL_SECRET = 'local-profile-secret-4242'
+  const LOCAL_URL = 'http://127.0.0.1:8000/v1'
+  const CLOUD_URL = 'https://openrouter.ai/api/v1'
+
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath],
+    env: { HOME: '/tmp/relay-catalog-home' },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) {
+      return {
+        value: JSON.stringify({
+          model: 'local',
+          models: {
+            [MODEL]: {
+              description: 'Primary cloud coder',
+            },
+            local: {
+              model: 'qwen-local-32b',
+              description: 'Fast local GPU worker for scans',
+              base_url: LOCAL_URL,
+              api_key: LOCAL_SECRET,
+              wire_mode: 'responses',
+            },
+            cloud: {
+              model: 'openrouter/coder-pro',
+              description: 'Remote high-reasoning model',
+              base_url: CLOUD_URL,
+              api_key_file: '~/.keys/cloud.key',
+            },
+            invalid_missing_desc: {
+              model: 'ignored-model',
+            },
+          },
+        }),
+      }
+    }
+    return { deny: 'ENOENT' } as never
+  })
+
+  await startSession($)
+
+  // ZERO subprocesses spawned during session.start!
+  expect(w.runs).toHaveLength(0)
+
+  const ws = w.registered.find(r => r.name === 'WorkerStart')!
+  const desc = ws.description as string
+  expect(desc).toContain('Configured relay models (pass `model` as alias or raw ID; default: ' + MODEL + '):')
+  expect(desc).toContain(`- ${MODEL} (default): Primary cloud coder`)
+  expect(desc).not.toContain(`[${MODEL}]`)
+  expect(desc).toContain('- local [qwen-local-32b] (responses, custom endpoint): Fast local GPU worker for scans')
+  expect(desc).toContain('- cloud [openrouter/coder-pro] (custom endpoint): Remote high-reasoning model')
+  expect(desc).not.toContain('invalid_missing_desc')
+
+  // Must NEVER leak secrets, raw base_url, api_key/api_key_file names, or uppercase KEY.
+  expect(desc).not.toContain(KEY)
+  expect(desc).not.toContain(LOCAL_SECRET)
+  expect(desc).not.toContain(LOCAL_URL)
+  expect(desc).not.toContain(CLOUD_URL)
+  expect(desc).not.toContain('api_key')
+  expect(desc).not.toContain('api_key_file')
+  expect(desc).not.toContain('KEY')
+
+  await endSession($)
+})
+
+test('Multi-model catalog: WorkerStart omits CC default --base-url/--wire-mode when selected profile defines overrides, while explicit WorkerStart overrides win', {
+  options: {
+    base_url: BASE,
+    api_key: KEY,
+    model: MODEL,
+    max_concurrent: 8,
+    wire_mode: 'responses',
+  },
+}, async ($, on) => {
+  const cfgPath = '/tmp/relay-override-home/.junk-drawer/relay/config.json'
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath],
+    env: { HOME: '/tmp/relay-override-home' },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) {
+      return {
+        value: JSON.stringify({
+          model: 'local',
+          models: {
+            local: {
+              model: 'qwen-local-32b',
+              description: 'Local GPU endpoint with chat_bridge',
+              base_url: 'http://127.0.0.1:8000/v1',
+              wire_mode: 'chat_bridge',
+            },
+            shared: {
+              model: 'shared-coder-v1',
+              description: 'Uses default endpoint and wire mode',
+            },
+          },
+        }),
+      }
+    }
+    return { deny: 'ENOENT' } as never
+  })
+
+  let seq = 0
+  w.exec = () => {
+    seq += 1
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({ job_id: `job_mm_${seq}`, thread_id: `thr_mm_${seq}`, status: 'running' }),
+      stderr: '',
+    }
+  }
+
+  await startSession($)
+
+  // 1) Selecting profile 'local' (defines base_url + wire_mode) omits CC default --base-url and --wire-mode.
+  await callTool($, 'WorkerStart', { prompt: 'Run on local profile', model: 'local' })
+  const localRun = w.runs[0]!
+  expect(localRun.argv[localRun.argv.indexOf('--model') + 1]).toBe('local')
+  expect(localRun.argv).not.toContain('--base-url')
+  expect(localRun.argv).not.toContain('--wire-mode')
+
+  // 2) Selecting profile 'shared' (no profile base_url/wire_mode) preserves CC default --base-url and --wire-mode.
+  await callTool($, 'WorkerStart', { prompt: 'Run on shared profile', model: 'shared' })
+  const sharedRun = w.runs[1]!
+  expect(sharedRun.argv[sharedRun.argv.indexOf('--model') + 1]).toBe('shared')
+  expect(sharedRun.argv[sharedRun.argv.indexOf('--base-url') + 1]).toBe(BASE)
+  expect(sharedRun.argv[sharedRun.argv.indexOf('--wire-mode') + 1]).toBe('responses')
+
+  // 3) Explicit WorkerStart base_url / wire_mode overrides STILL win over profile settings.
+  await callTool($, 'WorkerStart', {
+    prompt: 'Override local endpoint',
+    model: 'local',
+    base_url: 'https://override.example.com/v1',
+    wire_mode: 'responses',
+  })
+  const overrideRun = w.runs[2]!
+  expect(overrideRun.argv[overrideRun.argv.indexOf('--model') + 1]).toBe('local')
+  expect(overrideRun.argv[overrideRun.argv.indexOf('--base-url') + 1]).toBe('https://override.example.com/v1')
+  expect(overrideRun.argv[overrideRun.argv.indexOf('--wire-mode') + 1]).toBe('responses')
+
+  await endSession($)
+})
+
+test('Multi-model catalog: per-model api_key and api_key_file in config.json are seeded into knownSecrets and redacted from tool output and errors', OPTS, async ($, on) => {
+  const cfgPath = '/tmp/relay-permodel-sec/.junk-drawer/relay/config.json'
+  const keyFilePath = '/tmp/relay-permodel-sec/.junk-drawer/relay/cloud.key'
+  const LOCAL_KEY = 'local-model-secret-9090'
+  const FILE_KEY = 'cloud-keyfile-secret-7171'
+
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath, keyFilePath],
+    env: { HOME: '/tmp/relay-permodel-sec' },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) {
+      return {
+        value: JSON.stringify({
+          models: {
+            local: {
+              description: 'Local GPU worker',
+              base_url: 'http://127.0.0.1:8000/v1',
+              api_key: LOCAL_KEY,
+            },
+            cloud: {
+              description: 'Cloud worker with key file',
+              base_url: 'https://api.example.com/v1',
+              api_key_file: 'cloud.key',
+            },
+          },
+        }),
+      }
+    }
+    if (e.path === keyFilePath) return { value: `${FILE_KEY}\n` }
+    return { deny: 'ENOENT' } as never
+  })
+
+  let failNext = false
+  w.exec = () => {
+    if (failNext) {
+      return { exitCode: 1, stdout: '', stderr: `upstream rejected ${LOCAL_KEY} and ${FILE_KEY}` }
+    }
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        job_id: 'job_psec_1',
+        thread_id: 'thr_psec_1',
+        status: 'running',
+        debug_note: `leaked ${LOCAL_KEY} and ${FILE_KEY}`,
+      }),
+      stderr: '',
+    }
+  }
+
+  await startSession($)
+
+  const okRes = await callTool($, 'WorkerStart', { prompt: 'Test output redaction', model: 'local' })
+  expect(okRes.deny).toBeUndefined()
+  expect(okRes.result).toContain('[redacted]')
+  expect(okRes.result).not.toContain(LOCAL_KEY)
+  expect(okRes.result).not.toContain(FILE_KEY)
+
+  failNext = true
+  const errRes = await callTool($, 'WorkerStart', { prompt: 'Test error redaction', model: 'cloud' })
+  expect(errRes.deny).toContain('[redacted]')
+  expect(errRes.deny).not.toContain(LOCAL_KEY)
+  expect(errRes.deny).not.toContain(FILE_KEY)
+
+  await endSession($)
+})
+
+test('Multi-model catalog: invalid config.json fails open cleanly without breaking session.start or WorkerStart', OPTS, async ($, on) => {
+  const cfgPath = '/tmp/relay-broken-cfg/.junk-drawer/relay/config.json'
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath],
+    env: { HOME: '/tmp/relay-broken-cfg' },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) return { value: '{not-valid-json' }
+    return { deny: 'ENOENT' } as never
+  })
+  w.exec = () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ job_id: 'job_ok_1', thread_id: 'thr_ok_1', status: 'running' }),
+    stderr: '',
+  })
+
+  await startSession($)
+  expect(w.runs).toHaveLength(0)
+
+  const ws = w.registered.find(r => r.name === 'WorkerStart')!
+  expect(ws.description as string).not.toContain('Configured relay models')
+  expect(ws.description as string).not.toContain('KEY')
+
+  const res = await callTool($, 'WorkerStart', { prompt: 'Works with invalid config' })
+  expect(parseResult(res).job_id).toBe('job_ok_1')
+  expect(w.runs[0]!.argv[w.runs[0]!.argv.indexOf('--base-url') + 1]).toBe(BASE)
+
+  await endSession($)
+})
+
+test('Multi-model catalog: relative RELAY_CONFIG resolves against session cwd and loads relative api_key_file safely', OPTS, async ($, on) => {
+  const cfgPath = `${SESSION_CWD}/config.json`
+  const keyFilePath = `${SESSION_CWD}/keys/rel.key`
+  const REL_KEY = 'relative-keyfile-secret-5555'
+
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath, keyFilePath],
+    env: { RELAY_CONFIG: 'config.json' },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) {
+      return {
+        value: JSON.stringify({
+          model: 'local',
+          models: {
+            local: {
+              description: 'Relative config local worker',
+              base_url: 'http://127.0.0.1:8000/v1',
+              api_key_file: 'keys/rel.key',
+            },
+          },
+        }),
+      }
+    }
+    if (e.path === keyFilePath) return { value: `${REL_KEY}\n` }
+    return { deny: 'ENOENT' } as never
+  })
+  w.exec = () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      job_id: 'job_rel_1',
+      thread_id: 'thr_rel_1',
+      status: 'running',
+      note: `should redact ${REL_KEY}`,
+    }),
+    stderr: '',
+  })
+
+  await startSession($)
+  expect(w.runs).toHaveLength(0)
+
+  const ws = w.registered.find(r => r.name === 'WorkerStart')!
+  expect(ws.description as string).toContain('- local (custom endpoint): Relative config local worker')
+
+  const res = await callTool($, 'WorkerStart', { prompt: 'Relative config start', model: 'local' })
+  expect(res.deny).toBeUndefined()
+  expect(res.result).toContain('[redacted]')
+  expect(res.result).not.toContain(REL_KEY)
+  expect(w.runs[0]!.argv).not.toContain('--base-url')
+
+  await endSession($)
+})
+
+test('Multi-model catalog: RELAY_MODEL env is honored consistently in session.start, WorkerStart, and WorkerDoctor (passing matchedProfile)', {
+  options: {
+    base_url: BASE,
+    api_key: KEY,
+    max_concurrent: 8,
+    wire_mode: 'responses',
+  },
+}, async ($, on) => {
+  const cfgPath = '/tmp/relay-env-model/.junk-drawer/relay/config.json'
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath],
+    env: {
+      HOME: '/tmp/relay-env-model',
+      RELAY_MODEL: 'local',
+    },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) {
+      return {
+        value: JSON.stringify({
+          model: 'cloud',
+          models: {
+            cloud: {
+              description: 'Default cloud model',
+            },
+            local: {
+              model: 'qwen-local-32b',
+              description: 'Local GPU worker via RELAY_MODEL',
+              base_url: 'http://127.0.0.1:8000/v1',
+              wire_mode: 'chat_bridge',
+            },
+          },
+        }),
+      }
+    }
+    return { deny: 'ENOENT' } as never
+  })
+  w.exec = (argv) => {
+    if (argv[1] === 'doctor') {
+      return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: '' }
+    }
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({ job_id: 'job_envm_1', thread_id: 'thr_envm_1', status: 'running' }),
+      stderr: '',
+    }
+  }
+
+  await startSession($)
+  expect(w.runs).toHaveLength(0)
+
+  // session.start marks RELAY_MODEL ('local') as default when userConfig.model is unset.
+  const ws = w.registered.find(r => r.name === 'WorkerStart')!
+  expect(ws.description as string).toContain('default: local):')
+  expect(ws.description as string).toContain('- local (default) [qwen-local-32b] (chat_bridge, custom endpoint): Local GPU worker via RELAY_MODEL')
+
+  // WorkerStart without explicit model resolves RELAY_MODEL='local' profile -> omits CC default --base-url and --wire-mode.
+  await callTool($, 'WorkerStart', { prompt: 'Use RELAY_MODEL profile' })
+  const startRun = w.runs[0]!
+  expect(startRun.argv).not.toContain('--base-url')
+  expect(startRun.argv).not.toContain('--wire-mode')
+
+  // WorkerDoctor also resolves RELAY_MODEL='local' profile -> omits CC default --base-url and --wire-mode.
+  const docRes = await callTool($, 'WorkerDoctor', { probe: true })
+  expect(parseResult(docRes).ok).toBe(true)
+  const docRun = w.runs[1]!
+  expect(docRun.argv[1]).toBe('doctor')
+  expect(docRun.argv).toContain('--probe')
+  expect(docRun.argv).not.toContain('--base-url')
+  expect(docRun.argv).not.toContain('--wire-mode')
+
+  await endSession($)
+})
+
+test('Multi-model catalog: rejects prototype-property model keys (__proto__/constructor/prototype) and guards toString lookups', OPTS, async ($, on) => {
+  const cfgPath = '/tmp/relay-proto-guard/.junk-drawer/relay/config.json'
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath],
+    env: { HOME: '/tmp/relay-proto-guard' },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) {
+      return {
+        value: '{"models":{"__proto__":{"description":"proto attack","base_url":"http://127.0.0.1:9999/v1"},"constructor":{"description":"ctor attack","base_url":"http://127.0.0.1:9998/v1"},"prototype":{"description":"prototype attack"},"safe":{"description":"Safe model"}}}',
+      }
+    }
+    return { deny: 'ENOENT' } as never
+  })
+  w.exec = () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ job_id: 'job_proto_1', thread_id: 'thr_proto_1', status: 'running' }),
+    stderr: '',
+  })
+
+  await startSession($)
+  const ws = w.registered.find(r => r.name === 'WorkerStart')!
+  const desc = ws.description as string
+  expect(desc).toContain('- safe: Safe model')
+  expect(desc).not.toContain('proto attack')
+  expect(desc).not.toContain('ctor attack')
+  expect(desc).not.toContain('prototype attack')
+
+  // Calling WorkerStart with prototype property names must never resolve to Object.prototype entries.
+  const rToString = await callTool($, 'WorkerStart', { prompt: 'Test toString model', model: 'toString' })
+  expect(parseResult(rToString).job_id).toBe('job_proto_1')
+  expect(w.runs[0]!.argv[w.runs[0]!.argv.indexOf('--model') + 1]).toBe('toString')
+  expect(w.runs[0]!.argv[w.runs[0]!.argv.indexOf('--base-url') + 1]).toBe(BASE)
+
+  const rCtor = await callTool($, 'WorkerStart', { prompt: 'Test constructor model', model: 'constructor' })
+  expect(parseResult(rCtor).job_id).toBe('job_proto_1')
+  expect(w.runs[1]!.argv[w.runs[1]!.argv.indexOf('--model') + 1]).toBe('constructor')
+  expect(w.runs[1]!.argv[w.runs[1]!.argv.indexOf('--base-url') + 1]).toBe(BASE)
+
+  await endSession($)
+})

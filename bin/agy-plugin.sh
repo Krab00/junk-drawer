@@ -437,6 +437,18 @@ def build_relay(stage_pkg: pathlib.Path) -> None:
     write_json(stage_pkg / ".antigravity-plugin" / "plugin.json", manifest)
     copy_skills_namespaced(src_pkg / "skills", stage_pkg / "skills", "relay")
 
+    hooks_cfg = {
+        "relay": {
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": "./skills/relay:relay/bin/relayctl agy-hook SessionStart",
+                }
+            ],
+        }
+    }
+    write_json(stage_pkg / "hooks.json", hooks_cfg)
+
 
 BUILDERS = {
     "junkd": build_junkd,

@@ -22,13 +22,21 @@ import {
   DEFAULT_WIRE_MODE,
   REDACTED_VALUE,
   SUPPORTED_CONFIG_KEYS,
+  SUPPORTED_MODEL_ENTRY_KEYS,
+  collectConfigSecrets,
   ensureRelayDirs,
+  formatModelsCatalogForPrompt,
+  normalizeModelsCatalog,
   redactConfig,
   redactFileConfig,
+  redactModelsCatalog,
   resolveConfig,
   resolveConfigWithDetails,
+  resolveModelProfile,
   resolvePaths,
   validateConfigEntry,
+  validateModelEntry,
+  validateModelName,
   writeConfigFileAtomic,
 } from '../skills/relay/bin/lib/config.mjs';
 
@@ -577,7 +585,15 @@ describe('app-server.mjs 0.2.0 metadata enrichment', () => {
 
   it('sanitizeJobSnapshot and subscribe events include label, model, active_step_label, tool_calls, and normalized usage with secrets redacted', async () => {
     const tmp = makeTmpDir('relay-meta-');
-    const cfg = resolveConfig({ state_dir: path.join(tmp, 'state'), api_key: 'top-secret-xyz', model: 'qwen3-coder-next' }, {});
+    const cfg = resolveConfig(
+      {
+        state_dir: path.join(tmp, 'state'),
+        base_url: 'http://127.0.0.1:1/v1',
+        api_key: 'top-secret-xyz',
+        model: 'qwen3-coder-next',
+      },
+      { HOME: tmp },
+    );
     const fakeBridge = {
       baseUrl: 'http://127.0.0.1:1',
       port: 1,
@@ -587,7 +603,7 @@ describe('app-server.mjs 0.2.0 metadata enrichment', () => {
       bindThread: () => {},
       unbindThread: () => {},
     };
-    const manager = new RelayJobManager({ config: cfg, bridge: fakeBridge, env: {} });
+    const manager = new RelayJobManager({ config: cfg, bridge: fakeBridge, env: { HOME: tmp } });
     manager.codex.ensureStarted = async () => {};
     manager.codex.request = async (method) => {
       if (method === 'thread/start') return { thread: { id: 'thr_meta_1' } };
@@ -740,6 +756,453 @@ describe('app-server.mjs 0.2.0 metadata enrichment', () => {
       await manager.shutdown();
     } finally {
       await bridge.close();
+    }
+  });
+});
+
+describe('multi-model catalog (config.mjs + app-server.mjs)', () => {
+  it('validates model names, entries, unknown keys, and fail-closed non-object models config', () => {
+    assert.deepEqual(SUPPORTED_MODEL_ENTRY_KEYS, [
+      'model',
+      'description',
+      'base_url',
+      'api_key',
+      'api_key_file',
+      'wire_mode',
+    ]);
+
+    assert.equal(validateModelName(' fast '), 'fast');
+    assert.throws(() => validateModelName(''), /must not be empty/);
+    assert.throws(() => validateModelName('   '), /must not be empty/);
+    assert.throws(() => validateModelName('bad\nname'), /control characters/);
+    assert.throws(() => validateModelName('bad\0name'), /control characters/);
+    assert.throws(() => validateModelName('x'.repeat(129)), /<= 128/);
+    for (const reserved of ['__proto__', 'constructor', 'prototype']) {
+      assert.throws(() => validateModelName(reserved), /reserved property name/);
+    }
+    const rawProtoCfg = JSON.parse('{"models":{"__proto__":{"api_key":"proto-secret-123"}}}');
+    const safeRedacted = redactFileConfig(rawProtoCfg);
+    assert.equal(Object.getPrototypeOf(safeRedacted.models), null);
+    assert.equal(safeRedacted.models['__proto__'].api_key, REDACTED_VALUE);
+    assert.equal(({}).api_key, undefined);
+
+    const minimal = validateModelEntry('qwen-local', { description: 'Local coding model' });
+    assert.deepEqual(minimal, {
+      name: 'qwen-local',
+      model: 'qwen-local',
+      description: 'Local coding model',
+    });
+
+    const full = validateModelEntry('deep', {
+      model: 'gpt-5.4',
+      description: 'Complex architecture & reviews',
+      base_url: 'https://api.example.com/v1/',
+      api_key: '  profile-tok-deep  ',
+      api_key_file: '/tmp/deep.key',
+      wire_mode: 'responses',
+    });
+    assert.deepEqual(full, {
+      name: 'deep',
+      model: 'gpt-5.4',
+      description: 'Complex architecture & reviews',
+      base_url: 'https://api.example.com/v1',
+      api_key: 'profile-tok-deep',
+      api_key_file: '/tmp/deep.key',
+      wire_mode: 'responses',
+    });
+
+    assert.throws(() => validateModelEntry('bad', null), /expected a JSON object/);
+    assert.throws(() => validateModelEntry('bad', []), /expected a JSON object/);
+    assert.throws(() => validateModelEntry('bad', { description: 'ok', extra_field: 1 }), /Unknown key "extra_field"/);
+    assert.throws(() => validateModelEntry('bad', { model: 'm1' }), /Invalid description/);
+    assert.throws(() => validateModelEntry('bad', { description: '   ' }), /must not be empty/);
+    assert.throws(() => validateModelEntry('bad', { description: 'line1\nline2' }), /single-line/);
+    assert.throws(() => validateModelEntry('bad', { description: 'ok', model: '' }), /must not be empty/);
+    assert.throws(() => validateModelEntry('bad', { description: 'ok', base_url: 'ftp://bad.example.invalid' }), /Unsupported base_url/);
+    assert.throws(() => validateModelEntry('bad', { description: 'ok', wire_mode: 'grpc' }), /Invalid wire_mode/);
+    assert.throws(
+      () => validateModelEntry('bad', { description: 'ok', api_key: 'sec-part-1\nsec-part-2' }),
+      (err) => err instanceof Error && /single-line/.test(err.message) && !err.message.includes('sec-part-1'),
+    );
+
+    assert.deepEqual(normalizeModelsCatalog(undefined), {});
+    for (const badModels of [null, [], 'fast', 42, true]) {
+      assert.throws(() => normalizeModelsCatalog(badModels), /Invalid models config/);
+    }
+
+    const catalog = normalizeModelsCatalog({
+      fast: { model: 'gpt-5.4-mini', description: 'Fast model' },
+    });
+    assert.equal(resolveModelProfile(catalog, 'fast')?.model, 'gpt-5.4-mini');
+    assert.equal(resolveModelProfile(catalog, 'unknown'), null);
+    assert.equal(resolveModelProfile(catalog, 'toString'), null);
+    assert.equal(resolveModelProfile(catalog, ''), null);
+  });
+
+  it('enforces exact precedence: flag > model_profile > env > config_file > default, including per-model api_key_file', () => {
+    const tmp = makeTmpDir('relay-models-prec-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true });
+    fs.writeFileSync(path.join(relayHome, 'local.key'), 'local-file-secret-99\n', { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(relayHome, 'config.json'),
+      JSON.stringify({
+        base_url: 'https://api.example.com/v1',
+        api_key: 'top-level-secret-11',
+        model: 'fast',
+        wire_mode: 'chat_bridge',
+        models: {
+          fast: {
+            model: 'gpt-5.4-mini',
+            description: 'Fast default model',
+          },
+          deep: {
+            model: 'gpt-5.4',
+            description: 'Deep reasoning model',
+            wire_mode: 'responses',
+            api_key: 'deep-profile-secret-22',
+          },
+          local: {
+            model: 'qwen3-coder',
+            description: 'Local zero-cost model',
+            base_url: 'http://127.0.0.1:8000/v1',
+            api_key_file: './local.key',
+            wire_mode: 'responses',
+          },
+          missingkey: {
+            description: 'Broken key file profile',
+            api_key_file: './does-not-exist.key',
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const baseEnv = {
+      HOME: tmp,
+      RELAY_BASE_URL: 'https://env.example.invalid/v1',
+      RELAY_API_KEY: 'env-secret-33',
+      RELAY_WIRE_MODE: 'chat_bridge',
+    };
+
+    // Default model ("fast") resolves alias to upstream model ID and falls back to env for unset profile fields.
+    const dFast = resolveConfigWithDetails({}, baseEnv);
+    assert.equal(dFast.config.model, 'gpt-5.4-mini');
+    assert.equal(dFast.config.model_profile, 'fast');
+    assert.equal(dFast.sources.model, 'config_file');
+    assert.equal(dFast.config.base_url, 'https://env.example.invalid/v1');
+    assert.equal(dFast.sources.base_url, 'env:RELAY_BASE_URL');
+    assert.equal(dFast.config.api_key, 'env-secret-33');
+    assert.equal(dFast.sources.api_key, 'env:RELAY_API_KEY');
+    assert.equal(dFast.config.wire_mode, 'chat_bridge');
+    assert.equal(dFast.sources.wire_mode, 'env:RELAY_WIRE_MODE');
+
+    // Profile fields ("local") beat env and top-level config, including relative api_key_file.
+    const dLocal = resolveConfigWithDetails({ model: 'local' }, baseEnv);
+    assert.equal(dLocal.config.model, 'qwen3-coder');
+    assert.equal(dLocal.config.model_profile, 'local');
+    assert.equal(dLocal.sources.model, 'flag');
+    assert.equal(dLocal.config.base_url, 'http://127.0.0.1:8000/v1');
+    assert.equal(dLocal.sources.base_url, 'model_profile');
+    assert.equal(dLocal.config.api_key, 'local-file-secret-99');
+    assert.equal(dLocal.sources.api_key, 'model_profile:api_key_file');
+    assert.equal(dLocal.config.wire_mode, 'responses');
+    assert.equal(dLocal.sources.wire_mode, 'model_profile');
+
+    // Explicit flags beat model_profile.
+    const dFlagOverride = resolveConfigWithDetails(
+      {
+        model: 'local',
+        base_url: 'http://127.0.0.1:9100/v1',
+        api_key: 'flag-secret-44',
+        wire_mode: 'chat_bridge',
+      },
+      baseEnv,
+    );
+    assert.equal(dFlagOverride.config.model, 'qwen3-coder');
+    assert.equal(dFlagOverride.config.model_profile, 'local');
+    assert.equal(dFlagOverride.config.base_url, 'http://127.0.0.1:9100/v1');
+    assert.equal(dFlagOverride.sources.base_url, 'flag');
+    assert.equal(dFlagOverride.config.api_key, 'flag-secret-44');
+    assert.equal(dFlagOverride.sources.api_key, 'flag');
+    assert.equal(dFlagOverride.config.wire_mode, 'chat_bridge');
+    assert.equal(dFlagOverride.sources.wire_mode, 'flag');
+
+    // Raw unlisted model ID passes through without matching a profile.
+    const dRaw = resolveConfigWithDetails({ model: 'custom-raw-id' }, { HOME: tmp });
+    assert.equal(dRaw.config.model, 'custom-raw-id');
+    assert.equal(dRaw.config.model_profile, null);
+    assert.equal(dRaw.config.base_url, 'https://api.example.com/v1');
+    assert.equal(dRaw.sources.base_url, 'config_file');
+    assert.equal(dRaw.config.api_key, 'top-level-secret-11');
+    assert.equal(dRaw.sources.api_key, 'config_file');
+
+    // Missing per-model api_key_file fails closed by default, tolerated when tolerateMissingKeyFile=true.
+    assert.throws(
+      () => resolveConfigWithDetails({ model: 'missingkey' }, { HOME: tmp }),
+      /Failed to read api_key_file/,
+    );
+    const dTol = resolveConfigWithDetails({ model: 'missingkey' }, { HOME: tmp }, { tolerateMissingKeyFile: true });
+    assert.equal(dTol.config.api_key, '');
+    assert.equal(dTol.sources.api_key, 'model_profile:api_key_file_error');
+    assert.match(dTol.api_key_error || '', /Failed to read api_key_file/);
+
+    // Backward compatibility: config without models continues to resolve cleanly.
+    const tmpLegacy = makeTmpDir('relay-legacy-');
+    const legacyHome = path.join(tmpLegacy, '.junk-drawer', 'relay');
+    fs.mkdirSync(legacyHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyHome, 'config.json'),
+      JSON.stringify({ base_url: 'https://api.example.com/v1', model: 'legacy-m1' }),
+    );
+    const dLegacy = resolveConfigWithDetails({}, { HOME: tmpLegacy });
+    assert.equal(dLegacy.config.model, 'legacy-m1');
+    assert.equal(dLegacy.config.model_profile, null);
+    assert.deepEqual(dLegacy.config.models, []);
+    assert.equal(redactConfig(dLegacy.config).models_count, 0);
+  });
+
+  it('redacts nested models[name].api_key, collects all secrets, and formats secret-free prompt catalog', () => {
+    const fileCfg = {
+      base_url: 'https://api.example.com/v1',
+      api_key: 'top-secret-aaa',
+      model: 'fast',
+      models: {
+        fast: {
+          model: 'gpt-5.4-mini',
+          description: 'Fast and cheap for search, simple fixes, tests',
+          api_key: 'fast-secret-bbb',
+        },
+        deep: {
+          model: 'gpt-5.4',
+          description: 'Architecture, complex debugging, reviews',
+          wire_mode: 'responses',
+        },
+        local: {
+          model: 'local',
+          description: 'Local model for zero-cost refactoring',
+          base_url: 'http://127.0.0.1:8000/v1',
+          api_key_file: '/tmp/local.key',
+        },
+      },
+    };
+
+    const redactedFile = redactFileConfig(fileCfg);
+    assert.equal(redactedFile.api_key, REDACTED_VALUE);
+    assert.equal(redactedFile.models.fast.api_key, REDACTED_VALUE);
+    assert.equal(redactedFile.models.local.api_key_file, '/tmp/local.key');
+    assert.equal(JSON.stringify(redactedFile).includes('fast-secret-bbb'), false);
+
+    const catalog = normalizeModelsCatalog(fileCfg.models);
+    const redactedCatalog = redactModelsCatalog(catalog, 'fast');
+    assert.equal(redactedCatalog.length, 3);
+    assert.equal(redactedCatalog[0].is_default, true);
+    assert.equal(redactedCatalog[0].api_key_configured, true);
+    assert.equal('api_key' in redactedCatalog[0], false);
+    assert.equal(redactedCatalog[2].api_key_configured, true);
+    assert.equal(redactedCatalog[2].api_key_file, '/tmp/local.key');
+
+    const secrets = collectConfigSecrets({ config: { api_key: 'resolved-sec-ccc' }, fileCfg, modelsCatalog: catalog }, { RELAY_API_KEY: 'env-sec-ddd' });
+    assert.equal(secrets.has('top-secret-aaa'), true);
+    assert.equal(secrets.has('fast-secret-bbb'), true);
+    assert.equal(secrets.has('resolved-sec-ccc'), true);
+    assert.equal(secrets.has('env-sec-ddd'), true);
+
+    assert.equal(formatModelsCatalogForPrompt({}, ''), '');
+    const promptText = formatModelsCatalogForPrompt(catalog, 'fast');
+    assert.equal(
+      promptText,
+      [
+        'Configured relay models (pass `model` as alias or raw ID; default: fast):',
+        '- fast (default) [gpt-5.4-mini]: Fast and cheap for search, simple fixes, tests',
+        '- deep [gpt-5.4] (responses): Architecture, complex debugging, reviews',
+        '- local (custom endpoint): Local model for zero-cost refactoring',
+      ].join('\n'),
+    );
+    assert.equal(promptText.includes('fast-secret-bbb'), false);
+    assert.equal(promptText.includes('/tmp/local.key'), false);
+    assert.equal(promptText.includes('127.0.0.1:8000'), false);
+    assert.equal(promptText.includes('KEY'), false);
+  });
+
+  it('RelayJobManager.start resolves model profile without daemon-startup shadowing and redacts per-model secrets', async () => {
+    const tmp = makeTmpDir('relay-mgr-models-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(relayHome, 'config.json'),
+      JSON.stringify({
+        base_url: 'https://api.example.com/v1',
+        api_key: 'startup-top-secret',
+        model: 'fast',
+        wire_mode: 'chat_bridge',
+        models: {
+          fast: {
+            model: 'gpt-5.4-mini',
+            description: 'Fast model',
+          },
+          local: {
+            model: 'qwen3-coder',
+            description: 'Local endpoint model',
+            base_url: 'http://127.0.0.1:9200/v1',
+            api_key: 'local-profile-secret',
+            wire_mode: 'responses',
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const env = { HOME: tmp };
+    const startupCfg = resolveConfig({}, env);
+    assert.equal(startupCfg.base_url, 'https://api.example.com/v1');
+    assert.equal(startupCfg.model, 'gpt-5.4-mini');
+
+    const registeredRoutes = [];
+    const fakeBridge = {
+      baseUrl: 'http://127.0.0.1:1',
+      port: 1,
+      token: 'bridge-tok-001',
+      registerRoute: (id, routeCfg) => {
+        registeredRoutes.push({ id, routeCfg });
+        return `http://127.0.0.1:1/r/${id}`;
+      },
+      unregisterRoute: () => {},
+      bindThread: () => {},
+      unbindThread: () => {},
+    };
+
+    const manager = new RelayJobManager({ config: startupCfg, bridge: fakeBridge, env });
+    manager.codex.ensureStarted = async () => {};
+    manager.codex.request = async (method) => {
+      if (method === 'thread/start') return { thread: { id: `thr_${registeredRoutes.length}` } };
+      if (method === 'turn/start') return { turn: { id: `turn_${registeredRoutes.length}` } };
+      return {};
+    };
+
+    try {
+      const started = await manager.start({
+        prompt: 'Refactor with local-profile-secret',
+        cwd: tmp,
+        model: 'local',
+        read_only: true,
+      });
+
+      assert.equal(registeredRoutes.length, 1);
+      assert.equal(registeredRoutes[0].routeCfg.model, 'qwen3-coder');
+      assert.equal(registeredRoutes[0].routeCfg.base_url, 'http://127.0.0.1:9200/v1');
+      assert.equal(registeredRoutes[0].routeCfg.api_key, 'local-profile-secret');
+      assert.equal(registeredRoutes[0].routeCfg.wire_mode, 'responses');
+
+      const snap = manager.status(started.job_id);
+      assert.equal(snap.model, 'qwen3-coder');
+      assert.equal(snap.base_url, 'http://127.0.0.1:9200/v1');
+      assert.equal(snap.wire_mode, 'responses');
+      assert.equal(snap.label.includes('local-profile-secret'), false);
+      assert.equal(snap.label, 'Refactor with <redacted>');
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it('prevents double model-alias resolution when model_resolved=true and collects non-active api_key_file secrets', async () => {
+    const tmp = makeTmpDir('relay-double-alias-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true });
+    const inactiveKeyPath = path.join(relayHome, 'inactive.key');
+    fs.writeFileSync(inactiveKeyPath, 'inactive-file-secret-777\n', { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(relayHome, 'config.json'),
+      JSON.stringify({
+        base_url: 'https://api.example.com/v1',
+        model: 'local',
+        wire_mode: 'chat_bridge',
+        models: {
+          local: {
+            model: 'qwen3-coder',
+            description: 'Local endpoint',
+            base_url: 'http://127.0.0.1:8000/v1',
+          },
+          'qwen3-coder': {
+            model: 'openrouter/qwen3',
+            description: 'Remote fallback',
+            api_key: 'othersecret999',
+            wire_mode: 'responses',
+          },
+          inactive: {
+            description: 'Inactive profile with key file',
+            api_key_file: './inactive.key',
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const env = { HOME: tmp };
+    const cliDetails = resolveConfigWithDetails({ model: 'local' }, env);
+    assert.equal(cliDetails.config.model, 'qwen3-coder');
+    assert.equal(cliDetails.config.base_url, 'http://127.0.0.1:8000/v1');
+    assert.equal(cliDetails.config.api_key, '');
+    assert.equal(cliDetails.config.wire_mode, 'chat_bridge');
+
+    // collectConfigSecrets collects non-active model's api_key_file secret.
+    const collected = collectConfigSecrets(cliDetails, env);
+    assert.equal(collected.has('othersecret999'), true);
+    assert.equal(collected.has('inactive-file-secret-777'), true);
+
+    const startupCfg = resolveConfig({}, env);
+    const registeredRoutes = [];
+    const fakeBridge = {
+      baseUrl: 'http://127.0.0.1:1',
+      port: 1,
+      token: 'bridge-tok-002',
+      registerRoute: (id, routeCfg) => {
+        registeredRoutes.push({ id, routeCfg });
+        return `http://127.0.0.1:1/r/${id}`;
+      },
+      unregisterRoute: () => {},
+      bindThread: () => {},
+      unbindThread: () => {},
+    };
+
+    const manager = new RelayJobManager({ config: startupCfg, bridge: fakeBridge, env });
+    manager.codex.ensureStarted = async () => {};
+    manager.codex.request = async (method) => {
+      if (method === 'thread/start') return { thread: { id: `thr_dbl_${registeredRoutes.length}` } };
+      if (method === 'turn/start') return { turn: { id: `turn_dbl_${registeredRoutes.length}` } };
+      return {};
+    };
+
+    try {
+      // Simulate relayctl forwarding resolved params with model_resolved: true.
+      const rpcParams = {
+        prompt: 'Run local worker',
+        cwd: tmp,
+        read_only: true,
+        base_url: cliDetails.config.base_url,
+        model: cliDetails.config.model,
+        model_resolved: true,
+      };
+      await manager.start(rpcParams);
+      assert.equal(registeredRoutes.length, 1);
+      assert.equal(registeredRoutes[0].routeCfg.model, 'qwen3-coder');
+      assert.equal(registeredRoutes[0].routeCfg.base_url, 'http://127.0.0.1:8000/v1');
+      assert.equal(registeredRoutes[0].routeCfg.api_key, '');
+      assert.equal(registeredRoutes[0].routeCfg.wire_mode, 'chat_bridge');
+
+      // Direct RPC caller without model_resolved still resolves alias "local".
+      await manager.start({
+        prompt: 'Direct RPC alias',
+        cwd: tmp,
+        read_only: true,
+        model: 'local',
+      });
+      assert.equal(registeredRoutes.length, 2);
+      assert.equal(registeredRoutes[1].routeCfg.model, 'qwen3-coder');
+      assert.equal(registeredRoutes[1].routeCfg.base_url, 'http://127.0.0.1:8000/v1');
+      assert.equal(registeredRoutes[1].routeCfg.api_key, '');
+    } finally {
+      await manager.shutdown();
     }
   });
 });

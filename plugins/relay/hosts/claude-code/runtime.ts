@@ -142,53 +142,216 @@ async function readTrimmedEnv(p: Promise<string | undefined>): Promise<string> {
   }
 }
 
-export async function seedKnownSecrets(rt: RelayRuntime, $: EngineInterface): Promise<void> {
-  const relayKey = await readTrimmedEnv($.env.get('RELAY_API_KEY'))
-  if (relayKey) rt.options.knownSecrets.add(relayKey)
+export interface RelayModelProfile {
+  name: string
+  model: string
+  description: string
+  base_url?: string
+  wire_mode?: string
+  has_api_key?: boolean
+}
 
+export interface RelayModelsCatalog {
+  defaultModel: string
+  entries: RelayModelProfile[]
+  byName: Record<string, RelayModelProfile>
+}
+
+const FORBIDDEN_MODEL_NAMES = new Set(['__proto__', 'constructor', 'prototype'])
+
+function emptyModelsCatalog(): RelayModelsCatalog {
+  return { defaultModel: '', entries: [], byName: Object.create(null) as Record<string, RelayModelProfile> }
+}
+
+export function lookupModelProfile(
+  catalog: RelayModelsCatalog,
+  key: string,
+): RelayModelProfile | undefined {
+  if (!key || FORBIDDEN_MODEL_NAMES.has(key)) return undefined
+  return Object.prototype.hasOwnProperty.call(catalog.byName, key)
+    ? catalog.byName[key]
+    : undefined
+}
+
+function nonEmptySingleLine(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  if (hasControlChars(raw)) return ''
+  return raw.trim()
+}
+
+function expandTildePath(p: string, home: string): string {
+  if (!home) return p
+  if (p === '~') return home
+  if (p.startsWith('~/')) return `${home.replace(/\/+$/, '')}/${p.slice(2)}`
+  return p
+}
+
+async function resolveRelayConfigLocation($: EngineInterface): Promise<{ cfgPath: string; home: string }> {
   const home = await readTrimmedEnv($.env.get('HOME'))
   const explicitCfg = await readTrimmedEnv($.env.get('RELAY_CONFIG'))
   const explicitRelayHome = await readTrimmedEnv($.env.get('RELAY_HOME'))
   const explicitJdHome = await readTrimmedEnv($.env.get('JUNK_DRAWER_HOME'))
 
-  const expandTilde = (p: string): string => {
-    if (!home) return p
-    if (p === '~') return home
-    if (p.startsWith('~/')) return `${home.replace(/\/+$/, '')}/${p.slice(2)}`
-    return p
-  }
-
   let cfgPath = ''
   if (explicitCfg) {
-    cfgPath = expandTilde(explicitCfg)
+    cfgPath = expandTildePath(explicitCfg, home)
   } else if (explicitRelayHome) {
-    cfgPath = `${expandTilde(explicitRelayHome).replace(/\/+$/, '')}/config.json`
+    cfgPath = `${expandTildePath(explicitRelayHome, home).replace(/\/+$/, '')}/config.json`
   } else if (explicitJdHome) {
-    cfgPath = `${expandTilde(explicitJdHome).replace(/\/+$/, '')}/relay/config.json`
+    cfgPath = `${expandTildePath(explicitJdHome, home).replace(/\/+$/, '')}/relay/config.json`
   } else if (home) {
     cfgPath = `${home.replace(/\/+$/, '')}/.junk-drawer/relay/config.json`
   }
+  if (cfgPath && !cfgPath.startsWith('/')) {
+    const cwd = (await $.session.cwd().catch(() => undefined)) || '/'
+    cfgPath = resolvePath(cwd, cfgPath)
+  }
+  return { cfgPath, home }
+}
 
-  if (cfgPath && (await $.fs.exists(cfgPath).catch(() => false))) {
+async function readRelayConfigObject(
+  $: EngineInterface,
+): Promise<{ cfgPath: string; home: string; parsed: Record<string, unknown> | null }> {
+  try {
+    const { cfgPath, home } = await resolveRelayConfigLocation($)
+    if (!cfgPath) return { cfgPath: '', home, parsed: null }
+    if (!(await $.fs.exists(cfgPath).catch(() => false))) {
+      return { cfgPath, home, parsed: null }
+    }
     const raw = await $.fs.read(cfgPath).catch(() => undefined)
     const parsed = typeof raw === 'string' ? parseJsonObject(raw) : null
-    if (parsed) {
-      if (typeof parsed.api_key === 'string' && parsed.api_key.trim()) {
-        rt.options.knownSecrets.add(parsed.api_key.trim())
-      }
-      if (typeof parsed.api_key_file === 'string' && parsed.api_key_file.trim()) {
-        const rawKeyFile = expandTilde(parsed.api_key_file.trim())
-        const cfgDir = cfgPath.slice(0, cfgPath.lastIndexOf('/')) || '/'
-        const keyFilePath = rawKeyFile.startsWith('/') ? rawKeyFile : resolvePath(cfgDir, rawKeyFile)
-        if (await $.fs.exists(keyFilePath).catch(() => false)) {
-          const keyRaw = await $.fs.read(keyFilePath).catch(() => undefined)
-          if (typeof keyRaw === 'string' && keyRaw.trim()) {
-            rt.options.knownSecrets.add(keyRaw.trim())
-          }
-        }
+    return { cfgPath, home, parsed }
+  } catch {
+    return { cfgPath: '', home: '', parsed: null }
+  }
+}
+
+async function collectKeyFileSecret(
+  rt: RelayRuntime,
+  $: EngineInterface,
+  cfgPath: string,
+  home: string,
+  rawKeyFileVal: unknown,
+  minLen = 1,
+): Promise<void> {
+  if (typeof rawKeyFileVal !== 'string' || !rawKeyFileVal.trim()) return
+  try {
+    const rawKeyFile = expandTildePath(rawKeyFileVal.trim(), home)
+    const lastSlash = cfgPath.lastIndexOf('/')
+    const cfgDir = lastSlash > 0 ? cfgPath.slice(0, lastSlash) : '/'
+    const keyFilePath = rawKeyFile.startsWith('/') ? rawKeyFile : resolvePath(cfgDir, rawKeyFile)
+    if (await $.fs.exists(keyFilePath).catch(() => false)) {
+      const keyRaw = await $.fs.read(keyFilePath).catch(() => undefined)
+      if (typeof keyRaw === 'string' && keyRaw.trim().length >= minLen) {
+        rt.options.knownSecrets.add(keyRaw.trim())
       }
     }
+  } catch { /* ignore unreadable key file */ }
+}
+
+async function collectPerModelSecrets(
+  rt: RelayRuntime,
+  $: EngineInterface,
+  cfgPath: string,
+  home: string,
+  modelsRaw: unknown,
+): Promise<void> {
+  if (!modelsRaw || typeof modelsRaw !== 'object' || Array.isArray(modelsRaw)) return
+  for (const [rawName, rawEntry] of Object.entries(modelsRaw as Record<string, unknown>)) {
+    if (FORBIDDEN_MODEL_NAMES.has(rawName.trim())) continue
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue
+    const entry = rawEntry as Record<string, unknown>
+    if (typeof entry.api_key === 'string' && entry.api_key.trim().length >= 4) {
+      rt.options.knownSecrets.add(entry.api_key.trim())
+    }
+    await collectKeyFileSecret(rt, $, cfgPath, home, entry.api_key_file, 4)
   }
+}
+
+export async function seedKnownSecrets(rt: RelayRuntime, $: EngineInterface): Promise<void> {
+  const relayKey = await readTrimmedEnv($.env.get('RELAY_API_KEY'))
+  if (relayKey) rt.options.knownSecrets.add(relayKey)
+
+  const { cfgPath, home, parsed } = await readRelayConfigObject($)
+  if (parsed) {
+    if (typeof parsed.api_key === 'string' && parsed.api_key.trim()) {
+      rt.options.knownSecrets.add(parsed.api_key.trim())
+    }
+    await collectKeyFileSecret(rt, $, cfgPath, home, parsed.api_key_file, 1)
+    await collectPerModelSecrets(rt, $, cfgPath, home, parsed.models)
+  }
+}
+
+export async function readModelsCatalog(rt: RelayRuntime, $: EngineInterface): Promise<RelayModelsCatalog> {
+  try {
+    const { cfgPath, home, parsed } = await readRelayConfigObject($)
+    if (!parsed) return emptyModelsCatalog()
+
+    const defaultModel = nonEmptySingleLine(parsed.model)
+    const entries: RelayModelProfile[] = []
+    const byName = Object.create(null) as Record<string, RelayModelProfile>
+
+    if (parsed.models && typeof parsed.models === 'object' && !Array.isArray(parsed.models)) {
+      await collectPerModelSecrets(rt, $, cfgPath, home, parsed.models)
+      for (const [rawName, rawEntry] of Object.entries(parsed.models as Record<string, unknown>)) {
+        const name = nonEmptySingleLine(rawName)
+        if (!name || FORBIDDEN_MODEL_NAMES.has(name) || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue
+        const entry = rawEntry as Record<string, unknown>
+        const description = nonEmptySingleLine(entry.description)
+        if (!description) continue
+
+        const model = nonEmptySingleLine(entry.model) || name
+        const baseUrlRes = typeof entry.base_url === 'string' ? validateBaseUrl(entry.base_url) : null
+        const baseUrl = baseUrlRes && baseUrlRes.ok && baseUrlRes.value ? baseUrlRes.value : undefined
+        const wireModeRes = parseWireMode(entry.wire_mode)
+        const wireMode = wireModeRes.ok ? wireModeRes.value : undefined
+        const hasApiKey = Boolean(
+          (typeof entry.api_key === 'string' && entry.api_key.trim()) ||
+          (typeof entry.api_key_file === 'string' && entry.api_key_file.trim()),
+        )
+
+        const profile: RelayModelProfile = {
+          name,
+          model,
+          description,
+          ...(baseUrl ? { base_url: baseUrl } : {}),
+          ...(wireMode ? { wire_mode: wireMode } : {}),
+          has_api_key: hasApiKey,
+        }
+        entries.push(profile)
+        byName[name] = profile
+      }
+    }
+
+    return { defaultModel, entries, byName }
+  } catch {
+    return emptyModelsCatalog()
+  }
+}
+
+export function buildWorkerStartDescription(
+  baseDescription: string,
+  catalog: RelayModelsCatalog,
+  effectiveDefaultModel?: string,
+): string {
+  if (catalog.entries.length === 0) return baseDescription
+  const def = (typeof effectiveDefaultModel === 'string' ? effectiveDefaultModel.trim() : '') || catalog.defaultModel
+  const lines: string[] = [
+    baseDescription,
+    '',
+    `Configured relay models (pass \`model\` as alias or raw ID; default: ${def || 'none'}):`,
+  ]
+  for (const entry of catalog.entries) {
+    const parts: string[] = [`- ${entry.name}`]
+    if (def && entry.name === def) parts.push('(default)')
+    if (entry.model && entry.model !== entry.name) parts.push(`[${entry.model}]`)
+    const hints: string[] = []
+    if (entry.wire_mode) hints.push(entry.wire_mode)
+    if (entry.base_url) hints.push('custom endpoint')
+    if (hints.length > 0) parts.push(`(${hints.join(', ')})`)
+    lines.push(`${parts.join(' ')}: ${entry.description}`)
+  }
+  return lines.join('\n')
 }
 
 export async function buildConfigFlags(
@@ -200,6 +363,7 @@ export async function buildConfigFlags(
     max_concurrent?: unknown
     wire_mode?: unknown
   } = {},
+  profile?: RelayModelProfile,
 ): Promise<{ ok: true; flags: string[] } | { ok: false; error: string }> {
   const flags: string[] = []
 
@@ -207,7 +371,7 @@ export async function buildConfigFlags(
     const v = validateBaseUrl(overrides.base_url)
     if (!v.ok) return v
     if (v.value) flags.push('--base-url', v.value)
-  } else if (state.baseUrlRaw !== undefined && state.baseUrlRaw !== '') {
+  } else if (!profile?.base_url && state.baseUrlRaw !== undefined && state.baseUrlRaw !== '') {
     const v = validateBaseUrl(state.baseUrlRaw)
     if (!v.ok) return v
     if (v.value) {
@@ -229,7 +393,7 @@ export async function buildConfigFlags(
     const v = parseWireMode(overrides.wire_mode)
     if (!v.ok) return v
     if (v.value) flags.push('--wire-mode', v.value)
-  } else if (state.wireModeRaw !== undefined && state.wireModeRaw !== '') {
+  } else if (!profile?.wire_mode && state.wireModeRaw !== undefined && state.wireModeRaw !== '') {
     const v = parseWireMode(state.wireModeRaw)
     if (!v.ok) return v
     if (v.value && (state.wireModeCustomized || v.value !== DEFAULT_WIRE_MODE)) {
