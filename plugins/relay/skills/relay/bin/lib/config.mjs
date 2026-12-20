@@ -38,6 +38,268 @@ export const SUPPORTED_CONFIG_KEYS = Object.freeze([
 ]);
 export const SUPPORTED_CONFIG_KEY_SET = new Set(SUPPORTED_CONFIG_KEYS);
 
+export const SUPPORTED_MODEL_ENTRY_KEYS = Object.freeze([
+  'model',
+  'description',
+  'base_url',
+  'api_key',
+  'api_key_file',
+  'wire_mode',
+]);
+const SUPPORTED_MODEL_ENTRY_KEY_SET = new Set(SUPPORTED_MODEL_ENTRY_KEYS);
+const RESERVED_MODEL_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainObject(val) {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Validate and normalize a model catalog alias/name.
+ */
+export function validateModelName(rawName) {
+  if (typeof rawName !== 'string') {
+    throw new Error('Invalid model name: expected a non-empty string');
+  }
+  if (hasControlNewlineOrNull(rawName)) {
+    throw new Error('Invalid model name: must not contain control characters or newlines');
+  }
+  const name = rawName.trim();
+  if (!name) {
+    throw new Error('Invalid model name: must not be empty');
+  }
+  if (name.length > 128) {
+    throw new Error(`Invalid model name "${name.slice(0, 32)}...": length must be <= 128`);
+  }
+  if (RESERVED_MODEL_NAMES.has(name)) {
+    throw new Error(`Invalid model name "${name}": reserved property name`);
+  }
+  return name;
+}
+
+/**
+ * Validate and normalize one entry in config.json `models`.
+ */
+export function validateModelEntry(name, rawEntry) {
+  const validName = validateModelName(name);
+  if (!isPlainObject(rawEntry)) {
+    throw new Error(`Invalid model entry "${validName}": expected a JSON object`);
+  }
+
+  for (const key of Object.keys(rawEntry)) {
+    if (!SUPPORTED_MODEL_ENTRY_KEY_SET.has(key)) {
+      throw new Error(
+        `Unknown key "${key}" in model "${validName}". Supported keys: ${SUPPORTED_MODEL_ENTRY_KEYS.join(', ')}`,
+      );
+    }
+  }
+
+  if (typeof rawEntry.description !== 'string' || hasControlNewlineOrNull(rawEntry.description)) {
+    throw new Error(`Invalid description for model "${validName}": expected a single-line non-empty string`);
+  }
+  const description = rawEntry.description.trim();
+  if (!description) {
+    throw new Error(`Invalid description for model "${validName}": must not be empty`);
+  }
+
+  let model = validName;
+  if (rawEntry.model !== undefined) {
+    if (typeof rawEntry.model !== 'string' || hasControlNewlineOrNull(rawEntry.model)) {
+      throw new Error(`Invalid model ID for model "${validName}": expected a single-line non-empty string`);
+    }
+    const trimmedModel = rawEntry.model.trim();
+    if (!trimmedModel) {
+      throw new Error(`Invalid model ID for model "${validName}": must not be empty`);
+    }
+    model = trimmedModel;
+  }
+
+  const entry = {
+    name: validName,
+    model,
+    description,
+  };
+
+  if (rawEntry.base_url !== undefined) {
+    if (typeof rawEntry.base_url !== 'string') {
+      throw new Error(`Invalid base_url for model "${validName}": expected an http:// or https:// URL string`);
+    }
+    entry.base_url = normalizeBaseUrl(rawEntry.base_url);
+  }
+
+  if (rawEntry.api_key !== undefined) {
+    if (typeof rawEntry.api_key !== 'string') {
+      throw new Error(`Invalid api_key for model "${validName}": expected a non-empty string`);
+    }
+    const trimmedKey = rawEntry.api_key.trim();
+    if (!trimmedKey) {
+      throw new Error(`Invalid api_key for model "${validName}": must not be empty`);
+    }
+    if (hasControlNewlineOrNull(trimmedKey)) {
+      throw new Error(`Invalid api_key for model "${validName}": must be a single-line secret`);
+    }
+    entry.api_key = trimmedKey;
+  }
+
+  if (rawEntry.api_key_file !== undefined) {
+    if (typeof rawEntry.api_key_file !== 'string' || hasControlNewlineOrNull(rawEntry.api_key_file)) {
+      throw new Error(`Invalid api_key_file for model "${validName}": expected a single-line non-empty path`);
+    }
+    const trimmedFile = rawEntry.api_key_file.trim();
+    if (!trimmedFile) {
+      throw new Error(`Invalid api_key_file for model "${validName}": must not be empty`);
+    }
+    entry.api_key_file = trimmedFile;
+  }
+
+  if (rawEntry.wire_mode !== undefined) {
+    if (typeof rawEntry.wire_mode !== 'string' || !rawEntry.wire_mode.trim()) {
+      throw new Error(`Invalid wire_mode for model "${validName}": expected "chat_bridge" or "responses"`);
+    }
+    entry.wire_mode = parseWireMode(rawEntry.wire_mode);
+  }
+
+  return entry;
+}
+
+/**
+ * Validate and normalize the optional `models` map from config.json.
+ * Fail-closed when present and not a plain object.
+ */
+export function normalizeModelsCatalog(rawModels) {
+  if (rawModels === undefined) {
+    return {};
+  }
+  if (!isPlainObject(rawModels)) {
+    throw new Error('Invalid models config: expected a JSON object mapping model names to profiles');
+  }
+  const catalog = {};
+  for (const [rawName, rawEntry] of Object.entries(rawModels)) {
+    const entry = validateModelEntry(rawName, rawEntry);
+    if (Object.prototype.hasOwnProperty.call(catalog, entry.name)) {
+      throw new Error(`Duplicate model name "${entry.name}" in models config`);
+    }
+    Object.defineProperty(catalog, entry.name, {
+      value: entry,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return catalog;
+}
+
+/**
+ * Exact-key lookup of a requested model alias in a normalized models catalog.
+ */
+export function resolveModelProfile(catalog, requestedModel) {
+  if (!catalog || typeof catalog !== 'object' || typeof requestedModel !== 'string') {
+    return null;
+  }
+  const key = requestedModel.trim();
+  if (!key) return null;
+  return Object.prototype.hasOwnProperty.call(catalog, key) ? catalog[key] : null;
+}
+
+/**
+ * Return a redacted array view of the normalized models catalog (never includes raw api_key).
+ */
+export function redactModelsCatalog(catalog, defaultModel = '') {
+  const def = typeof defaultModel === 'string' ? defaultModel.trim() : '';
+  const out = [];
+  for (const entry of Object.values(catalog || {})) {
+    if (!entry || typeof entry !== 'object') continue;
+    out.push({
+      name: entry.name,
+      model: entry.model,
+      description: entry.description,
+      is_default: Boolean(def) && entry.name === def,
+      base_url: entry.base_url || null,
+      wire_mode: entry.wire_mode || null,
+      api_key_configured: Boolean(entry.api_key || entry.api_key_file),
+      api_key_file: entry.api_key_file || null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Format the normalized models catalog into a compact, secret-free prompt block.
+ */
+export function formatModelsCatalogForPrompt(catalog, defaultModel = '') {
+  const entries = Object.values(catalog || {}).filter((e) => e && typeof e === 'object');
+  if (entries.length === 0) return '';
+  const def = typeof defaultModel === 'string' ? defaultModel.trim() : '';
+  const lines = [`Configured relay models (pass \`model\` as alias or raw ID; default: ${def || 'none'}):`];
+  for (const entry of entries) {
+    let line = `- ${entry.name}`;
+    if (def && entry.name === def) {
+      line += ' (default)';
+    }
+    if (entry.model && entry.model !== entry.name) {
+      line += ` [${entry.model}]`;
+    }
+    const hints = [];
+    if (entry.wire_mode) hints.push(entry.wire_mode);
+    if (entry.base_url) hints.push('custom endpoint');
+    if (hints.length > 0) {
+      line += ` (${hints.join(', ')})`;
+    }
+    line += `: ${entry.description}`;
+    lines.push(line);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Collect all configured secrets (top-level, resolved, env, and per-model api_key / readable api_key_file values)
+ * of length >= 4 for output/log redaction.
+ */
+export function collectConfigSecrets(cfgDetails, env = process.env) {
+  const secrets = new Set();
+  const add = (val) => {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.length >= 4) secrets.add(trimmed);
+    }
+  };
+  const configFile = cfgDetails?.config?.paths?.configFile;
+  const home = cfgDetails?.config?.paths?.home || path.resolve(firstNonEmpty(env?.HOME) || os.homedir());
+  const addKeyFile = (rawFile) => {
+    if (!configFile || typeof rawFile !== 'string' || !rawFile.trim()) return;
+    try {
+      const resolved = path.resolve(path.dirname(configFile), expandHome(rawFile.trim(), home));
+      add(fs.readFileSync(resolved, 'utf8'));
+    } catch {}
+  };
+
+  add(cfgDetails?.config?.api_key);
+  add(cfgDetails?.fileCfg?.api_key);
+  addKeyFile(cfgDetails?.fileCfg?.api_key_file);
+  add(env?.RELAY_API_KEY);
+
+  const rawModels = cfgDetails?.fileCfg?.models;
+  if (rawModels && typeof rawModels === 'object' && !Array.isArray(rawModels)) {
+    for (const entry of Object.values(rawModels)) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        add(entry.api_key);
+        addKeyFile(entry.api_key_file);
+      }
+    }
+  }
+  const catalog = cfgDetails?.modelsCatalog;
+  if (catalog && typeof catalog === 'object') {
+    for (const entry of Object.values(catalog)) {
+      if (entry && typeof entry === 'object') {
+        add(entry.api_key);
+        addKeyFile(entry.api_key_file);
+      }
+    }
+  }
+  return secrets;
+}
+
 /**
  * Expand a leading `~` or `~/` path segment relative to `home`.
  */
@@ -451,15 +713,41 @@ export function readConfigFile(configFile) {
  * When `tolerateMissingKeyFile` is true, an unreadable `api_key_file` yields `api_key_error`
  * instead of throwing so inspection commands (`config show`/`config get`) remain usable.
  */
-export function resolveConfigWithDetails(options = {}, env = process.env, { tolerateMissingKeyFile = false } = {}) {
+export function resolveConfigWithDetails(
+  options = {},
+  env = process.env,
+  { tolerateMissingKeyFile = false, resolveModelProfiles = true } = {},
+) {
   const paths = resolvePaths(options, env);
   const fileCfg = readConfigFile(paths.configFile);
   const sources = {};
+
+  let rawModel = '';
+  if (firstNonEmpty(options.model)) {
+    rawModel = firstNonEmpty(options.model);
+    sources.model = 'flag';
+  } else if (firstNonEmpty(env.RELAY_MODEL)) {
+    rawModel = firstNonEmpty(env.RELAY_MODEL);
+    sources.model = 'env:RELAY_MODEL';
+  } else if (firstNonEmpty(fileCfg.model)) {
+    rawModel = firstNonEmpty(fileCfg.model);
+    sources.model = 'config_file';
+  } else {
+    sources.model = 'unset';
+  }
+
+  const modelsCatalog = normalizeModelsCatalog(fileCfg.models);
+  const matchedProfile = resolveModelProfiles ? resolveModelProfile(modelsCatalog, rawModel) : null;
+  const model = matchedProfile ? matchedProfile.model : rawModel;
+  const model_profile = matchedProfile ? matchedProfile.name : null;
 
   let base_url = '';
   if (firstNonEmpty(options.base_url)) {
     base_url = normalizeBaseUrl(options.base_url);
     sources.base_url = 'flag';
+  } else if (matchedProfile?.base_url) {
+    base_url = matchedProfile.base_url;
+    sources.base_url = 'model_profile';
   } else if (firstNonEmpty(env.RELAY_BASE_URL)) {
     base_url = normalizeBaseUrl(env.RELAY_BASE_URL);
     sources.base_url = 'env:RELAY_BASE_URL';
@@ -476,6 +764,21 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
   if (firstNonEmpty(options.api_key)) {
     api_key = firstNonEmpty(options.api_key);
     sources.api_key = 'flag';
+  } else if (matchedProfile?.api_key) {
+    api_key = matchedProfile.api_key;
+    sources.api_key = 'model_profile';
+  } else if (matchedProfile?.api_key_file) {
+    const keyFile = path.resolve(path.dirname(paths.configFile), expandHome(matchedProfile.api_key_file, paths.home));
+    try {
+      api_key = fs.readFileSync(keyFile, 'utf8').trim();
+      sources.api_key = api_key ? 'model_profile:api_key_file' : 'none';
+    } catch (err) {
+      if (!tolerateMissingKeyFile) {
+        throw new Error(`Failed to read api_key_file ${keyFile}: ${err.message}`);
+      }
+      api_key_error = `Failed to read api_key_file ${keyFile}: ${err.message}`;
+      sources.api_key = 'model_profile:api_key_file_error';
+    }
   } else if (firstNonEmpty(env.RELAY_API_KEY)) {
     api_key = firstNonEmpty(env.RELAY_API_KEY);
     sources.api_key = 'env:RELAY_API_KEY';
@@ -498,20 +801,6 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
     sources.api_key = 'none';
   }
 
-  let model = '';
-  if (firstNonEmpty(options.model)) {
-    model = firstNonEmpty(options.model);
-    sources.model = 'flag';
-  } else if (firstNonEmpty(env.RELAY_MODEL)) {
-    model = firstNonEmpty(env.RELAY_MODEL);
-    sources.model = 'env:RELAY_MODEL';
-  } else if (firstNonEmpty(fileCfg.model)) {
-    model = firstNonEmpty(fileCfg.model);
-    sources.model = 'config_file';
-  } else {
-    sources.model = 'unset';
-  }
-
   let rawMaxConcurrent;
   if (options.max_concurrent !== undefined && options.max_concurrent !== null) {
     rawMaxConcurrent = options.max_concurrent;
@@ -532,6 +821,9 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
   if (firstNonEmpty(options.wire_mode)) {
     rawWireMode = options.wire_mode;
     sources.wire_mode = 'flag';
+  } else if (matchedProfile?.wire_mode) {
+    rawWireMode = matchedProfile.wire_mode;
+    sources.wire_mode = 'model_profile';
   } else if (firstNonEmpty(env.RELAY_WIRE_MODE)) {
     rawWireMode = env.RELAY_WIRE_MODE;
     sources.wire_mode = 'env:RELAY_WIRE_MODE';
@@ -626,11 +918,15 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
           ? 'config_file'
           : 'default';
 
+  const models = redactModelsCatalog(modelsCatalog, typeof fileCfg.model === 'string' ? fileCfg.model : '');
+
   return {
     config: {
       base_url,
       api_key,
       model,
+      model_profile,
+      models,
       max_concurrent,
       wire_mode,
       retry_max_attempts,
@@ -640,6 +936,8 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
       paths,
     },
     fileCfg,
+    modelsCatalog,
+    matchedProfile,
     sources,
     api_key_error,
   };
@@ -649,11 +947,11 @@ export function resolveConfigWithDetails(options = {}, env = process.env, { tole
  * Resolve effective relay configuration.
  *
  * Precedence:
- * - base_url: options.base_url -> RELAY_BASE_URL -> config.base_url -> "" (unset)
- * - api_key:  options.api_key (when non-empty) -> RELAY_API_KEY -> config.api_key -> config.api_key_file -> ""
- * - model:    options.model -> RELAY_MODEL -> config.model -> ""
+ * - base_url: options.base_url -> model_profile.base_url -> RELAY_BASE_URL -> config.base_url -> "" (unset)
+ * - api_key:  options.api_key (when non-empty) -> model_profile.api_key -> model_profile.api_key_file -> RELAY_API_KEY -> config.api_key -> config.api_key_file -> ""
+ * - model:    options.model -> RELAY_MODEL -> config.model -> "" (resolved via config.models alias if matched)
  * - max_concurrent: options.max_concurrent -> RELAY_MAX_CONCURRENT -> config.max_concurrent -> 8
- * - wire_mode: options.wire_mode -> RELAY_WIRE_MODE -> config.wire_mode -> "chat_bridge"
+ * - wire_mode: options.wire_mode -> model_profile.wire_mode -> RELAY_WIRE_MODE -> config.wire_mode -> "chat_bridge"
  */
 export function resolveConfig(options = {}, env = process.env) {
   return resolveConfigWithDetails(options, env).config;
@@ -667,6 +965,21 @@ export function redactFileConfig(fileCfg) {
   for (const [key, val] of Object.entries(fileCfg || {})) {
     if (key === 'api_key') {
       out[key] = typeof val === 'string' && val.trim() ? REDACTED_VALUE : null;
+    } else if (key === 'models' && val && typeof val === 'object' && !Array.isArray(val)) {
+      const redactedModels = Object.create(null);
+      for (const [modelName, entry] of Object.entries(val)) {
+        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+          const entryCopy = { ...entry };
+          if (Object.prototype.hasOwnProperty.call(entryCopy, 'api_key')) {
+            entryCopy.api_key =
+              typeof entryCopy.api_key === 'string' && entryCopy.api_key.trim() ? REDACTED_VALUE : null;
+          }
+          redactedModels[modelName] = entryCopy;
+        } else {
+          redactedModels[modelName] = entry;
+        }
+      }
+      out[key] = redactedModels;
     } else {
       out[key] = val;
     }
@@ -683,6 +996,9 @@ export function redactConfig(cfg) {
     base_url_configured: Boolean(cfg.base_url),
     api_key_configured: Boolean(cfg.api_key),
     model: cfg.model || null,
+    model_profile: cfg.model_profile || null,
+    models_count: Array.isArray(cfg.models) ? cfg.models.length : 0,
+    models: Array.isArray(cfg.models) ? cfg.models : [],
     max_concurrent: cfg.max_concurrent,
     wire_mode: cfg.wire_mode,
     retry_max_attempts: cfg.retry_max_attempts,

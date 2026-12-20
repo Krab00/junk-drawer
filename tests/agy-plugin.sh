@@ -262,6 +262,11 @@ pre_tool_out=$(printf '{"hookEventName":"PreToolUse"}\n' | "$out_dir/junkd/skill
 jq -e '.decision == "allow"' <<<"$pre_tool_out" >/dev/null || fail "orch-agy-hook pre-tool-use did not return allow JSON"
 stop_out=$(printf '{"hookEventName":"Stop"}\n' | "$out_dir/junkd/skills/junkd:orch/bin/orch-agy-hook" stop)
 jq -e 'has("decision")' <<<"$stop_out" >/dev/null || fail "orch-agy-hook stop did not return decision JSON"
+
+relay_hooks_json="$out_dir/relay/hooks.json"
+[ -f "$relay_hooks_json" ] || fail "missing $relay_hooks_json"
+jq -e '.relay.SessionStart[0].command == "./skills/relay:relay/bin/relayctl agy-hook SessionStart"' "$relay_hooks_json" >/dev/null ||
+    fail "relay hooks.json SessionStart command mismatch"
 ok
 
 # 8. Real `agy plugin validate --strict --json` on all three packages
@@ -294,7 +299,7 @@ jq -e '
     ([.findings[]? | select(.severity == "warning")] | length == 0) and
     .components.skills == 1 and
     .components.agents == 0 and
-    .components.hooks == 0
+    .components.hooks == 1
 ' <<<"$relay_val" >/dev/null || fail "unexpected relay validation report: $relay_val"
 ok
 

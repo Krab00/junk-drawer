@@ -12,7 +12,13 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { MISSING_BASE_URL_ERROR, parseMaxConcurrent, resolveConfig } from './config.mjs';
+import {
+  MISSING_BASE_URL_ERROR,
+  collectConfigSecrets,
+  parseMaxConcurrent,
+  readConfigFile,
+  resolveConfigWithDetails,
+} from './config.mjs';
 import { resolveWorkspaceContext } from './discovery.mjs';
 import { DEFAULT_MCP_IDLE_TTL_MS, McpHub, normalizeMcpInputSchema } from './mcp-hub.mjs';
 
@@ -709,7 +715,7 @@ class CodexAppServerProcess extends EventEmitter {
     });
 
     await this.request('initialize', {
-      clientInfo: { name: 'relayd', version: '0.2.1' },
+      clientInfo: { name: 'relayd', version: '0.3.0' },
       capabilities: { experimentalApi: true },
     });
     this.notify('initialized', {});
@@ -883,6 +889,12 @@ export class RelayJobManager extends EventEmitter {
         this.knownSecrets.add(candidate.trim());
       }
     }
+    try {
+      const initialFileCfg = config.paths?.configFile ? readConfigFile(config.paths.configFile) : {};
+      for (const secret of collectConfigSecrets({ config, fileCfg: initialFileCfg }, this.env)) {
+        this.knownSecrets.add(secret);
+      }
+    } catch {}
 
     this.jobs = new Map();
     this.threadToJob = new Map();
@@ -1167,14 +1179,13 @@ export class RelayJobManager extends EventEmitter {
     }
 
     const nonEmptyStr = (v) => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined);
-    const explicitApiKey = nonEmptyStr(params.api_key) ?? (nonEmptyStr(this.config.api_key) || undefined);
 
-    const jobCfg = resolveConfig(
+    const jobDetails = resolveConfigWithDetails(
       {
-        base_url: nonEmptyStr(params.base_url) ?? this.config.base_url,
-        api_key: explicitApiKey,
-        model: nonEmptyStr(params.model) ?? this.config.model,
-        wire_mode: nonEmptyStr(params.wire_mode) ?? this.config.wire_mode,
+        base_url: nonEmptyStr(params.base_url),
+        api_key: nonEmptyStr(params.api_key),
+        model: nonEmptyStr(params.model),
+        wire_mode: nonEmptyStr(params.wire_mode),
         max_concurrent: this.maxConcurrent,
         retry_max_attempts: params.retry_max_attempts ?? this.config.retry_max_attempts,
         retry_max_wait_ms: params.retry_max_wait_ms ?? this.config.retry_max_wait_ms,
@@ -1185,9 +1196,28 @@ export class RelayJobManager extends EventEmitter {
         socket_path: this.config.paths.socketPath,
       },
       this.env,
+      { tolerateMissingKeyFile: false, resolveModelProfiles: params.model_resolved !== true },
     );
+
+    const jobCfg = { ...jobDetails.config };
+    if (jobDetails.sources.base_url === 'unset' && nonEmptyStr(this.config.base_url)) {
+      jobCfg.base_url = this.config.base_url;
+    }
+    if (jobDetails.sources.model === 'unset' && nonEmptyStr(this.config.model)) {
+      jobCfg.model = this.config.model;
+    }
+    if (jobDetails.sources.api_key === 'none' && nonEmptyStr(this.config.api_key)) {
+      jobCfg.api_key = this.config.api_key;
+    }
+    if (jobDetails.sources.wire_mode === 'default' && nonEmptyStr(this.config.wire_mode)) {
+      jobCfg.wire_mode = this.config.wire_mode;
+    }
+
     if (!jobCfg.base_url) {
       throw new Error(MISSING_BASE_URL_ERROR);
+    }
+    for (const secret of collectConfigSecrets(jobDetails, this.env)) {
+      this._registerSecret(secret);
     }
     this._registerSecret(jobCfg.api_key);
 

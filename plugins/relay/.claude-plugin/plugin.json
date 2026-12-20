@@ -1,7 +1,7 @@
 {
   "name": "relay",
   "description": "Non-blocking async worker orchestration daemon (relayd/relayctl) multiplexing codex app-server threads with mid-turn turn/steer, ask_boss callbacks, and a streaming /v1/responses <-> /v1/chat/completions SSE bridge.",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "author": {
     "name": "Krab00"
   },
@@ -20,7 +20,7 @@
     "model": {
       "type": "string",
       "title": "Default model",
-      "description": "Default model ID for relay worker threads (overridable via RELAY_MODEL or --model)."
+      "description": "Default model ID or alias from the models catalog in ~/.junk-drawer/relay/config.json (manageable via `relayctl models`; overridable via RELAY_MODEL or --model)."
     },
     "max_concurrent": {
       "type": "number",

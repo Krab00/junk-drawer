@@ -19,12 +19,15 @@ import { registerPuppetHooks } from './puppet'
 import {
   applyRelayEvent,
   buildConfigFlags,
+  buildWorkerStartDescription,
   cancelTrackedJob,
   deliverWakeup,
   ensureSubscriber,
+  lookupModelProfile,
   mergeMetadataIntoJob,
   parseMaxConcurrent,
   parseWireMode,
+  readModelsCatalog,
   reconcileActiveJobs,
   reconcileSingleJob,
   resolvePath,
@@ -34,9 +37,13 @@ import {
   validateApiKey,
   validateBaseUrl,
   validateModel,
+  type RelayModelProfile,
+  type RelayModelsCatalog,
 } from './runtime'
 
 const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access'])
+const BASE_WORKER_START_DESC =
+  'Launch a non-blocking background Codex worker via relayd and return { job_id, thread_id, status } immediately. Live progress renders in /tasks and /ctasks (Ctrl+X T), and completion or ask_boss pauses wake you automatically.'
 
 const WORKER_START_SCHEMA = {
   type: 'object',
@@ -44,7 +51,7 @@ const WORKER_START_SCHEMA = {
     prompt: { type: 'string', description: 'Task prompt for the background worker.' },
     cwd: { type: 'string', description: 'Working directory for the worker (defaults to session cwd).' },
     read_only: { type: 'boolean', description: 'Run worker in read-only sandbox (safe for parallel inspection in shared cwd).' },
-    model: { type: 'string', description: 'Optional model ID override.' },
+    model: { type: 'string', description: 'Optional configured model alias from the relay models catalog or raw upstream model ID override.' },
     base_url: { type: 'string', description: 'Optional upstream API base URL override (http:// or https://).' },
     wire_mode: { type: 'string', enum: ['chat_bridge', 'responses'], description: 'Optional upstream wire protocol override.' },
     max_concurrent: { type: 'integer', minimum: 1, maximum: 64, description: 'Optional relayd FIFO concurrency cap override (1..64).' },
@@ -175,9 +182,21 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     await seedKnownSecrets(rt, $).catch(() => undefined)
+    const catalog = await readModelsCatalog(rt, $).catch((): RelayModelsCatalog => ({
+      defaultModel: '',
+      entries: [],
+      byName: Object.create(null) as Record<string, RelayModelProfile>,
+    }))
+    const optModel = typeof rt.options.modelRaw === 'string' ? rt.options.modelRaw.trim() : ''
+    const envModel = ((await $.env.get('RELAY_MODEL').catch(() => undefined)) ?? '').trim()
+    const effectiveDefault = optModel || envModel || catalog.defaultModel
+    const workerStartDescription = redact(
+      buildWorkerStartDescription(BASE_WORKER_START_DESC, catalog, effectiveDefault),
+      rt.options.knownSecrets,
+    )
     await $.tool.register({
       name: 'WorkerStart',
-      description: 'Launch a non-blocking background Codex worker via relayd and return { job_id, thread_id, status } immediately. Live progress renders in /tasks and /ctasks (Ctrl+X T), and completion or ask_boss pauses wake you automatically.',
+      description: workerStartDescription,
       isDeferred: false,
       isConcurrencySafe: true,
       isDestructive: true,
@@ -246,12 +265,28 @@ export const register: Register = (on, options) => {
     const sid = (await $.session.id().catch(() => undefined)) || 'default'
     const callerId = callerAgentId ? `cc:${sid}:${callerAgentId}` : `cc:${sid}`
 
-    const cfgFlags = await buildConfigFlags($, rt.options, {
-      base_url: ev.base_url,
-      model: ev.model,
-      wire_mode: ev.wire_mode,
-      max_concurrent: ev.max_concurrent,
-    })
+    const catalog = await readModelsCatalog(rt, $).catch((): RelayModelsCatalog => ({
+      defaultModel: '',
+      entries: [],
+      byName: Object.create(null) as Record<string, RelayModelProfile>,
+    }))
+    const evModel = typeof ev.model === 'string' ? ev.model.trim() : ''
+    const optModel = typeof rt.options.modelRaw === 'string' ? rt.options.modelRaw.trim() : ''
+    const envModel = ((await $.env.get('RELAY_MODEL').catch(() => undefined)) ?? '').trim()
+    const selectedModelKey = evModel || optModel || envModel || catalog.defaultModel
+    const matchedProfile = lookupModelProfile(catalog, selectedModelKey)
+
+    const cfgFlags = await buildConfigFlags(
+      $,
+      rt.options,
+      {
+        base_url: ev.base_url,
+        model: ev.model,
+        wire_mode: ev.wire_mode,
+        max_concurrent: ev.max_concurrent,
+      },
+      matchedProfile,
+    )
     if (!cfgFlags.ok) return { deny: `relay: ${cfgFlags.error}` }
 
     const readOnly = ev.read_only === true
@@ -293,9 +328,11 @@ export const register: Register = (on, options) => {
       if (!jobId) return { deny: 'relay: start returned no job_id' }
 
       const initialModel =
-        (typeof ev.model === 'string' && ev.model.trim()) ||
         (typeof res.data.model === 'string' && res.data.model.trim()) ||
-        (typeof rt.options.modelRaw === 'string' && rt.options.modelRaw.trim()) ||
+        matchedProfile?.model ||
+        evModel ||
+        optModel ||
+        envModel ||
         null
       const initialLabel =
         (typeof res.data.label === 'string' && res.data.label.trim()) ||
@@ -543,7 +580,16 @@ export const register: Register = (on, options) => {
 
   on('tool.run', { tool: 'mcp__relay__WorkerDoctor' }, async ($, e) => {
     const ev = e as unknown as { probe?: unknown; no_spawn?: unknown }
-    const cfgFlags = await buildConfigFlags($, rt.options)
+    const catalog = await readModelsCatalog(rt, $).catch((): RelayModelsCatalog => ({
+      defaultModel: '',
+      entries: [],
+      byName: Object.create(null) as Record<string, RelayModelProfile>,
+    }))
+    const optModel = typeof rt.options.modelRaw === 'string' ? rt.options.modelRaw.trim() : ''
+    const envModel = ((await $.env.get('RELAY_MODEL').catch(() => undefined)) ?? '').trim()
+    const selectedModelKey = optModel || envModel || catalog.defaultModel
+    const matchedProfile = lookupModelProfile(catalog, selectedModelKey)
+    const cfgFlags = await buildConfigFlags($, rt.options, {}, matchedProfile)
     if (!cfgFlags.ok) return { deny: `relay: ${cfgFlags.error}` }
 
     const args = ['doctor', ...cfgFlags.flags]

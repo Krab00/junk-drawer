@@ -28,9 +28,9 @@ function makeTmpDir(prefix = 'relay-cli-harden-') {
   return dir;
 }
 
-function runRelayctl(args, env = {}) {
+function runRelayctl(args, env = {}, { stdin = undefined } = {}) {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       process.execPath,
       [RELAYCTL_BIN, ...args],
       {
@@ -48,6 +48,11 @@ function runRelayctl(args, env = {}) {
         });
       },
     );
+    if (stdin !== undefined) {
+      child.stdin.end(stdin);
+    } else {
+      child.stdin.end();
+    }
   });
 }
 
@@ -542,5 +547,315 @@ describe('fail-closed unconfigured base_url behavior', () => {
     const initEnvJson = JSON.parse(initEnv.stdout);
     assert.equal(initEnvJson.config.base_url, 'http://127.0.0.1:4000/v1');
     assert.equal(initEnvJson.effective.base_url_configured, true);
+  });
+});
+
+describe('relayctl models and agy-hook', () => {
+  it('supports models list, add (--api-key-stdin, --api-key-file, --default), default, rm, and redacts secrets everywhere', async () => {
+    const tmp = makeTmpDir('relay-models-cli-');
+    const env = { HOME: tmp, RELAY_CODEX_BIN: '/nonexistent-relay-codex-bin' };
+    const stateDir = path.join(tmp, '.junk-drawer', 'relay', 'state');
+    const configFile = path.join(tmp, '.junk-drawer', 'relay', 'config.json');
+
+    // Empty list never spawns daemon.
+    const emptyList = await runRelayctl(['models', 'list', '--json'], env);
+    assert.equal(emptyList.code, 0, emptyList.stderr);
+    assert.deepEqual(JSON.parse(emptyList.stdout), {
+      ok: true,
+      config_file: configFile,
+      default_model: null,
+      models: [],
+    });
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.sock')), false);
+
+    // Preserve pre-existing config keys when adding models.
+    assert.equal((await runRelayctl(['config', 'set', 'base_url', 'https://api.example.com/v1'], env)).code, 0);
+
+    // Add fast model with --api-key-stdin and --default.
+    const addFast = await runRelayctl(
+      [
+        'models',
+        'add',
+        'fast',
+        '--model',
+        'gpt-5.4-mini',
+        '--description',
+        'Fast and cheap for search and tests',
+        '--api-key-stdin',
+        '--default',
+        '--json',
+      ],
+      env,
+      { stdin: 'fast-stdin-secret-1234\n' },
+    );
+    assert.equal(addFast.code, 0, addFast.stderr);
+    assert.equal(addFast.stdout.includes('fast-stdin-secret-1234'), false, 'models add must not leak api_key');
+    const addFastJson = JSON.parse(addFast.stdout);
+    assert.equal(addFastJson.ok, true);
+    assert.equal(addFastJson.action, 'added');
+    assert.equal(addFastJson.is_default, true);
+    assert.equal(addFastJson.model.model, 'gpt-5.4-mini');
+    assert.equal(addFastJson.model.api_key_configured, true);
+    assert.equal('api_key' in addFastJson.model, false);
+
+    // Add local model with --api-key-file, --base-url, --wire-mode.
+    const keyFilePath = path.join(tmp, 'local.key');
+    fs.writeFileSync(keyFilePath, 'local-file-secret-5678\n', { mode: 0o600 });
+    const addLocal = await runRelayctl(
+      [
+        'models',
+        'add',
+        'local',
+        '--model',
+        'qwen3-coder',
+        '--description',
+        'Local model for refactoring',
+        '--base-url',
+        'http://127.0.0.1:8000/v1/',
+        '--api-key-file',
+        keyFilePath,
+        '--wire-mode',
+        'responses',
+        '--json',
+      ],
+      env,
+    );
+    assert.equal(addLocal.code, 0, addLocal.stderr);
+    assert.equal(addLocal.stdout.includes('local-file-secret-5678'), false);
+    const addLocalJson = JSON.parse(addLocal.stdout);
+    assert.equal(addLocalJson.model.base_url, 'http://127.0.0.1:8000/v1');
+    assert.equal(addLocalJson.model.wire_mode, 'responses');
+    assert.equal(addLocalJson.model.api_key_file, keyFilePath);
+    assert.equal(addLocalJson.model.api_key_configured, true);
+
+    // Mutual exclusion on key flags.
+    const badKeyCombo = await runRelayctl(
+      ['models', 'add', 'bad', '--description', 'Bad', '--api-key', 'tok-1', '--api-key-file', keyFilePath],
+      env,
+    );
+    assert.notEqual(badKeyCombo.code, 0);
+    assert.match(badKeyCombo.stderr, /mutually exclusive/);
+
+    // Verify `relayctl models` (bare) and `relayctl models list --json` and `config show --json` redact nested api_key.
+    const humanList = await runRelayctl(['models'], env);
+    assert.equal(humanList.code, 0, humanList.stderr);
+    assert.match(humanList.stdout, /fast \(default\)/);
+    assert.match(humanList.stdout, /local/);
+    assert.equal(humanList.stdout.includes('fast-stdin-secret-1234'), false);
+    assert.equal(humanList.stdout.includes('local-file-secret-5678'), false);
+
+    const cfgShow = await runRelayctl(['config', 'show', '--json'], env);
+    assert.equal(cfgShow.code, 0, cfgShow.stderr);
+    assert.equal(cfgShow.stdout.includes('fast-stdin-secret-1234'), false);
+    const cfgShowJson = JSON.parse(cfgShow.stdout);
+    assert.equal(cfgShowJson.file.base_url, 'https://api.example.com/v1');
+    assert.equal(cfgShowJson.file.models.fast.api_key, '<redacted>');
+    assert.equal(cfgShowJson.effective.model, 'gpt-5.4-mini');
+    assert.equal(cfgShowJson.effective.model_profile, 'fast');
+    assert.equal(cfgShowJson.effective.models_count, 2);
+
+    // `models default` switches default and rejects unknown model names.
+    const badDefault = await runRelayctl(['models', 'default', 'nope'], env);
+    assert.notEqual(badDefault.code, 0);
+    assert.match(badDefault.stderr, /not configured/);
+
+    const setDefault = await runRelayctl(['models', 'default', 'local', '--json'], env);
+    assert.equal(setDefault.code, 0, setDefault.stderr);
+    assert.equal(JSON.parse(setDefault.stdout).default_model, 'local');
+
+    // `relayctl start` resolves profile alias and forwards resolved base_url/api_key/model/wire_mode to mock daemon.
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const sock = path.join(stateDir, 'relayd.sock');
+    const { calls } = await startMockDaemon(sock, {
+      start: () => ({ job_id: 'job_m1', thread_id: 'thr_m1', status: 'running' }),
+    });
+    const startRes = await runRelayctl(['start', '--prompt', 'Use local default'], env);
+    assert.equal(startRes.code, 0, startRes.stderr);
+    const startCall = calls.find((c) => c.method === 'start');
+    assert.equal(startCall.params.model, 'qwen3-coder');
+    assert.equal(startCall.params.model_resolved, true);
+    assert.equal(startCall.params.base_url, 'http://127.0.0.1:8000/v1');
+    assert.equal(startCall.params.api_key, 'local-file-secret-5678');
+    assert.equal(startCall.params.wire_mode, 'responses');
+
+    // `models rm` clears default when removing default model, and deletes `models` key when last entry removed.
+    const rmLocal = await runRelayctl(['models', 'rm', 'local', '--json'], env);
+    assert.equal(rmLocal.code, 0, rmLocal.stderr);
+    const rmLocalJson = JSON.parse(rmLocal.stdout);
+    assert.equal(rmLocalJson.removed, 'local');
+    assert.equal(rmLocalJson.default_cleared, true);
+
+    const rmFast = await runRelayctl(['models', 'remove', 'fast', '--json'], env);
+    assert.equal(rmFast.code, 0, rmFast.stderr);
+    assert.equal(JSON.parse(rmFast.stdout).default_cleared, false);
+
+    const finalStored = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    assert.equal(finalStored.models, undefined);
+    assert.equal(finalStored.model, undefined);
+    assert.equal(finalStored.base_url, 'https://api.example.com/v1');
+
+    // Removing unknown model fails cleanly.
+    const rmMissing = await runRelayctl(['models', 'rm', 'fast'], env);
+    assert.notEqual(rmMissing.code, 0);
+    assert.match(rmMissing.stderr, /not configured/);
+
+    // --help documents models subcommands.
+    const helpRes = await runRelayctl(['--help'], env);
+    assert.equal(helpRes.code, 0);
+    assert.match(helpRes.stdout, /relayctl models \[list\] \[--json\]/);
+    assert.match(helpRes.stdout, /relayctl models add <name>/);
+    assert.match(helpRes.stdout, /relayctl models rm <name>/);
+    assert.match(helpRes.stdout, /relayctl models default <name>/);
+  });
+
+  it('agy-hook SessionStart emits {} when empty/subagent/malformed and valid injectSteps JSON when populated without leaking secrets or spawning daemon', async () => {
+    const tmp = makeTmpDir('relay-agy-hook-');
+    const env = { HOME: tmp, RELAY_CODEX_BIN: '/nonexistent-relay-codex-bin' };
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    const stateDir = path.join(relayHome, 'state');
+
+    // 1. Empty config -> {}
+    const resEmpty = await runRelayctl(['agy-hook', 'SessionStart'], env, { stdin: '{}' });
+    assert.equal(resEmpty.code, 0, resEmpty.stderr);
+    assert.equal(resEmpty.stdout, '{}\n');
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.sock')), false);
+
+    // 2. Populated catalog -> valid injectSteps protojson without secrets, raw base_url, api_key_file, or uppercase KEY
+    fs.mkdirSync(relayHome, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(relayHome, 'config.json'),
+      JSON.stringify({
+        base_url: 'https://api.example.com/v1',
+        model: 'fast',
+        models: {
+          fast: {
+            model: 'gpt-5.4-mini',
+            description: 'Fast and cheap for search and tests',
+            api_key: 'hook-secret-should-not-leak',
+          },
+          local: {
+            model: 'qwen3-coder',
+            description: 'Local model for refactoring',
+            base_url: 'http://127.0.0.1:8000/v1',
+            api_key_file: '/tmp/missing-local.key',
+            wire_mode: 'responses',
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const resPop = await runRelayctl(['agy-hook', 'SessionStart'], env, { stdin: '{}' });
+    assert.equal(resPop.code, 0, resPop.stderr);
+    assert.equal(resPop.stdout.trim().split('\n').length, 1, 'must emit single-line JSON');
+    const parsed = JSON.parse(resPop.stdout);
+    assert.ok(Array.isArray(parsed.injectSteps) && parsed.injectSteps.length === 1);
+    const msg = parsed.injectSteps[0]?.systemMessage?.systemMessage;
+    assert.equal(typeof msg, 'string');
+    assert.match(msg, /^\[relay\]\nConfigured relay models/);
+    assert.match(msg, /- fast \(default\) \[gpt-5\.4-mini\]: Fast and cheap for search and tests/);
+    assert.match(msg, /- local \[qwen3-coder\] \(responses, custom endpoint\): Local model for refactoring/);
+    assert.match(msg, /--model <name>/);
+    assert.equal(msg.includes('hook-secret-should-not-leak'), false);
+    assert.equal(msg.includes('/tmp/missing-local.key'), false);
+    assert.equal(msg.includes('127.0.0.1:8000'), false);
+    assert.equal(msg.includes('KEY'), false);
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.sock')), false);
+
+    // 3. Subagent signals -> {}
+    const resSub1 = await runRelayctl(['agy-hook', 'SessionStart'], env, {
+      stdin: JSON.stringify({ isSubagent: true }),
+    });
+    assert.equal(resSub1.code, 0);
+    assert.equal(resSub1.stdout, '{}\n');
+
+    const resSub2 = await runRelayctl(['agy-hook', 'SessionStart'], env, {
+      stdin: JSON.stringify({ parentConversationId: 'conv-parent-1' }),
+    });
+    assert.equal(resSub2.code, 0);
+    assert.equal(resSub2.stdout, '{}\n');
+
+    const resSub3 = await runRelayctl(['agy-hook', 'SessionStart'], { ...env, AGY_SUBAGENT: '1' }, { stdin: '{}' });
+    assert.equal(resSub3.code, 0);
+    assert.equal(resSub3.stdout, '{}\n');
+
+    // 4. Malformed config.json -> fail-open {}, exit 0
+    fs.writeFileSync(path.join(relayHome, 'config.json'), '{not valid json', { mode: 0o600 });
+    const resMalformed = await runRelayctl(['agy-hook', 'SessionStart'], env, { stdin: '{}' });
+    assert.equal(resMalformed.code, 0);
+    assert.equal(resMalformed.stdout, '{}\n');
+
+    // 5. Invalid models schema (non-object) -> fail-open {}, exit 0
+    fs.writeFileSync(path.join(relayHome, 'config.json'), JSON.stringify({ models: ['bad'] }), { mode: 0o600 });
+    const resBadModels = await runRelayctl(['agy-hook', 'SessionStart'], env, { stdin: '{}' });
+    assert.equal(resBadModels.code, 0);
+    assert.equal(resBadModels.stdout, '{}\n');
+
+    // 6. Defense-in-depth: secret accidentally placed in description (including from api_key_file) is redacted
+    const keyFile = path.join(relayHome, 'extra.key');
+    fs.writeFileSync(keyFile, 'file-secret-in-desc-888\n', { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(relayHome, 'config.json'),
+      JSON.stringify({
+        base_url: 'https://api.example.com/v1',
+        models: {
+          fast: {
+            description: 'Uses inline-secret-in-desc-777 and file-secret-in-desc-888',
+            api_key: 'inline-secret-in-desc-777',
+          },
+          extra: {
+            description: 'Extra profile',
+            api_key_file: './extra.key',
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const resRedactedHook = await runRelayctl(['agy-hook', 'SessionStart'], env, { stdin: '{}' });
+    assert.equal(resRedactedHook.code, 0);
+    assert.equal(resRedactedHook.stdout.includes('inline-secret-in-desc-777'), false);
+    assert.equal(resRedactedHook.stdout.includes('file-secret-in-desc-888'), false);
+    const redactedMsg = JSON.parse(resRedactedHook.stdout).injectSteps[0].systemMessage.systemMessage;
+    assert.match(redactedMsg, /Uses <redacted> and <redacted>/);
+
+    // 7. Reject prototype-property keys and normalize hand-edited whitespace keys in models add / rm
+    const protoAdd = await runRelayctl(['models', 'add', '__proto__', '--description', 'Bad proto'], env);
+    assert.notEqual(protoAdd.code, 0);
+    assert.match(protoAdd.stderr, /reserved property name/);
+
+    const ctorAdd = await runRelayctl(['models', 'add', 'constructor', '--description', 'Bad ctor'], env);
+    assert.notEqual(ctorAdd.code, 0);
+    assert.match(ctorAdd.stderr, /reserved property name/);
+
+    fs.writeFileSync(
+      path.join(relayHome, 'config.json'),
+      JSON.stringify({
+        base_url: 'https://api.example.com/v1',
+        models: {
+          ' fast ': { description: 'Hand-edited padded key' },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const addClean = await runRelayctl(['models', 'add', 'fast', '--description', 'Normalized fast', '--json'], env);
+    assert.equal(addClean.code, 0, addClean.stderr);
+    const storedAfterAdd = JSON.parse(fs.readFileSync(path.join(relayHome, 'config.json'), 'utf8'));
+    assert.deepEqual(Object.keys(storedAfterAdd.models), ['fast']);
+    assert.equal(storedAfterAdd.models.fast.description, 'Normalized fast');
+
+    fs.writeFileSync(
+      path.join(relayHome, 'config.json'),
+      JSON.stringify({
+        base_url: 'https://api.example.com/v1',
+        models: {
+          ' fast ': { description: 'Hand-edited padded key' },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const rmPadded = await runRelayctl(['models', 'rm', 'fast', '--json'], env);
+    assert.equal(rmPadded.code, 0, rmPadded.stderr);
+    const storedAfterRm = JSON.parse(fs.readFileSync(path.join(relayHome, 'config.json'), 'utf8'));
+    assert.equal(storedAfterRm.models, undefined);
   });
 });
