@@ -16,7 +16,9 @@ import {
   type RelayOptionsState,
   type RelayRuntime,
   type SubscriberHandle,
+  type TerminalWakeEventType,
   type TrackedJob,
+  type WakePath,
   type WireMode,
 } from './types'
 import { abortPuppetForJob, hasActivePuppet, notifyPuppetJobUpdate } from './puppet-ops'
@@ -28,6 +30,25 @@ const MAX_MODEL_DESCRIPTION_CHARS = 512
 const MAX_RECONNECT_ATTEMPTS = 3
 const MAX_BUFFERED_EVENTS_PER_JOB = 64
 const MAX_BUFFERED_JOBS = 32
+const MAX_LOG_ERROR_CHARS = 240
+
+export function terminalEventTypeForStatus(status: string): TerminalWakeEventType | null {
+  if (status === 'done') return 'job.done'
+  if (status === 'failed') return 'job.failed'
+  if (status === 'cancelled') return 'job.cancelled'
+  return null
+}
+
+export function statusForWakeEvent(
+  evType: 'job.ask_boss' | TerminalWakeEventType | null,
+  fallback = 'done',
+): string {
+  if (evType === 'job.ask_boss') return 'waiting_for_boss'
+  if (evType === 'job.done') return 'done'
+  if (evType === 'job.failed') return 'failed'
+  if (evType === 'job.cancelled') return 'cancelled'
+  return fallback
+}
 
 export function validateBaseUrl(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
   if (typeof raw !== 'string') return { ok: false, error: 'base_url must be a string' }
@@ -561,30 +582,68 @@ export async function runRelayctl(
   }
 }
 
+export async function logWakeToRelayd(
+  rt: RelayRuntime,
+  $: EngineInterface,
+  entry: {
+    jobId: string
+    status: string
+    path: WakePath
+    outcome: 'ok' | 'dropped' | 'failed' | 'error'
+    error?: string
+  },
+): Promise<void> {
+  const cleanError = entry.error
+    ? truncateText(redact(entry.error, rt.options.knownSecrets), MAX_LOG_ERROR_CHARS)
+    : ''
+  safeUiLog(
+    $,
+    `relay wake: job=${entry.jobId} status=${entry.status} path=${entry.path} outcome=${entry.outcome}${cleanError ? ` error=${cleanError}` : ''}`,
+  )
+  try {
+    const relayctl = await resolveRelayctl($)
+    await $.process.run(
+      [
+        relayctl,
+        'log',
+        '--job', entry.jobId,
+        '--status', entry.status,
+        '--path', entry.path,
+        '--outcome', entry.outcome,
+        ...(cleanError ? ['--error', cleanError] : []),
+      ],
+      { timeoutMs: 2000 },
+    )
+  } catch { /* logging failures must never break wake delivery or tests */ }
+}
+
 async function submitPromptWakeup(
   rt: RelayRuntime,
   $: EngineInterface,
   text: string,
-): Promise<boolean> {
+): Promise<{ delivered: boolean; outcome: 'ok' | 'dropped' | 'error'; error?: string }> {
   try {
     const r = await $.prompt.submit({ text, wait: false })
     if (r && 'drop' in r && r.drop) {
-      safeUiLog($, `relay wakeup dropped: ${r.drop}`)
-      return false
+      const dropReason = String(r.drop)
+      safeUiLog($, `relay wakeup dropped: ${dropReason}`)
+      return { delivered: false, outcome: 'dropped', error: dropReason }
     }
-    return true
+    return { delivered: true, outcome: 'ok' }
   } catch (err) {
-    safeUiLog($, `relay wakeup failed: ${redact(errorMessage(err), rt.options.knownSecrets)}`)
-    return false
+    const errText = redact(errorMessage(err), rt.options.knownSecrets)
+    safeUiLog($, `relay wakeup failed: ${errText}`)
+    return { delivered: false, outcome: 'error', error: errText }
   }
 }
 
 export async function deliverWakeup(
   rt: RelayRuntime,
   $: EngineInterface,
-  evType: 'job.ask_boss' | 'job.done' | 'job.failed' | 'job.cancelled',
+  evType: 'job.ask_boss' | TerminalWakeEventType,
   ev: Record<string, unknown>,
   job: TrackedJob,
+  opts?: { wakePath?: WakePath },
 ): Promise<void> {
   // Zero duplicate delivery: when an active puppet owns terminal completion, SubagentHandback delivers the report.
   // Mid-turn ask_boss questions STILL wake the main loop immediately via $.prompt.submit({ wait: false }).
@@ -605,6 +664,7 @@ export async function deliverWakeup(
     : `${evType}:${job.turnCount}`
   if (job.lastWakeKey === wakeKey || job.inFlightWakeKey === wakeKey) return
 
+  const wakeStatus = statusForWakeEvent(evType, job.status)
   job.inFlightWakeKey = wakeKey
   let delivered = false
   try {
@@ -615,18 +675,64 @@ export async function deliverWakeup(
         const res = await $.session.send({ to: { agentId: targetAgentId }, text: msg })
         if (res?.isDelivered) {
           delivered = true
+          await logWakeToRelayd(rt, $, {
+            jobId: job.jobId,
+            status: wakeStatus,
+            path: 'session_send',
+            outcome: 'ok',
+          })
         } else {
+          const reason = res?.reason ? String(res.reason) : 'unreachable'
+          await logWakeToRelayd(rt, $, {
+            jobId: job.jobId,
+            status: wakeStatus,
+            path: 'session_send',
+            outcome: 'failed',
+            error: reason,
+          })
           job.callerAgentId = undefined
           const fallback = `[relay] (subagent ${targetAgentId} unreachable${res?.reason ? `: ${res.reason}` : ''}) ${msg}`
-          delivered = await submitPromptWakeup(rt, $, fallback)
+          const fbRes = await submitPromptWakeup(rt, $, fallback)
+          delivered = fbRes.delivered
+          await logWakeToRelayd(rt, $, {
+            jobId: job.jobId,
+            status: wakeStatus,
+            path: 'session_send_fallback',
+            outcome: fbRes.outcome,
+            error: fbRes.error,
+          })
         }
       } catch (err) {
+        const errText = redact(errorMessage(err), rt.options.knownSecrets)
+        await logWakeToRelayd(rt, $, {
+          jobId: job.jobId,
+          status: wakeStatus,
+          path: 'session_send',
+          outcome: 'error',
+          error: errText,
+        })
         job.callerAgentId = undefined
-        const fallback = `[relay] (subagent ${targetAgentId} delivery error: ${redact(errorMessage(err), rt.options.knownSecrets)}) ${msg}`
-        delivered = await submitPromptWakeup(rt, $, fallback)
+        const fallback = `[relay] (subagent ${targetAgentId} delivery error: ${errText}) ${msg}`
+        const fbRes = await submitPromptWakeup(rt, $, fallback)
+        delivered = fbRes.delivered
+        await logWakeToRelayd(rt, $, {
+          jobId: job.jobId,
+          status: wakeStatus,
+          path: 'session_send_fallback',
+          outcome: fbRes.outcome,
+          error: fbRes.error,
+        })
       }
     } else {
-      delivered = await submitPromptWakeup(rt, $, msg)
+      const res = await submitPromptWakeup(rt, $, msg)
+      delivered = res.delivered
+      await logWakeToRelayd(rt, $, {
+        jobId: job.jobId,
+        status: wakeStatus,
+        path: opts?.wakePath ?? 'prompt_submit',
+        outcome: res.outcome,
+        error: res.error,
+      })
     }
     if (delivered) {
       job.lastWakeKey = wakeKey
@@ -636,6 +742,19 @@ export async function deliverWakeup(
       job.inFlightWakeKey = null
     }
   }
+}
+
+export async function deliverTerminalFallback(
+  rt: RelayRuntime,
+  $: EngineInterface,
+  job: TrackedJob,
+  evType: TerminalWakeEventType,
+): Promise<void> {
+  const ev: Record<string, unknown> = {
+    output_text: job.outputText,
+    error: job.error,
+  }
+  await deliverWakeup(rt, $, evType, ev, job, { wakePath: 'prompt_submit_fallback' })
 }
 
 function bufferEarlyEvent(rt: RelayRuntime, jobId: string, ev: Record<string, unknown>): void {

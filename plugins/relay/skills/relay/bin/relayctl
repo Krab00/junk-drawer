@@ -1637,6 +1637,68 @@ async function handlePs(flags, positionals, cfgDetails, env = process.env) {
   process.stdout.write(`${formatPsTable(shown, { secrets, now: Date.now() })}\n`);
 }
 
+const LOG_ALLOWED_FLAGS = new Set([
+  'job',
+  'status',
+  'path',
+  'outcome',
+  'error',
+  'relay-home',
+  'junk-drawer-home',
+  'socket',
+  'state-dir',
+  'config',
+  'help',
+]);
+
+function sanitizeLogField(value, secrets, maxLen) {
+  const redacted = redactSecrets(String(value ?? ''), secrets);
+  const flattened = stripAnsiAndControl(redacted)
+    .replace(/[\r\n\t\x00-\x1f\x7f\u2028\u2029]+/g, ' ')
+    .trim();
+  return flattened.length > maxLen ? flattened.slice(0, maxLen).trimEnd() : flattened;
+}
+
+function handleLog(flags, positionals, cfgDetails, env = process.env) {
+  if (positionals.length > 0) {
+    throw new Error(`Unexpected positional arguments for log: ${positionals.join(' ')}`);
+  }
+  for (const key of Object.keys(flags)) {
+    if (!LOG_ALLOWED_FLAGS.has(key)) {
+      throw new Error(`Unsupported flag for log: --${key}`);
+    }
+  }
+
+  const secrets = collectKnownSecrets(cfgDetails, env);
+  const requireField = (name) => {
+    const raw = flags[name];
+    if (typeof raw !== 'string') {
+      throw new Error(`log requires --${name} <value>`);
+    }
+    const clean = sanitizeLogField(raw, secrets, 80);
+    if (!clean) {
+      throw new Error(`log requires a non-empty --${name} value`);
+    }
+    return clean;
+  };
+
+  const job = requireField('job');
+  const status = requireField('status');
+  const wakePath = requireField('path');
+  const outcome = requireField('outcome');
+  const errorText = flags.error !== undefined ? sanitizeLogField(flags.error, secrets, 240) : '';
+
+  let line = `[relayd] ${new Date().toISOString()} wake job=${job} status=${status} path=${wakePath} outcome=${outcome}`;
+  if (errorText) {
+    line += ` error=${errorText}`;
+  }
+
+  const { logPath } = cfgDetails.config.paths;
+  ensureRelayDirs(cfgDetails.config.paths, { includeState: true });
+  fs.appendFileSync(logPath, `${line}\n`, { mode: 0o600 });
+  process.stdout.write(`${JSON.stringify({ ok: true })}\n`);
+}
+
 function readStartTextFile(rawPath, flagName, home) {
   const trimmed = String(rawPath ?? '').trim();
   if (!trimmed) {
@@ -1697,6 +1759,7 @@ Usage:
   relayctl subscribe [job_id] [--until-terminal]
   relayctl context [--cwd <dir>] [--caller-host <auto|claude|codex|agy>]
   relayctl mcp
+  relayctl log --job <job_id> --status <status> --path <path> --outcome <outcome> [--error <error>]
   relayctl doctor [--probe] [--no-spawn] [--json]
   relayctl shutdown
 `);
@@ -1755,6 +1818,12 @@ async function main() {
   if (command === 'ps') {
     const psCfgDetails = resolveConfigWithDetails(cfgOptions, process.env, { tolerateMissingKeyFile: true });
     await handlePs(flags, positionals, psCfgDetails, process.env);
+    return;
+  }
+
+  if (command === 'log') {
+    const logCfgDetails = resolveConfigWithDetails(pathOptions, process.env, { tolerateMissingKeyFile: true });
+    handleLog(flags, positionals, logCfgDetails, process.env);
     return;
   }
 

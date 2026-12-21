@@ -1144,3 +1144,122 @@ describe('relayctl start file flags (--prompt-file and --instructions-file)', ()
     assert.match(emptyPathRes.stderr, /Flag --prompt-file requires a non-empty file path/);
   });
 });
+
+describe('relayctl log', () => {
+  it('appends wake log line to RELAY_STATE_DIR/relayd.log without spawning relayd and outputs {"ok":true}', async () => {
+    const tmp = makeTmpDir('relay-log-basic-');
+    const stateDir = path.join(tmp, 'custom-state');
+    const env = {
+      HOME: tmp,
+      RELAY_STATE_DIR: stateDir,
+      RELAY_CODEX_BIN: '/nonexistent-relay-codex-bin',
+    };
+
+    const res = await runRelayctl(
+      ['log', '--job', 'job_1', '--status', 'done', '--path', 'prompt_submit_fallback', '--outcome', 'ok'],
+      env,
+    );
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.stdout, '{"ok":true}\n');
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.pid')), false);
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.sock')), false);
+
+    const logPath = path.join(stateDir, 'relayd.log');
+    assert.equal(fs.existsSync(logPath), true);
+    const lines = fs.readFileSync(logPath, 'utf8').trimEnd().split('\n');
+    assert.equal(lines.length, 1);
+    assert.match(
+      lines[0],
+      /^\[relayd\] \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z wake job=job_1 status=done path=prompt_submit_fallback outcome=ok$/,
+    );
+
+    const helpRes = await runRelayctl(['--help'], env);
+    assert.equal(helpRes.code, 0);
+    assert.match(helpRes.stdout, /relayctl log --job <job_id> --status <status> --path <path> --outcome <outcome> \[--error <error>\]/);
+  });
+
+  it('flattens, redacts, and truncates fields/errors and rejects missing or disallowed flags', async () => {
+    const tmp = makeTmpDir('relay-log-sanitize-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    const stateDir = path.join(tmp, 'state-dir');
+    const envSecret = 'relay-log-env-secret-1234';
+    const profileSecret = 'relay-log-prof-secret-5678';
+    fs.mkdirSync(relayHome, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(relayHome, 'config.json'),
+      JSON.stringify({
+        base_url: 'https://api.example.com/v1',
+        models: {
+          fast: {
+            description: 'Fast model',
+            api_key: profileSecret,
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const env = {
+      HOME: tmp,
+      RELAY_STATE_DIR: stateDir,
+      RELAY_API_KEY: envSecret,
+      RELAY_CODEX_BIN: '/nonexistent-relay-codex-bin',
+    };
+
+    const longError = `line1\nline2\r\t\x01\x07\x7f\x1b[31mbad\x1b[0m ${envSecret} ${profileSecret} ${'x'.repeat(300)}`;
+    const longJob = `job_${'a'.repeat(100)}`;
+    const res = await runRelayctl(
+      [
+        'log',
+        '--job',
+        longJob,
+        '--status',
+        'failed\nignored',
+        '--path',
+        'hook\tfallback',
+        '--outcome',
+        'error',
+        '--error',
+        longError,
+      ],
+      env,
+    );
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.stdout, '{"ok":true}\n');
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.pid')), false);
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.sock')), false);
+
+    const content = fs.readFileSync(path.join(stateDir, 'relayd.log'), 'utf8');
+    const lines = content.trimEnd().split('\n');
+    assert.equal(lines.length, 1, 'log entry must be flattened to a single line');
+    const line = lines[0];
+    assert.equal(line.includes(envSecret), false, 'must redact RELAY_API_KEY');
+    assert.equal(line.includes(profileSecret), false, 'must redact model profile api_key');
+    assert.equal(/[\r\t\x00-\x1f\x7f]/.test(line), false, 'must strip control chars');
+
+    const m = /^\[relayd\] \S+ wake job=(\S+) status=(.+?) path=(.+?) outcome=(.+?) error=(.+)$/.exec(line);
+    assert.ok(m, `unexpected log line format: ${line}`);
+    assert.equal(m[1].length, 80);
+    assert.equal(m[2], 'failed ignored');
+    assert.equal(m[3], 'hook fallback');
+    assert.equal(m[4], 'error');
+    assert.ok(m[5].length <= 240, `error field should be capped at 240 chars, got ${m[5].length}`);
+    assert.match(m[5], /^line1 line2 bad <redacted> <redacted> x+$/);
+
+    // Missing required flags exit non-zero.
+    for (const args of [
+      ['log', '--status', 'done', '--path', 'p', '--outcome', 'ok'],
+      ['log', '--job', 'j1', '--path', 'p', '--outcome', 'ok'],
+      ['log', '--job', 'j1', '--status', 'done', '--outcome', 'ok'],
+      ['log', '--job', 'j1', '--status', 'done', '--path', 'p'],
+      ['log', '--job', '   \n\t ', '--status', 'done', '--path', 'p', '--outcome', 'ok'],
+      ['log', '--job', 'j1', '--status', 'done', '--path', 'p', '--outcome', 'ok', '--prompt', 'nope'],
+      ['log', '--job', 'j1', '--status', 'done', '--path', 'p', '--outcome', 'ok', '--output', 'nope'],
+    ]) {
+      const bad = await runRelayctl(args, env);
+      assert.notEqual(bad.code, 0, `expected failure for ${JSON.stringify(args)}`);
+    }
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.pid')), false);
+    assert.equal(fs.existsSync(path.join(stateDir, 'relayd.sock')), false);
+  });
+});
