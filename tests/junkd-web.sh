@@ -115,6 +115,17 @@ printf '2026-11-28T03:00:00Z phase=RUNNING used=120000\n2026-11-28T03:01:00Z pha
 mkdir -p "$data_dir/handoffs"
 printf '# Widget Handoff Notes\n\nContext snapshot.\n' > "$data_dir/handoffs/2026-11-28_deadbeef.md"
 
+mkdir -p "$fake_home/.junk-drawer/relay"
+cat > "$fake_home/.junk-drawer/relay/config.json" <<'JSON'
+{
+  "model": "deepseek-41-flash",
+  "models": {
+    "deepseek-41-flash": { "description": "Primary worker model" },
+    "mistral-nano": { "description": "Fast lightweight model" }
+  }
+}
+JSON
+
 root_sid="aaaa1111-2222-4333-8444-555555555555"
 sub_sid="bbbb2222-3333-4444-8555-666666666666"
 mkdir -p "$data_dir/orch/_agents/$root_sid"
@@ -351,8 +362,14 @@ assert "<th>Class</th>" in html and " · requires " in html, "missing English EG
 # T4 (AC6): interactive arming and factory telemetry have separate cards.
 handoff_panel = html.split('id="panel-handoff"', 1)[1].split("</section>", 1)[0]
 assert 'id="card-interactive-handoff"' in handoff_panel
+assert 'id="factory-steer-input"' in handoff_panel
+assert 'id="btn-factory-steer"' in handoff_panel
+assert 'id="factory-steer-list"' in handoff_panel
 assert handoff_panel.index("Interactive TUI Auto Handoff") < handoff_panel.index("Factory 24/7 Live Telemetry")
 assert 'Run /junkd:handon &lt;id&gt; in a fresh session or /junkd:ahandoff start "/junkd:handon &lt;id&gt;" to continue with the factory.' in handoff_panel
+orch_panel = html.split('id="panel-orch"', 1)[1].split("</section>", 1)[0]
+assert '<datalist id="orch-model-presets"></datalist>' in orch_panel
+assert 'inp.setAttribute("list", "orch-model-presets")' in html
 junkd_panel = html.split('id="panel-junkd"', 1)[1].split("</section>", 1)[0]
 ctx_card = junkd_panel.split("Context Limit Guard", 1)[1].split("</p>", 1)[0]
 assert "Checked on PreInvocation (before each user prompt) via ctx-limit-hook." in ctx_card
@@ -363,13 +380,46 @@ st, state_raw, _ = req("/api/state")
 assert st == 200, state_raw
 state = json.loads(state_raw)
 assert state["ok"] is True
-assert state["version"] == "0.17.0", f"expected version 0.17.0, got {state['version']}"
+assert state["version"] == "0.18.0", f"expected version 0.18.0, got {state['version']}"
 csrf = state["csrf_token"]
 assert len(csrf) == 32
 assert state["settings"]["core_output_style"] == "off"
 assert state["settings"]["handoff_threshold"] == 300
-assert len(state["schema"]) == 51, f"expected 51 schema entries, got {len(state['schema'])}"
+assert len(state["schema"]) == 60, f"expected 60 schema entries, got {len(state['schema'])}"
+presets = state.get("orch_model_presets") or []
+for expected_preset in (
+    "default",
+    "inherit",
+    "pro",
+    "flash",
+    "flash_lite",
+    "Gemini Helium (High)",
+    "Gemini Helium (XHigh)",
+    "Gemini Helium (Medium)",
+    "Gemini Helium (Low)",
+    "Gemini Hydrogen (High)",
+    "Gemini Neon (High)",
+    "Gemini Carbon (Medium)",
+    "opus",
+    "sonnet",
+    "haiku",
+    "relay:deepseek-41-flash",
+    "relay:mistral-nano",
+):
+    assert expected_preset in presets, f"missing orch_model_presets item {expected_preset!r}: {presets}"
 by_key = {row["key"]: row for row in state["schema"]}
+for stage_key in (
+    "orch_model_task_draft",
+    "orch_model_implement",
+    "orch_model_verify",
+    "orch_model_ui",
+    "orch_model_test_plan",
+    "orch_model_security",
+    "orch_model_direction",
+    "orch_model_pr_monitor",
+    "orch_model_ops",
+):
+    assert stage_key in by_key and by_key[stage_key]["group"] == "orch", stage_key
 assert by_key["orch_delegate_tools"]["default"] == "mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor", by_key["orch_delegate_tools"]
 assert by_key["orch_delegate_tools"]["type"] == "string", by_key["orch_delegate_tools"]
 assert by_key["handoff_enabled"]["title"] == "Auto handoff: master enable"
@@ -420,7 +470,14 @@ auth_hdr = {"X-Junkd-Token": csrf, "Origin": f"http://127.0.0.1:{port}"}
 st_upd, upd_raw, _ = req(
     "/api/settings",
     method="POST",
-    body={"updates": {"core_output_style": "ste", "handoff_threshold": 250, "statusline_effort": False}},
+    body={
+        "updates": {
+            "core_output_style": "ste",
+            "handoff_threshold": 250,
+            "statusline_effort": False,
+            "orch_model_implement": "Gemini Helium (High)",
+        }
+    },
     headers=auth_hdr,
 )
 assert st_upd == 200, upd_raw
@@ -428,11 +485,24 @@ upd = json.loads(upd_raw)["settings"]
 assert upd["core_output_style"] == "ste"
 assert upd["handoff_threshold"] == 250
 assert upd["statusline_effort"] is False
+assert upd["orch_model_implement"] == "Gemini Helium (High)"
 
 disk_settings = json.loads(open(os.path.join(data_dir, "settings.json"), encoding="utf-8").read())
 assert disk_settings["core_output_style"] == "ste"
 assert disk_settings["handoff_threshold"] == 250
 assert disk_settings["statusline_effort"] is False
+assert disk_settings["orch_model_implement"] == "Gemini Helium (High)"
+
+st_upd_relay, upd_relay_raw, _ = req(
+    "/api/settings",
+    method="POST",
+    body={"updates": {"orch_model_implement": "relay:deepseek-41-flash"}},
+    headers=auth_hdr,
+)
+assert st_upd_relay == 200, upd_relay_raw
+assert json.loads(upd_relay_raw)["settings"]["orch_model_implement"] == "relay:deepseek-41-flash"
+disk_settings = json.loads(open(os.path.join(data_dir, "settings.json"), encoding="utf-8").read())
+assert disk_settings["orch_model_implement"] == "relay:deepseek-41-flash"
 
 # Invalid value -> 400, disk untouched
 st_inv, _, _ = req("/api/settings", method="POST", body={"updates": {"core_output_style": "markdown"}}, headers=auth_hdr)
@@ -452,11 +522,12 @@ assert st_seed == 200, seed_raw
 seeded = json.loads(seed_raw)["egm"]["list"]
 assert [e["class"] for e in seeded] == ["A", "B", "C", "F"], seeded
 assert [e["id"] for e in seeded] == [
-    "gemini-3.8-flash-low",
-    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
+    "gemini-helium-medium",
     "gemini-4-neon-high",
     "gemini-4-carbon-medium",
 ], seeded
+assert [e["effort"] for e in seeded] == ["low", "medium", "high", "medium"], seeded
 assert all(e["harness"] == "agy" for e in seeded), seeded
 assert os.path.isfile(models_path)
 assert not os.path.exists(bak_path)  # first creation has no prior file to back up
@@ -559,6 +630,127 @@ assert {x["value"] for x in concurrent_inbox} == {f"msg-{i}" for i in range(N_CO
 
 st_empty_ans, _, _ = req("/api/factory", method="POST", body={"cmd": "answer", "value": "   "}, headers=auth_hdr)
 assert st_empty_ans == 400
+
+# F2. Live Steer: empty rejection, pending queue without live-session.json, mock LS HTTP 200 -> delivered/ls_wakeup, and /api/state steer_queue
+st_empty_steer, _, _ = req("/api/factory", method="POST", body={"cmd": "steer", "value": "   "}, headers=auth_hdr)
+assert st_empty_steer == 400, f"expected 400 on empty steer value, got {st_empty_steer}"
+
+steer_path = os.path.join(repo, ".orch", "factory", "steer.json")
+live_session_path = os.path.join(repo, ".orch", "factory", "live-session.json")
+
+st_steer_pend, steer_pend_raw, _ = req(
+    "/api/factory",
+    method="POST",
+    body={"cmd": "steer", "value": "Run task B in parallel"},
+    headers=auth_hdr,
+)
+assert st_steer_pend == 200, steer_pend_raw
+steer_pend = json.loads(steer_pend_raw)
+assert steer_pend["ok"] is True
+assert re.fullmatch(r"st_[0-9a-f]{12}", steer_pend["id"]), steer_pend
+assert steer_pend["status"] == "pending", steer_pend
+assert steer_pend["delivered_via"] is None, steer_pend
+
+steer_disk = json.loads(open(steer_path, encoding="utf-8").read())
+assert len(steer_disk) == 1, steer_disk
+assert steer_disk[0]["id"] == steer_pend["id"]
+assert steer_disk[0]["msg"] == "Run task B in parallel"
+assert steer_disk[0]["source"] == "web"
+assert steer_disk[0]["status"] == "pending"
+assert steer_disk[0]["delivered_at"] is None
+assert steer_disk[0]["delivered_via"] is None
+assert steer_disk[0]["ts"].endswith("Z")
+
+# Mock Language Server returning HTTP 200 -> marks entry delivered via ls_wakeup
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
+
+mock_ls_calls = []
+mock_ls_status = {"code": 200}
+
+
+class MockLSHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(n).decode("utf-8")
+        mock_ls_calls.append(
+            {
+                "path": self.path,
+                "csrf": self.headers.get("x-antigravity-csrf-token"),
+                "body": json.loads(raw),
+            }
+        )
+        code = mock_ls_status["code"]
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        out = b"{}"
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+mock_ls = ThreadingHTTPServer(("127.0.0.1", 0), MockLSHandler)
+mock_ls_port = mock_ls.server_address[1]
+mock_ls_thread = threading.Thread(target=mock_ls.serve_forever, daemon=True)
+mock_ls_thread.start()
+try:
+    with open(live_session_path, "w", encoding="utf-8") as lsf:
+        json.dump(
+            {
+                "conversation_id": "conv-live-123",
+                "ls_address": f"http://127.0.0.1:{mock_ls_port}",
+                "csrf_token": "ls-csrf-secret",
+            },
+            lsf,
+        )
+
+    st_steer_ok, steer_ok_raw, _ = req(
+        "/api/factory",
+        method="POST",
+        body={"cmd": "steer", "value": "Prioritize security audit next"},
+        headers=auth_hdr,
+    )
+    assert st_steer_ok == 200, steer_ok_raw
+    steer_ok = json.loads(steer_ok_raw)
+    assert steer_ok["ok"] is True
+    assert steer_ok["status"] == "delivered", steer_ok
+    assert steer_ok["delivered_via"] == "ls_wakeup", steer_ok
+    assert len(mock_ls_calls) == 1, mock_ls_calls
+    call = mock_ls_calls[0]
+    assert call["path"] == "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage"
+    assert call["csrf"] == "ls-csrf-secret"
+    assert call["body"]["cascadeId"] == "conv-live-123"
+    assert call["body"]["deliveryStrategy"] == "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION"
+    assert call["body"]["items"][0]["text"] == f"STEER [{steer_ok['id']}]: Prioritize security audit next"
+
+    # Non-200 from LS must leave entry pending
+    mock_ls_status["code"] = 500
+    st_steer_500, steer_500_raw, _ = req(
+        "/api/factory",
+        method="POST",
+        body={"cmd": "steer", "value": "Fallback to hook on 500"},
+        headers=auth_hdr,
+    )
+    assert st_steer_500 == 200, steer_500_raw
+    steer_500 = json.loads(steer_500_raw)
+    assert steer_500["status"] == "pending", steer_500
+    assert steer_500["delivered_via"] is None, steer_500
+finally:
+    mock_ls.shutdown()
+    mock_ls.server_close()
+
+# Verify steer_queue in /api/state
+st_after_steer, after_steer_raw, _ = req("/api/state")
+assert st_after_steer == 200, after_steer_raw
+sq = json.loads(after_steer_raw)["handoff"]["steer_queue"]
+assert len(sq) == 3, sq
+assert [x["id"] for x in sq] == [steer_500["id"], steer_ok["id"], steer_pend["id"]], sq
+assert sq[0]["status"] == "pending" and sq[0]["delivered_via"] is None
+assert sq[1]["status"] == "delivered" and sq[1]["delivered_via"] == "ls_wakeup" and sq[1]["delivered_at"].endswith("Z")
+assert sq[2]["status"] == "pending" and sq[2]["delivered_via"] is None
 
 # G. Statusline wire ON / OFF API
 st_sl_on, sl_on_raw, _ = req("/api/statusline", method="POST", body={"action": "on"}, headers=auth_hdr)

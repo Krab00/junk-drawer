@@ -1049,3 +1049,98 @@ describe('relayctl models and agy-hook', () => {
     assert.ok(Array.isArray(JSON.parse(resLsDown.stdout).injectSteps));
   });
 });
+
+describe('relayctl start file flags (--prompt-file and --instructions-file)', () => {
+  it('reads UTF-8 prompt and developer_instructions from files and documents flags in help', async () => {
+    const tmp = makeTmpDir('relay-start-files-');
+    const stateDir = path.join(tmp, '.junk-drawer', 'relay', 'state');
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const sock = path.join(stateDir, 'relayd.sock');
+    const env = { HOME: tmp, RELAY_BASE_URL: 'http://127.0.0.1:8000/v1' };
+
+    const { calls } = await startMockDaemon(sock, {
+      start: () => ({ job_id: 'job_file_1', thread_id: 'thr_file_1', status: 'running' }),
+    });
+
+    const promptContent = 'Line 1: Zażółć gęślą jaźń\nLine 2: `cmd` && $(echo hi) | "quoted"\n';
+    const instrContent = '# Role: Implementer\n- Obey strict scope\n- Handle UTF-8: ąćęłńóśźż\n';
+    const promptFile = path.join(tmp, 'brief.md');
+    const instrFile = path.join(tmp, 'role.md');
+    fs.writeFileSync(promptFile, promptContent, 'utf8');
+    fs.writeFileSync(instrFile, instrContent, 'utf8');
+
+    const resBoth = await runRelayctl(
+      ['start', '--cwd', tmp, '--prompt-file', promptFile, '--instructions-file', instrFile],
+      env,
+    );
+    assert.equal(resBoth.code, 0, resBoth.stderr);
+    const startRpc1 = calls.filter((c) => c.method === 'start').at(-1);
+    assert.equal(startRpc1.params.prompt, promptContent);
+    assert.equal(startRpc1.params.developer_instructions, instrContent);
+
+    const resPromptInlineInstrFile = await runRelayctl(
+      ['start', '--cwd', tmp, '--prompt', 'Inline prompt', `--instructions-file=${instrFile}`],
+      env,
+    );
+    assert.equal(resPromptInlineInstrFile.code, 0, resPromptInlineInstrFile.stderr);
+    const startRpc2 = calls.filter((c) => c.method === 'start').at(-1);
+    assert.equal(startRpc2.params.prompt, 'Inline prompt');
+    assert.equal(startRpc2.params.developer_instructions, instrContent);
+
+    const helpRes = await runRelayctl(['--help'], env);
+    assert.equal(helpRes.code, 0);
+    assert.match(helpRes.stdout, /--prompt-file <path>/);
+    assert.match(helpRes.stdout, /--instructions-file <path>/);
+  });
+
+  it('rejects mutually exclusive flags, missing files, empty prompt files, and non-regular files', async () => {
+    const tmp = makeTmpDir('relay-start-files-err-');
+    const env = { HOME: tmp, RELAY_BASE_URL: 'http://127.0.0.1:8000/v1' };
+    const promptFile = path.join(tmp, 'brief.md');
+    const instrFile = path.join(tmp, 'role.md');
+    const emptyFile = path.join(tmp, 'empty.md');
+    fs.writeFileSync(promptFile, 'Valid prompt\n', 'utf8');
+    fs.writeFileSync(instrFile, 'Valid instructions\n', 'utf8');
+    fs.writeFileSync(emptyFile, '   \n\t\n', 'utf8');
+
+    const conflictPrompt = await runRelayctl(
+      ['start', '--prompt', 'inline', '--prompt-file', promptFile],
+      env,
+    );
+    assert.notEqual(conflictPrompt.code, 0);
+    assert.match(conflictPrompt.stderr, /--prompt and --prompt-file are mutually exclusive/);
+
+    const conflictInstr = await runRelayctl(
+      ['start', '--prompt', 'inline', '--instructions', 'inline role', '--instructions-file', instrFile],
+      env,
+    );
+    assert.notEqual(conflictInstr.code, 0);
+    assert.match(conflictInstr.stderr, /--instructions and --instructions-file are mutually exclusive/);
+
+    const missingPrompt = await runRelayctl(
+      ['start', '--prompt-file', path.join(tmp, 'does-not-exist.md')],
+      env,
+    );
+    assert.notEqual(missingPrompt.code, 0);
+    assert.match(missingPrompt.stderr, /File not found for --prompt-file/);
+
+    const missingInstr = await runRelayctl(
+      ['start', '--prompt', 'inline', '--instructions-file', path.join(tmp, 'missing-role.md')],
+      env,
+    );
+    assert.notEqual(missingInstr.code, 0);
+    assert.match(missingInstr.stderr, /File not found for --instructions-file/);
+
+    const emptyPromptRes = await runRelayctl(['start', '--prompt-file', emptyFile], env);
+    assert.notEqual(emptyPromptRes.code, 0);
+    assert.match(emptyPromptRes.stderr, /Prompt file is empty/);
+
+    const dirPromptRes = await runRelayctl(['start', '--prompt-file', tmp], env);
+    assert.notEqual(dirPromptRes.code, 0);
+    assert.match(dirPromptRes.stderr, /non-regular file for --prompt-file/);
+
+    const emptyPathRes = await runRelayctl(['start', '--prompt-file', ''], env);
+    assert.notEqual(emptyPathRes.code, 0);
+    assert.match(emptyPathRes.stderr, /Flag --prompt-file requires a non-empty file path/);
+  });
+});

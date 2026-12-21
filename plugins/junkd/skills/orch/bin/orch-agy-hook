@@ -7,6 +7,7 @@ Uses Python 3 standard library only.
 """
 
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -58,10 +59,74 @@ REVIEWER_ROLES = frozenset(
     }
 )
 
-FABLE_PRO_MODEL_RE = re.compile(r"(fable|carbon|\bpro\b|-pro\b)", re.IGNORECASE)
+FABLE_PRO_MODEL_RE = re.compile(r"(fable|carbon|neon|\bpro\b|-pro\b)", re.IGNORECASE)
 FABLE_STRICT_RE = re.compile(r"(fable|carbon)", re.IGNORECASE)
 ALLOWED_SUBAGENT_MODELS = frozenset(
     {"pro", "flash", "flash_lite", "opus", "sonnet", "haiku"}
+)
+ALLOWED_NAMED_SUBAGENT_MODEL_RE = re.compile(
+    r"^(?:"
+    r"Gemini (?:Helium|Hydrogen|Neon|Carbon) \((?:Low|Medium|High|XHigh)\)|"
+    r"Orchestrator \((?:Neon|Carbon)\)|"
+    r"gemini-(?:helium|4-hydrogen|4-neon|4-carbon)-(?:low|medium|high|xhigh)|"
+    r"claude-(?:opus|sonnet)-5-5-(?:low|medium|high)"
+    r")$",
+    re.IGNORECASE,
+)
+
+DEFAULT_DELEGATE_TOOLS = [
+    "mcp__relay__WorkerStart",
+    "mcp__relay__WorkerSend",
+    "mcp__relay__WorkerStatus",
+    "mcp__relay__WorkerCancel",
+    "mcp__relay__WorkerDoctor",
+]
+DELEGATE_TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+ALLOWED_RELAYCTL_SUBCOMMANDS = frozenset(
+    {"start", "wait", "status", "send", "cancel", "ps", "models", "doctor"}
+)
+FORBIDDEN_RELAYCTL_FLAGS = frozenset(
+    {
+        "--base-url",
+        "--api-key",
+        "--api-key-stdin",
+        "--config",
+        "--socket",
+        "--relay-home",
+        "--junk-drawer-home",
+        "--state-dir",
+    }
+)
+RELAYCTL_START_VALUE_FLAGS = frozenset(
+    {
+        "--model",
+        "--sandbox",
+        "--cwd",
+        "--caller",
+        "--caller-host",
+        "--max-concurrent",
+        "--prompt",
+        "--prompt-file",
+        "--instructions",
+        "--instructions-file",
+    }
+)
+RELAYCTL_START_BOOL_FLAGS = frozenset({"--read-only", "--json"})
+RELAYCTL_MODELS_MUTATING_ACTIONS = frozenset({"set", "add", "remove", "rm", "delete", "default"})
+
+SENSITIVE_FILE_RE = re.compile(
+    r"(^|/)\.env(\.[^/]+)?$|"
+    r"(^|/)(config|settings[^/]*|credentials|secrets|live-session)\.json$|"
+    r"(^|/)(id_rsa|id_ed25519|\.npmrc|\.netrc|\.pypirc)$|"
+    r"\.(pem|key|p12|pfx)$|"
+    r"/(\.ssh|\.aws|\.gnupg)(/|$)|"
+    r"/\.system_generated(/|$)",
+    re.IGNORECASE,
+)
+PROTECTED_DIR_SEGMENT_RE = re.compile(
+    r"/(\.gemini|\.claude|\.codex|\.junk-drawer)(/|$)",
+    re.IGNORECASE,
 )
 
 COORDINATION_TOOLS = frozenset(
@@ -91,7 +156,7 @@ COORDINATION_TOOLS = frozenset(
 ALLOWED_BIN_SCRIPT_RE = re.compile(
     r"^(orch-[A-Za-z0-9_-]+|task-[A-Za-z0-9_-]+|handoff-[A-Za-z0-9_-]+|"
     r"ahandoff-[A-Za-z0-9_-]+|junkd-[A-Za-z0-9_-]+|junk-drawer|"
-    r"statusline(-setup|\.sh)?|tldr-[A-Za-z0-9_-]+|ctx-[A-Za-z0-9_-]+|pr-wait|pr-checks)$"
+    r"statusline(-setup|\.sh)?|tldr-[A-Za-z0-9_-]+|ctx-[A-Za-z0-9_-]+|pr-wait|pr-checks|relayctl)$"
 )
 
 SHELL_META_RE = re.compile(r"[;|&><`$\r\n\x00]")
@@ -274,6 +339,45 @@ def _as_int_clamped(val: Any, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, n))
 
 
+def parse_delegate_tools(raw: Any) -> Optional[List[str]]:
+    allow_empty = True
+    if isinstance(raw, list):
+        items: List[Any] = raw
+    elif isinstance(raw, str):
+        trimmed = raw.strip()
+        if trimmed == "":
+            return []
+        if trimmed.startswith("["):
+            try:
+                parsed = json.loads(trimmed)
+            except ValueError:
+                return None
+            if not isinstance(parsed, list):
+                return None
+            items = parsed
+        else:
+            items = [p.strip() for p in trimmed.split(",") if p.strip()]
+            allow_empty = False
+    else:
+        return None
+    out: List[str] = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, str):
+            return None
+        name = item.strip()
+        if not DELEGATE_TOOL_RE.fullmatch(name):
+            return None
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out if (allow_empty or out) else None
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def load_settings(jd_data: str) -> Dict[str, Any]:
     settings_path = os.path.join(jd_data, "settings.json")
     raw = safe_read_json(settings_path, root_check=jd_data) or {}
@@ -299,6 +403,12 @@ def load_settings(jd_data: str) -> Dict[str, Any]:
         except (ValueError, TypeError):
             pass
 
+    delegate_tools: List[str] = list(DEFAULT_DELEGATE_TOOLS)
+    if "orch_delegate_tools" in raw:
+        parsed_dt = parse_delegate_tools(raw.get("orch_delegate_tools"))
+        if parsed_dt is not None:
+            delegate_tools = parsed_dt
+
     eff: Dict[str, Any] = {
         "core_output_style": style,
         "core_cache_check_sessions": cache_sessions,
@@ -317,6 +427,7 @@ def load_settings(jd_data: str) -> Dict[str, Any]:
         "orch_idle_stop_minutes": _as_int_clamped(raw.get("orch_idle_stop_minutes"), 10, 1, 120),
         "orch_stall_minutes": _as_int_clamped(raw.get("orch_stall_minutes"), 15, 1, 120),
         "orch_dashboard_window_h": _as_int_clamped(raw.get("orch_dashboard_window_h"), 24, 1, 168),
+        "orch_delegate_tools": delegate_tools,
     }
     return eff
 
@@ -763,15 +874,175 @@ def is_handoff_path_command(cmd_line: str) -> bool:
     return os.path.basename(exe) == "handoff-path"
 
 
+def find_repo_with_orch(cwd: str) -> Optional[str]:
+    if not cwd or not os.path.isdir(cwd):
+        return None
+    repo = find_repo_root(cwd)
+    if not repo or not os.path.isdir(repo):
+        return None
+    orch_dir = os.path.join(repo, ".orch")
+    if os.path.islink(orch_dir) or not os.path.isdir(orch_dir):
+        return None
+    return repo
+
+
+def write_live_session(cwd: str, conv_id: str) -> bool:
+    """Persist root live-session connection details atomically (0600) under .orch/factory/."""
+    if not conv_id or not PLAIN_ID_RE.match(conv_id):
+        return False
+    ls_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    if not ls_addr or not csrf:
+        return False
+
+    repo = find_repo_with_orch(cwd)
+    if not repo:
+        return False
+    orch_dir = os.path.join(repo, ".orch")
+    factory_dir = os.path.join(orch_dir, "factory")
+    if os.path.islink(orch_dir) or not os.path.isdir(orch_dir):
+        return False
+    if os.path.islink(factory_dir) or (os.path.exists(factory_dir) and not os.path.isdir(factory_dir)):
+        return False
+    live_path = os.path.join(factory_dir, "live-session.json")
+    if os.path.islink(live_path) or has_symlink_under(orch_dir, live_path):
+        return False
+
+    try:
+        if not os.path.lexists(factory_dir):
+            os.makedirs(factory_dir, mode=0o700, exist_ok=True)
+    except OSError:
+        return False
+    if os.path.islink(factory_dir) or not os.path.isdir(factory_dir) or os.path.islink(live_path):
+        return False
+
+    payload = {
+        "conversation_id": conv_id,
+        "ls_address": ls_addr,
+        "csrf_token": csrf,
+        "pid": os.getpid(),
+        "updated_at": utc_now_iso(),
+    }
+    return atomic_write_text(
+        live_path,
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        root_check=orch_dir,
+        mode=0o600,
+    )
+
+
+def consume_pending_steers(cwd: str, delivered_via: str) -> List[Dict[str, Any]]:
+    """Atomically claim all pending directives from .orch/factory/steer.json at-most-once."""
+    repo = find_repo_with_orch(cwd)
+    if not repo:
+        return []
+    orch_dir = os.path.join(repo, ".orch")
+    factory_dir = os.path.join(orch_dir, "factory")
+    if os.path.islink(orch_dir) or not os.path.isdir(orch_dir):
+        return []
+    if os.path.islink(factory_dir) or not os.path.isdir(factory_dir):
+        return []
+
+    steer_path = os.path.join(factory_dir, "steer.json")
+    lock_path = os.path.join(factory_dir, ".steer.lock")
+    if not os.path.lexists(steer_path):
+        return []
+    if (
+        os.path.islink(steer_path)
+        or os.path.islink(lock_path)
+        or has_symlink_under(orch_dir, steer_path)
+        or has_symlink_under(orch_dir, lock_path)
+    ):
+        return []
+
+    lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(lock_path, lock_flags, 0o600)
+    except OSError:
+        return []
+
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if os.path.islink(steer_path) or has_symlink_under(orch_dir, steer_path) or not os.path.isfile(steer_path):
+            return []
+        try:
+            with open(steer_path, "r", encoding="utf-8", opener=_open_nofollow) as fh:
+                raw = json.load(fh)
+        except Exception:
+            return []
+        if not isinstance(raw, list):
+            return []
+
+        now_iso = utc_now_iso()
+        claimed: List[Dict[str, Any]] = []
+        valid: List[Dict[str, Any]] = []
+        changed = False
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            valid.append(item)
+            if item.get("status") == "pending":
+                eid = str(item.get("id") or "steer").strip() or "steer"
+                msg = str(item.get("msg") or "").strip()
+                item["status"] = "delivered"
+                item["delivered_via"] = delivered_via
+                item["delivered_at"] = now_iso
+                changed = True
+                if msg:
+                    claimed.append({"id": eid, "msg": msg})
+
+        if changed:
+            ok = atomic_write_text(
+                steer_path,
+                json.dumps(valid, indent=2, ensure_ascii=False) + "\n",
+                root_check=orch_dir,
+                mode=0o600,
+            )
+            if not ok:
+                return []
+        return claimed
+    except Exception:
+        return []
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def format_steer_lines(entries: List[Dict[str, Any]]) -> List[str]:
+    lines: List[str] = []
+    for item in entries:
+        eid = str(item.get("id") or "steer").strip() or "steer"
+        msg = str(item.get("msg") or "").strip()
+        if msg:
+            lines.append(f"STEER [{eid}]: {msg}")
+    return lines
+
+
 def handle_session_start(
     data: Dict[str, Any],
     is_subagent: bool,
     settings: Dict[str, Any],
     script_real: pathlib.Path,
     app_dir: str,
+    conv_id: str = "",
+    cwd: str = "",
 ) -> Dict[str, Any]:
     if is_subagent:
         return {}
+
+    if not cwd:
+        ws_paths = data.get("workspacePaths")
+        first_ws = ws_paths[0] if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str) else ""
+        cwd = str(data.get("cwd") or first_ws or os.getcwd())
+    if not conv_id:
+        conv_id = str(data.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    write_live_session(cwd, conv_id)
 
     inject_steps: List[Dict[str, Any]] = []
 
@@ -836,156 +1107,168 @@ def handle_pre_invocation(
     jd_data: str,
     app_dir: str,
     settings: Dict[str, Any],
+    conv_id: str = "",
+    cwd: str = "",
 ) -> Dict[str, Any]:
-    if is_subagent or not settings["orch_enabled"] or not settings["orch_watchdog"]:
-        return {}
-    if not root_id or not PLAIN_ID_RE.match(root_id):
+    if is_subagent:
         return {}
 
-    now_sec = time.time()
-    stall_sec = settings["orch_stall_minutes"] * 60
+    if not cwd:
+        ws_paths = data.get("workspacePaths")
+        first_ws = ws_paths[0] if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str) else ""
+        cwd = str(data.get("cwd") or first_ws or os.getcwd())
+    eff_conv_id = conv_id or str(data.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip() or root_id
+    write_live_session(cwd, eff_conv_id)
 
-    # 1. Load recorded subagents from $JD_DATA/orch/_agents/<root_id>/*.json
-    recorded: Dict[str, Dict[str, Any]] = {}
-    agents_dir = os.path.join(jd_data, "orch", "_agents", root_id)
-    if os.path.isdir(agents_dir) and not os.path.islink(agents_dir):
-        try:
-            for fname in sorted(os.listdir(agents_dir)):
-                if not fname.endswith(".json"):
-                    continue
-                sid = fname[:-5]
-                if not PLAIN_ID_RE.match(sid):
-                    continue
-                rec = safe_read_json(os.path.join(agents_dir, fname), root_check=jd_data)
-                if rec is not None:
-                    recorded[sid] = rec
-        except OSError:
-            pass
-
-    # 2. Query ConversationService/ListConversations for child conversations of root_id
-    listed_map: Optional[Dict[str, Dict[str, Any]]] = None
-    ls_resp = call_conversation_service(
-        "ListConversations",
-        {"parentConversationId": root_id, "pageSize": 100, "includeArchived": True},
-        timeout=1.5,
-    )
-    if ls_resp is not None and isinstance(ls_resp.get("conversations"), list):
-        listed_map = {}
-        for c in ls_resp["conversations"]:
-            if not isinstance(c, dict):
-                continue
-            cid = str(c.get("id") or "").strip()
-            meta = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
-            parent = str(meta.get("parentConversationId") or "").strip()
-            if cid and PLAIN_ID_RE.match(cid) and (not parent or parent == root_id):
-                listed_map[cid] = c
-
-    all_ids = sorted(set(recorded.keys()) | set(listed_map.keys() if listed_map is not None else []))
-    if not all_ids:
-        return {}
-
-    watch_dir = os.path.join(jd_data, "orch", "_watchdog")
-    watch_file = os.path.join(watch_dir, f"{root_id}.json")
-    prev_watch = safe_read_json(watch_file, root_check=jd_data) or {}
-    reported = prev_watch.get("reported") if isinstance(prev_watch.get("reported"), dict) else {}
-    seen_running = set(prev_watch.get("seen_running") if isinstance(prev_watch.get("seen_running"), list) else [])
+    # Consume live steering directives BEFORE any orch_enabled / orch_watchdog early return.
+    steer_entries = consume_pending_steers(cwd, "pre_invocation")
+    steer_lines = format_steer_lines(steer_entries)
 
     warnings: List[str] = []
-    new_reported: Dict[str, Any] = dict(reported)
+    if settings["orch_enabled"] and settings["orch_watchdog"] and root_id and PLAIN_ID_RE.match(root_id):
+        now_sec = time.time()
+        stall_sec = settings["orch_stall_minutes"] * 60
 
-    for sid in all_ids:
-        rec = recorded.get(sid) or {}
-        conv = listed_map.get(sid) if listed_map is not None else None
+        # 1. Load recorded subagents from $JD_DATA/orch/_agents/<root_id>/*.json
+        recorded: Dict[str, Dict[str, Any]] = {}
+        agents_dir = os.path.join(jd_data, "orch", "_agents", root_id)
+        if os.path.isdir(agents_dir) and not os.path.islink(agents_dir):
+            try:
+                for fname in sorted(os.listdir(agents_dir)):
+                    if not fname.endswith(".json"):
+                        continue
+                    sid = fname[:-5]
+                    if not PLAIN_ID_RE.match(sid):
+                        continue
+                    rec = safe_read_json(os.path.join(agents_dir, fname), root_check=jd_data)
+                    if rec is not None:
+                        recorded[sid] = rec
+            except OSError:
+                pass
 
-        state_obj = conv.get("state") if isinstance(conv, dict) and isinstance(conv.get("state"), dict) else {}
-        ann_obj = conv.get("annotations") if isinstance(conv, dict) and isinstance(conv.get("annotations"), dict) else {}
-        meta_obj = conv.get("metadata") if isinstance(conv, dict) and isinstance(conv.get("metadata"), dict) else {}
-
-        run_state = str(state_obj.get("runState") or "")
-        label = (
-            str(rec.get("role") or rec.get("type") or ann_obj.get("title") or state_obj.get("summary") or sid).strip()
-            or sid
+        # 2. Query ConversationService/ListConversations for child conversations of root_id
+        listed_map: Optional[Dict[str, Dict[str, Any]]] = None
+        ls_resp = call_conversation_service(
+            "ListConversations",
+            {"parentConversationId": root_id, "pageSize": 100, "includeArchived": True},
+            timeout=1.5,
         )
+        if ls_resp is not None and isinstance(ls_resp.get("conversations"), list):
+            listed_map = {}
+            for c in ls_resp["conversations"]:
+                if not isinstance(c, dict):
+                    continue
+                cid = str(c.get("id") or "").strip()
+                meta = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+                parent = str(meta.get("parentConversationId") or "").strip()
+                if cid and PLAIN_ID_RE.match(cid) and (not parent or parent == root_id):
+                    listed_map[cid] = c
 
-        has_stop_record = bool(
-            rec.get("stopped_at")
-            or rec.get("status") == "done"
-            or ("tokens" in rec and rec.get("status") != "running")
-        )
+        all_ids = sorted(set(recorded.keys()) | set(listed_map.keys() if listed_map is not None else []))
+        if all_ids:
+            watch_dir = os.path.join(jd_data, "orch", "_watchdog")
+            watch_file = os.path.join(watch_dir, f"{root_id}.json")
+            prev_watch = safe_read_json(watch_file, root_check=jd_data) or {}
+            reported = prev_watch.get("reported") if isinstance(prev_watch.get("reported"), dict) else {}
+            seen_running = set(prev_watch.get("seen_running") if isinstance(prev_watch.get("seen_running"), list) else [])
 
-        tp = transcript_path_for(sid, app_dir=app_dir)
-        tsum = parse_transcript_summary(tp)
+            new_reported: Dict[str, Any] = dict(reported)
 
-        # Determine last activity timestamp in epoch seconds
-        candidates: List[float] = []
-        if tsum["exists"]:
-            if tsum["last_created_at"] is not None and tsum["mtime"] is not None:
-                candidates.append(min(float(tsum["last_created_at"]), float(tsum["mtime"])))
-            elif tsum["last_created_at"] is not None:
-                candidates.append(float(tsum["last_created_at"]))
-            elif tsum["mtime"] is not None:
-                candidates.append(float(tsum["mtime"]))
-        upd_ts = parse_rfc3339(str(state_obj.get("updateTime") or meta_obj.get("createTime") or ""))
-        if upd_ts is not None and not candidates:
-            candidates.append(upd_ts)
-        elif upd_ts is not None and candidates:
-            candidates.append(min(candidates[0], upd_ts))
-        if not candidates and isinstance(rec.get("spawned_at"), (int, float)):
-            candidates.append(float(rec["spawned_at"]) / 1000.0)
+            for sid in all_ids:
+                rec = recorded.get(sid) or {}
+                conv = listed_map.get(sid) if listed_map is not None else None
 
-        last_act = candidates[0] if candidates else now_sec
-        idle_sec = max(0.0, now_sec - last_act)
-        idle_min = int(idle_sec // 60)
+                state_obj = conv.get("state") if isinstance(conv, dict) and isinstance(conv.get("state"), dict) else {}
+                ann_obj = conv.get("annotations") if isinstance(conv, dict) and isinstance(conv.get("annotations"), dict) else {}
+                meta_obj = conv.get("metadata") if isinstance(conv, dict) and isinstance(conv.get("metadata"), dict) else {}
 
-        is_running = False
-        if conv is not None:
-            is_running = run_state == "RUN_STATE_RUNNING"
-        else:
-            is_running = rec.get("status") == "running" and not has_stop_record
+                run_state = str(state_obj.get("runState") or "")
+                label = (
+                    str(rec.get("role") or rec.get("type") or ann_obj.get("title") or state_obj.get("summary") or sid).strip()
+                    or sid
+                )
 
-        if is_running:
-            seen_running.add(sid)
-            if idle_sec > stall_sec:
-                sig = f"stall:{int(last_act)}"
-                if new_reported.get(sid) != sig:
-                    new_reported[sid] = sig
-                    warnings.append(
-                        f"watchdog: {label} ({sid}) stalled — idle {idle_min} min "
-                        f"(limit {settings['orch_stall_minutes']} min); ping it with send_message or stop/respawn it"
-                    )
-            continue
+                has_stop_record = bool(
+                    rec.get("stopped_at")
+                    or rec.get("status") == "done"
+                    or ("tokens" in rec and rec.get("status") != "running")
+                )
 
-        # Not running: check for silent death (no Stop record and did not cleanly finish)
-        was_tracked_running = (
-            rec.get("status") == "running"
-            or sid in seen_running
-            or (conv is not None and run_state != "RUN_STATE_RUNNING")
-        )
-        abnormal_conv = run_state in ("RUN_STATE_CANCELLING", "RUN_STATE_FAILED", "RUN_STATE_ERROR")
-        abnormal_tx = tsum["last_status"] in ("ERROR", "FAILED", "CANCELED")
-        missing_from_ls = listed_map is not None and conv is None and rec.get("status") == "running"
+                tp = transcript_path_for(sid, app_dir=app_dir)
+                tsum = parse_transcript_summary(tp)
 
-        if not has_stop_record and was_tracked_running:
-            if missing_from_ls or abnormal_conv or abnormal_tx or not tsum["sent_message"]:
-                sig = "dead"
-                if new_reported.get(sid) != sig:
-                    new_reported[sid] = sig
-                    warnings.append(
-                        f"watchdog: {label} ({sid}) died silently (no stop record or final report); "
-                        f"resume it with send_message or spawn a fresh subagent"
-                    )
+                # Determine last activity timestamp in epoch seconds
+                candidates: List[float] = []
+                if tsum["exists"]:
+                    if tsum["last_created_at"] is not None and tsum["mtime"] is not None:
+                        candidates.append(min(float(tsum["last_created_at"]), float(tsum["mtime"])))
+                    elif tsum["last_created_at"] is not None:
+                        candidates.append(float(tsum["last_created_at"]))
+                    elif tsum["mtime"] is not None:
+                        candidates.append(float(tsum["mtime"]))
+                upd_ts = parse_rfc3339(str(state_obj.get("updateTime") or meta_obj.get("createTime") or ""))
+                if upd_ts is not None and not candidates:
+                    candidates.append(upd_ts)
+                elif upd_ts is not None and candidates:
+                    candidates.append(min(candidates[0], upd_ts))
+                if not candidates and isinstance(rec.get("spawned_at"), (int, float)):
+                    candidates.append(float(rec["spawned_at"]) / 1000.0)
 
-    atomic_write_json(
-        watch_file,
-        {"seen_running": sorted(seen_running), "reported": new_reported, "updated_at": int(now_sec * 1000)},
-        root_check=jd_data,
-    )
+                last_act = candidates[0] if candidates else now_sec
+                idle_sec = max(0.0, now_sec - last_act)
+                idle_min = int(idle_sec // 60)
 
-    if not warnings:
+                is_running = False
+                if conv is not None:
+                    is_running = run_state == "RUN_STATE_RUNNING"
+                else:
+                    is_running = rec.get("status") == "running" and not has_stop_record
+
+                if is_running:
+                    seen_running.add(sid)
+                    if idle_sec > stall_sec:
+                        sig = f"stall:{int(last_act)}"
+                        if new_reported.get(sid) != sig:
+                            new_reported[sid] = sig
+                            warnings.append(
+                                f"watchdog: {label} ({sid}) stalled — idle {idle_min} min "
+                                f"(limit {settings['orch_stall_minutes']} min); ping it with send_message or stop/respawn it"
+                            )
+                    continue
+
+                # Not running: check for silent death (no Stop record and did not cleanly finish)
+                was_tracked_running = (
+                    rec.get("status") == "running"
+                    or sid in seen_running
+                    or (conv is not None and run_state != "RUN_STATE_RUNNING")
+                )
+                abnormal_conv = run_state in ("RUN_STATE_CANCELLING", "RUN_STATE_FAILED", "RUN_STATE_ERROR")
+                abnormal_tx = tsum["last_status"] in ("ERROR", "FAILED", "CANCELED")
+                missing_from_ls = listed_map is not None and conv is None and rec.get("status") == "running"
+
+                if not has_stop_record and was_tracked_running:
+                    if missing_from_ls or abnormal_conv or abnormal_tx or not tsum["sent_message"]:
+                        sig = "dead"
+                        if new_reported.get(sid) != sig:
+                            new_reported[sid] = sig
+                            warnings.append(
+                                f"watchdog: {label} ({sid}) died silently (no stop record or final report); "
+                                f"resume it with send_message or spawn a fresh subagent"
+                            )
+
+            atomic_write_json(
+                watch_file,
+                {"seen_running": sorted(seen_running), "reported": new_reported, "updated_at": int(now_sec * 1000)},
+                root_check=jd_data,
+            )
+
+    all_lines = steer_lines + warnings
+    if not all_lines:
         return {}
 
-    joined = "\n".join(warnings)
-    md = "\n".join(f"> ⚠️ **{line}**" for line in warnings)
+    joined = "\n".join(all_lines)
+    md_lines = [f"> 🧭 **{line}**" for line in steer_lines] + [f"> ⚠️ **{line}**" for line in warnings]
+    md = "\n".join(md_lines)
     return {
         "injectSteps": [
             {
@@ -1265,13 +1548,286 @@ def check_allowed_roots_for_read(
     )
 
 
-def check_run_command_allowed(cmd_line: str, cwd: str, repo: str, plugin_root: str) -> bool:
+def _strip_slash(p: str) -> str:
+    if not p or p == "/":
+        return "/"
+    return p.rstrip("/") or "/"
+
+
+def _same_or_under(path: str, root: str) -> bool:
+    if not path or not root:
+        return False
+    pl = _strip_slash(path).lower()
+    rl = _strip_slash(root).lower()
+    if pl == rl:
+        return True
+    return pl.startswith("/") if rl == "/" else pl.startswith(rl + "/")
+
+
+def _is_protected_worker_dir(
+    dir_path: str, repo: str, jd_data: str, app_dir: str, plugin_root: str
+) -> bool:
+    d = _strip_slash(os.path.normpath(dir_path))
+    if d == "/":
+        return True
+    if PROTECTED_DIR_SEGMENT_RE.search(d) or NEVER_WRITE_RE.search(d + "/"):
+        return True
+
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    protected_roots: List[str] = []
+    for base in (jd_data, app_dir):
+        if base:
+            protected_roots.append(os.path.normpath(base))
+            protected_roots.append(os.path.realpath(base))
+    if home:
+        for rel in (".gemini", ".claude", ".codex", ".agents", ".junk-drawer"):
+            p = os.path.normpath(os.path.join(home, rel))
+            protected_roots.append(p)
+            protected_roots.append(os.path.realpath(p))
+    for pr in protected_roots:
+        if pr and (_same_or_under(d, pr) or _same_or_under(pr, d)):
+            return True
+
+    if plugin_root:
+        for pr in (os.path.normpath(plugin_root), os.path.realpath(plugin_root)):
+            if _same_or_under(d, pr):
+                return True
+            repo_variants = [os.path.normpath(repo), os.path.realpath(repo)] if repo else []
+            if _same_or_under(pr, d):
+                if not any(_same_or_under(pr, rv) and _same_or_under(d, rv) for rv in repo_variants if rv):
+                    return True
+    return False
+
+
+def _collect_repo_worktree_roots(repo: str) -> List[str]:
+    roots: List[str] = []
+    if not repo:
+        return roots
+    roots.append(os.path.normpath(repo))
+    roots.append(os.path.realpath(repo))
+    for _h, variant in _collect_repo_candidates(repo):
+        if variant and os.path.isdir(variant):
+            roots.append(os.path.normpath(variant))
+            roots.append(os.path.realpath(variant))
+    # Deduplicate preserving order
+    seen = set()
+    uniq: List[str] = []
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            uniq.append(r)
+    return uniq
+
+
+def _is_valid_relay_cwd(
+    raw_cwd: str, repo: str, jd_data: str, app_dir: str, plugin_root: str
+) -> bool:
+    if not raw_cwd or raw_cwd != raw_cwd.strip() or not raw_cwd.startswith("/"):
+        return False
+    if not PLAIN_ASCII_RE.match(raw_cwd) or DOTDOT_RE.search(raw_cwd):
+        return False
+    resolved = resolve_target_paths(raw_cwd, repo or "/")
+    if resolved is None:
+        return False
+    abs_d, real_d = resolved
+    if _is_protected_worker_dir(abs_d, repo, jd_data, app_dir, plugin_root):
+        return False
+    if _is_protected_worker_dir(real_d, repo, jd_data, app_dir, plugin_root):
+        return False
+    wt_roots = _collect_repo_worktree_roots(repo)
+    if not wt_roots:
+        return False
+    abs_ok = any(_same_or_under(abs_d, r) for r in wt_roots)
+    real_ok = any(_same_or_under(real_d, os.path.realpath(r)) for r in wt_roots)
+    return abs_ok and real_ok
+
+
+def _is_valid_relay_text_file(
+    raw_path: str, cwd: str, repo: str, jd_data: str, app_dir: str, plugin_root: str
+) -> bool:
+    resolved = resolve_target_paths(raw_path, cwd)
+    if resolved is None:
+        return False
+    abs_p, real_p = resolved
+    if SENSITIVE_FILE_RE.search(abs_p) or SENSITIVE_FILE_RE.search(real_p):
+        return False
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    allowed_roots: List[str] = []
+    for r in _collect_repo_worktree_roots(repo):
+        allowed_roots.append(r)
+    for base in (jd_data, app_dir, plugin_root):
+        if base:
+            allowed_roots.append(base)
+    if plugin_root:
+        relay_sibling = os.path.join(os.path.dirname(os.path.normpath(plugin_root)), "relay")
+        if os.path.isdir(relay_sibling):
+            allowed_roots.append(relay_sibling)
+    if home:
+        allowed_roots.extend(
+            [
+                os.path.join(home, ".gemini", "config", "plugins"),
+                os.path.join(home, ".agents", "skills"),
+            ]
+        )
+    return any(is_under(real_p, os.path.realpath(r)) for r in allowed_roots if r)
+
+
+def check_worker_start_args(
+    tool_args: Dict[str, Any],
+    cwd: str,
+    repo: str,
+    jd_data: str,
+    app_dir: str,
+    plugin_root: str,
+) -> Optional[str]:
+    base_url = tool_args.get("base_url")
+    if base_url is not None and (not isinstance(base_url, str) or base_url.strip() != ""):
+        return f"{PREFIX} mcp__relay__WorkerStart may not override base_url from the guarded main loop."
+    api_key = tool_args.get("api_key")
+    if api_key is not None and (not isinstance(api_key, str) or api_key.strip() != ""):
+        return f"{PREFIX} mcp__relay__WorkerStart may not override api_key from the guarded main loop."
+
+    sandbox = tool_args.get("sandbox")
+    if sandbox is not None and sandbox not in ("read-only", "workspace-write"):
+        return (
+            f'{PREFIX} mcp__relay__WorkerStart sandbox must be "read-only" or "workspace-write" '
+            "from the guarded main loop."
+        )
+    if tool_args.get("read_only") is True and isinstance(sandbox, str) and sandbox != "read-only":
+        return f'{PREFIX} mcp__relay__WorkerStart read_only conflicts with writable sandbox "{sandbox}".'
+
+    explicit_cwd = tool_args.get("cwd")
+    has_explicit_cwd = explicit_cwd is not None and (not isinstance(explicit_cwd, str) or explicit_cwd.strip() != "")
+    if has_explicit_cwd:
+        if not isinstance(explicit_cwd, str) or not _is_valid_relay_cwd(
+            explicit_cwd, repo, jd_data, app_dir, plugin_root
+        ):
+            return (
+                f"{PREFIX} mcp__relay__WorkerStart cwd {explicit_cwd!r} must be a plain absolute ASCII path "
+                "inside the repo/worktree and outside protected config/plugin directories."
+            )
+    elif cwd:
+        resolved = resolve_target_paths(cwd, "/")
+        if resolved is None or _is_protected_worker_dir(resolved[0], repo, jd_data, app_dir, plugin_root) or _is_protected_worker_dir(resolved[1], repo, jd_data, app_dir, plugin_root):
+            return (
+                f"{PREFIX} mcp__relay__WorkerStart inherited session cwd {cwd!r} targets or encloses "
+                "a protected config/plugin directory."
+            )
+    return None
+
+
+def check_relayctl_args(
+    tokens: List[str],
+    repo: str,
+    cwd: str,
+    jd_data: str,
+    app_dir: str = "",
+    plugin_root: str = "",
+) -> bool:
+    if len(tokens) < 2:
+        return False
+    sub = tokens[1]
+    if sub not in ALLOWED_RELAYCTL_SUBCOMMANDS:
+        return False
+
+    eff_app_dir = app_dir or resolve_app_dir()
+    args = tokens[2:]
+
+    if sub == "start":
+        read_only = False
+        sandbox: Optional[str] = None
+        explicit_cwd: Optional[str] = None
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--":
+                break
+            if tok.startswith("-") and tok != "-":
+                flag, has_eq, val = tok.partition("=")
+                if flag in FORBIDDEN_RELAYCTL_FLAGS:
+                    return False
+                if flag in RELAYCTL_START_BOOL_FLAGS:
+                    if has_eq:
+                        return False
+                    if flag == "--read-only":
+                        read_only = True
+                    idx += 1
+                    continue
+                if flag in RELAYCTL_START_VALUE_FLAGS:
+                    if has_eq:
+                        v = val
+                        idx += 1
+                    else:
+                        if idx + 1 >= len(args):
+                            return False
+                        v = args[idx + 1]
+                        idx += 2
+                    if flag == "--sandbox":
+                        sb = v.strip()
+                        if sb not in ("read-only", "workspace-write"):
+                            return False
+                        sandbox = sb
+                    elif flag == "--cwd":
+                        explicit_cwd = v
+                    elif flag in ("--prompt-file", "--instructions-file"):
+                        if not _is_valid_relay_text_file(v, cwd, repo, jd_data, eff_app_dir, plugin_root):
+                            return False
+                    elif flag in ("--model", "--caller", "--caller-host", "--max-concurrent"):
+                        if not v.strip():
+                            return False
+                    continue
+                return False
+            idx += 1
+
+        if read_only and sandbox is not None and sandbox != "read-only":
+            return False
+        if explicit_cwd is not None:
+            if not _is_valid_relay_cwd(explicit_cwd, repo, jd_data, eff_app_dir, plugin_root):
+                return False
+        elif cwd:
+            resolved = resolve_target_paths(cwd, "/")
+            if resolved is None:
+                return False
+            if _is_protected_worker_dir(resolved[0], repo, jd_data, eff_app_dir, plugin_root):
+                return False
+            if _is_protected_worker_dir(resolved[1], repo, jd_data, eff_app_dir, plugin_root):
+                return False
+        return True
+
+    # Non-start allowed subcommands: reject forbidden endpoint/key/config override flags and mutating models actions
+    seen_positional = False
+    for tok in args:
+        if tok == "--":
+            break
+        if tok.startswith("-") and tok != "-":
+            flag, _eq, _val = tok.partition("=")
+            if flag in FORBIDDEN_RELAYCTL_FLAGS:
+                return False
+        else:
+            if sub == "models" and not seen_positional and tok.lower() in RELAYCTL_MODELS_MUTATING_ACTIONS:
+                return False
+            seen_positional = True
+            if sub == "send":
+                # Remaining tokens after job_id may be literal message text
+                break
+    return True
+
+
+def check_run_command_allowed(
+    cmd_line: str,
+    cwd: str,
+    repo: str,
+    plugin_root: str,
+    jd_data: str = "",
+    app_dir: str = "",
+) -> bool:
     s = cmd_line.strip()
     if not s:
         return False
     if any(ch in s for ch in (";", "|", ">", "<", "`", "$", "\n", "\r", "\x00")):
         return False
 
+    eff_cwd = cwd
     # Allow optional leading `cd <plain_dir> && <single_command>`
     if "&&" in s:
         parts_and = s.split("&&")
@@ -1287,6 +1843,11 @@ def check_run_command_allowed(cmd_line: str, cwd: str, repo: str, plugin_root: s
             return False
         if len(cd_tokens) != 2 or cd_tokens[0] != "cd" or DOTDOT_RE.search(cd_tokens[1]):
             return False
+        cd_target = cd_tokens[1]
+        if cd_target.startswith("/"):
+            eff_cwd = os.path.normpath(cd_target)
+        elif cwd:
+            eff_cwd = os.path.normpath(os.path.join(cwd, cd_target))
         s = rest_part
     elif "&" in s:
         return False
@@ -1303,29 +1864,43 @@ def check_run_command_allowed(cmd_line: str, cwd: str, repo: str, plugin_root: s
         return False
     base = os.path.basename(exe)
 
-    # 1. Orchestrator / junkd bin scripts
+    # 1. Orchestrator / junkd bin scripts + relayctl
     if ALLOWED_BIN_SCRIPT_RE.match(base):
-        if "/" not in exe:
-            return True
-        resolved = resolve_target_paths(exe, cwd)
-        if resolved is None:
-            return False
-        abs_exe, real_exe = resolved
-        # Real target basename must also be an allowed bin script (blocks symlink ./bin/orch-state -> /bin/sh)
-        if not ALLOWED_BIN_SCRIPT_RE.match(os.path.basename(real_exe)):
-            return False
-        home = os.environ.get("HOME") or os.path.expanduser("~")
-        allowed_bases = [b for b in (plugin_root, repo, cwd) if b]
-        if home:
-            allowed_bases.extend(
-                [
-                    os.path.join(home, ".gemini", "config", "plugins"),
-                    os.path.join(home, ".agents", "skills"),
-                ]
+        if "/" in exe:
+            resolved = resolve_target_paths(exe, eff_cwd)
+            if resolved is None:
+                return False
+            abs_exe, real_exe = resolved
+            # Real target basename must also be an allowed bin script (blocks symlink ./bin/orch-state -> /bin/sh)
+            if not ALLOWED_BIN_SCRIPT_RE.match(os.path.basename(real_exe)):
+                return False
+            home = os.environ.get("HOME") or os.path.expanduser("~")
+            allowed_bases = [b for b in (plugin_root, repo, eff_cwd) if b]
+            if base == "relayctl" and plugin_root:
+                relay_sibling = os.path.join(os.path.dirname(os.path.normpath(plugin_root)), "relay")
+                if os.path.isdir(relay_sibling):
+                    allowed_bases.append(relay_sibling)
+            if home:
+                allowed_bases.extend(
+                    [
+                        os.path.join(home, ".gemini", "config", "plugins"),
+                        os.path.join(home, ".agents", "skills"),
+                    ]
+                )
+            abs_ok = any(is_under(abs_exe, b) for b in allowed_bases)
+            real_ok = any(is_under(real_exe, os.path.realpath(b)) for b in allowed_bases)
+            if not (abs_ok and real_ok):
+                return False
+        if base == "relayctl":
+            return check_relayctl_args(
+                tokens,
+                repo,
+                eff_cwd,
+                jd_data or resolve_jd_data(),
+                app_dir=app_dir or resolve_app_dir(),
+                plugin_root=plugin_root,
             )
-        abs_ok = any(is_under(abs_exe, b) for b in allowed_bases)
-        real_ok = any(is_under(real_exe, os.path.realpath(b)) for b in allowed_bases)
-        return abs_ok and real_ok
+        return True
 
     # 2. Safe read-only git inspection commands
     if exe == "git":
@@ -1563,6 +2138,13 @@ def handle_pre_tool_use(
     if tool_name in COORDINATION_TOOLS:
         return {"decision": "allow"}
 
+    if tool_name in settings["orch_delegate_tools"]:
+        if tool_name == "mcp__relay__WorkerStart":
+            ws_deny = check_worker_start_args(tool_args, cwd, repo, jd_data, app_dir, plugin_root)
+            if ws_deny:
+                return {"decision": "deny", "reason": ws_deny}
+        return {"decision": "allow"}
+
     if tool_name in ("write_file", "edit_file", "Write", "Edit", "MultiEdit", "replace_file_content", "multi_replace_file_content"):
         raw_p = str(tool_args.get("Path") or tool_args.get("TargetFile") or tool_args.get("file_path") or "")
         resolved = resolve_target_paths(raw_p, cwd)
@@ -1629,13 +2211,15 @@ def handle_pre_tool_use(
 
     if tool_name in ("run_command", "Bash"):
         cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
-        if handoff_ctl_allowed or check_run_command_allowed(cmd, cwd, repo, plugin_root):
+        if handoff_ctl_allowed or check_run_command_allowed(
+            cmd, command_cwd, repo, plugin_root, jd_data=jd_data, app_dir=app_dir
+        ):
             return {"decision": "allow"}
         return {
             "decision": "deny",
             "reason": (
                 f"{PREFIX} the main loop may not run arbitrary shell command `{cmd.strip()[:80]}`. "
-                "Only orchestrator bin scripts (orch-*, task-*, handoff-*, junkd-*, statusline*, tldr-*, ctx-*) "
+                "Only orchestrator bin scripts (orch-*, task-*, handoff-*, junkd-*, statusline*, tldr-*, ctx-*, relayctl) "
                 "and read-only git inspection are allowed in the root session. Delegate tests and builds to a subagent."
             ),
         }
@@ -1653,7 +2237,8 @@ def handle_pre_tool_use(
     if tool_name in ("invoke_subagent", "Agent"):
         type_name = str(tool_args.get("TypeName") or tool_args.get("subagent_type") or "").strip()
         raw_model = tool_args.get("Model") if "Model" in tool_args else tool_args.get("model")
-        model_s = str(raw_model).strip().lower() if raw_model is not None else ""
+        model_s = str(raw_model).strip() if raw_model is not None else ""
+        model_low = model_s.lower()
         if type_name.lower() == "fork":
             return {
                 "decision": "deny",
@@ -1665,14 +2250,18 @@ def handle_pre_tool_use(
                 "reason": f"{PREFIX} spawning a subagent on {raw_model} requires orch_allow_fable_agents=true.",
             }
         if (
-            model_s
-            and model_s != "inherit"
-            and model_s not in ALLOWED_SUBAGENT_MODELS
+            model_low
+            and model_low not in ("inherit", "default")
+            and model_low not in ALLOWED_SUBAGENT_MODELS
+            and not ALLOWED_NAMED_SUBAGENT_MODEL_RE.match(model_s)
             and not (settings["orch_allow_fable_agents"] and FABLE_STRICT_RE.search(model_s))
         ):
             return {
                 "decision": "deny",
-                "reason": f"{PREFIX} unsupported subagent model {raw_model!r}; use pro, flash, or flash_lite.",
+                "reason": (
+                    f"{PREFIX} unsupported subagent model {raw_model!r}; "
+                    "use pro, flash, flash_lite, or a supported agy model name/ID."
+                ),
             }
         return {"decision": "allow"}
 
@@ -1988,7 +2577,7 @@ def handle_post_tool_use(
                     "status": "running",
                     "spawned_at": existing.get("spawned_at") or now_ms,
                 }
-                if model_arg and model_arg.lower() != "inherit" and not rec.get("model"):
+                if model_arg and model_arg.lower() not in ("inherit", "default") and not rec.get("model"):
                     rec["model"] = model_arg
                 rec.pop("stopped_at", None)
                 atomic_write_json(rec_path, rec, root_check=jd_data)
@@ -2061,6 +2650,16 @@ def handle_stop(
         atomic_write_json(rec_path, rec, root_check=jd_data)
 
     refresh_open_dashboard(cwd, root_id or conv_id, jd_data, app_dir, script_real, settings, force=True)
+
+    if not is_subagent and str(data.get("terminationReason") or "").strip().upper() != "USER_CANCELED":
+        steer_entries = consume_pending_steers(cwd, "stop_hook")
+        steer_lines = format_steer_lines(steer_entries)
+        if steer_lines:
+            return {
+                "decision": "continue",
+                "reason": "\n".join(steer_lines),
+            }
+
     return {"decision": "stop"}
 
 
@@ -2120,9 +2719,9 @@ def main() -> int:
         is_subagent, root_id, role_hint = resolve_session_identity(conv_id, jd_data, cwd)
 
         if event == "session-start":
-            return emit(handle_session_start(data, is_subagent, settings, script_real, app_dir))
+            return emit(handle_session_start(data, is_subagent, settings, script_real, app_dir, conv_id=conv_id, cwd=cwd))
         if event == "pre-invocation":
-            return emit(handle_pre_invocation(data, is_subagent, root_id or conv_id, jd_data, app_dir, settings))
+            return emit(handle_pre_invocation(data, is_subagent, root_id or conv_id, jd_data, app_dir, settings, conv_id=conv_id, cwd=cwd))
         if event == "pre-tool-use":
             return emit(
                 handle_pre_tool_use(

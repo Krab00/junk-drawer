@@ -1467,6 +1467,7 @@ const MANIFEST_KEYS = [
   'handoff_enabled', 'handoff_threshold', 'handoff_checkEvery', 'handoff_autoOn', 'handoff_resumeAfterLimit', 'handoff_staleDays', 'handoff_segment',
   'orch_enabled', 'orch_guard', 'orch_allow_fable_agents', 'orch_implementer_ctx_k', 'orch_ui_review', 'orch_monitor_pr', 'orch_inject_rules', 'orch_rounds', 'orch_claude_md', 'orch_dashboard_refresh', 'orch_dashboard_window_h',
   'orch_watchdog', 'orch_idle_stop', 'orch_idle_stop_minutes', 'orch_stall_minutes', 'orch_auto_merge', 'orch_merge_method', 'orch_auto_merge_allow_pm_review', 'orch_delegate_tools',
+  'orch_model_task_draft', 'orch_model_implement', 'orch_model_verify', 'orch_model_ui', 'orch_model_test_plan', 'orch_model_security', 'orch_model_direction', 'orch_model_pr_monitor', 'orch_model_ops',
   'tldr_enabled', 'tldr_terse', 'tldr_sentences',
   'ctx_enabled', 'ctx_threshold', 'ctx_action', 'ctx_cmd',
   'statusline_enabled', 'statusline_ctx', 'statusline_branch', 'statusline_worktree', 'statusline_model', 'statusline_effort', 'statusline_limits',

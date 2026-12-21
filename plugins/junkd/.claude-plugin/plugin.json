@@ -1,7 +1,7 @@
 {
   "name": "junkd",
   "description": "One plugin for handoff, orch, tldr, ctx-limit, ctx-tokens, the status line and the tools pane, plus the /junkd frame. /junkd:handoff saves a session handoff and /junkd:handon <id> resumes it; /junkd:ahandoff hands off automatically at a context threshold and resumes after the 5h rate limit. /junkd:orch runs the orchestration loop (/junkd:orch-init writes its .orch/config.md); the hooks module guards the main loop on Fable. /junkd:direction scores the code against the spec files the config names and lists the drift for a human decision. /junkd:deep-research <question> researches a broad question with parallel research sub-agents, checks the key facts against primary sources and writes one cited report. /junkd:security-audit [full|last] audits the whole repo in parallel units or only the changes since the committed checkpoint, source to sink, with the security-auditor role, and bin/security-gate gives the verdict. /junkd:tldr N summarizes, /junkd:tldr on|off keeps every reply terse. /junkd:ctx-limit sets a context-size limit a prompt hook enforces (block, warn or a command); /junkd:ctx-tokens reads the live context usage. /junkd:statusline wires a colored status line (context, branch, worktree, model, effort, rate limits; each segment a setting) into settings.json. /junkd:tools opens the tools pane: this session's agents over the repo's git worktrees, and the tools, MCP servers and skills the session used. /junkd:task-draft turns a task into a reviewed EGM spec (needs the optional egm plugin: claude plugin marketplace add google/elephant-goldfish-model && claude plugin install egm@egm) and an orch task file; with egm_models on it first checks that the lowest class of the model registry understands it. /junkd (and the ✚ junkd segment under the prompt) opens the junkd, handoff, orch, statusline, tools and egm tabs together (egm only while egm_enabled is on): the marketplace's plugins, every setting group (core, handoff, orch, tldr, ctx, statusline, tools, egm) and the commands. The hooks module exports $.junkd for other mods.",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "author": {
     "name": "Krab00"
   },
@@ -184,6 +184,60 @@
       "title": "Main-loop delegate tools",
       "description": "Comma-separated exact tool names (for example mcp__relay__WorkerStart,mcp__relay__WorkerDoctor) that the guarded main loop may call directly as delegation; empty disables external delegate tools.",
       "default": "mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor"
+    },
+    "orch_model_task_draft": {
+      "type": "string",
+      "title": "Stage model: task-draft",
+      "description": "Model for the task-draft stage (task-egm, task-elephant, task-judge). Use default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, an explicit model ID (e.g. Gemini Helium (High)), or relay:<model> (e.g. relay:deepseek-41-flash).",
+      "default": "default"
+    },
+    "orch_model_implement": {
+      "type": "string",
+      "title": "Stage model: implement",
+      "description": "Model for the implement stage (implementer, lead-implementer). Use default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, an explicit model ID (e.g. Gemini Helium (High)), or relay:<model> (e.g. relay:deepseek-41-flash).",
+      "default": "default"
+    },
+    "orch_model_verify": {
+      "type": "string",
+      "title": "Stage model: verify",
+      "description": "Model for the verify stage (verify-coordinator). Use default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, an explicit model ID (e.g. Gemini Helium (High)), or relay:<model> (e.g. relay:deepseek-41-flash).",
+      "default": "default"
+    },
+    "orch_model_ui": {
+      "type": "string",
+      "title": "Stage model: ui",
+      "description": "Model for the ui review stage (ui-reviewer). Use default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, an explicit model ID (e.g. Gemini Helium (High)), or relay:<model> (e.g. relay:deepseek-41-flash).",
+      "default": "default"
+    },
+    "orch_model_test_plan": {
+      "type": "string",
+      "title": "Stage model: test-plan",
+      "description": "Model for the test-plan stage (test-planner). Use default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, an explicit model ID (e.g. Gemini Helium (High)), or relay:<model> (e.g. relay:deepseek-41-flash).",
+      "default": "default"
+    },
+    "orch_model_security": {
+      "type": "string",
+      "title": "Stage model: security",
+      "description": "Model for the security stage (security-auditor and refuters). Use default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, an explicit model ID (e.g. Gemini Helium (High)), or relay:<model> (e.g. relay:deepseek-41-flash).",
+      "default": "default"
+    },
+    "orch_model_direction": {
+      "type": "string",
+      "title": "Stage model: direction",
+      "description": "Model for the direction check stage. Use default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, an explicit model ID (e.g. Gemini Helium (High)), or relay:<model> (e.g. relay:deepseek-41-flash).",
+      "default": "default"
+    },
+    "orch_model_pr_monitor": {
+      "type": "string",
+      "title": "Stage model: pr-monitor",
+      "description": "Model for the pr-monitor stage. Use default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, an explicit model ID (e.g. Gemini Helium (High)), or relay:<model> (e.g. relay:deepseek-41-flash).",
+      "default": "default"
+    },
+    "orch_model_ops": {
+      "type": "string",
+      "title": "Stage model: ops",
+      "description": "Model for orch-ops mechanical commands. Use default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, an explicit model ID (e.g. Gemini Helium (High)), or relay:<model> (e.g. relay:deepseek-41-flash).",
+      "default": "default"
     },
     "tldr_enabled": {
       "type": "boolean",

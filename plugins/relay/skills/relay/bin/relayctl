@@ -1637,6 +1637,31 @@ async function handlePs(flags, positionals, cfgDetails, env = process.env) {
   process.stdout.write(`${formatPsTable(shown, { secrets, now: Date.now() })}\n`);
 }
 
+function readStartTextFile(rawPath, flagName, home) {
+  const trimmed = String(rawPath ?? '').trim();
+  if (!trimmed) {
+    throw new Error(`Flag ${flagName} requires a non-empty file path`);
+  }
+  const resolved = path.resolve(expandHome(trimmed, home));
+  let st;
+  try {
+    st = fs.statSync(resolved);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new Error(`File not found for ${flagName}: ${resolved}`);
+    }
+    throw new Error(`Failed to read ${flagName} (${resolved}): ${err?.message || String(err)}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`Refusing to read non-regular file for ${flagName}: ${resolved}`);
+  }
+  try {
+    return fs.readFileSync(resolved, 'utf8');
+  } catch (err) {
+    throw new Error(`Failed to read ${flagName} (${resolved}): ${err?.message || String(err)}`);
+  }
+}
+
 function printHelp() {
   process.stdout.write(`relayctl — CLI client for relayd async Codex worker multiplexer
 
@@ -1657,11 +1682,11 @@ Usage:
   relayctl models rm <name> [--json]
   relayctl models default <name> [--json]
   relayctl ps [--all | --active | --done] [--limit <N>] [--no-spawn] [--json]
-  relayctl start --prompt <text> [--cwd <dir>] [--model <id>] [--base-url <url>]
-                 [--api-key <key>] [--wire-mode <chat_bridge|responses>]
+  relayctl start (--prompt <text> | --prompt-file <path>) [--cwd <dir>] [--model <id>]
+                 [--base-url <url>] [--api-key <key>] [--wire-mode <chat_bridge|responses>]
                  [--max-concurrent <1..64>] [--read-only]
                  [--sandbox <read-only|workspace-write|danger-full-access>]
-                 [--instructions <text>] [--caller <id>]
+                 [--instructions <text> | --instructions-file <path>] [--caller <id>]
                  [--caller-host <auto|claude|codex|agy>]
   relayctl send --job <job_id> --message <message>
   relayctl send <job_id> [--] <message>
@@ -1802,10 +1827,35 @@ async function main() {
   }
 
   if (command === 'start') {
-    const prompt = flags.prompt ?? positionals.join(' ');
-    if (!prompt || !String(prompt).trim()) {
-      throw new Error('start requires --prompt <text> or a positional prompt');
+    if (flags.prompt !== undefined && flags['prompt-file'] !== undefined) {
+      throw new Error('Options --prompt and --prompt-file are mutually exclusive');
     }
+    if (flags.instructions !== undefined && flags['instructions-file'] !== undefined) {
+      throw new Error('Options --instructions and --instructions-file are mutually exclusive');
+    }
+
+    let prompt;
+    if (flags['prompt-file'] !== undefined) {
+      prompt = readStartTextFile(flags['prompt-file'], '--prompt-file', cfg.paths.home);
+      if (!prompt.trim()) {
+        throw new Error(
+          `Prompt file is empty: ${path.resolve(expandHome(String(flags['prompt-file']).trim(), cfg.paths.home))}`,
+        );
+      }
+    } else {
+      prompt = flags.prompt ?? positionals.join(' ');
+      if (!prompt || !String(prompt).trim()) {
+        throw new Error('start requires --prompt <text>, --prompt-file <path>, or a positional prompt');
+      }
+    }
+
+    let developerInstructions;
+    if (flags['instructions-file'] !== undefined) {
+      developerInstructions = readStartTextFile(flags['instructions-file'], '--instructions-file', cfg.paths.home);
+    } else if (flags.instructions !== undefined) {
+      developerInstructions = String(flags.instructions);
+    }
+
     let validatedSandbox;
     if (flags.sandbox !== undefined) {
       const sb = String(flags.sandbox).trim();
@@ -1857,7 +1907,7 @@ async function main() {
     if (validatedSandbox !== undefined) {
       rpcParams.sandbox = validatedSandbox;
     }
-    if (flags.instructions) rpcParams.developer_instructions = flags.instructions;
+    if (developerInstructions) rpcParams.developer_instructions = developerInstructions;
     if (flags['caller-host']) rpcParams.caller_host = flags['caller-host'];
     const result = await rpcCall(cfg.paths.socketPath, 'start', rpcParams, 15_000);
     process.stdout.write(`${JSON.stringify(result)}\n`);

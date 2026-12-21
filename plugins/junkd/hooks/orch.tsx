@@ -9,7 +9,7 @@ import type { HideInput, OpenInput, SetResult, ShowInput } from './feature'
 import { isSets, shutSet } from './set'
 import { O, PREFIX, applyOrchSettings, coerce, guardActive, isField, orchGuard, orchSpawn, recipient, transcriptTokens, type AgentRecord, type OrchState } from './orch-lib'
 import { orchView, stagesView, type Els } from './orch-views'
-import { declaresSecurity, hasStageFlags, isRun, isUnattended, stageArgs, stageRows, unsupportedBackend, type StageRow } from './orch-stages'
+import { STAGE_MODEL_FIELD, declaresSecurity, hasModelFlags, hasStageFlags, isRun, isUnattended, nextStageModel, stageArgs, stageRows, unsupportedBackend, type StageRow } from './orch-stages'
 import { configKey, configKeys, fieldOf, groupOptions, keyOf } from './settings'
 import { toolsSpawned } from './tools-pane'
 import { dashboardAgentStop, dashboardClose, dashboardOpen, dashboardRetime, dashboardSpawned } from './dashboard.tsx'
@@ -486,8 +486,8 @@ export function registerOrch(on: On, options: Record<string, unknown>): void {
       await togglePane($)
       return {}
     }
-    // A run the person typed, its stages not given: the stage picker first.
-    if (e.origin.kind === 'composer' && isRun(e.args) && !hasStageFlags(e.args) && !isUnattended(e.args)) return pickStages($, e, () => next(e))
+    // A run the person typed, its stages/models not given: the stage picker first.
+    if (e.origin.kind === 'composer' && isRun(e.args) && !hasStageFlags(e.args) && !hasModelFlags(e.args) && !isUnattended(e.args)) return pickStages($, e, () => next(e))
     return next(e)
   })
 
@@ -507,6 +507,12 @@ export function registerOrch(on: On, options: Record<string, unknown>): void {
       flip: id => {
         const row = p.rows.find(r => r.id === id)
         if (row && !row.locked) row.on = !row.on
+        redraw($)
+        void focusRun($)
+      },
+      cycleModel: id => {
+        const row = p.rows.find(r => r.id === id)
+        if (row && STAGE_MODEL_FIELD[id]) row.model = nextStageModel(row.model)
         redraw($)
         void focusRun($)
       },

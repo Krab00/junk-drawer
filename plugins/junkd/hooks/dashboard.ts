@@ -226,7 +226,7 @@ export function stateOf(status: AgentInfo['status'] | undefined): AgentState {
   return 'running'
 }
 
-export const shortModel = (model: string) => /fable|opus|sonnet|haiku/i.exec(model)?.[0].toLowerCase() ?? (model || '—')
+export const shortModel = (model: string) => /fable|opus|sonnet|haiku|carbon|neon|helium|hydrogen/i.exec(model)?.[0].toLowerCase() ?? (model || '—')
 // Context tokens as the page draws them: `148k`, `—` when unknown.
 export const ctxText = (tokens: number | undefined) => (tokens === undefined || !Number.isFinite(tokens) ? '—' : tokens < 1000 ? String(Math.round(tokens)) : `${Math.round(tokens / 1000)}k`)
 // A tool call as an agent's last step: the tool and what it was about, one line, at most 80 characters.

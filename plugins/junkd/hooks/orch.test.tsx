@@ -6,10 +6,10 @@
 import { expect, test } from 'claude-code/testing'
 import type { Engine, Mounted, Plugin } from 'claude-code/testing'
 import type { Args, On } from 'claude-code'
-import { O, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
+import { O, ORCH_MODEL_DEFAULTS, ORCH_MODEL_FIELDS, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, parseStageModel, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
 import { orchCatchDeny } from './orch'
 import { rowsOf } from './settings'
-import { declaresSecurity, hasStageFlags, isRun, isUnattended, stageArgs, stageRows, unsupportedBackend } from './orch-stages'
+import { declaresSecurity, hasModelFlags, hasStageFlags, isRun, isUnattended, modelArgs, nextStageModel, stageArgs, stageRows, unsupportedBackend } from './orch-stages'
 
 // O as the module defines it, before any test or load writes to it: the auto-merge rows start off.
 const O_AT_IMPORT = { ...O }
@@ -19,7 +19,7 @@ const OPUS = 'claude-opus-5-5'
 const BIN = '/p/bin/'
 const RELAY_TOOLS = ['mcp__relay__WorkerStart', 'mcp__relay__WorkerSend', 'mcp__relay__WorkerStatus', 'mcp__relay__WorkerCancel', 'mcp__relay__WorkerDoctor'] as const
 const DEFAULT_DELEGATE_TOOLS = RELAY_TOOLS.join(',')
-const on_: OrchValues = { enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS }
+const on_: OrchValues = { enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, ...ORCH_MODEL_DEFAULTS }
 const main = (tool: string, args: Record<string, unknown> = {}) => ({ tool, ...args })
 const REPO = '/repo'
 const st = (s: Partial<OrchState> = {}): OrchState => ({ model: FABLE, binDir: BIN, configDir: CFG, repo: REPO, ...s })
@@ -459,6 +459,8 @@ test('Agent: only opus, sonnet or haiku, or a junkd: type without a model; never
   expect(agent({ model: 'haiku' })).toBeUndefined()
   expect(agent({ subagent_type: 'general-purpose', model: ' Opus ' })).toBeUndefined()
   expect(agent({ subagent_type: 'junkd:orch-ops' })).toBeUndefined()
+  expect(agent({ subagent_type: 'junkd:implementer', model: 'opus' })).toBeUndefined()
+  expect(agent({ subagent_type: 'junkd:implementer', model: 'sonnet' })).toBeUndefined()
   expect(agent({ subagent_type: 'junkd:implementer', model: 'haiku' })).toBeUndefined()
   expect(agent({ model: 'fable' })).toMatch(/needs the user's ask and allow_fable_agents on/)
   // allow_fable_agents (the user asked): an explicit fable or Fable id passes; a fork, inherit or no model still don't
@@ -578,11 +580,11 @@ test('T35: a recipient is trimmed and its id read in lower case, so a known suba
 
 test('settings: defaults for missing or wrong types, the number rows clamped to their bounds at load', () => {
   applyOrchSettings({})
-  expect({ ...O }).toEqual({ enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS })
-  applyOrchSettings({ enabled: false, guard: 'always', implementer_ctx_k: 5000, allow_fable_agents: true, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 99, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 121, stall_minutes: 500, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One, mcp__b__Two' })
-  expect({ ...O }).toEqual({ enabled: false, guard: 'always', allow_fable_agents: true, implementer_ctx_k: 1000, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 10, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 120, stall_minutes: 120, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One,mcp__b__Two' })
-  applyOrchSettings({ enabled: 'yes', guard: 'sometimes', implementer_ctx_k: 10.4, allow_fable_agents: 'yes', ui_review: 'no', monitor_pr: 'on', inject_rules: 1, rounds: 0, claude_md: 'true', watchdog: 'on', idle_stop: 1, idle_stop_minutes: 0, stall_minutes: 'x', auto_merge: 'on', merge_method: 'fast-forward', auto_merge_allow_pm_review: 1, delegate_tools: 42 })
-  expect({ ...O }).toEqual({ enabled: false, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 50, ui_review: false, monitor_pr: false, inject_rules: false, rounds: 1, claude_md: false, watchdog: false, idle_stop: false, idle_stop_minutes: 1, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS })
+  expect({ ...O }).toEqual({ enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, ...ORCH_MODEL_DEFAULTS })
+  applyOrchSettings({ enabled: false, guard: 'always', implementer_ctx_k: 5000, allow_fable_agents: true, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 99, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 121, stall_minutes: 500, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One, mcp__b__Two', model_implement: 'sonnet', model_verify: 'Gemini Helium (High)', model_ops: 'relay:mistral-nano' })
+  expect({ ...O }).toEqual({ enabled: false, guard: 'always', allow_fable_agents: true, implementer_ctx_k: 1000, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 10, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 120, stall_minutes: 120, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One,mcp__b__Two', ...ORCH_MODEL_DEFAULTS, model_implement: 'sonnet', model_verify: 'Gemini Helium (High)', model_ops: 'relay:mistral-nano' })
+  applyOrchSettings({ enabled: 'yes', guard: 'sometimes', implementer_ctx_k: 10.4, allow_fable_agents: 'yes', ui_review: 'no', monitor_pr: 'on', inject_rules: 1, rounds: 0, claude_md: 'true', watchdog: 'on', idle_stop: 1, idle_stop_minutes: 0, stall_minutes: 'x', auto_merge: 'on', merge_method: 'fast-forward', auto_merge_allow_pm_review: 1, delegate_tools: 42, model_implement: 'opus; rm -rf /', model_verify: 123 })
+  expect({ ...O }).toEqual({ enabled: false, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 50, ui_review: false, monitor_pr: false, inject_rules: false, rounds: 1, claude_md: false, watchdog: false, idle_stop: false, idle_stop_minutes: 1, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, ...ORCH_MODEL_DEFAULTS })
   // claude_md at load, one assertion per value: only a JSON true is on (the default is off)
   for (const [v, want] of [[true, true], [undefined, false], [false, false], ['true', false], ['on', false], [1, false], [null, false]] as const) {
     applyOrchSettings(v === undefined ? {} : { claude_md: v })
@@ -680,10 +682,58 @@ test('coerce: one check for every write path; the exact bounds of the number row
 })
 
 test("SCHEMA is settings.ts's orch rows, by field and in manifest order: enabled first, the guard and the merge method the choice rows", () => {
-  expect(SCHEMA.map(f => f.key)).toEqual(['enabled', 'guard', 'allow_fable_agents', 'implementer_ctx_k', 'ui_review', 'monitor_pr', 'inject_rules', 'rounds', 'claude_md', 'dashboard_refresh', 'dashboard_window_h', 'watchdog', 'idle_stop', 'idle_stop_minutes', 'stall_minutes', 'auto_merge', 'merge_method', 'auto_merge_allow_pm_review', 'delegate_tools'])
+  expect(SCHEMA.map(f => f.key)).toEqual(['enabled', 'guard', 'allow_fable_agents', 'implementer_ctx_k', 'ui_review', 'monitor_pr', 'inject_rules', 'rounds', 'claude_md', 'dashboard_refresh', 'dashboard_window_h', 'watchdog', 'idle_stop', 'idle_stop_minutes', 'stall_minutes', 'auto_merge', 'merge_method', 'auto_merge_allow_pm_review', 'delegate_tools', ...ORCH_MODEL_FIELDS])
   expect(SCHEMA.map(f => ({ ...f, key: `orch_${f.key}` }))).toEqual(rowsOf('orch').map(({ group: _g, field: _f, ...f }) => f))
   expect(SCHEMA.filter(f => f.options).map(f => [f.key, f.options])).toEqual([['guard', ['fable', 'always', 'off']], ['merge_method', ['squash', 'merge', 'rebase']]])
   expect(SCHEMA.filter(f => f.key.startsWith('auto_merge') || f.key === 'merge_method').map(f => [f.key, f.default, f.main])).toEqual([['auto_merge', false, false], ['merge_method', 'merge', false], ['auto_merge_allow_pm_review', false, false]])
+})
+
+test('stage model validation: parseStageModel & coerce accept default/native/named/relay models and reject shell metacharacters', () => {
+  for (const [raw, want] of [
+    ['', 'default'],
+    ['   ', 'default'],
+    ['default', 'default'],
+    ['DEFAULT', 'default'],
+    ['opus', 'opus'],
+    [' Sonnet ', 'sonnet'],
+    ['haiku', 'haiku'],
+    ['fable', 'fable'],
+    ['inherit', 'inherit'],
+    ['pro', 'pro'],
+    ['flash', 'flash'],
+    ['flash_lite', 'flash_lite'],
+    ['Gemini Helium (High)', 'Gemini Helium (High)'],
+    ['Gemini Helium (XHigh)', 'Gemini Helium (XHigh)'],
+    ['Orchestrator (Neon)', 'Orchestrator (Neon)'],
+    ['gemini-helium-high', 'gemini-helium-high'],
+    ['claude-opus-5-5-high', 'claude-opus-5-5-high'],
+    ['relay:deepseek-41-flash', 'relay:deepseek-41-flash'],
+    ['relay:mistral-nano', 'relay:mistral-nano'],
+  ] as const) {
+    expect(parseStageModel(raw), raw).toBe(want)
+    expect(coerce('model_implement', raw), raw).toEqual({ value: want })
+  }
+  for (const bad of [
+    'opus; rm -rf /',
+    '$(whoami)',
+    '`id`',
+    'opus | cat',
+    'opus\nsonnet',
+    '-leading-dash',
+    'relay:',
+    'relay:bad name',
+    'relay:foo;bar',
+    'RELAY:deepseek-41-flash',
+    'a'.repeat(81),
+    123,
+    true,
+    null,
+    ['opus'],
+  ]) {
+    expect(parseStageModel(bad), String(bad)).toBeUndefined()
+    const c = coerce('model_implement', bad)
+    expect(c.error, String(bad)).toMatch(/not a valid model_implement/)
+  }
 })
 
 test('enabled off: the guard holds nothing, whatever guard says; no spawn is refused; the .catch lets every call through', () => {
@@ -1559,7 +1609,7 @@ test("the script's answer: an updated line is a toast, up to date or skipped is 
 
 // ------------------------------------------------------------------ $.junkd's orch rows and the pane
 
-const MANIFEST_KEYS = ['orch_enabled', 'orch_guard', 'orch_allow_fable_agents', 'orch_implementer_ctx_k', 'orch_ui_review', 'orch_monitor_pr', 'orch_inject_rules', 'orch_rounds', 'orch_claude_md', 'orch_dashboard_refresh', 'orch_dashboard_window_h', 'orch_watchdog', 'orch_idle_stop', 'orch_idle_stop_minutes', 'orch_stall_minutes', 'orch_auto_merge', 'orch_merge_method', 'orch_auto_merge_allow_pm_review', 'orch_delegate_tools']
+const MANIFEST_KEYS = ['orch_enabled', 'orch_guard', 'orch_allow_fable_agents', 'orch_implementer_ctx_k', 'orch_ui_review', 'orch_monitor_pr', 'orch_inject_rules', 'orch_rounds', 'orch_claude_md', 'orch_dashboard_refresh', 'orch_dashboard_window_h', 'orch_watchdog', 'orch_idle_stop', 'orch_idle_stop_minutes', 'orch_stall_minutes', 'orch_auto_merge', 'orch_merge_method', 'orch_auto_merge_allow_pm_review', 'orch_delegate_tools', ...ORCH_MODEL_FIELDS.map(f => `orch_${f}`)]
 
 test("$.junkd: the orch calls answer; schema's orch rows mirror the manifest; get answers the defaults; guard is the choice row", WITH_FRAME, async ($, on) => {
   world(on)
@@ -2023,7 +2073,7 @@ test('orch_delegate_tools: guard allows configured exact tools without bypassing
     const ui = await $.ui.mount({ plugin: 'junkd', surface, ...PANE })
     const t = await texts(ui)
     expect(t).toContain('Main-loop delegate tools')
-    expect(t).toContain('a-r')
+    expect(t).toContain('a-z')
     const buttons = await ui.findAll({ type: 'Button' })
     expect(buttons.find(b => b.key === 'orch:delegate_tools-focus')?.props.hotkey).toBe('r')
     expect(buttons.find(b => b.key === 'orch:auto_merge_allow_pm_review')?.props.hotkey).toBe('p')
@@ -2151,13 +2201,25 @@ test('stages: rows and defaults by run; the args a pick runs with; the config\'s
     expect(ids(args, undefined, true), args).toEqual(['implement!=1', 'verify!=1', 'test-audit=1', 'ui=1', 'e2e=1', 'test-plan=0', 'security=1', 'direction=1', 'pr-monitor=0'])
   for (const args of ['batch 3', 'chain 2', 'T-1 T-2', 'tall order', '', 'make all buttons blue', 'free remove all debug logs', 'free fix it --single-pr']) expect(ids(args).some(x => x.startsWith('direction')), args).toBe(false)
   const rows = stageRows('all', { ui_review: true, monitor_pr: false }, true)
-  expect(stageArgs('all', rows)).toBe('all --skip none')
+  expect(stageArgs('all', rows)).toBe('all --skip none --models default')
   rows.find(r => r.id === 'test-audit')!.on = false
   rows.find(r => r.id === 'direction')!.on = false
   rows.find(r => r.id === 'test-plan')!.on = true
   rows.find(r => r.id === 'pr-monitor')!.on = true
-  expect(stageArgs(' all ', rows)).toBe('all --skip test-audit,direction --with test-plan,pr-monitor')
-  expect(stageArgs('', stageRows('', { ui_review: true, monitor_pr: false }, false))).toBe('--skip none')
+  expect(stageArgs(' all ', rows)).toBe('all --skip test-audit,direction --with test-plan,pr-monitor --models default')
+  expect(stageArgs('', stageRows('', { ui_review: true, monitor_pr: false }, false))).toBe('--skip none --models default')
+  const customRows = stageRows('all', { ui_review: true, monitor_pr: false, model_implement: 'sonnet', model_verify: 'opus' }, false)
+  expect(customRows.find(r => r.id === 'implement')?.model).toBe('sonnet')
+  expect(customRows.find(r => r.id === 'verify')?.model).toBe('opus')
+  expect(customRows.find(r => r.id === 'ui')?.model).toBe('default')
+  expect(modelArgs(customRows)).toBe('--models implement=sonnet,verify=opus')
+  expect(stageArgs('all', customRows)).toBe('all --skip none --models implement=sonnet,verify=opus')
+  expect(stageArgs('all --models implement=haiku', customRows)).toBe('all --models implement=haiku --skip none')
+  expect(nextStageModel('default')).toBe('opus')
+  expect(nextStageModel('opus')).toBe('sonnet')
+  expect(nextStageModel('sonnet')).toBe('haiku')
+  expect(nextStageModel('haiku')).toBe('default')
+  expect(nextStageModel('relay:deepseek-41-flash')).toBe('default')
   expect(declaresSecurity('---\nbackend: adhoc\ncapabilities:\n  web: { run: "x" }\n  security: { severity: high }\n---\n')).toBe(true)
   expect(declaresSecurity('---\ncapabilities:\r\n  security: { severity: low }\r\n---\r\n')).toBe(true)
   expect(declaresSecurity('---\ncapabilities:\n  web: { run: "x" }\nsecurity: { severity: high }\n---\n')).toBe(false) // not under capabilities
@@ -2171,6 +2233,8 @@ test('stages: rows and defaults by run; the args a pick runs with; the config\'s
   for (const args of ['', 'all', 'T-1', 'panel-fix the header', 'batch 2']) expect(isRun(args), args).toBe(true)
   for (const args of ['all --skip none', 'all --with test-plan', '--skip=ui', 'T-1 --skip e2e --rounds 2']) expect(hasStageFlags(args), args).toBe(true)
   for (const args of ['all', 'skip the header', 'all --skipper', '--without x']) expect(hasStageFlags(args), args).toBe(false)
+  for (const args of ['all --models default', 'all --models implement=sonnet', '--models=verify=opus']) expect(hasModelFlags(args), args).toBe(true)
+  for (const args of ['all', 'all --model opus', 'models check']) expect(hasModelFlags(args), args).toBe(false)
   expect(isUnattended('all --unattended')).toBe(true)
   expect(isUnattended('all --unattended-ish')).toBe(false)
 })
@@ -2209,12 +2273,16 @@ test('a typed run opens the picker focused and answers itself: rows as [x]/[ ], 
     expect(t).toMatch(/\[x\] implement +\n?/)
     expect(t).toContain('locked')
     const buttons = await ui.findAll({ type: 'Button' })
-    expect(buttons.filter(b => b.props.hotkey !== undefined).map(b => `${b.props.hotkey}:${b.key}`)).toEqual(
+    expect(buttons.filter(b => b.props.hotkey !== undefined && /^[a-z]$/.test(String(b.props.hotkey))).map(b => `${b.props.hotkey}:${b.key}`)).toEqual(
       ['a:stage:test-audit', 'b:stage:ui', 'c:stage:e2e', 'd:stage:test-plan', 'e:stage:direction', 'f:stage:pr-monitor', 'r:stages:run', 'q:stages:cancel'],
     )
-    expect(buttons.some(b => /implement|verify/.test(b.key ?? ''))).toBe(false) // implement and verify: no key
+    expect(buttons.filter(b => /^[1-9]$/.test(String(b.props.hotkey ?? ''))).map(b => `${b.props.hotkey}:${b.key}`)).toEqual(
+      ['1:stage-model:implement', '2:stage-model:verify', '3:stage-model:ui', '4:stage-model:test-plan', '5:stage-model:direction', '6:stage-model:pr-monitor'],
+    )
+    expect(buttons.some(b => /^stage:(implement|verify)$/.test(b.key ?? ''))).toBe(false) // implement and verify: no flip key
     expect(buttons.find(b => b.key === 'stage:test-plan')?.props.label).toMatch(/^\[ \] test-plan/)
     expect(buttons.find(b => b.key === 'stage:ui')?.props.label).toMatch(/^\[x\] ui/)
+    expect(buttons.find(b => b.key === 'stage-model:implement')?.props.label).toMatch(/^\[default\]/)
     await ui.unmount()
   }
 })
@@ -2276,14 +2344,19 @@ test('a letter flips its row; run starts the same command again with --skip and 
     expect((await ui.find({ key: 'stage:test-audit' }))?.props.label).toMatch(/^\[ \] test-audit/)
     expect(await texts(ui)).toContain('default on')
     await ui.press({ key: 'stages:run' })
-    expect(ran).toEqual(['all --skip test-audit --with test-plan'])
+    expect(ran).toEqual(['all --skip test-audit --with test-plan --models default'])
     await ui.unmount()
   }
   ran.splice(0)
   await orchCmd($, 'T-1 --rounds 2')
   const ui = await $.ui.mount({ plugin: 'junkd', surface: 'terminal' as Surface, ...STAGES_PANE })
+  await hotkey(ui, '1') // implement: default -> opus
+  await hotkey(ui, '1') // implement: opus -> sonnet
+  await hotkey(ui, '2') // verify: default -> opus
+  expect((await ui.find({ key: 'stage-model:implement' }))?.props.label).toMatch(/^\[sonnet\]/)
+  expect((await ui.find({ key: 'stage-model:verify' }))?.props.label).toMatch(/^\[opus\]/)
   await hotkey(ui, 'r')
-  expect(ran).toEqual(['T-1 --rounds 2 --skip none'])
+  expect(ran).toEqual(['T-1 --rounds 2 --skip none --models implement=sonnet,verify=opus'])
   await ui.unmount()
   expect(stagesOpens(rec)).toBe(3)
   expect(stagesCloses(rec)).toBe(3)
@@ -2315,19 +2388,19 @@ test('no picker when the stages are given, the run is unattended, nobody typed i
   const { rec, ran } = pickerWorld(on)
   on('command.run', { command: 'junkd:dashboard' }, () => ({ text: 'dash' }))
   await start($)
-  for (const args of ['all --skip none', 'all --skip ui,e2e', 'T-1 --with test-plan', 'batch 2 --skip=ui', 'all --unattended']) {
+  for (const args of ['all --skip none', 'all --skip ui,e2e', 'T-1 --with test-plan', 'batch 2 --skip=ui', 'all --models default', 'all --models implement=sonnet', 'all --unattended']) {
     expect(await orchCmd($, args), args).toEqual({ text: `downstream ${args}` })
   }
   for (const kind of ['scheduled-trigger', 'sdk', 'plugin'] as const) {
     const origin = kind === 'plugin' ? { kind, name: 'x' } : { kind }
     await $.command.run({ command: 'junkd:orch', args: 'all', origin, presentation: { isFullscreen: false, columns: 120 } } as Args<'command.run'>)
   }
-  expect(ran).toEqual(['all --skip none', 'all --skip ui,e2e', 'T-1 --with test-plan', 'batch 2 --skip=ui', 'all --unattended', 'all', 'all', 'all'])
+  expect(ran).toEqual(['all --skip none', 'all --skip ui,e2e', 'T-1 --with test-plan', 'batch 2 --skip=ui', 'all --models default', 'all --models implement=sonnet', 'all --unattended', 'all', 'all', 'all'])
   await orchCmd($, 'panel')
   expect(rec.opened).toEqual(['orch'])
   await orchCmd($, 'watchdog off')
   expect(stagesOpens(rec)).toBe(0)
-  expect(ran.length).toBe(8)
+  expect(ran.length).toBe(10)
 })
 
 test('fallback: a picker that is not placed, not listed, or never gets the keys passes the command through unchanged and leaves no pane', async ($, on) => {

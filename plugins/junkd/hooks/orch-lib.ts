@@ -1,7 +1,9 @@
 // orch's `$`-free half: the settings and the main-loop guard. orch.tsx does the awaits (the main loop's
 // model, the config dir, whether a Write target exists, the SendMessage target's record) and passes the values in.
-import type { JunkdOrchField as OrchField, JunkdOrchGuard as OrchGuard, JunkdMergeMethod as MergeMethod } from '../types'
+import type { JunkdOrchField as OrchField, JunkdOrchGuard as OrchGuard, JunkdMergeMethod as MergeMethod, JunkdOrchModelField as OrchModelField } from '../types'
 import { rowsOf } from './settings'
+
+export type { OrchModelField }
 
 // One row of the orch group as this file and orch-views.tsx read it: the field (not the `orch_` row key).
 export type OrchSchemaEntry = {
@@ -56,17 +58,61 @@ export const ORCH_RANGE: Record<OrchNumberField, readonly [number, number]> = { 
 // two number rows refuse a value out of their bounds.
 export const CLAMPED: ReadonlySet<string> = new Set(['idle_stop_minutes', 'stall_minutes'])
 const clampTo = (key: OrchNumberField, n: number) => Math.min(ORCH_RANGE[key][1], Math.max(ORCH_RANGE[key][0], Math.round(n)))
+export type OrchModelValues = Record<OrchModelField, string>
+export const ORCH_MODEL_FIELDS: readonly OrchModelField[] = [
+  'model_task_draft',
+  'model_implement',
+  'model_verify',
+  'model_ui',
+  'model_test_plan',
+  'model_security',
+  'model_direction',
+  'model_pr_monitor',
+  'model_ops',
+]
+const ORCH_MODEL_FIELD_SET: ReadonlySet<string> = new Set(ORCH_MODEL_FIELDS)
+export const isModelField = (key: unknown): key is OrchModelField => typeof key === 'string' && ORCH_MODEL_FIELD_SET.has(key)
+export const ORCH_MODEL_DEFAULTS: OrchModelValues = {
+  model_task_draft: 'default',
+  model_implement: 'default',
+  model_verify: 'default',
+  model_ui: 'default',
+  model_test_plan: 'default',
+  model_security: 'default',
+  model_direction: 'default',
+  model_pr_monitor: 'default',
+  model_ops: 'default',
+}
+const NATIVE_STAGE_MODELS = new Set(['default', 'opus', 'sonnet', 'haiku', 'fable', 'inherit', 'pro', 'flash', 'flash_lite'])
+const RELAY_STAGE_MODEL = /^relay:[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$/
+const NAMED_STAGE_MODEL = /^[A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,79}$/
+
+// Validates and normalizes a per-stage model override ("" / "default" -> "default", native Claude/agy aliases,
+// explicit model IDs such as "Gemini Helium (High)", or "relay:<model>"). Returns undefined on invalid input.
+export function parseStageModel(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const s = raw.trim()
+  if (s === '') return 'default'
+  if (/[\r\n\t]/.test(s)) return undefined
+  const low = s.toLowerCase()
+  if (low === 'default') return 'default'
+  if (low.startsWith('relay:')) return RELAY_STAGE_MODEL.test(s) ? s : undefined
+  if (NATIVE_STAGE_MODELS.has(low)) return low
+  return NAMED_STAGE_MODEL.test(s) ? s : undefined
+}
+
 export type OrchValues = {
   enabled: boolean; guard: OrchGuard; allow_fable_agents: boolean; implementer_ctx_k: number; ui_review: boolean; monitor_pr: boolean; inject_rules: boolean; rounds: number; claude_md: boolean
   watchdog: boolean; idle_stop: boolean; idle_stop_minutes: number; stall_minutes: number
   auto_merge: boolean; merge_method: MergeMethod; auto_merge_allow_pm_review: boolean; delegate_tools: string
-} & DashValues
+} & DashValues & OrchModelValues
 export const DEFAULT_DELEGATE_TOOLS = 'mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor'
 const DELEGATE_TOOL = /^[A-Za-z0-9_.-]+$/
 export const O: OrchValues = {
   enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false,
   watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, ...DASH_DEFAULTS,
   auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS,
+  ...ORCH_MODEL_DEFAULTS,
 }
 
 // Parses comma-separated exact tool names, a JSON array string of them, or a string[] (empty = none).
@@ -129,6 +175,12 @@ export function coerce(key: OrchField, raw: unknown): Coerced {
       ? { value: parsed.join(',') }
       : { error: `${String(raw)} is not a valid delegate_tools (comma-separated exact tool names, or empty)` }
   }
+  if (isModelField(key)) {
+    const parsed = parseStageModel(raw)
+    return parsed !== undefined
+      ? { value: parsed }
+      : { error: `${String(raw)} is not a valid ${key} (default, opus|sonnet|haiku|fable, inherit|pro|flash|flash_lite, model ID, or relay:<model>)` }
+  }
   if (isDashField(key)) {
     const n = asNumber(raw)
     const [lo, hi] = DASH_RANGE[key]
@@ -167,6 +219,10 @@ export function applyOrchSettings(v: Record<string, unknown>): void {
   O.merge_method = m.error === undefined ? (m.value as MergeMethod) : 'merge'
   const d = parseDelegateTools(v.delegate_tools)
   O.delegate_tools = d !== undefined ? d.join(',') : DEFAULT_DELEGATE_TOOLS
+  for (const key of ORCH_MODEL_FIELDS) {
+    const parsed = parseStageModel(v[key])
+    O[key] = parsed ?? 'default'
+  }
   for (const key of ['implementer_ctx_k', 'rounds', 'idle_stop_minutes', 'stall_minutes'] as const) {
     const x = v[key]
     const n = Math.round(typeof x === 'number' ? x : typeof x === 'string' && x.trim() ? Number(x) : NaN)

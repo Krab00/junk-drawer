@@ -133,6 +133,10 @@ out_dir = pathlib.Path(sys.argv[2])
 plugin_sel = sys.argv[3]
 do_validate = sys.argv[4] == "1"
 
+# Static tier fallbacks for agents/*.md frontmatter. `agy plugin validate --strict`
+# accepts ONLY these 4 tier values (inherit, pro, flash, flash_lite). Concrete runtime
+# models (e.g. `Gemini Helium (High)`, `Gemini Hydrogen (High)`, `relay:<alias>`) are
+# passed at runtime via per-stage model configuration (`orch_model_*`, `--models`, `STEER`).
 MODEL_MAP = {
     "opus": "pro",
     "sonnet": "flash",
@@ -143,8 +147,9 @@ MODEL_MAP = {
     "inherit": "inherit",
 }
 
-# Roles that should inherit the active session model (e.g. Gemini 4 Carbon) so
-# verification and spec drafting run on a stronger independent model than the
+# Static default fallback overrides: these roles inherit the active session model
+# (e.g. Gemini 4 Carbon) when no per-stage runtime model (`orch_model_*`) is configured,
+# so verification and spec drafting run on a stronger independent model than the
 # `pro` (Gemini 4 Hydrogen XHigh) coding implementers.
 ROLE_MODEL_OVERRIDE = {
     "verify-coordinator": "inherit",

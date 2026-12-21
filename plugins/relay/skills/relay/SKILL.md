@@ -4,7 +4,7 @@ description: Spawn, steer, monitor, pause/answer (ask_boss), and resume concurre
 argument-hint: "[init | config | models | ps | start | send | status | wait | inbox | cancel | subscribe | context | mcp | doctor | shutdown]"
 ---
 
-# relay (0.3.1)
+# relay (0.3.2)
 
 `relay` orchestrates concurrent, non-blocking background workers multiplexed over a single `codex app-server` daemon (`./bin/relayd`) driven by `./bin/relayctl`. Its built-in loopback HTTP bridge translates OpenAI Responses API calls (`POST /v1/responses`) into streaming `/v1/chat/completions` SSE for any configured OpenAI-compatible gateway or passes `/v1/responses` through directly (`wire_mode = "responses"`).
 
@@ -30,7 +30,7 @@ Invoke `./bin/relayctl` directly from this skill directory (`/relay:relay`, wher
    ```bash
    ./bin/relayctl start --cwd <dir> --caller-host agy --model <name> --prompt "<task>"
    ```
-   Pass `--model <name>` (a catalog alias or raw model ID; omit to use the configured default), `--read-only` for parallel audits/reviews in a shared directory, or `--max-concurrent <1..64>` to throttle.
+   Pass `--model <name>` (a catalog alias or raw model ID; omit to use the configured default), `--read-only` for parallel audits/reviews in a shared directory, or `--max-concurrent <1..64>` to throttle. For multi-line briefs or role instructions without shell metacharacters, use `--prompt-file <path>` (mutually exclusive with `--prompt`) and `--instructions-file <path>` (mutually exclusive with `--instructions`).
 2. **Reactive wakeup (never `sleep`-poll)**:
    Run the barrier in the background with `run_command` setting `WaitMsBeforeAsync: 500`:
    ```bash

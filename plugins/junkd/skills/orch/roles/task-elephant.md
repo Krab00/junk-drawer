@@ -39,7 +39,9 @@ total for the original id (split parts included):
 5.  Exit 2: stop and return `failed: task-probe <args>: <stderr line>`.
 
 Then the elephant spawns a fresh `junkd:task-judge` (no `model`; its own is
-pinned). The judge prompt is the `.judge.md` file's whole text, inline. The
+pinned — unless the prompt specifies `model_task_draft` other than `default`, in
+which case pass that model to `junkd:task-judge`, or follow the brief's `relay:`
+instructions when prefixed with `relay:`). The judge prompt is the `.judge.md` file's whole text, inline. The
 judge's reply is in "Judge".
 
 *   Full agreement (`understood M/M`, no `(d):` line, no `(e):` line): the class

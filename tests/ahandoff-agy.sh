@@ -21,7 +21,11 @@ mkdir -p "$base_tmp"
 tmp_raw=$(mktemp -d "$base_tmp/ahandoff-agy-$$.XXXXXX")
 tmp=$(cd "$tmp_raw" && pwd -P)
 
+mock_ls_pid=""
 cleanup() {
+    if [ -n "${mock_ls_pid:-}" ]; then
+        kill -TERM "$mock_ls_pid" 2>/dev/null || true
+    fi
     # Stop any detached supervisors that might still be alive under $tmp
     if [ -d "$tmp" ]; then
         while IFS= read -r pidf; do
@@ -331,6 +335,30 @@ elif scenario == "daemon_cockpit":
     # Stay active briefly so cockpit tests can exercise threshold/pause/resume/stop live
     time.sleep(8)
     emit_turn(cid, "BACKLOG: DRAINED\n")
+
+elif scenario == "running_preserve_answer":
+    if call_idx == 1:
+        cid = "conv-preserve-9999"
+        emit({"event": "init", "conversation_id": cid, "init": {"model": "gemini-2.5-pro"}})
+        ready_file = os.environ.get("MOCK_READY_FILE", "")
+        release_file = os.environ.get("MOCK_RELEASE_FILE", "")
+        if ready_file:
+            with open(ready_file, "w", encoding="utf-8") as rf:
+                rf.write("ready\n")
+        deadline = time.monotonic() + 8.0
+        while release_file and not os.path.exists(release_file) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        emit_turn(
+            cid,
+            "Need confirmation before deploying.",
+            ask_q="Proceed with rollout?",
+        )
+    elif call_idx == 2:
+        assert resume_id == "conv-preserve-9999", f"expected conv-preserve-9999, got {resume_id}"
+        assert "YES_PRESERVED_ANSWER" in prompt, f"preserved answer missing from resume prompt: {prompt}"
+        emit_turn("conv-preserve-9999", "Rollout complete.\nBACKLOG: DRAINED\n")
+    else:
+        sys.exit(2)
 PY
 chmod +x "$mock_agy"
 
@@ -660,18 +688,234 @@ if "${dirty_env[@]}" "$ctl_bin" --repo "$repo_sym2" status >/dev/null 2>&1; then
 fi
 
 # 8c. Individual symlinked files inside .orch/factory/
-for fname in state.json inbox.json runner.pid factory.log; do
+for fname in state.json inbox.json runner.pid factory.log steer.json .steer.lock live-session.json; do
     repo_symf="$tmp/repo_sym_$fname"
     mkdir -p "$repo_symf/.orch/factory"
     ln -s "$victim" "$repo_symf/.orch/factory/$fname"
     if "${dirty_env[@]}" "$ctl_bin" --repo "$repo_symf" threshold 250k >/dev/null 2>&1; then
         fail "ahandoff-ctl accepted symlinked $fname"
     fi
-    if "${dirty_env[@]}" "$run_bin" --repo "$repo_symf" --foreground >/dev/null 2>&1; then
-        fail "ahandoff-run accepted symlinked $fname"
-    fi
+    case "$fname" in
+        state.json|inbox.json|runner.pid|factory.log)
+            if "${dirty_env[@]}" "$run_bin" --repo "$repo_symf" --foreground >/dev/null 2>&1; then
+                fail "ahandoff-run accepted symlinked $fname"
+            fi
+            ;;
+        *)
+            if "${dirty_env[@]}" "$ctl_bin" --repo "$repo_symf" steer "blocked" --no-wake >/dev/null 2>&1; then
+                fail "ahandoff-ctl steer accepted symlinked $fname"
+            fi
+            ;;
+    esac
 done
 [ "$(cat "$victim")" = "SAFE_CONTENT" ] || fail "symlink target victim file was modified!"
+ok
+
+# ---------------------------------------------------------------- 10. Live Steering Queue & Best-Effort LS Wakeup
+repo_steer=$(new_repo "repo 10 steer")
+
+# 10a. Empty message rejected (exit 2)
+ec_empty=0
+"${dirty_env[@]}" "$ctl_bin" --repo "$repo_steer" steer "   " --no-wake >/dev/null 2>&1 || ec_empty=$?
+[ "$ec_empty" -eq 2 ] || fail "empty steer message returned $ec_empty, expected 2"
+
+# 10b. --no-wake queues pending entry in steer.json & --list displays it
+steer_no_wake=$("${dirty_env[@]}" "$ctl_bin" --repo "$repo_steer" steer "odpal TASK-2" --no-wake --json)
+jq -e '
+    .ok == true and
+    (.id | test("^st_[0-9a-f]{12}$")) and
+    .status == "pending" and
+    .delivered_via == null and
+    (.path | endswith("/.orch/factory/steer.json"))
+' <<<"$steer_no_wake" >/dev/null || fail "unexpected steer --no-wake --json output: $steer_no_wake"
+steer_id_1=$(jq -r '.id' <<<"$steer_no_wake")
+
+jq -e --arg id "$steer_id_1" '
+    length == 1 and
+    .[0].id == $id and
+    .[0].msg == "odpal TASK-2" and
+    .[0].source == "cli" and
+    .[0].status == "pending" and
+    .[0].delivered_at == null and
+    .[0].delivered_via == null and
+    (.[0].ts | length > 0)
+' "$repo_steer/.orch/factory/steer.json" >/dev/null ||
+    fail "unexpected steer.json after --no-wake: $(cat "$repo_steer/.orch/factory/steer.json")"
+
+list_txt=$("${dirty_env[@]}" "$ctl_bin" --repo "$repo_steer" steer --list)
+rg -qF "$steer_id_1" <<<"$list_txt" && rg -qF "pending" <<<"$list_txt" && rg -qF "odpal TASK-2" <<<"$list_txt" ||
+    fail "steer --list missing queued entry: $list_txt"
+list_json=$("${dirty_env[@]}" "$ctl_bin" --repo "$repo_steer" steer --list --json)
+jq -e --arg id "$steer_id_1" '.ok == true and (.entries | length == 1) and .entries[0].id == $id' <<<"$list_json" >/dev/null ||
+    fail "steer --list --json unexpected: $list_json"
+ok
+
+# 10c. Best-effort LS wakeup (HTTP 200 -> delivered via ls_wakeup; HTTP 500 & unreachable port -> pending)
+ls_port_file="$tmp/mock_ls_port.txt"
+ls_req_log="$tmp/mock_ls_reqs.jsonl"
+ls_mode_file="$tmp/mock_ls_mode.txt"
+printf '200\n' > "$ls_mode_file"
+: > "$ls_req_log"
+
+python3 - "$ls_port_file" "$ls_req_log" "$ls_mode_file" <<'PY_LS' &
+import http.server
+import json
+import sys
+
+port_file, req_log, mode_file = sys.argv[1], sys.argv[2], sys.argv[3]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = {"raw": raw}
+        rec = {
+            "path": self.path,
+            "content_type": self.headers.get("Content-Type"),
+            "connect_protocol": self.headers.get("Connect-Protocol-Version"),
+            "csrf": self.headers.get("x-antigravity-csrf-token"),
+            "body": body,
+        }
+        with open(req_log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        try:
+            with open(mode_file, "r", encoding="utf-8") as mf:
+                code = int(mf.read().strip())
+        except Exception:
+            code = 200
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b"{}\n")
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w", encoding="utf-8") as pf:
+    pf.write(f"{srv.server_address[1]}\n")
+srv.serve_forever()
+PY_LS
+mock_ls_pid=$!
+
+ls_port=""
+for _ in $(seq 80); do
+    if [ -s "$ls_port_file" ]; then
+        ls_port=$(tr -d '[:space:]' < "$ls_port_file")
+        [ -n "$ls_port" ] && break
+    fi
+    sleep 0.02
+done
+[ -n "$ls_port" ] || fail "mock LS server did not start"
+
+cat > "$repo_steer/.orch/factory/live-session.json" <<JSON
+{
+  "conversation_id": "conv-live-steer-1",
+  "ls_address": "127.0.0.1:${ls_port}",
+  "csrf_token": "csrf-secret-xyz",
+  "pid": 12345,
+  "updated_at": "2026-12-21T08:30:00Z"
+}
+JSON
+
+steer_ok=$("${dirty_env[@]}" "$ctl_bin" --repo "$repo_steer" steer "dorzuc TASK-3 rownolegle" --json)
+steer_id_2=$(jq -r '.id' <<<"$steer_ok")
+jq -e '
+    .ok == true and
+    (.id | test("^st_[0-9a-f]{12}$")) and
+    .status == "delivered" and
+    .delivered_via == "ls_wakeup"
+' <<<"$steer_ok" >/dev/null || fail "unexpected steer HTTP 200 output: $steer_ok"
+
+jq -s -e --arg id "$steer_id_2" '
+    length == 1 and
+    .[0].path == "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage" and
+    .[0].content_type == "application/json" and
+    .[0].connect_protocol == "1" and
+    .[0].csrf == "csrf-secret-xyz" and
+    .[0].body.cascadeId == "conv-live-steer-1" and
+    .[0].body.deliveryStrategy == "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION" and
+    .[0].body.items == [{"text": ("STEER [" + $id + "]: dorzuc TASK-3 rownolegle")}]
+' "$ls_req_log" >/dev/null || fail "mock LS received unexpected request: $(cat "$ls_req_log")"
+
+jq -e --arg id1 "$steer_id_1" --arg id2 "$steer_id_2" '
+    length == 2 and
+    .[0].id == $id1 and .[0].status == "pending" and .[0].delivered_via == null and
+    .[1].id == $id2 and .[1].status == "delivered" and .[1].delivered_via == "ls_wakeup" and (.[1].delivered_at != null)
+' "$repo_steer/.orch/factory/steer.json" >/dev/null ||
+    fail "steer.json not updated atomically after LS HTTP 200: $(cat "$repo_steer/.orch/factory/steer.json")"
+
+# Non-200 response (HTTP 500) -> must stay pending for hook fallback
+printf '500\n' > "$ls_mode_file"
+steer_500=$("${dirty_env[@]}" "$ctl_bin" --repo "$repo_steer" steer "fallback po 500" --json)
+steer_id_3=$(jq -r '.id' <<<"$steer_500")
+jq -e '.ok == true and .status == "pending" and .delivered_via == null' <<<"$steer_500" >/dev/null ||
+    fail "HTTP 500 should keep entry pending: $steer_500"
+
+# Stop mock LS server -> unreachable port must keep entry pending
+kill -TERM "$mock_ls_pid" 2>/dev/null || true
+wait "$mock_ls_pid" 2>/dev/null || true
+mock_ls_pid=""
+
+steer_dead=$("${dirty_env[@]}" "$ctl_bin" --repo "$repo_steer" steer "fallback po dead port" --json)
+steer_id_4=$(jq -r '.id' <<<"$steer_dead")
+jq -e '.ok == true and .status == "pending" and .delivered_via == null' <<<"$steer_dead" >/dev/null ||
+    fail "unreachable port should keep entry pending: $steer_dead"
+
+jq -e --arg id3 "$steer_id_3" --arg id4 "$steer_id_4" '
+    length == 4 and
+    .[2].id == $id3 and .[2].status == "pending" and .[2].delivered_via == null and .[2].delivered_at == null and
+    .[3].id == $id4 and .[3].status == "pending" and .[3].delivered_via == null and .[3].delivered_at == null
+' "$repo_steer/.orch/factory/steer.json" >/dev/null ||
+    fail "failed fallback entries did not stay pending: $(cat "$repo_steer/.orch/factory/steer.json")"
+ok
+
+# ---------------------------------------------------------------- 11. Fix drain_inbox(): Unhandled `answer` Preserved During RUNNING
+repo_inbox=$(new_repo "repo 11 inbox preserve")
+calls_inbox="$tmp/calls11.jsonl"
+ready_inbox="$tmp/inbox_ready.flag"
+release_inbox="$tmp/inbox_release.flag"
+: > "$calls_inbox"
+
+"${dirty_env[@]}" MOCK_SCENARIO="running_preserve_answer" MOCK_AGY_CALLS="$calls_inbox" \
+    MOCK_READY_FILE="$ready_inbox" MOCK_RELEASE_FILE="$release_inbox" \
+    "$run_bin" --repo "$repo_inbox" --foreground --poll-interval 0.05 --question-timeout-sec 10 --prompt "/junkd:orch all" &
+sup_inbox_pid=$!
+
+for _ in $(seq 100); do
+    if [ -f "$ready_inbox" ] && [ -f "$repo_inbox/.orch/factory/state.json" ]; then
+        wid=$(jq -r '.worker_conversation_id // ""' "$repo_inbox/.orch/factory/state.json" 2>/dev/null) || wid=""
+        [ "$wid" = "conv-preserve-9999" ] && break
+    fi
+    sleep 0.02
+done
+[ -f "$ready_inbox" ] || fail "running_preserve_answer worker never became ready"
+
+# Queue an `answer` while worker is RUNNING, then queue `set_threshold` and confirm `set_threshold` is applied
+"${dirty_env[@]}" "$ctl_bin" --repo "$repo_inbox" answer "YES_PRESERVED_ANSWER" >/dev/null
+"${dirty_env[@]}" "$ctl_bin" --repo "$repo_inbox" threshold 250k >/dev/null
+
+jq -e '.phase == "RUNNING" and .threshold == 250000' "$repo_inbox/.orch/factory/state.json" >/dev/null ||
+    fail "threshold update was not applied during RUNNING: $(cat "$repo_inbox/.orch/factory/state.json")"
+jq -e 'length == 1 and .[0].cmd == "answer" and .[0].value == "YES_PRESERVED_ANSWER"' \
+    "$repo_inbox/.orch/factory/inbox.json" >/dev/null ||
+    fail "drain_inbox dropped unhandled answer during RUNNING: $(cat "$repo_inbox/.orch/factory/inbox.json")"
+
+# Release worker so it asks its question -> WAITING_HUMAN must consume preserved answer immediately
+: > "$release_inbox"
+wait "$sup_inbox_pid"
+
+jq -e '.phase == "DRAINED" and .threshold == 250000 and .question == null' \
+    "$repo_inbox/.orch/factory/state.json" >/dev/null ||
+    fail "unexpected final state after preserved answer delivery: $(cat "$repo_inbox/.orch/factory/state.json")"
+jq -e 'length == 0' "$repo_inbox/.orch/factory/inbox.json" >/dev/null ||
+    fail "inbox.json was not empty after answer delivery: $(cat "$repo_inbox/.orch/factory/inbox.json")"
+jq -s -e 'length == 2 and .[1].resume_id == "conv-preserve-9999" and (.[1].prompt | contains("YES_PRESERVED_ANSWER"))' \
+    "$calls_inbox" >/dev/null ||
+    fail "worker did not receive preserved answer: $(cat "$calls_inbox")"
 ok
 
 # ---------------------------------------------------------------- 9. Interactive Arming Outside Git
@@ -745,4 +989,4 @@ PY_CHECK_MODES
 )
 ok
 
-echo "ahandoff-agy tests passed ($pass_n/14 checks)"
+echo "ahandoff-agy tests passed ($pass_n/17 checks)"

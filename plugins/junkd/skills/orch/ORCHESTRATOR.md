@@ -30,9 +30,7 @@ binds Opus the same way. On any other model this sheet does not apply: work inli
   Claude `Agent` (`Opus`/`Sonnet`/`Haiku`) for deep review, `junkd:*` roles, or tasks needing
   Claude tool hooks, sandboxing, or worktree orchestration.
 - Relay diagnostics (`mcp__relay__WorkerDoctor` via `orch_delegate_tools`): call directly to check relay endpoints and setup.
-- Model per subagent: implementation and deep review on **Opus**; search and read-only work on
-  **Sonnet**; trivial lookups and mechanical steps on **Haiku**. A subagent never inherits the
-  main-loop model; going above these defaults needs the user's explicit confirmation.
+- Model per subagent: when a stage has a configured model other than `default` (via `orch_model_<stage>`, `--models`, or `STEER`), pass `model:` (Claude) / `Model:` (`agy`, including concrete names like `Gemini Helium (High)`) explicitly, or delegate to a `relay` worker for `relay:<alias>`. When `default`, omit `model`/`Model` on `junkd:*` roles and rely on the role definition; for ad-hoc subagents use **Opus** for implementation/deep review, **Sonnet** for search/read-only work, and **Haiku** for trivial lookups/mechanical steps (never inheriting the main-loop model unless explicitly configured or confirmed).
 - Git, gh, jq reads and the orch bin scripts (`orch-state`, `orch-worktree`, `orch-sync`, `pr-checks`) run
   through the `orch-ops` agent (`junkd:orch-ops`, Haiku), given absolute script paths and exact commands; it
   returns one line and writes the output to a report file. `bin/pr-wait` (monitor_pr) the main loop runs itself under Monitor.

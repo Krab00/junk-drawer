@@ -1,9 +1,10 @@
 // The stage picker of /junkd:orch, `$`-free: which stages a run shows, their defaults, when the module asks, and the
 // args a confirmed pick runs with. orch.tsx opens the pane (orch-views.tsx draws it) and runs the command again with
 // these args; commands/orch.md §0a is the rule every host follows (and the model's fallback when no pane opens).
+import type { OrchModelField, OrchModelValues } from './orch-lib'
 
 export type StageId = 'implement' | 'verify' | 'test-audit' | 'ui' | 'e2e' | 'test-plan' | 'security' | 'direction' | 'pr-monitor'
-export type StageRow = { id: StageId; hint: string; on: boolean; def: boolean; locked: boolean }
+export type StageRow = { id: StageId; hint: string; on: boolean; def: boolean; locked: boolean; model: string }
 
 // Pipeline order. `implement` and `verify` are always on (verify gates `done`).
 const HINTS: Record<StageId, string> = {
@@ -20,10 +21,27 @@ const HINTS: Record<StageId, string> = {
 export const STAGE_IDS = Object.keys(HINTS) as StageId[]
 export const LOCKED: readonly StageId[] = ['implement', 'verify']
 
+// Maps each picker stage that spawns its own model-configurable agent to its OrchValues field.
+export const STAGE_MODEL_FIELD: Partial<Record<StageId, OrchModelField>> = {
+  implement: 'model_implement',
+  verify: 'model_verify',
+  ui: 'model_ui',
+  'test-plan': 'model_test_plan',
+  security: 'model_security',
+  direction: 'model_direction',
+  'pr-monitor': 'model_pr_monitor',
+}
+export const PICKER_MODELS = ['default', 'opus', 'sonnet', 'haiku'] as const
+export function nextStageModel(current: string): string {
+  const idx = (PICKER_MODELS as readonly string[]).indexOf(current)
+  return idx < 0 ? 'default' : PICKER_MODELS[(idx + 1) % PICKER_MODELS.length]!
+}
+
 // `panel`, `watchdog` and `dashboard` are the module's own subcommands, not runs.
 export const isRun = (args: string): boolean => !/^(panel|watchdog|dashboard)(\s|$)/i.test(args.trim())
-// The run already carries the pick (`--skip`, `--with`), or nobody is there to ask (`--unattended`).
+// The run already carries the pick (`--skip`, `--with`), `--models`, or nobody is there to ask (`--unattended`).
 export const hasStageFlags = (args: string): boolean => /(^|\s)--(skip|with)(=|\s|$)/.test(args)
+export const hasModelFlags = (args: string): boolean => /(^|\s)--models(=|\s|$)/.test(args)
 export const isUnattended = (args: string): boolean => /(^|\s)--unattended(\s|$)/.test(args)
 // `direction` belongs to an `all` or a `--single-pr` run only: `all` is the mode word (the first one), and a `free`
 // run has no direction stage, so a word `all` in typed text or a free run's `--single-pr` gives no row.
@@ -59,8 +77,8 @@ export function unsupportedBackend(config: string): string | undefined {
 }
 
 // The rows a run shows, each with its default: ui and pr-monitor follow ui_review and monitor_pr; security shows only
-// when the config declares it, direction only in an `all` or `--single-pr` run.
-export function stageRows(args: string, o: { ui_review: boolean; monitor_pr: boolean }, security: boolean): StageRow[] {
+// when the config declares it, direction only in an `all` or `--single-pr` run; each stage's model comes from O.
+export function stageRows(args: string, o: { ui_review: boolean; monitor_pr: boolean } & Partial<OrchModelValues>, security: boolean): StageRow[] {
   const defaults: Partial<Record<StageId, boolean>> = { 'test-audit': true, ui: o.ui_review, e2e: true, 'test-plan': false, 'pr-monitor': o.monitor_pr }
   if (security) defaults.security = true
   if (drains(args)) defaults.direction = true
@@ -68,14 +86,26 @@ export function stageRows(args: string, o: { ui_review: boolean; monitor_pr: boo
     const locked = LOCKED.includes(id)
     const def = locked || defaults[id]
     if (def === undefined) return []
-    return [{ id, hint: HINTS[id], on: def, def, locked }]
+    const field = STAGE_MODEL_FIELD[id]
+    const model = (field ? o[field] : undefined) || 'default'
+    return [{ id, hint: HINTS[id], on: def, def, locked, model }]
   })
 }
 
+// Serializes the confirmed per-stage model choices (`--models default` or `--models implement=sonnet,verify=opus`),
+// so orch.md §0a knows the stage models were already settled by the picker.
+export function modelArgs(rows: readonly StageRow[]): string {
+  const overrides = rows.filter(r => STAGE_MODEL_FIELD[r.id] !== undefined && r.model && r.model !== 'default')
+  if (!overrides.length) return '--models default'
+  const spec = overrides.map(r => `${r.id}=${r.model}`).join(',')
+  return /\s/.test(spec) ? `--models "${spec}"` : `--models ${spec}`
+}
+
 // The args a confirmed pick runs with: `--skip` the default-on stages turned off (`none` when there are none, so the
-// run knows it was asked), `--with` the default-off ones turned on.
+// run knows it was asked), `--with` the default-off ones turned on, and `--models` when not already given.
 export function stageArgs(args: string, rows: readonly StageRow[]): string {
   const skip = rows.filter(r => r.def && !r.on).map(r => r.id)
   const add = rows.filter(r => !r.def && r.on).map(r => r.id)
-  return `${args.trim()} --skip ${skip.length ? skip.join(',') : 'none'}${add.length ? ` --with ${add.join(',')}` : ''}`.trim()
+  const models = hasModelFlags(args) ? '' : ` ${modelArgs(rows)}`
+  return `${args.trim()} --skip ${skip.length ? skip.join(',') : 'none'}${add.length ? ` --with ${add.join(',')}` : ''}${models}`.trim()
 }

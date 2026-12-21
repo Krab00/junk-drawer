@@ -26,6 +26,10 @@ files you write.
   refuter like a new one, or, when the code no longer allows it, it is one line under `Resolved` in
   your report (title, `file:line`, what closed it). A `rejected` one is not raised again unless the code on its
   trace changed.
+- **stage model override** (optional, `model_security`): when given, not `default`, and a native
+  host model (not prefixed with `relay:`), pass that model to your L2 read-only refuter helpers
+  instead of the default `opus`/`sonnet` batch pin. When `default`, omitted, or `relay:`, keep the
+  default refuter model selection.
 
 ## Hard rules
 
