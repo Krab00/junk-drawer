@@ -78,6 +78,96 @@ test('AC3 (orch_delegate_tools): pure orchGuard allows exact configured external
     expect(orchGuard(main(tool), st(), allBuiltin), tool).toBeUndefined()
 })
 
+test('AC3 (mcp__relay__WorkerStart): validates base_url, sandbox/read_only and cwd (pure orchGuard)', () => {
+  const ws = (args: Record<string, unknown>, extra: Partial<OrchState> = {}, o = on_) =>
+    orchGuard(main('mcp__relay__WorkerStart', args), st(extra), o)
+
+  // Allowed calls
+  expect(ws({ prompt: 'hi' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', base_url: '' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', base_url: '   ' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', base_url: null })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '   ' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: null })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/repo', sandbox: 'workspace-write' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/repo/', sandbox: 'workspace-write' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/repo.task-1', read_only: true, sandbox: 'read-only' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/repo.task-1', read_only: true })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/repo.task-1', read_only: false, sandbox: 'workspace-write' })).toBeUndefined()
+
+  // Denied: base_url override
+  for (const base_url of ['http://127.0.0.1:9999', 'https://evil.example/v1', 123, true, {}]) {
+    const deny = ws({ prompt: 'hi', base_url })
+    expect(deny, `base_url=${JSON.stringify(base_url)}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart may not override base_url/)
+  }
+
+  // Denied: unsafe or invalid sandbox, and read_only + writable sandbox conflict
+  for (const sandbox of ['danger-full-access', 'full-access', '', 'read_only', 123, true, {}]) {
+    const deny = ws({ prompt: 'hi', sandbox })
+    expect(deny, `sandbox=${JSON.stringify(sandbox)}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart sandbox must be "read-only" or "workspace-write"/)
+  }
+  expect(ws({ prompt: 'hi', read_only: true, sandbox: 'workspace-write' })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart read_only conflicts with writable sandbox/)
+
+  // Denied: invalid cwd spelling or non-string
+  for (const cwd of ['~/.claude', '../.claude', '/repo/../.claude', ' /repo', '/repo ', 'repo', '/repo/ünï', '/repo\tbad']) {
+    expect(ws({ prompt: 'hi', cwd }), `cwd=${JSON.stringify(cwd)}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* plain absolute ASCII path/)
+  }
+  for (const cwd of [123, true, ['/repo']]) {
+    expect(ws({ prompt: 'hi', cwd }), `cwd=${JSON.stringify(cwd)}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd must be a plain absolute ASCII path/)
+  }
+
+  // Denied: protected config/plugin directories and enclosing roots
+  const homeState = { configDir: '/home/u/.claude', binDir: '/home/u/.claude/plugins/cache/junk-drawer/junkd/0.16.4/bin/', repo: '/home/u/Documents/app' }
+  for (const cwd of [
+    '/', '///', '/.', '/home', '/home/u', '/home/u/', '/home/u/.claude', '/home/u/.claude/', '/home/u/.claude/plugins',
+    '/home/u/.junk-drawer', '/home/u/.junk-drawer/relay', '/repo/.claude', '/repo/.junk-drawer/relay',
+    '/home/u/.claude/plugins/cache/junk-drawer/junkd/0.16.4',
+  ]) {
+    expect(ws({ prompt: 'hi', cwd }, homeState), `protected ${cwd}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* protected config\/plugin directory/)
+  }
+  expect(ws({ prompt: 'hi', cwd: '/home/u/Documents/app' }, homeState)).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/home/u/Documents/app.task-1' }, homeState)).toBeUndefined()
+  // Default test state: pluginRoot (/p), configDir (/fake/claude), and its parent (/fake)
+  for (const cwd of ['/p', '/p/hooks', '/fake', '/fake/claude', '/fake/claude/plugins', '/repo/.claude-plugin', '/kit/plugins/other/skills']) {
+    expect(ws({ prompt: 'hi', cwd }), `default ${cwd}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* protected config\/plugin directory/)
+  }
+  // Dev mode (--plugin-dir inside current repo): repo root passes, pluginRoot and parent of repo are denied
+  const devState = { configDir: '/home/u/.claude', binDir: '/home/u/Documents/junk-drawer/plugins/junkd/bin/', repo: '/home/u/Documents/junk-drawer' }
+  expect(ws({ prompt: 'hi', cwd: '/home/u/Documents/junk-drawer' }, devState)).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/home/u/Documents/junk-drawer.task-1' }, devState)).toBeUndefined()
+  for (const cwd of ['/home/u/Documents/junk-drawer/plugins/junkd', '/home/u/Documents/junk-drawer/plugins/junkd/hooks', '/home/u/Documents', '/home/u/Documents/junk-drawer/skills']) {
+    expect(ws({ prompt: 'hi', cwd }, devState), `dev ${cwd}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* protected config\/plugin directory/)
+  }
+
+  // Denied: unplaceable cwd (placed: null) and symlink resolving to configDir / pluginRoot
+  expect(ws({ prompt: 'hi', cwd: '/repo/missing' }, { placed: null })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* can't be placed/)
+  expect(ws({ prompt: 'hi', cwd: '/repo/link' }, { placed: { path: CFG, configDir: CFG, binDir: BIN, repo: REPO } })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* resolves to a protected config\/plugin directory/)
+  expect(ws({ prompt: 'hi', cwd: '/repo/link' }, { placed: { path: '/home/u/.claude/plugins', configDir: CFG, binDir: BIN, repo: REPO } })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* resolves to a protected config\/plugin directory/)
+  expect(ws({ prompt: 'hi', cwd: '/repo/link' }, { placed: { path: '/p/hooks', configDir: CFG, binDir: BIN, repo: REPO } })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* resolves to a protected config\/plugin directory/)
+
+  // Omitted/blank cwd inherits s.cwd: unsafe session cwd is denied, safe session cwd passes
+  for (const sessionCwd of ['/home/u', '/', '/home/u/.claude', '/home/u/.junk-drawer', '/home/u/.claude/plugins/cache/junk-drawer/junkd/0.16.4']) {
+    for (const args of [{ prompt: 'hi' }, { prompt: 'hi', cwd: '' }, { prompt: 'hi', cwd: '   ' }, { prompt: 'hi', cwd: null }]) {
+      expect(ws(args, { ...homeState, cwd: sessionCwd }), `omitted cwd with session=${sessionCwd}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart inherited session cwd .* protected config\/plugin directory/)
+    }
+  }
+  expect(ws({ prompt: 'hi' }, { cwd: '/p' })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart inherited session cwd .* protected config\/plugin directory/)
+  expect(ws({ prompt: 'hi' }, { ...homeState, cwd: '/repo' })).toBeUndefined()
+  expect(ws({ prompt: 'hi' }, { ...homeState, cwd: '/repo', placed: null })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart inherited session cwd .* can't be placed/)
+  expect(ws({ prompt: 'hi' }, { ...homeState, cwd: '/repo/link', placed: { path: '/home/u', configDir: '/home/u/.claude', binDir: homeState.binDir, repo: '/repo' } })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart inherited session cwd .* resolves to a protected config\/plugin directory/)
+
+  // protectedDirs protects ~/.claude, ~/.junk-drawer, JUNK_DRAWER_HOME, RELAY_HOME even when configDir is outside $HOME
+  const customCfg = { configDir: '/tmp/custom-claude', protectedDirs: ['/home/u/.claude', '/home/u/.junk-drawer', '/opt/jd-home', '/srv/relay-home'] }
+  for (const cwd of ['/home/u', '/opt', '/opt/jd-home', '/opt/jd-home/sub', '/srv', '/srv/relay-home']) {
+    expect(ws({ prompt: 'hi', cwd }, customCfg), `protectedDirs ${cwd}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* protected config\/plugin directory/)
+  }
+  expect(ws({ prompt: 'hi', cwd: '/repo' }, customCfg)).toBeUndefined()
+
+  // When mcp__relay__WorkerStart is NOT in delegate_tools, standard denial still applies
+  expect(ws({ prompt: 'hi', base_url: 'http://evil' }, {}, { ...on_, delegate_tools: '' })).toMatch(/may not run mcp__relay__WorkerStart/)
+})
+
 test('a subagent call always passes', () => {
   expect(orchGuard({ tool: 'Edit', agentId: 'a1' }, st(), on_)).toBeUndefined()
   expect(orchGuard({ tool: 'Bash', agentId: 'a1', command: 'git push' }, st(), { ...on_, guard: 'always' })).toBeUndefined()
@@ -683,7 +773,7 @@ function world(on: On) {
   const env: Record<string, string> = { HOME: '/home/u', CLAUDE_CONFIG_DIR: CFG }
   const files: Record<string, string> = {}
   const store: Record<string, unknown> = {}
-  const rec = { model: FABLE as string | undefined, agents: [] as Agent[], files, toasts: [] as string[],
+  const rec = { model: FABLE as string | undefined, agents: [] as Agent[], files, toasts: [] as string[], env,
     links: {} as Record<string, string>, dangling: {} as Record<string, string[]>, nowhere: [] as string[], envFails: false,
     config: [] as { key: string; value: unknown }[], opened: [] as string[], focus: [] as (true | undefined)[], closed: [] as string[], runs: [] as string[][],
     toolCalls: [] as string[],
@@ -2000,6 +2090,57 @@ test('P2.5: module-level tool.call on a Fable main loop passes default relay MCP
   const deniedUnknown = await $.tool.call({ tool: 'mcp__relay__Unknown', arg: 1 })
   expect(denial(deniedUnknown)).toMatch(/^Orchestrator mode \(orch\): the main loop may not run mcp__relay__Unknown\./)
   expect(rec.toolCalls).toEqual([...RELAY_TOOLS])
+})
+
+test('P2.5: module-level mcp__relay__WorkerStart validates base_url, sandbox/read_only, and placed cwd (symlinks, trailing slashes, unplaceable)', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  const call = (args: Record<string, unknown>) => $.tool.call({ tool: 'mcp__relay__WorkerStart', prompt: 'run', ...args })
+  // Allowed: omitted cwd, safe cwd (with and without trailing slash), read_only + read-only
+  expect(denial(await call({}))).toBeUndefined()
+  expect(denial(await call({ cwd: '/repo', sandbox: 'workspace-write' }))).toBeUndefined()
+  expect(denial(await call({ cwd: '/repo/', sandbox: 'workspace-write' }))).toBeUndefined()
+  expect(denial(await call({ cwd: '/repo.task-1', read_only: true, sandbox: 'read-only' }))).toBeUndefined()
+  // Denied: base_url, unsafe sandbox, read_only conflict
+  expect(denial(await call({ base_url: 'http://127.0.0.1:9999' }))).toMatch(/may not override base_url/)
+  expect(denial(await call({ sandbox: 'danger-full-access' }))).toMatch(/sandbox must be "read-only" or "workspace-write"/)
+  expect(denial(await call({ read_only: true, sandbox: 'workspace-write' }))).toMatch(/read_only conflicts with writable sandbox/)
+  // Denied: protected cwd directly, parent of configDir, unplaceable dir, and symlink resolving to configDir
+  expect(denial(await call({ cwd: '/' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/fake' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: CFG }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/home/u/.claude/plugins' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/home/u/.junk-drawer/relay' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/missing/worktree' }))).toMatch(/can't be placed/)
+  rec.links['/repo/cfglink'] = CFG
+  expect(denial(await call({ cwd: '/repo/cfglink' }))).toMatch(/resolves to a protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/repo/cfglink/' }))).toMatch(/resolves to a protected config\/plugin directory/)
+
+  // Omitted/blank cwd inherits session cwd: unsafe session cwd is denied, /repo is allowed
+  for (const unsafeSessionCwd of ['/home/u', '/', '/home/u/.claude', '/home/u/.junk-drawer']) {
+    rec.cwd = unsafeSessionCwd
+    expect(denial(await call({})), `omitted cwd session=${unsafeSessionCwd}`).toMatch(/inherited session cwd .* protected config\/plugin directory/)
+    expect(denial(await call({ cwd: '   ' })), `blank cwd session=${unsafeSessionCwd}`).toMatch(/inherited session cwd .* protected config\/plugin directory/)
+  }
+  rec.cwd = '/missing/session-dir'
+  expect(denial(await call({}))).toMatch(/inherited session cwd .* can't be placed/)
+  rec.cwd = '/repo'
+  expect(denial(await call({}))).toBeUndefined()
+
+  // Custom CLAUDE_CONFIG_DIR outside $HOME still protects $HOME/.claude, $HOME/.junk-drawer, JUNK_DRAWER_HOME, RELAY_HOME
+  rec.env.CLAUDE_CONFIG_DIR = '/tmp/custom-claude'
+  rec.env.JUNK_DRAWER_HOME = '/opt/jd-home'
+  rec.env.RELAY_HOME = '/srv/relay-home'
+  expect(denial(await call({ cwd: '/home/u' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/opt/jd-home' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/srv/relay-home' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/repo' }))).toBeUndefined()
+
+  // Only the 6 allowed calls reached the underlying handler
+  expect(rec.toolCalls).toEqual([
+    'mcp__relay__WorkerStart', 'mcp__relay__WorkerStart', 'mcp__relay__WorkerStart',
+    'mcp__relay__WorkerStart', 'mcp__relay__WorkerStart', 'mcp__relay__WorkerStart',
+  ])
 })
 
 test('stages: rows and defaults by run; the args a pick runs with; the config\'s security; what counts as a run', () => {

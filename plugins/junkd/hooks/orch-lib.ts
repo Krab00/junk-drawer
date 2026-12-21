@@ -19,11 +19,13 @@ export type OrchState = {
   binDir: string // `${plugin root}/bin/`
   configDir: string // CLAUDE_CONFIG_DIR or ~/.claude
   repo: string // the session's git toplevel, whose .orch/ is the task store; '' when the session is in no repo
+  cwd?: string // session cwd for WorkerStart when e.cwd is omitted/blank
+  protectedDirs?: string[] // extra protected roots (e.g. ~/.claude, ~/.junk-drawer, JUNK_DRAWER_HOME, RELAY_HOME)
   exists?: boolean // Write: whether file_path exists already
   agent?: AgentRecord | null // SendMessage: the target, null = no agent of that id or name is known
-  // Read/Write: where file_path lands (symlinks, case and Unicode aliases resolved) and the two dirs resolved the
-  // same way; null = it can't be placed (its folder doesn't resolve). Left out, only the spelling is checked.
-  placed?: { path: string; configDir: string; binDir: string; repo: string } | null
+  // Read/Write/WorkerStart: where the target path lands (symlinks, case and Unicode aliases resolved) and the dirs
+  // resolved the same way; null = it can't be placed (its folder doesn't resolve). Left out, only the spelling is checked.
+  placed?: { path: string; configDir: string; binDir: string; repo: string; protectedDirs?: string[] } | null
 }
 
 // The orch rows of settings.ts (the one mirror of plugin.json's userConfig; tests/smoke.sh holds it to the
@@ -283,6 +285,76 @@ function isBinCall(command: string, binDir: string): boolean {
   return ARGS.test(args)
 }
 
+const stripSlash = (p: string) => (p === '' || p === '/' ? '/' : p.replace(/\/+$/, '') || '/')
+const sameOrUnder = (a: string, b: string) => {
+  const al = stripSlash(a).toLowerCase()
+  const bl = stripSlash(b).toLowerCase()
+  return al === bl || (bl === '/' ? al.startsWith('/') : al.startsWith(`${bl}/`))
+}
+
+// Whether a relay worker's cwd targets or encloses a protected config/plugin directory.
+function unsafeWorkerDir(dir: string, s: OrchState): boolean {
+  const d = stripSlash(dir)
+  if (d === '/' || /\/\.claude(\/|$)/i.test(d) || /\/\.junk-drawer(\/|$)/i.test(d) || NEVER_WRITE.test(`${d}/`)) return true
+  if (s.configDir !== '') {
+    const cfg = stripSlash(norm(s.configDir))
+    if (sameOrUnder(d, cfg) || sameOrUnder(cfg, d)) return true
+  }
+  for (const raw of s.protectedDirs ?? []) {
+    if (!raw) continue
+    const p = stripSlash(norm(raw))
+    if (sameOrUnder(d, p) || sameOrUnder(p, d)) return true
+  }
+  const pluginRoot = s.binDir !== '' ? stripSlash(s.binDir.replace(/\/bin\/$/, '')) : ''
+  if (pluginRoot !== '') {
+    const repo = s.repo !== '' ? stripSlash(s.repo) : ''
+    if (sameOrUnder(d, pluginRoot)) return true
+    if (sameOrUnder(pluginRoot, d) && (!repo || !sameOrUnder(pluginRoot, repo) || !sameOrUnder(d, repo))) return true
+  }
+  const market = /^(.*)\/plugins\/[^/]+\/bin\/$/i.exec(s.binDir)?.[1]
+  if (market !== undefined) {
+    const m = stripSlash(market)
+    if (sameOrUnder(d, m) && LOADED.test(`${d}/`.slice(m === '/' ? 0 : m.length))) return true
+  }
+  return false
+}
+
+// Guard arguments of mcp__relay__WorkerStart when it is allowed via orch_delegate_tools: no endpoint override,
+// no unsandboxed or conflicting sandbox/read_only mode, and no cwd targeting/enclosing protected config or plugin dirs.
+function workerStartRule(e: { [k: string]: unknown }, s: OrchState): string | undefined {
+  if (e.base_url !== undefined && e.base_url !== null && (typeof e.base_url !== 'string' || e.base_url.trim() !== ''))
+    return `${PREFIX} mcp__relay__WorkerStart may not override base_url from the guarded main loop.`
+  if (e.sandbox !== undefined && e.sandbox !== null && e.sandbox !== 'read-only' && e.sandbox !== 'workspace-write')
+    return `${PREFIX} mcp__relay__WorkerStart sandbox must be "read-only" or "workspace-write" from the guarded main loop.`
+  if (e.read_only === true && typeof e.sandbox === 'string' && e.sandbox !== 'read-only')
+    return `${PREFIX} mcp__relay__WorkerStart read_only conflicts with writable sandbox "${e.sandbox}".`
+  const hasExplicitCwd = e.cwd !== undefined && e.cwd !== null && (typeof e.cwd !== 'string' || e.cwd.trim() !== '')
+  if (hasExplicitCwd) {
+    if (typeof e.cwd !== 'string')
+      return `${PREFIX} mcp__relay__WorkerStart cwd must be a plain absolute ASCII path.`
+    const raw = e.cwd
+    if (raw !== raw.trim() || !PLAIN_PATH.test(raw) || DOTDOT.test(raw))
+      return `${PREFIX} mcp__relay__WorkerStart cwd "${raw}": use a plain absolute ASCII path without "..".`
+    if (unsafeWorkerDir(norm(raw), s))
+      return `${PREFIX} mcp__relay__WorkerStart cwd "${raw}" targets or encloses a protected config/plugin directory.`
+    if (s.placed === null)
+      return `${PREFIX} mcp__relay__WorkerStart cwd ${raw}: the path can't be placed (its folder doesn't resolve, or it is a link to nothing).`
+    if (s.placed && unsafeWorkerDir(norm(s.placed.path), { ...s, ...s.placed }))
+      return `${PREFIX} mcp__relay__WorkerStart cwd "${raw}" resolves to a protected config/plugin directory.`
+  } else if (typeof s.cwd === 'string' && s.cwd.length > 0) {
+    const raw = s.cwd
+    if (raw !== raw.trim() || !PLAIN_PATH.test(raw) || DOTDOT.test(raw))
+      return `${PREFIX} mcp__relay__WorkerStart inherited session cwd "${raw}" is not a plain absolute ASCII path without "..".`
+    if (unsafeWorkerDir(norm(raw), s))
+      return `${PREFIX} mcp__relay__WorkerStart inherited session cwd "${raw}" targets or encloses a protected config/plugin directory.`
+    if (s.placed === null)
+      return `${PREFIX} mcp__relay__WorkerStart inherited session cwd ${raw}: the path can't be placed (its folder doesn't resolve, or it is a link to nothing).`
+    if (s.placed && unsafeWorkerDir(norm(s.placed.path), { ...s, ...s.placed }))
+      return `${PREFIX} mcp__relay__WorkerStart inherited session cwd "${raw}" resolves to a protected config/plugin directory.`
+  }
+  return undefined
+}
+
 // Whether the guard holds the main loop right now: never while orch is disabled; else `fable` = the main loop's
 // model is a Fable, `always` = any model, `off` = never.
 export const guardActive = (model: string, o = O): boolean => o.enabled && (o.guard === 'always' || (o.guard === 'fable' && FABLE.test(model)))
@@ -336,7 +408,10 @@ export function orchGuard(e: { tool: string; agentId?: string; [k: string]: unkn
       return undefined
     }
   }
-  return ALLOW.has(e.tool) || delegateToolsSet(o.delegate_tools).has(e.tool) ? undefined : deny(e.tool)
+  if (ALLOW.has(e.tool)) return undefined
+  if (!delegateToolsSet(o.delegate_tools).has(e.tool)) return deny(e.tool)
+  if (e.tool === 'mcp__relay__WorkerStart') return workerStartRule(e, s)
+  return undefined
 }
 
 // agent.spawn, as the engine resolved the Agent call: the backstop of the Agent rule above, on the main loop only.

@@ -132,8 +132,7 @@ since the checkpoint helper uses the working directory where it runs. Use the ch
 `JUNKD_CHECKPOINT` delimiter when saving Markdown. Delegate factory controls and other project or transcript
 queries to a child.
 
-`orch_delegate_tools` allows exact MCP tool names and defaults to
-`mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor`.
+`orch_delegate_tools` covers MCP tools (by default the Relay MCP tools `mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor` on Claude Code, or any registered MCP server); CLI `relayctl` on Codex/`agy` still goes through a child agent on a guarded root.
 Removing a name disables its MCP entry point. Set `orch_delegate_tools=` to clear the list.
 The guard acts on tool events dispatched by Codex and uses the shell command text Codex provides.
 
