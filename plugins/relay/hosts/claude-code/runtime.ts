@@ -11,6 +11,7 @@ import {
   redact,
   safeInvalidateUi,
   safeUiLog,
+  stripControl,
   truncateText,
   type RelayOptionsState,
   type RelayRuntime,
@@ -23,6 +24,7 @@ import { abortPuppetForJob, hasActivePuppet, notifyPuppetJobUpdate } from './pup
 const DEFAULT_MAX_CONCURRENT = 8
 const DEFAULT_WIRE_MODE = 'chat_bridge'
 const MAX_STATUS_TEXT_CHARS = 180
+const MAX_MODEL_DESCRIPTION_CHARS = 512
 const MAX_RECONNECT_ATTEMPTS = 3
 const MAX_BUFFERED_EVENTS_PER_JOB = 64
 const MAX_BUFFERED_JOBS = 32
@@ -34,12 +36,15 @@ export function validateBaseUrl(raw: unknown): { ok: true; value: string } | { o
   if (!trimmed) return { ok: true, value: '' }
   try {
     const parsed = new URL(trimmed)
+    if (parsed.username || parsed.password) {
+      return { ok: false, error: 'invalid base_url: embedded URL credentials are not allowed' }
+    }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { ok: false, error: 'base_url must start with http:// or https://' }
     }
     return { ok: true, value: trimmed }
   } catch {
-    return { ok: false, error: `invalid base_url: ${trimmed}` }
+    return { ok: false, error: trimmed.includes('@') ? 'invalid base_url' : `invalid base_url: ${trimmed}` }
   }
 }
 
@@ -119,9 +124,16 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
 
 function buildChildEnv(state: RelayOptionsState): Record<string, string> | undefined {
   if (!state.apiKey) return undefined
-  return {
+  const env: Record<string, string> = {
     RELAY_API_KEY: state.apiKey,
   }
+  if (state.baseUrlRaw !== undefined && state.baseUrlRaw !== '') {
+    const baseUrl = validateBaseUrl(state.baseUrlRaw)
+    if (baseUrl.ok && baseUrl.value) {
+      env.RELAY_BASE_URL = baseUrl.value
+    }
+  }
+  return env
 }
 
 async function resolveRelayctl($: EngineInterface): Promise<string> {
@@ -226,13 +238,18 @@ async function readRelayConfigObject(
   }
 }
 
+function sanitizeSingleLineToken(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  return stripControl(raw).replace(/\s+/g, ' ').trim()
+}
+
 async function collectKeyFileSecret(
   rt: RelayRuntime,
   $: EngineInterface,
   cfgPath: string,
   home: string,
   rawKeyFileVal: unknown,
-  minLen = 1,
+  minLen = 4,
 ): Promise<void> {
   if (typeof rawKeyFileVal !== 'string' || !rawKeyFileVal.trim()) return
   try {
@@ -242,8 +259,11 @@ async function collectKeyFileSecret(
     const keyFilePath = rawKeyFile.startsWith('/') ? rawKeyFile : resolvePath(cfgDir, rawKeyFile)
     if (await $.fs.exists(keyFilePath).catch(() => false)) {
       const keyRaw = await $.fs.read(keyFilePath).catch(() => undefined)
-      if (typeof keyRaw === 'string' && keyRaw.trim().length >= minLen) {
-        rt.options.knownSecrets.add(keyRaw.trim())
+      if (typeof keyRaw === 'string') {
+        const trimmed = keyRaw.trim()
+        if (trimmed.length >= minLen && !hasControlChars(trimmed)) {
+          rt.options.knownSecrets.add(trimmed)
+        }
       }
     }
   } catch { /* ignore unreadable key file */ }
@@ -261,8 +281,11 @@ async function collectPerModelSecrets(
     if (FORBIDDEN_MODEL_NAMES.has(rawName.trim())) continue
     if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue
     const entry = rawEntry as Record<string, unknown>
-    if (typeof entry.api_key === 'string' && entry.api_key.trim().length >= 4) {
-      rt.options.knownSecrets.add(entry.api_key.trim())
+    if (typeof entry.api_key === 'string') {
+      const key = entry.api_key.trim()
+      if (key.length >= 4 && !hasControlChars(key)) {
+        rt.options.knownSecrets.add(key)
+      }
     }
     await collectKeyFileSecret(rt, $, cfgPath, home, entry.api_key_file, 4)
   }
@@ -270,14 +293,17 @@ async function collectPerModelSecrets(
 
 export async function seedKnownSecrets(rt: RelayRuntime, $: EngineInterface): Promise<void> {
   const relayKey = await readTrimmedEnv($.env.get('RELAY_API_KEY'))
-  if (relayKey) rt.options.knownSecrets.add(relayKey)
+  if (relayKey.length >= 4 && !hasControlChars(relayKey)) rt.options.knownSecrets.add(relayKey)
 
   const { cfgPath, home, parsed } = await readRelayConfigObject($)
   if (parsed) {
-    if (typeof parsed.api_key === 'string' && parsed.api_key.trim()) {
-      rt.options.knownSecrets.add(parsed.api_key.trim())
+    if (typeof parsed.api_key === 'string') {
+      const topKey = parsed.api_key.trim()
+      if (topKey.length >= 4 && !hasControlChars(topKey)) {
+        rt.options.knownSecrets.add(topKey)
+      }
     }
-    await collectKeyFileSecret(rt, $, cfgPath, home, parsed.api_key_file, 1)
+    await collectKeyFileSecret(rt, $, cfgPath, home, parsed.api_key_file, 4)
     await collectPerModelSecrets(rt, $, cfgPath, home, parsed.models)
   }
 }
@@ -297,7 +323,11 @@ export async function readModelsCatalog(rt: RelayRuntime, $: EngineInterface): P
         const name = nonEmptySingleLine(rawName)
         if (!name || FORBIDDEN_MODEL_NAMES.has(name) || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue
         const entry = rawEntry as Record<string, unknown>
-        const description = nonEmptySingleLine(entry.description)
+        const rawDescription = nonEmptySingleLine(entry.description)
+        if (!rawDescription) continue
+        const description = rawDescription.length > MAX_MODEL_DESCRIPTION_CHARS
+          ? rawDescription.slice(0, MAX_MODEL_DESCRIPTION_CHARS).trimEnd()
+          : rawDescription
         if (!description) continue
 
         const model = nonEmptySingleLine(entry.model) || name
@@ -335,7 +365,7 @@ export function buildWorkerStartDescription(
   effectiveDefaultModel?: string,
 ): string {
   if (catalog.entries.length === 0) return baseDescription
-  const def = (typeof effectiveDefaultModel === 'string' ? effectiveDefaultModel.trim() : '') || catalog.defaultModel
+  const def = sanitizeSingleLineToken(effectiveDefaultModel) || sanitizeSingleLineToken(catalog.defaultModel)
   const lines: string[] = [
     baseDescription,
     '',

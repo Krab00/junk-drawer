@@ -1,4 +1,4 @@
-# relay (0.3.0)
+# relay (0.3.1)
 
 Non-blocking async subagent orchestration plugin (`relayd` / `relayctl`) multiplexing **one** `codex app-server` child process across concurrent worker threads, with a built-in streaming `/v1/responses <-> /v1/chat/completions` SSE bridge for any OpenAI-compatible API endpoint, 3-layer `Repo > Plugin > Global` Skill & MCP Hub discovery, a fail-closed Trust Gate, and native host workflows for **Claude Code**, **Antigravity CLI (`agy`)**, and **Codex CLI**.
 
@@ -101,7 +101,7 @@ Example `~/.junk-drawer/relay/config.json` (`0600` permissions):
 
 Supported `relayctl config` keys: `base_url`, `api_key`, `api_key_file`, `model`, `max_concurrent`, `wire_mode`, `retry_max_attempts`, `retry_max_wait_ms`, `mcp_idle_ttl_ms`, `mcp_idle_ttl_s`, `mcp_direct_tool_limit`.
 
-> **Security**: `api_key` is kept strictly in process memory (`RELAY_API_KEY` is scrubbed before spawning `codex app-server` and MCP servers), stored only in `0600` `config.json` (or `api_key_file`), strictly redacted (`<redacted>`) by `init` / `config show` / `config get` / `config set` / `models` / `doctor` / `status`, and never written to `codex-home/config.toml`.
+> **Security**: `api_key` is kept strictly in process memory (`RELAY_API_KEY` is scrubbed before spawning `codex app-server` and MCP servers), stored only in `0600` `config.json` (or `api_key_file`), strictly redacted (`<redacted>`) by `init` / `config show` / `config get` / `config set` / `models` / `doctor` / `status`, and never written to `codex-home/config.toml`. `api_key` inheritance is origin-bound — overriding `base_url` or using a custom-endpoint profile with a different origin never forwards another endpoint's key — and embedded URL credentials (`user:pass@host`) in `base_url` are rejected.
 
 ### Multiple Models & Descriptions (`models` catalog)
 
@@ -149,6 +149,7 @@ Manage the catalog from the CLI:
 ```
 
 - **Precedence**: explicit CLI/tool flag (`--base-url`, `--wire-mode`, `--api-key`) > matched `models.<name>` profile > environment variables (`RELAY_*`) > top-level `config.json` defaults. Raw model IDs not listed in `models` still pass through unchanged.
+- **Updating profiles**: `relayctl models add <existing>` updates the named profile while preserving omitted optional fields (`base_url`, `api_key` / `api_key_file`, `wire_mode`).
 - **How each host surfaces model descriptions**:
   - **Claude Code**: dynamically embeds the configured model catalog and descriptions into the `mcp__relay__WorkerStart` tool description so the agent sees every alias and its purpose when launching workers.
   - **Antigravity CLI (`agy`)**: injects the configured model catalog at session startup via the packaged root `hooks.json` `SessionStart` hook (`./skills/relay:relay/bin/relayctl agy-hook SessionStart`), paired with `SKILL.md`.

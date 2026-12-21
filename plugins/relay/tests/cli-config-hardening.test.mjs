@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -857,5 +858,194 @@ describe('relayctl models and agy-hook', () => {
     assert.equal(rmPadded.code, 0, rmPadded.stderr);
     const storedAfterRm = JSON.parse(fs.readFileSync(path.join(relayHome, 'config.json'), 'utf8'));
     assert.equal(storedAfterRm.models, undefined);
+  });
+
+  it('0.3.1 CLI hardening: read-only+sandbox conflict, model_resolved wire_mode, models add merge, safe key files, error redaction, and agy-hook LS subagent + RELAY_MODEL', async () => {
+    const tmp = makeTmpDir('relay-031-cli-');
+    const env = { HOME: tmp, RELAY_CODEX_BIN: '/nonexistent-relay-codex-bin' };
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    const stateDir = path.join(relayHome, 'state');
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const sock = path.join(stateDir, 'relayd.sock');
+
+    // 1. --read-only combined with non-read-only --sandbox fails closed in CLI.
+    const { calls } = await startMockDaemon(sock, {
+      start: () => ({ job_id: 'job_031', thread_id: 'thr_031', status: 'running' }),
+    });
+    assert.equal((await runRelayctl(['config', 'set', 'base_url', 'https://api.example.com/v1'], env)).code, 0);
+
+    const conflictRes = await runRelayctl(
+      ['start', '--prompt', 'Bad combo', '--read-only', '--sandbox', 'workspace-write'],
+      env,
+    );
+    assert.notEqual(conflictRes.code, 0);
+    assert.match(conflictRes.stderr, /--read-only cannot be combined with --sandbox workspace-write/);
+    assert.equal(calls.filter((c) => c.method === 'start').length, 0);
+
+    // 2. models add updates preserve omitted optional fields, while explicit key flags replace the opposite key field.
+    const keyFile1 = path.join(tmp, 'model1.key');
+    fs.writeFileSync(keyFile1, 'model1-file-secret-111\n', { mode: 0o600 });
+    const addInitial = await runRelayctl(
+      [
+        'models',
+        'add',
+        'coder',
+        '--model',
+        'qwen3-coder',
+        '--description',
+        'Initial coder desc',
+        '--base-url',
+        'http://127.0.0.1:8000/v1',
+        '--wire-mode',
+        'responses',
+        '--api-key-file',
+        keyFile1,
+        '--json',
+      ],
+      env,
+    );
+    assert.equal(addInitial.code, 0, addInitial.stderr);
+
+    // Update ONLY description -> must preserve model, base_url, wire_mode, api_key_file!
+    const updateDesc = await runRelayctl(
+      ['models', 'add', 'coder', '--description', 'Updated coder desc', '--json'],
+      env,
+    );
+    assert.equal(updateDesc.code, 0, updateDesc.stderr);
+    const updateDescJson = JSON.parse(updateDesc.stdout);
+    assert.equal(updateDescJson.action, 'updated');
+    assert.equal(updateDescJson.model.description, 'Updated coder desc');
+    assert.equal(updateDescJson.model.model, 'qwen3-coder');
+    assert.equal(updateDescJson.model.base_url, 'http://127.0.0.1:8000/v1');
+    assert.equal(updateDescJson.model.wire_mode, 'responses');
+    assert.equal(updateDescJson.model.api_key_file, keyFile1);
+
+    // Update with --api-key-stdin -> clears api_key_file while preserving base_url, wire_mode, model!
+    const updateInlineKey = await runRelayctl(
+      ['models', 'add', 'coder', '--description', 'Inline key coder', '--api-key-stdin', '--json'],
+      env,
+      { stdin: 'inline-coder-secret-222\n' },
+    );
+    assert.equal(updateInlineKey.code, 0, updateInlineKey.stderr);
+    const updateInlineJson = JSON.parse(updateInlineKey.stdout);
+    assert.equal(updateInlineJson.model.api_key_file, null);
+    assert.equal(updateInlineJson.model.api_key_configured, true);
+    assert.equal(updateInlineJson.model.base_url, 'http://127.0.0.1:8000/v1');
+    assert.equal(updateInlineJson.model.wire_mode, 'responses');
+    const storedAfterInline = JSON.parse(fs.readFileSync(path.join(relayHome, 'config.json'), 'utf8'));
+    assert.equal(storedAfterInline.models.coder.api_key_file, undefined);
+    assert.equal(storedAfterInline.models.coder.api_key, 'inline-coder-secret-222');
+
+    // Update with --api-key-file -> clears api_key!
+    const updateFileKey = await runRelayctl(
+      ['models', 'add', 'coder', '--description', 'File key coder', '--api-key-file', keyFile1, '--json'],
+      env,
+    );
+    assert.equal(updateFileKey.code, 0, updateFileKey.stderr);
+    const storedAfterFileKey = JSON.parse(fs.readFileSync(path.join(relayHome, 'config.json'), 'utf8'));
+    assert.equal(storedAfterFileKey.models.coder.api_key, undefined);
+    assert.equal(storedAfterFileKey.models.coder.api_key_file, keyFile1);
+
+    // 3. relayctl start with model_resolved=true ALWAYS forwards wire_mode (even default chat_bridge).
+    assert.equal(
+      (
+        await runRelayctl(
+          ['models', 'add', 'localplain', '--model', 'plain-m', '--description', 'Plain local', '--base-url', 'http://127.0.0.1:8100/v1'],
+          env,
+        )
+      ).code,
+      0,
+    );
+    const startPlain = await runRelayctl(['start', '--model', 'localplain', '--prompt', 'Check wire_mode'], env);
+    assert.equal(startPlain.code, 0, startPlain.stderr);
+    const plainStartCall = calls.filter((c) => c.method === 'start').at(-1);
+    assert.equal(plainStartCall.params.model_resolved, true);
+    assert.equal(plainStartCall.params.wire_mode, 'chat_bridge');
+    assert.equal(plainStartCall.params.api_key, undefined);
+
+    // 4. Symlink and oversized --api-key-file rejected in init and models add.
+    const symKey = path.join(tmp, 'sym.key');
+    fs.symlinkSync(keyFile1, symKey);
+    const initSym = await runRelayctl(['init', '--no-prompt', '--api-key-file', symKey], env);
+    assert.notEqual(initSym.code, 0);
+    assert.match(initSym.stderr, /Refusing to read symlink/);
+
+    const bigKey = path.join(tmp, 'big.key');
+    fs.writeFileSync(bigKey, 'k'.repeat(9000), { mode: 0o600 });
+    const addBig = await runRelayctl(['models', 'add', 'big', '--description', 'Big', '--api-key-file', bigKey], env);
+    assert.notEqual(addBig.code, 0);
+    assert.match(addBig.stderr, /exceeds maximum size/);
+
+    // 5. Top-level relayctl error redaction never leaks RELAY_API_KEY in stderr.
+    const leakSecret = 'relayctl-top-secret-leak-9999';
+    const errRes = await runRelayctl(['unknown-cmd-' + leakSecret], { ...env, RELAY_API_KEY: leakSecret });
+    assert.notEqual(errRes.code, 0);
+    assert.equal(errRes.stderr.includes(leakSecret), false);
+    assert.match(errRes.stderr, /<redacted>/);
+
+    // 6. agy-hook SessionStart: ANTIGRAVITY_LS_ADDRESS GetConversation subagent check + RELAY_MODEL default.
+    let seenCsrf = '';
+    const lsServer = http.createServer((req, res) => {
+      seenCsrf = String(req.headers['x-antigravity-csrf-token'] || '');
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (body.conversationId === 'conv-sub-123') {
+          res.end(JSON.stringify({ conversation: { metadata: { parentConversationId: 'conv-parent-001' } } }));
+        } else {
+          res.end(JSON.stringify({ conversation: { metadata: {} } }));
+        }
+      });
+    });
+    await new Promise((resolve) => lsServer.listen(0, '127.0.0.1', resolve));
+    servers.push(lsServer);
+    const lsPort = lsServer.address().port;
+
+    // Subagent conversation detected via LS -> emits {}
+    const resLsSub = await runRelayctl(
+      ['agy-hook', 'SessionStart'],
+      {
+        ...env,
+        ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsPort}`,
+        ANTIGRAVITY_CONVERSATION_ID: 'conv-sub-123',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-tok-test',
+      },
+      { stdin: '{}' },
+    );
+    assert.equal(resLsSub.code, 0);
+    assert.equal(resLsSub.stdout, '{}\n');
+    assert.equal(seenCsrf, 'csrf-tok-test');
+
+    // Main conversation (no parentConversationId) -> injects catalog AND honors RELAY_MODEL as default!
+    const resLsMain = await runRelayctl(
+      ['agy-hook', 'SessionStart'],
+      {
+        ...env,
+        ANTIGRAVITY_LS_ADDRESS: `http://127.0.0.1:${lsPort}`,
+        ANTIGRAVITY_CONVERSATION_ID: 'conv-main-999',
+        RELAY_MODEL: 'localplain',
+      },
+      { stdin: '{}' },
+    );
+    assert.equal(resLsMain.code, 0);
+    const mainHookJson = JSON.parse(resLsMain.stdout);
+    const mainMsg = mainHookJson.injectSteps[0].systemMessage.systemMessage;
+    assert.match(mainMsg, /default: localplain/);
+    assert.match(mainMsg, /- localplain \(default\) \[plain-m\]/);
+
+    // Unreachable LS address -> fails open and still injects catalog cleanly.
+    const resLsDown = await runRelayctl(
+      ['agy-hook', 'SessionStart'],
+      {
+        ...env,
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+        ANTIGRAVITY_CONVERSATION_ID: 'conv-main-999',
+      },
+      { stdin: '{}' },
+    );
+    assert.equal(resLsDown.code, 0);
+    assert.ok(Array.isArray(JSON.parse(resLsDown.stdout).injectSteps));
   });
 });

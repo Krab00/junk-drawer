@@ -3,6 +3,7 @@ import {
   CTASKS_PANE_ID,
   errorMessage,
   formatTaskLabel,
+  hasControlChars,
   isActiveStatus,
   redact,
   type RelayRuntime,
@@ -112,7 +113,7 @@ export const register: Register = (on, options) => {
       maxConcurrentCustomized: false,
       wireModeRaw: rawOpts.wire_mode,
       wireModeCustomized: false,
-      knownSecrets: new Set(initialKey ? [initialKey] : []),
+      knownSecrets: new Set(initialKey.length >= 4 && !hasControlChars(initialKey) ? [initialKey] : []),
     },
     trackedJobs: new Map(),
     cancelledLocally: new Set(),
@@ -142,7 +143,7 @@ export const register: Register = (on, options) => {
 
   on('config.set', { key: 'relay.base_url' }, (_$, e, next) => {
     const v = validateBaseUrl(e.value)
-    if (!v.ok) return { deny: `relay: ${v.error}` }
+    if (!v.ok) return { deny: redact(`relay: ${v.error}`, rt.options.knownSecrets) }
     rt.options.baseUrlRaw = v.value
     rt.options.baseUrlCustomized = true
     return next(e)
@@ -152,7 +153,7 @@ export const register: Register = (on, options) => {
     const v = validateApiKey(e.value)
     if (!v.ok) return { deny: `relay: ${v.error}` }
     rt.options.apiKey = v.value
-    if (rt.options.apiKey) rt.options.knownSecrets.add(rt.options.apiKey)
+    if (rt.options.apiKey.length >= 4) rt.options.knownSecrets.add(rt.options.apiKey)
     return next(e)
   }).catch((_$, e, next) => (next.called ? next(e) : { deny: 'relay: invalid api_key' }))
 
@@ -287,7 +288,7 @@ export const register: Register = (on, options) => {
       },
       matchedProfile,
     )
-    if (!cfgFlags.ok) return { deny: `relay: ${cfgFlags.error}` }
+    if (!cfgFlags.ok) return { deny: redact(`relay: ${cfgFlags.error}`, rt.options.knownSecrets) }
 
     const readOnly = ev.read_only === true
     let effectiveSandbox = readOnly ? 'read-only' : 'workspace-write'
@@ -305,6 +306,9 @@ export const register: Register = (on, options) => {
         return { deny: 'relay: sandbox must be one of "read-only", "workspace-write", or "danger-full-access"' }
       }
       effectiveSandbox = ev.sandbox.trim()
+      if (readOnly && effectiveSandbox !== 'read-only') {
+        return { deny: 'relay WorkerStart: read_only cannot be combined with a non-read-only sandbox' }
+      }
       args.push('--sandbox', effectiveSandbox)
     }
     if (typeof ev.instructions === 'string' && ev.instructions.trim()) args.push('--instructions', ev.instructions)
@@ -333,6 +337,7 @@ export const register: Register = (on, options) => {
         evModel ||
         optModel ||
         envModel ||
+        catalog.defaultModel ||
         null
       const initialLabel =
         (typeof res.data.label === 'string' && res.data.label.trim()) ||
@@ -590,7 +595,7 @@ export const register: Register = (on, options) => {
     const selectedModelKey = optModel || envModel || catalog.defaultModel
     const matchedProfile = lookupModelProfile(catalog, selectedModelKey)
     const cfgFlags = await buildConfigFlags($, rt.options, {}, matchedProfile)
-    if (!cfgFlags.ok) return { deny: `relay: ${cfgFlags.error}` }
+    if (!cfgFlags.ok) return { deny: redact(`relay: ${cfgFlags.error}`, rt.options.knownSecrets) }
 
     const args = ['doctor', ...cfgFlags.flags]
     if (ev.probe === true) args.push('--probe')

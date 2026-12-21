@@ -116,13 +116,13 @@ export interface RelayRuntime {
 }
 
 export const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err))
-export const hasControlChars = (text: string): boolean => /[\r\n\0]/.test(text)
+export const hasControlChars = (text: string): boolean => /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(text)
 export const stripControl = (text: string): string =>
   text
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
     .replace(/\u001b[@-Z\\-_]/g, '')
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
 
 export const isActiveStatus = (status: string): boolean =>
   status === 'queued' || status === 'running' || status === 'waiting_for_boss'

@@ -546,7 +546,12 @@ export async function startRelayDaemon(options = {}, env = process.env) {
           }
         }
       } catch (err) {
-        sendLine({ id, error: { code: -32000, message: err?.message || String(err) } });
+        let safeMsg = err?.message || String(err);
+        if (manager) safeMsg = manager._redact(safeMsg);
+        if (typeof params?.api_key === 'string' && params.api_key.trim().length >= 4) {
+          safeMsg = safeMsg.split(params.api_key.trim()).join('<redacted>');
+        }
+        sendLine({ id, error: { code: -32000, message: safeMsg } });
       }
     }
 

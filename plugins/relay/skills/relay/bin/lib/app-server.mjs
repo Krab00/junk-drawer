@@ -15,9 +15,11 @@ import { StringDecoder } from 'node:string_decoder';
 import {
   MISSING_BASE_URL_ERROR,
   collectConfigSecrets,
+  getUrlOrigin,
   parseMaxConcurrent,
   readConfigFile,
   resolveConfigWithDetails,
+  stripUrlCredentials,
 } from './config.mjs';
 import { resolveWorkspaceContext } from './discovery.mjs';
 import { DEFAULT_MCP_IDLE_TTL_MS, McpHub, normalizeMcpInputSchema } from './mcp-hub.mjs';
@@ -563,7 +565,7 @@ function sanitizeJobSnapshot(job) {
     label: redactKnownSecrets(job.label || formatTaskLabel(job.prompt), secrets),
     cwd: job.cwd,
     model: job.model || null,
-    base_url: job.base_url,
+    base_url: job.base_url ? stripUrlCredentials(job.base_url) : job.base_url,
     wire_mode: job.wire_mode,
     read_only: job.read_only,
     sandbox: job.sandbox || (job.read_only ? 'read-only' : 'workspace-write'),
@@ -715,7 +717,7 @@ class CodexAppServerProcess extends EventEmitter {
     });
 
     await this.request('initialize', {
-      clientInfo: { name: 'relayd', version: '0.3.0' },
+      clientInfo: { name: 'relayd', version: '0.3.1' },
       capabilities: { experimentalApi: true },
     });
     this.notify('initialized', {});
@@ -1174,11 +1176,22 @@ export class RelayJobManager extends EventEmitter {
       throw new Error('start requires a non-empty prompt');
     }
 
+    const readOnly = Boolean(params.read_only);
+    const rawSandbox = typeof params.sandbox === 'string' ? params.sandbox.trim() : '';
+    if (rawSandbox && rawSandbox !== 'read-only' && rawSandbox !== 'workspace-write' && rawSandbox !== 'danger-full-access') {
+      throw new Error(`Invalid sandbox "${params.sandbox}" (expected read-only, workspace-write, or danger-full-access)`);
+    }
+    if (readOnly && rawSandbox && rawSandbox !== 'read-only') {
+      throw new Error(`read_only cannot be combined with sandbox "${rawSandbox}"`);
+    }
+    const effectiveSandbox = rawSandbox || (readOnly ? 'read-only' : 'workspace-write');
+
     if (params.max_concurrent !== undefined && params.max_concurrent !== null) {
       this.setMaxConcurrent(params.max_concurrent);
     }
 
     const nonEmptyStr = (v) => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined);
+    const isModelResolved = params.model_resolved === true;
 
     const jobDetails = resolveConfigWithDetails(
       {
@@ -1196,9 +1209,11 @@ export class RelayJobManager extends EventEmitter {
         socket_path: this.config.paths.socketPath,
       },
       this.env,
-      { tolerateMissingKeyFile: false, resolveModelProfiles: params.model_resolved !== true },
+      { tolerateMissingKeyFile: false, resolveModelProfiles: !isModelResolved },
     );
 
+    const sameDaemonProfile =
+      !this.config.model_profile || this.config.model_profile === jobDetails.config.model_profile;
     const jobCfg = { ...jobDetails.config };
     if (jobDetails.sources.base_url === 'unset' && nonEmptyStr(this.config.base_url)) {
       jobCfg.base_url = this.config.base_url;
@@ -1206,10 +1221,14 @@ export class RelayJobManager extends EventEmitter {
     if (jobDetails.sources.model === 'unset' && nonEmptyStr(this.config.model)) {
       jobCfg.model = this.config.model;
     }
-    if (jobDetails.sources.api_key === 'none' && nonEmptyStr(this.config.api_key)) {
-      jobCfg.api_key = this.config.api_key;
+    if (!isModelResolved && sameDaemonProfile && jobDetails.sources.api_key === 'none' && nonEmptyStr(this.config.api_key)) {
+      const effectiveOrigin = getUrlOrigin(jobCfg.base_url);
+      const daemonOrigin = getUrlOrigin(this.config.base_url);
+      if (effectiveOrigin !== '' && effectiveOrigin === daemonOrigin) {
+        jobCfg.api_key = this.config.api_key;
+      }
     }
-    if (jobDetails.sources.wire_mode === 'default' && nonEmptyStr(this.config.wire_mode)) {
+    if (!isModelResolved && sameDaemonProfile && jobDetails.sources.wire_mode === 'default' && nonEmptyStr(this.config.wire_mode)) {
       jobCfg.wire_mode = this.config.wire_mode;
     }
 
@@ -1222,7 +1241,6 @@ export class RelayJobManager extends EventEmitter {
     this._registerSecret(jobCfg.api_key);
 
     const cwd = path.resolve(params.cwd || process.cwd());
-    const readOnly = Boolean(params.read_only);
     const jobId = makeId('job');
     const routeId = makeId('rt');
     const routeUrl = this.bridge.registerRoute(routeId, jobCfg);
@@ -1250,7 +1268,7 @@ export class RelayJobManager extends EventEmitter {
       base_url: jobCfg.base_url,
       wire_mode: jobCfg.wire_mode,
       read_only: readOnly,
-      sandbox: params.sandbox || (readOnly ? 'read-only' : 'workspace-write'),
+      sandbox: effectiveSandbox,
       developer_instructions: typeof params.developer_instructions === 'string' ? params.developer_instructions : null,
       user_dynamic_tools: userDynamicTools,
       dynamic_tools: [ASK_BOSS_TOOL_SPEC, ...userDynamicTools],
