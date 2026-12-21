@@ -10,8 +10,8 @@
 # a setting that is not there (or when jq is missing, or the file does not parse) its flag file
 # decides, which the hooks module writes while the setting is off: .../junkd/orch-off (orch_enabled)
 # and .../junkd/orch-rules-off (orch_inject_rules). orch_delegate_tools defaults to
-# mcp__mutualist__Agent,mcp__mutualist__Doctor; when empty or omitting a mutualist tool, its
-# mention is omitted from the emitted sheet (equally on startup, resume, clear and compact). Always exits 0:
+# mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor;
+# when empty or omitting a relay tool, its mention is omitted from the emitted sheet (equally on startup, resume, clear and compact). Always exits 0:
 # a hook failure would block the session for a sheet of advice.
 set -u
 
@@ -79,8 +79,8 @@ settings=$(jq -rs --arg mk "$jd_mk" "$jd_rule"'(if length == 1 then .[0] else er
         | if $list == null then "both"
           elif ($list | length) == 0 then "none"
           else
-            (any($list[]; . == "mcp__mutualist__Agent")) as $a
-            | (any($list[]; . == "mcp__mutualist__Doctor")) as $d
+            (any($list[]; . == "mcp__relay__WorkerStart")) as $a
+            | (any($list[]; . == "mcp__relay__WorkerDoctor")) as $d
             | if $a and $d then "both"
               elif $a then "agent"
               elif $d then "doctor"
@@ -116,7 +116,7 @@ if [ "${s_delegate:-both}" = both ]; then
     exit 0
 fi
 
-# Filter out mutualist tool mentions omitted from orch_delegate_tools.
+# Filter out relay tool mentions omitted from orch_delegate_tools.
 has_agent=0
 has_doctor=0
 case "${s_delegate:-both}" in
@@ -133,13 +133,13 @@ while IFS= read -r line || [ -n "$line" ]; do
         esac
     fi
     case "$line" in
-        "- Local worker ("*)
+        "- Relay workers ("*)
             if [ "$has_agent" = 0 ]; then
                 skip_bullet=1
                 continue
             fi
             ;;
-        "- Local diagnostics ("*)
+        "- Relay diagnostics ("*)
             if [ "$has_doctor" = 0 ]; then
                 skip_bullet=1
                 continue
@@ -150,9 +150,9 @@ while IFS= read -r line || [ -n "$line" ]; do
                 continue
             fi
             ;;
-        '  worker such as `mcp__mutualist__Agent`):'*)
+        '  worker such as `mcp__relay__WorkerStart`):'*)
             if [ "$has_agent" = 0 ]; then
-                rest=${line#'  worker such as `mcp__mutualist__Agent`):'}
+                rest=${line#'  worker such as `mcp__relay__WorkerStart`):'}
                 if [ "$s_delegate" = none ]; then
                     printf '%s%s\n' '- Everything that needs a tool goes to a subagent (the Agent tool):' "$rest"
                 else

@@ -55,20 +55,14 @@ decide allow apply_patch
 decide allow apply_patch
 "$cfg" --codex set orch_enabled=true >/dev/null
 
-decide allow mcp__mutualist__Agent
-decide allow mcp__mutualist__Doctor
-decide deny mcp__mutualist__AgentExtra
-shell allow "mutualist run --input 'delegation brief.json'"
-shell allow "mutualist doctor --probe-model"
+for tool in mcp__relay__WorkerStart mcp__relay__WorkerSend mcp__relay__WorkerStatus \
+    mcp__relay__WorkerCancel mcp__relay__WorkerDoctor; do
+    decide allow "$tool"
+done
+decide deny mcp__relay__WorkerStartExtra
+shell deny 'relayctl start --task "delegation brief"'
+shell deny 'relayctl doctor'
 shell deny 'cat hello.txt'
-shell deny 'mutualist run --input brief.json && touch ran'
-shell deny 'mutualist doctor --endpoint "$(touch ran)"'
-shell deny 'mutualist doctor --endpoint `touch ran`'
-shell deny $'mutualist doctor\ntouch ran'
-shell deny 'mutualist doctor > ran'
-shell deny 'mutualist run --input "unclosed.json'
-shell deny './mutualist doctor'
-shell deny 'mutualist source list'
 
 # Session helpers must resolve to this installation and keep work in the active thread.
 controller="$PLUGIN_ROOT/skills/ahandoff/bin/ahandoff-ctl"
@@ -114,27 +108,26 @@ shell deny "'$cfg' --codex set orch_guard=off; touch ran"
 for model in gpt-6.3-astra:high gpt-6.3-astra.1 astra@2026; do
     decide deny read_file "$(jq -cn --arg model "$model" '{model:$model}')"
 done
-shell allow "mutualist doctor --endpoint local --probe-model"
-
-"$cfg" --codex set orch_delegate_tools=mcp__mutualist__Doctor,Bash,mcp__example__delegate >/dev/null
-decide deny mcp__mutualist__Agent
-decide allow mcp__mutualist__Doctor
+"$cfg" --codex set orch_delegate_tools=mcp__relay__WorkerDoctor,Bash,mcp__example__delegate >/dev/null
+decide deny mcp__relay__WorkerStart
+decide allow mcp__relay__WorkerDoctor
 decide allow mcp__example__delegate
-shell deny 'mutualist run --input brief.json'
-shell allow 'mutualist doctor'
+shell deny 'relayctl start --task "delegation brief"'
 shell deny 'cat hello.txt'
 
-"$cfg" --codex set orch_delegate_tools=mcp__mutualist__Agent >/dev/null
-decide allow mcp__mutualist__Agent
-decide deny mcp__mutualist__Doctor
-shell allow 'mutualist run --input brief.json'
-shell deny 'mutualist doctor'
+"$cfg" --codex set orch_delegate_tools=mcp__relay__WorkerStart >/dev/null
+decide allow mcp__relay__WorkerStart
+decide deny mcp__relay__WorkerDoctor
+shell deny 'relayctl start --task "delegation brief"'
+shell deny 'relayctl doctor'
 
 "$cfg" --codex set orch_delegate_tools= >/dev/null
-decide deny mcp__mutualist__Agent
-decide deny mcp__mutualist__Doctor
-shell deny 'mutualist run --input brief.json'
-shell deny 'mutualist doctor'
+for tool in mcp__relay__WorkerStart mcp__relay__WorkerSend mcp__relay__WorkerStatus \
+    mcp__relay__WorkerCancel mcp__relay__WorkerDoctor; do
+    decide deny "$tool"
+done
+shell deny 'relayctl start --task "delegation brief"'
+shell deny 'cat hello.txt'
 
 [ ! -e "$CODEX_HOME/config.toml" ] || { echo "Codex guard changed hook trust" >&2; exit 1; }
 echo "Codex guard payload checks passed"

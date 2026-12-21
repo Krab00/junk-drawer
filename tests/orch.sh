@@ -234,77 +234,77 @@ done
 out=$(printf '{}' | env -u CLAUDE_AGENT_ID -u CLAUDE_CONFIG_DIR -u HOME ORCH_INJECT_RULES= "$hook") || fail "no HOME: exit non-zero"
 [ "$out" = "$(cat "$sheet")" ] || fail "no HOME: expected the sheet"
 
-# P2.5 / FREE-6 AC1: orch_delegate_tools controls whether the emitted sheet names mcp__mutualist__Agent / Local worker
-# and mcp__mutualist__Doctor / Local diagnostics, identically across SessionStart sources (startup, resume, clear, compact).
+# P2.5 / FREE-6 AC1: orch_delegate_tools controls whether the emitted sheet names mcp__relay__WorkerStart / Relay workers
+# and mcp__relay__WorkerDoctor / Relay diagnostics, identically across SessionStart sources (startup, resume, clear, compact).
 rm -f "$hsettings" "$flag" "$offflag"
 for src in startup resume clear compact; do
     payload=$(printf '{"session_id":"s1","hook_event_name":"SessionStart","source":"%s"}' "$src")
-    # Default (no settings.json / unset orch_delegate_tools): full sheet with both mcp__mutualist__Agent and mcp__mutualist__Doctor
+    # Default (no settings.json / unset orch_delegate_tools): full sheet with both mcp__relay__WorkerStart and mcp__relay__WorkerDoctor
     rm -f "$hsettings"
     out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools unset ($src): exit non-zero"
     [ "$out" = "$(cat "$sheet")" ] || fail "delegate_tools unset ($src): expected the full sheet"
-    rg -qF 'mcp__mutualist__Agent' <<<"$out" || fail "delegate_tools unset ($src): missing mcp__mutualist__Agent"
-    rg -qF 'mcp__mutualist__Doctor' <<<"$out" || fail "delegate_tools unset ($src): missing mcp__mutualist__Doctor"
-    # Explicitly includes both mcp__mutualist__Agent and mcp__mutualist__Doctor (CSV or JSON array string): full sheet
-    for val in '"mcp__mutualist__Agent,mcp__mutualist__Doctor"' '" mcp__other__Tool , mcp__mutualist__Agent , mcp__mutualist__Doctor "' '"[\"mcp__other__Tool\",\"mcp__mutualist__Agent\",\"mcp__mutualist__Doctor\"]"' '["mcp__mutualist__Agent","mcp__mutualist__Doctor"]'; do
+    rg -qF 'mcp__relay__WorkerStart' <<<"$out" || fail "delegate_tools unset ($src): missing mcp__relay__WorkerStart"
+    rg -qF 'mcp__relay__WorkerDoctor' <<<"$out" || fail "delegate_tools unset ($src): missing mcp__relay__WorkerDoctor"
+    # Explicitly includes both mcp__relay__WorkerStart and mcp__relay__WorkerDoctor (CSV or JSON array string): full sheet
+    for val in '"mcp__relay__WorkerStart,mcp__relay__WorkerDoctor"' '" mcp__other__Tool , mcp__relay__WorkerStart , mcp__relay__WorkerDoctor "' '"[\"mcp__other__Tool\",\"mcp__relay__WorkerStart\",\"mcp__relay__WorkerDoctor\"]"' '["mcp__relay__WorkerStart","mcp__relay__WorkerDoctor"]'; do
         printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_enabled":true,"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
         out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools $val ($src): exit non-zero"
         [ "$out" = "$(cat "$sheet")" ] || fail "delegate_tools $val ($src): expected the full sheet"
-        rg -qF 'mcp__mutualist__Agent' <<<"$out" || fail "delegate_tools $val ($src): missing mcp__mutualist__Agent"
-        rg -qF 'mcp__mutualist__Doctor' <<<"$out" || fail "delegate_tools $val ($src): missing mcp__mutualist__Doctor"
+        rg -qF 'mcp__relay__WorkerStart' <<<"$out" || fail "delegate_tools $val ($src): missing mcp__relay__WorkerStart"
+        rg -qF 'mcp__relay__WorkerDoctor' <<<"$out" || fail "delegate_tools $val ($src): missing mcp__relay__WorkerDoctor"
     done
-    # Only mcp__mutualist__Agent (omits Doctor): keeps Local worker / mcp__mutualist__Agent, omits Local diagnostics / mcp__mutualist__Doctor
-    for val in '"mcp__mutualist__Agent"' '" mcp__other__Tool , mcp__mutualist__Agent "' '"[\"mcp__other__Tool\",\"mcp__mutualist__Agent\"]"'; do
+    # Only mcp__relay__WorkerStart (omits Doctor): keeps Relay workers / mcp__relay__WorkerStart, omits Relay diagnostics / mcp__relay__WorkerDoctor
+    for val in '"mcp__relay__WorkerStart"' '" mcp__other__Tool , mcp__relay__WorkerStart "' '"[\"mcp__other__Tool\",\"mcp__relay__WorkerStart\"]"'; do
         printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_enabled":true,"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
-        out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools agent-only $val ($src): exit non-zero"
-        rg -qF 'mcp__mutualist__Agent' <<<"$out" || fail "delegate_tools agent-only $val ($src): missing mcp__mutualist__Agent"
-        rg -qF 'Local worker' <<<"$out" || fail "delegate_tools agent-only $val ($src): missing Local worker"
-        if rg -qF 'mcp__mutualist__Doctor' <<<"$out"; then fail "delegate_tools agent-only $val ($src): still names mcp__mutualist__Doctor"; fi
-        if rg -qiF 'local diagnostics' <<<"$out"; then fail "delegate_tools agent-only $val ($src): still names local diagnostics"; fi
+        out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools worker-only $val ($src): exit non-zero"
+        rg -qF 'mcp__relay__WorkerStart' <<<"$out" || fail "delegate_tools worker-only $val ($src): missing mcp__relay__WorkerStart"
+        rg -qF 'Relay workers' <<<"$out" || fail "delegate_tools worker-only $val ($src): missing Relay workers"
+        if rg -qF 'mcp__relay__WorkerDoctor' <<<"$out"; then fail "delegate_tools worker-only $val ($src): still names mcp__relay__WorkerDoctor"; fi
+        if rg -qiF 'relay diagnostics' <<<"$out"; then fail "delegate_tools worker-only $val ($src): still names relay diagnostics"; fi
     done
-    # Only mcp__mutualist__Doctor (omits Agent): keeps orch_delegate_tools worker clause + Local diagnostics / mcp__mutualist__Doctor, omits Local worker / mcp__mutualist__Agent
-    for val in '"mcp__mutualist__Doctor"' '" mcp__other__Tool , mcp__mutualist__Doctor "'; do
+    # Only mcp__relay__WorkerDoctor (omits WorkerStart): keeps orch_delegate_tools worker clause + Relay diagnostics / mcp__relay__WorkerDoctor, omits Relay workers / mcp__relay__WorkerStart
+    for val in '"mcp__relay__WorkerDoctor"' '" mcp__other__Tool , mcp__relay__WorkerDoctor "'; do
         printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_enabled":true,"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
         out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools doctor-only $val ($src): exit non-zero"
         rg -qF 'configured `orch_delegate_tools` worker):' <<<"$out" || fail "delegate_tools doctor-only $val ($src): missing orch_delegate_tools worker clause"
-        rg -qF 'mcp__mutualist__Doctor' <<<"$out" || fail "delegate_tools doctor-only $val ($src): missing mcp__mutualist__Doctor"
-        rg -qF 'Local diagnostics' <<<"$out" || fail "delegate_tools doctor-only $val ($src): missing Local diagnostics"
-        if rg -qF 'mcp__mutualist__Agent' <<<"$out"; then fail "delegate_tools doctor-only $val ($src): still names mcp__mutualist__Agent"; fi
-        if rg -qiF 'local worker' <<<"$out"; then fail "delegate_tools doctor-only $val ($src): still names local worker"; fi
-        if rg -qF 'self-contained subtasks' <<<"$out"; then fail "delegate_tools doctor-only $val ($src): leaked Local worker continuation line"; fi
-        if rg -qF 'worktree orchestration' <<<"$out"; then fail "delegate_tools doctor-only $val ($src): leaked Local worker last continuation line"; fi
+        rg -qF 'mcp__relay__WorkerDoctor' <<<"$out" || fail "delegate_tools doctor-only $val ($src): missing mcp__relay__WorkerDoctor"
+        rg -qF 'Relay diagnostics' <<<"$out" || fail "delegate_tools doctor-only $val ($src): missing Relay diagnostics"
+        if rg -qF 'mcp__relay__WorkerStart' <<<"$out"; then fail "delegate_tools doctor-only $val ($src): still names mcp__relay__WorkerStart"; fi
+        if rg -qiF 'relay workers' <<<"$out"; then fail "delegate_tools doctor-only $val ($src): still names relay workers"; fi
+        if rg -qF 'self-contained subtasks' <<<"$out"; then fail "delegate_tools doctor-only $val ($src): leaked Relay workers continuation line"; fi
+        if rg -qF 'worktree orchestration' <<<"$out"; then fail "delegate_tools doctor-only $val ($src): leaked Relay workers last continuation line"; fi
     done
-    # Empty ("", "   ", "[]", []): omits Local worker, Local diagnostics, mcp__mutualist__Agent, mcp__mutualist__Doctor, and orch_delegate_tools
+    # Empty ("", "   ", "[]", []): omits Relay workers, Relay diagnostics, mcp__relay__WorkerStart, mcp__relay__WorkerDoctor, and orch_delegate_tools
     for val in '""' '"   "' '"[]"' '[]'; do
         printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_enabled":true,"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
         out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools empty $val ($src): exit non-zero"
         rg -qF 'Orchestrator mode' <<<"$out" || fail "delegate_tools empty $val ($src): missing sheet header"
         rg -qF 'the Agent tool):' <<<"$out" || fail "delegate_tools empty $val ($src): missing Agent tool clause"
         rg -qF 'Model per subagent:' <<<"$out" || fail "delegate_tools empty $val ($src): missing Model per subagent bullet"
-        if rg -qF 'mcp__mutualist__Agent' <<<"$out"; then fail "delegate_tools empty $val ($src): still names mcp__mutualist__Agent"; fi
-        if rg -qF 'mcp__mutualist__Doctor' <<<"$out"; then fail "delegate_tools empty $val ($src): still names mcp__mutualist__Doctor"; fi
-        if rg -qiF 'local worker' <<<"$out"; then fail "delegate_tools empty $val ($src): still names local worker"; fi
-        if rg -qiF 'local diagnostics' <<<"$out"; then fail "delegate_tools empty $val ($src): still names local diagnostics"; fi
-        if rg -qF 'self-contained subtasks' <<<"$out"; then fail "delegate_tools empty $val ($src): leaked Local worker continuation line"; fi
-        if rg -qF 'worktree orchestration' <<<"$out"; then fail "delegate_tools empty $val ($src): leaked Local worker last continuation line"; fi
+        if rg -qF 'mcp__relay__WorkerStart' <<<"$out"; then fail "delegate_tools empty $val ($src): still names mcp__relay__WorkerStart"; fi
+        if rg -qF 'mcp__relay__WorkerDoctor' <<<"$out"; then fail "delegate_tools empty $val ($src): still names mcp__relay__WorkerDoctor"; fi
+        if rg -qiF 'relay workers' <<<"$out"; then fail "delegate_tools empty $val ($src): still names relay workers"; fi
+        if rg -qiF 'relay diagnostics' <<<"$out"; then fail "delegate_tools empty $val ($src): still names relay diagnostics"; fi
+        if rg -qF 'self-contained subtasks' <<<"$out"; then fail "delegate_tools empty $val ($src): leaked Relay workers continuation line"; fi
+        if rg -qF 'worktree orchestration' <<<"$out"; then fail "delegate_tools empty $val ($src): leaked Relay workers last continuation line"; fi
         if rg -qF 'orch_delegate_tools' <<<"$out"; then fail "delegate_tools empty $val ($src): still names orch_delegate_tools"; fi
     done
-    # Non-empty without mcp__mutualist__Agent or mcp__mutualist__Doctor: keeps orch_delegate_tools mention, omits both mutualist tools and bullets
-    for val in '"mcp__other__Agent"' '"mcp__mutualist__Agent2"' '"mcp__mutualist__Unknown"' '"[\"mcp__a__One\",\"mcp__b__Two\"]"' '["mcp__a__One","mcp__b__Two"]'; do
+    # Non-empty without mcp__relay__WorkerStart or mcp__relay__WorkerDoctor: keeps orch_delegate_tools mention, omits both relay tools and bullets
+    for val in '"mcp__other__Agent"' '"mcp__relay__WorkerStart2"' '"mcp__relay__Unknown"' '"[\"mcp__a__One\",\"mcp__b__Two\"]"' '["mcp__a__One","mcp__b__Two"]'; do
         printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_enabled":true,"orch_delegate_tools":%s}}}}' "$val" > "$hsettings"
         out=$(printf '%s' "$payload" | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools other $val ($src): exit non-zero"
         rg -qF 'Orchestrator mode' <<<"$out" || fail "delegate_tools other $val ($src): missing sheet header"
         rg -qF 'configured `orch_delegate_tools` worker):' <<<"$out" || fail "delegate_tools other $val ($src): missing orch_delegate_tools worker clause"
         rg -qF 'Model per subagent:' <<<"$out" || fail "delegate_tools other $val ($src): missing Model per subagent bullet"
-        if rg -qF 'mcp__mutualist__Agent' <<<"$out"; then fail "delegate_tools other $val ($src): still names mcp__mutualist__Agent"; fi
-        if rg -qF 'mcp__mutualist__Doctor' <<<"$out"; then fail "delegate_tools other $val ($src): still names mcp__mutualist__Doctor"; fi
-        if rg -qiF 'local worker' <<<"$out"; then fail "delegate_tools other $val ($src): still names local worker"; fi
-        if rg -qiF 'local diagnostics' <<<"$out"; then fail "delegate_tools other $val ($src): still names local diagnostics"; fi
-        if rg -qF 'self-contained subtasks' <<<"$out"; then fail "delegate_tools other $val ($src): leaked Local worker continuation line"; fi
-        if rg -qF 'worktree orchestration' <<<"$out"; then fail "delegate_tools other $val ($src): leaked Local worker last continuation line"; fi
+        if rg -qF 'mcp__relay__WorkerStart' <<<"$out"; then fail "delegate_tools other $val ($src): still names mcp__relay__WorkerStart"; fi
+        if rg -qF 'mcp__relay__WorkerDoctor' <<<"$out"; then fail "delegate_tools other $val ($src): still names mcp__relay__WorkerDoctor"; fi
+        if rg -qiF 'relay workers' <<<"$out"; then fail "delegate_tools other $val ($src): still names relay workers"; fi
+        if rg -qiF 'relay diagnostics' <<<"$out"; then fail "delegate_tools other $val ($src): still names relay diagnostics"; fi
+        if rg -qF 'self-contained subtasks' <<<"$out"; then fail "delegate_tools other $val ($src): leaked Relay workers continuation line"; fi
+        if rg -qF 'worktree orchestration' <<<"$out"; then fail "delegate_tools other $val ($src): leaked Relay workers last continuation line"; fi
     done
 done
-# Invalid orch_delegate_tools falls back to default (includes mcp__mutualist__Agent and mcp__mutualist__Doctor); jd-rule precedence applies
+# Invalid orch_delegate_tools falls back to default (includes mcp__relay__WorkerStart and mcp__relay__WorkerDoctor); jd-rule precedence applies
 for val in '"mcp__*"' '"bad name"' '"[broken"' '","' '" , "' '123' 'null' 'true' \
     '["mcp__*"]' '["bad name"]' '[123]' '[""]' '["ok",42]' \
     '"[\"mcp__*\"]"' '"[\"bad name\"]"' '"[123]"' '"[\"\"]"' '"[\"ok\",42]"'; do
@@ -312,14 +312,14 @@ for val in '"mcp__*"' '"bad name"' '"[broken"' '","' '" , "' '123' 'null' 'true'
     out=$(printf '{"session_id":"s1","source":"resume"}' | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook") || fail "delegate_tools invalid $val: exit non-zero"
     [ "$out" = "$(cat "$sheet")" ] || fail "delegate_tools invalid $val: expected default full sheet"
 done
-printf '{"pluginConfigs":{"junkd@a":{"options":{"orch_delegate_tools":""}},"junkd@inline":{"options":{"orch_delegate_tools":"mcp__mutualist__Agent,mcp__mutualist__Doctor"}}}}' > "$hsettings"
+printf '{"pluginConfigs":{"junkd@a":{"options":{"orch_delegate_tools":""}},"junkd@inline":{"options":{"orch_delegate_tools":"mcp__relay__WorkerStart,mcp__relay__WorkerDoctor"}}}}' > "$hsettings"
 out=$(printf '{"session_id":"s1","source":"resume"}' | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$hook" 2>/dev/null) || fail "delegate_tools jd-rule inline: exit non-zero"
-if rg -qF 'mcp__mutualist__Agent' <<<"$out" || rg -qF 'mcp__mutualist__Doctor' <<<"$out"; then fail "delegate_tools jd-rule: junkd@inline should be lowest"; fi
+if rg -qF 'mcp__relay__WorkerStart' <<<"$out" || rg -qF 'mcp__relay__WorkerDoctor' <<<"$out"; then fail "delegate_tools jd-rule: junkd@inline should be lowest"; fi
 dcache="$tmp/dcache/plugins/cache/junk-drawer/junkd/0.16.4/scripts"
 mkdir -p "$dcache" && ln -s "$hook" "$dcache/orch-context.sh"
-printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_delegate_tools":""}},"junkd@other":{"options":{"orch_delegate_tools":"mcp__mutualist__Agent,mcp__mutualist__Doctor"}}}}' > "$hsettings"
+printf '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"orch_delegate_tools":""}},"junkd@other":{"options":{"orch_delegate_tools":"mcp__relay__WorkerStart,mcp__relay__WorkerDoctor"}}}}' > "$hsettings"
 out=$(printf '{"session_id":"s1","source":"resume"}' | env -u CLAUDE_AGENT_ID ORCH_INJECT_RULES= "$dcache/orch-context.sh" 2>/dev/null) || fail "delegate_tools cache copy: exit non-zero"
-if rg -qF 'mcp__mutualist__Agent' <<<"$out" || rg -qF 'mcp__mutualist__Doctor' <<<"$out"; then fail "delegate_tools cache copy: did not prefer junkd@junk-drawer"; fi
+if rg -qF 'mcp__relay__WorkerStart' <<<"$out" || rg -qF 'mcp__relay__WorkerDoctor' <<<"$out"; then fail "delegate_tools cache copy: did not prefer junkd@junk-drawer"; fi
 rm -rf "$tmp/dcache" "$hsettings"
 
 # a missing sheet: empty output, still exit 0 (a failing SessionStart hook would block the session)
@@ -903,11 +903,11 @@ needs "README.md (auto-merge)" "$readme" \
     '| `orch_auto_merge` | boolean | `false` | Off: PRs stay draft and orch never merges.' \
     '| `orch_merge_method` | string (`squash`, `merge`, `rebase`) | `merge` |' \
     '| `orch_auto_merge_allow_pm_review` | boolean | `false` |' \
-    '| `orch_delegate_tools` | string | `mcp__mutualist__Agent,mcp__mutualist__Doctor` |' \
+    '| `orch_delegate_tools` | string | `mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor` |' \
     'one Settings tab with the nineteen rows'
 needs "ORCHESTRATOR.md (orch_delegate_tools)" "$(flat "$(cat "$sheet")")" \
-    'mcp__mutualist__Agent' \
-    'mcp__mutualist__Doctor' \
+    'mcp__relay__WorkerStart' \
+    'mcp__relay__WorkerDoctor' \
     'orch_delegate_tools' \
     'self-contained' \
     'deep review' \

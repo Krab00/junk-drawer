@@ -25,7 +25,6 @@ NATIVE_TOOLS = PLANNING_TOOLS | AGENT_TOOLS | {
     for tool in ("spawn_agent", "send_message", "followup_task", "list_agents",
                  "wait_agent", "stop_agent", "interrupt_agent")
 }
-MUTUALIST_TOOLS = {"run": "mcp__mutualist__Agent", "doctor": "mcp__mutualist__Doctor"}
 # Shell punctuation and Unicode are literal within balanced quotes. Keep
 # expansion characters out of quoted arguments too.
 LITERAL_SHELL = re.compile(
@@ -61,7 +60,7 @@ def context_args(args, cwd):
     return all(flag in ("--codex", "-h", "--human", "--raw", "--json") for flag in args)
 
 
-def allowed_shell(command, cwd, delegates):
+def allowed_shell(command, cwd):
     if not isinstance(command, str):
         return False
     header, newline, body = command.partition("\n")
@@ -87,8 +86,6 @@ def allowed_shell(command, cwd, delegates):
     checkpoint = str(skills / "ahandoff/bin/codex-handoff")
     if newline:
         return command == checkpoint and args == ["save"]
-    if command == "mutualist":
-        return bool(args) and MUTUALIST_TOOLS.get(args[0]) in delegates
     if command == str(skills / "ahandoff/bin/ahandoff-ctl"):
         return (len(args) >= 2 and args[0] == "--repo" and session_dir(args[1], cwd)
                 and args[2:] in ([], ["arm"], ["disarm"], ["interactive", "status"], ["status"],
@@ -123,7 +120,7 @@ def main():
     delegates = settings["orch_delegate_tools"].split(",")
     if tool.startswith("mcp__") and tool in delegates:
         return
-    if tool == "Bash" and allowed_shell((event.get("tool_input") or {}).get("command"), event["cwd"], delegates):
+    if tool == "Bash" and allowed_shell((event.get("tool_input") or {}).get("command"), event["cwd"]):
         return
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny",

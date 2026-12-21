@@ -17,7 +17,9 @@ const CFG = '/fake/claude'
 const FABLE = 'claude-fable-5-1'
 const OPUS = 'claude-opus-5-5'
 const BIN = '/p/bin/'
-const on_: OrchValues = { enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: 'mcp__mutualist__Agent,mcp__mutualist__Doctor' }
+const RELAY_TOOLS = ['mcp__relay__WorkerStart', 'mcp__relay__WorkerSend', 'mcp__relay__WorkerStatus', 'mcp__relay__WorkerCancel', 'mcp__relay__WorkerDoctor'] as const
+const DEFAULT_DELEGATE_TOOLS = RELAY_TOOLS.join(',')
+const on_: OrchValues = { enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS }
 const main = (tool: string, args: Record<string, unknown> = {}) => ({ tool, ...args })
 const REPO = '/repo'
 const st = (s: Partial<OrchState> = {}): OrchState => ({ model: FABLE, binDir: BIN, configDir: CFG, repo: REPO, ...s })
@@ -46,23 +48,23 @@ test('AC3: the coordination tools always pass', () => {
 })
 
 test('AC3 (orch_delegate_tools): pure orchGuard allows exact configured external tools without bypassing built-in switch rules', () => {
-  expect(orchGuard(main('mcp__mutualist__Agent'), st(), on_)).toBeUndefined()
-  expect(orchGuard(main('mcp__mutualist__Doctor'), st(), on_)).toBeUndefined()
-  expect(orchGuard(main('mcp__mutualist__Agent'), st({ model: OPUS }), { ...on_, guard: 'always' })).toBeUndefined()
-  expect(orchGuard(main('mcp__mutualist__Doctor'), st({ model: OPUS }), { ...on_, guard: 'always' })).toBeUndefined()
-  for (const denied of ['mcp__atlassian__getJiraIssue', 'mcp__other__Tool', 'mcp__mutualist__Unknown', 'mcp__mutualist__Agent2', 'x_mcp__mutualist__Agent', 'mcp__mutualist__agent', 'mcp__mutualist__Doctor2', 'x_mcp__mutualist__Doctor', 'mcp__mutualist__doctor']) {
+  for (const tool of RELAY_TOOLS) {
+    expect(orchGuard(main(tool), st(), on_), tool).toBeUndefined()
+    expect(orchGuard(main(tool), st({ model: OPUS }), { ...on_, guard: 'always' }), tool).toBeUndefined()
+  }
+  for (const denied of ['mcp__atlassian__getJiraIssue', 'mcp__other__Tool', 'mcp__relay__Unknown', 'mcp__relay__WorkerStart2', 'x_mcp__relay__WorkerStart', 'mcp__relay__workerstart', 'mcp__relay__WorkerDoctor2', 'x_mcp__relay__WorkerDoctor', 'mcp__relay__workerdoctor']) {
     expect(orchGuard(main(denied), st(), on_), denied).toMatch(new RegExp(`may not run ${denied}`))
   }
-  expect(orchGuard(main('mcp__mutualist__Agent'), st(), { ...on_, delegate_tools: '' })).toMatch(/may not run mcp__mutualist__Agent/)
-  expect(orchGuard(main('mcp__mutualist__Doctor'), st(), { ...on_, delegate_tools: '' })).toMatch(/may not run mcp__mutualist__Doctor/)
+  for (const tool of RELAY_TOOLS)
+    expect(orchGuard(main(tool), st(), { ...on_, delegate_tools: '' }), tool).toMatch(new RegExp(`may not run ${tool}`))
   for (const list of [' mcp__a__One , mcp__b__Two ', '["mcp__a__One","mcp__b__Two"]']) {
     const custom = { ...on_, delegate_tools: list }
     expect(orchGuard(main('mcp__a__One'), st(), custom), list).toBeUndefined()
     expect(orchGuard(main('mcp__b__Two'), st(), custom), list).toBeUndefined()
-    expect(orchGuard(main('mcp__mutualist__Agent'), st(), custom), list).toMatch(/may not run mcp__mutualist__Agent/)
-    expect(orchGuard(main('mcp__mutualist__Doctor'), st(), custom), list).toMatch(/may not run mcp__mutualist__Doctor/)
+    for (const tool of RELAY_TOOLS)
+      expect(orchGuard(main(tool), st(), custom), `${list} ${tool}`).toMatch(new RegExp(`may not run ${tool}`))
   }
-  const allBuiltin = { ...on_, delegate_tools: 'Read,Write,Edit,Bash,Agent,SendMessage,Monitor,CronCreate,ScheduleWakeup,mcp__mutualist__Agent,mcp__mutualist__Doctor' }
+  const allBuiltin = { ...on_, delegate_tools: `Read,Write,Edit,Bash,Agent,SendMessage,Monitor,CronCreate,ScheduleWakeup,${DEFAULT_DELEGATE_TOOLS}` }
   expect(orchGuard(main('Read', { file_path: '/repo/src/a.ts' }), st(), allBuiltin)).toMatch(/may not run Read/)
   expect(orchGuard(main('Write', { file_path: '/repo/src/a.ts', content: 'x' }), st({ exists: false }), allBuiltin)).toMatch(/may Write only/)
   expect(orchGuard(main('Edit', { file_path: '/repo/src/a.ts' }), st(), allBuiltin)).toMatch(/may not run Edit/)
@@ -72,8 +74,8 @@ test('AC3 (orch_delegate_tools): pure orchGuard allows exact configured external
   expect(orchGuard(main('SendMessage', { to: UNKNOWN, message: 'hi' }), st({ agent: null }), allBuiltin)).toMatch(/no agent/)
   expect(orchGuard(main('CronCreate', { prompt: '/model opus' }), st(), allBuiltin)).toMatch(/may schedule only/)
   expect(orchGuard(main('ScheduleWakeup', { prompt: '/model opus' }), st(), allBuiltin)).toMatch(/may schedule only/)
-  expect(orchGuard(main('mcp__mutualist__Agent'), st(), allBuiltin)).toBeUndefined()
-  expect(orchGuard(main('mcp__mutualist__Doctor'), st(), allBuiltin)).toBeUndefined()
+  for (const tool of RELAY_TOOLS)
+    expect(orchGuard(main(tool), st(), allBuiltin), tool).toBeUndefined()
 })
 
 test('a subagent call always passes', () => {
@@ -486,11 +488,11 @@ test('T35: a recipient is trimmed and its id read in lower case, so a known suba
 
 test('settings: defaults for missing or wrong types, the number rows clamped to their bounds at load', () => {
   applyOrchSettings({})
-  expect({ ...O }).toEqual({ enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: 'mcp__mutualist__Agent,mcp__mutualist__Doctor' })
+  expect({ ...O }).toEqual({ enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS })
   applyOrchSettings({ enabled: false, guard: 'always', implementer_ctx_k: 5000, allow_fable_agents: true, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 99, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 121, stall_minutes: 500, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One, mcp__b__Two' })
   expect({ ...O }).toEqual({ enabled: false, guard: 'always', allow_fable_agents: true, implementer_ctx_k: 1000, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 10, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 120, stall_minutes: 120, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One,mcp__b__Two' })
   applyOrchSettings({ enabled: 'yes', guard: 'sometimes', implementer_ctx_k: 10.4, allow_fable_agents: 'yes', ui_review: 'no', monitor_pr: 'on', inject_rules: 1, rounds: 0, claude_md: 'true', watchdog: 'on', idle_stop: 1, idle_stop_minutes: 0, stall_minutes: 'x', auto_merge: 'on', merge_method: 'fast-forward', auto_merge_allow_pm_review: 1, delegate_tools: 42 })
-  expect({ ...O }).toEqual({ enabled: false, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 50, ui_review: false, monitor_pr: false, inject_rules: false, rounds: 1, claude_md: false, watchdog: false, idle_stop: false, idle_stop_minutes: 1, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: 'mcp__mutualist__Agent,mcp__mutualist__Doctor' })
+  expect({ ...O }).toEqual({ enabled: false, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 50, ui_review: false, monitor_pr: false, inject_rules: false, rounds: 1, claude_md: false, watchdog: false, idle_stop: false, idle_stop_minutes: 1, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS })
   // claude_md at load, one assertion per value: only a JSON true is on (the default is off)
   for (const [v, want] of [[true, true], [undefined, false], [false, false], ['true', false], ['on', false], [1, false], [null, false]] as const) {
     applyOrchSettings(v === undefined ? {} : { claude_md: v })
@@ -526,16 +528,16 @@ test('settings: the auto-merge rows at load are off unless a JSON true says so; 
   }
   for (const [v, want] of [
     ['', ''], ['   ', ''], ['[]', ''], [[], ''],
-    ['mcp__mutualist__Agent', 'mcp__mutualist__Agent'],
-    ['mcp__mutualist__Agent,mcp__mutualist__Doctor', 'mcp__mutualist__Agent,mcp__mutualist__Doctor'],
-    ['["mcp__mutualist__Agent","mcp__mutualist__Doctor"]', 'mcp__mutualist__Agent,mcp__mutualist__Doctor'],
+    ['mcp__relay__WorkerStart', 'mcp__relay__WorkerStart'],
+    [DEFAULT_DELEGATE_TOOLS, DEFAULT_DELEGATE_TOOLS],
+    [JSON.stringify(RELAY_TOOLS), DEFAULT_DELEGATE_TOOLS],
     [' mcp__a__One , mcp__b__Two , mcp__a__One ', 'mcp__a__One,mcp__b__Two'],
     ['[" mcp__a__One ", "mcp__b__Two", "mcp__a__One"]', 'mcp__a__One,mcp__b__Two'],
     [['mcp__a__One', 'mcp__b__Two', 'mcp__a__One'], 'mcp__a__One,mcp__b__Two'],
-    [undefined, 'mcp__mutualist__Agent,mcp__mutualist__Doctor'], [null, 'mcp__mutualist__Agent,mcp__mutualist__Doctor'], [123, 'mcp__mutualist__Agent,mcp__mutualist__Doctor'], [true, 'mcp__mutualist__Agent,mcp__mutualist__Doctor'],
-    [{}, 'mcp__mutualist__Agent,mcp__mutualist__Doctor'], ['mcp__*', 'mcp__mutualist__Agent,mcp__mutualist__Doctor'], ['bad name', 'mcp__mutualist__Agent,mcp__mutualist__Doctor'],
-    ['[broken', 'mcp__mutualist__Agent,mcp__mutualist__Doctor'], ['["bad name"]', 'mcp__mutualist__Agent,mcp__mutualist__Doctor'], ['["ok", 42]', 'mcp__mutualist__Agent,mcp__mutualist__Doctor'],
-    [['ok', 42], 'mcp__mutualist__Agent,mcp__mutualist__Doctor'], [[""], 'mcp__mutualist__Agent,mcp__mutualist__Doctor'], [',', 'mcp__mutualist__Agent,mcp__mutualist__Doctor'],
+    [undefined, DEFAULT_DELEGATE_TOOLS], [null, DEFAULT_DELEGATE_TOOLS], [123, DEFAULT_DELEGATE_TOOLS], [true, DEFAULT_DELEGATE_TOOLS],
+    [{}, DEFAULT_DELEGATE_TOOLS], ['mcp__*', DEFAULT_DELEGATE_TOOLS], ['bad name', DEFAULT_DELEGATE_TOOLS],
+    ['[broken', DEFAULT_DELEGATE_TOOLS], ['["bad name"]', DEFAULT_DELEGATE_TOOLS], ['["ok", 42]', DEFAULT_DELEGATE_TOOLS],
+    [['ok', 42], DEFAULT_DELEGATE_TOOLS], [[""], DEFAULT_DELEGATE_TOOLS], [',', DEFAULT_DELEGATE_TOOLS],
   ] as const) {
     applyOrchSettings(v === undefined ? {} : { delegate_tools: v })
     expect(O.delegate_tools, JSON.stringify(v)).toBe(want)
@@ -568,8 +570,8 @@ test('coerce: one check for every write path; the exact bounds of the number row
   for (const v of ['fast-forward', 'squash --admin', '', ' ', 1, true, null, ['merge']]) expect(coerce('merge_method', v).error, String(v)).toMatch(/not a valid merge_method \(squash, merge or rebase\)/)
   for (const [v, want] of [
     ['', ''], ['   ', ''], ['[]', ''], [[], ''],
-    ['mcp__mutualist__Agent', 'mcp__mutualist__Agent'],
-    ['mcp__mutualist__Agent,mcp__mutualist__Doctor', 'mcp__mutualist__Agent,mcp__mutualist__Doctor'],
+    ['mcp__relay__WorkerStart', 'mcp__relay__WorkerStart'],
+    [DEFAULT_DELEGATE_TOOLS, DEFAULT_DELEGATE_TOOLS],
     ['my-server.tool_1', 'my-server.tool_1'],
     [' mcp__a__One , mcp__b__Two , mcp__a__One ', 'mcp__a__One,mcp__b__Two'],
     ['mcp__a__One, ', 'mcp__a__One'],
@@ -1870,17 +1872,17 @@ test('the pane: the three auto-merge rows with their hints; o and p flip the swi
 test('orch_delegate_tools: guard allows configured exact tools without bypassing built-in switch rules, and pane edits cleanly on terminal and desktop', WITH_FRAME, async ($, on) => {
   const rec = world(on)
   await start($)
-  // Default: mcp__mutualist__Agent and mcp__mutualist__Doctor allowed on Fable main loop; other MCP tools and lookalikes denied
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Agent', prompt: 'do work' }))).toBeUndefined()
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Doctor' }))).toBeUndefined()
-  for (const denied of ['mcp__atlassian__getJiraIssue', 'mcp__other__Tool', 'mcp__mutualist__Unknown', 'mcp__mutualist__Agent2', 'x_mcp__mutualist__Agent', 'mcp__mutualist__agent', 'mcp__mutualist__Doctor2', 'x_mcp__mutualist__Doctor', 'mcp__mutualist__doctor']) {
+  // Default: relay MCP tools allowed on Fable main loop; other MCP tools and lookalikes denied
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool, prompt: 'do work' })), tool).toBeUndefined()
+  for (const denied of ['mcp__atlassian__getJiraIssue', 'mcp__other__Tool', 'mcp__relay__Unknown', 'mcp__relay__WorkerStart2', 'x_mcp__relay__WorkerStart', 'mcp__relay__workerstart', 'mcp__relay__WorkerDoctor2', 'x_mcp__relay__WorkerDoctor', 'mcp__relay__workerdoctor']) {
     expect(denial(await $.tool.call({ tool: denied })), denied).toMatch(new RegExp(`may not run ${denied}`))
   }
   // Also allowed under guard: always on Opus
   await frame($, 'set', { key: 'orch_guard', value: 'always' })
   rec.model = OPUS
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Agent', prompt: 'do work' }))).toBeUndefined()
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Doctor' }))).toBeUndefined()
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool, prompt: 'do work' })), tool).toBeUndefined()
   expect(denial(await $.tool.call({ tool: 'mcp__other__Tool' }))).toMatch(/may not run mcp__other__Tool/)
   rec.model = FABLE
   await frame($, 'set', { key: 'orch_guard', value: 'fable' })
@@ -1889,12 +1891,12 @@ test('orch_delegate_tools: guard allows configured exact tools without bypassing
   expect(await frame($, 'set', { key: 'orch_delegate_tools', value: ' mcp__a__One , mcp__b__Two , mcp__a__One ' })).toBe('mcp__a__One,mcp__b__Two')
   expect(denial(await $.tool.call({ tool: 'mcp__a__One' }))).toBeUndefined()
   expect(denial(await $.tool.call({ tool: 'mcp__b__Two' }))).toBeUndefined()
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Agent' }))).toMatch(/may not run mcp__mutualist__Agent/)
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Doctor' }))).toMatch(/may not run mcp__mutualist__Doctor/)
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool })), tool).toMatch(new RegExp(`may not run ${tool}`))
 
   // Built-in tools in switch (e.tool) CANNOT bypass their dedicated rules even when named in orch_delegate_tools
-  expect(await frame($, 'set', { key: 'orch_delegate_tools', value: 'Read,Write,Edit,Bash,Agent,SendMessage,Monitor,CronCreate,ScheduleWakeup,mcp__mutualist__Agent,mcp__mutualist__Doctor' }))
-    .toBe('Read,Write,Edit,Bash,Agent,SendMessage,Monitor,CronCreate,ScheduleWakeup,mcp__mutualist__Agent,mcp__mutualist__Doctor')
+  expect(await frame($, 'set', { key: 'orch_delegate_tools', value: `Read,Write,Edit,Bash,Agent,SendMessage,Monitor,CronCreate,ScheduleWakeup,${DEFAULT_DELEGATE_TOOLS}` }))
+    .toBe(`Read,Write,Edit,Bash,Agent,SendMessage,Monitor,CronCreate,ScheduleWakeup,${DEFAULT_DELEGATE_TOOLS}`)
   expect(denial(await $.tool.call({ tool: 'Read', file_path: '/repo/src/a.ts' }))).toMatch(/may not run Read/)
   expect(denial(await $.tool.call({ tool: 'Write', file_path: '/repo/src/a.ts', content: 'x' }))).toMatch(/may Write only/)
   expect(denial(await edit($))).toMatch(/may not run Edit/)
@@ -1904,8 +1906,8 @@ test('orch_delegate_tools: guard allows configured exact tools without bypassing
   expect(denial(await $.tool.call({ tool: 'SendMessage', to: UNKNOWN, message: 'hi' }))).toMatch(/no agent/)
   expect(denial(await $.tool.call({ tool: 'CronCreate', prompt: '/model opus', cron: '*/5 * * * *' }))).toMatch(/may schedule only/)
   expect(denial(await $.tool.call({ tool: 'ScheduleWakeup', prompt: '/model opus', delaySeconds: 60 }))).toMatch(/may schedule only/)
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Agent' }))).toBeUndefined()
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Doctor' }))).toBeUndefined()
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool })), tool).toBeUndefined()
 
   // Invalid $.junkd.set and /config writes are refused without changing stored config
   const writesBefore = rec.config.length
@@ -1921,11 +1923,11 @@ test('orch_delegate_tools: guard allows configured exact tools without bypassing
   expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe('mcp__c__Three,mcp__d__Four')
   expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_delegate_tools', value: 'mcp__c__Three,mcp__d__Four' })
   expect(denial(await $.tool.call({ tool: 'mcp__c__Three' }))).toBeUndefined()
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Agent' }))).toMatch(/may not run mcp__mutualist__Agent/)
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Doctor' }))).toMatch(/may not run mcp__mutualist__Doctor/)
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool })), tool).toMatch(new RegExp(`may not run ${tool}`))
 
   // Pane rendering and editing on both terminal and desktop surfaces (preserves a-p, assigns r)
-  await frame($, 'set', { key: 'orch_delegate_tools', value: 'mcp__mutualist__Agent,mcp__mutualist__Doctor' })
+  await frame($, 'set', { key: 'orch_delegate_tools', value: DEFAULT_DELEGATE_TOOLS })
   await orchCmd($, 'panel')
   for (const surface of SURFACES) {
     const ui = await $.ui.mount({ plugin: 'junkd', surface, ...PANE })
@@ -1957,12 +1959,12 @@ test('orch_delegate_tools: guard allows configured exact tools without bypassing
     await ui.input({ key: (await field())!.key!, text: '' })
     expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_delegate_tools', value: '' })
     expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe('')
-    expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Agent' }))).toMatch(/may not run mcp__mutualist__Agent/)
-    expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Doctor' }))).toMatch(/may not run mcp__mutualist__Doctor/)
+    for (const tool of RELAY_TOOLS)
+      expect(denial(await $.tool.call({ tool })), tool).toMatch(new RegExp(`may not run ${tool}`))
 
     // Reset back to default for the next surface
-    await ui.input({ key: (await field())!.key!, text: 'mcp__mutualist__Agent,mcp__mutualist__Doctor' })
-    expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe('mcp__mutualist__Agent,mcp__mutualist__Doctor')
+    await ui.input({ key: (await field())!.key!, text: DEFAULT_DELEGATE_TOOLS })
+    expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe(DEFAULT_DELEGATE_TOOLS)
     await ui.unmount()
   }
 })
@@ -1971,34 +1973,33 @@ test('orch_delegate_tools options at load: custom list, empty disables, invalid 
   world(on)
   await start($)
   expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe('')
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Agent' }))).toMatch(/may not run mcp__mutualist__Agent/)
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Doctor' }))).toMatch(/may not run mcp__mutualist__Doctor/)
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool })), tool).toMatch(new RegExp(`may not run ${tool}`))
 })
 
-test('orch_delegate_tools invalid option at load falls back to default mcp__mutualist__Agent,mcp__mutualist__Doctor', { ...WITH_FRAME, options: { orch_delegate_tools: 'mcp__*' } }, async ($, on) => {
+test('orch_delegate_tools invalid option at load falls back to default relay tools', { ...WITH_FRAME, options: { orch_delegate_tools: 'mcp__*' } }, async ($, on) => {
   world(on)
   await start($)
-  expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe('mcp__mutualist__Agent,mcp__mutualist__Doctor')
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Agent' }))).toBeUndefined()
-  expect(denial(await $.tool.call({ tool: 'mcp__mutualist__Doctor' }))).toBeUndefined()
+  expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe(DEFAULT_DELEGATE_TOOLS)
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool })), tool).toBeUndefined()
 })
 
-test('P2.5: module-level tool.call on a Fable main loop passes mcp__mutualist__Agent and mcp__mutualist__Doctor to the underlying handler while other MCP tools are denied', async ($, on) => {
+test('P2.5: module-level tool.call on a Fable main loop passes default relay MCP tools to the underlying handler while other MCP tools are denied', async ($, on) => {
   const rec = world(on)
   await start($)
-  const allowedAgent = await $.tool.call({ tool: 'mcp__mutualist__Agent', prompt: 'run checks' })
-  expect(denial(allowedAgent)).toBeUndefined()
-  expect((allowedAgent as { result?: string }).result).toBe('ok')
-  const allowedDoctor = await $.tool.call({ tool: 'mcp__mutualist__Doctor' })
-  expect(denial(allowedDoctor)).toBeUndefined()
-  expect((allowedDoctor as { result?: string }).result).toBe('ok')
+  for (const tool of RELAY_TOOLS) {
+    const allowed = await $.tool.call({ tool, prompt: 'run checks' })
+    expect(denial(allowed), tool).toBeUndefined()
+    expect((allowed as { result?: string }).result, tool).toBe('ok')
+  }
   const denied = await $.tool.call({ tool: 'mcp__atlassian__getJiraIssue', issue: 'FREE-2' })
   expect(denial(denied)).toMatch(/^Orchestrator mode \(orch\): the main loop may not run mcp__atlassian__getJiraIssue\./)
   const deniedOther = await $.tool.call({ tool: 'mcp__other__Tool', arg: 1 })
   expect(denial(deniedOther)).toMatch(/^Orchestrator mode \(orch\): the main loop may not run mcp__other__Tool\./)
-  const deniedUnknown = await $.tool.call({ tool: 'mcp__mutualist__Unknown', arg: 1 })
-  expect(denial(deniedUnknown)).toMatch(/^Orchestrator mode \(orch\): the main loop may not run mcp__mutualist__Unknown\./)
-  expect(rec.toolCalls).toEqual(['mcp__mutualist__Agent', 'mcp__mutualist__Doctor'])
+  const deniedUnknown = await $.tool.call({ tool: 'mcp__relay__Unknown', arg: 1 })
+  expect(denial(deniedUnknown)).toMatch(/^Orchestrator mode \(orch\): the main loop may not run mcp__relay__Unknown\./)
+  expect(rec.toolCalls).toEqual([...RELAY_TOOLS])
 })
 
 test('stages: rows and defaults by run; the args a pick runs with; the config\'s security; what counts as a run', () => {
