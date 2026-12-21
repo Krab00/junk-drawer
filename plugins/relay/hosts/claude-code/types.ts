@@ -5,12 +5,21 @@ export const RUNNER_AGENT_NAME = 'runner'
 export const RUNNER_SUBAGENT_TYPE = 'relay:runner'
 export const NEXT_TOOL_NAME = 'Next'
 export const NEXT_TOOL_WIRE = 'mcp__relay__Next'
+export const HANDBACK_TOOL_NAME = 'SubagentHandback'
 export const MAX_WAKE_PREVIEW_CHARS = 2000
 export const MAX_STEP_LOG_ENTRIES = 100
 
 export type WireMode = 'chat_bridge' | 'responses'
 export type ChildToken = Awaited<ReturnType<EngineInterface['process']['open']>>['token']
 export type FilterMode = 'all' | 'active' | 'done'
+export type TerminalWakeEventType = 'job.done' | 'job.failed' | 'job.cancelled'
+export type WakePath =
+  | 'puppet_handback'
+  | 'prompt_submit'
+  | 'prompt_submit_fallback'
+  | 'session_send'
+  | 'session_send_fallback'
+  | 'puppet_lifecycle'
 
 export interface ToolCallRecord {
   id?: string
@@ -87,6 +96,11 @@ export interface PuppetState {
   handed: boolean
   aborted: boolean
   completed: boolean
+  pendingWakeKey: string | null
+  pendingEvType: TerminalWakeEventType | null
+  handbackToolUseId: string | null
+  handbackOutcome: 'ok' | 'failed' | null
+  handbackError: string | null
 }
 
 export interface CtasksPaneState {
@@ -109,6 +123,7 @@ export interface RelayRuntime {
   epoch: number
   lastRenderedStatus: string | undefined
   puppetsEnabled: boolean
+  handbackUnavailable?: boolean
   puppetsByAgent: Map<string, PuppetState>
   puppetsByJob: Map<string, string>
   puppetWaiters: Map<string, Set<() => void>>

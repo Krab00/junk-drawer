@@ -88,6 +88,7 @@ export interface World {
   commandRegisterError?: Error
   agentRegisterError?: Error
   agentSpawnHook?: (e: Record<string, unknown>) => Promise<{ agentId: string; model?: string }> | { agentId: string; model?: string }
+  handbackCallHook?: (e: Record<string, unknown>) => unknown | Promise<unknown>
   sessionSendResult?: (to: string, text: string) => { isDelivered: true } | { isDelivered: false; reason: string } | Error
   promptSubmitResult?: (text: string) => { text: string } | { drop: string } | Error
   pushRaw: (text: string, tokenIdx?: number) => void
@@ -105,6 +106,7 @@ export function world(
     sessionId?: string
     existingFiles?: string[]
     puppets?: boolean
+    handbackAvailable?: boolean | 'unknown'
     useMockClock?: boolean
     initialNow?: number
   } = {},
@@ -115,6 +117,9 @@ export function world(
   let openSeq = 0
   let spawnSeq = 0
   const puppetsEnabled = opts.puppets === true
+  const handbackAvailable = opts.handbackAvailable !== undefined
+    ? opts.handbackAvailable
+    : puppetsEnabled
 
   const getStream = (tokenIdx?: number): StreamQueue => {
     const idx = tokenIdx ?? streams.length - 1
@@ -159,7 +164,9 @@ export function world(
     sessionSends: [],
     existingFiles: new Set(opts.existingFiles ?? [RELAYCTL]),
     clock,
-    exec: () => ({ exitCode: 0, stdout: '{}', stderr: '' }),
+    exec: (argv) => (argv[1] === 'log'
+      ? { exitCode: 0, stdout: '{"ok":true}', stderr: '' }
+      : { exitCode: 0, stdout: '{}', stderr: '' }),
     pushRaw: (text, tokenIdx) => pushPiece({ stream: 'stdout', text }, tokenIdx),
     pushPieceStderr: (text, tokenIdx) => pushPiece({ stream: 'stderr', text }, tokenIdx),
     pushBase64: (base64, tokenIdx) => pushPiece({ stream: 'stdout', base64 }, tokenIdx),
@@ -182,6 +189,25 @@ export function world(
   on('tool.register', (_$, e) => {
     w.registered.push(e as unknown as Record<string, unknown>)
     return { value: { tool: `mcp__relay__${e.name}` } }
+  })
+
+  on('tool.list', () => {
+    if (handbackAvailable === 'unknown') {
+      return { deny: 'tool.list unsupported' } as never
+    }
+    if (handbackAvailable === true) {
+      return {
+        value: [
+          { name: 'SubagentHandback', description: 'Subagent handback', mcp: false },
+          { name: 'Read', description: 'Read file', mcp: false },
+        ],
+      } as never
+    }
+    return {
+      value: [
+        { name: 'Read', description: 'Read file', mcp: false },
+      ],
+    } as never
   })
 
   on('command.register', (_$, e) => {
@@ -212,7 +238,10 @@ export function world(
 
   on('agent.offer', () => ({ isOffered: true }))
 
-  on('tool.call', (_$, e) => {
+  on('tool.call', async (_$, e) => {
+    if (e.tool === 'SubagentHandback' && w.handbackCallHook) {
+      return (await w.handbackCallHook(e as unknown as Record<string, unknown>)) as never
+    }
     if (e.tool === 'TaskStop') {
       const tid = String((e as unknown as { task_id?: unknown }).task_id ?? '')
       if (tid) w.taskStops.push(tid)

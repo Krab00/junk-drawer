@@ -1,5 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import {
+  HANDBACK_TOOL_NAME,
   NEXT_TOOL_NAME,
   NEXT_TOOL_WIRE,
   RUNNER_AGENT_NAME,
@@ -26,6 +27,11 @@ export function linkPuppet(rt: RelayRuntime, agentId: string, jobId: string): Pu
     handed: false,
     aborted: false,
     completed: false,
+    pendingWakeKey: null,
+    pendingEvType: null,
+    handbackToolUseId: null,
+    handbackOutcome: null,
+    handbackError: null,
   }
   rt.puppetsByAgent.set(agentId, state)
   rt.puppetsByJob.set(jobId, agentId)
@@ -38,7 +44,7 @@ export function hasActivePuppet(rt: RelayRuntime, job: TrackedJob): boolean {
   const agentId = job.puppetAgentId ?? rt.puppetsByJob.get(job.jobId)
   if (!agentId) return false
   const p = rt.puppetsByAgent.get(agentId)
-  return Boolean(p && !p.aborted && !p.completed)
+  return Boolean(p && !p.aborted && !p.completed && p.handbackOutcome !== 'failed')
 }
 
 export function notifyPuppetJobUpdate(rt: RelayRuntime, $: EngineInterface, jobId: string): void {
@@ -71,12 +77,29 @@ export function cleanupPuppets(rt: RelayRuntime): void {
 }
 
 export async function initPuppets(rt: RelayRuntime, $: EngineInterface): Promise<void> {
+  rt.handbackUnavailable = false
+  try {
+    const listed = await $.tool.list()
+    if (Array.isArray(listed)) {
+      const hasHandback = listed.some(
+        t => Boolean(t && typeof t === 'object' && (t as { name?: unknown }).name === HANDBACK_TOOL_NAME),
+      )
+      if (!hasHandback) {
+        rt.puppetsEnabled = false
+        rt.handbackUnavailable = true
+        safeUiLog($, 'relay puppet disabled for session: SubagentHandback tool not available')
+        return
+      }
+    }
+  } catch {
+    // tool.list not exposed or denied: proceed and let dynamic runtime detection guard handback
+  }
   try {
     await $.agent.register({
       name: 'runner',
       description: 'Internal relay worker mirror. Never select directly.',
       prompt: 'Relay worker.',
-      tools: ['mcp__relay__Next', 'SubagentHandback'],
+      tools: ['mcp__relay__Next', HANDBACK_TOOL_NAME],
       model: 'haiku',
       background: true,
       omitClaudeMd: true,
@@ -109,7 +132,7 @@ export async function spawnPuppetForJob(
   job: TrackedJob,
   onSpawnFallback?: () => void,
 ): Promise<string | undefined> {
-  if (!rt.puppetsEnabled || job.callerAgentId) return undefined
+  if (!rt.puppetsEnabled || rt.handbackUnavailable || job.callerAgentId) return undefined
   const label = truncateText(redact(job.label || job.jobId, rt.options.knownSecrets), 40)
   const modelBadge = shortenModel(redact(job.model || '', rt.options.knownSecrets), 18)
   job.puppetSpawning = true
