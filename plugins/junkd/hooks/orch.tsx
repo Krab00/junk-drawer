@@ -93,18 +93,47 @@ async function placed($: $, path: string): Promise<string | undefined> {
   return entries && !entries.some(x => x.isLink && x.name.toLowerCase() === lower) ? `${dir}/${name}` : undefined
 }
 
-// A Read or Write path as it lands, with the config dir, the plugin's bin/ and the repo resolved alike (a dir that
-// doesn't resolve keeps its spelling). ponytail: the dirs are resolved on every call; cache them if it ever shows.
-async function orchPlace($: $, path: string, cfg: string, repo: string): Promise<OrchState['placed']> {
+// A Read, Write, Edit or WorkerStart path as it lands, with the config dir, the plugin's bin/, the repo and any
+// extra protected dirs resolved alike (a dir that doesn't resolve keeps its spelling).
+const stripSlash = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') || '/' : p)
+async function orchPlace($: $, path: string, cfg: string, repo: string, protectedDirs?: string[]): Promise<OrchState['placed']> {
   const to = path.startsWith('/') ? await placed($, path) : undefined
   if (to === undefined) return null
   const root = (await realPath($, $.plugin.root)) ?? $.plugin.root
+  const resolvedProtected = protectedDirs
+    ? await Promise.all(protectedDirs.map(async p => (await placed($, stripSlash(p))) ?? (await realPath($, p)) ?? p))
+    : undefined
   return {
     path: to,
     configDir: (await realPath($, cfg)) ?? cfg,
     binDir: `${root.replace(/\/$/, '')}/bin/`,
     repo: repo && ((await realPath($, repo)) ?? repo),
+    ...(resolvedProtected ? { protectedDirs: resolvedProtected } : {}),
   }
+}
+
+// Extra protected roots for mcp__relay__WorkerStart even when CLAUDE_CONFIG_DIR is outside $HOME.
+async function workerProtectedDirs($: $): Promise<string[]> {
+  const envHome = (await $.env.get('HOME').catch(() => undefined)) || (await homeDir($).catch(() => ''))
+  const jdHome = await $.env.get('JUNK_DRAWER_HOME').catch(() => undefined)
+  const relayHome = await $.env.get('RELAY_HOME').catch(() => undefined)
+  const raw = [
+    envHome ? `${envHome.replace(/\/+$/, '')}/.claude` : '',
+    envHome ? `${envHome.replace(/\/+$/, '')}/.junk-drawer` : '',
+    jdHome ?? '',
+    relayHome ?? '',
+  ]
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    const p = item.trim()
+    if (!p.startsWith('/')) continue
+    if (!seen.has(p)) {
+      seen.add(p)
+      out.push(p)
+    }
+  }
+  return out
 }
 
 // The session's repo (git's toplevel of its cwd), whose .orch/ is the task store /junkd:orch reads first; '' when the
@@ -143,9 +172,26 @@ async function orchCheck($: $, e: { tool: string; agentId?: string; [k: string]:
   const exists = e.tool === 'Write' ? await $.fs.exists(String(e.file_path ?? '')).catch(() => true) : undefined
   const agent = e.tool === 'SendMessage' ? await orchAgent($, String(e.to)) : undefined
   const pathTool = e.tool === 'Read' || e.tool === 'Write' || e.tool === 'Edit'
-  const repo = pathTool ? await sessionRepo($) : ''
-  const where = pathTool ? await orchPlace($, String(e.file_path ?? ''), cfg, repo) : undefined
-  return orchGuard(e, { model, binDir: `${$.plugin.root}/bin/`, configDir: cfg, repo, exists, agent, placed: where })
+  const isWorkerStart = e.tool === 'mcp__relay__WorkerStart'
+  let workerRawCwd: string | undefined
+  let sessionCwd: string | undefined
+  if (isWorkerStart) {
+    if (typeof e.cwd === 'string' && e.cwd.trim() !== '') {
+      workerRawCwd = e.cwd
+    } else if (e.cwd === undefined || e.cwd === null || (typeof e.cwd === 'string' && e.cwd.trim() === '')) {
+      sessionCwd = (await $.session.cwd().catch(() => '')) || '/'
+      workerRawCwd = sessionCwd
+    }
+  }
+  const workerPlaceTarget = workerRawCwd !== undefined ? stripSlash(workerRawCwd) : undefined
+  const protectedDirs = isWorkerStart ? await workerProtectedDirs($) : undefined
+  const repo = pathTool || isWorkerStart ? await sessionRepo($) : ''
+  const where = pathTool
+    ? await orchPlace($, String(e.file_path ?? ''), cfg, repo)
+    : workerPlaceTarget !== undefined
+      ? await orchPlace($, workerPlaceTarget, cfg, repo, protectedDirs)
+      : undefined
+  return orchGuard(e, { model, binDir: `${$.plugin.root}/bin/`, configDir: cfg, repo, cwd: sessionCwd, protectedDirs, exists, agent, placed: where })
 }
 
 // ------------------------------------------------------------------ settings

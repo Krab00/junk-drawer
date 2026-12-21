@@ -363,14 +363,14 @@ st, state_raw, _ = req("/api/state")
 assert st == 200, state_raw
 state = json.loads(state_raw)
 assert state["ok"] is True
-assert state["version"] == "0.16.6", f"expected version 0.16.6, got {state['version']}"
+assert state["version"] == "0.17.0", f"expected version 0.17.0, got {state['version']}"
 csrf = state["csrf_token"]
 assert len(csrf) == 32
 assert state["settings"]["core_output_style"] == "off"
 assert state["settings"]["handoff_threshold"] == 300
 assert len(state["schema"]) == 51, f"expected 51 schema entries, got {len(state['schema'])}"
 by_key = {row["key"]: row for row in state["schema"]}
-assert by_key["orch_delegate_tools"]["default"] == "mcp__mutualist__Agent,mcp__mutualist__Doctor", by_key["orch_delegate_tools"]
+assert by_key["orch_delegate_tools"]["default"] == "mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor", by_key["orch_delegate_tools"]
 assert by_key["orch_delegate_tools"]["type"] == "string", by_key["orch_delegate_tools"]
 assert by_key["handoff_enabled"]["title"] == "Auto handoff: master enable"
 assert by_key["handoff_autoOn"]["title"] == "Auto handoff: arm interactive TUI at session start"

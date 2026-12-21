@@ -132,11 +132,8 @@ since the checkpoint helper uses the working directory where it runs. Use the ch
 `JUNKD_CHECKPOINT` delimiter when saving Markdown. Delegate factory controls and other project or transcript
 queries to a child.
 
-`orch_delegate_tools` allows exact MCP tool names and defaults to
-`mcp__mutualist__Agent,mcp__mutualist__Doctor`. Those names also enable standalone
-`mutualist run --input brief.json` and `mutualist doctor --endpoint local --probe-model` shell calls, respectively.
-The run command also accepts `--mutualist-id <id>`. Have a child prepare the input file if needed. Mutualist
-shell calls accept literal arguments without chaining, redirection or expansion. Removing a name disables its MCP and CLI entry points. Set `orch_delegate_tools=` to clear the list.
+`orch_delegate_tools` covers MCP tools (by default the Relay MCP tools `mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor` on Claude Code, or any registered MCP server); CLI `relayctl` on Codex/`agy` still goes through a child agent on a guarded root.
+Removing a name disables its MCP entry point. Set `orch_delegate_tools=` to clear the list.
 The guard acts on tool events dispatched by Codex and uses the shell command text Codex provides.
 
 ### Hosts and data roots
@@ -850,8 +847,8 @@ main session only:
   value there (or without `jq`) does its flag file decide, `~/.claude/junkd/orch-off` or
   `~/.claude/junkd/orch-rules-off` (under `CLAUDE_CONFIG_DIR` when set), which the hooks module writes
   while the setting is off;
-- `orch_delegate_tools` controls whether the emitted sheet names the local worker (`mcp__mutualist__Agent`)
-  or diagnostics (`mcp__mutualist__Doctor`): when empty (`""` or `"[]"`) or omitting either tool,
+- `orch_delegate_tools` controls whether the emitted sheet names the relay workers (`mcp__relay__WorkerStart`)
+  or diagnostics (`mcp__relay__WorkerDoctor`): when empty (`""` or `"[]"`) or omitting either tool,
   `orch-context.sh` omits that tool's mention (equally on `startup`, `resume`, `clear`, and `compact`);
 - the hook always exits 0, so a missing sheet never blocks a session. It is reached through links
   (`scripts/` → `skills/junkd/scripts/`, whose `orch-context.sh` links to `../../orch/scripts/`) and
@@ -922,7 +919,7 @@ Every denial starts with `Orchestrator mode (orch):` and says what to do instead
 | `Edit` | only on a `.md` in `<repo>/.orch/taskdraft/<id>/` and on a file in `projects/*/memory/` in the config dir (the memory index `MEMORY.md` and its files), with the conditions `Write` has there: a plain absolute ASCII path, no `..` segment, none of `Write`'s never-written paths, and where symlinks and case aliases land must pass too. Every path where `Write` is refused, and every other path, is refused. |
 | `Bash`, `Monitor` | only to run one of this plugin's own `bin/` scripts, by its path under the plugin root, with plain arguments (no quotes, `$`, backticks, `;`, `&`, `\|`, `<`, `>`) |
 | `CronCreate`, `ScheduleWakeup` | only to schedule `/junkd:orch` (or bare `/orch`), `/loop` of an allowed prompt, or a plain prompt, or to stop one |
-| tools in `orch_delegate_tools` | always when exact tool name matches (`mcp__mutualist__Agent,mcp__mutualist__Doctor` by default); never bypasses any dedicated built-in rule above |
+| tools in `orch_delegate_tools` | always when exact tool name matches (`mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor` by default); never bypasses any dedicated built-in rule above |
 | anything else (`MultiEdit`, `NotebookEdit`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, `LSP`, unlisted MCP tools, …) | never |
 
 If the guard itself throws, the call is denied (`Orchestrator mode (orch): guard error`). Known
@@ -993,7 +990,7 @@ The same rows are in `/config` under plugin `junkd` (`junkd.orch_<field>`), and 
 | `orch_auto_merge` | boolean | `false` | Off: PRs stay draft and orch never merges. On: a task PR is marked ready only after the pre-ready phase of the fail-closed pre-merge gate of `/junkd:orch` passes and merged only after its post-ready read passes; any gap leaves it draft (a gap after ready undoes the ready). `--auto-merge` / `--no-auto-merge` override it for one run. Only a JSON `true` turns it on when read |
 | `orch_merge_method` | string (`squash`, `merge`, `rebase`) | `merge` | The `gh pr merge` method of an auto-merge; any other value reads as `merge`. The task branch is never deleted |
 | `orch_auto_merge_allow_pm_review` | boolean | `false` | Off: a task with a `PM-REVIEW` row is never auto-merged; its PR stays draft for a human. On: `PM-REVIEW` rows do not block the gate |
-| `orch_delegate_tools` | string | `mcp__mutualist__Agent,mcp__mutualist__Doctor` | Comma-separated exact external tool names (for example `mcp__mutualist__Agent,mcp__mutualist__Doctor`) that the guarded main loop may call directly as delegation; empty disables external delegate tools, and built-in tool rules above still apply |
+| `orch_delegate_tools` | string | `mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor` | Comma-separated exact external tool names (for example `mcp__relay__WorkerStart,mcp__relay__WorkerDoctor`) that the guarded main loop may call directly as delegation; empty disables external delegate tools, and built-in tool rules above still apply |
 
 Scope: user-global; project/session overrides: planned.
 

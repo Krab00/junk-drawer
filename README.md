@@ -1,13 +1,12 @@
 # junk-drawer
 
 A multi-host marketplace of independently installable plugins for **Claude Code, Antigravity CLI (`agy`), Codex, and Kimi
-Code CLI** — plus a skills-only install path for **OpenCode** and other agents. It holds four plugins: **junkd**, one
+Code CLI** — plus a skills-only install path for **OpenCode** and other agents. It holds three plugins: **junkd**, one
 plugin with durable handoffs (an automatic context-limit continuation and 5h-rate-limit resume on Claude Code and
 Antigravity CLI), a project-agnostic task orchestrator (*orch*) that delegates implementation and verification to subagents and gates
 acceptance criteria on real tool evidence, TL;DR summaries and terse mode, a context-size guard (*ctx-limit*) and
 reader (*ctx-tokens*), a colored status line for Claude Code and Antigravity CLI, and the `/junkd` frame and Duet UI over the marketplace;
-**junk-drawer**, the marketplace's cheatsheet; **relay**, a non-blocking async worker daemon (`relayd`/`relayctl`) multiplexing `codex app-server` threads with mid-turn steering, `ask_boss` callbacks, and a streaming `/v1/responses <-> /v1/chat/completions` bridge (for any OpenAI-compatible gateway, see `plugins/relay/README.md`); and **mutualist** (Claude Code only), an `Agent` tool that hands a
-self-contained subtask to a non-Anthropic model over an OpenAI-format endpoint (see `plugins/mutualist/README.md`).
+**junk-drawer**, the marketplace's cheatsheet; and **relay**, a non-blocking async worker daemon (`relayd`/`relayctl`) multiplexing `codex app-server` threads with mid-turn steering, `ask_boss` callbacks, and a streaming `/v1/responses <-> /v1/chat/completions` bridge (for any OpenAI-compatible gateway, see `plugins/relay/README.md`).
 
 ## Install in Antigravity CLI (`agy`)
 
@@ -123,10 +122,6 @@ Codex notes:
 /plugin install relay@junk-drawer
 ```
 
-mutualist is optional and installed on purpose: its agent writes files and runs shell commands, and prompts and file
-content go to the endpoint you configure. Read [`plugins/mutualist/README.md`](plugins/mutualist/README.md), then
-`/plugin install mutualist@junk-drawer`.
-
 handoff, orch, tldr, ctx-limit, ctx-tokens and statusline are part of junkd; every command is `/junkd:<name>`
 (`/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`, `/junkd:orch`, `/junkd:orch-init`, `/junkd:tldr`,
 `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:direction`, `/junkd:tools`, `/junkd:dashboard`,
@@ -179,7 +174,7 @@ The guard permits planning, user interaction and native agent management. Delega
 patches, tests and other MCP calls to a child agent. To guard all root models, run
 `junkd-cfg --codex set orch_guard=always` from your shell. Set `orch_guard=off` or `orch_enabled=false` to
 disable the guard. See the [Codex delegation settings](plugins/junkd/README.md#codex-cli-parity) for
-Mutualist exceptions. Interactive checkpoint requests require explicit
+details. Interactive checkpoint requests require explicit
 arming with `$junkd:ahandoff arm`; inspect it with `$junkd:ahandoff interactive status`. Control the detected Codex factory with `start`, `status`, `pause`, `resume` or `answer "<text>"` after a recorded worker question. Automatic
 quota recovery is unavailable on Codex. The dashboard and watchdog report scoped spawn edges and Git metadata from recorded launch directories,
 with explicit refresh.
@@ -285,7 +280,7 @@ lifecycle hooks, so `tldr` and `ctx-limit` lose their automatic hook behavior an
 them explicitly instead.
 
 ```bash
-npx skills add Krab00/junk-drawer                     # all twenty skills
+npx skills add Krab00/junk-drawer                     # all nineteen skills
 npx skills add Krab00/junk-drawer --skill orch        # just one
 npx skills add Krab00/junk-drawer --list              # preview, install nothing
 ```
