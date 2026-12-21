@@ -23,6 +23,7 @@ import {
   formatModelsCatalogForPrompt,
   normalizeModelsCatalog,
   readConfigFile,
+  readSafeRegularFile,
   redactConfig,
   redactFileConfig,
   redactModelsCatalog,
@@ -599,7 +600,7 @@ async function handleInit(flags, positionals, cfgOptions, env = process.env) {
     const resolvedKeyFile = path.resolve(expandHome(rawPath, paths.home));
     let keyContent;
     try {
-      keyContent = fs.readFileSync(resolvedKeyFile, 'utf8');
+      keyContent = readSafeRegularFile(resolvedKeyFile, { maxBytes: 8192, label: 'api_key_file' });
     } catch (err) {
       throw new Error(`Failed to read --api-key-file ${resolvedKeyFile}: ${err.message}`);
     }
@@ -1008,17 +1009,23 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
 
       const lines = [`Configured relay models (${paths.configFile}):`];
       for (const m of models) {
+        const safeName = stripAnsiAndControl(m.name).replace(/\s+/g, ' ').trim();
+        const safeModel = m.model ? stripAnsiAndControl(m.model).replace(/\s+/g, ' ').trim() : '';
+        const safeWire = m.wire_mode ? stripAnsiAndControl(m.wire_mode).replace(/\s+/g, ' ').trim() : '';
+        const safeBaseUrl = m.base_url ? stripAnsiAndControl(m.base_url).replace(/\s+/g, ' ').trim() : '';
+        const safeKeyFile = m.api_key_file ? stripAnsiAndControl(m.api_key_file).replace(/\s+/g, ' ').trim() : '';
+        const safeDesc = stripAnsiAndControl(m.description).replace(/\s+/g, ' ').trim();
         const meta = [];
-        if (m.model && m.model !== m.name) meta.push(`model=${m.model}`);
-        if (m.wire_mode) meta.push(`wire=${m.wire_mode}`);
-        if (m.base_url) meta.push(`base_url=${m.base_url}`);
-        if (m.api_key_file) {
-          meta.push(`api_key_file=${m.api_key_file}`);
+        if (safeModel && safeModel !== safeName) meta.push(`model=${safeModel}`);
+        if (safeWire) meta.push(`wire=${safeWire}`);
+        if (safeBaseUrl) meta.push(`base_url=${safeBaseUrl}`);
+        if (safeKeyFile) {
+          meta.push(`api_key_file=${safeKeyFile}`);
         } else if (m.api_key_configured) {
           meta.push(`api_key=${REDACTED_VALUE}`);
         }
         const suffix = meta.length > 0 ? ` (${meta.join(', ')})` : '';
-        lines.push(`  - ${m.name}${m.is_default ? ' (default)' : ''}${suffix}: ${m.description}`);
+        lines.push(`  - ${safeName}${m.is_default ? ' (default)' : ''}${suffix}: ${safeDesc}`);
       }
       lines.push('');
       process.stdout.write(lines.join('\n'));
@@ -1045,15 +1052,26 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
         throw new Error('Options --api-key, --api-key-stdin, and --api-key-file are mutually exclusive');
       }
 
+      const fileCfg = readConfigFile(paths.configFile);
+      const existingCatalog = normalizeModelsCatalog(fileCfg.models);
+      const updated = Object.prototype.hasOwnProperty.call(existingCatalog, name);
+      const existingEntry = updated ? existingCatalog[name] : null;
+
       const rawEntry = { description: flags.description };
       if (flags.model !== undefined) {
         rawEntry.model = flags.model;
+      } else if (existingEntry && existingEntry.model !== name) {
+        rawEntry.model = existingEntry.model;
       }
       if (flags['base-url'] !== undefined) {
         rawEntry.base_url = flags['base-url'];
+      } else if (existingEntry?.base_url !== undefined) {
+        rawEntry.base_url = existingEntry.base_url;
       }
       if (flags['wire-mode'] !== undefined) {
         rawEntry.wire_mode = flags['wire-mode'];
+      } else if (existingEntry?.wire_mode !== undefined) {
+        rawEntry.wire_mode = existingEntry.wire_mode;
       }
       if (flags['api-key-stdin']) {
         const rawKey = await readStdinUtf8();
@@ -1065,18 +1083,18 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
         const resolvedKeyFile = path.resolve(expandHome(rawPath, paths.home));
         let keyContent;
         try {
-          keyContent = fs.readFileSync(resolvedKeyFile, 'utf8');
+          keyContent = readSafeRegularFile(resolvedKeyFile, { maxBytes: 8192, label: 'api_key_file' });
         } catch (err) {
           throw new Error(`Failed to read --api-key-file ${resolvedKeyFile}: ${err.message}`);
         }
         validateConfigEntry('api_key', keyContent);
         rawEntry.api_key_file = resolvedKeyFile;
+      } else if (existingEntry) {
+        if (existingEntry.api_key !== undefined) rawEntry.api_key = existingEntry.api_key;
+        if (existingEntry.api_key_file !== undefined) rawEntry.api_key_file = existingEntry.api_key_file;
       }
 
       const validated = validateModelEntry(name, rawEntry);
-      const fileCfg = readConfigFile(paths.configFile);
-      const existingCatalog = normalizeModelsCatalog(fileCfg.models);
-      const updated = Object.prototype.hasOwnProperty.call(existingCatalog, name);
 
       const nextModels = Object.create(null);
       if (fileCfg.models && typeof fileCfg.models === 'object' && !Array.isArray(fileCfg.models)) {
@@ -1223,6 +1241,44 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
   }
 }
 
+async function isAgySubagentViaLs(payload, env = process.env) {
+  const convId =
+    (typeof payload?.conversationId === 'string' && payload.conversationId.trim()) ||
+    (typeof env.ANTIGRAVITY_CONVERSATION_ID === 'string' && env.ANTIGRAVITY_CONVERSATION_ID.trim()) ||
+    '';
+  const lsAddr = typeof env.ANTIGRAVITY_LS_ADDRESS === 'string' ? env.ANTIGRAVITY_LS_ADDRESS.trim() : '';
+  if (!convId || !lsAddr || !/^[A-Za-z0-9_-]+$/.test(convId)) {
+    return false;
+  }
+  const baseUrl = (/^https?:\/\//i.test(lsAddr) ? lsAddr : 'http://' + lsAddr).replace(/\/+$/, '');
+  const headers = {
+    'Content-Type': 'application/json',
+    'Connect-Protocol-Version': '1',
+  };
+  if (typeof env.ANTIGRAVITY_CSRF_TOKEN === 'string' && env.ANTIGRAVITY_CSRF_TOKEN) {
+    headers['x-antigravity-csrf-token'] = env.ANTIGRAVITY_CSRF_TOKEN;
+  }
+  try {
+    const res = await fetch(`${baseUrl}/product.v1.ConversationService/GetConversation`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ conversationId: convId }),
+      signal: AbortSignal.timeout(500),
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    const parentId =
+      (typeof data?.conversation?.metadata?.parentConversationId === 'string' &&
+        data.conversation.metadata.parentConversationId.trim()) ||
+      (typeof data?.metadata?.parentConversationId === 'string' &&
+        data.metadata.parentConversationId.trim()) ||
+      '';
+    return Boolean(parentId);
+  } catch {
+    return false;
+  }
+}
+
 async function handleAgyHook(positionals, pathOptions, env = process.env) {
   try {
     const payload = await readOptionalStdinJson();
@@ -1235,8 +1291,15 @@ async function handleAgyHook(positionals, pathOptions, env = process.env) {
       process.stdout.write('{}\n');
       return;
     }
+    if (await isAgySubagentViaLs(payload, env)) {
+      process.stdout.write('{}\n');
+      return;
+    }
     const details = resolveConfigWithDetails(pathOptions, env, { tolerateMissingKeyFile: true });
-    const defaultModel = typeof details.fileCfg.model === 'string' ? details.fileCfg.model : '';
+    const defaultModel =
+      (typeof env.RELAY_MODEL === 'string' && env.RELAY_MODEL.trim()) ||
+      (typeof details.fileCfg.model === 'string' && details.fileCfg.model.trim()) ||
+      '';
     const catalogText = formatModelsCatalogForPrompt(details.modelsCatalog, defaultModel);
     if (!catalogText) {
       process.stdout.write('{}\n');
@@ -1751,6 +1814,9 @@ async function main() {
       }
       validatedSandbox = sb;
     }
+    if (Boolean(flags['read-only']) && validatedSandbox !== undefined && validatedSandbox !== 'read-only') {
+      throw new Error(`--read-only cannot be combined with --sandbox ${validatedSandbox}`);
+    }
     if (!cfg.base_url) {
       // Only proceed if an already-running daemon is reachable (it may have been started with --base-url).
       // Never auto-spawn a fresh daemon only to fail closed on missing base_url.
@@ -1782,7 +1848,7 @@ async function main() {
       rpcParams.model = cfg.model;
       rpcParams.model_resolved = true;
     }
-    if (cfgDetails.sources.wire_mode !== 'default') {
+    if (cfgDetails.sources.wire_mode !== 'default' || rpcParams.model_resolved) {
       rpcParams.wire_mode = cfg.wire_mode;
     }
     if (cfgDetails.sources.max_concurrent !== 'default') {
@@ -1908,7 +1974,40 @@ const isMain = (() => {
 
 if (isMain) {
   main().catch((err) => {
-    process.stderr.write(`relayctl: ${err?.message || err}\n`);
+    const secrets = new Set();
+    if (typeof process.env.RELAY_API_KEY === 'string' && process.env.RELAY_API_KEY.trim().length >= 4) {
+      secrets.add(process.env.RELAY_API_KEY.trim());
+    }
+    try {
+      const parsed = parseCliArgs(process.argv.slice(2));
+      if (typeof parsed.flags['api-key'] === 'string' && parsed.flags['api-key'].trim().length >= 4) {
+        secrets.add(parsed.flags['api-key'].trim());
+      }
+      const details = resolveConfigWithDetails(
+        {
+          relay_home: parsed.flags['relay-home'],
+          junk_drawer_home: parsed.flags['junk-drawer-home'],
+          socket_path: parsed.flags.socket,
+          state_dir: parsed.flags['state-dir'],
+          config_path: parsed.flags.config,
+        },
+        process.env,
+        { tolerateMissingKeyFile: true },
+      );
+      for (const s of collectConfigSecrets(details, process.env)) {
+        secrets.add(s);
+      }
+    } catch {
+      try {
+        const paths = resolvePaths({}, process.env);
+        const fileCfg = readConfigFile(paths.configFile);
+        for (const s of collectConfigSecrets({ config: { paths }, fileCfg }, process.env)) {
+          secrets.add(s);
+        }
+      } catch {}
+    }
+    const safeMsg = redactSecrets(err?.message || String(err), secrets);
+    process.stderr.write(`relayctl: ${safeMsg}\n`);
     process.exit(1);
   });
 }

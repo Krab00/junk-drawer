@@ -21,6 +21,7 @@ export const DEFAULT_RETRY_MAX_ATTEMPTS = 4;
 export const DEFAULT_RETRY_MAX_WAIT_MS = 60_000;
 export const DEFAULT_MCP_IDLE_TTL_MS = 600_000;
 export const DEFAULT_MCP_DIRECT_TOOL_LIMIT = 16;
+export const MAX_MODEL_DESCRIPTION_LENGTH = 512;
 export const REDACTED_VALUE = '<redacted>';
 
 export const SUPPORTED_CONFIG_KEYS = Object.freeze([
@@ -101,6 +102,11 @@ export function validateModelEntry(name, rawEntry) {
   const description = rawEntry.description.trim();
   if (!description) {
     throw new Error(`Invalid description for model "${validName}": must not be empty`);
+  }
+  if (description.length > MAX_MODEL_DESCRIPTION_LENGTH) {
+    throw new Error(
+      `Invalid description for model "${validName}": length must be <= ${MAX_MODEL_DESCRIPTION_LENGTH}`,
+    );
   }
 
   let model = validName;
@@ -215,7 +221,7 @@ export function redactModelsCatalog(catalog, defaultModel = '') {
       model: entry.model,
       description: entry.description,
       is_default: Boolean(def) && entry.name === def,
-      base_url: entry.base_url || null,
+      base_url: entry.base_url ? stripUrlCredentials(entry.base_url) : null,
       wire_mode: entry.wire_mode || null,
       api_key_configured: Boolean(entry.api_key || entry.api_key_file),
       api_key_file: entry.api_key_file || null,
@@ -230,7 +236,16 @@ export function redactModelsCatalog(catalog, defaultModel = '') {
 export function formatModelsCatalogForPrompt(catalog, defaultModel = '') {
   const entries = Object.values(catalog || {}).filter((e) => e && typeof e === 'object');
   if (entries.length === 0) return '';
-  const def = typeof defaultModel === 'string' ? defaultModel.trim() : '';
+  const def =
+    typeof defaultModel === 'string'
+      ? defaultModel
+          .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+          .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+          .replace(/\u001b[@-Z\\-_]/g, '')
+          .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+      : '';
   const lines = [`Configured relay models (pass \`model\` as alias or raw ID; default: ${def || 'none'}):`];
   for (const entry of entries) {
     let line = `- ${entry.name}`;
@@ -270,7 +285,7 @@ export function collectConfigSecrets(cfgDetails, env = process.env) {
     if (!configFile || typeof rawFile !== 'string' || !rawFile.trim()) return;
     try {
       const resolved = path.resolve(path.dirname(configFile), expandHome(rawFile.trim(), home));
-      add(fs.readFileSync(resolved, 'utf8'));
+      add(readSafeRegularFile(resolved, { maxBytes: 8192, label: 'api_key_file' }));
     } catch {}
   };
 
@@ -318,7 +333,105 @@ function isSubpathOrSame(targetPath, parentPath) {
 }
 
 function hasControlNewlineOrNull(str) {
-  return /[\r\n\0]/.test(str);
+  return /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(str);
+}
+
+/**
+ * Extract the normalized origin (scheme + host + port) of an HTTP/HTTPS URL, or '' if invalid.
+ */
+export function getUrlOrigin(rawUrl) {
+  if (typeof rawUrl !== 'string') return '';
+  if (hasControlNewlineOrNull(rawUrl)) return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Strip embedded userinfo credentials (user:pass@) from a URL string as defense in depth.
+ */
+export function stripUrlCredentials(rawUrl) {
+  if (typeof rawUrl !== 'string') return rawUrl;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return rawUrl;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) {
+      parsed.username = '';
+      parsed.password = '';
+      return parsed.toString().replace(/\/+$/, '');
+    }
+    return rawUrl;
+  } catch {
+    if (trimmed.includes('@')) {
+      return trimmed.replace(/(^|:\/\/)[^/]*@/, '$1');
+    }
+    return rawUrl;
+  }
+}
+
+/**
+ * Read a bounded UTF-8 regular file, rejecting symlinks, non-regular files (FIFOs, dirs, devices),
+ * and files larger than maxBytes with O_NOFOLLOW + fstatSync TOCTOU protection.
+ */
+export function readSafeRegularFile(filePath, { maxBytes = 8192, label = 'file' } = {}) {
+  const st = fs.lstatSync(filePath);
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing to read symlink for ${label}: ${filePath}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`Refusing to read non-regular file for ${label}: ${filePath}`);
+  }
+  if (st.size > maxBytes) {
+    throw new Error(`${label} exceeds maximum size of ${maxBytes} bytes: ${filePath}`);
+  }
+
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0) |
+    (typeof fs.constants.O_NONBLOCK === 'number' ? fs.constants.O_NONBLOCK : 0);
+
+  let fd = null;
+  try {
+    try {
+      fd = fs.openSync(filePath, openFlags);
+    } catch (err) {
+      if (err && err.code === 'ELOOP') {
+        throw new Error(`Refusing to read symlink for ${label}: ${filePath}`);
+      }
+      throw err;
+    }
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile()) {
+      throw new Error(`Refusing to read non-regular file for ${label}: ${filePath}`);
+    }
+    if (fst.size > maxBytes) {
+      throw new Error(`${label} exceeds maximum size of ${maxBytes} bytes: ${filePath}`);
+    }
+    const buf = Buffer.allocUnsafe(maxBytes + 1);
+    let offset = 0;
+    while (offset <= maxBytes) {
+      const n = fs.readSync(fd, buf, offset, buf.length - offset, null);
+      if (n <= 0) break;
+      offset += n;
+    }
+    if (offset > maxBytes) {
+      throw new Error(`${label} exceeds maximum size of ${maxBytes} bytes: ${filePath}`);
+    }
+    return buf.subarray(0, offset).toString('utf8');
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
 }
 
 function parseStrictIntInRange(raw, min, max, name) {
@@ -468,10 +581,13 @@ export function normalizeBaseUrl(rawUrl) {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error(`Invalid base_url: ${trimmed}`);
+    throw new Error(trimmed.includes('@') ? 'Invalid base_url' : `Invalid base_url: ${trimmed}`);
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsupported base_url protocol "${parsed.protocol}" (expected http: or https:)`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Invalid base_url: embedded URL credentials are not allowed; use api_key or api_key_file instead');
   }
   return trimmed;
 }
@@ -686,7 +802,7 @@ export function writeConfigFileAtomic(configFile, data) {
 export function readConfigFile(configFile) {
   let raw;
   try {
-    raw = fs.readFileSync(configFile, 'utf8');
+    raw = readSafeRegularFile(configFile, { maxBytes: 262_144, label: 'relay config' });
   } catch (err) {
     if (err && err.code === 'ENOENT') {
       return {};
@@ -759,44 +875,77 @@ export function resolveConfigWithDetails(
     sources.base_url = 'unset';
   }
 
+  const tryNormalizeBaseUrl = (raw) => {
+    if (!firstNonEmpty(raw)) return '';
+    try {
+      return normalizeBaseUrl(raw);
+    } catch {
+      return '';
+    }
+  };
+  const envBaseUrl = tryNormalizeBaseUrl(env.RELAY_BASE_URL);
+  const fileBaseUrl = tryNormalizeBaseUrl(fileCfg.base_url);
+  const topLevelBaseUrl = envBaseUrl || fileBaseUrl || '';
+  const topLevelOrigin = getUrlOrigin(topLevelBaseUrl);
+  const effectiveOrigin = getUrlOrigin(base_url);
+  const profileBaseUrl = matchedProfile?.base_url || fileBaseUrl || envBaseUrl;
+  const profileOrigin = getUrlOrigin(profileBaseUrl);
+
+  const baseUrlOverridden = sources.base_url === 'flag' || sources.base_url === 'model_profile';
+  const allowProfileApiKey =
+    (sources.base_url !== 'flag' &&
+      (sources.base_url !== 'env:RELAY_BASE_URL' ||
+        !fileBaseUrl ||
+        Boolean(matchedProfile?.base_url))) ||
+    (effectiveOrigin !== '' && effectiveOrigin === profileOrigin);
+  const allowTopLevelApiKey =
+    !baseUrlOverridden || (topLevelOrigin !== '' && effectiveOrigin === topLevelOrigin);
+  const allowFileApiKey =
+    allowTopLevelApiKey &&
+    (sources.base_url !== 'env:RELAY_BASE_URL' ||
+      !fileBaseUrl ||
+      (effectiveOrigin !== '' && effectiveOrigin === getUrlOrigin(fileBaseUrl)));
+
+  const readSecretKeyFile = (rawKeyFilePath, sourceOk, sourceErr) => {
+    const keyFile = path.resolve(path.dirname(paths.configFile), expandHome(rawKeyFilePath.trim(), paths.home));
+    try {
+      const content = readSafeRegularFile(keyFile, { maxBytes: 8192, label: 'api_key_file' }).trim();
+      if (content && hasControlNewlineOrNull(content)) {
+        throw new Error('must contain a single-line secret without control characters');
+      }
+      api_key = content;
+      sources.api_key = api_key ? sourceOk : 'none';
+    } catch (err) {
+      if (!tolerateMissingKeyFile) {
+        throw new Error(`Failed to read api_key_file ${keyFile}: ${err.message}`);
+      }
+      api_key_error = `Failed to read api_key_file ${keyFile}: ${err.message}`;
+      sources.api_key = sourceErr;
+    }
+  };
+
   let api_key = '';
   let api_key_error = null;
   if (firstNonEmpty(options.api_key)) {
     api_key = firstNonEmpty(options.api_key);
     sources.api_key = 'flag';
-  } else if (matchedProfile?.api_key) {
+  } else if (allowProfileApiKey && matchedProfile?.api_key) {
     api_key = matchedProfile.api_key;
     sources.api_key = 'model_profile';
-  } else if (matchedProfile?.api_key_file) {
-    const keyFile = path.resolve(path.dirname(paths.configFile), expandHome(matchedProfile.api_key_file, paths.home));
-    try {
-      api_key = fs.readFileSync(keyFile, 'utf8').trim();
-      sources.api_key = api_key ? 'model_profile:api_key_file' : 'none';
-    } catch (err) {
-      if (!tolerateMissingKeyFile) {
-        throw new Error(`Failed to read api_key_file ${keyFile}: ${err.message}`);
-      }
-      api_key_error = `Failed to read api_key_file ${keyFile}: ${err.message}`;
-      sources.api_key = 'model_profile:api_key_file_error';
-    }
-  } else if (firstNonEmpty(env.RELAY_API_KEY)) {
+  } else if (allowProfileApiKey && matchedProfile?.api_key_file) {
+    readSecretKeyFile(
+      matchedProfile.api_key_file,
+      'model_profile:api_key_file',
+      'model_profile:api_key_file_error',
+    );
+  } else if (allowTopLevelApiKey && firstNonEmpty(env.RELAY_API_KEY)) {
     api_key = firstNonEmpty(env.RELAY_API_KEY);
     sources.api_key = 'env:RELAY_API_KEY';
-  } else if (firstNonEmpty(fileCfg.api_key)) {
+  } else if (allowFileApiKey && firstNonEmpty(fileCfg.api_key)) {
     api_key = firstNonEmpty(fileCfg.api_key);
     sources.api_key = 'config_file';
-  } else if (typeof fileCfg.api_key_file === 'string' && fileCfg.api_key_file.trim()) {
-    const keyFile = path.resolve(path.dirname(paths.configFile), expandHome(fileCfg.api_key_file.trim(), paths.home));
-    try {
-      api_key = fs.readFileSync(keyFile, 'utf8').trim();
-      sources.api_key = api_key ? 'api_key_file' : 'none';
-    } catch (err) {
-      if (!tolerateMissingKeyFile) {
-        throw new Error(`Failed to read api_key_file ${keyFile}: ${err.message}`);
-      }
-      api_key_error = `Failed to read api_key_file ${keyFile}: ${err.message}`;
-      sources.api_key = 'api_key_file_error';
-    }
+  } else if (allowFileApiKey && typeof fileCfg.api_key_file === 'string' && fileCfg.api_key_file.trim()) {
+    readSecretKeyFile(fileCfg.api_key_file, 'api_key_file', 'api_key_file_error');
   } else {
     sources.api_key = 'none';
   }
@@ -961,10 +1110,12 @@ export function resolveConfig(options = {}, env = process.env) {
  * Return a redacted copy of raw stored config.json data.
  */
 export function redactFileConfig(fileCfg) {
-  const out = {};
+  const out = Object.create(null);
   for (const [key, val] of Object.entries(fileCfg || {})) {
     if (key === 'api_key') {
       out[key] = typeof val === 'string' && val.trim() ? REDACTED_VALUE : null;
+    } else if (key === 'base_url') {
+      out[key] = typeof val === 'string' ? stripUrlCredentials(val) : val;
     } else if (key === 'models' && val && typeof val === 'object' && !Array.isArray(val)) {
       const redactedModels = Object.create(null);
       for (const [modelName, entry] of Object.entries(val)) {
@@ -973,6 +1124,9 @@ export function redactFileConfig(fileCfg) {
           if (Object.prototype.hasOwnProperty.call(entryCopy, 'api_key')) {
             entryCopy.api_key =
               typeof entryCopy.api_key === 'string' && entryCopy.api_key.trim() ? REDACTED_VALUE : null;
+          }
+          if (typeof entryCopy.base_url === 'string') {
+            entryCopy.base_url = stripUrlCredentials(entryCopy.base_url);
           }
           redactedModels[modelName] = entryCopy;
         } else {
@@ -992,7 +1146,7 @@ export function redactFileConfig(fileCfg) {
  */
 export function redactConfig(cfg) {
   return {
-    base_url: cfg.base_url || '',
+    base_url: cfg.base_url ? stripUrlCredentials(cfg.base_url) : '',
     base_url_configured: Boolean(cfg.base_url),
     api_key_configured: Boolean(cfg.api_key),
     model: cfg.model || null,

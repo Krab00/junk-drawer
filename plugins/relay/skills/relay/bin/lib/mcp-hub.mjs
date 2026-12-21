@@ -205,7 +205,7 @@ class StdioMcpClient extends EventEmitter {
       {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
-        clientInfo: { name: 'relayd-mcp-hub', version: '0.3.0' },
+        clientInfo: { name: 'relayd-mcp-hub', version: '0.3.1' },
       },
       this.startupTimeoutMs,
     );
@@ -501,7 +501,7 @@ class HttpMcpClient extends EventEmitter {
       {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
-        clientInfo: { name: 'relayd-mcp-hub', version: '0.3.0' },
+        clientInfo: { name: 'relayd-mcp-hub', version: '0.3.1' },
       },
       this.startupTimeoutMs,
     );

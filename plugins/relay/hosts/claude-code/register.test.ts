@@ -106,7 +106,7 @@ test('AC2: WorkerStart is non-blocking, runs concurrently, shares one subscriber
   expect(w.opens).toHaveLength(1)
   expect(w.opens[0]!.closed).toBe(false)
   expect(w.opens[0]!.argv).toEqual([RELAYCTL, 'subscribe'])
-  expect(w.opens[0]!.env).toEqual({ RELAY_API_KEY: KEY })
+  expect(w.opens[0]!.env).toEqual({ RELAY_API_KEY: KEY, RELAY_BASE_URL: BASE })
 
   expect(w.runs).toHaveLength(2)
   const run1 = w.runs.find(r => r.argv.includes('Audit auth'))!
@@ -124,7 +124,7 @@ test('AC2: WorkerStart is non-blocking, runs concurrently, shares one subscriber
   expect(run1.argv).toContain('--read-only')
   expect(run1.argv[run1.argv.indexOf('--instructions') + 1]).toBe('Focus on sessions')
   expect(run1.argv.join(' ')).not.toContain(KEY)
-  expect(run1.env).toEqual({ RELAY_API_KEY: KEY })
+  expect(run1.env).toEqual({ RELAY_API_KEY: KEY, RELAY_BASE_URL: BASE })
 
   const run2 = w.runs.find(r => r.argv.includes('Check bridge'))!
   expect(run2.argv[run2.argv.indexOf('--base-url') + 1]).toBe('https://override.example.invalid/v1')
@@ -185,7 +185,7 @@ test('AC2: resolves bin/relayctl fallback when skills/relay/bin/relayctl is abse
   expect(run2.argv[run2.argv.indexOf('--model') + 1]).toBe('model-v2')
   expect(run2.argv[run2.argv.indexOf('--max-concurrent') + 1]).toBe('3')
   expect(run2.argv[run2.argv.indexOf('--wire-mode') + 1]).toBe('responses')
-  expect(run2.env).toEqual({ RELAY_API_KEY: 'new-secret-xyz' })
+  expect(run2.env).toEqual({ RELAY_API_KEY: 'new-secret-xyz', RELAY_BASE_URL: 'https://cfgset.example.invalid/v1' })
 
   await endSession($)
 })
@@ -449,7 +449,7 @@ test('AC2: WorkerSend follow-up turn resets wake state; WorkerStatus, WorkerCanc
   expect(docRun.argv).toContain('--probe')
   expect(docRun.argv).toContain('--no-spawn')
   expect(docRun.argv.join(' ')).not.toContain(KEY)
-  expect(docRun.env).toEqual({ RELAY_API_KEY: KEY })
+  expect(docRun.env).toEqual({ RELAY_API_KEY: KEY, RELAY_BASE_URL: BASE })
 
   await endSession($)
 })
@@ -1328,6 +1328,313 @@ test('Multi-model catalog: rejects prototype-property model keys (__proto__/cons
   expect(parseResult(rCtor).job_id).toBe('job_proto_1')
   expect(w.runs[1]!.argv[w.runs[1]!.argv.indexOf('--model') + 1]).toBe('constructor')
   expect(w.runs[1]!.argv[w.runs[1]!.argv.indexOf('--base-url') + 1]).toBe(BASE)
+
+  await endSession($)
+})
+
+test('Security 0.3.1: WorkerStart fails closed when read_only: true is combined with a non-read-only sandbox', OPTS, async ($, on) => {
+  const w = world(on)
+  w.exec = () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ job_id: 'job_ro_ok', thread_id: 'thr_ro_ok', status: 'running' }),
+    stderr: '',
+  })
+  await startSession($)
+
+  const dangerRes = await callTool($, 'WorkerStart', {
+    prompt: 'hi',
+    read_only: true,
+    sandbox: 'danger-full-access',
+  })
+  expect(dangerRes.deny).toBe('relay WorkerStart: read_only cannot be combined with a non-read-only sandbox')
+
+  const wsRes = await callTool($, 'WorkerStart', {
+    prompt: 'hi',
+    read_only: true,
+    sandbox: 'workspace-write',
+  })
+  expect(wsRes.deny).toBe('relay WorkerStart: read_only cannot be combined with a non-read-only sandbox')
+
+  // Neither conflicting call spawned relayctl or opened a subscriber.
+  expect(w.runs).toHaveLength(0)
+  expect(w.opens).toHaveLength(0)
+
+  // read_only: true + sandbox: 'read-only' remains valid.
+  const okRes = await callTool($, 'WorkerStart', {
+    prompt: 'hi',
+    read_only: true,
+    sandbox: 'read-only',
+  })
+  expect(parseResult(okRes).job_id).toBe('job_ro_ok')
+  expect(w.runs).toHaveLength(1)
+
+  await endSession($)
+})
+
+test('Security 0.3.1: rejects embedded URL credentials without echoing secret and redacts cfgFlags deny errors', OPTS, async ($, on) => {
+  const w = world(on)
+  await startSession($)
+
+  const credUrl = 'https://user:pass@api.example.com/v1'
+  const wsCred = await callTool($, 'WorkerStart', { prompt: 'hi', base_url: credUrl })
+  expect(wsCred.deny).toContain('embedded URL credentials are not allowed')
+  expect(wsCred.deny).not.toContain('pass')
+  expect(wsCred.deny).not.toContain('user:')
+
+  const cfgCred = await $.config.set({ key: 'relay.base_url', value: credUrl })
+  expect('deny' in cfgCred && cfgCred.deny).toContain('embedded URL credentials are not allowed')
+  expect('deny' in cfgCred && cfgCred.deny).not.toContain('pass')
+
+  // Malformed URL containing '@' must not echo raw credentials either.
+  const badAtUrl = await callTool($, 'WorkerStart', { prompt: 'hi', base_url: 'not a url user:pass@api.example.com/v1' })
+  expect(badAtUrl.deny).toContain('invalid base_url')
+  expect(badAtUrl.deny).not.toContain('pass')
+  expect(badAtUrl.deny).not.toContain('@')
+
+  // Invalid base_url carrying a known secret is redacted in both WorkerStart and WorkerDoctor denies.
+  const secretUrl = `not-a-url-${KEY}`
+  const wsSec = await callTool($, 'WorkerStart', { prompt: 'hi', base_url: secretUrl })
+  expect(wsSec.deny).toContain('[redacted]')
+  expect(wsSec.deny).not.toContain(KEY)
+
+  expect(w.runs).toHaveLength(0)
+  await endSession($)
+})
+
+test('Security 0.3.1: WorkerDoctor redacts knownSecrets in cfgFlags deny errors', {
+  options: {
+    base_url: `not-a-url-${KEY}`,
+    api_key: KEY,
+  },
+}, async ($, on) => {
+  const w = world(on)
+  await startSession($)
+
+  const docDeny = await callTool($, 'WorkerDoctor', {})
+  expect(docDeny.deny).toContain('[redacted]')
+  expect(docDeny.deny).not.toContain(KEY)
+  expect(w.runs).toHaveLength(0)
+
+  await endSession($)
+})
+
+test('Security 0.3.1: short (1-3 char) top-level api_key and control-char key files do not corrupt tool output redaction', {
+  options: {
+    base_url: BASE,
+    model: MODEL,
+  },
+}, async ($, on) => {
+  const cfgPath = '/tmp/relay-short-key/.junk-drawer/relay/config.json'
+  const badKeyFile = '/tmp/relay-short-key/.junk-drawer/relay/bad.key'
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath, badKeyFile],
+    env: { HOME: '/tmp/relay-short-key' },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) {
+      return {
+        value: JSON.stringify({
+          api_key: 'a',
+          api_key_file: 'bad.key',
+        }),
+      }
+    }
+    if (e.path === badKeyFile) {
+      return { value: 'line1\nline2-secret-value\n' }
+    }
+    return { deny: 'ENOENT' } as never
+  })
+  w.exec = () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      job_id: 'job_short_1',
+      thread_id: 'thr_short_1',
+      status: 'running',
+      note: 'alpha beta gamma',
+    }),
+    stderr: '',
+  })
+
+  await startSession($)
+
+  const res = await callTool($, 'WorkerStart', { prompt: 'Check short key' })
+  const parsed = parseResult(res)
+  expect(parsed.note).toBe('alpha beta gamma')
+  expect(res.result).not.toContain('[redacted]')
+
+  await endSession($)
+})
+
+test('Security 0.3.1: rejects ANSI/Unicode control chars, caps catalog description to 512 chars, and sanitizes multi-line RELAY_MODEL', {
+  options: {
+    base_url: BASE,
+    api_key: KEY,
+  },
+}, async ($, on) => {
+  const cfgPath = '/tmp/relay-ctrl-031/.junk-drawer/relay/config.json'
+  const longDesc = 'x'.repeat(600)
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath],
+    env: {
+      HOME: '/tmp/relay-ctrl-031',
+      RELAY_MODEL: 'fast\n- injected: bad-line',
+    },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) {
+      return {
+        value: JSON.stringify({
+          model: 'catalog-default-model',
+          models: {
+            longdesc: {
+              description: longDesc,
+            },
+            ansidesc: {
+              description: 'bad \x1b[31mred\x1b[0m description',
+            },
+          },
+        }),
+      }
+    }
+    return { deny: 'ENOENT' } as never
+  })
+  w.exec = () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ job_id: 'job_ctrl_1', thread_id: 'thr_ctrl_1', status: 'running' }),
+    stderr: '',
+  })
+
+  await startSession($)
+
+  // Multi-line RELAY_MODEL is sanitized to a single line in WorkerStart.description,
+  // ANSI-bearing description is skipped, and >512-char description is capped at 512 chars.
+  const ws = w.registered.find(r => r.name === 'WorkerStart')!
+  const desc = ws.description as string
+  expect(desc).toContain('default: fast - injected: bad-line):')
+  expect(desc).not.toContain('\n- injected:')
+  expect(desc).not.toContain('ansidesc')
+  const longLine = desc.split('\n').find(l => l.startsWith('- longdesc:'))!
+  expect(longLine).toBe(`- longdesc: ${'x'.repeat(512)}`)
+
+  // ANSI escape \x1b[31m and Unicode line separator \u2028 rejected in model and base_url.
+  const ansiModel = await callTool($, 'WorkerStart', { prompt: 'hi', model: 'good\x1b[31mred' })
+  expect(ansiModel.deny).toContain('control characters')
+  const ansiUrl = await callTool($, 'WorkerStart', { prompt: 'hi', base_url: 'https://api.example.com/v1\x1b[31m' })
+  expect(ansiUrl.deny).toContain('control characters')
+  const u2028Model = await callTool($, 'WorkerStart', { prompt: 'hi', model: 'bad\u2028model' })
+  expect(u2028Model.deny).toContain('control characters')
+
+  await endSession($)
+})
+
+test('Security 0.3.1: initialModel falls back to catalog.defaultModel when res.data.model and other overrides are omitted', {
+  options: {
+    base_url: BASE,
+    api_key: KEY,
+  },
+}, async ($, on) => {
+  const cfgPath = '/tmp/relay-defmodel-031/.junk-drawer/relay/config.json'
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath],
+    env: { HOME: '/tmp/relay-defmodel-031' },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) {
+      return {
+        value: JSON.stringify({
+          model: 'catalog-fallback-v1',
+        }),
+      }
+    }
+    return { deny: 'ENOENT' } as never
+  })
+  w.exec = () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ job_id: 'job_defm_1', thread_id: 'thr_defm_1', status: 'running' }),
+    stderr: '',
+  })
+
+  await startSession($)
+
+  const res = await callTool($, 'WorkerStart', { prompt: 'Run default model fallback' })
+  expect(parseResult(res).job_id).toBe('job_defm_1')
+
+  // Emit job.started -> appendStepLog records `started [${job.model || 'default'}]`, observable via mcp__relay__Next.
+  w.pushEvent({ type: 'job.started', job_id: 'job_defm_1', thread_id: 'thr_defm_1' })
+  await flushAsync()
+
+  const nextRes = (await $.tool.call({ tool: 'mcp__relay__Next', id: 'job_defm_1', after: 0 } as never)) as { text?: string }
+  expect(nextRes.text).toContain('started [catalog-fallback-v1]')
+
+  await endSession($)
+})
+
+test('Security 0.3.1: child env pairs RELAY_BASE_URL with RELAY_API_KEY for origin-bound CC plugin auth, and omits RELAY_BASE_URL when unset', {
+  options: {
+    base_url: 'https://api.example.com/v1/',
+    api_key: KEY,
+  },
+}, async ($, on) => {
+  const w = world(on)
+  w.exec = () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ job_id: 'job_env_pair', thread_id: 'thr_env_pair', status: 'running' }),
+    stderr: '',
+  })
+
+  await startSession($)
+
+  // With both relay.base_url and relay.api_key set, child env exports both (normalized without trailing slash).
+  await callTool($, 'WorkerStart', { prompt: 'Check origin-bound child env' })
+  expect(w.runs[0]!.env).toEqual({
+    RELAY_API_KEY: KEY,
+    RELAY_BASE_URL: 'https://api.example.com/v1',
+  })
+
+  // Even when WorkerStart overrides base_url to a different origin, child env keeps the plugin's RELAY_BASE_URL
+  // so relayctl/config.mjs sees the origin mismatch and blocks forwarding RELAY_API_KEY.
+  await callTool($, 'WorkerStart', {
+    prompt: 'Override to different origin',
+    base_url: 'https://override.example.invalid/v1',
+  })
+  expect(w.runs[1]!.argv[w.runs[1]!.argv.indexOf('--base-url') + 1]).toBe('https://override.example.invalid/v1')
+  expect(w.runs[1]!.env).toEqual({
+    RELAY_API_KEY: KEY,
+    RELAY_BASE_URL: 'https://api.example.com/v1',
+  })
+
+  // Clearing relay.base_url via config.set omits RELAY_BASE_URL from child env while keeping RELAY_API_KEY.
+  await $.config.set({ key: 'relay.base_url', value: '' })
+  await callTool($, 'WorkerStart', { prompt: 'Cleared base_url' })
+  expect(w.runs[2]!.env).toEqual({ RELAY_API_KEY: KEY })
+
+  await endSession($)
+})
+
+test('Security 0.3.1: short (1-3 char) api_key in initial plugin options or config.set is not added to knownSecrets', {
+  options: {
+    base_url: BASE,
+    api_key: 'ab',
+  },
+}, async ($, on) => {
+  const w = world(on)
+  w.exec = () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      job_id: 'job_short_opt',
+      thread_id: 'thr_short_opt',
+      status: 'running',
+      note: 'cab xyz',
+    }),
+    stderr: '',
+  })
+
+  await startSession($)
+  await $.config.set({ key: 'relay.api_key', value: 'xyz' })
+
+  const res = await callTool($, 'WorkerStart', { prompt: 'Check short option secrets' })
+  expect(parseResult(res).note).toBe('cab xyz')
+  expect(res.result).not.toContain('[redacted]')
 
   await endSession($)
 })

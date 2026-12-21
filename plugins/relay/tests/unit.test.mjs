@@ -20,13 +20,18 @@ import {
   DEFAULT_BASE_URL,
   DEFAULT_MAX_CONCURRENT,
   DEFAULT_WIRE_MODE,
+  MAX_MODEL_DESCRIPTION_LENGTH,
   REDACTED_VALUE,
   SUPPORTED_CONFIG_KEYS,
   SUPPORTED_MODEL_ENTRY_KEYS,
   collectConfigSecrets,
   ensureRelayDirs,
   formatModelsCatalogForPrompt,
+  getUrlOrigin,
+  normalizeBaseUrl,
   normalizeModelsCatalog,
+  readConfigFile,
+  readSafeRegularFile,
   redactConfig,
   redactFileConfig,
   redactModelsCatalog,
@@ -34,6 +39,7 @@ import {
   resolveConfigWithDetails,
   resolveModelProfile,
   resolvePaths,
+  stripUrlCredentials,
   validateConfigEntry,
   validateModelEntry,
   validateModelName,
@@ -1204,5 +1210,413 @@ describe('multi-model catalog (config.mjs + app-server.mjs)', () => {
     } finally {
       await manager.shutdown();
     }
+  });
+});
+
+describe('0.3.1 security hardening (config.mjs + app-server.mjs)', () => {
+  it('enforces origin-bound api_key inheritance across flag, profile, env, and config_file', () => {
+    const tmp = makeTmpDir('relay-origin-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true });
+    fs.writeFileSync(path.join(relayHome, 'deep.key'), 'deep-file-secret-111\n', { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(relayHome, 'config.json'),
+      JSON.stringify({
+        base_url: 'https://openrouter.ai/api/v1',
+        api_key: 'top-file-secret-222',
+        model: 'fast',
+        models: {
+          fast: {
+            model: 'gpt-5.4-mini',
+            description: 'Default remote model',
+          },
+          deep: {
+            model: 'gpt-5.4',
+            description: 'Profile with own key file on openrouter',
+            api_key_file: './deep.key',
+          },
+          local: {
+            model: 'qwen3-coder',
+            description: 'Unauthenticated local model',
+            base_url: 'http://127.0.0.1:8000/v1',
+          },
+          local_keyed: {
+            model: 'qwen3-coder-auth',
+            description: 'Keyed local model',
+            base_url: 'http://127.0.0.1:8000/v1',
+            api_key: 'local-key-333',
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const env = { HOME: tmp, RELAY_API_KEY: 'env-secret-444' };
+
+    assert.equal(getUrlOrigin('https://openrouter.ai/api/v1'), 'https://openrouter.ai');
+    assert.equal(getUrlOrigin('http://127.0.0.1:8000/v1'), 'http://127.0.0.1:8000');
+    assert.equal(getUrlOrigin('ftp://bad.example.invalid/v1'), '');
+    assert.equal(getUrlOrigin('not-a-url'), '');
+
+    // 1. Unauthenticated local profile MUST NOT inherit top-level fileCfg.api_key or env.RELAY_API_KEY!
+    const dLocal = resolveConfigWithDetails({ model: 'local' }, env);
+    assert.equal(dLocal.config.base_url, 'http://127.0.0.1:8000/v1');
+    assert.equal(dLocal.config.api_key, '');
+    assert.equal(dLocal.sources.api_key, 'none');
+
+    // 2. --base-url overriding to a different origin MUST NOT leak top-level or env api_key!
+    const dFlagOther = resolveConfigWithDetails({ base_url: 'https://other.example.invalid/v1' }, env);
+    assert.equal(dFlagOther.config.base_url, 'https://other.example.invalid/v1');
+    assert.equal(dFlagOther.config.api_key, '');
+    assert.equal(dFlagOther.sources.api_key, 'none');
+
+    // 3. --base-url overriding a keyed profile to a different origin MUST NOT leak profile api_key or api_key_file!
+    const dFlagProfileOther = resolveConfigWithDetails(
+      { model: 'local_keyed', base_url: 'https://other.example.invalid/v1' },
+      env,
+    );
+    assert.equal(dFlagProfileOther.config.api_key, '');
+    assert.equal(dFlagProfileOther.sources.api_key, 'none');
+
+    const dFlagDeepOther = resolveConfigWithDetails(
+      { model: 'deep', base_url: 'https://other.example.invalid/v1' },
+      env,
+    );
+    assert.equal(dFlagDeepOther.config.api_key, '');
+    assert.equal(dFlagDeepOther.sources.api_key, 'none');
+
+    // 4. --base-url on the SAME origin DOES preserve profile / top-level api_key.
+    const dFlagSameLocal = resolveConfigWithDetails(
+      { model: 'local_keyed', base_url: 'http://127.0.0.1:8000/v2' },
+      env,
+    );
+    assert.equal(dFlagSameLocal.config.api_key, 'local-key-333');
+    assert.equal(dFlagSameLocal.sources.api_key, 'model_profile');
+
+    const dFlagSameTop = resolveConfigWithDetails(
+      { model: 'fast', base_url: 'https://openrouter.ai/api/v2' },
+      env,
+    );
+    assert.equal(dFlagSameTop.config.api_key, 'env-secret-444');
+    assert.equal(dFlagSameTop.sources.api_key, 'env:RELAY_API_KEY');
+
+    // 5. Explicit options.api_key ALWAYS wins even on a different origin.
+    const dFlagExplicitKey = resolveConfigWithDetails(
+      { model: 'local_keyed', base_url: 'https://other.example.invalid/v1', api_key: 'explicit-flag-key-555' },
+      env,
+    );
+    assert.equal(dFlagExplicitKey.config.api_key, 'explicit-flag-key-555');
+    assert.equal(dFlagExplicitKey.sources.api_key, 'flag');
+
+    // 6. When topLevelBaseUrl is empty, neither --base-url nor profile.base_url inherits top-level/env api_key.
+    const tmpEmptyTop = makeTmpDir('relay-origin-empty-');
+    const rh2 = path.join(tmpEmptyTop, '.junk-drawer', 'relay');
+    fs.mkdirSync(rh2, { recursive: true });
+    fs.writeFileSync(
+      path.join(rh2, 'config.json'),
+      JSON.stringify({
+        api_key: 'unbound-top-secret',
+        models: {
+          local: {
+            description: 'Local model without top-level base_url',
+            base_url: 'http://127.0.0.1:8000/v1',
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const dEmptyProfile = resolveConfigWithDetails(
+      { model: 'local' },
+      { HOME: tmpEmptyTop, RELAY_API_KEY: 'unbound-env-secret' },
+    );
+    assert.equal(dEmptyProfile.config.api_key, '');
+    assert.equal(dEmptyProfile.sources.api_key, 'none');
+
+    const dEmptyFlag = resolveConfigWithDetails(
+      { base_url: 'https://other.example.invalid/v1' },
+      { HOME: tmpEmptyTop, RELAY_API_KEY: 'unbound-env-secret' },
+    );
+    assert.equal(dEmptyFlag.config.api_key, '');
+    assert.equal(dEmptyFlag.sources.api_key, 'none');
+
+    // 7. RELAY_BASE_URL overriding fileCfg.base_url to a different origin MUST NOT leak profile api_key / api_key_file
+    // when the profile has no own base_url; same-origin RELAY_BASE_URL or unset fileCfg.base_url DOES allow it.
+    const dEnvOtherOrigin = resolveConfigWithDetails(
+      { model: 'deep' },
+      { HOME: tmp, RELAY_BASE_URL: 'https://other.example.invalid/v1' },
+    );
+    assert.equal(dEnvOtherOrigin.config.base_url, 'https://other.example.invalid/v1');
+    assert.equal(dEnvOtherOrigin.config.api_key, '');
+    assert.equal(dEnvOtherOrigin.sources.api_key, 'none');
+
+    const dEnvSameOrigin = resolveConfigWithDetails(
+      { model: 'deep' },
+      { HOME: tmp, RELAY_BASE_URL: 'https://openrouter.ai/api/v2' },
+    );
+    assert.equal(dEnvSameOrigin.config.api_key, 'deep-file-secret-111');
+    assert.equal(dEnvSameOrigin.sources.api_key, 'model_profile:api_key_file');
+
+    fs.writeFileSync(
+      path.join(rh2, 'config.json'),
+      JSON.stringify({
+        models: {
+          fast: {
+            description: 'Fast model without file base_url',
+            api_key: 'fast-unbound-secret-666',
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const dEnvWhenFileBaseUnset = resolveConfigWithDetails(
+      { model: 'fast' },
+      { HOME: tmpEmptyTop, RELAY_BASE_URL: 'https://other.example.invalid/v1' },
+    );
+    assert.equal(dEnvWhenFileBaseUnset.config.api_key, 'fast-unbound-secret-666');
+    assert.equal(dEnvWhenFileBaseUnset.sources.api_key, 'model_profile');
+  });
+
+  it('prevents cross-profile api_key and wire_mode bleed in RelayJobManager.start and enforces read_only + sandbox conflict', async () => {
+    const tmp = makeTmpDir('relay-mgr-bleed-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(relayHome, 'config.json'),
+      JSON.stringify({
+        base_url: 'https://openrouter.ai/api/v1',
+        api_key: 'openrouter-top-secret',
+        model: 'deep',
+        models: {
+          deep: {
+            model: 'gpt-5.4',
+            description: 'Startup default with responses wire_mode',
+            wire_mode: 'responses',
+            api_key: 'deep-profile-secret',
+          },
+          local: {
+            model: 'qwen3-coder',
+            description: 'Local model using default chat_bridge and no key',
+            base_url: 'http://127.0.0.1:8000/v1',
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const env = { HOME: tmp };
+    const startupCfg = resolveConfig({}, env);
+    assert.equal(startupCfg.wire_mode, 'responses');
+    assert.equal(startupCfg.api_key, 'deep-profile-secret');
+
+    const registeredRoutes = [];
+    const fakeBridge = {
+      baseUrl: 'http://127.0.0.1:1',
+      port: 1,
+      token: 'bridge-tok-003',
+      registerRoute: (id, routeCfg) => {
+        registeredRoutes.push({ id, routeCfg });
+        return `http://127.0.0.1:1/r/${id}`;
+      },
+      unregisterRoute: () => {},
+      bindThread: () => {},
+      unbindThread: () => {},
+    };
+
+    const manager = new RelayJobManager({ config: startupCfg, bridge: fakeBridge, env });
+    manager.codex.ensureStarted = async () => {};
+    manager.codex.request = async (method) => {
+      if (method === 'thread/start') return { thread: { id: `thr_b_${registeredRoutes.length}` } };
+      if (method === 'turn/start') return { turn: { id: `turn_b_${registeredRoutes.length}` } };
+      return {};
+    };
+
+    try {
+      // 1. model_resolved=true must NEVER fall back to daemon startup api_key or wire_mode!
+      await manager.start({
+        prompt: 'Resolved local job',
+        cwd: tmp,
+        read_only: true,
+        base_url: 'http://127.0.0.1:8000/v1',
+        model: 'qwen3-coder',
+        model_resolved: true,
+      });
+      assert.equal(registeredRoutes[0].routeCfg.api_key, '');
+      assert.equal(registeredRoutes[0].routeCfg.wire_mode, 'chat_bridge');
+
+      // 2. Direct RPC (model_resolved=false) selecting unauthenticated local profile must NOT inherit startup deep api_key or wire_mode!
+      await manager.start({
+        prompt: 'Direct local profile',
+        cwd: tmp,
+        read_only: true,
+        model: 'local',
+      });
+      assert.equal(registeredRoutes[1].routeCfg.api_key, '');
+      assert.equal(registeredRoutes[1].routeCfg.wire_mode, 'chat_bridge');
+
+      // 3. Direct RPC overriding base_url to a different origin must NOT inherit daemon startup api_key!
+      await manager.start({
+        prompt: 'Different origin override',
+        cwd: tmp,
+        read_only: true,
+        base_url: 'https://other.example.invalid/v1',
+      });
+      assert.equal(registeredRoutes[2].routeCfg.api_key, '');
+
+      // 4. read_only: true + non-read-only sandbox must fail closed before registering routes.
+      await assert.rejects(
+        () => manager.start({ prompt: 'Conflict', cwd: tmp, read_only: true, sandbox: 'workspace-write' }),
+        /read_only cannot be combined with sandbox "workspace-write"/,
+      );
+      await assert.rejects(
+        () => manager.start({ prompt: 'Conflict 2', cwd: tmp, read_only: true, sandbox: 'danger-full-access' }),
+        /read_only cannot be combined with sandbox "danger-full-access"/,
+      );
+      assert.equal(registeredRoutes.length, 3);
+
+      // 5. read_only: true + sandbox: 'read-only' is allowed.
+      const okRo = await manager.start({
+        prompt: 'Consistent read-only',
+        cwd: tmp,
+        read_only: true,
+        sandbox: 'read-only',
+        model: 'local',
+      });
+      assert.equal(manager.status(okRo.job_id).sandbox, 'read-only');
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it('rejects embedded URL credentials without echoing them and strips credentials in all redaction helpers', () => {
+    assert.throws(
+      () => normalizeBaseUrl('https://alice:superpass@api.example.com/v1'),
+      (err) =>
+        err instanceof Error &&
+        /embedded URL credentials are not allowed/.test(err.message) &&
+        !err.message.includes('superpass') &&
+        !err.message.includes('alice'),
+    );
+    assert.throws(
+      () => normalizeBaseUrl('https://onlyuser@api.example.com/v1'),
+      (err) => err instanceof Error && /embedded URL credentials/.test(err.message) && !err.message.includes('onlyuser'),
+    );
+    assert.throws(
+      () => normalizeBaseUrl('http://alice:superpass@bad.example.invalid host/v1'),
+      (err) => err instanceof Error && !err.message.includes('superpass') && !err.message.includes('alice'),
+    );
+
+    const multiAtMalformed = `${'https://'}user:s3cr3t@p@ss@bad.example.invalid host/v1`;
+    const strippedMultiAt = stripUrlCredentials(multiAtMalformed);
+    assert.equal(strippedMultiAt.includes('s3cr3t'), false);
+    assert.equal(strippedMultiAt.includes('p@ss'), false);
+    assert.equal(strippedMultiAt.includes('user'), false);
+    assert.equal(strippedMultiAt, 'https://bad.example.invalid host/v1');
+    assert.throws(
+      () => normalizeBaseUrl(multiAtMalformed),
+      (err) =>
+        err instanceof Error &&
+        err.message === 'Invalid base_url' &&
+        !err.message.includes('s3cr3t') &&
+        !err.message.includes('p@ss'),
+    );
+
+    assert.equal(stripUrlCredentials('https://alice:superpass@api.example.com/v1'), 'https://api.example.com/v1');
+    assert.equal(stripUrlCredentials('https://api.example.com/v1'), 'https://api.example.com/v1');
+
+    const redactedFile = redactFileConfig({
+      base_url: 'https://alice:superpass@api.example.com/v1',
+      api_key: 'tok-1234',
+      models: {
+        m1: {
+          description: 'Model 1',
+          base_url: 'https://bob:secretpw@api.example.invalid/v1',
+          api_key: 'tok-5678',
+        },
+      },
+    });
+    assert.equal(Object.getPrototypeOf(redactedFile), null);
+    assert.equal(redactedFile.base_url, 'https://api.example.com/v1');
+    assert.equal(redactedFile.models.m1.base_url, 'https://api.example.invalid/v1');
+    assert.equal(JSON.stringify(redactedFile).includes('superpass'), false);
+    assert.equal(JSON.stringify(redactedFile).includes('secretpw'), false);
+
+    const redactedCfg = redactConfig({
+      base_url: 'https://alice:superpass@api.example.com/v1',
+      api_key: 'tok-1234',
+      max_concurrent: 4,
+      wire_mode: 'chat_bridge',
+    });
+    assert.equal(redactedCfg.base_url, 'https://api.example.com/v1');
+
+    const redactedCat = redactModelsCatalog({
+      m1: { name: 'm1', model: 'm1', description: 'd', base_url: 'https://bob:secretpw@api.example.invalid/v1' },
+    });
+    assert.equal(redactedCat[0].base_url, 'https://api.example.invalid/v1');
+  });
+
+  it('rejects symlinks, directories, oversized files, and control chars in readSafeRegularFile / readConfigFile / api_key_file', () => {
+    const tmp = makeTmpDir('relay-safe-file-');
+    const realSecret = path.join(tmp, 'real.key');
+    fs.writeFileSync(realSecret, 'valid-secret-token\n', { mode: 0o600 });
+    const symSecret = path.join(tmp, 'sym.key');
+    fs.symlinkSync(realSecret, symSecret);
+
+    assert.throws(() => readSafeRegularFile(symSecret, { label: 'api_key_file' }), /Refusing to read symlink/);
+
+    const dirPath = path.join(tmp, 'a-dir');
+    fs.mkdirSync(dirPath);
+    assert.throws(() => readSafeRegularFile(dirPath, { label: 'api_key_file' }), /Refusing to read non-regular file/);
+
+    const bigKey = path.join(tmp, 'big.key');
+    fs.writeFileSync(bigKey, 'a'.repeat(9000), { mode: 0o600 });
+    assert.throws(() => readSafeRegularFile(bigKey, { maxBytes: 8192, label: 'api_key_file' }), /exceeds maximum size/);
+
+    // Oversized or symlink config.json rejected by readConfigFile
+    const symCfg = path.join(tmp, 'sym-config.json');
+    const realCfg = path.join(tmp, 'real-config.json');
+    fs.writeFileSync(realCfg, '{}', { mode: 0o600 });
+    fs.symlinkSync(realCfg, symCfg);
+    assert.throws(() => readConfigFile(symCfg), /Refusing to read symlink/);
+
+    const bigCfg = path.join(tmp, 'big-config.json');
+    fs.writeFileSync(bigCfg, `{"pad":"${'x'.repeat(300_000)}"}`, { mode: 0o600 });
+    assert.throws(() => readConfigFile(bigCfg), /exceeds maximum size/);
+
+    // api_key_file with control chars rejected in resolveConfigWithDetails
+    const ctrlKey = path.join(tmp, 'ctrl.key');
+    fs.writeFileSync(ctrlKey, 'good-part\x1b[31mbad-part\n', { mode: 0o600 });
+    const rh = path.join(tmp, '.junk-drawer', 'relay');
+    fs.mkdirSync(rh, { recursive: true });
+    fs.writeFileSync(
+      path.join(rh, 'config.json'),
+      JSON.stringify({ base_url: 'https://api.example.com/v1', api_key_file: ctrlKey }),
+      { mode: 0o600 },
+    );
+    assert.throws(() => resolveConfigWithDetails({}, { HOME: tmp }), /without control characters/);
+
+    // Symlink api_key_file rejected in resolveConfigWithDetails
+    fs.writeFileSync(
+      path.join(rh, 'config.json'),
+      JSON.stringify({ base_url: 'https://api.example.com/v1', api_key_file: symSecret }),
+      { mode: 0o600 },
+    );
+    assert.throws(() => resolveConfigWithDetails({}, { HOME: tmp }), /Refusing to read symlink/);
+  });
+
+  it('rejects ANSI/control characters, caps model description at 512 chars, and sanitizes defaultModel in prompt catalog', () => {
+    assert.equal(MAX_MODEL_DESCRIPTION_LENGTH, 512);
+    assert.throws(() => validateModelName('fast\x1b[31m'), /control characters/);
+    assert.throws(() => validateModelName('fast\tname'), /control characters/);
+    assert.throws(() => validateModelEntry('fast', { description: 'desc\x1b[31mred' }), /single-line/);
+    assert.throws(() => validateModelEntry('fast', { description: 'line1\u2028line2' }), /single-line/);
+    assert.throws(() => validateModelEntry('fast', { description: 'x'.repeat(513) }), /length must be <= 512/);
+    assert.equal(validateModelEntry('fast', { description: 'x'.repeat(512) }).description.length, 512);
+    assert.throws(() => validateConfigEntry('model', 'm\x1b[2J'), /single-line/);
+    assert.throws(() => validateConfigEntry('api_key', 'tok\x07bell'), /single-line/);
+
+    const catalog = normalizeModelsCatalog({ fast: { description: 'Fast model' } });
+    const promptText = formatModelsCatalogForPrompt(catalog, 'fast\x1b[31m\nINJECTED');
+    assert.equal(promptText.includes('\x1b'), false);
+    assert.equal(promptText.split('\n')[0], 'Configured relay models (pass `model` as alias or raw ID; default: fast INJECTED):');
   });
 });
