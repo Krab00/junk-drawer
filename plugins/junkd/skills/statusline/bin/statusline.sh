@@ -266,7 +266,7 @@ rl_out=$(printf '%s' "$input" | jq -r '
         end;
     def model_family:
         ascii_downcase
-        | if test("gemini|(^|[^a-z0-9])(neon|carbon|argon)([^a-z0-9]|$)") then "gemini"
+        | if test("gemini|(^|[^a-z0-9])(neon|carbon|helium|hydrogen|argon)([^a-z0-9]|$)") then "gemini"
           elif test("claude|(^|[^a-z0-9])(opus|sonnet|haiku)([^a-z0-9]|$)") then "claude"
           elif test("gpt|openai|(^|[^a-z0-9])(o1|o3|o4)([^a-z0-9]|$)") then "gpt"
           else "" end;

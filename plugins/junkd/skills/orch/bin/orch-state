@@ -23,7 +23,9 @@
 #   orch-state root                 # print the project root the scripts use (see _root)
 #   orch-state settings             # the user settings /junkd:orch runs with, one key=value per line:
 #                                   # enabled, rounds, ui_review, monitor_pr, implementer_ctx_k, inject_rules,
-#                                   # auto_merge, merge_method, auto_merge_allow_pm_review. Read from
+#                                   # auto_merge, merge_method, auto_merge_allow_pm_review, plus per-stage models:
+#                                   # model_task_draft, model_implement, model_verify, model_ui, model_test_plan,
+#                                   # model_security, model_direction, model_pr_monitor, model_ops. Read from
 #                                   # ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json pluginConfigs["junkd@<marketplace>"]
 #                                   # .options.orch_<key> (the jd-rule entry), clamped as the hooks module does; on
 #                                   # Antigravity CLI (agy) from the junkd-cfg store $JD_DATA/settings.json (default
@@ -115,12 +117,28 @@ _settings() {
     def off($k): .[$k] == true;
     def method($k): (if (.[$k] | type) == "string" then (.[$k] | gsub("^\\s+|\\s+$"; "") | ascii_downcase) else "" end) as $m
       | if $m == "squash" or $m == "merge" or $m == "rebase" then $m else "merge" end;
+    def model($k):
+      if (.[$k] | type) != "string" then "default"
+      else (.[$k] | gsub("^\\s+|\\s+$"; "")) as $s
+        | if $s == "" or ($s | test("[\\r\\n\\t]")) then "default"
+          else ($s | ascii_downcase) as $l
+          | if $l == "default" then "default"
+            elif ($l | startswith("relay:")) then
+              if ($s | test("^relay:[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")) then $s else "default" end
+            elif $l == "opus" or $l == "sonnet" or $l == "haiku" or $l == "fable" or $l == "inherit" or $l == "pro" or $l == "flash" or $l == "flash_lite" then $l
+            elif ($s | test("^[A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,79}$")) then $s
+            else "default" end
+          end
+      end;
     '"$opts"'
     | "enabled=\(sw("orch_enabled"))", "rounds=\(num("orch_rounds"; 1; 10; 3))", "ui_review=\(sw("orch_ui_review"))",
       "monitor_pr=\(off("orch_monitor_pr"))", "implementer_ctx_k=\(num("orch_implementer_ctx_k"; 50; 1000; 400))", "inject_rules=\(sw("orch_inject_rules"))",
-      "auto_merge=\(off("orch_auto_merge"))", "merge_method=\(method("orch_merge_method"))", "auto_merge_allow_pm_review=\(off("orch_auto_merge_allow_pm_review"))"
+      "auto_merge=\(off("orch_auto_merge"))", "merge_method=\(method("orch_merge_method"))", "auto_merge_allow_pm_review=\(off("orch_auto_merge_allow_pm_review"))",
+      "model_task_draft=\(model("orch_model_task_draft"))", "model_implement=\(model("orch_model_implement"))", "model_verify=\(model("orch_model_verify"))",
+      "model_ui=\(model("orch_model_ui"))", "model_test_plan=\(model("orch_model_test_plan"))", "model_security=\(model("orch_model_security"))",
+      "model_direction=\(model("orch_model_direction"))", "model_pr_monitor=\(model("orch_model_pr_monitor"))", "model_ops=\(model("orch_model_ops"))"
   ' "$file" 2>/dev/null) ||
-    out=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false'
+    out=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false\nmodel_task_draft=default\nmodel_implement=default\nmodel_verify=default\nmodel_ui=default\nmodel_test_plan=default\nmodel_security=default\nmodel_direction=default\nmodel_pr_monitor=default\nmodel_ops=default'
   echo "$out"
 }
 

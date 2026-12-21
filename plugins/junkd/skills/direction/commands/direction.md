@@ -41,6 +41,7 @@ Each comes with its title and its task file path.
 
 Spawn one read-only agent per spec file, all in parallel. On Claude Code it is a fresh `Explore`-class agent with `model: sonnet`; never `junkd:implementer` or another role that writes.
 On Antigravity CLI (`agy`), call `invoke_subagent(TypeName="research", Model="flash")` per pass; never an editing role.
+If `orch-state settings` (or an active `/junkd:orch` run's `--models` / live `STEER:`) sets `model_direction` to a value other than `default`, override each pass's model with that value (on Claude Code pass `model: <value>`, on `agy` pass `Model="<value>"`, or for `relay:<alias>` dispatch via `relayctl start --read-only` / `mcp__relay__WorkerStart` with `read_only: true` per `orch.md` **Stage models & relay workers**); when `model_direction` is `default`, keep the host default above.
 Brief each one with: the spec file's path, the repo root, `<since>` and `<head>`, the output of `git log --oneline <since>..<head>`, the done tasks (id, title, task file path), and these rules:
 
 - A **requirement** is a heading or a numbered item of the spec file that states something the product does, has or must not do.
@@ -74,7 +75,7 @@ After each spec pass returns, check the spec file against the returned table to 
 
 ## 4. One pass for undocumented work
 
-When every spec pass is back, spawn one more read-only agent (the same kind).
+When every spec pass is back, spawn one more read-only agent (the same kind, applying the same resolved `model_direction` override if not `default`).
 Brief it with `git diff --stat <since>..<head>`, the done tasks, and the merged requirement rows (their evidence column above all).
 It finds **undocumented work**: a change in the range that no spec row claims, neither in its evidence nor in its sentence. One row each:
 

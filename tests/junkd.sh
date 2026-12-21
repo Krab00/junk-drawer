@@ -318,4 +318,60 @@ out=$(printf '{}' | env -u CLAUDE_AGENT_ID PATH="$tmp/bin" JUNKD_SETUP_PATH_DIRS
 [ -z "$out" ] || fail "no jq, no file: hook printed output: $out"
 [ ! -e "$settings" ] || fail "no jq, no file: settings.json was created"
 
+# ---------------------------------------------------------------- junkd-cfg & orch-state per-stage models
+jcfg="$plugin/skills/junkd/bin/junkd-cfg"
+ostate="$plugin/skills/orch/bin/orch-state"
+mcfg="$tmp/model-cfg"
+stage_keys=(
+    orch_model_task_draft
+    orch_model_implement
+    orch_model_verify
+    orch_model_ui
+    orch_model_test_plan
+    orch_model_security
+    orch_model_direction
+    orch_model_pr_monitor
+    orch_model_ops
+)
+for k in "${stage_keys[@]}"; do
+    [ "$("$jcfg" --data-dir "$mcfg" get "$k")" = default ] || fail "junkd-cfg default $k is not default"
+done
+schema_models=$("$jcfg" schema)
+for k in "${stage_keys[@]}"; do
+    jq -e --arg k "$k" '.[] | select(.key == $k) | .group == "orch" and .tab == "orch" and .type == "string" and .default == "default"' <<<"$schema_models" >/dev/null ||
+        fail "junkd-cfg schema missing or malformed entry for $k"
+done
+# Valid stage model values: default, empty -> default, native CC/agy aliases, explicit IDs (incl. Helium), relay:<model>
+"$jcfg" --data-dir "$mcfg" set orch_model_implement="default"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_implement)" = default ] || fail "junkd-cfg orch_model_implement=default failed"
+"$jcfg" --data-dir "$mcfg" set orch_model_implement=""
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_implement)" = default ] || fail "junkd-cfg empty orch_model_implement did not normalize to default"
+"$jcfg" --data-dir "$mcfg" set orch_model_implement="Gemini Helium (High)" orch_model_verify="relay:deepseek-41-flash" orch_model_ops="flash_lite" orch_model_ui="Sonnet"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_implement)" = "Gemini Helium (High)" ] || fail "junkd-cfg Gemini Helium (High) failed"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_verify)" = "relay:deepseek-41-flash" ] || fail "junkd-cfg relay:deepseek-41-flash failed"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_ops)" = "flash_lite" ] || fail "junkd-cfg flash_lite failed"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_ui)" = "sonnet" ] || fail "junkd-cfg Sonnet normalization failed"
+# Invalid values rejected without modifying settings.json
+cp "$mcfg/settings.json" "$tmp/mcfg.before"
+for bad in 'opus; rm -rf /' '$(whoami)' '`id`' 'relay:' 'relay:bad name' 'relay:foo;bar' '-flag'; do
+    rc=0
+    err=$("$jcfg" --data-dir "$mcfg" set orch_model_implement "$bad" 2>&1) || rc=$?
+    [ "$rc" -ne 0 ] && [ -n "$err" ] || fail "junkd-cfg accepted invalid orch_model_implement '$bad'"
+    cmp -s "$mcfg/settings.json" "$tmp/mcfg.before" || fail "junkd-cfg modified settings.json on invalid '$bad'"
+done
+# orch-state settings emits all 9 model_* lines from the junkd-cfg store on agy
+agy_out=$(env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy JD_DATA="$mcfg" "$ostate" settings)
+for expected in \
+    'model_task_draft=default' \
+    'model_implement=Gemini Helium (High)' \
+    'model_verify=relay:deepseek-41-flash' \
+    'model_ui=sonnet' \
+    'model_test_plan=default' \
+    'model_security=default' \
+    'model_direction=default' \
+    'model_pr_monitor=default' \
+    'model_ops=flash_lite'; do
+    rg -qxF -- "$expected" <<<"$agy_out" || fail "orch-state settings on agy missing '$expected' in:\n$agy_out"
+done
+
 echo "junkd tests passed"

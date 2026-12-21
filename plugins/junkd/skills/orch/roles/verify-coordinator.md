@@ -43,6 +43,7 @@ mutants, run commands, edit files, or approve a merge.
   skipped stage is left out, gives one `SKIPPED (user)` row naming it (`stage <id>: skipped by the user`) and
   no `PASS` or `FAIL` row, and never blocks `PASS` by itself. The criteria check itself is never skipped.
 - on a re-verify round: the list of **only the failing criteria** to recheck.
+- optional **stage model overrides** (`model_ui`, `model_test_plan`): when a value is given and is not `default`, pass that model when spawning `ui-reviewer` (`model_ui`) or `test-planner` (`model_test_plan`), or dispatch via `relay` if prefixed with `relay:` as instructed by the brief. When `default` or omitted, leave the role's pinned default unchanged.
 
 ## What you do
 

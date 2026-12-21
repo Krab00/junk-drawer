@@ -25,6 +25,7 @@ import secrets
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 sys.dont_write_bytecode = True
@@ -32,6 +33,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -48,19 +50,37 @@ LEVELS = ["-", "off", "on", "low", "medium", "high"]
 PASSES = ["suffix", "param"]
 
 GEMINI_LADDER_SEED: List[Dict[str, Any]] = [
-    {"class": "A", "id": "gemini-3.8-flash-low", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
-    {"class": "B", "id": "gemini-4-hydrogen-medium", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
-    {"class": "C", "id": "gemini-4-neon-high", "harness": "agy", "effort": "default", "thinking": {"level": "-", "pass": "suffix"}},
+    {"class": "A", "id": "gemini-4-hydrogen-low", "harness": "agy", "effort": "low", "thinking": {"level": "-", "pass": "suffix"}},
+    {"class": "B", "id": "gemini-helium-medium", "harness": "agy", "effort": "medium", "thinking": {"level": "-", "pass": "suffix"}},
+    {"class": "C", "id": "gemini-4-neon-high", "harness": "agy", "effort": "high", "thinking": {"level": "-", "pass": "suffix"}},
     {
         "class": "F",
         "id": "gemini-4-carbon-medium",
         "harness": "agy",
-        "effort": "default",
+        "effort": "medium",
         "thinking": {"level": "-", "pass": "suffix"},
     },
 ]
 
-FACTORY_COMMANDS = ("pause", "resume", "stop", "answer", "set_threshold")
+FACTORY_COMMANDS = ("pause", "resume", "stop", "answer", "set_threshold", "steer")
+MAX_DELIVERED_STEER_ENTRIES = 100
+ORCH_MODEL_BASE_PRESETS: Tuple[str, ...] = (
+    "default",
+    "inherit",
+    "pro",
+    "flash",
+    "flash_lite",
+    "Gemini Helium (High)",
+    "Gemini Helium (XHigh)",
+    "Gemini Helium (Medium)",
+    "Gemini Helium (Low)",
+    "Gemini Hydrogen (High)",
+    "Gemini Neon (High)",
+    "Gemini Carbon (Medium)",
+    "opus",
+    "sonnet",
+    "haiku",
+)
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 SESSION_COOKIE_NAME = "junkd_session"
 
@@ -225,7 +245,7 @@ def detect_plugin_version() -> str:
                     return obj["version"]
         except Exception:
             pass
-    return "0.17.0"
+    return "0.18.0"
 
 
 def is_ssh_or_headless(platform_override: Optional[str] = None) -> Tuple[bool, str]:
@@ -465,6 +485,7 @@ def read_handoff_tab_data(repo_root: str, data_dir: str, stale_days: int = 30) -
     state_path = os.path.join(factory_dir, "state.json")
     log_path = os.path.join(factory_dir, "factory.log")
     inbox_path = os.path.join(factory_dir, "inbox.json")
+    steer_path = os.path.join(factory_dir, "steer.json")
 
     fstate: Optional[Dict[str, Any]] = None
     if os.path.isfile(state_path) and not has_symlink_under(repo_root, state_path):
@@ -498,6 +519,16 @@ def read_handoff_tab_data(repo_root: str, data_dir: str, stale_days: int = 30) -
                 inbox_items = [x for x in parsed_in if isinstance(x, dict)]
         except Exception:
             inbox_items = []
+
+    steer_items: List[Dict[str, Any]] = []
+    if os.path.isfile(steer_path) and not has_symlink_under(repo_root, steer_path):
+        try:
+            with open(steer_path, "r", encoding="utf-8") as fh:
+                parsed_st = json.load(fh)
+            if isinstance(parsed_st, list):
+                steer_items = [x for x in parsed_st if isinstance(x, dict)]
+        except Exception:
+            steer_items = []
 
     handoffs_dir = os.path.join(data_dir, "handoffs")
     handoff_files: List[Dict[str, Any]] = []
@@ -552,6 +583,7 @@ def read_handoff_tab_data(repo_root: str, data_dir: str, stale_days: int = 30) -
         "log_tail": log_tail,
         "inbox_count": len(inbox_items),
         "inbox": inbox_items[-20:],
+        "steer_queue": list(reversed(steer_items[-10:])),
         "handoffs_dir": handoffs_dir,
         "handoffs": handoff_files,
     }
@@ -711,6 +743,269 @@ def enqueue_factory_command(repo_root: str, cmd: str, value: Any = None) -> Tupl
             os.close(lock_fd)
 
     return entry, len(existing)
+
+
+def prune_steer_entries(
+    entries: List[Dict[str, Any]], max_delivered: int = MAX_DELIVERED_STEER_ENTRIES
+) -> List[Dict[str, Any]]:
+    delivered_indices = [
+        i
+        for i, e in enumerate(entries)
+        if isinstance(e, dict) and e.get("status") == "delivered"
+    ]
+    excess = len(delivered_indices) - max_delivered
+    if excess <= 0:
+        return entries
+    drop_set = set(delivered_indices[:excess])
+    return [e for i, e in enumerate(entries) if i not in drop_set]
+
+
+def _check_steer_paths(repo_root: str) -> Tuple[str, str, str, str]:
+    if not repo_root or not os.path.isdir(repo_root) or os.path.islink(repo_root):
+        raise WebError(f"invalid or symlinked repository root: {repo_root}", 400)
+    factory_dir = os.path.join(repo_root, ".orch", "factory")
+    steer_path = os.path.join(factory_dir, "steer.json")
+    lock_path = os.path.join(factory_dir, ".steer.lock")
+    live_path = os.path.join(factory_dir, "live-session.json")
+    for fp in (steer_path, lock_path, live_path):
+        if has_symlink_under(repo_root, fp) or os.path.islink(fp):
+            raise WebError(f"refusing symlinked factory path: {fp}", 400)
+        if os.path.exists(fp) and os.path.isdir(fp):
+            raise WebError(f"factory path is a directory: {fp}", 400)
+    return factory_dir, steer_path, lock_path, live_path
+
+
+def _read_steer_entries_locked(repo_root: str, steer_path: str) -> List[Dict[str, Any]]:
+    if has_symlink_under(repo_root, steer_path) or os.path.islink(steer_path):
+        raise WebError("refusing symlinked steer.json", 400)
+    if os.path.exists(steer_path) and os.path.isdir(steer_path):
+        raise WebError("steer.json is a directory", 400)
+    if not os.path.exists(steer_path):
+        return []
+    read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(steer_path, read_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise WebError("refusing symlinked steer.json", 400)
+        raise WebError(f"cannot read steer.json: {exc}", 500)
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+        if not raw.strip():
+            return []
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            raise WebError("existing steer.json is not a JSON array", 400)
+        return [x for x in parsed if isinstance(x, dict)]
+    except WebError:
+        raise
+    except ValueError as exc:
+        raise WebError(f"existing steer.json does not parse: {exc}", 400)
+    except OSError as exc:
+        raise WebError(f"cannot read steer.json: {exc}", 500)
+
+
+def _atomic_write_steer_locked(repo_root: str, factory_dir: str, steer_path: str, entries: List[Dict[str, Any]]) -> None:
+    payload = json.dumps(entries, indent=2, ensure_ascii=False) + "\n"
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=factory_dir,
+            prefix=".steer.json.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            os.fchmod(tf.fileno(), 0o600)
+            tf.write(payload)
+            tf.flush()
+            os.fsync(tf.fileno())
+        if has_symlink_under(repo_root, steer_path) or os.path.islink(steer_path):
+            raise WebError("refusing symlinked steer.json during write", 400)
+        os.replace(tmp_path, steer_path)
+        tmp_path = None
+    except WebError:
+        raise
+    except OSError as exc:
+        raise WebError(f"cannot write steer.json: {exc}", 500)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _read_live_session_json(repo_root: str, live_path: str) -> Optional[Dict[str, Any]]:
+    if has_symlink_under(repo_root, live_path) or os.path.islink(live_path) or not os.path.isfile(live_path):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(live_path, flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def attempt_ls_steer_wakeup(
+    live_session: Dict[str, Any], entry_id: str, msg: str, timeout: float = 2.0
+) -> bool:
+    conv_id = str(live_session.get("conversation_id") or "").strip()
+    ls_address = str(live_session.get("ls_address") or "").strip()
+    csrf = str(live_session.get("csrf_token") or "").strip()
+    if not (conv_id and ls_address and csrf):
+        return False
+
+    if ls_address.startswith("http://") or ls_address.startswith("https://"):
+        base_url = ls_address.rstrip("/")
+    else:
+        base_url = f"http://{ls_address.rstrip('/')}"
+    url = f"{base_url}/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage"
+    payload = {
+        "cascadeId": conv_id,
+        "items": [{"text": f"STEER [{entry_id}]: {msg}"}],
+        "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrf,
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+
+    handlers: List[Any] = [urllib.request.ProxyHandler({})]
+    if base_url.startswith("https://"):
+        host = (urllib.parse.urlparse(base_url).hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = resp.getcode()
+            resp.read()
+            return status == 200
+    except Exception:
+        return False
+
+
+def enqueue_steer_command(repo_root: str, value: Any) -> Dict[str, Any]:
+    if not isinstance(value, str) or not value.strip():
+        raise WebError("steer command requires a non-empty text value", 400)
+    msg = value.strip()
+
+    factory_dir, steer_path, lock_path, live_path = _check_steer_paths(repo_root)
+    try:
+        os.makedirs(factory_dir, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise WebError(f"cannot create {factory_dir}: {exc}", 500)
+    factory_dir, steer_path, lock_path, live_path = _check_steer_paths(repo_root)
+
+    entry: Dict[str, Any] = {
+        "id": f"st_{uuid.uuid4().hex[:12]}",
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "msg": msg,
+        "source": "web",
+        "status": "pending",
+        "delivered_at": None,
+        "delivered_via": None,
+    }
+
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(lock_path, lock_flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise WebError("refusing symlinked .steer.lock", 400)
+        raise WebError(f"cannot open .steer.lock: {exc}", 500)
+
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        existing = _read_steer_entries_locked(repo_root, steer_path)
+        existing.append(entry)
+        existing = prune_steer_entries(existing)
+        _atomic_write_steer_locked(repo_root, factory_dir, steer_path, existing)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+    status = "pending"
+    delivered_via: Optional[str] = None
+    live_session = _read_live_session_json(repo_root, live_path)
+    if live_session is not None and attempt_ls_steer_wakeup(live_session, entry["id"], msg, timeout=2.0):
+        factory_dir, steer_path, lock_path, _ = _check_steer_paths(repo_root)
+        try:
+            lock_fd2 = os.open(lock_path, lock_flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise WebError("refusing symlinked .steer.lock", 400)
+            raise WebError(f"cannot open .steer.lock: {exc}", 500)
+        try:
+            fcntl.flock(lock_fd2, fcntl.LOCK_EX)
+            cur = _read_steer_entries_locked(repo_root, steer_path)
+            changed = False
+            for item in cur:
+                if item.get("id") == entry["id"]:
+                    if item.get("status") != "delivered":
+                        item["status"] = "delivered"
+                        item["delivered_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        item["delivered_via"] = "ls_wakeup"
+                        changed = True
+                    status = str(item.get("status") or "delivered")
+                    delivered_via = item.get("delivered_via")
+                    break
+            if changed:
+                cur = prune_steer_entries(cur)
+                _atomic_write_steer_locked(repo_root, factory_dir, steer_path, cur)
+        finally:
+            try:
+                fcntl.flock(lock_fd2, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd2)
+
+    return {
+        "ok": True,
+        "id": entry["id"],
+        "status": status,
+        "delivered_via": delivered_via,
+    }
+
+
+def build_orch_model_presets() -> List[str]:
+    presets: List[str] = list(ORCH_MODEL_BASE_PRESETS)
+    seen = set(presets)
+    home = (os.environ.get("HOME") or os.path.expanduser("~") or "").strip()
+    if home:
+        cfg_path = os.path.join(home.rstrip("/") or "/", ".junk-drawer", "relay", "config.json")
+        if os.path.isfile(cfg_path) and not has_symlink_under(home, cfg_path):
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as fh:
+                    parsed = json.load(fh)
+                if isinstance(parsed, dict) and isinstance(parsed.get("models"), dict):
+                    for alias in parsed["models"].keys():
+                        if isinstance(alias, str) and alias.strip():
+                            item = f"relay:{alias.strip()}"
+                            if item not in seen:
+                                seen.add(item)
+                                presets.append(item)
+            except Exception:
+                pass
+    return presets
 
 
 # ── Orch task summary & Statusline helpers ───────────────────────────────────
@@ -1190,7 +1485,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
   <header>
     <div class="brand">
       <h1><span class="plus">✚</span> junkd</h1>
-      <span class="meta-pill" id="hdr-version">v0.17.0</span>
+      <span class="meta-pill" id="hdr-version">v0.18.0</span>
       <span class="meta-pill" id="hdr-repo">repo</span>
     </div>
     <div class="hdr-actions">
@@ -1260,6 +1555,16 @@ HTML_DOCUMENT = """<!DOCTYPE html>
       <pre class="code-box" id="factory-log-box">(no factory.log yet)</pre>
     </div>
 
+    <div class="card" id="card-live-steer">
+      <h2><span>Live Steer</span><span class="badge" id="factory-steer-badge">0 pending</span></h2>
+      <p class="sub">Queue a live steering directive in .orch/factory/steer.json and wake an active Antigravity session when available.</p>
+      <div style="display:flex; gap:8px; margin-bottom:12px;">
+        <input type="text" id="factory-steer-input" placeholder="Send live directive to active session..." style="flex:1;">
+        <button type="button" class="primary" id="btn-factory-steer">Send Steer</button>
+      </div>
+      <div id="factory-steer-list"></div>
+    </div>
+
     <div class="card">
       <h2>Saved Handoffs</h2>
       <p class="sub" id="handoffs-dir-label">Durable session handoffs in $JD_DATA/handoffs/</p>
@@ -1281,6 +1586,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
     </div>
     <div class="card">
       <h2>Orchestrator &amp; Watchdog Settings</h2>
+      <datalist id="orch-model-presets"></datalist>
       <div id="rows-orch"></div>
     </div>
   </section>
@@ -1384,7 +1690,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
   }
   var CSRF = "__JUNKD_CSRF_TOKEN__";
   var INITIAL_TAB = "__JUNKD_INITIAL_TAB__";
-  var APP = { schema: [], settings: {}, egmEditIdx: null };
+  var APP = { schema: [], settings: {}, orchModelPresets: [], egmEditIdx: null };
 
   function toast(msg, isErr) {
     var el = document.getElementById("toast");
@@ -1450,6 +1756,17 @@ HTML_DOCUMENT = """<!DOCTYPE html>
     });
   }
 
+  function renderModelPresets() {
+    var dl = document.getElementById("orch-model-presets");
+    if (!dl) return;
+    dl.innerHTML = "";
+    (APP.orchModelPresets || []).forEach(function(preset) {
+      var opt = document.createElement("option");
+      opt.value = preset;
+      dl.appendChild(opt);
+    });
+  }
+
   function renderSettingsGroup(containerId, groupName) {
     var box = document.getElementById(containerId);
     if (!box) return;
@@ -1505,7 +1822,11 @@ HTML_DOCUMENT = """<!DOCTYPE html>
         inp.value = val !== undefined && val !== null ? String(val) : "";
         if (row.min !== undefined) inp.min = String(row.min);
         if (row.max !== undefined) inp.max = String(row.max);
-        inp.style.width = row.type === "number" ? "110px" : "220px";
+        var isModelKey = row.key && row.key.indexOf("orch_model_") === 0;
+        if (isModelKey) {
+          inp.setAttribute("list", "orch-model-presets");
+        }
+        inp.style.width = row.type === "number" ? "110px" : (isModelKey ? "260px" : "220px");
         var sb = document.createElement("button");
         sb.type = "button";
         sb.textContent = "Save";
@@ -1575,6 +1896,44 @@ HTML_DOCUMENT = """<!DOCTYPE html>
 
     document.getElementById("factory-threshold-input").value = String(thrK);
     document.getElementById("factory-log-box").textContent = (h.log_tail && h.log_tail.length) ? h.log_tail.join("\\n") : "(no factory.log entries)";
+
+    var steerItems = h.steer_queue || [];
+    var pendingSteer = steerItems.filter(function(item) { return (item.status || "pending") !== "delivered"; }).length;
+    var steerBadge = document.getElementById("factory-steer-badge");
+    if (steerBadge) {
+      steerBadge.textContent = pendingSteer + " pending";
+      steerBadge.className = "badge " + (pendingSteer > 0 ? "warn" : "ok");
+    }
+    var steerBox = document.getElementById("factory-steer-list");
+    if (steerBox) {
+      steerBox.innerHTML = "";
+      if (!steerItems.length) {
+        steerBox.textContent = "No steering directives yet.";
+      } else {
+        var stbl = document.createElement("table");
+        stbl.className = "data-table";
+        stbl.innerHTML = "<thead><tr><th>Status</th><th>Via</th><th>ID</th><th>Directive</th><th>Time</th></tr></thead>";
+        var stb = document.createElement("tbody");
+        steerItems.forEach(function(item) {
+          var tr = document.createElement("tr");
+          var tdStatus = document.createElement("td");
+          var b = document.createElement("span");
+          var stVal = item.status || "pending";
+          b.className = "badge " + (stVal === "delivered" ? "ok" : "warn");
+          b.textContent = stVal;
+          tdStatus.appendChild(b);
+          var tdVia = document.createElement("td"); tdVia.className = "mono"; tdVia.textContent = item.delivered_via || "-";
+          var tdId = document.createElement("td"); tdId.className = "mono"; tdId.textContent = item.id || "";
+          var tdMsg = document.createElement("td"); tdMsg.textContent = item.msg || "";
+          var tdTs = document.createElement("td"); tdTs.className = "mono"; tdTs.textContent = item.ts || "";
+          tr.appendChild(tdStatus); tr.appendChild(tdVia); tr.appendChild(tdId); tr.appendChild(tdMsg); tr.appendChild(tdTs);
+          stb.appendChild(tr);
+        });
+        stbl.appendChild(stb);
+        steerBox.appendChild(stbl);
+      }
+    }
+
     document.getElementById("handoffs-dir-label").textContent = h.handoffs_dir || "";
 
     var hbox = document.getElementById("handoffs-list-box");
@@ -1843,6 +2202,24 @@ HTML_DOCUMENT = """<!DOCTYPE html>
     }).catch(function(err) { toast(err.message, true); });
   });
 
+  function sendFactorySteer() {
+    var inp = document.getElementById("factory-steer-input");
+    var val = inp ? inp.value : "";
+    api("/api/factory", "POST", { cmd: "steer", value: val }).then(function(res) {
+      if (inp) inp.value = "";
+      var via = res.delivered_via ? (" via " + res.delivered_via) : "";
+      toast("Steer " + (res.id || "") + " (" + (res.status || "pending") + via + ")", false);
+      loadAll(false);
+    }).catch(function(err) { toast(err.message, true); });
+  }
+  document.getElementById("btn-factory-steer").addEventListener("click", sendFactorySteer);
+  document.getElementById("factory-steer-input").addEventListener("keydown", function(ev) {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      sendFactorySteer();
+    }
+  });
+
   document.getElementById("btn-sl-on").addEventListener("click", function() {
     api("/api/statusline", "POST", { action: "on" }).then(function(res) {
       toast(res.message || "Statusline wired ON", false);
@@ -1914,7 +2291,9 @@ HTML_DOCUMENT = """<!DOCTYPE html>
       if (st.csrf_token) CSRF = st.csrf_token;
       APP.schema = st.schema || [];
       APP.settings = st.settings || {};
-      document.getElementById("hdr-version").textContent = "v" + (st.version || "0.17.0");
+      APP.orchModelPresets = st.orch_model_presets || [];
+      renderModelPresets();
+      document.getElementById("hdr-version").textContent = "v" + (st.version || "0.18.0");
       document.getElementById("hdr-repo").textContent = st.repo_name || st.repo_root || "";
       document.getElementById("settings-path-label").textContent = "Settings file: " + (st.settings_path || "");
 
@@ -2043,6 +2422,7 @@ class JunkdWebContext:
             "settings_path": self.settings_path,
             "schema": schema,
             "settings": eff,
+            "orch_model_presets": build_orch_model_presets(),
             "handoff": handoff,
             "orch": orch,
             "statusline": statusline,
@@ -2447,6 +2827,10 @@ class JunkdRequestHandler(BaseHTTPRequestHandler):
 
             if route == "/api/factory":
                 cmd = str(body.get("cmd") or "")
+                if cmd.strip().lower() == "steer":
+                    res = enqueue_steer_command(ctx.repo_root, body.get("value"))
+                    self._send_json(200, res)
+                    return
                 with ctx.lock:
                     entry, count = enqueue_factory_command(ctx.repo_root, cmd, body.get("value"))
                 self._send_json(200, {"ok": True, "entry": entry, "inbox_count": count})

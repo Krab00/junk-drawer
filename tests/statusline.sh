@@ -630,6 +630,32 @@ agy_orch_plain=$(printf '%s' "$agy_orch_q" | "${base[@]}" ANTIGRAVITY_APP_DATA_D
 [ "$agy_orch_plain" = "Orchestrator (Neon) │ 5h:1% week:18%" ] ||
     fail "agy Orchestrator (Neon) quota family match: got '$agy_orch_plain'"
 
+agy_helium_q=$(jq -nc '{
+    model: {id: "gemini-helium-high", display_name: "Gemini Helium (High)"},
+    quotas: {
+        "claude-opus-4-6-5h": {remaining_fraction: 0.10, used_percentage: 0},
+        "claude-opus-4-6-weekly": {remaining_fraction: 0.20, used_percentage: 0},
+        "helium-5h": {remaining_fraction: 0.85, used_percentage: 0},
+        "helium-weekly": {remaining_fraction: 0.60, used_percentage: 0}
+    }
+}')
+agy_helium_plain=$(printf '%s' "$agy_helium_q" | "${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" "$render" | sed 's/\x1b\[[0-9;]*m//g')
+[ "$agy_helium_plain" = "Gemini Helium (High) │ 5h:15% week:40%" ] ||
+    fail "agy Gemini Helium (High) quota family match: got '$agy_helium_plain'"
+
+agy_hydrogen_q=$(jq -nc '{
+    model: {id: "gemini-hydrogen-medium", display_name: "Gemini Hydrogen (Medium)"},
+    quotas: {
+        "claude-sonnet-4-5-5h": {remaining_fraction: 0.25, used_percentage: 0},
+        "claude-sonnet-4-5-weekly": {remaining_fraction: 0.30, used_percentage: 0},
+        "hydrogen-5h": {remaining_fraction: 0.92, used_percentage: 0},
+        "hydrogen-weekly": {remaining_fraction: 0.74, used_percentage: 0}
+    }
+}')
+agy_hydrogen_plain=$(printf '%s' "$agy_hydrogen_q" | "${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" "$render" | sed 's/\x1b\[[0-9;]*m//g')
+[ "$agy_hydrogen_plain" = "Gemini Hydrogen (Medium) │ 5h:8% week:26%" ] ||
+    fail "agy Gemini Hydrogen (Medium) quota family match: got '$agy_hydrogen_plain'"
+
 # ---------------------------------------------------------------- statusline-setup on Antigravity CLI
 agy_dest="$agy_jd/statusline.sh"
 agy_settings="$agy_app/settings.json"

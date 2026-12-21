@@ -6,6 +6,7 @@ Subcommands:
   status [--json] [--session <id>]
   arm | disarm [--session <id>]
   answer "<text>"
+  steer "<message>" [--no-wake] [--json] | steer --list [--json]
   pause
   resume [prompt]
   stop | off
@@ -27,17 +28,21 @@ import pathlib
 import re
 import shutil
 import signal
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 
 SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 TOKEN_SUFFIX_RE = re.compile(r"^(\d+)([kKmM]?)$")
+MAX_DELIVERED_STEER_ENTRIES = 100
 
 
 class SymlinkSecurityError(RuntimeError):
@@ -120,7 +125,16 @@ def check_factory_no_symlinks(repo_root: str) -> str:
     if os.path.exists(factory_dir) and not os.path.isdir(factory_dir):
         raise SymlinkSecurityError(f".orch/factory exists and is not a directory: {factory_dir}")
 
-    for name in ("state.json", "inbox.json", "runner.pid", "factory.log", ".inbox.lock"):
+    for name in (
+        "state.json",
+        "inbox.json",
+        "runner.pid",
+        "factory.log",
+        ".inbox.lock",
+        "steer.json",
+        ".steer.lock",
+        "live-session.json",
+    ):
         fp = os.path.join(factory_dir, name)
         if os.path.islink(fp):
             raise SymlinkSecurityError(f"refusing symlinked factory file: {fp}")
@@ -220,6 +234,135 @@ def enqueue_inbox_command(repo_root: str, cmd: str, value: Any = None) -> Dict[s
         finally:
             os.close(lock_fd)
     return entry
+
+
+@contextmanager
+def steer_lock(repo_root: str) -> Iterator[str]:
+    factory_dir = ensure_factory_dir(repo_root)
+    lock_path = os.path.join(factory_dir, ".steer.lock")
+    if os.path.islink(lock_path):
+        raise SymlinkSecurityError(f"refusing symlinked lock file: {lock_path}")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(lock_path, flags, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield factory_dir
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def prune_steer_entries(
+    entries: List[Dict[str, Any]], max_delivered: int = MAX_DELIVERED_STEER_ENTRIES
+) -> List[Dict[str, Any]]:
+    delivered_indices = [
+        i
+        for i, e in enumerate(entries)
+        if isinstance(e, dict) and e.get("status") == "delivered"
+    ]
+    excess = len(delivered_indices) - max_delivered
+    if excess <= 0:
+        return entries
+    drop_set = set(delivered_indices[:excess])
+    return [e for i, e in enumerate(entries) if i not in drop_set]
+
+
+def enqueue_steer_entry(repo_root: str, msg: str, source: str = "cli") -> Tuple[Dict[str, Any], str]:
+    entry: Dict[str, Any] = {
+        "id": f"st_{uuid.uuid4().hex[:12]}",
+        "ts": utc_now_iso(),
+        "msg": msg,
+        "source": source,
+        "status": "pending",
+        "delivered_at": None,
+        "delivered_via": None,
+    }
+    with steer_lock(repo_root) as factory_dir:
+        existing = read_factory_json(repo_root, "steer.json", [])
+        if not isinstance(existing, list):
+            existing = []
+        valid = [x for x in existing if isinstance(x, dict)]
+        valid.append(entry)
+        valid = prune_steer_entries(valid)
+        atomic_write_factory_json(repo_root, "steer.json", valid)
+        steer_path = os.path.join(factory_dir, "steer.json")
+    return entry, steer_path
+
+
+def mark_steer_delivered(
+    repo_root: str, entry_id: str, delivered_via: str
+) -> Tuple[str, Optional[str]]:
+    with steer_lock(repo_root):
+        existing = read_factory_json(repo_root, "steer.json", [])
+        if not isinstance(existing, list):
+            return "pending", None
+        valid = [x for x in existing if isinstance(x, dict)]
+        final_status = "pending"
+        final_via: Optional[str] = None
+        changed = False
+        for item in valid:
+            if item.get("id") == entry_id:
+                if item.get("status") != "delivered":
+                    item["status"] = "delivered"
+                    item["delivered_at"] = utc_now_iso()
+                    item["delivered_via"] = delivered_via
+                    changed = True
+                final_status = str(item.get("status") or "delivered")
+                final_via = item.get("delivered_via")
+                break
+        if changed:
+            valid = prune_steer_entries(valid)
+            atomic_write_factory_json(repo_root, "steer.json", valid)
+        return final_status, final_via
+
+
+def attempt_ls_steer_wakeup(
+    live_session: Dict[str, Any], entry_id: str, msg: str, timeout: float = 2.0
+) -> bool:
+    conv_id = str(live_session.get("conversation_id") or "").strip()
+    ls_address = str(live_session.get("ls_address") or "").strip()
+    csrf = str(live_session.get("csrf_token") or "").strip()
+    if not (conv_id and ls_address and csrf):
+        return False
+
+    if ls_address.startswith("http://") or ls_address.startswith("https://"):
+        base_url = ls_address.rstrip("/")
+    else:
+        base_url = f"http://{ls_address.rstrip('/')}"
+    url = f"{base_url}/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage"
+    payload = {
+        "cascadeId": conv_id,
+        "items": [{"text": f"STEER [{entry_id}]: {msg}"}],
+        "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrf,
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+
+    handlers: List[Any] = [urllib.request.ProxyHandler({})]
+    if base_url.startswith("https://"):
+        host = (urllib.parse.urlparse(base_url).hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = resp.getcode()
+            resp.read()
+            return status == 200
+    except Exception:
+        return False
 
 
 def pid_is_alive(pid: int) -> bool:
@@ -642,6 +785,72 @@ def cmd_answer(repo_root: str, argv: List[str]) -> int:
     return 0
 
 
+def cmd_steer(repo_root: str, argv: List[str]) -> int:
+    p = argparse.ArgumentParser(prog="ahandoff-ctl steer")
+    p.add_argument("message", nargs="*", help="Live steering directive for active session")
+    p.add_argument("--list", dest="do_list", action="store_true", help="List recent steering directives")
+    p.add_argument("--no-wake", dest="no_wake", action="store_true", help="Queue only; skip best-effort LS wakeup")
+    p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+    args = p.parse_args(argv)
+
+    factory_dir = check_factory_no_symlinks(repo_root)
+    steer_path = os.path.join(factory_dir, "steer.json")
+
+    if args.do_list:
+        if args.message:
+            die("--list cannot be combined with a steer message", 2)
+        entries = read_factory_json(repo_root, "steer.json", [])
+        valid = [x for x in entries if isinstance(x, dict)] if isinstance(entries, list) else []
+        if args.as_json:
+            sys.stdout.write(
+                json.dumps({"ok": True, "path": steer_path, "entries": valid}, indent=2, ensure_ascii=False)
+                + "\n"
+            )
+            return 0
+        if not valid:
+            sys.stdout.write("(no steer directives)\n")
+            return 0
+        for item in valid:
+            eid = str(item.get("id") or "")
+            status = str(item.get("status") or "pending")
+            via = str(item.get("delivered_via") or "-")
+            ts = str(item.get("ts") or "")
+            msg = str(item.get("msg") or "").replace("\r", " ").replace("\n", " ")
+            sys.stdout.write(f"{eid}  {status}  via={via}  {ts}  {msg}\n")
+        return 0
+
+    msg = " ".join(args.message).strip()
+    if not msg:
+        die("steer message must not be empty (or use --list)", 2)
+
+    entry, steer_path = enqueue_steer_entry(repo_root, msg, source="cli")
+    status = str(entry["status"])
+    delivered_via: Optional[str] = entry["delivered_via"]
+
+    if not args.no_wake:
+        live_session = read_factory_json(repo_root, "live-session.json", None)
+        if isinstance(live_session, dict):
+            if attempt_ls_steer_wakeup(live_session, entry["id"], msg, timeout=2.0):
+                status, delivered_via = mark_steer_delivered(repo_root, entry["id"], "ls_wakeup")
+
+    if args.as_json:
+        out = {
+            "ok": True,
+            "id": entry["id"],
+            "status": status,
+            "delivered_via": delivered_via,
+            "path": steer_path,
+        }
+        sys.stdout.write(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
+        return 0
+
+    if status == "delivered":
+        sys.stdout.write(f"ahandoff: steer delivered ({entry['id']}) via {delivered_via}\n")
+    else:
+        sys.stdout.write(f"ahandoff: steer queued ({entry['id']}, status: {status})\n")
+    return 0
+
+
 def cmd_pause(repo_root: str, argv: List[str]) -> int:
     argparse.ArgumentParser(prog="ahandoff-ctl pause").parse_args(argv)
     enqueue_inbox_command(repo_root, "pause", None)
@@ -956,6 +1165,8 @@ Subcommands:
   arm [--session <id>]                               Arm an interactive Antigravity session
   disarm [--session <id>]                            Disarm an interactive Antigravity session
   answer "<text>"                                     Answer a pending worker question (WAITING_HUMAN)
+  steer "<message>" [--no-wake] [--json]              Queue live steering directive (best-effort LS wakeup)
+  steer --list [--json]                               List recent live steering directives
   pause                                               Pause active factory supervisor
   resume [prompt]                                     Resume paused or stopped factory session
   stop | off                                          Stop factory supervisor cleanly
@@ -1004,6 +1215,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_status(repo_root, sub_argv)
         if subcmd == "answer":
             return cmd_answer(repo_root, sub_argv)
+        if subcmd == "steer":
+            return cmd_steer(repo_root, sub_argv)
         if subcmd == "pause":
             return cmd_pause(repo_root, sub_argv)
         if subcmd == "resume":
@@ -1017,7 +1230,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except SymlinkSecurityError as exc:
         die(str(exc), 2)
 
-    die(f"unknown subcommand {subcmd!r} (expected start, status, arm, disarm, answer, pause, resume, stop, off, threshold, logs, or web)", 2)
+    die(f"unknown subcommand {subcmd!r} (expected start, status, arm, disarm, answer, steer, pause, resume, stop, off, threshold, logs, or web)", 2)
 
 
 if __name__ == "__main__":

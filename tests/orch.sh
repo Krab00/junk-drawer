@@ -646,7 +646,7 @@ rg -q '^  security: \{ severity: high \} +# only with a web app, an api, or a se
 needs "orch-init SKILL.md" "$(flat "$(cat "$plugin/skills/orch-init/SKILL.md")")" \
     "- The spec's \`security\` block is proposed by the same scan on every host. Declared, the sibling \`orch\` skill ends each run with one \`security-auditor\` run (its \`roles/security-auditor.md\`, an agent type on Claude Code and Antigravity CLI (\`agy\`), inlined into a sub-agent elsewhere) gated by its \`bin/security-gate\`, so no extra skill is needed on any host."
 needs "orch SKILL.md (security)" "$(flat "$(cat "$plugin/skills/orch/SKILL.md")")" \
-    '`junkd:orch-ops`, and `junkd:security-auditor` (the end-of-run Security gate). Spawn them by type without a `model`' \
+    '`junkd:orch-ops`, and `junkd:security-auditor` (the end-of-run Security gate).' \
     '`${CLAUDE_PLUGIN_ROOT}/bin/security-checkpoint` and `${CLAUDE_PLUGIN_ROOT}/bin/security-gate` (the end-of-run Security gate, run through `junkd:orch-ops`)' \
     '`./bin/security-checkpoint` and `./bin/security-gate` inside this skill directory' \
     '`test-planner`, `orch-ops`, `security-auditor`)'
@@ -1310,14 +1310,14 @@ git init -q "$tmp/w/.worktreesX/p"
 
 # orch-state settings: the user settings /orch runs with, from settings.json pluginConfigs (no config needed)
 settings_json="$CLAUDE_CONFIG_DIR/settings.json"
-defaults=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false'
+defaults=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false\nmodel_task_draft=default\nmodel_implement=default\nmodel_verify=default\nmodel_ui=default\nmodel_test_plan=default\nmodel_security=default\nmodel_direction=default\nmodel_pr_monitor=default\nmodel_ops=default'
 settings() { (cd "$tmp" && "$bin/orch-state" settings); }   # $tmp: no repo, no .orch/config.md
 mkdir -p "$CLAUDE_CONFIG_DIR"
 rm -f "$settings_json"
 [ "$(settings)" = "$defaults" ] || fail "settings, no settings.json: expected the defaults, got: $(settings)"
 # opts <json of junkd@junk-drawer's options> -> what settings prints
 opts() { printf '{"theme":"dark","pluginConfigs":{"tldr@junk-drawer":{"options":{"orch_rounds":9}},"junkd@junk-drawer":{"options":%s}}}\n' "$1" > "$settings_json"; settings; }
-[ "$(opts '{"orch_enabled":false,"orch_rounds":5,"orch_ui_review":false,"orch_monitor_pr":true,"orch_implementer_ctx_k":600,"orch_inject_rules":false,"orch_auto_merge":true,"orch_merge_method":"squash","orch_auto_merge_allow_pm_review":true}')" = $'enabled=false\nrounds=5\nui_review=false\nmonitor_pr=true\nimplementer_ctx_k=600\ninject_rules=false\nauto_merge=true\nmerge_method=squash\nauto_merge_allow_pm_review=true' ] ||
+[ "$(opts '{"orch_enabled":false,"orch_rounds":5,"orch_ui_review":false,"orch_monitor_pr":true,"orch_implementer_ctx_k":600,"orch_inject_rules":false,"orch_auto_merge":true,"orch_merge_method":"squash","orch_auto_merge_allow_pm_review":true}')" = $'enabled=false\nrounds=5\nui_review=false\nmonitor_pr=true\nimplementer_ctx_k=600\ninject_rules=false\nauto_merge=true\nmerge_method=squash\nauto_merge_allow_pm_review=true\nmodel_task_draft=default\nmodel_implement=default\nmodel_verify=default\nmodel_ui=default\nmodel_test_plan=default\nmodel_security=default\nmodel_direction=default\nmodel_pr_monitor=default\nmodel_ops=default' ] ||
     fail "settings: values not read: $(settings)"
 [ "$(opts '{"orch_enabled":true,"orch_ui_review":true,"orch_inject_rules":true}')" = "$defaults" ] || fail "settings: explicit true switches: $(settings)"
 # the keys without their orch_ prefix (the old plugin's) are no setting of junkd's
@@ -1370,6 +1370,19 @@ done
 [ "$(opts '{"auto_merge":true}' | rg '^auto_merge=')" = auto_merge=false ] || fail "settings: unprefixed auto_merge read"
 printf '{"pluginConfigs":{"tldr@junk-drawer":{"options":{"orch_auto_merge":true}},"junkd@junk-drawer":{"options":{}}}}' > "$settings_json"
 [ "$(settings | rg '^auto_merge=')" = auto_merge=false ] || fail "settings: another plugin's orch_auto_merge read"
+# per-stage model settings (all 9 keys): defaults, native aliases, explicit model IDs, relay:<model>, and invalid rejection
+for mk in model_task_draft model_implement model_verify model_ui model_test_plan model_security model_direction model_pr_monitor model_ops; do
+    [ "$(opts '{}' | rg "^$mk=")" = "$mk=default" ] || fail "settings: $mk default is not default"
+done
+got=$(opts '{"orch_model_task_draft":"Opus","orch_model_implement":"Gemini Helium (High)","orch_model_verify":"pro","orch_model_ui":"flash","orch_model_test_plan":"flash_lite","orch_model_security":"inherit","orch_model_direction":"sonnet","orch_model_pr_monitor":"haiku","orch_model_ops":"relay:mistral-nano"}' | rg '^model_' | tr '\n' ' ')
+[ "$got" = 'model_task_draft=opus model_implement=Gemini Helium (High) model_verify=pro model_ui=flash model_test_plan=flash_lite model_security=inherit model_direction=sonnet model_pr_monitor=haiku model_ops=relay:mistral-nano ' ] ||
+    fail "settings: stage models not read: $got"
+for bad in '"opus; rm -rf /"' '"$(whoami)"' '"relay:"' '"relay:bad name"' '"relay:foo;bar"' '"a\nb"' '123' 'true' 'null' '["opus"]'; do
+    got=$(opts "{\"orch_model_implement\":$bad}" | rg '^model_implement=')
+    [ "$got" = model_implement=default ] || fail "settings: invalid orch_model_implement $bad: expected default, got $got"
+done
+[ "$(opts '{"orch_model_implement":""}' | rg '^model_implement=')" = model_implement=default ] || fail "settings: empty orch_model_implement did not normalize to default"
+[ "$(opts '{"orch_model_implement":"relay:deepseek-41-flash"}' | rg '^model_implement=')" = 'model_implement=relay:deepseek-41-flash' ] || fail "settings: relay model not preserved"
 # agy (ADHOC-1 AC15): the junkd-cfg store $JD_DATA/settings.json, top-level keys over its pluginConfigs entry, the
 # same default-off rules; every other host never reads it
 agyst="$tmp/agy-store"
@@ -1377,8 +1390,8 @@ mkdir -p "$agyst"
 agy() { (cd "$tmp" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy JD_DATA="$agyst" "$bin/orch-state" settings); }
 rm -f "$agyst/settings.json"
 [ "$(agy)" = "$defaults" ] || fail "settings on agy, no store: expected the defaults, got: $(agy)"
-printf '{"orch_auto_merge":true,"orch_merge_method":"rebase","orch_auto_merge_allow_pm_review":true,"orch_rounds":5}' > "$agyst/settings.json"
-[ "$(agy | rg '^(rounds|auto_merge|merge_method|auto_merge_allow_pm_review)=' | tr '\n' ' ')" = 'rounds=5 auto_merge=true merge_method=rebase auto_merge_allow_pm_review=true ' ] ||
+printf '{"orch_auto_merge":true,"orch_merge_method":"rebase","orch_auto_merge_allow_pm_review":true,"orch_rounds":5,"orch_model_implement":"Gemini Helium (High)","orch_model_ops":"relay:deepseek-41-flash"}' > "$agyst/settings.json"
+[ "$(agy | rg '^(rounds|auto_merge|merge_method|auto_merge_allow_pm_review|model_implement|model_ops)=' | tr '\n' ' ')" = 'rounds=5 auto_merge=true merge_method=rebase auto_merge_allow_pm_review=true model_implement=Gemini Helium (High) model_ops=relay:deepseek-41-flash ' ] ||
     fail "settings on agy: the store not read: $(agy)"
 printf '{"orch_auto_merge":false,"orch_merge_method":"squash","orch_auto_merge_allow_pm_review":false}' > "$agyst/settings.json"
 [ "$(agy | rg '^(auto_merge|merge_method|auto_merge_allow_pm_review)=' | tr '\n' ' ')" = 'auto_merge=false merge_method=squash auto_merge_allow_pm_review=false ' ] ||
@@ -1976,13 +1989,13 @@ needs "orch-ops pr-checks verbatim (ADHOC-3)" "$(flat "$(cat "$ops_md")")" \
     'A raw `gh api -i` read given in a brief keeps its HTTP status line, its body and its exit code verbatim (its other headers may go).'
 # the agy guard lets pr-checks run as a bin script, and only that name
 agy_hook="$plugin/skills/orch/bin/orch-agy-hook"
-rg -qF '|pr-wait|pr-checks)$"' "$agy_hook" || fail "orch-agy-hook: ALLOWED_BIN_SCRIPT_RE has no pr-checks (ADHOC-3)"
+rg -qF '|pr-wait|pr-checks|relayctl)$"' "$agy_hook" || fail "orch-agy-hook: ALLOWED_BIN_SCRIPT_RE has no pr-checks (ADHOC-3)"
 python3 - "$agy_hook" <<'PY' || fail "orch-agy-hook: ALLOWED_BIN_SCRIPT_RE does not match exactly pr-checks (ADHOC-3)"
 import ast, re, sys
 tree = ast.parse(open(sys.argv[1]).read())
 node = next(n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == "ALLOWED_BIN_SCRIPT_RE")
 rx = re.compile(ast.literal_eval(node.value.args[0]))
-ok = all(rx.match(s) for s in ("pr-checks", "pr-wait")) and not any(rx.match(s) for s in ("pr-check", "pr-checks2", "xpr-checks", "pr-checks.sh"))
+ok = all(rx.match(s) for s in ("pr-checks", "pr-wait", "relayctl")) and not any(rx.match(s) for s in ("pr-check", "pr-checks2", "xpr-checks", "pr-checks.sh"))
 sys.exit(0 if ok else 1)
 PY
 # AC6 (last: `fail` exits, so nothing after it would run): README, orch-guide.md and orch-guide.html say the same

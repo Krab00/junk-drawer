@@ -394,6 +394,105 @@ SCHEMA: List[Dict[str, Any]] = [
         "title": "Main-loop delegate tools",
         "description": "Comma-separated exact tool names (for example mcp__relay__WorkerStart,mcp__relay__WorkerDoctor) that the guarded main loop may call directly as delegation; empty disables external delegate tools.",
     },
+    {
+        "key": "orch_model_task_draft",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_task_draft",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: task-draft",
+        "description": "Model for the task-draft stage (task-egm, task-elephant, task-judge). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_implement",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_implement",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: implement",
+        "description": "Model for the implement stage (implementer, lead-implementer). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_verify",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_verify",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: verify",
+        "description": "Model for the verify stage (verify-coordinator). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_ui",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_ui",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: ui",
+        "description": "Model for the ui review stage (ui-reviewer). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_test_plan",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_test_plan",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: test-plan",
+        "description": "Model for the test-plan stage (test-planner). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_security",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_security",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: security",
+        "description": "Model for the security stage (security-auditor and refuters). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_direction",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_direction",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: direction",
+        "description": "Model for the direction check stage. Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_pr_monitor",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_pr_monitor",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: pr-monitor",
+        "description": "Model for the pr-monitor stage. Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_ops",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_ops",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: ops",
+        "description": "Model for orch-ops mechanical commands. Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
     # ── tldr (tab: junkd) ────────────────────────────────────────────────────
     {
         "key": "tldr_enabled",
@@ -652,6 +751,48 @@ BY_KEY: Dict[str, Dict[str, Any]] = {entry["key"]: entry for entry in SCHEMA}
 TOKEN_SUFFIX_RE = re.compile(r"^(\d+)([kKmM]?)$")
 INT_RE = re.compile(r"^[+-]?\d+$")
 DELEGATE_TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+ORCH_MODEL_KEYS = {
+    "orch_model_task_draft",
+    "orch_model_implement",
+    "orch_model_verify",
+    "orch_model_ui",
+    "orch_model_test_plan",
+    "orch_model_security",
+    "orch_model_direction",
+    "orch_model_pr_monitor",
+    "orch_model_ops",
+}
+NATIVE_STAGE_MODELS = {
+    "default",
+    "opus",
+    "sonnet",
+    "haiku",
+    "fable",
+    "inherit",
+    "pro",
+    "flash",
+    "flash_lite",
+}
+RELAY_STAGE_MODEL_RE = re.compile(r"^relay:[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}\Z")
+NAMED_STAGE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,79}\Z")
+
+
+def parse_stage_model(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if s == "":
+        return "default"
+    if any(ch in s for ch in ("\r", "\n", "\t")):
+        return None
+    low = s.lower()
+    if low == "default":
+        return "default"
+    if low.startswith("relay:"):
+        return s if RELAY_STAGE_MODEL_RE.fullmatch(s) else None
+    if low in NATIVE_STAGE_MODELS:
+        return low
+    return s if NAMED_STAGE_MODEL_RE.fullmatch(s) else None
 
 
 def parse_delegate_tools(raw: Any) -> Optional[List[str]]:
@@ -787,6 +928,14 @@ def coerce_value(entry: Dict[str, Any], raw: Any) -> Tuple[Optional[Any], Option
             if parsed_tools is None:
                 return None, f"invalid value for {key}: {raw!r} (expected comma-separated exact tool names or empty)"
             return ",".join(parsed_tools), None
+        if key in ORCH_MODEL_KEYS:
+            parsed_model = parse_stage_model(raw)
+            if parsed_model is None:
+                return None, (
+                    f"invalid value for {key}: {raw!r} "
+                    "(expected default, opus/sonnet/haiku/fable, inherit/pro/flash/flash_lite, model ID, or relay:<model>)"
+                )
+            return parsed_model, None
         if isinstance(raw, (dict, list, bool)) or raw is None:
             return None, f"invalid string for {key}: {raw!r}"
         s = str(raw).strip()

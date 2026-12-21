@@ -1,7 +1,7 @@
 ---
 name: ahandoff
 description: Arm or disarm Codex interactive checkpoint requests or the Antigravity CLI interactive TUI gate and control the 24/7 auto handoff loop (context-threshold rotation via handoff and handon, 5h rate-limit sleep and resume, question handling, and stall recovery): detached supervisor cockpit on Antigravity CLI (agy) and hooks module pane on Claude Code.
-argument-hint: "[arm | disarm | start [prompt] | status | answer <text> | pause | resume | stop | off | threshold <tokens> | logs | web | panel]"
+argument-hint: "[arm | disarm | start [prompt] | status | answer <text> | steer <msg> | pause | resume | stop | off | threshold <tokens> | logs | web | panel]"
 ---
 
 # Auto handoff
@@ -31,6 +31,7 @@ Choose the behavior for the host running this skill:
   - `./bin/ahandoff-ctl start "<prompt>"` (for example `/junkd:ahandoff start "/junkd:orch all"` or `/junkd:ahandoff /junkd:orch all` — treat a bare prompt that is not a subcommand keyword as `start "<prompt>"`): launches `./bin/ahandoff-run --daemon` detached with `setsid` and clean environment (`ANTIGRAVITY_*` session variables scrubbed, `JUNKD_FACTORY_WORKER=1` set). Note: when sandboxed execution prevents spawning detached background `agy` workers with network access, run the `start` or `resume` command outside the sandbox (`BypassSandbox: true`).
   - `./bin/ahandoff-ctl status` (or `--json`): prints the interactive arming state, factory `phase`, supervisor liveness, `worker_conversation_id`, `used_tokens / threshold`, `handoff_count`, `resume_at`, any pending `question`, and log path.
   - `./bin/ahandoff-ctl answer "<text>"`: queues an answer in `.orch/factory/inbox.json` when `phase` is `WAITING_HUMAN` so the worker resumes immediately; if unanswered past `question_timeout_minutes` (default 10m in unattended night mode), the supervisor instructs the worker to mark the task `blocked` with that question and advance to the next ready task.
+  - `./bin/ahandoff-ctl steer "<message>" [--no-wake] [--json]` (and `./bin/ahandoff-ctl steer --list [--json]`): atomically appends a live steering directive (`status: pending`) to `.orch/factory/steer.json` under `.steer.lock`. Unless `--no-wake` is set, attempts a best-effort local Language Server wakeup via `.orch/factory/live-session.json` (`SendUserCascadeMessage`) and marks the entry `delivered` (`delivered_via: ls_wakeup`) only on HTTP 200 (at-most-once); otherwise it remains `pending` for `orch-agy-hook` (`PreInvocation`/`Stop`) to inject.
   - `./bin/ahandoff-ctl pause` / `./bin/ahandoff-ctl resume`: pauses the active worker cleanly or resumes from `PAUSED` / `STOPPED`.
   - `./bin/ahandoff-ctl stop` (alias `off`): stops the supervisor and active worker cleanly and removes `.orch/factory/runner.pid`.
   - `./bin/ahandoff-ctl threshold <tokens>`: updates the context rotation threshold live (default `300k` = `300000` tokens for the 1M window; accepts `250k` or `250000`).
@@ -45,5 +46,6 @@ Choose the behavior for the host running this skill:
 
 - **State & safety contract (`.orch/factory/`):**
   - `state.json`: live telemetry (`IDLE`, `RUNNING`, `HANDOFF_DUE`, `ROTATING`, `WAITING_QUOTA`, `WAITING_HUMAN`, `PAUSED`, `RECOVERING`, `CIRCUIT_OPEN`, `DRAINED`, `STOPPED`).
-  - `inbox.json`: atomic lock-protected command queue (`pause`, `resume`, `stop`, `answer`, `set_threshold`).
+  - `inbox.json`: atomic lock-protected command queue (`pause`, `resume`, `stop`, `answer`, `set_threshold`); unhandled commands for the current phase (such as `answer` during `RUNNING`) remain queued.
+  - `steer.json` & `live-session.json`: atomic lock-protected live steering queue (`.steer.lock`) and active session metadata written by `orch-agy-hook` for best-effort LS wakeup with hook-delivery fallback.
   - `runner.pid` & `factory.log`: detached supervisor PID and timestamped transition log (`>= 300k` `/junkd:handoff` -> fresh 0k `/junkd:handon <id>` rotation, 5h quota sleep + `--resume <worker_id>`, stall recovery + 3-retry `CIRCUIT_OPEN`, and `BACKLOG: DRAINED` / `BACKLOG: BLOCKED` completion). Symlinks inside `.orch/factory/` are strictly rejected.
