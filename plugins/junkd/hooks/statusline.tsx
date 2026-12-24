@@ -152,7 +152,8 @@ async function runSetup($: $, mode: 'on' | 'off' | 'status'): Promise<{ line: st
 }
 
 // The renderer on a sample session (model "preview", the project dir, 61k of a 200k context used, the rate limits at
-// 12% and 33%), as the segment rows have it now. '' when it cannot run.
+// 12% and 33%), as the segment rows have it now. '' when it cannot run. ANTIGRAVITY_CONVERSATION_ID is blanked so a
+// sample render never records its window for a live Antigravity conversation (statusline.sh's ctx-window/<id>).
 async function readPreview($: $): Promise<string> {
   const cwd = await $.session.cwd().catch(() => '')
   const sample = {
@@ -163,7 +164,7 @@ async function readPreview($: $): Promise<string> {
     rate_limits: { five_hour: { used_percentage: 12 }, seven_day: { used_percentage: 33 } },
   }
   try {
-    const r = await $.process.run([`${$.plugin.root}/bin/statusline.sh`, '--config', pluginKey($.plugin.root)], { stdin: JSON.stringify(sample), env: { CLAUDE_CONFIG_DIR: await configDir($) } })
+    const r = await $.process.run([`${$.plugin.root}/bin/statusline.sh`, '--config', pluginKey($.plugin.root)], { stdin: JSON.stringify(sample), env: { CLAUDE_CONFIG_DIR: await configDir($), ANTIGRAVITY_CONVERSATION_ID: '' } })
     return r.exitCode === 0 ? plain(r.stdout) : ''
   } catch {
     return ''

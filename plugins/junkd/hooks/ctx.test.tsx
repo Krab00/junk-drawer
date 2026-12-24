@@ -49,6 +49,10 @@ function world(on: On, env: Record<string, string> = { HOME }, fail: Fail = {}, 
     rec.runs.push([...e.argv])
     const exitCode = e.argv[0] === 'rm' ? (rec.fail.rm ?? 0) : 0
     if (e.argv[0] === 'rm' && exitCode === 0) rec.files.delete(e.argv.at(-1)!)
+    if (e.argv[0] === 'mv') { // mv -f -- <from> <to>
+      const [from, to] = e.argv.slice(-2) as [string, string]
+      if (rec.files.has(from)) { rec.files.set(to, rec.files.get(from)!); rec.files.delete(from) }
+    }
     const stderr = exitCode === 0 ? '' : 'rm: Permission denied'
     return { value: { exitCode, stdout: '', stderr, isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -433,4 +437,48 @@ test('a move that cannot be written keeps the old file and fails neither the sta
   await start($)
   expect(ctxFiles(rec)).toEqual({ [`${CFG}/ctx-limit-threshold`]: '200000\n' })
   expect(await get($, 'ctx_threshold')).toBe(300000)
+})
+
+// ------------------------------------------------------------------ the live window for bin/ctx-tokens
+
+const WIN = (sid: string) => `${CFG}/junkd/ctx-window/${sid}`
+const measure = ($: Engine, window: number | undefined) =>
+  $.session.measure({ context: { tokens: 1000, window, percent: 0 } as never, rateLimits: [], changed: ['context'] })
+function sessionWorld(on: On, sid: string) {
+  const rec = world(on)
+  on('session.id', () => ({ value: sid }))
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  return rec
+}
+
+test('the host window of a measurement (400k) is written for the session, once per value, and removed when it ends', W, async ($, on) => {
+  const rec = sessionWorld(on, 'sess-1')
+  await start($)
+  await measure($, 400000)
+  expect(rec.files.get(WIN('sess-1'))).toBe('400000\n')
+  expect([...rec.files.keys()].filter(p => p.endsWith('.tmp')), 'written through a temp file and mv').toEqual([])
+  expect(rec.runs.some(r => r[0] === 'mv' && r.at(-1) === WIN('sess-1'))).toBe(true)
+  rec.files.delete(WIN('sess-1'))
+  await measure($, 400000)
+  expect(rec.files.has(WIN('sess-1')), 'the same window is not written again').toBe(false)
+  await measure($, 1000000)
+  expect(rec.files.get(WIN('sess-1')), 'a new window is').toBe('1000000\n')
+  await $.session.end({ reason: 'clear', sessionId: 'sess-1', resume: {} as never })
+  expect(rec.files.has(WIN('sess-1'))).toBe(false)
+})
+test('a measurement with no window writes no file; a session id that is not a plain name writes none', W, async ($, on) => {
+  const rec = sessionWorld(on, '../x')
+  await start($)
+  await measure($, undefined)
+  await measure($, 400000)
+  expect([...rec.files.keys()].filter(p => p.includes('ctx-window'))).toEqual([])
+})
+test('a window file that cannot be written fails neither the measurement nor the module', W, async ($, on) => {
+  const rec = sessionWorld(on, 'sess-1')
+  await start($)
+  rec.fail.write = true
+  await measure($, 400000)
+  expect(rec.files.has(WIN('sess-1'))).toBe(false)
+  expect(rec.runs.some(r => r[0] === 'mkdir'), 'the folder is made once the first write fails').toBe(true)
 })

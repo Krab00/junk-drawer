@@ -16,6 +16,11 @@ import tempfile
 import time
 import uuid
 
+# A handoff_threshold of 100 or less is a percent of the worker's context window, which each sample reads from its
+# transcript (model_context_window). Until one does, or when it reports none, the percent is of this assumed window,
+# and the state says so (threshold_window "assumed").
+FALLBACK_WINDOW = 1000000
+
 
 def resume_arguments(report):
     """Accept only the documented orch all continuation command and settled flags."""
@@ -352,11 +357,19 @@ def main():
             raise
 
     def sample():
-        used = subprocess.run([skills / "ctx-tokens/bin/ctx-tokens", "--codex", "--raw"],
+        used = subprocess.run([skills / "ctx-tokens/bin/ctx-tokens", "--codex", "--json"],
                               env={**os.environ, "CODEX_THREAD_ID": state["thread_id"]},
                               capture_output=True, text=True)
-        if used.returncode == 0 and used.stdout.strip().isdigit():
-            state["used_tokens"] = int(used.stdout)
+        try:
+            usage = json.loads(used.stdout) if used.returncode == 0 else {}
+        except ValueError:
+            usage = {}
+        if isinstance(usage, dict) and isinstance(usage.get("context_tokens"), int):
+            state["used_tokens"] = usage["context_tokens"]
+            pct = state.get("threshold_percent")
+            if pct and usage.get("context_window"):
+                state["threshold"] = pct * usage["context_window"] // 100
+                state["threshold_window"] = usage["context_window"]
             save()
             if state["used_tokens"] >= state["threshold"]:
                 rotate.touch()
@@ -501,7 +514,13 @@ def main():
                 [skills / "junkd/bin/junkd-cfg", "--codex", "list", "--json"], text=True))
             factory_model = config["factory_model"]
             threshold = config["handoff_threshold"]
-            state["threshold"] = threshold * (10000 if threshold <= 100 else 1000)
+            if threshold <= 100:
+                state.update(threshold=threshold * FALLBACK_WINDOW // 100, threshold_percent=threshold,
+                             threshold_window="assumed")
+            else:
+                state["threshold"] = threshold * 1000
+                state.pop("threshold_percent", None)
+                state.pop("threshold_window", None)
         if args.command == "start":
             if thread or state["phase"] not in ("IDLE", "WAITING_HUMAN", "PAUSED", "INTERRUPTED", "FAILED"):
                 sys.exit("task already started")

@@ -8,7 +8,8 @@
 // by `$.junkd.set` or by the /config menu, writes its file first, then the row; a refused row puts the file back.
 // threshold's file is written only while the guard is on (the row keeps the number enabled writes). At session start
 // the files of the plugin before junkd (${CLAUDE_CONFIG_DIR:-$HOME/.claude}/ctx-limit-*) move into junkd/ once, where
-// junkd/ has none of its own.
+// junkd/ has none of its own. It also mirrors the host's live context window into junkd/ctx-window/<session id> for
+// bin/ctx-tokens (see ctxWindow).
 import type { On } from 'claude-code'
 import type { JunkdCtxAction as Action, JunkdCtxField as Field } from '../types'
 import type { $, SetResult } from './feature'
@@ -158,6 +159,44 @@ export async function ctxStart($: $): Promise<void> {
       } catch {}
     }),
   )
+}
+
+// The live context window, for the shell scripts that cannot ask the host (bin/ctx-tokens on Claude Code): one file
+// per session, <config dir>/junkd/ctx-window/<session id>, holding the window in tokens as the host last reported it.
+// Written when the reported window differs from the one last written; removed when its session ends. A reader takes
+// no file as no window known. A module registers one hook per event, so handoff.tsx's session.measure calls
+// ctxWindow and tools-pane.tsx's session.end calls ctxWindowEnd. Neither throws.
+const PLAIN_ID = /^[A-Za-z0-9_-]+$/
+let windowWritten = '' // `<path> <window>` of the last write
+async function windowPath($: $, sid: string): Promise<string | undefined> {
+  return PLAIN_ID.test(sid) ? `${await configDir($)}/junkd/ctx-window/${sid}` : undefined
+}
+export async function ctxWindow($: $, window: number | undefined): Promise<void> {
+  try {
+    if (window === undefined || !(window > 0)) return
+    const path = await windowPath($, await $.session.id().catch(() => ''))
+    if (path === undefined || windowWritten === `${path} ${window}`) return
+    // Atomic, as dashboard.tsx writes status.js: `$.fs` has no rename, so a temp file and `mv -f`.
+    const tmp = `${path}.${Date.now()}.tmp`
+    await $.fs.write(tmp, `${window}\n`).catch(async () => {
+      await $.process.run(['mkdir', '-p', '--', path.slice(0, path.lastIndexOf('/'))])
+      await $.fs.write(tmp, `${window}\n`)
+    })
+    const mv = await $.process.run(['mv', '-f', '--', tmp, path])
+    if (mv.exitCode !== 0) {
+      await $.process.run(['rm', '-f', '--', tmp]).catch(() => undefined)
+      return
+    }
+    windowWritten = `${path} ${window}`
+  } catch {}
+}
+export async function ctxWindowEnd($: $, sid: string | undefined): Promise<void> {
+  try {
+    const written = windowWritten
+    windowWritten = ''
+    const path = await windowPath($, sid ?? '')
+    if (path !== undefined && written.startsWith(`${path} `)) await writeFile($, path, null) // only a file this process wrote
+  } catch {}
 }
 
 // A one-line status, as bin/ctx-limit status prints it.

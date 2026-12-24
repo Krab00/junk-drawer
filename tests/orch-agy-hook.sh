@@ -575,6 +575,34 @@ expect_deny "fresh worker uses factory fallback usage before worker ID is record
 printf '{"handoff_enabled":true,"handoff_threshold":300,"handoff_autoOn":true}\n' > "$jd_data/settings.json"
 expect_deny "armed interactive session uses its live usage and settings threshold" "320k >= 300k tokens" \
     "$(ptu root-conv-1 invoke_subagent '{}')"
+# A percent threshold with no window recorded for the conversation: 30% is of the assumed 1M window, and the message
+# says so.
+printf '{"handoff_enabled":true,"handoff_threshold":30,"handoff_autoOn":true}\n' > "$jd_data/settings.json"
+expect_deny "armed interactive session reads a percent against the assumed window" \
+    "320k >= 300k tokens, 30% of an assumed 1000k window: no window recorded for this conversation" \
+    "$(ptu root-conv-1 invoke_subagent '{}')"
+# The status line and the gate agree for the same input: the status line records the window its payload reports for the
+# conversation (<JD_DATA>/ctx-window/<id>), and the gate reads it. 75% of a 400k window is 300k on both sides; with no
+# window (a later render reports none) both use the assumed 1M (750k, drawn with a ~), so 320k is under it.
+statusline="$root/plugins/junkd/skills/statusline/bin/statusline.sh"
+agy_seg() { # <payload json>: the status line's last segment, plain
+    printf '%s' "$1" | "${base_env[@]}" ANTIGRAVITY_AGENT=1 ANTIGRAVITY_APP_DATA_DIR="$app_dir" JD_DATA="$jd_data" "$statusline" |
+        sed 's/\x1b\[[0-9;]*m//g; s/.* │ //'
+}
+mv "$ws/.orch/factory/state.json" "$tmp/state-aside.json"
+printf '{"handoff_enabled":true,"handoff_threshold":75,"handoff_autoOn":true}\n' > "$jd_data/settings.json"
+seg=$(agy_seg "$(jq -cn --arg cwd "$ws" '{conversation_id:"root-conv-1",cwd:$cwd,context_window:{context_window_size:400000}}')")
+[ "$seg" = "🪃 300k" ] || fail "status line with a 400k window and 75%: got '$seg'"
+[ "$(cat "$jd_data/ctx-window/root-conv-1")" = 400000 ] || fail "status line did not record the 400k window"
+gate=$(ptu root-conv-1 invoke_subagent '{}')
+expect_deny "gate fires where the status line says (75% of the recorded 400k)" "320k >= 300k tokens). " "$gate"
+jq -e '.reason | contains("assumed") | not' <<<"$gate" >/dev/null || fail "gate with a recorded window says assumed: $gate"
+# A later render of the same conversation with no window drops the recorded one, so both sides fall back together.
+seg=$(agy_seg "$(jq -cn --arg cwd "$ws" '{conversation_id:"root-conv-1",cwd:$cwd}')")
+[ "$seg" = "🪃 ~750k" ] || fail "status line with no window and 75%: got '$seg'"
+[ ! -e "$jd_data/ctx-window/root-conv-1" ] || fail "a windowless render left the stale recorded window"
+expect_allow "gate with no recorded window uses the assumed 1M, as the status line (750k)" "$(ptu root-conv-1 invoke_subagent '{}')"
+mv "$tmp/state-aside.json" "$ws/.orch/factory/state.json"
 expect_allow "armed interactive session without live usage ignores factory fallback" \
     "$(ptu interactive-fresh invoke_subagent '{}')"
 

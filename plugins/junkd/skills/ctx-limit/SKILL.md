@@ -11,7 +11,7 @@ Argument: "$ARGUMENTS"
 Run the bundled controller with the argument (on hosts that do not fill `$ARGUMENTS` above, the text the user gave with the skill; none means `status`) and return its output verbatim:
 
 - Codex, Kimi Code, OpenCode or any other host that is not Claude Code: run `./bin/ctx-limit <arguments>` from this skill directory (the plugin root has no `bin/` on Codex and Kimi Code: use this skill's own `./bin`). The helper detects the host; if it exits 2 saying it cannot tell, run it again with `JUNK_DRAWER_RUNTIME` set to yours: `codex`, `kimi`, `opencode` or `agy`.
-- Antigravity CLI (`/junkd:ctx-limit`): run `./bin/ctx-limit <arguments>` from this skill directory (`JUNK_DRAWER_RUNTIME=agy` if needed). Default threshold on Antigravity CLI is `300000` (300k tokens for the 1M window), kept in step with `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/settings.json` (`ctx_enabled`, `ctx_threshold`, `ctx_action`, `ctx_cmd`).
+- Antigravity CLI (`/junkd:ctx-limit`): run `./bin/ctx-limit <arguments>` from this skill directory (`JUNK_DRAWER_RUNTIME=agy` if needed). Default threshold on Antigravity CLI is `300000` (300k tokens), kept in step with `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/settings.json` (`ctx_enabled`, `ctx_threshold`, `ctx_action`, `ctx_cmd`).
 - Claude Code: the junkd hooks module answers `/junkd:ctx-limit` before this text is reached (it keeps the `ctx_*` settings and the files in step). If you read this, run `${CLAUDE_PLUGIN_ROOT}/bin/ctx-limit <arguments>`.
 
 Supported forms are `status`, `on`, `off`, `<tokens>` with optional `k` or `m`, `action <block|warn|cmd>`, and `cmd <shell command>`.

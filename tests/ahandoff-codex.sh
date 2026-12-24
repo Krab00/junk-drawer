@@ -16,9 +16,9 @@ hook() {
     jq -cn --arg event "$event" --arg cwd "$PWD" --argjson extra "$extra" \
         '{hook_event_name:$event, session_id:"sender", cwd:$cwd, permission_mode:"default"} + $extra' | bash -c "$command"
 }
-usage() {
+usage() { # <input tokens> [model_context_window]
     jq -cn --arg cwd "$PWD" '{type:"session_meta",payload:{id:"sender",cwd:$cwd}}' > "$CODEX_HOME/sessions/root.jsonl"
-    jq -cn --argjson n "$1" '{type:"event_msg",payload:{type:"token_count",info:{last_token_usage:{input_tokens:$n}}}}' >> "$CODEX_HOME/sessions/root.jsonl"
+    jq -cn --argjson n "$1" --argjson w "${2:-null}" '{type:"event_msg",payload:{type:"token_count",info:({last_token_usage:{input_tokens:$n}} + (if $w then {model_context_window:$w} else {} end))}}' >> "$CODEX_HOME/sessions/root.jsonl"
 }
 
 usage 299999
@@ -36,6 +36,21 @@ hook PreCompact '{"trigger":"manual"}' | jq -e 'keys == ["systemMessage"] and (.
 (cd "$tmp/other" && [ -z "$(hook PreCompact '{"trigger":"auto"}')" ])
 "$ctl" disarm >/dev/null
 [ -z "$(hook UserPromptSubmit)" ]
+# A percent threshold (50) is of the window the transcript reports: 200k of a 400k window. With none reported it is of
+# an assumed 1M window, and stderr says so.
+"$PLUGIN_ROOT/skills/junkd/bin/junkd-cfg" --data-dir "$CODEX_HOME/junk-drawer" set handoff_threshold 50 >/dev/null
+"$ctl" arm >/dev/null
+usage 199999 400000
+[ -z "$(hook UserPromptSubmit)" ]
+usage 200000 400000
+hook UserPromptSubmit | jq -e '.hookSpecificOutput.additionalContext | contains("$junkd:handoff checkpoint")' >/dev/null
+usage 499999
+[ -z "$(hook UserPromptSubmit 2>"$tmp/pct-err")" ]
+rg -qF 'threshold 50% read against an assumed 1000000-token window' "$tmp/pct-err"
+usage 500000
+hook UserPromptSubmit 2>/dev/null | jq -e '.hookSpecificOutput.additionalContext | contains("$junkd:handoff checkpoint")' >/dev/null
+"$ctl" disarm >/dev/null
+"$PLUGIN_ROOT/skills/junkd/bin/junkd-cfg" --data-dir "$CODEX_HOME/junk-drawer" set handoff_threshold 300 >/dev/null
 
 id=$(printf '# Restore this task\n' | "$ctl" save)
 if "$load" "$id" > /dev/null 2>&1; then exit 1; fi

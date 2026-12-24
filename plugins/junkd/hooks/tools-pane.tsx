@@ -15,6 +15,7 @@ import { toolsView, type Els } from './tools-views'
 import { configKey, configKeys, fieldOf, groupOptions, keyOf } from './settings'
 import { dashboardSessionEnd } from './dashboard.tsx'
 import { watchdogEnd } from './watchdog.tsx'
+import { ctxWindowEnd } from './ctx'
 
 export const TOOLS_PANE_ID = 'junkd-tools'
 export const OFF_TEXT = 'junkd: the tools pane is off: /junkd → tools → Tools pane: enabled'
@@ -287,6 +288,7 @@ export function registerTools(on: On, options: Record<string, unknown>): void {
   // and the agents seen start over. The folds and the selection stay.
   on('session.end', async ($, end, next) => {
     await dashboardSessionEnd($, end.reason) // /clear and /resume keep the orch dashboard alive; any other end stops its timer
+    await ctxWindowEnd($, end.sessionId) // the ended session's live-window file (ctx.ts)
     if (end.reason === 'resume' || end.reason === 'clear') {
       T.counters = emptyCounters()
       T.seen = Object.create(null)

@@ -7,7 +7,14 @@
 # (such as OpenCode), fail cleanly rather than falling back to a stale transcript from another host. Only when no
 # host signal is present (or --auto is given) try Claude Code, then Codex, then Kimi Code, then Antigravity CLI.
 # A file given without a host flag is read as its content says.
+# The window (for remaining / context_window): Codex from the transcript's model_context_window; Claude Code from
+# ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/junkd/ctx-window/<session id>, the live window the junkd hooks module writes
+# (no file: no window reported); Antigravity CLI from <junkd data>/ctx-window/<conversation id>, which its status line
+# (statusline.sh) records, the conversation being the transcript's brain/<id>/ folder; with no such file (no status
+# line, a headless worker) AGY_FALLBACK_WINDOW stands in, flagged "assumed" in the output.
 set -u
+
+AGY_FALLBACK_WINDOW=1000000
 
 runtime=auto
 explicit_auto=0
@@ -201,7 +208,7 @@ if [ "$runtime" = auto ]; then
     else runtime=claude; fi
 fi
 
-ctx= out=0 window=0
+ctx= out=0 window=0 window_source=transcript
 if [ "$runtime" = codex ]; then
     IFS=$'\t' read -r ctx out window < <(jq -rs '
         [ .[] | select(.type == "event_msg" and .payload.type == "token_count" and
@@ -227,22 +234,39 @@ elif [ "$runtime" = agy ]; then
     read -r ctx out window < <(grep 'PLANNER_RESPONSE' "$file" 2>/dev/null | jq -rs '
         [ .[] | select(.type == "PLANNER_RESPONSE" and (.input_tokens != null or .cache_read_tokens != null)) ][-1]
         | if . == null then empty
-          else "\((.input_tokens // 0) + (.cache_read_tokens // 0)) \(.output_tokens // 0) 1000000"
+          else "\((.input_tokens // 0) + (.cache_read_tokens // 0)) \(.output_tokens // 0) \($w)"
           end
-    ' 2>/dev/null)
+    ' --argjson w "$AGY_FALLBACK_WINDOW" 2>/dev/null)
+    window_source=assumed
+    case "$file" in
+        */brain/*/.system_generated/logs/transcript.jsonl)
+            cid=${file%/.system_generated/logs/transcript.jsonl}; cid=${cid##*/}
+            agy_data="${JD_DATA:-${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}/junk-drawer}"
+            live=""
+            if [[ "$cid" =~ ^[A-Za-z0-9_-]+$ ]] && [ ! -L "${agy_data%/}" ] && [ ! -L "${agy_data%/}/ctx-window" ]; then
+                live=$(cat "${agy_data%/}/ctx-window/$cid" 2>/dev/null)
+            fi
+            case "$live" in ''|*[!0-9]*) ;; *) [ "$live" -gt 0 ] && window=$live window_source=host ;; esac
+            ;;
+    esac
 else
     read -r ctx out < <(grep '"usage"' "$file" | tail -n1 | jq -r '
         (.message.usage // .usage) as $u
         | "\(($u.input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0)) \($u.output_tokens // 0)"
     ' 2>/dev/null)
+    # The transcript is <session id>.jsonl; its window is the hooks module's file of that session.
+    sid=${file##*/}; sid=${sid%.jsonl}
+    window=$(cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/junkd/ctx-window/$sid" 2>/dev/null)
+    case "$window" in ''|*[!0-9]*) window=0 ;; esac
+    window_source=host
 fi
 case "${ctx:-}" in ''|*[!0-9]*) echo "no supported usage record in transcript" >&2; exit 1 ;; esac
 
 if [ "$mode" = json ]; then
     if [ "${window:-0}" -gt 0 ]; then
         remaining=$((window - ctx)); [ "$remaining" -lt 0 ] && remaining=0
-        jq -cn --argjson ctx "$ctx" --argjson out "${out:-0}" --argjson window "$window" --argjson rem "$remaining" \
-            '{context_tokens: $ctx, input_tokens: $ctx, output_tokens: $out, context_window: $window, remaining_tokens: $rem}'
+        jq -cn --argjson ctx "$ctx" --argjson out "${out:-0}" --argjson window "$window" --argjson rem "$remaining" --arg src "$window_source" \
+            '{context_tokens: $ctx, input_tokens: $ctx, output_tokens: $out, context_window: $window, remaining_tokens: $rem, window_source: $src}'
     else
         jq -cn --argjson ctx "$ctx" --argjson out "${out:-0}" \
             '{context_tokens: $ctx, input_tokens: $ctx, output_tokens: $out}'
@@ -250,7 +274,8 @@ if [ "$mode" = json ]; then
 elif [ "$mode" = human ]; then
     if [ "${window:-0}" -gt 0 ]; then
         remaining=$((window - ctx)); [ "$remaining" -lt 0 ] && remaining=0
-        printf 'ctx %dk (%d) | remaining %dk (%d) | window %d | out %d\n' "$((ctx / 1000))" "$ctx" "$((remaining / 1000))" "$remaining" "$window" "${out:-0}"
+        note=""; [ "$window_source" = assumed ] && note=" (assumed)"
+        printf 'ctx %dk (%d) | remaining %dk (%d) | window %d%s | out %d\n' "$((ctx / 1000))" "$ctx" "$((remaining / 1000))" "$remaining" "$window" "$note" "${out:-0}"
     else
         printf 'ctx %dk (%d) | out %d\n' "$((ctx / 1000))" "$ctx" "${out:-0}"
     fi

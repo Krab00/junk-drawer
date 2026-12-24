@@ -245,7 +245,7 @@ def detect_plugin_version() -> str:
                     return obj["version"]
         except Exception:
             pass
-    return "0.18.0"
+    return "0.18.1"
 
 
 def is_ssh_or_headless(platform_override: Optional[str] = None) -> Tuple[bool, str]:
@@ -1093,6 +1093,9 @@ def read_statusline_state(app_dir: str, data_dir: str, repo_root: str) -> Dict[s
     env["JD_DATA"] = data_dir
     env.pop("CLAUDECODE", None)
     env.pop("CLAUDE_CONFIG_DIR", None)
+    # The preview renders a sample payload: with no conversation id it can never overwrite a live conversation's
+    # recorded window (statusline.sh's ctx-window/<id>).
+    env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
 
     status_line = "unknown"
     if setup_bin.exists():
@@ -1485,7 +1488,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
   <header>
     <div class="brand">
       <h1><span class="plus">✚</span> junkd</h1>
-      <span class="meta-pill" id="hdr-version">v0.18.0</span>
+      <span class="meta-pill" id="hdr-version">v0.18.1</span>
       <span class="meta-pill" id="hdr-repo">repo</span>
     </div>
     <div class="hdr-actions">
@@ -1865,10 +1868,11 @@ HTML_DOCUMENT = """<!DOCTYPE html>
     var interactiveStats = document.getElementById("interactive-handoff-stats");
     interactiveStats.innerHTML = "";
     var interactiveThr = APP.settings.handoff_threshold || 300;
-    var interactiveThrK = interactiveThr <= 100 ? interactiveThr * 10 : (interactiveThr > 10000 ? Math.floor(interactiveThr / 1000) : interactiveThr);
+    // 100 or less is a percent of the live window, which this page does not know: shown as the percent.
+    var interactiveThrText = interactiveThr <= 100 ? interactiveThr + "% of window" : (interactiveThr > 10000 ? Math.floor(interactiveThr / 1000) : interactiveThr) + "k";
     addStat(interactiveStats, "Master Enable", enabled ? "ON" : "OFF");
     addStat(interactiveStats, "Auto-Arm TUI", autoArm ? "ON" : "OFF");
-    addStat(interactiveStats, "Threshold", interactiveThrK + "k");
+    addStat(interactiveStats, "Threshold", interactiveThrText);
 
     var st = h.state;
     var badge = document.getElementById("factory-phase-badge");
@@ -2293,7 +2297,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
       APP.settings = st.settings || {};
       APP.orchModelPresets = st.orch_model_presets || [];
       renderModelPresets();
-      document.getElementById("hdr-version").textContent = "v" + (st.version || "0.18.0");
+      document.getElementById("hdr-version").textContent = "v" + (st.version || "0.18.1");
       document.getElementById("hdr-repo").textContent = st.repo_name || st.repo_root || "";
       document.getElementById("settings-path-label").textContent = "Settings file: " + (st.settings_path || "");
 
@@ -2869,7 +2873,7 @@ def render_terminal_summary(ctx: JunkdWebContext) -> str:
         f"  settings   : {st['settings_path']}",
         f"  core       : output_style={eff['core_output_style']} · cache_check_sessions={eff['core_cache_check_sessions']}",
         f"  tldr / ctx : tldr={eff['tldr_enabled']} (terse={eff['tldr_terse']}, N={eff['tldr_sentences']}) · ctx_limit={eff['ctx_enabled']} ({eff['ctx_threshold']} {eff['ctx_action']})",
-        f"  handoff    : enabled={eff['handoff_enabled']} · threshold={eff['handoff_threshold']}k · factory={fstate.get('phase', 'INACTIVE')} · saved={len(st['handoff'].get('handoffs') or [])}",
+        f"  handoff    : enabled={eff['handoff_enabled']} · threshold={eff['handoff_threshold']}{'% of window' if 0 < eff['handoff_threshold'] <= 100 else 'k'} · factory={fstate.get('phase', 'INACTIVE')} · saved={len(st['handoff'].get('handoffs') or [])}",
         f"  orch       : enabled={eff['orch_enabled']} · guard={eff['orch_guard']} · tasks={orch_s.get('total', 0)} (todo={orch_s.get('todo', 0)}, in_progress={orch_s.get('in_progress', 0)}, done={orch_s.get('done', 0)})",
         f"  statusline : {sl.get('setup_status', 'off')}",
         f"  egm        : enabled={eff['egm_enabled']} · models={eff['egm_models']} · entries={len(egm.get('list') or [])}",

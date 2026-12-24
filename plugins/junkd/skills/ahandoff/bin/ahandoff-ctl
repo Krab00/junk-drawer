@@ -387,6 +387,34 @@ def read_runner_pid(repo_root: str) -> int:
         return 0
 
 
+# A threshold of 100 or less is a percent of the context window. Antigravity CLI gives this script no window; its status
+# line does, and statusline.sh records it as <JD_DATA>/ctx-window/<conversation id> (live_window). An interactive
+# session's percent is of that window; a factory threshold (headless workers draw no status line), or a session with no
+# such file, is of this assumed window, and the output says so.
+AGY_FALLBACK_WINDOW = 1000000
+
+
+def live_window(jd_data: str, session_id: str) -> int:
+    """The window agy's status line last reported for this conversation (written by statusline.sh), or 0."""
+    if not SESSION_ID_RE.fullmatch(session_id or ""):
+        return 0
+    path = os.path.join(jd_data, "ctx-window", session_id)
+    if os.path.islink(jd_data) or os.path.islink(os.path.dirname(path)) or os.path.islink(path):
+        return 0
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read().strip()
+    except OSError:
+        return 0
+    return int(text) if text.isdigit() else 0
+
+
+def percent_tokens(pct: int) -> int:
+    sys.stderr.write(f"ahandoff-ctl: threshold {pct}% read against an assumed {AGY_FALLBACK_WINDOW}-token window "
+                     "(a factory worker draws no status line to report one)\n")
+    return pct * AGY_FALLBACK_WINDOW // 100
+
+
 def normalize_threshold_tokens(raw: str) -> int:
     s = raw.strip()
     m = TOKEN_SUFFIX_RE.match(s)
@@ -401,7 +429,7 @@ def normalize_threshold_tokens(raw: str) -> int:
     if suf == "m":
         return base * 1000000
     if base <= 100:
-        return base * 10000
+        return percent_tokens(base)
     if base <= 1000:
         return base * 1000
     return base
@@ -415,7 +443,7 @@ def read_regular_json(dir_fd: int, name: str) -> Any:
     return None
 
 
-def read_handoff_settings(jd_data: str) -> Dict[str, Any]:
+def read_handoff_settings(jd_data: str, session_id: str = "") -> Dict[str, Any]:
     cfg: Dict[str, Any] = {}
     try:
         fd = os.open(os.path.abspath(jd_data), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -443,8 +471,13 @@ def read_handoff_settings(jd_data: str) -> Dict[str, Any]:
     except (TypeError, ValueError, OverflowError):
         threshold = 300
     threshold = max(1, threshold)
+    cfg["handoff_threshold_note"] = ""
     if threshold <= 100:
-        threshold *= 10000
+        window = live_window(jd_data, session_id)
+        cfg["handoff_threshold_note"] = (
+            f" ({threshold}% of the {window // 1000}k window)" if window else
+            f" ({threshold}% of an assumed {AGY_FALLBACK_WINDOW // 1000}k window: no window recorded for this conversation)")
+        threshold = threshold * (window or AGY_FALLBACK_WINDOW) // 100
     elif threshold <= 10000:
         threshold *= 1000
     cfg["handoff_threshold"] = threshold
@@ -662,7 +695,7 @@ def cmd_set_armed(subcmd: str, argv: List[str]) -> int:
         p.error("provide a valid session ID via --session or ANTIGRAVITY_CONVERSATION_ID")
 
     jd_data = resolve_jd_data()
-    settings = read_handoff_settings(jd_data)
+    settings = read_handoff_settings(jd_data, session_id)
     armed = subcmd == "arm"
     if armed and not settings["handoff_enabled"]:
         die("auto handoff is disabled (handoff_enabled=false)")
@@ -689,7 +722,7 @@ def cmd_set_armed(subcmd: str, argv: List[str]) -> int:
         die(str(exc))
 
     if armed:
-        print(f"ahandoff: armed interactive session {session_id} (threshold {fmt_k(settings['handoff_threshold'])})")
+        print(f"ahandoff: armed interactive session {session_id} (threshold {fmt_k(settings['handoff_threshold'])}{settings['handoff_threshold_note']})")
     else:
         print(f"ahandoff: disarmed interactive session {session_id}")
     return 0
@@ -702,8 +735,8 @@ def cmd_status(repo_root: str, argv: List[str]) -> int:
     args = p.parse_args(argv)
 
     jd_data = resolve_jd_data()
-    settings = read_handoff_settings(jd_data)
     session_id = args.session if SESSION_ID_RE.fullmatch(args.session) else None
+    settings = read_handoff_settings(jd_data, session_id or "")
     session_armed = read_session_armed(jd_data, session_id) if session_id else None
     enabled = settings["handoff_enabled"]
     auto_on = settings["handoff_autoOn"]
@@ -711,7 +744,7 @@ def cmd_status(repo_root: str, argv: List[str]) -> int:
     threshold = settings["handoff_threshold"]
 
     factory_dir = check_factory_no_symlinks(repo_root)
-    base = default_state_snapshot(settings)
+    base = default_state_snapshot(read_handoff_settings(jd_data))  # the factory's, not this session's window
     stored = read_factory_json(repo_root, "state.json", {})
     if isinstance(stored, dict):
         base.update(stored)
@@ -766,7 +799,7 @@ def cmd_status(repo_root: str, argv: List[str]) -> int:
     lines.append(
         f"interactive: armed={'yes' if effective else 'no'} "
         f"(enabled={'on' if enabled else 'off'}, autoOn={'on' if auto_on else 'off'}, "
-        f"threshold={fmt_k(threshold)}, session={session_id or 'none'})"
+        f"threshold={fmt_k(threshold)}{settings['handoff_threshold_note']}, session={session_id or 'none'})"
     )
     sys.stdout.write("\n".join(lines) + "\n")
     return 0

@@ -372,6 +372,20 @@ tok "$tokens" -h "$tmp/claude.jsonl"
 [ "$out" = "ctx 150k ($CTX) | out 20" ] || fail "ctx-tokens -h claude: $out"
 tok "$tokens" --human "$tmp/claude.jsonl"
 [ "$out" = "ctx 150k ($CTX) | out 20" ] || fail "ctx-tokens --human claude: $out"
+# Claude Code: the window is the live one the hooks module wrote for the transcript's session (<cfg>/junkd/ctx-window/
+# <session id>), here a 400k window; none (above) or junk in the file reports no window rather than a guessed one.
+mkdir -p "$ccfg/junkd/ctx-window" "$tmp/cc"
+cp "$tmp/claude.jsonl" "$tmp/cc/sess-400.jsonl"
+printf '400000\n' > "$ccfg/junkd/ctx-window/sess-400"
+tok CLAUDE_CONFIG_DIR="$ccfg" "$tokens" --claude -h "$tmp/cc/sess-400.jsonl"
+[ "$out" = "ctx 150k ($CTX) | remaining 250k (250000) | window 400000 | out 20" ] || fail "ctx-tokens -h claude 400k window: $out"
+tok CLAUDE_CONFIG_DIR="$ccfg" "$tokens" --claude --json "$tmp/cc/sess-400.jsonl"
+jq -e --argjson c "$CTX" '.context_tokens == $c and .context_window == 400000 and .remaining_tokens == 250000 and .window_source == "host"' <<<"$out" >/dev/null ||
+    fail "ctx-tokens --json claude 400k window: $out"
+printf 'junk\n' > "$ccfg/junkd/ctx-window/sess-400"
+tok CLAUDE_CONFIG_DIR="$ccfg" "$tokens" --claude --json "$tmp/cc/sess-400.jsonl"
+jq -e 'has("context_window") or has("remaining_tokens") | not' <<<"$out" >/dev/null || fail "ctx-tokens claude junk window file: $out"
+rm -rf "$ccfg/junkd/ctx-window" "$tmp/cc"
 tok "$tokens" --codex "$tmp/codex.jsonl"
 [ "$out" = $CTX ] || fail "ctx-tokens --codex: $out"
 tok "$tokens" "$tmp/codex.jsonl"
@@ -685,11 +699,12 @@ tok "$tokens" --agy "$tmp/agy.jsonl"
 tok "$tokens" "$tmp/agy.jsonl"
 [ "$out" = $CTX ] || fail "ctx-tokens <agy file> auto-detect: $out $err"
 tok "$tokens" --agy -h "$tmp/agy.jsonl"
-[ "$out" = "ctx 150k ($CTX) | remaining 850k (850000) | window 1000000 | out 45" ] || fail "ctx-tokens --agy -h: $out"
+# Antigravity CLI reports no window: the 1M fallback is said to be assumed.
+[ "$out" = "ctx 150k ($CTX) | remaining 850k (850000) | window 1000000 (assumed) | out 45" ] || fail "ctx-tokens --agy -h: $out"
 tok "$tokens" --agy --raw "$tmp/agy.jsonl"
 [ "$out" = $CTX ] || fail "ctx-tokens --agy --raw: $out"
 tok "$tokens" --agy --json --transcript "$tmp/agy.jsonl"
-jq -e --argjson c "$CTX" '.context_tokens == $c and .input_tokens == $c and .output_tokens == 45 and .context_window == 1000000 and .remaining_tokens == 850000' <<<"$out" >/dev/null ||
+jq -e --argjson c "$CTX" '.context_tokens == $c and .input_tokens == $c and .output_tokens == 45 and .context_window == 1000000 and .remaining_tokens == 850000 and .window_source == "assumed"' <<<"$out" >/dev/null ||
     fail "ctx-tokens --agy --json: $out"
 tok "$tokens" "$tmp/agy-nousage.jsonl"
 [ "$rc" = 1 ] && rg -qF 'no supported usage record' <<<"$err" || fail "ctx-tokens agy no usage: rc $rc $err"
@@ -699,6 +714,15 @@ mkdir -p "$ahome/brain/$agy_cid/.system_generated/logs"
 cp "$tmp/agy.jsonl" "$ahome/brain/$agy_cid/.system_generated/logs/transcript.jsonl"
 tok "${on_agy[@]}" "$tokens"
 [ "$out" = $CTX ] || fail "ctx-tokens on agy via ANTIGRAVITY_CONVERSATION_ID: rc $rc $out $err"
+# The window agy's status line recorded for the conversation (<junkd data>/ctx-window/<id>): 400k, not the assumed 1M.
+mkdir -p "$ahome/junk-drawer/ctx-window"
+printf '400000\n' > "$ahome/junk-drawer/ctx-window/$agy_cid"
+tok "${on_agy[@]}" "$tokens" -h
+[ "$out" = "ctx 150k ($CTX) | remaining 250k (250000) | window 400000 | out 45" ] || fail "ctx-tokens -h on agy, recorded 400k window: $out $err"
+tok "${on_agy[@]}" "$tokens" --json
+jq -e '.context_window == 400000 and .remaining_tokens == 250000 and .window_source == "host"' <<<"$out" >/dev/null ||
+    fail "ctx-tokens --json on agy, recorded 400k window: $out"
+rm -rf "$ahome/junk-drawer/ctx-window"
 
 # --agy --cwd <dir> when ANTIGRAVITY_CONVERSATION_ID is unset (including spaces in workspace and app_data paths!)
 space_app="$tmp/agy app space"
