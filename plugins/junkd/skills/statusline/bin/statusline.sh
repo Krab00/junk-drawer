@@ -69,8 +69,14 @@ fi
 show_ctx=on show_branch=on show_worktree=on show_model=on show_effort=on show_limits=on
 if [ "$is_agy" -eq 1 ]; then
     handoff_enabled=on handoff_autoOn=off handoff_segment=on handoff_thr_k=300
+    # A threshold of 100 or less is a percent of the window this render reports (context_window.context_window_size);
+    # with none reported, of an assumed 1M window, and the segment draws it with a leading ~. The window is also
+    # recorded for the conversation (below), so the handoff gate (orch-agy-hook) fires where this segment says.
+    agy_win=$(printf '%s' "$input" | jq -r 'try (.context_window.context_window_size // 0 | if type == "number" and . > 0 then floor else 0 end) catch 0' 2>/dev/null) || agy_win=0
+    agy_mark=""
+    case "${agy_win:-0}" in ''|0|*[!0-9]*) agy_win=1000000 agy_mark="~" ;; esac
     thr_to_k='def thr_to_k($max_k):
-      if . <= 100 then . * 10 elif . <= $max_k then . else (. / 1000 | floor) end;'
+      if . <= 100 then "'"$agy_mark"'\(. * '"$agy_win"' / 100000 | floor)" elif . <= $max_k then . else (. / 1000 | floor) end;'
     agy_data_dir="${JD_DATA:-${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer}"
     agy_data_dir="${agy_data_dir%/}"
     [ -n "$agy_data_dir" ] || agy_data_dir="/"
@@ -190,6 +196,22 @@ workspace=$(printf '%s' "$input" | jq -r '
 cwd=${workspace%$'\037'*}
 conv_id=${workspace##*$'\037'}
 conv_id=${conv_id:-${ANTIGRAVITY_CONVERSATION_ID:-}}
+
+# Antigravity: the window this render reports, for what sees none (orch-agy-hook, ahandoff-ctl, ctx-tokens --agy):
+# <junkd data>/ctx-window/<conversation id>, the key the armed files use too; rewritten only when it changes, through
+# a temp file and mv. A render with no window removes the file, so the readers fall back to the assumed 1M as this
+# segment does (~). A preview on a sample payload must carry no conversation id (junkd-web and the Claude Code pane
+# blank ANTIGRAVITY_CONVERSATION_ID), so it never touches a real conversation's file.
+if [ "$is_agy" -eq 1 ] && [[ "$conv_id" =~ ^[A-Za-z0-9_-]+$ ]] &&
+    [ ! -L "$agy_data_dir" ] && [ ! -L "$agy_data_dir/ctx-window" ]; then
+    win_file="$agy_data_dir/ctx-window/$conv_id"
+    if [ -n "$agy_mark" ]; then
+        [ -L "$win_file" ] || rm -f "$win_file" 2>/dev/null
+    elif [ "$(cat "$win_file" 2>/dev/null)" != "$agy_win" ] && mkdir -p "$agy_data_dir/ctx-window" 2>/dev/null &&
+        win_tmp=$(mktemp "$win_file.XXXXXX" 2>/dev/null); then
+        { printf '%s\n' "$agy_win" > "$win_tmp" && mv -f "$win_tmp" "$win_file"; } 2>/dev/null || rm -f "$win_tmp"
+    fi
+fi
 
 repo_root=""
 git_segment=""

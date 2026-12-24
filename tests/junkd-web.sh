@@ -201,6 +201,10 @@ rg -qF '/junk-drawer:junk-drawer' <<<"$tools_txt" || fail "junkd-tools terminal 
 # ---------------------------------------------------------------- 3. Live junkd-web HTTP server & zero external URLs
 port_file="$tmp/web.port"
 token_file="$tmp/web.token"
+# The live conversation's recorded window (statusline.sh's ctx-window/<id>): the statusline preview behind /api/state
+# renders a sample 1M payload and must leave it as it is, though the server runs with ANTIGRAVITY_CONVERSATION_ID set.
+mkdir -p "$data_dir/ctx-window"
+printf '400000\n' > "$data_dir/ctx-window/$root_sid"
 "${noh[@]}" ANTIGRAVITY_CONVERSATION_ID="$root_sid" \
     "$web_bin" --web --no-open --port 0 --port-file "$port_file" --token-file "$token_file" --idle-timeout 60 --cwd "$repo" >"$tmp/web.out" 2>"$tmp/web.err" &
 srv_pid=$!
@@ -380,7 +384,7 @@ st, state_raw, _ = req("/api/state")
 assert st == 200, state_raw
 state = json.loads(state_raw)
 assert state["ok"] is True
-assert state["version"] == "0.18.0", f"expected version 0.18.0, got {state['version']}"
+assert state["version"] == "0.18.1", f"expected version 0.18.1, got {state['version']}"
 csrf = state["csrf_token"]
 assert len(csrf) == 32
 assert state["settings"]["core_output_style"] == "off"
@@ -762,6 +766,8 @@ st_sl_off, sl_off_raw, _ = req("/api/statusline", method="POST", body={"action":
 assert st_sl_off == 200, sl_off_raw
 assert json.loads(sl_off_raw)["statusline"]["wired"] is False
 PY
+[ "$(cat "$data_dir/ctx-window/$root_sid")" = 400000 ] ||
+    fail "the /api/state statusline preview overwrote the live conversation's recorded window: $(cat "$data_dir/ctx-window/$root_sid")"
 
 kill "$srv_pid" 2>/dev/null || true
 wait "$srv_pid" 2>/dev/null || true

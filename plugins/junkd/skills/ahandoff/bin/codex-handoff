@@ -13,6 +13,9 @@ import uuid
 skills = Path(__file__).resolve().parents[2]
 data = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "junk-drawer"
 store = data / "codex-handoff.sqlite3"
+# A handoff_threshold of 100 or less is a percent of the context window the transcript reports (model_context_window);
+# a transcript with none is read against this assumed window, and stderr says so.
+FALLBACK_WINDOW = 1000000
 
 
 def hook_request(event, project, thread):
@@ -27,12 +30,23 @@ def hook_request(event, project, thread):
         print(json.dumps({"systemMessage": message}))
         return
     threshold = settings["handoff_threshold"]
-    threshold *= 10000 if threshold <= 100 else 1000
     used = subprocess.run(
-        [skills / "ctx-tokens/bin/ctx-tokens", "--codex", "--raw"], cwd=project,
+        [skills / "ctx-tokens/bin/ctx-tokens", "--codex", "--json"], cwd=project,
         env={**os.environ, "CODEX_THREAD_ID": thread}, capture_output=True, text=True,
     )
-    if used.returncode == 0 and int(used.stdout) >= threshold:
+    if used.returncode != 0:
+        return
+    usage = json.loads(used.stdout)
+    if threshold <= 100:
+        window = usage.get("context_window") or 0
+        if not window:
+            window = FALLBACK_WINDOW
+            print(f"codex-handoff: threshold {threshold}% read against an assumed {window}-token window "
+                  "(the transcript reports none)", file=sys.stderr)
+        threshold = threshold * window // 100
+    else:
+        threshold *= 1000
+    if usage["context_tokens"] >= threshold:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": event, "additionalContext": message,
         }}))

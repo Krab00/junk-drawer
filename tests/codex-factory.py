@@ -465,3 +465,76 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5}}), flush=Tr
     env["CODEX_HOME"] = tmp + "/explicit-sibling"
     assert ctl("start", "--foreground", "--repo", str(sibling)).returncode == 0
     assert json.loads(ctl("status").stdout)["phase"] == "DRAINED"
+
+
+# A percent handoff_threshold is of the worker's real window: each sample reads model_context_window from the transcript
+# and recomputes the threshold (50% of 400k = 200k, threshold_window 400000; before the first sample it is of the
+# assumed 1M). A later absolute threshold drops the percent fields.
+with tempfile.TemporaryDirectory() as tmp:
+    project = Path(tmp).resolve()
+    checkout = project / ".worktrees/orch"
+    for root in (project, checkout):
+        tasks = root / ".orch/tasks"
+        tasks.mkdir(parents=True)
+        (root / ".orch/config.md").write_text("---\nbackend: adhoc\ntasks_dir: .orch/tasks\n---\n")
+        (tasks / "T1.md").write_text("---\nstatus: todo\n---\n")
+    fake = project / "codex"
+    fake.write_text("""#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+sys.stdin.read()
+if Path("run2").exists():
+    print(json.dumps({"type":"thread.started","thread_id":"NEW"}), flush=True)
+    Path(".worktrees/orch/.orch/tasks/T1.md").write_text("---\\nstatus: done\\n---\\n")
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"BACKLOG: DRAINED"}}), flush=True)
+    print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5}}), flush=True)
+    sys.exit(0)
+print(json.dumps({"type":"thread.started","thread_id":"OLD"}), flush=True)
+sessions = Path(os.environ["CODEX_HOME"]) / "sessions"
+sessions.mkdir(parents=True, exist_ok=True)
+with (sessions / "rollout-OLD.jsonl").open("w") as out:
+    print(json.dumps({"type":"session_meta","payload":{"id":"OLD","cwd":str(Path.cwd())}}), file=out)
+    print(json.dumps({"type":"event_msg","payload":{"type":"token_count","info":{
+        "last_token_usage":{"input_tokens":150000},"model_context_window":400000}}}), file=out)
+for _ in range(300):
+    if Path("go").exists():
+        break
+    time.sleep(.05)
+print(json.dumps({"type":"turn.failed","error":{"message":"connection failed"}}), flush=True)
+sys.exit(1)
+""".replace("OLD", old).replace("NEW", new))
+    fake.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k not in (
+        "JUNK_DRAWER_RUNTIME", "CLAUDECODE", "KIMI_PLUGIN_ROOT", "OPENCODE", "OPENCODE_PID",
+        "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_LS_ADDRESS",
+        "PLUGIN_DATA", "AHANDOFF_AGY_BIN", "PLUGIN_ROOT")}
+    env.update(PATH=tmp + os.pathsep + os.environ["PATH"], CODEX_HOME=tmp + "/home", HOME=tmp + "/shell-home",
+               JD_DATA=tmp + "/agy", CODEX_THREAD_ID=old)
+
+    def ctl(cmd, *extra, check=True):
+        return subprocess.run([bin_dir / "ahandoff-ctl", "codex", cmd, *extra], cwd=project, env=env,
+                              capture_output=True, text=True, timeout=15, check=check)
+
+    def state():
+        return json.loads(ctl("status").stdout)
+
+    settings(env, "set", "handoff_threshold", "50")
+    ctl("start")
+    for _ in range(100):
+        if state().get("used_tokens") == 150000:
+            break
+        time.sleep(.05)
+    live = state()
+    assert live["threshold"] == 200000 and live["threshold_window"] == 400000 and live["threshold_percent"] == 50, live
+    (project / "go").touch()
+    for _ in range(200):
+        if state()["phase"] != "RUNNING":
+            break
+        time.sleep(.05)
+    assert state()["phase"] == "FAILED", state()
+    settings(env, "set", "handoff_threshold", "300")
+    (project / "run2").touch()
+    assert ctl("resume", "--foreground").returncode == 0
+    final = state()
+    assert final["phase"] == "DRAINED" and final["threshold"] == 300000, final
+    assert "threshold_percent" not in final and "threshold_window" not in final, final

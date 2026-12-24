@@ -14,6 +14,7 @@ import { Footer, P, Rule, TABS, Tabs, fields, type Api, type Ctx, type Elements 
 import { VIEWS } from './handoff-views'
 import { toolsTurnEnd } from './tools-pane'
 import { dashboardTurnEnd } from './dashboard.tsx'
+import { ctxWindow } from './ctx'
 
 const PANE = 'ahandoff'
 const EDGE = 2 // empty columns at the pane's right edge (a docked pane's last column may not show)
@@ -933,6 +934,7 @@ export function registerHandoff(on: On, options: Record<string, unknown>): void 
       const was = S.window
       S.window = e.context.window ?? S.window
       if (S.armed && !S.fresh && S.window !== was) warnUnreachable($) // the window is known only now
+      await ctxWindow($, e.context.window) // for bin/ctx-tokens, which cannot ask the host
       const percent = e.context.percent ?? S.percent
       const used = e.context.tokens ?? S.tokens
       let note = e.context.percent === undefined ? 'no-percent' : ''

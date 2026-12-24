@@ -26,6 +26,11 @@ from typing import Any, Dict, List, Optional, Tuple
 PREFIX = "Orchestrator mode (orch):"
 
 PLAIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+# A handoff threshold of 100 or less is a percent of the context window. Antigravity CLI hands a hook no window (nor
+# does its transcript); its status line does, and statusline.sh records it as <JD_DATA>/ctx-window/<conversation id>
+# (live_window). With no such file (no status line, or a headless factory worker) a percent is read against this
+# assumed window, as the status line draws it then (with a ~), and the gate's message says so.
+AGY_FALLBACK_WINDOW = 1000000
 AGENT_HEX_ID_RE = re.compile(r"^a[0-9a-f]{15,}$")
 DOTDOT_RE = re.compile(r"(^|/)\.\.(/|$)")
 PLAIN_ASCII_RE = re.compile(r"^[\x20-\x7e]+$")
@@ -229,6 +234,21 @@ def resolve_jd_data() -> str:
         raw = os.path.join(resolve_app_dir(), "junk-drawer")
     stripped = raw.rstrip("/")
     return stripped if stripped else "/"
+
+
+def live_window(jd_data: str, conv_id: str) -> int:
+    """The window agy's status line last reported for this conversation (written by statusline.sh), or 0."""
+    if not PLAIN_ID_RE.fullmatch(conv_id or ""):
+        return 0
+    path = os.path.join(jd_data, "ctx-window", conv_id)
+    if has_symlink_under(jd_data, path):
+        return 0
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read().strip()
+    except OSError:
+        return 0
+    return int(text) if text.isdigit() else 0
 
 
 def has_symlink_under(root: str, target: str) -> bool:
@@ -1359,11 +1379,14 @@ def check_ahandoff_gate(
 
     # Resolve threshold in tokens
     thr_tokens: int
+    pct = 0
+    window = live_window(jd_data, conv_id)
     raw_state_thr = (fstate or {}).get("threshold") if is_factory else None
     if isinstance(raw_state_thr, (int, float)) and not isinstance(raw_state_thr, bool) and raw_state_thr > 0:
         st_n = int(raw_state_thr)
         if st_n <= 100:
-            thr_tokens = st_n * 10000
+            pct = st_n
+            thr_tokens = st_n * (window or AGY_FALLBACK_WINDOW) // 100
         elif st_n <= 1000:
             thr_tokens = st_n * 1000
         else:
@@ -1371,7 +1394,8 @@ def check_ahandoff_gate(
     else:
         cfg_thr = int(settings["handoff_threshold"])
         if cfg_thr <= 100:
-            thr_tokens = cfg_thr * 10000
+            pct = cfg_thr
+            thr_tokens = cfg_thr * (window or AGY_FALLBACK_WINDOW) // 100
         elif cfg_thr <= 10000:
             thr_tokens = cfg_thr * 1000
         else:
@@ -1402,7 +1426,10 @@ def check_ahandoff_gate(
 
     used_k = used_tokens // 1000
     thr_k = thr_tokens // 1000
-    limit = f"ahandoff: context limit reached ({used_k}k >= {thr_k}k tokens). "
+    assumed = ""
+    if pct and not window:
+        assumed = f", {pct}% of an assumed {AGY_FALLBACK_WINDOW // 1000}k window: no window recorded for this conversation"
+    limit = f"ahandoff: context limit reached ({used_k}k >= {thr_k}k tokens{assumed}). "
     if not is_factory:
         return False, (
             limit

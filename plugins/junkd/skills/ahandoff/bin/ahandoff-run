@@ -315,6 +315,26 @@ def pid_is_alive(pid: int) -> bool:
         return exc.errno == errno.EPERM
 
 
+# A threshold of 100 or less is a percent of the context window. Antigravity CLI reports the window only to its status
+# line (statusline.sh records it per conversation); a headless `agy -p` worker draws none, and the transcript's
+# PLANNER_RESPONSE, the stream-json usage and `agy models` carry none. So a percent is read against this assumed window,
+# and the factory log says so (assumed_window_note).
+AGY_FALLBACK_WINDOW = 1000000
+_percent_read = False
+
+
+def percent_tokens(pct: int) -> int:
+    global _percent_read
+    _percent_read = True
+    return pct * AGY_FALLBACK_WINDOW // 100
+
+
+def assumed_window_note() -> str:
+    if not _percent_read:
+        return ""
+    return f" (a percent threshold, read against an assumed {AGY_FALLBACK_WINDOW}-token window: a headless worker reports none)"
+
+
 def normalize_threshold_tokens(raw: Any, default_tokens: int = 300000) -> int:
     if raw is None or isinstance(raw, bool):
         return default_tokens
@@ -323,7 +343,7 @@ def normalize_threshold_tokens(raw: Any, default_tokens: int = 300000) -> int:
         if n <= 0:
             raise ValueError(f"threshold must be positive, got {raw!r}")
         if n <= 100:
-            return n * 10000
+            return percent_tokens(n)
         if n <= 1000:
             return n * 1000
         return n
@@ -341,7 +361,7 @@ def normalize_threshold_tokens(raw: Any, default_tokens: int = 300000) -> int:
         if suf == "m":
             return base * 1000000
         if base <= 100:
-            return base * 10000
+            return percent_tokens(base)
         if base <= 1000:
             return base * 1000
         return base
@@ -389,7 +409,7 @@ def load_handoff_settings(jd_data: str) -> Dict[str, Any]:
                 raw = {}
 
     cfg_thr = _as_int(raw.get("handoff_threshold"), 300, 1, 10000)
-    thr_tokens = cfg_thr * 10000 if cfg_thr <= 100 else cfg_thr * 1000
+    thr_tokens = percent_tokens(cfg_thr) if cfg_thr <= 100 else cfg_thr * 1000
 
     return {
         "handoff_enabled": _as_bool(raw.get("handoff_enabled"), True),
@@ -729,12 +749,15 @@ class FactorySupervisor:
         if not isinstance(existing, dict):
             existing = {}
 
+        global _percent_read
+        cfg_percent, _percent_read = _percent_read, False  # the note follows the threshold in use, not the config's
         if args.threshold is not None:
             threshold = normalize_threshold_tokens(args.threshold, self.cfg["threshold_tokens"])
         elif isinstance(existing.get("threshold"), int) and existing["threshold"] > 0 and args.resume_worker:
             threshold = normalize_threshold_tokens(existing["threshold"], self.cfg["threshold_tokens"])
         else:
             threshold = int(self.cfg["threshold_tokens"])
+            _percent_read = cfg_percent
 
         prompt_arg = (args.prompt or "").strip()
         if prompt_arg:
@@ -818,11 +841,13 @@ class FactorySupervisor:
         if cmd == "off":
             cmd = "stop"
         if cmd == "set_threshold":
+            global _percent_read
             try:
+                _percent_read = False
                 new_thr = normalize_threshold_tokens(item.get("value"), self.state["threshold"])
                 self.state["threshold"] = new_thr
                 self.save_state(message=f"Threshold updated to {new_thr} tokens")
-                self.log(f"Updated threshold to {new_thr} tokens")
+                self.log(f"Updated threshold to {new_thr} tokens{assumed_window_note()}")
             except ValueError as exc:
                 self.log(f"Ignored invalid set_threshold value {item.get('value')!r}: {exc}")
             return None
@@ -1251,7 +1276,7 @@ class FactorySupervisor:
             next_prompt = f"Continue working on the current task: {self.state['prompt']}"
 
         self.save_state(phase="RUNNING", message=f"Starting factory worker ({self.state['prompt']})")
-        self.log(f"Supervisor started (pid={os.getpid()}, threshold={self.state['threshold']})")
+        self.log(f"Supervisor started (pid={os.getpid()}, threshold={self.state['threshold']}){assumed_window_note()}")
 
         try:
             while not self.stop_signal_received:

@@ -114,7 +114,7 @@ The plugin hook file declares `UserPromptSubmit`, `PreCompact` and `PreToolUse` 
 
 Shared orch task files, worktrees, role prompts and helpers work across hosts. Codex-specific settings use `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json` via `junkd-cfg --codex`; terse and context-limit flags retain their separate helper files, and the native footer uses `CODEX_HOME/config.toml`. The other hosts' settings stores do not control Codex; UI-only schema options have no corresponding Codex pane. `$junkd:junkd set egm_enabled=true` enables automatic EGM drafting before criteria freeze (default false). Explicit `$junkd:task-draft <id>` works in either state. Codex requires `EGM_ROOT` pointing to the folder containing `skills/egm-draft/SKILL.md`; it does not discover EGM through the Claude plugin inventory. Its model ladder lives at `CODEX_HOME/junk-drawer/egm/models.json`, with `JUNKD_EGM_MODELS=1` and `JUNKD_EGM_ANSWERS=auto` environment overrides.
 
-With `handoff_enabled=true` (the default), for interactive checkpoint requests use `$junkd:ahandoff arm`, `disarm` or `interactive status` in the project. Save a requested checkpoint with `$junkd:handoff checkpoint` and use its `ah-` id with `$junkd:handon <id>` once in a fresh thread in that project. Continue a selected task with `$junkd:orch <id>`. The default checkpoint threshold is 300k tokens, designed for a 1M context window. It remains the configured token count on smaller windows, without automatic clamping; normal Codex compaction can occur earlier and trigger the checkpoint reminder. Start the backlog factory explicitly with `$junkd:ahandoff start [--base <branch>]` or the installed ahandoff helper `bin/ahandoff-ctl --repo <project> start [--base <branch>]` in Codex. Bare `$junkd:ahandoff` or the helper without arguments shows status. Use `status`, `pause`, `resume`, or `answer "<text>"` after a completed worker reports BACKLOG: WAITING. The explicit `codex <action>` helper prefix is available from external shells. The factory runs `$junkd:orch all` with `gpt-6.3-astra` by default and rotates automatically at the configured threshold after preserving a durable checkpoint. Set `$junkd:junkd set factory_model=<model-id>` to select the model for backlog workers and checkpoint summaries on the next start or resume. DRAINED requires a successful worker report and verified canonical task state. To operate on one explicit task append `--task <id>`; a fresh replacement uses `resume --task <id> --fresh <checkpoint-id>`. Approval failures require interactive handling before retry; the adapter honors Codex approval and sandbox configuration. No automatic quota sleep or reset is implemented for Codex.
+With `handoff_enabled=true` (the default), for interactive checkpoint requests use `$junkd:ahandoff arm`, `disarm` or `interactive status` in the project. Save a requested checkpoint with `$junkd:handoff checkpoint` and use its `ah-` id with `$junkd:handon <id>` once in a fresh thread in that project. Continue a selected task with `$junkd:orch <id>`. The default checkpoint threshold is 300k tokens, whatever the model's context window. It remains the configured token count on smaller windows, without automatic clamping; normal Codex compaction can occur earlier and trigger the checkpoint reminder. Start the backlog factory explicitly with `$junkd:ahandoff start [--base <branch>]` or the installed ahandoff helper `bin/ahandoff-ctl --repo <project> start [--base <branch>]` in Codex. Bare `$junkd:ahandoff` or the helper without arguments shows status. Use `status`, `pause`, `resume`, or `answer "<text>"` after a completed worker reports BACKLOG: WAITING. The explicit `codex <action>` helper prefix is available from external shells. The factory runs `$junkd:orch all` with `gpt-6.3-astra` by default and rotates automatically at the configured threshold after preserving a durable checkpoint. Set `$junkd:junkd set factory_model=<model-id>` to select the model for backlog workers and checkpoint summaries on the next start or resume. DRAINED requires a successful worker report and verified canonical task state. To operate on one explicit task append `--task <id>`; a fresh replacement uses `resume --task <id> --fresh <checkpoint-id>`. Approval failures require interactive handling before retry; the adapter honors Codex approval and sandbox configuration. No automatic quota sleep or reset is implemented for Codex.
 
 After installing or updating, review and trust the `PreToolUse` hook in an interactive Codex session.
 It checks each tool event using the active model and agent identity. The default `orch_guard=fable` setting
@@ -490,6 +490,11 @@ still read as a percent: `85` is 85% of the window the host reported (`context.w
 `note=legacy-percent` while it is. Before the first measurement of a session the window is not known and `/junkd:ahandoff
 status` shows the limit as `?`. A token count of 100k or less cannot be set meanwhile (`100` is 100%, `101` is 101k); set
 `300` or any number above 100 to leave the legacy rule. A value of 0 or less is refused.
+On Codex a legacy percent is now a percent of the real window the transcript reports (`model_context_window`), not of a
+fixed 1M: an existing percent config hands off earlier on a smaller window (30 on a 272k window is about 82k, not 300k).
+On Antigravity CLI an interactive session's legacy percent is now a percent of the window its status line recorded
+(`<junkd data>/ctx-window/<conversation id>`), not a fixed 1M; with none recorded (no junkd status line, a render with no
+window, or a headless factory worker) it stays of an assumed 1M, marked `~` in the 🪃 segment.
 
 The limit is the threshold itself. Only a window the loop's own handoff started (system prompt and `/junkd:handon`
 already fill it) has a baseline: when the threshold sits at or under that fill, the limit is the threshold in tokens
@@ -523,9 +528,9 @@ firing is a turn end, a tool call's deny or the pane's `n`); after the
 third miss the loop disarms, logs `decision=give-up:3-tries` and toasts `ahandoff: handoff not written after 3 tries —
 disarmed`. A written handoff gives the next cycle its 3 tries again, and so does arming or disarming the loop.
 
-A threshold the window cannot hold (300 on a 200k window) never fires: arming the loop, or the first measurement of a
-window, says so in a toast (`ahandoff: threshold 300k is not below the 200k window — it will never fire, lower it`) and
-in the pane's footer.
+A threshold the live window cannot hold (for example 300 on a 200k window; the window is whatever the host reports for
+the running model) never fires: arming the loop, or the first measurement of a window, says so in a toast (`ahandoff:
+threshold 300k is not below the 200k window — it will never fire, lower it`) and in the pane's footer.
 
 A reload of the plugin (a change in the `/config` menu, `/reload-plugins`, a save in a watched `--plugin-dir`
 folder) starts the module over; the armed loop, its prompt and its baseline come back from `$.state` (a toast says
@@ -1189,7 +1194,14 @@ blocked like any prompt.
 `ctx-tokens` keeps its CLI: `ctx-tokens` prints the context tokens as a bare number, `-h` the human form,
 `<file.jsonl>` reads that transcript, `--codex`, `--kimi`, `--claude` pick the host, `--cwd <dir>` the project.
 Without a flag it finds the session of the host `host-lib` detects; the flags override that. "Context" is the last
-turn's input side (input + cache creation + cache read): what fills the window.
+turn's input side (input + cache creation + cache read): what fills the window. `-h` and `--json` add the window and
+what is left of it when the window is known: Codex from the transcript (`model_context_window`); Claude Code from
+`${CLAUDE_CONFIG_DIR:-$HOME/.claude}/junkd/ctx-window/<session id>`, the live window the junkd hooks module writes on
+each measurement (no file, no window shown); Antigravity CLI from `<junkd data>/ctx-window/<conversation id>`, the
+window its status line reports, which `statusline.sh` records on each render (the handoff gate, `ahandoff-ctl arm` and
+`status` read the same file, so they agree with the 🪃 segment). With no such file (no status line, or a headless
+factory worker) 1,000,000 is assumed and marked `(assumed)` in `-h`, `"window_source": "assumed"` in `--json` (`"host"`
+and `"transcript"` otherwise), and `~` in the 🪃 segment.
 
 ### Settings
 

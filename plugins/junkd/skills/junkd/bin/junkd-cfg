@@ -63,7 +63,7 @@ SCHEMA: List[Dict[str, Any]] = [
         "unit": "k_tokens",
         "main": True,
         "title": "Auto handoff: context threshold (thousand tokens)",
-        "description": "Context size in thousands of tokens (300 = 300k tokens for 1M window) that triggers automatic handoff; 100 or less is read as legacy window percent.",
+        "description": "Context size in thousands of tokens (300 = 300k tokens) that triggers automatic handoff; 100 or less is read as legacy window percent.",
     },
     {
         "key": "handoff_checkEvery",

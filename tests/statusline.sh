@@ -534,6 +534,18 @@ agy_input=$(jq -c --arg cwd "$tmp/wt-golden/subdir" '.cwd = $cwd | .workspace_pa
 expect_agy_handoff ""
 printf '{"handoff_autoOn":true}\n' > "$agy_jd/settings.json"
 expect_agy_handoff "🪃 300k"
+# A percent threshold (50) is of the window the render reports: 200k of a 400k window; with no window reported, of an
+# assumed 1M, drawn with a leading ~.
+agy_seg() { # <input json>: the last segment, plain
+    printf '%s' "$1" | "${base[@]}" ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" ANTIGRAVITY_CONVERSATION_ID=sess-env "$render" |
+        sed 's/\x1b\[[0-9;]*m//g; s/.* │ //'
+}
+printf '{"handoff_autoOn":true,"handoff_threshold":50}\n' > "$agy_jd/settings.json"
+seg=$(agy_seg "$(jq -c '.context_window.context_window_size = 400000' <<<"$agy_input")")
+[ "$seg" = "🪃 200k" ] || fail "agy percent threshold on a 400k window: got '$seg'"
+seg=$(agy_seg "$(jq -c 'del(.context_window)' <<<"$agy_input")")
+[ "$seg" = "🪃 ~500k" ] || fail "agy percent threshold with no window: got '$seg'"
+printf '{"handoff_autoOn":true}\n' > "$agy_jd/settings.json"
 printf '{"armed":false}\n' > "$arm_dir/sess-env.json"
 expect_agy_handoff ""
 agy_input=$(jq -c '.conversation_id = "sess-payload"' <<<"$agy_input")

@@ -456,7 +456,8 @@ test('/junkd:statusline toggles the pane: title, the enabled switch and six segm
     context_window: { context_window_size: 200000, total_input_tokens: 61000, total_output_tokens: 0, used_percentage: 30.5 },
     rate_limits: { five_hour: { used_percentage: 12 }, seven_day: { used_percentage: 33 } },
   })
-  expect(previews(rec)[0]!.env).toEqual({ CLAUDE_CONFIG_DIR: CFG })
+  // ANTIGRAVITY_CONVERSATION_ID blank: a sample render never writes a live agy conversation's ctx-window file.
+  expect(previews(rec)[0]!.env).toEqual({ CLAUDE_CONFIG_DIR: CFG, ANTIGRAVITY_CONVERSATION_ID: '' })
   // a flip: the row through the group's set, the note, the preview run again
   await pane.press({ key: 'set:model' })
   expect(rec.config).toEqual([{ key: 'junkd.statusline_model', value: false }])

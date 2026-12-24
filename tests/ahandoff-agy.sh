@@ -621,6 +621,25 @@ rg -qF 'conv-daemon-8888' <<<"$status_txt" || fail "text status missing worker_c
 "${dirty_env[@]}" "$root_ctl" --repo "$repo5" threshold 250k >/dev/null
 jq -e '.threshold == 250000' "$repo5/.orch/factory/state.json" >/dev/null ||
     fail "live threshold 250k did not update state.json"
+# A percent (50) for the factory: a headless worker reports no window, so it is of the assumed 1M window, and the
+# controller says so on stderr (it enqueues tokens, so the supervisor logs only the token count).
+"${dirty_env[@]}" "$root_ctl" --repo "$repo5" threshold 50 >/dev/null 2>"$tmp/pct-err"
+rg -qF 'threshold 50% read against an assumed 1000000-token window' "$tmp/pct-err" ||
+    fail "ahandoff-ctl threshold 50 did not say the window is assumed: $(cat "$tmp/pct-err")"
+jq -e '.threshold == 500000' "$repo5/.orch/factory/state.json" >/dev/null ||
+    fail "live threshold 50 is not 50% of the assumed 1M window: $(cat "$repo5/.orch/factory/state.json")"
+# The supervisor's own reading of a percent (--threshold or handoff_threshold) carries the same note into its log.
+PYTHONDONTWRITEBYTECODE=1 python3 - "$run_bin" <<'PYPCT' || fail "ahandoff-run percent threshold is not of the assumed window, or carries no note"
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("ahandoff_run", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ahandoff_run", loader))
+loader.exec_module(mod)
+assert mod.assumed_window_note() == ""
+assert mod.normalize_threshold_tokens("300k") == 300000 and mod.assumed_window_note() == ""
+assert mod.normalize_threshold_tokens(50) == 500000
+assert "assumed 1000000-token window" in mod.assumed_window_note()
+PYPCT
+"${dirty_env[@]}" "$root_ctl" --repo "$repo5" threshold 250k >/dev/null
 
 # Pause -> PAUSED -> Resume -> RUNNING
 "${dirty_env[@]}" "$root_ctl" --repo "$repo5" pause >/dev/null
@@ -945,6 +964,18 @@ PY_CHECK_MODES
         fail "interactive status --json incorrect: $status_json"
     "$root_ctl" status | rg -qxF 'interactive: armed=yes (enabled=on, autoOn=off, threshold=300k, session=sess-1)' ||
         fail "interactive text status missing"
+    # A percent (75) is of the window the status line recorded for the session (400k: 300k), else of the assumed 1M,
+    # said in the output; status no longer prints a stderr note.
+    printf '{"handoff_threshold":75}\n' > "$JD_DATA/settings.json"
+    "$root_ctl" arm 2>"$tmp/arm-err" | rg -qxF 'ahandoff: armed interactive session sess-1 (threshold 750k (75% of an assumed 1000k window: no window recorded for this conversation))' ||
+        fail "interactive arm with a percent and no recorded window"
+    mkdir -p "$JD_DATA/ctx-window" && printf '400000\n' > "$JD_DATA/ctx-window/sess-1"
+    "$root_ctl" arm | rg -qxF 'ahandoff: armed interactive session sess-1 (threshold 300k (75% of the 400k window))' ||
+        fail "interactive arm with a percent of the recorded 400k window"
+    "$root_ctl" status 2>"$tmp/status-err" | rg -qF 'threshold=300k (75% of the 400k window), session=sess-1' ||
+        fail "interactive status with a percent of the recorded 400k window"
+    [ ! -s "$tmp/arm-err" ] && [ ! -s "$tmp/status-err" ] || fail "interactive arm/status wrote a stderr note"
+    rm -rf "$JD_DATA/ctx-window" "$JD_DATA/settings.json"
 
     printf '{"handoff_autoOn":true,"handoff_staleDays":1,"handoff_threshold":250000}
 ' > "$JD_DATA/settings.json"
