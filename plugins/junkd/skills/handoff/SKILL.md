@@ -41,13 +41,13 @@ Report the returned id and `$junkd:handon <id>` for a fresh thread in the same p
 2. Treat the output as working context.
 3. Confirm what was picked up in one sentence. Continue immediately only if the user asked to continue; otherwise wait.
 
-Handoffs live under the host's data root, one folder per host (nothing is shared or leaks across hosts):
+Handoffs live under the host's data root, one folder per host (nothing is shared or leaks across hosts). Setting `JD_DATA` in the environment overrides the default data directory for Codex, Kimi Code, OpenCode, and Antigravity CLI:
 
 - Claude Code: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/handoffs/`
-- Codex: `${CODEX_HOME:-$HOME/.codex}/junk-drawer/handoffs/`
-- Kimi Code: `${KIMI_CODE_HOME:-$HOME/.kimi-code}/junk-drawer/handoffs/`
-- OpenCode: `${XDG_DATA_HOME:-$HOME/.local/share}/opencode/junk-drawer/handoffs/`
-- Antigravity CLI: `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/handoffs/` (short id derived from the first 8 hex characters of `ANTIGRAVITY_CONVERSATION_ID`)
+- Codex: `${JD_DATA:-${CODEX_HOME:-$HOME/.codex}/junk-drawer}/handoffs/`
+- Kimi Code: `${JD_DATA:-${KIMI_CODE_HOME:-$HOME/.kimi-code}/junk-drawer}/handoffs/`
+- OpenCode: `${JD_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode/junk-drawer}/handoffs/`
+- Antigravity CLI: `${JD_DATA:-${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer}/handoffs/` (short id derived from the first 8 hex characters of `ANTIGRAVITY_CONVERSATION_ID`)
 
 ## panel, auto, off
 

@@ -677,4 +677,10 @@ catalog=$("${noh[@]}" JUNK_DRAWER_RUNTIME=codex "$root/plugins/junk-drawer/bin/j
 rg -qF 'Save and resume durable context with $junkd:handoff and $junkd:handon' <<<"$catalog" || fail "Codex catalog manual handover missing"
 rg -qF 'Claude Code panes and automatic quota recovery are unavailable here; Desktop parity is unverified.' <<<"$catalog" || fail "Codex catalog limits missing"
 
+# JD_DATA environment variable override tests for codex, kimi, opencode, agy
+probe "JD_DATA override codex" "$tmp/jd_custom/handoffs" "$tmp/jd_custom" "$repo" JUNK_DRAWER_RUNTIME=codex JD_DATA="$tmp/jd_custom"
+probe "JD_DATA override kimi" "$tmp/jd_custom/handoffs" "$tmp/jd_custom" "$repo" JUNK_DRAWER_RUNTIME=kimi JD_DATA="$tmp/jd_custom"
+probe "JD_DATA override opencode" "$tmp/jd_custom/handoffs" "$tmp/jd_custom" "$repo" JUNK_DRAWER_RUNTIME=opencode JD_DATA="$tmp/jd_custom"
+probe "JD_DATA override agy" "$tmp/jd_custom/handoffs" "$tmp/jd_custom" "$repo" JUNK_DRAWER_RUNTIME=agy JD_DATA="$tmp/jd_custom"
+
 echo "hosts tests passed"
