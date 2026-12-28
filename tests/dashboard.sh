@@ -551,4 +551,114 @@ if (failed) { console.log(`${failed} relay rendering check(s) failed`); process.
 console.log('page: relay workers rendering checks passed')
 JS
 
+
+# ADHOC-6: a done task with no phases draws no forecast bar and no ETA, counts as finished at NOW for its dependents,
+# and an empty events list says why it is empty. Tasks with phases and non-done tasks render as before.
+node - "$dash/scale.js" "$dash/orch-dashboard.html" <<'JS'
+const fs = require('fs')
+const vm = require('vm')
+const S = require(process.argv[2])
+const page = fs.readFileSync(process.argv[3], 'utf8')
+let failed = 0
+const ok = (cond, what) => { if (!cond) { failed++; console.log('FAIL', what) } }
+
+const scriptMatch = /<script src="scale\.js"><\/script>\s*<script>([\s\S]*?)<\/script>/.exec(page)
+ok(scriptMatch, 'inline dashboard script extracted')
+if (scriptMatch) {
+  function makeNode(tag, id) {
+    const listeners = {}, classes = new Set(), attrs = {}
+    return {
+      tagName: tag.toUpperCase(), id: id || '', children: [], dataset: {},
+      style: { setProperty(k, v) { this[k] = v } }, hidden: false, tabIndex: -1, title: '',
+      clientWidth: 1000, scrollLeft: 0, scrollTop: 0, offsetTop: 0,
+      classList: {
+        add(c) { String(c).split(/\s+/).filter(Boolean).forEach(x => classes.add(x)) },
+        remove(c) { String(c).split(/\s+/).filter(Boolean).forEach(x => classes.delete(x)) },
+        toggle(c, f) { if (f) classes.add(c); else classes.delete(c) },
+        contains(c) { return classes.has(c) },
+      },
+      get className() { return [...classes].join(' ') },
+      set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach(x => classes.add(x)) },
+      _text: '',
+      get textContent() { return this.children.length === 0 ? this._text : this.children.map(c => c.textContent).join('') },
+      set textContent(v) { this.children = []; this._text = v == null ? '' : String(v) },
+      appendChild(ch) { this.children.push(ch); return ch },
+      setAttribute(k, v) { attrs[k] = String(v); if (k === 'data-ak') this.dataset.ak = String(v) },
+      getAttribute(k) { if (k === 'data-ak' && this.dataset.ak != null) return this.dataset.ak; return attrs[k] ?? null },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn) },
+      click() { (listeners.click || []).forEach(fn => fn({ preventDefault() {} })) },
+      focus() {}, remove() {}, getBoundingClientRect() { return { left: 0, top: 0, width: 600, height: 56 } },
+      querySelectorAll() { return [] },
+    }
+  }
+  const byId = {}
+  for (const id of ['hdr', 'wlbl', 'mm', 'ctl', 'bnow', 'gw', 'gantt', 'legend', 'btog', 'bcnt', 'board', 'events', 'ov', 'otitle', 'oclose', 'agents', 'dt', 'dbd', 'detail', 'dname', 'dtclose', 'dinfo', 'evn', 'evwrap', 'aev']) byId[id] = makeNode('div', id)
+  const NOW = 1_800_000_000_000
+  const orchData = {
+    mock: false, generatedAt: NOW, repo: 'junk-drawer', branch: 'main',
+    window: { start: NOW - 3 * 3600_000, end: NOW },
+    tasks: [
+      { id: 'T1', title: 'done no phases', column: 'done' },
+      { id: 'T2', title: 'done no phases dep', column: 'done', deps: ['T1'] },
+      { id: 'T3', title: 'todo dependent', column: 'todo', deps: ['T2'] },
+      { id: 'T4', title: 'done with phases', column: 'done', phases: [
+        { agent: 'a', model: 'm', kind: 'implement', start: NOW - 120_000, end: NOW - 60_000, ctx: '1k' },
+        { agent: 'b', model: 'm', kind: 'verify', start: NOW - 60_000, end: NOW - 30_000, ctx: '1k' } ] },
+      { id: 'T5', title: 'todo no phases', column: 'todo' },
+    ],
+    agents: [], events: [], usage: {}, watchdog: {},
+  }
+  const win = { ORCH: orchData, OrchScale: S, addEventListener() {} }
+  const doc = {
+    hidden: false, activeElement: null, body: makeNode('body'), head: makeNode('head'), documentElement: makeNode('html'),
+    getElementById(id) { return byId[id] || null }, createElement(tag) { return makeNode(tag) },
+    createTextNode(txt) { return { textContent: String(txt), children: [] } }, querySelectorAll() { return [] }, addEventListener() {},
+  }
+  const sandbox = {
+    window: win, document: doc, OrchScale: S, Date, Math, JSON, Object, Array, Number, String, isFinite, parseFloat,
+    getComputedStyle() { return { getPropertyValue() { return '220' } } },
+    localStorage: { getItem() { return null }, setItem() {} }, setInterval() { return 1 }, setTimeout() { return 1 }, clearTimeout() {},
+  }
+  vm.runInNewContext(scriptMatch[1], sandbox)
+
+  function walk(node, pred, out = []) {
+    if (!node) return out
+    if (pred(node)) out.push(node)
+    for (const ch of node.children || []) walk(ch, pred, out)
+    return out
+  }
+  const rows = walk(byId.gantt, n => n.classList && n.classList.contains('g-row') && n.dataset && n.dataset.id)
+  const row = id => rows.find(r => r.dataset.id === id)
+  const bars = r => walk(r, n => n.classList && n.classList.contains('bar'))
+  const planBars = r => bars(r).filter(b => b.classList.contains('plan'))
+  const eta = r => { const m = /ETA ~/.exec(r.textContent); return m ? m[0] : null }
+  const left = b => parseFloat(b.style.left)
+
+  // AC1: done with no phases draws no bar and no ETA
+  for (const id of ['T1', 'T2']) {
+    const r = row(id)
+    ok(r, `row ${id} rendered`)
+    ok(r && bars(r).length === 0, `${id}: done with no phases draws no bar (got ${r ? bars(r).length : 'no row'})`)
+    ok(r && planBars(r).length === 0, `${id}: done with no phases draws no forecast bar`)
+    ok(r && eta(r) === null, `${id}: done with no phases shows no ETA label`)
+  }
+  // AC2: a done task finishes at NOW, so its dependent is not pushed later
+  const t3 = row('T3'), t5 = row('T5')
+  ok(t3 && t5, 'dependent and plain todo rows rendered')
+  ok(t3 && t5 && planBars(t3).length === 2 && planBars(t5).length === 2, 'todo tasks keep their two forecast bars')
+  ok(t3 && t5 && Math.abs(left(planBars(t3)[0]) - left(planBars(t5)[0])) < 0.01,
+    `AC2: dependent of a done task starts at NOW like a plain todo (${t3 && left(planBars(t3)[0])} vs ${t5 && left(planBars(t5)[0])})`)
+  // AC4: a done task with phases keeps its phase bars and no ETA; non-done tasks keep forecast bars and ETA
+  const t4 = row('T4')
+  ok(t4 && bars(t4).length === 2 && planBars(t4).length === 0 && eta(t4) === null,
+    `AC4: done with phases keeps its two phase bars, no forecast bar, no ETA (${t4 && bars(t4).length} bars, ${t4 && eta(t4)})`)
+  ok(t5 && eta(t5) !== null, 'AC4: a todo task still shows an ETA label')
+  // AC3: no events shows an explicit empty state naming the hooks module
+  ok(byId.events.textContent === 'no events recorded: hooks module not loaded',
+    `AC3: empty events state names the hooks module (${byId.events.textContent})`)
+}
+if (failed) { console.log(`${failed} done-without-phases check(s) failed`); process.exit(1) }
+console.log('page: done-without-phases and empty-events checks passed')
+JS
+
 echo "dashboard tests passed"
