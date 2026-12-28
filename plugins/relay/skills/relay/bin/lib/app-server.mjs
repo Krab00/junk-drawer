@@ -1372,15 +1372,19 @@ export class RelayJobManager extends EventEmitter {
       job.workspace_context = context;
       await this._syncSharedSkills(context);
 
-      const mcpConnected = await this.mcpHub.connectContextServers(context.mcp_servers);
-      const mcpDynamic = buildMcpDynamicTools({
-        mcpServers: context.mcp_servers,
-        mcpTools: mcpConnected.tools,
-        wireMode: job.wire_mode,
-        model: job.model,
-        directLimit: job.mcp_direct_tool_limit,
-        deferLoading: job.mcp_defer_loading,
-      });
+      const isReadOnly = Boolean(job.read_only || job.sandbox === 'read-only');
+
+      const mcpConnected = isReadOnly ? { servers: [], tools: [], errors: [] } : await this.mcpHub.connectContextServers(context.mcp_servers);
+      const mcpDynamic = isReadOnly
+        ? { dynamicMap: new Map(), namespaceMap: new Map(), serverSpecs: new Map(), dynamicTools: [], progressiveOnly: false }
+        : buildMcpDynamicTools({
+            mcpServers: context.mcp_servers,
+            mcpTools: mcpConnected.tools,
+            wireMode: job.wire_mode,
+            model: job.model,
+            directLimit: job.mcp_direct_tool_limit,
+            deferLoading: job.mcp_defer_loading,
+          });
 
       job.mcp_servers_connected = mcpConnected.servers;
       job.mcp_tools = mcpConnected.tools;
@@ -1991,6 +1995,16 @@ export class RelayJobManager extends EventEmitter {
         });
         this._wakeWaiters(job);
         return;
+      }
+
+      if (job.read_only || job.sandbox === 'read-only') {
+        if (params.tool === 'mcp_list_tools' || params.tool === 'mcp_call_tool' || job.mcp_dynamic_map?.has(params.tool) || (params.namespace && job.mcp_namespace_map?.has(`${params.namespace}\0${params.tool}`))) {
+          this.codex.replyResult(id, {
+            contentItems: [{ type: 'inputText', text: 'MCP tools are disabled for read-only jobs' }],
+            success: false,
+          });
+          return;
+        }
       }
 
       if (params.tool === 'mcp_list_tools') {

@@ -1482,6 +1482,62 @@ describe('0.3.1 security hardening (config.mjs + app-server.mjs)', () => {
         model: 'local',
       });
       assert.equal(manager.status(okRo.job_id).sandbox, 'read-only');
+      const roJob = manager.jobs.get(okRo.job_id);
+      assert.deepEqual(roJob.mcp_servers_connected, []);
+      assert.deepEqual(roJob.mcp_tools, []);
+      assert.deepEqual(roJob.dynamic_tools, [{
+        type: 'function',
+        name: 'ask_boss',
+        description:
+          'Ask the orchestrator/boss a clarifying question and pause until the boss responds. Use when blocked on missing requirements, ambiguous scope, or an important decision.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            question: {
+              type: 'string',
+              description: 'Clear, concise question for the boss.',
+            },
+            context: {
+              type: 'string',
+              description: 'Optional brief context or candidate options.',
+            },
+          },
+          required: ['question'],
+          additionalProperties: false,
+        },
+      }]);
+      assert.equal(manager.status(okRo.job_id).mcp_servers.length, 0);
+
+      // Verify server request handler refuses MCP calls/lists for read-only jobs without touching hub
+      let rpcResult = null;
+      manager.codex.replyResult = (id, res) => { rpcResult = res; };
+      manager._handleServerRequest({
+        id: 999,
+        method: 'item/tool/call',
+        params: {
+          threadId: roJob.thread_id,
+          tool: 'mcp_list_tools',
+          arguments: {},
+        },
+      });
+      assert.deepEqual(rpcResult, {
+        contentItems: [{ type: 'inputText', text: 'MCP tools are disabled for read-only jobs' }],
+        success: false,
+      });
+
+      manager._handleServerRequest({
+        id: 1000,
+        method: 'item/tool/call',
+        params: {
+          threadId: roJob.thread_id,
+          tool: 'mcp_call_tool',
+          arguments: { server: 'okf', tool: 'knowledge_add' },
+        },
+      });
+      assert.deepEqual(rpcResult, {
+        contentItems: [{ type: 'inputText', text: 'MCP tools are disabled for read-only jobs' }],
+        success: false,
+      });
     } finally {
       await manager.shutdown();
     }
