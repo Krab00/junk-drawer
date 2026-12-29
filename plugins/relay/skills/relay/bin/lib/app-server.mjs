@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import {
+  LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR,
   MISSING_BASE_URL_ERROR,
   collectConfigSecrets,
   getUrlOrigin,
@@ -356,6 +357,12 @@ export function detectLinuxSandboxMode({
     useLegacyLandlock: false,
     reason: bwrapRes.error ? 'probe_error' : 'bwrap_probe_failed',
   };
+}
+
+export function assertSandboxCompatibleWithLinuxSandbox(sandbox, linuxSandbox) {
+  if (sandbox === 'workspace-write' && linuxSandbox?.useLegacyLandlock) {
+    throw new Error(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR);
+  }
 }
 
 export function buildCodexConfigToml(bridgeUrl, { useLegacyLandlock = false } = {}) {
@@ -1185,6 +1192,7 @@ export class RelayJobManager extends EventEmitter {
       throw new Error(`read_only cannot be combined with sandbox "${rawSandbox}"`);
     }
     const effectiveSandbox = rawSandbox || (readOnly ? 'read-only' : 'workspace-write');
+    assertSandboxCompatibleWithLinuxSandbox(effectiveSandbox, this.codex.linuxSandbox);
 
     if (params.max_concurrent !== undefined && params.max_concurrent !== null) {
       this.setMaxConcurrent(params.max_concurrent);
@@ -1367,6 +1375,7 @@ export class RelayJobManager extends EventEmitter {
   async _createThread(job) {
     try {
       await this.codex.ensureStarted();
+      assertSandboxCompatibleWithLinuxSandbox(job.sandbox, this.codex.linuxSandbox);
 
       const context = resolveWorkspaceContext(job.cwd, job.caller_host, { env: this.env });
       job.workspace_context = context;
@@ -1454,6 +1463,7 @@ export class RelayJobManager extends EventEmitter {
   async _ensureThreadForFollowup(job) {
     try {
       await this.codex.ensureStarted();
+      assertSandboxCompatibleWithLinuxSandbox(job.sandbox, this.codex.linuxSandbox);
       if (!job.thread_id) {
         await this._createThread(job);
         return;

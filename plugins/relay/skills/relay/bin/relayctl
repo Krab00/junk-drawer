@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_MAX_CONCURRENT,
   DEFAULT_WIRE_MODE,
+  LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR,
   MISSING_BASE_URL_ERROR,
   REDACTED_VALUE,
   SUPPORTED_CONFIG_KEYS,
@@ -1870,6 +1871,12 @@ async function main() {
     if (!baseUrlConfigured) {
       issues.push(MISSING_BASE_URL_ERROR);
     }
+    const warnings = Array.isArray(daemonInfo.warnings)
+      ? daemonInfo.warnings.filter((w) => typeof w === 'string' && w.trim())
+      : [];
+    if (daemonInfo.linux_sandbox?.use_legacy_landlock && !warnings.includes(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR)) {
+      warnings.push(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR);
+    }
 
     const report = {
       ok: Boolean(nodeInfo.ok && codexInfo.ok && daemonInfo.reachable && daemonInfo.ok !== false && baseUrlConfigured),
@@ -1879,6 +1886,7 @@ async function main() {
       config: redactConfig(cfg),
       base_url_configured: baseUrlConfigured,
       ...(issues.length > 0 ? { issues } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
 
     if (flags.probe) {
