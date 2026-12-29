@@ -48,6 +48,7 @@ export const SUPPORTED_MODEL_ENTRY_KEYS = Object.freeze([
   'api_key',
   'api_key_file',
   'wire_mode',
+  'max_concurrent',
 ]);
 const SUPPORTED_MODEL_ENTRY_KEY_SET = new Set(SUPPORTED_MODEL_ENTRY_KEYS);
 const RESERVED_MODEL_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
@@ -168,6 +169,15 @@ export function validateModelEntry(name, rawEntry) {
     entry.wire_mode = parseWireMode(rawEntry.wire_mode);
   }
 
+  if (rawEntry.max_concurrent !== undefined) {
+    entry.max_concurrent = parseStrictIntInRange(
+      rawEntry.max_concurrent,
+      MIN_MAX_CONCURRENT,
+      MAX_MAX_CONCURRENT,
+      `max_concurrent for model "${validName}"`,
+    );
+  }
+
   return entry;
 }
 
@@ -225,6 +235,7 @@ export function redactModelsCatalog(catalog, defaultModel = '') {
       is_default: Boolean(def) && entry.name === def,
       base_url: entry.base_url ? stripUrlCredentials(entry.base_url) : null,
       wire_mode: entry.wire_mode || null,
+      max_concurrent: entry.max_concurrent ?? null,
       api_key_configured: Boolean(entry.api_key || entry.api_key_file),
       api_key_file: entry.api_key_file || null,
     });
@@ -260,6 +271,7 @@ export function formatModelsCatalogForPrompt(catalog, defaultModel = '') {
     const hints = [];
     if (entry.wire_mode) hints.push(entry.wire_mode);
     if (entry.base_url) hints.push('custom endpoint');
+    if (entry.max_concurrent !== undefined) hints.push(`max ${entry.max_concurrent}`);
     if (hints.length > 0) {
       line += ` (${hints.join(', ')})`;
     }
@@ -619,6 +631,22 @@ export function parseMaxConcurrent(raw, fallback = DEFAULT_MAX_CONCURRENT) {
 }
 
 /**
+ * Format an actionable error when a per-call max_concurrent override exceeds config.json.
+ */
+export function formatMaxConcurrentCeilingError(requested, ceiling) {
+  return `max_concurrent (${requested}) exceeds configured ceiling (${ceiling}) in config.json. To raise it, run: relayctl config set max_concurrent ${requested}`;
+}
+
+/**
+ * Enforce an explicit config.json global max_concurrent ceiling if configured.
+ */
+export function assertMaxConcurrentWithinCeiling(requested, ceiling) {
+  if (ceiling !== null && ceiling !== undefined && requested > ceiling) {
+    throw new Error(formatMaxConcurrentCeilingError(requested, ceiling));
+  }
+}
+
+/**
  * Parse a bounded non-negative integer setting.
  */
 function parseBoundedInt(raw, fallback, min, max, name) {
@@ -952,6 +980,11 @@ export function resolveConfigWithDetails(
     sources.api_key = 'none';
   }
 
+  const max_concurrent_ceiling =
+    fileCfg.max_concurrent !== undefined && fileCfg.max_concurrent !== null
+      ? parseMaxConcurrent(fileCfg.max_concurrent)
+      : null;
+
   let rawMaxConcurrent;
   if (options.max_concurrent !== undefined && options.max_concurrent !== null) {
     rawMaxConcurrent = options.max_concurrent;
@@ -959,8 +992,8 @@ export function resolveConfigWithDetails(
   } else if (env.RELAY_MAX_CONCURRENT !== undefined && env.RELAY_MAX_CONCURRENT !== '') {
     rawMaxConcurrent = env.RELAY_MAX_CONCURRENT;
     sources.max_concurrent = 'env:RELAY_MAX_CONCURRENT';
-  } else if (fileCfg.max_concurrent !== undefined && fileCfg.max_concurrent !== null) {
-    rawMaxConcurrent = fileCfg.max_concurrent;
+  } else if (max_concurrent_ceiling !== null) {
+    rawMaxConcurrent = max_concurrent_ceiling;
     sources.max_concurrent = 'config_file';
   } else {
     rawMaxConcurrent = undefined;
@@ -1089,6 +1122,7 @@ export function resolveConfigWithDetails(
     fileCfg,
     modelsCatalog,
     matchedProfile,
+    max_concurrent_ceiling,
     sources,
     api_key_error,
   };

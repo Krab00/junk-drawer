@@ -1307,4 +1307,136 @@ describe('relay live integration with codex app-server & mock OpenAI-compatible 
     assert.equal(storedFileCfg.api_key, undefined);
     assert.equal(storedFileCfg.api_key_file, keyFilePath);
   });
+
+  it('RLY-09 E2E: enforces config.json ceiling, per-model caps without head-of-line blocking, live reload via relayctl, and follow-up queueing on real relayd', async () => {
+    const ctx = makeTempEnv('relay-int-rly09-');
+    const relayHome = path.join(ctx.dir, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true, mode: 0o700 });
+    const cfgFile = path.join(relayHome, 'config.json');
+    const gate = createDeferred();
+    registerCleanup(() => gate.resolve());
+
+    const mock = await createMockGatewayServer(async (req, res, body) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'raw-ds' }, { id: 'raw-mn' }] }));
+        return;
+      }
+      if (req.url !== '/v1/chat/completions') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const promptText = JSON.stringify(body.messages || []);
+      if (promptText.includes('HOLD_TURN')) {
+        await gate.promise;
+      }
+      writeChatSseChunks(res, { content: `OK:${body.model}` });
+    });
+
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        base_url: mock.baseUrl,
+        max_concurrent: 1,
+        models: {
+          'deepseek-41-flash': { model: 'raw-ds', description: 'DS', max_concurrent: 2 },
+          'mistral-nano': { model: 'raw-mn', description: 'MN', max_concurrent: 1 },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const daemon = await startRelayDaemon(
+      {
+        socket_path: ctx.sock,
+        state_dir: ctx.dir,
+        config_path: cfgFile,
+        quiet: true,
+      },
+      ctx.env,
+    );
+    registerCleanup(() => daemon.shutdown());
+
+    const envWithCfg = { ...ctx.env, RELAY_CONFIG: cfgFile, RELAY_SOCK: ctx.sock, RELAY_STATE_DIR: ctx.dir };
+    const pidBefore = (await rpcCall(ctx.sock, 'ping', {})).pid;
+
+    // 1. Direct start RPC override > ceiling is rejected.
+    await assert.rejects(
+      () => rpcCall(ctx.sock, 'start', { prompt: 'over', cwd: ctx.dir, read_only: true, max_concurrent: 4 }),
+      /relayctl config set max_concurrent 4/,
+    );
+
+    // 2. Start ds1 (running) and ds2 (queued at global cap 1).
+    const ds1 = await runRelayctlWithStdin(
+      ['start', '--cwd', ctx.dir, '--read-only', '--model', 'deepseek-41-flash', '--prompt', 'HOLD_TURN ds1'],
+      envWithCfg,
+    );
+    assert.equal(ds1.code, 0, ds1.stderr);
+    const ds1Json = JSON.parse(ds1.stdout);
+    assert.equal(ds1Json.status, 'running');
+
+    const ds2 = await runRelayctlWithStdin(
+      ['start', '--cwd', ctx.dir, '--read-only', '--model', 'deepseek-41-flash', '--prompt', 'HOLD_TURN ds2'],
+      envWithCfg,
+    );
+    assert.equal(ds2.code, 0, ds2.stderr);
+    const ds2Json = JSON.parse(ds2.stdout);
+    assert.equal(ds2Json.status, 'queued');
+
+    // 3. Live raise max_concurrent 1 -> 3 via relayctl without restarting relayd: ds2 promotes immediately!
+    const raiseRes = await runRelayctlWithStdin(['config', 'set', 'max_concurrent', '3', '--json'], envWithCfg);
+    assert.equal(raiseRes.code, 0, raiseRes.stderr);
+    assert.equal(JSON.parse(raiseRes.stdout).daemon_reloaded, true);
+    assert.equal((await rpcCall(ctx.sock, 'ping', {})).pid, pidBefore);
+    assert.equal((await rpcCall(ctx.sock, 'status', { job_id: ds2Json.job_id })).status, 'running');
+
+    // 4. Start ds3 (queued behind deepseek-41-flash cap 2); mistral-nano runs immediately without HOL blocking!
+    const ds3 = await runRelayctlWithStdin(
+      ['start', '--cwd', ctx.dir, '--read-only', '--model', 'deepseek-41-flash', '--prompt', 'HOLD_TURN ds3'],
+      envWithCfg,
+    );
+    assert.equal(ds3.code, 0, ds3.stderr);
+    const ds3Json = JSON.parse(ds3.stdout);
+    assert.equal(ds3Json.status, 'queued');
+
+    const mn1 = await runRelayctlWithStdin(
+      ['start', '--cwd', ctx.dir, '--read-only', '--model', 'mistral-nano', '--prompt', 'HOLD_TURN mn1'],
+      envWithCfg,
+    );
+    assert.equal(mn1.code, 0, mn1.stderr);
+    const mn1Json = JSON.parse(mn1.stdout);
+    assert.equal(mn1Json.status, 'running');
+
+    const stMid = await rpcCall(ctx.sock, 'status', {});
+    assert.equal(stMid.active_count, 3);
+    assert.equal(stMid.queued_count, 1);
+    assert.equal(stMid.model_concurrency['deepseek-41-flash'].active_count, 2);
+    assert.equal(stMid.model_concurrency['deepseek-41-flash'].queued_count, 1);
+    assert.equal(stMid.model_concurrency['mistral-nano'].active_count, 1);
+
+    // 5. Lower max_concurrent live 3 -> 1 while 3 active; cancel ds3 then follow-up send queues.
+    const lowerRes = await runRelayctlWithStdin(['config', 'set', 'max_concurrent', '1', '--json'], envWithCfg);
+    assert.equal(lowerRes.code, 0, lowerRes.stderr);
+    assert.equal(JSON.parse(lowerRes.stdout).daemon_reloaded, true);
+    assert.equal((await rpcCall(ctx.sock, 'cancel', { job_id: ds3Json.job_id })).status, 'cancelled');
+
+    const followRes = await rpcCall(ctx.sock, 'send', { job_id: ds3Json.job_id, message: 'followup while full' });
+    assert.equal(followRes.status, 'queued');
+    assert.equal(followRes.action, 'turn_followup_queued');
+
+    // 6. Unset max_concurrent live without restarting relayd.
+    const unsetRes = await runRelayctlWithStdin(['config', 'unset', 'max_concurrent', '--json'], envWithCfg);
+    assert.equal(unsetRes.code, 0, unsetRes.stderr);
+    assert.equal(JSON.parse(unsetRes.stdout).daemon_reloaded, true);
+    assert.equal((await rpcCall(ctx.sock, 'ping', {})).pid, pidBefore);
+    assert.equal((await rpcCall(ctx.sock, 'status', {})).max_concurrent_ceiling, null);
+
+    gate.resolve();
+    for (const id of [ds1Json.job_id, ds2Json.job_id, mn1Json.job_id, ds3Json.job_id]) {
+      const w = await rpcCall(ctx.sock, 'wait', { job_ids: [id], timeout_ms: 15_000 }, 20_000);
+      assert.equal(w.timed_out, false);
+      assert.equal(w.triggered.status, 'done');
+    }
+  });
 });

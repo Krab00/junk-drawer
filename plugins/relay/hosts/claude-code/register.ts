@@ -55,7 +55,7 @@ const WORKER_START_SCHEMA = {
     model: { type: 'string', description: 'Optional configured model alias from the relay models catalog or raw upstream model ID override.' },
     base_url: { type: 'string', description: 'Optional upstream API base URL override (http:// or https://).' },
     wire_mode: { type: 'string', enum: ['chat_bridge', 'responses'], description: 'Optional upstream wire protocol override.' },
-    max_concurrent: { type: 'integer', minimum: 1, maximum: 64, description: 'Optional relayd FIFO concurrency cap override (1..64).' },
+    max_concurrent: { type: 'integer', minimum: 1, maximum: 64, description: 'Optional relayd FIFO concurrency cap override (1..64; cannot exceed explicit config.json max_concurrent ceiling or any model\'s configured models.<name>.max_concurrent cap). Update limits live via `relayctl config set max_concurrent <N>` or `relayctl models add <name> --max-concurrent <N>`.' },
     instructions: { type: 'string', description: 'Optional developer instructions for the worker thread.' },
     sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'], description: 'Optional explicit sandbox override ("read-only" disables MCP hub tools).' },
   },

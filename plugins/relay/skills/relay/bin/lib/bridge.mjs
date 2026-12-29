@@ -2,7 +2,7 @@
 /**
  * Ephemeral loopback /v1/responses <-> /v1/chat/completions streaming SSE bridge.
  * Handles OpenAI Responses API <-> Chat Completions translation, reasoning/tool_calls
- * streaming, responses direct pass-through mode, and HTTP 429/529 Retry-After backoff.
+ * streaming, responses direct pass-through mode, and HTTP 429/503/529 Retry-After backoff.
  * Zero external dependencies — Node.js built-ins only.
  */
 
@@ -343,7 +343,9 @@ function convertUsage(usage) {
   const inputTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
   const outputTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0);
   const totalTokens = Number(usage.total_tokens ?? inputTokens + outputTokens);
-  const cachedTokens = Number(usage.prompt_tokens_details?.cached_tokens ?? 0);
+  const cachedTokens = Number(
+    usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens ?? 0,
+  );
   const reasoningTokens = Number(usage.completion_tokens_details?.reasoning_tokens ?? 0);
   return {
     input_tokens: inputTokens,
@@ -805,8 +807,21 @@ function createResponsesEmitter(writeEvent, model, { customToolNames = new Set()
   };
 }
 
+async function isNonTransient503(res) {
+  try {
+    const text = await res.clone().text();
+    if (!text) return false;
+    const parsed = JSON.parse(text);
+    const code = parsed?.error?.code ?? parsed?.code;
+    return code === 'model_not_loaded';
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Fetch upstream with bounded 429 / 529 Retry-After handling.
+ * Fetch upstream with bounded 429 / 503 / 529 Retry-After handling.
+ * Fails fast on non-transient 503 responses (e.g. error.code === "model_not_loaded").
  */
 async function fetchWithRetry(url, init, retryCfg, signal) {
   const maxAttempts = retryCfg.retry_max_attempts ?? 4;
@@ -815,7 +830,11 @@ async function fetchWithRetry(url, init, retryCfg, signal) {
 
   for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
     const res = await fetch(url, { ...init, signal });
-    if (res.status !== 429 && res.status !== 529) {
+    if (res.status !== 429 && res.status !== 503 && res.status !== 529) {
+      return res;
+    }
+
+    if (res.status === 503 && (await isNonTransient503(res))) {
       return res;
     }
 

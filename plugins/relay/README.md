@@ -83,7 +83,7 @@ Or use environment overrides per shell (`RELAY_BASE_URL`, `RELAY_API_KEY`, `RELA
    - `base_url`: `RELAY_BASE_URL` -> config file `base_url` -> `""` (unset; fails closed until configured)
    - `api_key`: `RELAY_API_KEY` -> config file `api_key` -> config file `api_key_file` -> `""` (optional for unauthenticated local gateways)
    - `model`: `RELAY_MODEL` -> config file `model` -> `""`
-   - `max_concurrent`: `RELAY_MAX_CONCURRENT` -> config file `max_concurrent` -> `8` (validated integer `1..64`)
+   - `max_concurrent`: `RELAY_MAX_CONCURRENT` -> config file `max_concurrent` -> `8` (validated integer `1..64`; when explicitly set in `config.json`, acts as a hard upper ceiling for per-call `--max-concurrent`, `RELAY_MAX_CONCURRENT`, `WorkerStart`, and daemon `start` RPC overrides)
    - `wire_mode`: `RELAY_WIRE_MODE` -> config file `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
 4. **Top-level config file & Claude Code `userConfig`**: `${RELAY_CONFIG:-<relay_home>/config.json}` where `<relay_home>` is `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` (Claude Code Mod options pass through when set).
 
@@ -137,11 +137,12 @@ Manage the catalog from the CLI:
 # List configured model aliases, descriptions, and default marker
 ./plugins/relay/skills/relay/bin/relayctl models list
 
-# Add or update a model profile (optional --base-url, --api-key-file/--api-key-stdin, --wire-mode, --default)
+# Add or update a model profile (optional --base-url, --api-key-file/--api-key-stdin, --wire-mode, --max-concurrent/--clear-max-concurrent, --default)
 ./plugins/relay/skills/relay/bin/relayctl models add fast \
   --model "coder-fast" \
   --description "Fast local model for read-only audits, search, and small edits" \
-  --base-url "http://127.0.0.1:8000/v1"
+  --base-url "http://127.0.0.1:8000/v1" \
+  --max-concurrent 2
 
 # Set the default alias or remove an entry
 ./plugins/relay/skills/relay/bin/relayctl models default deep
@@ -149,7 +150,8 @@ Manage the catalog from the CLI:
 ```
 
 - **Precedence**: explicit CLI/tool flag (`--base-url`, `--wire-mode`, `--api-key`) > matched `models.<name>` profile > environment variables (`RELAY_*`) > top-level `config.json` defaults. Raw model IDs not listed in `models` still pass through unchanged.
-- **Updating profiles**: `relayctl models add <existing>` updates the named profile while preserving omitted optional fields (`base_url`, `api_key` / `api_key_file`, `wire_mode`).
+- **Per-model concurrency & live updates**: optional `models.<name>.max_concurrent` (`1..64`) caps concurrent turns for that model independently (with non-head-of-line-blocking FIFO queueing so a saturated model never blocks another model with free slots). When global `max_concurrent` is not explicitly set in `config.json`, per-model limits combine naturally (e.g. `2 + 1 = 3`); when global `max_concurrent` IS set in `config.json`, it acts as an additional outer ceiling. Running `relayctl config set/unset max_concurrent` or `relayctl models add/rm` reloads a running `relayd` live without restarting or killing in-flight jobs (and never spawns `relayd` when stopped).
+- **Updating profiles**: `relayctl models add <existing>` updates the named profile while preserving omitted optional fields (`base_url`, `api_key` / `api_key_file`, `wire_mode`, `max_concurrent`).
 - **How each host surfaces model descriptions**:
   - **Claude Code**: dynamically embeds the configured model catalog and descriptions into the `mcp__relay__WorkerStart` tool description so the agent sees every alias and its purpose when launching workers.
   - **Antigravity CLI (`agy`)**: injects the configured model catalog at session startup via the packaged root `hooks.json` `SessionStart` hook (`./skills/relay:relay/bin/relayctl agy-hook SessionStart`), paired with `SKILL.md`.
@@ -163,12 +165,12 @@ Manage the catalog from the CLI:
    - Zero external npm dependencies (Node.js `>= 22.15` built-ins only).
    - Listens on a `0600` Unix domain socket (`${RELAY_SOCK:-${RELAY_STATE_DIR:-<relay_home>/state}/relayd.sock}` inside a `0700` state directory under `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}/state`), guarded by `relayd.lock` / `relayd.pid` and auto-spawned on demand by `relayctl`.
    - Runs **one** `codex app-server --listen stdio://` child process (`capabilities: { experimentalApi: true }`) with an isolated `CODEX_HOME="${RELAY_STATE_DIR:-<relay_home>/state}/codex-home"` so your personal `~/.codex` sessions are never mutated.
-   - Enforces a strict FIFO concurrency semaphore (`max_concurrent`, `1..64`, default `8`): excess jobs return `{ status: "queued" }` immediately and promote in FIFO order as slots free.
+   - Enforces a strict FIFO concurrency semaphore (`max_concurrent`, `1..64`, default `8`, plus optional per-model `models.<name>.max_concurrent` caps): excess jobs return `{ status: "queued" }` immediately and promote in non-head-of-line-blocking FIFO order as slots free. Explicit `config.json` `max_concurrent` acts as a hard ceiling for per-call overrides; `relayctl config set/unset max_concurrent` and `relayctl models add/rm` live-reload `relayd` without restarting or interrupting in-flight jobs.
 2. **Built-in `/v1/responses <-> /v1/chat/completions` streaming SSE bridge (`bridge.mjs`)**:
    - In `wire_mode = "chat_bridge"` (default), `relayd` starts an internal loopback HTTP server on `127.0.0.1:0` protected by a per-process 256-bit `RELAY_BRIDGE_TOKEN`.
    - Translates `codex app-server` `POST /v1/responses` requests (`instructions`, `input` messages, `function_call`, `function_call_output`, `tools`, `reasoning.effort`) into `POST <base_url>/chat/completions` with `stream: true` and `stream_options: { include_usage: true }` for any OpenAI-compatible backend.
    - Translates streaming Chat Completions chunks (`delta.content`, `delta.reasoning_content` / `delta.reasoning`, incremental `delta.tool_calls`, `usage`, `finish_reason`) back into Responses API SSE events (`response.created`, `response.in_progress`, `response.output_item.added`, `response.output_text.delta`, `response.reasoning_summary_text.delta`, `response.function_call_arguments.delta`, `response.output_item.done`, `response.completed`).
-   - Honors HTTP `429` and `529` `Retry-After` headers (integer seconds or HTTP-date) with bounded jittered backoff (`RELAY_RETRY_MAX_ATTEMPTS`, `RELAY_RETRY_MAX_WAIT_MS`).
+   - Honors HTTP `429`, `503` (except non-transient errors such as `error.code === "model_not_loaded"`), and `529` `Retry-After` headers (integer seconds or HTTP-date) with bounded jittered backoff (`RELAY_RETRY_MAX_ATTEMPTS`, `RELAY_RETRY_MAX_WAIT_MS`).
    - In `wire_mode = "responses"`, forwards `/v1/responses` directly to `<base_url>/responses`.
 3. **Job state machine & `ask_boss`**:
    - States: `queued` -> `running` <-> `waiting_for_boss` -> `done` | `failed` | `cancelled`.

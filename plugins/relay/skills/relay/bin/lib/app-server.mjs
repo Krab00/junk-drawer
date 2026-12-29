@@ -13,13 +13,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import {
+  DEFAULT_MAX_CONCURRENT,
   LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR,
   MISSING_BASE_URL_ERROR,
+  assertMaxConcurrentWithinCeiling,
   collectConfigSecrets,
   getUrlOrigin,
+  normalizeModelsCatalog,
   parseMaxConcurrent,
   readConfigFile,
+  readSafeRegularFile,
+  redactModelsCatalog,
   resolveConfigWithDetails,
+  resolveModelProfile,
   stripUrlCredentials,
 } from './config.mjs';
 import { resolveWorkspaceContext } from './discovery.mjs';
@@ -561,6 +567,141 @@ function sanitizeToolCalls(list, secrets, limit = 50) {
   }));
 }
 
+function isPathSameOrInside(targetPath, parentPath) {
+  const rel = path.relative(parentPath, targetPath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function looksLikeGitDir(dirPath) {
+  try {
+    const headStat = fs.statSync(path.join(dirPath, 'HEAD'));
+    if (headStat.isFile()) return true;
+  } catch {}
+  try {
+    const objStat = fs.statSync(path.join(dirPath, 'objects'));
+    if (objStat.isDirectory()) return true;
+  } catch {}
+  return false;
+}
+
+/**
+ * Detect whether `cwd` (or an ancestor containing `.git`) is a linked git worktree
+ * and return extra writable git roots verified via bidirectional ownership check.
+ * Returns null for regular repos, symlinks, invalid `.git` files, or unverified targets.
+ */
+export function resolveLinkedWorktreeWritableRoots(cwd) {
+  if (typeof cwd !== 'string' || !cwd.trim()) return null;
+  let cwdReal;
+  try {
+    cwdReal = fs.realpathSync(cwd);
+  } catch {
+    return null;
+  }
+
+  let dir = cwdReal;
+  let dotGitPath = null;
+  let dotGitStat = null;
+  while (true) {
+    const candidate = path.join(dir, '.git');
+    try {
+      const st = fs.lstatSync(candidate);
+      dotGitPath = candidate;
+      dotGitStat = st;
+      break;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return null;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  if (!dotGitPath || !dotGitStat) return null;
+  // Normal repo (.git dir) or symlinked .git: do not add external writable roots.
+  if (dotGitStat.isSymbolicLink() || !dotGitStat.isFile()) return null;
+
+  let dotGitContent;
+  try {
+    dotGitContent = readSafeRegularFile(dotGitPath, { maxBytes: 4096, label: '.git' });
+  } catch {
+    return null;
+  }
+  const firstLine = dotGitContent.split(/\r?\n/, 1)[0] || '';
+  const match = /^gitdir:\s*(.+?)\s*$/.exec(firstLine);
+  if (!match || !match[1] || /[\x00-\x1f\x7f]/.test(match[1])) {
+    return null;
+  }
+
+  const candidateGitDir = path.resolve(dir, match[1]);
+  let gitDirReal;
+  try {
+    const gitDirLstat = fs.lstatSync(candidateGitDir);
+    if (gitDirLstat.isSymbolicLink() || !gitDirLstat.isDirectory()) return null;
+    gitDirReal = fs.realpathSync(candidateGitDir);
+    if (!fs.statSync(gitDirReal).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+
+  // Bidirectional ownership check: <gitdir>/gitdir must be a regular file pointing back to <worktree>/.git.
+  let dotGitReal;
+  let backPtrReal;
+  try {
+    const backPtrContent = readSafeRegularFile(path.join(gitDirReal, 'gitdir'), {
+      maxBytes: 4096,
+      label: 'worktree gitdir',
+    }).trim();
+    if (!backPtrContent || /[\x00-\x1f\x7f]/.test(backPtrContent)) return null;
+    dotGitReal = fs.realpathSync(dotGitPath);
+    backPtrReal = fs.realpathSync(path.resolve(gitDirReal, backPtrContent));
+  } catch {
+    return null;
+  }
+  if (backPtrReal !== dotGitReal) return null;
+
+  const extraGitRoots = [];
+  const addRoot = (rootPath) => {
+    if (!rootPath) return;
+    if (isPathSameOrInside(rootPath, cwdReal)) return;
+    if (!extraGitRoots.includes(rootPath)) extraGitRoots.push(rootPath);
+  };
+  addRoot(gitDirReal);
+
+  // Resolve common git dir (<gitdir>/commondir if present, else <gitdir>/../..).
+  let commonCandidate = path.dirname(path.dirname(gitDirReal));
+  const commonDirFile = path.join(gitDirReal, 'commondir');
+  try {
+    const st = fs.lstatSync(commonDirFile);
+    if (!st.isSymbolicLink() && st.isFile()) {
+      const commonContent = readSafeRegularFile(commonDirFile, {
+        maxBytes: 4096,
+        label: 'worktree commondir',
+      }).trim();
+      if (commonContent && !/[\x00-\x1f\x7f]/.test(commonContent)) {
+        commonCandidate = path.resolve(gitDirReal, commonContent);
+      } else {
+        commonCandidate = null;
+      }
+    } else {
+      commonCandidate = null;
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') commonCandidate = null;
+  }
+
+  if (commonCandidate) {
+    try {
+      const commonReal = fs.realpathSync(commonCandidate);
+      if (fs.statSync(commonReal).isDirectory() && looksLikeGitDir(commonReal)) {
+        addRoot(commonReal);
+      }
+    } catch {}
+  }
+
+  if (extraGitRoots.length === 0) return null;
+  return [cwdReal, ...extraGitRoots];
+}
+
 function sanitizeJobSnapshot(job) {
   const secrets = job._knownSecrets || null;
   return {
@@ -572,6 +713,7 @@ function sanitizeJobSnapshot(job) {
     label: redactKnownSecrets(job.label || formatTaskLabel(job.prompt), secrets),
     cwd: job.cwd,
     model: job.model || null,
+    model_profile: job.model_profile || null,
     base_url: job.base_url ? stripUrlCredentials(job.base_url) : job.base_url,
     wire_mode: job.wire_mode,
     read_only: job.read_only,
@@ -865,6 +1007,7 @@ class CodexAppServerProcess extends EventEmitter {
 export class RelayJobManager extends EventEmitter {
   constructor({
     config,
+    configDetails = null,
     bridge,
     codexBin = process.env.RELAY_CODEX_BIN || 'codex',
     env = process.env,
@@ -880,9 +1023,16 @@ export class RelayJobManager extends EventEmitter {
     this.env = env || process.env;
     this.logger = logger;
 
+    this.maxConcurrentCeiling = null;
+    this._hasExplicitGlobalMax = false;
+    this._modelsCatalog = {};
+    this.modelLimits = new Map();
+    this.modelRawToProfiles = new Map();
+    this.modelActiveSlots = new Map();
     this.maxConcurrent = config.max_concurrent;
     this.activeSlots = 0;
     this.waitQueue = [];
+    this._initConcurrencyFromConfig(configDetails);
     // Serialize queued RPC kickstarts (thread/start -> turn/start) in strict FIFO dequeue order.
     this._launchChain = Promise.resolve();
     this._skillsSyncChain = Promise.resolve();
@@ -971,6 +1121,200 @@ export class RelayJobManager extends EventEmitter {
     return resolveWorkspaceContext(path.resolve(cwd || process.cwd()), callerHost, { env: this.env });
   }
 
+  _readLimitsSnapshot() {
+    const fileCfg = this.config.paths?.configFile ? readConfigFile(this.config.paths.configFile) : {};
+    const fileCeiling =
+      fileCfg.max_concurrent !== undefined && fileCfg.max_concurrent !== null
+        ? parseMaxConcurrent(fileCfg.max_concurrent)
+        : null;
+    const modelsCatalog = normalizeModelsCatalog(fileCfg.models);
+    const modelLimits = new Map();
+    const modelRawToProfiles = new Map();
+    let sumModelLimits = 0;
+    for (const entry of Object.values(modelsCatalog)) {
+      if (entry.max_concurrent !== undefined) {
+        modelLimits.set(entry.name, entry.max_concurrent);
+        sumModelLimits += entry.max_concurrent;
+      }
+      let profiles = modelRawToProfiles.get(entry.model);
+      if (!profiles) {
+        profiles = [];
+        modelRawToProfiles.set(entry.model, profiles);
+      }
+      profiles.push(entry.name);
+    }
+    return { fileCfg, fileCeiling, modelsCatalog, modelLimits, modelRawToProfiles, sumModelLimits };
+  }
+
+  _initConcurrencyFromConfig(configDetails) {
+    let snapshot;
+    try {
+      snapshot = this._readLimitsSnapshot();
+    } catch {
+      snapshot = {
+        fileCfg: {},
+        fileCeiling: null,
+        modelsCatalog: {},
+        modelLimits: new Map(),
+        modelRawToProfiles: new Map(),
+        sumModelLimits: 0,
+      };
+    }
+
+    this.maxConcurrentCeiling = snapshot.fileCeiling;
+    this._modelsCatalog = snapshot.modelsCatalog;
+    this.modelLimits = snapshot.modelLimits;
+    this.modelRawToProfiles = snapshot.modelRawToProfiles;
+
+    const initialSource = configDetails?.sources?.max_concurrent || null;
+    const configuredMax =
+      this.config.max_concurrent !== undefined && this.config.max_concurrent !== null
+        ? parseMaxConcurrent(this.config.max_concurrent, DEFAULT_MAX_CONCURRENT)
+        : DEFAULT_MAX_CONCURRENT;
+
+    if (snapshot.fileCeiling !== null) {
+      if (initialSource === 'flag' || initialSource === 'env:RELAY_MAX_CONCURRENT') {
+        this.maxConcurrent = Math.min(configuredMax, snapshot.fileCeiling);
+      } else {
+        this.maxConcurrent = snapshot.fileCeiling;
+      }
+      this._hasExplicitGlobalMax = true;
+    } else if (initialSource && initialSource !== 'default') {
+      this.maxConcurrent = configuredMax;
+      this._hasExplicitGlobalMax = true;
+    } else if (!initialSource && this.config.max_concurrent !== undefined && this.config.max_concurrent !== DEFAULT_MAX_CONCURRENT) {
+      this.maxConcurrent = configuredMax;
+      this._hasExplicitGlobalMax = true;
+    } else {
+      this.maxConcurrent = Math.max(DEFAULT_MAX_CONCURRENT, snapshot.sumModelLimits);
+      this._hasExplicitGlobalMax = false;
+    }
+    this.config.max_concurrent = this.maxConcurrent;
+    this.config.models = redactModelsCatalog(
+      snapshot.modelsCatalog,
+      typeof snapshot.fileCfg.model === 'string' ? snapshot.fileCfg.model : '',
+    );
+  }
+
+  reloadConfig({ applyGlobalMax = false } = {}) {
+    const prevCeiling = this.maxConcurrentCeiling;
+    const snapshot = this._readLimitsSnapshot();
+    const changedGlobal = prevCeiling !== snapshot.fileCeiling;
+
+    this.maxConcurrentCeiling = snapshot.fileCeiling;
+    this._modelsCatalog = snapshot.modelsCatalog;
+    this.modelLimits = snapshot.modelLimits;
+    this.modelRawToProfiles = snapshot.modelRawToProfiles;
+
+    if (applyGlobalMax || changedGlobal || !this._hasExplicitGlobalMax) {
+      if (snapshot.fileCeiling !== null) {
+        this.maxConcurrent = snapshot.fileCeiling;
+        this._hasExplicitGlobalMax = true;
+      } else {
+        this.maxConcurrent = Math.max(DEFAULT_MAX_CONCURRENT, snapshot.sumModelLimits);
+        this._hasExplicitGlobalMax = false;
+      }
+    }
+
+    this.config.max_concurrent = this.maxConcurrent;
+    this.config.models = redactModelsCatalog(
+      snapshot.modelsCatalog,
+      typeof snapshot.fileCfg.model === 'string' ? snapshot.fileCfg.model : '',
+    );
+
+    try {
+      for (const secret of collectConfigSecrets({ config: this.config, fileCfg: snapshot.fileCfg }, this.env)) {
+        this._registerSecret(secret);
+      }
+    } catch {}
+
+    this._pumpQueue();
+    return {
+      ok: true,
+      max_concurrent: this.maxConcurrent,
+      max_concurrent_ceiling: this.maxConcurrentCeiling,
+      model_concurrency: this._buildModelConcurrencyStats(),
+      active_count: this.activeSlots,
+      queued_count: this.waitQueue.length,
+    };
+  }
+
+  _resolveSlotModelKey(modelProfile, model) {
+    if (typeof modelProfile === 'string' && modelProfile.trim()) {
+      return modelProfile.trim();
+    }
+    const raw = typeof model === 'string' ? model.trim() : '';
+    if (!raw) return '(default)';
+    if (this.modelLimits.has(raw)) return raw;
+    const matchingProfiles = this.modelRawToProfiles.get(raw);
+    if (Array.isArray(matchingProfiles) && matchingProfiles.length === 1) {
+      return matchingProfiles[0];
+    }
+    return raw;
+  }
+
+  _getModelLimit(slotModelKey) {
+    if (!slotModelKey) return null;
+    return this.modelLimits.has(slotModelKey) ? this.modelLimits.get(slotModelKey) : null;
+  }
+
+  _getModelActiveCount(slotModelKey) {
+    return this.modelActiveSlots.get(slotModelKey) || 0;
+  }
+
+  _canAcquireSlot(slotModelKey) {
+    if (this.activeSlots >= this.maxConcurrent) return false;
+    const modelLimit = this._getModelLimit(slotModelKey);
+    if (modelLimit !== null && this._getModelActiveCount(slotModelKey) >= modelLimit) {
+      return false;
+    }
+    return true;
+  }
+
+  _hasEligibleWaiterAhead(slotModelKey) {
+    for (const item of this.waitQueue) {
+      if (!item || item.job.status === 'cancelled') continue;
+      const itemKey = this._resolveSlotModelKey(item.job.model_profile, item.job.model);
+      if (itemKey === slotModelKey) return true;
+      if (this._canAcquireSlot(itemKey)) return true;
+    }
+    return false;
+  }
+
+  _acquireSlot(job, slotModelKey) {
+    if (job._holdingSlot) {
+      throw new Error(`Invariant violation: job ${job.job_id} already holds a concurrency slot`);
+    }
+    const key = slotModelKey || this._resolveSlotModelKey(job.model_profile, job.model);
+    this.activeSlots += 1;
+    this.modelActiveSlots.set(key, (this.modelActiveSlots.get(key) || 0) + 1);
+    job._holdingSlot = true;
+    job._slotModelKey = key;
+  }
+
+  _buildModelConcurrencyStats() {
+    const queuedByModel = new Map();
+    for (const item of this.waitQueue) {
+      if (!item || item.job.status === 'cancelled') continue;
+      const key = this._resolveSlotModelKey(item.job.model_profile, item.job.model);
+      queuedByModel.set(key, (queuedByModel.get(key) || 0) + 1);
+    }
+    const keys = new Set([
+      ...this.modelLimits.keys(),
+      ...this.modelActiveSlots.keys(),
+      ...queuedByModel.keys(),
+    ]);
+    const stats = {};
+    for (const key of keys) {
+      stats[key] = {
+        active_count: this.modelActiveSlots.get(key) || 0,
+        queued_count: queuedByModel.get(key) || 0,
+        max_concurrent: this._getModelLimit(key),
+      };
+    }
+    return stats;
+  }
+
   getStats() {
     const sb = this.codex.linuxSandbox;
     return {
@@ -979,6 +1323,8 @@ export class RelayJobManager extends EventEmitter {
       active_count: this.activeSlots,
       queued_count: this.waitQueue.length,
       max_concurrent: this.maxConcurrent,
+      max_concurrent_ceiling: this.maxConcurrentCeiling,
+      model_concurrency: this._buildModelConcurrencyStats(),
       total_jobs: this.jobs.size,
       linux_sandbox: sb
         ? {
@@ -992,7 +1338,11 @@ export class RelayJobManager extends EventEmitter {
   }
 
   setMaxConcurrent(limit) {
-    this.maxConcurrent = parseMaxConcurrent(limit, this.maxConcurrent);
+    const parsed = parseMaxConcurrent(limit, this.maxConcurrent);
+    assertMaxConcurrentWithinCeiling(parsed, this.maxConcurrentCeiling);
+    this.maxConcurrent = parsed;
+    this._hasExplicitGlobalMax = true;
+    this.config.max_concurrent = parsed;
     this._pumpQueue();
   }
 
@@ -1138,6 +1488,16 @@ export class RelayJobManager extends EventEmitter {
     if (!job._holdingSlot) return;
     job._holdingSlot = false;
     this.activeSlots = Math.max(0, this.activeSlots - 1);
+    const key = job._slotModelKey;
+    job._slotModelKey = null;
+    if (key) {
+      const next = (this.modelActiveSlots.get(key) || 0) - 1;
+      if (next > 0) {
+        this.modelActiveSlots.set(key, next);
+      } else {
+        this.modelActiveSlots.delete(key);
+      }
+    }
     this._pumpQueue();
   }
 
@@ -1160,12 +1520,27 @@ export class RelayJobManager extends EventEmitter {
   }
 
   _pumpQueue() {
-    while (this.activeSlots < this.maxConcurrent && this.waitQueue.length > 0) {
-      const nextItem = this.waitQueue.shift();
-      if (!nextItem || nextItem.job.status === 'cancelled') continue;
+    for (let i = this.waitQueue.length - 1; i >= 0; i -= 1) {
+      if (!this.waitQueue[i] || this.waitQueue[i].job.status === 'cancelled') {
+        this.waitQueue.splice(i, 1);
+      }
+    }
+    let idx = 0;
+    while (this.activeSlots < this.maxConcurrent && idx < this.waitQueue.length) {
+      const nextItem = this.waitQueue[idx];
       const { job, promptText } = nextItem;
-      this.activeSlots += 1;
-      job._holdingSlot = true;
+      if (job.status === 'cancelled') {
+        this.waitQueue.splice(idx, 1);
+        continue;
+      }
+      const slotKey = this._resolveSlotModelKey(job.model_profile, job.model);
+      if (!this._canAcquireSlot(slotKey)) {
+        // Leave model-saturated entries queued without head-of-line blocking other models.
+        idx += 1;
+        continue;
+      }
+      this.waitQueue.splice(idx, 1);
+      this._acquireSlot(job, slotKey);
       job.status = 'running';
       if (!job.started_at) job.started_at = Date.now();
       job.updated_at = Date.now();
@@ -1194,8 +1569,10 @@ export class RelayJobManager extends EventEmitter {
     const effectiveSandbox = rawSandbox || (readOnly ? 'read-only' : 'workspace-write');
     assertSandboxCompatibleWithLinuxSandbox(effectiveSandbox, this.codex.linuxSandbox);
 
+    let requestedMaxConcurrent = null;
     if (params.max_concurrent !== undefined && params.max_concurrent !== null) {
-      this.setMaxConcurrent(params.max_concurrent);
+      requestedMaxConcurrent = parseMaxConcurrent(params.max_concurrent, this.maxConcurrent);
+      assertMaxConcurrentWithinCeiling(requestedMaxConcurrent, this.maxConcurrentCeiling);
     }
 
     const nonEmptyStr = (v) => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined);
@@ -1207,7 +1584,7 @@ export class RelayJobManager extends EventEmitter {
         api_key: nonEmptyStr(params.api_key),
         model: nonEmptyStr(params.model),
         wire_mode: nonEmptyStr(params.wire_mode),
-        max_concurrent: this.maxConcurrent,
+        max_concurrent: requestedMaxConcurrent ?? this.maxConcurrent,
         retry_max_attempts: params.retry_max_attempts ?? this.config.retry_max_attempts,
         retry_max_wait_ms: params.retry_max_wait_ms ?? this.config.retry_max_wait_ms,
         mcp_idle_ttl_ms: this.config.mcp_idle_ttl_ms,
@@ -1219,6 +1596,10 @@ export class RelayJobManager extends EventEmitter {
       this.env,
       { tolerateMissingKeyFile: false, resolveModelProfiles: !isModelResolved },
     );
+
+    if (requestedMaxConcurrent !== null) {
+      this.setMaxConcurrent(requestedMaxConcurrent);
+    }
 
     const sameDaemonProfile =
       !this.config.model_profile || this.config.model_profile === jobDetails.config.model_profile;
@@ -1262,6 +1643,16 @@ export class RelayJobManager extends EventEmitter {
       }
     }
 
+    let effectiveModelProfile = jobDetails.config.model_profile || null;
+    if (isModelResolved && typeof params.model_profile === 'string' && params.model_profile.trim()) {
+      const claimedProfile = params.model_profile.trim();
+      const catalogEntry = resolveModelProfile(this._modelsCatalog, claimedProfile);
+      if (catalogEntry && catalogEntry.model === jobCfg.model) {
+        effectiveModelProfile = catalogEntry.name;
+      }
+    }
+    const slotModelKey = this._resolveSlotModelKey(effectiveModelProfile, jobCfg.model);
+
     const job = {
       job_id: jobId,
       route_id: routeId,
@@ -1273,6 +1664,7 @@ export class RelayJobManager extends EventEmitter {
       label: formatTaskLabel(prompt, 64),
       cwd,
       model: jobCfg.model,
+      model_profile: effectiveModelProfile,
       base_url: jobCfg.base_url,
       wire_mode: jobCfg.wire_mode,
       read_only: readOnly,
@@ -1310,6 +1702,7 @@ export class RelayJobManager extends EventEmitter {
       _knownSecrets: this.knownSecrets,
       _codexGeneration: this._codexGeneration,
       _holdingSlot: false,
+      _slotModelKey: null,
       _cancelRequested: false,
       _pendingSteers: [],
       _createPromise: null,
@@ -1319,10 +1712,9 @@ export class RelayJobManager extends EventEmitter {
 
     this.jobs.set(jobId, job);
 
-    // Enforce FIFO fairness: queue whenever activeSlots >= maxConcurrent OR earlier jobs are waiting.
-    if (this.activeSlots < this.maxConcurrent && this.waitQueue.length === 0) {
-      this.activeSlots += 1;
-      job._holdingSlot = true;
+    // Enforce global + per-model limits and FIFO fairness for eligible queued waiters.
+    if (this._canAcquireSlot(slotModelKey) && !this._hasEligibleWaiterAhead(slotModelKey)) {
+      this._acquireSlot(job, slotModelKey);
       job.status = 'running';
       job.started_at = Date.now();
       job.updated_at = Date.now();
@@ -1498,10 +1890,21 @@ export class RelayJobManager extends EventEmitter {
       return;
     }
     try {
-      const turnRes = await this.codex.request('turn/start', {
+      const turnParams = {
         threadId: job.thread_id,
         input: [{ type: 'text', text: promptText }],
-      });
+      };
+      if (job.sandbox === 'workspace-write') {
+        const writableRoots = resolveLinkedWorktreeWritableRoots(job.cwd);
+        if (writableRoots) {
+          turnParams.sandboxPolicy = {
+            type: 'workspaceWrite',
+            writableRoots,
+            networkAccess: false,
+          };
+        }
+      }
+      const turnRes = await this.codex.request('turn/start', turnParams);
       job.turn_id = turnRes.turn.id;
       job.active_step_label = job.active_step_label || 'thinking...';
       job.updated_at = Date.now();
@@ -1696,9 +2099,9 @@ export class RelayJobManager extends EventEmitter {
     job._streaming_text = '';
     job._cancelRequested = false;
 
-    if (this.activeSlots < this.maxConcurrent && this.waitQueue.length === 0) {
-      this.activeSlots += 1;
-      job._holdingSlot = true;
+    const slotModelKey = this._resolveSlotModelKey(job.model_profile, job.model);
+    if (!job._holdingSlot && this._canAcquireSlot(slotModelKey) && !this._hasEligibleWaiterAhead(slotModelKey)) {
+      this._acquireSlot(job, slotModelKey);
       job.status = 'running';
       job.updated_at = Date.now();
 

@@ -181,6 +181,7 @@ export interface RelayModelProfile {
   description: string
   base_url?: string
   wire_mode?: string
+  max_concurrent?: number
   has_api_key?: boolean
 }
 
@@ -356,6 +357,8 @@ export async function readModelsCatalog(rt: RelayRuntime, $: EngineInterface): P
         const baseUrl = baseUrlRes && baseUrlRes.ok && baseUrlRes.value ? baseUrlRes.value : undefined
         const wireModeRes = parseWireMode(entry.wire_mode)
         const wireMode = wireModeRes.ok ? wireModeRes.value : undefined
+        const maxConcurrentRes = parseMaxConcurrent(entry.max_concurrent)
+        const maxConcurrent = maxConcurrentRes.ok ? maxConcurrentRes.value : undefined
         const hasApiKey = Boolean(
           (typeof entry.api_key === 'string' && entry.api_key.trim()) ||
           (typeof entry.api_key_file === 'string' && entry.api_key_file.trim()),
@@ -367,6 +370,7 @@ export async function readModelsCatalog(rt: RelayRuntime, $: EngineInterface): P
           description,
           ...(baseUrl ? { base_url: baseUrl } : {}),
           ...(wireMode ? { wire_mode: wireMode } : {}),
+          ...(maxConcurrent !== undefined ? { max_concurrent: maxConcurrent } : {}),
           has_api_key: hasApiKey,
         }
         entries.push(profile)
@@ -399,6 +403,7 @@ export function buildWorkerStartDescription(
     const hints: string[] = []
     if (entry.wire_mode) hints.push(entry.wire_mode)
     if (entry.base_url) hints.push('custom endpoint')
+    if (entry.max_concurrent !== undefined) hints.push(`max ${entry.max_concurrent}`)
     if (hints.length > 0) parts.push(`(${hints.join(', ')})`)
     lines.push(`${parts.join(' ')}: ${entry.description}`)
   }

@@ -18,6 +18,7 @@ import {
   REDACTED_VALUE,
   SUPPORTED_CONFIG_KEYS,
   SUPPORTED_CONFIG_KEY_SET,
+  assertMaxConcurrentWithinCeiling,
   collectConfigSecrets,
   ensureRelayDirs,
   expandHome,
@@ -81,6 +82,7 @@ const BOOLEAN_FLAGS = new Set([
   'stdin',
   'no-prompt',
   'default',
+  'clear-max-concurrent',
 ]);
 
 export function parseCliArgs(argv) {
@@ -678,6 +680,29 @@ async function handleInit(flags, positionals, cfgOptions, env = process.env) {
   process.stdout.write(lines.join('\n'));
 }
 
+async function tryReloadLiveDaemon(socketPath, { applyGlobalMax = false } = {}) {
+  if (!fs.existsSync(socketPath)) {
+    return { reloaded: false, reason: 'not_running' };
+  }
+  try {
+    const res = await rpcCall(socketPath, 'reload_config', { apply_global_max: applyGlobalMax }, 2000);
+    return { reloaded: true, state: res };
+  } catch (err) {
+    if (
+      err?.code === 'ENOENT' ||
+      err?.code === 'ECONNREFUSED' ||
+      err?.code === 'ECONNRESET' ||
+      err?.code === 'ENOTSOCK'
+    ) {
+      return { reloaded: false, reason: 'not_running' };
+    }
+    if (err?.code === -32601) {
+      return { reloaded: false, reason: 'unsupported' };
+    }
+    return { reloaded: false, reason: 'error', error: err?.message || String(err) };
+  }
+}
+
 async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
   const sub = positionals[0];
   if (!sub) {
@@ -869,6 +894,11 @@ async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
       fileCfg[key] = validatedValue;
       writeConfigFileAtomic(paths.configFile, fileCfg);
 
+      const reload =
+        key === 'max_concurrent'
+          ? await tryReloadLiveDaemon(paths.socketPath, { applyGlobalMax: true })
+          : null;
+
       const displayValue = key === 'api_key' ? REDACTED_VALUE : validatedValue;
       if (flags.json) {
         process.stdout.write(
@@ -878,13 +908,19 @@ async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
               key,
               value: displayValue,
               config_file: paths.configFile,
+              ...(reload ? { daemon_reloaded: reload.reloaded } : {}),
+              ...(reload?.reason === 'error' ? { reload_error: reload.error } : {}),
             },
             null,
             2,
           )}\n`,
         );
       } else {
-        process.stdout.write(`Set ${key} = ${displayValue} (${paths.configFile})\n`);
+        const suffix = reload?.reloaded ? ' [reloaded live relayd]' : '';
+        process.stdout.write(`Set ${key} = ${displayValue} (${paths.configFile})${suffix}\n`);
+        if (reload?.reason === 'error') {
+          process.stderr.write(`relayctl warning: failed to reload live relayd: ${reload.error}\n`);
+        }
       }
       return;
     }
@@ -906,6 +942,11 @@ async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
         writeConfigFileAtomic(paths.configFile, fileCfg);
       }
 
+      const reload =
+        key === 'max_concurrent'
+          ? await tryReloadLiveDaemon(paths.socketPath, { applyGlobalMax: true })
+          : null;
+
       if (flags.json) {
         process.stdout.write(
           `${JSON.stringify(
@@ -914,13 +955,19 @@ async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
               key,
               removed,
               config_file: paths.configFile,
+              ...(reload ? { daemon_reloaded: reload.reloaded } : {}),
+              ...(reload?.reason === 'error' ? { reload_error: reload.error } : {}),
             },
             null,
             2,
           )}\n`,
         );
       } else {
-        process.stdout.write(`${removed ? `Unset ${key}` : `Key ${key} was not set`} (${paths.configFile})\n`);
+        const suffix = reload?.reloaded ? ' [reloaded live relayd]' : '';
+        process.stdout.write(`${removed ? `Unset ${key}` : `Key ${key} was not set`} (${paths.configFile})${suffix}\n`);
+        if (reload?.reason === 'error') {
+          process.stderr.write(`relayctl warning: failed to reload live relayd: ${reload.error}\n`);
+        }
       }
       return;
     }
@@ -1019,6 +1066,9 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
         const meta = [];
         if (safeModel && safeModel !== safeName) meta.push(`model=${safeModel}`);
         if (safeWire) meta.push(`wire=${safeWire}`);
+        if (m.max_concurrent !== null && m.max_concurrent !== undefined) {
+          meta.push(`max_concurrent=${m.max_concurrent}`);
+        }
         if (safeBaseUrl) meta.push(`base_url=${safeBaseUrl}`);
         if (safeKeyFile) {
           meta.push(`api_key_file=${safeKeyFile}`);
@@ -1036,12 +1086,15 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
     case 'add': {
       if (positionals.length !== 2) {
         throw new Error(
-          'Usage: relayctl models add <name> --description <text> [--model <id>] [--base-url <url>] [--api-key <key> | --api-key-stdin | --api-key-file <path>] [--wire-mode <mode>] [--default] [--json]',
+          'Usage: relayctl models add <name> --description <text> [--model <id>] [--base-url <url>] [--api-key <key> | --api-key-stdin | --api-key-file <path>] [--wire-mode <mode>] [--max-concurrent <1..64> | --clear-max-concurrent] [--default] [--json]',
         );
       }
       const name = validateModelName(positionals[1]);
       if (flags.description === undefined) {
         throw new Error('models add requires --description <text>');
+      }
+      if (flags['max-concurrent'] !== undefined && flags['clear-max-concurrent']) {
+        throw new Error('Options --max-concurrent and --clear-max-concurrent are mutually exclusive');
       }
 
       const keySources = [
@@ -1073,6 +1126,11 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
         rawEntry.wire_mode = flags['wire-mode'];
       } else if (existingEntry?.wire_mode !== undefined) {
         rawEntry.wire_mode = existingEntry.wire_mode;
+      }
+      if (flags['max-concurrent'] !== undefined) {
+        rawEntry.max_concurrent = flags['max-concurrent'];
+      } else if (!flags['clear-max-concurrent'] && existingEntry?.max_concurrent !== undefined) {
+        rawEntry.max_concurrent = existingEntry.max_concurrent;
       }
       if (flags['api-key-stdin']) {
         const rawKey = await readStdinUtf8();
@@ -1110,6 +1168,7 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
       if (validated.api_key !== undefined) storedEntry.api_key = validated.api_key;
       if (validated.api_key_file !== undefined) storedEntry.api_key_file = validated.api_key_file;
       if (validated.wire_mode !== undefined) storedEntry.wire_mode = validated.wire_mode;
+      if (validated.max_concurrent !== undefined) storedEntry.max_concurrent = validated.max_concurrent;
       nextModels[name] = storedEntry;
 
       const nextCfg = { ...fileCfg, models: nextModels };
@@ -1120,6 +1179,7 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
       const nextCatalog = normalizeModelsCatalog(nextCfg.models);
       ensureRelayDirs(paths, { includeConfigDir: true });
       writeConfigFileAtomic(paths.configFile, nextCfg);
+      const reload = await tryReloadLiveDaemon(paths.socketPath);
 
       const defaultModel = typeof nextCfg.model === 'string' ? nextCfg.model.trim() : '';
       const redactedEntry = redactModelsCatalog(nextCatalog, defaultModel).find((m) => m.name === name);
@@ -1134,15 +1194,21 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
               is_default: defaultModel === name,
               model: redactedEntry,
               config_file: paths.configFile,
+              daemon_reloaded: reload.reloaded,
+              ...(reload.reason === 'error' ? { reload_error: reload.error } : {}),
             },
             null,
             2,
           )}\n`,
         );
       } else {
+        const suffix = reload.reloaded ? ' [reloaded live relayd]' : '';
         process.stdout.write(
-          `${updated ? 'Updated' : 'Added'} model "${name}"${defaultModel === name ? ' (default)' : ''} (${paths.configFile})\n`,
+          `${updated ? 'Updated' : 'Added'} model "${name}"${defaultModel === name ? ' (default)' : ''} (${paths.configFile})${suffix}\n`,
         );
+        if (reload.reason === 'error') {
+          process.stderr.write(`relayctl warning: failed to reload live relayd: ${reload.error}\n`);
+        }
       }
       return;
     }
@@ -1182,6 +1248,7 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
 
       ensureRelayDirs(paths, { includeConfigDir: true });
       writeConfigFileAtomic(paths.configFile, nextCfg);
+      const reload = await tryReloadLiveDaemon(paths.socketPath);
 
       if (flags.json) {
         process.stdout.write(
@@ -1191,15 +1258,21 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
               removed: name,
               default_cleared: defaultCleared,
               config_file: paths.configFile,
+              daemon_reloaded: reload.reloaded,
+              ...(reload.reason === 'error' ? { reload_error: reload.error } : {}),
             },
             null,
             2,
           )}\n`,
         );
       } else {
+        const suffix = reload.reloaded ? ' [reloaded live relayd]' : '';
         process.stdout.write(
-          `Removed model "${name}"${defaultCleared ? ' (cleared default model)' : ''} (${paths.configFile})\n`,
+          `Removed model "${name}"${defaultCleared ? ' (cleared default model)' : ''} (${paths.configFile})${suffix}\n`,
         );
+        if (reload.reason === 'error') {
+          process.stderr.write(`relayctl warning: failed to reload live relayd: ${reload.error}\n`);
+        }
       }
       return;
     }
@@ -1741,7 +1814,8 @@ Usage:
   relayctl models [list] [--json]
   relayctl models add <name> --description <text> [--model <id>] [--base-url <url>]
                       [--api-key <key> | --api-key-stdin | --api-key-file <path>]
-                      [--wire-mode <chat_bridge|responses>] [--default] [--json]
+                      [--wire-mode <chat_bridge|responses>]
+                      [--max-concurrent <1..64> | --clear-max-concurrent] [--default] [--json]
   relayctl models rm <name> [--json]
   relayctl models default <name> [--json]
   relayctl ps [--all | --active | --done] [--limit <N>] [--no-spawn] [--json]
@@ -1941,6 +2015,12 @@ async function main() {
       }
       validatedSandbox = sb;
     }
+    if (
+      cfgDetails.sources.max_concurrent === 'flag' ||
+      cfgDetails.sources.max_concurrent === 'env:RELAY_MAX_CONCURRENT'
+    ) {
+      assertMaxConcurrentWithinCeiling(cfg.max_concurrent, cfgDetails.max_concurrent_ceiling);
+    }
     if (Boolean(flags['read-only']) && validatedSandbox !== undefined && validatedSandbox !== 'read-only') {
       throw new Error(`--read-only cannot be combined with --sandbox ${validatedSandbox}`);
     }
@@ -1974,6 +2054,9 @@ async function main() {
     if (cfgDetails.sources.model !== 'unset' && cfg.model) {
       rpcParams.model = cfg.model;
       rpcParams.model_resolved = true;
+      if (cfg.model_profile) {
+        rpcParams.model_profile = cfg.model_profile;
+      }
     }
     if (cfgDetails.sources.wire_mode !== 'default' || rpcParams.model_resolved) {
       rpcParams.wire_mode = cfg.wire_mode;
