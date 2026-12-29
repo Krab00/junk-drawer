@@ -2044,6 +2044,46 @@ needs "security-auditor.md (SEC-02 F3)" "$sa_md" \
     'only when **both** independent refuters return `rejected`'
 lacks "security-auditor.md (SEC-02 F3)" "$sa_md" '(a general-purpose subagent, model pinned'
 
+# ADHOC-9: security-auditor files_unread contract, standalone over-budget rule, security-audit --resume path and checkpoint rules
+sa_cmd_file="$plugin/skills/security-audit/commands/security-audit.md"
+sa_role_file="$plugin/skills/orch/roles/security-auditor.md"
+sa_skill_md=$(flat "$(cat "$plugin/skills/security-audit/SKILL.md")")
+sa_method=$(flat "$(section "$sa_role_file" '^## Method$' '^## Output ')")
+sa_output=$(flat "$(section "$sa_role_file" '^## Output ' '^## Return value$')")
+sa_cmd_s1=$(flat "$(section "$sa_cmd_file" '^## 1[.] Arguments$' '^## 2[.] Fix the scope$')")
+sa_cmd_s2=$(flat "$(section "$sa_cmd_file" '^## 2[.] Fix the scope$' '^## 3[.] Units and budget$')")
+sa_cmd_s3=$(flat "$(section "$sa_cmd_file" '^## 3[.] Units and budget$' '^## 4[.] The run dir')")
+sa_cmd_s6=$(flat "$(section "$sa_cmd_file" '^## 6[.] Merge and gate$' '^## 7[.] The checkpoint$')")
+sa_cmd_s7=$(flat "$(section "$sa_cmd_file" '^## 7[.] The checkpoint$' '^## 8[.] The reply$')")
+sa_cmd_s8=$(flat "$(section "$sa_cmd_file" '^## 8[.] The reply$' '^## ')")
+needs "security-auditor.md Method (ADHOC-9 AC1/AC4)" "$sa_method" \
+    'every in-scope file you could not read in depth (skipped files, and files only grepped or partially scanned beyond the budget) goes into `files_unread` in `run.json` as a plain repo-relative file path (not a unit slug) and makes the run `incomplete`.' \
+    '**Running alone above budget.** If you run directly on a scope larger than your budget (for example `repo` over 60 files, or an explicit `budget` from the caller), do not read past the budget or drop files silently: audit the files nearest an entry point first up to the budget, return the unread list via `files_unread` in `<out dir>/run.json` (and list those files in `security-auditor.md`) while keeping your final message as the single `security-gate` line, and end `incomplete` so the caller can resume over `files_unread` as `paths` units (passing your `findings.json` as known findings).'
+needs "security-auditor.md Output (ADHOC-9 AC1)" "$sa_output" \
+    '"files_unread": ["..."]' \
+    '`files_unread` lists every in-scope file not read in depth as a plain repo-relative file path (never a unit slug and without range notes) whenever `status` is `incomplete` (or `[]` if the run is `incomplete` only because a candidate went unrefuted); omit it or write `[]` when `complete`. A `complete` run must never have a non-empty `files_unread`.' \
+    'then the files not reviewed (matching `files_unread` in `run.json`).'
+needs "security-audit SKILL.md (ADHOC-9 AC2)" "$sa_skill_md" \
+    '--resume continues an incomplete run over its files_unread list.' \
+    'argument-hint: "[full|last] [--budget N] [--from <ref>] [--resume <run dir|latest>] [--severity low|medium|high] [<path>...]"' \
+    '`--resume <run dir|latest>`, `--severity low|medium|high` and trailing paths.'
+needs "security-audit.md §1 (ADHOC-9 AC2)" "$sa_cmd_s1" \
+    '`--resume <run dir|latest>`: resume an `incomplete` earlier run by auditing its `files_unread` list as `paths` units and merging the findings with that run.'
+needs "security-audit.md §2 (ADHOC-9 AC2)" "$sa_cmd_s2" \
+    'Stop without auditing if `<prev>/run.json` or `<prev>/findings.json` is missing or malformed, if `status` is not `incomplete` (an already-complete run needs no resume), if `files_unread` is missing or empty (for example a run written before `files_unread` existed, or one incomplete only from an unrefuted candidate — never guess file lists from unit slugs; offer `full` or `last --from <ref>`), or if `<prev>.head_sha` differs from `head`'
+needs "security-audit.md §3 (ADHOC-9 AC2)" "$sa_cmd_s3" \
+    '`--resume`: cut `<prev>.files_unread` into `paths` units (about 60 files or fewer each), the areas nearest the entry points first, within `--budget` (default 6).' \
+    'Give each new unit a slug that does not collide with any `<prev>/units/<slug>/` (for example `resume-1`, `resume-2`, …), so merged finding ids never collide with carried-forward findings from `<prev>`.'
+needs "security-audit.md §6 (ADHOC-9 AC1/AC2)" "$sa_cmd_s6" \
+    'If `<prev>/units/` exists, copy every `<prev>/units/<slug>/` whose `run.json` has `status == "complete"` and `head_sha == head` into `<run>/units/<slug>/` before running `merge`' \
+    'Run `security-checkpoint merge` above, passing `--uncovered` only for resumed units left out by `--budget` (not `<prev>`'"'"'s old `not_covered` slugs).' \
+    'after `merge` and before `security-gate` merge those remaining findings from `<prev>/findings.json` into `<run>/findings.json` (prefix unprefixed ids from a standalone `<prev>` with `prev:`; skip an existing id; drop a carried-forward finding only when every file in its `locations` belongs to resumed units that finished `complete`, since those files were passed as `known findings` and re-checked)' \
+    'When `<run>/run.json` has `status == "incomplete"`, write that array to `files_unread` in `<run>/run.json` via a temp file moved into place (`[]` if only an unrefuted candidate made the run incomplete). On `--resume`, this replaces `<prev>`'"'"'s `files_unread` with only what remains unread in this run. When `status == "complete"`, omit `files_unread` or set it to `[]`.'
+needs "security-audit.md §7 (ADHOC-9 AC3)" "$sa_cmd_s7" \
+    'A resumed run that covers the whole remaining list and ends `complete` moves the checkpoint under the same rules as a normal complete run; an `INCOMPLETE` resumed run still exits 5 and leaves the checkpoint unchanged.'
+needs "security-audit.md §8 (ADHOC-9 AC2)" "$sa_cmd_s8" \
+    'when `status` is `incomplete` and `files_unread` is non-empty, the unread file count and the resume command, e.g. `/junkd:security-audit --resume <run>`'
+
 # F4: policy/decisions/instructions read from <base>; diffs touching .orch/, AGENTS.md, CLAUDE.md -> PM-REVIEW blocking auto_merge
 needs "orch.md §4 (SEC-02 F4)" "$s4_sec2" \
     'read `.orch/TEST-POLICY.md`, `.orch/decisions.md`, and root `AGENTS.md`/`CLAUDE.md` from `<base>`' \
