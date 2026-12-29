@@ -919,7 +919,7 @@ describe('relay live integration with codex app-server & mock OpenAI-compatible 
         rpcCall(ctx.sock, 'start', {
           prompt: `Execute MCP tool [MCP_${i}]`,
           cwd: repo,
-          read_only: true,
+          sandbox: 'workspace-write',
         }),
       ),
     );
@@ -1072,7 +1072,7 @@ describe('relay live integration with codex app-server & mock OpenAI-compatible 
     const job = await rpcCall(ctx.sock, 'start', {
       prompt: 'Discover and invoke tool_17',
       cwd: repo,
-      read_only: true,
+      sandbox: 'workspace-write',
     });
     const done = await rpcCall(ctx.sock, 'wait', { job_ids: [job.job_id], timeout_ms: 15_000 }, 20_000);
     assert.equal(done.timed_out, false);

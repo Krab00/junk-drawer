@@ -611,7 +611,7 @@ boss_start=$(
     cd "$agy_skill_dir" &&
         "${noh[@]}" RELAY_STATE_DIR="$state_live" RELAY_SOCK="$state_live/relayd.sock" \
         RELAY_API_KEY="$relay_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="coder-35b" \
-        ./bin/relayctl start --cwd "$workspace" --read-only --caller-host agy --prompt "Execute [E2E_BOSS_MCP]"
+        ./bin/relayctl start --cwd "$workspace" --sandbox workspace-write --caller-host agy --prompt "Execute [E2E_BOSS_MCP]"
 ) || fail "relayctl start (boss_mcp) failed"
 jq -e '.status == "running"' <<<"$boss_start" >/dev/null || fail "boss_mcp start not running: $boss_start"
 boss_job=$(jq -r .job_id <<<"$boss_start")
@@ -679,7 +679,7 @@ codex_start=$(
     cd "$codex_sim_skill" &&
         "${noh[@]}" RELAY_STATE_DIR="$state_live" RELAY_SOCK="$state_live/relayd.sock" \
         RELAY_API_KEY="$relay_key" RELAY_BASE_URL="$mock_base_url" RELAY_MODEL="fast-model" \
-        ./bin/relayctl start --cwd "$workspace" --read-only --caller-host codex --prompt "Execute [E2E_CODEX_MCP]"
+        ./bin/relayctl start --cwd "$workspace" --sandbox workspace-write --caller-host codex --prompt "Execute [E2E_CODEX_MCP]"
 ) || fail "codex skill relayctl start failed"
 jq -e '.status == "running"' <<<"$codex_start" >/dev/null || fail "codex_mcp start not running: $codex_start"
 codex_job=$(jq -r .job_id <<<"$codex_start")

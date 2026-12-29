@@ -44,7 +44,7 @@ import {
 
 const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access'])
 const BASE_WORKER_START_DESC =
-  'Launch a non-blocking background Codex worker via relayd and return { job_id, thread_id, status } immediately. Live progress renders in /tasks and /ctasks (Ctrl+X T), and completion or ask_boss pauses wake you automatically.'
+  'Launch a non-blocking background Codex worker via relayd and return { job_id, thread_id, status } immediately. Live progress renders in /tasks and /ctasks (Ctrl+X T), and completion or ask_boss pauses wake you automatically. Read-only workers (read_only: true or sandbox: "read-only") disable MCP hub tools.'
 
 const WORKER_START_SCHEMA = {
   type: 'object',
