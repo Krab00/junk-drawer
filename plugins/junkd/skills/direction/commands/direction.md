@@ -39,14 +39,14 @@ Each comes with its title and its task file path.
 
 ## 3. One pass per spec file
 
-A spec file of 200 lines or fewer runs as one pass, as before. A longer spec file is split into several passes: one pass per `##` heading, each pass told the heading's line range (from the heading line to the line before the next `##` heading). The ranges cover the whole file without overlap and each pass is told its range. The threshold of 200 lines exists because beyond it a single agent pass cannot hold every requirement row of a large spec reliably.
+A spec file of 200 lines or fewer runs as one pass, as before. A longer spec file is split into several passes: one pass per `##` heading, each pass told the heading's line range (from the heading line to the line before the next `##` heading, or EOF for the last). Any lines before the first `##` heading form the first range (line 1 to the line before the first `##` heading). A spec file with no `##` headings, or any section longer than 200 lines, is split into contiguous non-overlapping line ranges of at most 200 lines. The ranges cover the whole file from line 1 to EOF with no gaps and no overlap, and each pass is told its range. The threshold of 200 lines exists because beyond it a single agent pass cannot hold every requirement row of a large spec reliably.
 
 Before the scoring passes, build a requirement index of the spec file on its own: one row per requirement, each with its line number in the file. The index is made without reading any code and before any scoring pass starts.
 
-Spawn one read-only agent per spec file, all in parallel. On Claude Code it is a fresh `Explore`-class agent with `model: sonnet`; never `junkd:implementer` or another role that writes.
+Spawn one read-only agent per pass — one pass for a spec file of 200 lines or fewer, one per range for a split spec file — all in parallel. On Claude Code it is a fresh `Explore`-class agent with `model: sonnet`; never `junkd:implementer` or another role that writes.
 On Antigravity CLI (`agy`), call `invoke_subagent(TypeName="research", Model="flash")` per pass; never an editing role.
 If `orch-state settings` (or an active `/junkd:orch` run's `--models` / live `STEER:`) sets `model_direction` to a value other than `default`, override each pass's model with that value (on Claude Code pass `model: <value>`, on `agy` pass `Model="<value>"`, or for `relay:<alias>` dispatch via `relayctl start --read-only` / `mcp__relay__WorkerStart` with `read_only: true` per `orch.md` **Stage models & relay workers**); when `model_direction` is `default`, keep the host default above.
-Brief each one with: the spec file's path, the repo root, `<since>` and `<head>`, the output of `git log --oneline <since>..<head>`, the done tasks (id, title, task file path), and these rules:
+Brief each one with: the spec file's path, its line range (when split), the repo root, `<since>` and `<head>`, the output of `git log --oneline <since>..<head>`, the done tasks (id, title, task file path), and these rules:
 
 - A **requirement** is a heading or a numbered item of the spec file that states something the product does, has or must not do.
   One row per requirement, in the file's order; a heading whose items are requirements of their own gets no row of its own.

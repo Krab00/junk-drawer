@@ -24,9 +24,13 @@ needle() {
 # ---------------------------------------------------------------- AC1/AC2/AC4: the split rule
 case_ "split rule"
 needle "$direction_md" '## 3. One pass per spec file' 'A spec file of 200 lines or fewer runs as one pass, as before.'
-needle "$direction_md" '## 3. One pass per spec file' 'A longer spec file is split into several passes: one pass per `##` heading, each pass told the heading'"'"'s line range (from the heading line to the line before the next `##` heading).'
-needle "$direction_md" '## 3. One pass per spec file' 'The ranges cover the whole file without overlap and each pass is told its range.'
+needle "$direction_md" '## 3. One pass per spec file' 'A longer spec file is split into several passes: one pass per `##` heading, each pass told the heading'"'"'s line range (from the heading line to the line before the next `##` heading, or EOF for the last).'
+needle "$direction_md" '## 3. One pass per spec file' 'Any lines before the first `##` heading form the first range (line 1 to the line before the first `##` heading).'
+needle "$direction_md" '## 3. One pass per spec file' 'A spec file with no `##` headings, or any section longer than 200 lines, is split into contiguous non-overlapping line ranges of at most 200 lines.'
+needle "$direction_md" '## 3. One pass per spec file' 'The ranges cover the whole file from line 1 to EOF with no gaps and no overlap, and each pass is told its range.'
 needle "$direction_md" '## 3. One pass per spec file' 'The threshold of 200 lines exists because beyond it a single agent pass cannot hold every requirement row of a large spec reliably.'
+needle "$direction_md" '## 3. One pass per spec file' 'Spawn one read-only agent per pass — one pass for a spec file of 200 lines or fewer, one per range for a split spec file — all in parallel.'
+needle "$direction_md" '## 3. One pass per spec file' "Brief each one with: the spec file's path, its line range (when split),"
 
 # ---------------------------------------------------------------- AC3: the requirement index
 case_ "requirement index"
@@ -41,6 +45,7 @@ needle "$direction_md" '### Completeness check' 'scoped strictly to the missing 
 
 # ---------------------------------------------------------------- AC5: the report's Passes table
 case_ "report Passes table"
+needle "$direction_md" '## 5. The report' '## Passes'
 needle "$direction_md" '## 5. The report' '| Spec | Passes | Index rows | Returned rows |'
 needle "$direction_md" '## 5. The report' 'The Passes table states, per spec file, the number of passes that ran, the number of rows in the requirement index, and the number of rows returned by the passes; index rows and returned rows must match.'
 
