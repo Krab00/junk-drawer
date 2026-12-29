@@ -12,6 +12,8 @@ import path from 'node:path';
 export const DEFAULT_BASE_URL = '';
 export const MISSING_BASE_URL_ERROR =
   'base_url is not configured. Set it via `relayctl init --base-url <url>`, `relayctl config set base_url <url>`, or `RELAY_BASE_URL`.';
+export const LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR =
+  'sandbox "workspace-write" is unavailable while legacy Landlock fallback mode (features.use_legacy_landlock = true) is active (Codex exits 101 in this mode); pass read_only: true (or sandbox: "read-only"), or repair bubblewrap (bwrap)';
 export const DEFAULT_MAX_CONCURRENT = 8;
 export const MIN_MAX_CONCURRENT = 1;
 export const MAX_MAX_CONCURRENT = 64;

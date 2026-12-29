@@ -59,7 +59,7 @@ Codex drops plugin-root symlinks on install, so always run `./bin/relayctl` dire
    ./bin/relayctl models
    ./bin/relayctl start --cwd <dir> --caller-host codex --model <name> --prompt "<task>"
    ```
-   (`--read-only` for safe parallel read-only tasks; returns `{ job_id, thread_id, status }` immediately.)
+   (`--read-only` or `--sandbox read-only` for safe parallel read-only tasks; read-only workers receive no MCP hub tools and cannot execute MCP tools; returns `{ job_id, thread_id, status }` immediately.)
 2. **Reactive wait & inbox**:
    - `./bin/relayctl wait --any <active_job_ids...> --timeout 60s` — returns as soon as any target worker reaches `waiting_for_boss`, `done`, `failed`, or `cancelled`.
    - `./bin/relayctl inbox` (or `--peek`) — read and drain queued `ask_boss` questions and completion notifications.
@@ -72,7 +72,7 @@ Codex drops plugin-root symlinks on install, so always run `./bin/relayctl` dire
 
 Every worker resolves Skills and MCP servers with **`Repo > Plugin > Global`** precedence:
 - **Skills**: Global (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`) < Enabled Plugins < Repo (`.{agents,claude,codex,gemini}/skills`), deduplicated by skill name.
-- **Pooled MCP Hub & Trust Gate**: Repo MCP sources (`.mcp.json`, `~/.claude.json` project servers, `.codex/config.toml`, `.agents/mcp_config.json`) are gated fail-closed by the caller host's workspace trust (`hasTrustDialogAccepted` + `enabledMcpjsonServers` for Claude Code, `trustedWorkspaces` for `agy`, `trust_level = "trusted"` for Codex). Trusted servers share 1 pooled stdio/HTTP connection per `(scope_key, server_name)`.
+- **Pooled MCP Hub & Trust Gate**: Repo MCP sources (`.mcp.json`, `~/.claude.json` project servers, `.codex/config.toml`, `.agents/mcp_config.json`) are gated fail-closed by the caller host's workspace trust (`hasTrustDialogAccepted` + `enabledMcpjsonServers` for Claude Code, `trustedWorkspaces` for `agy`, `trust_level = "trusted"` for Codex). Trusted servers share 1 pooled stdio/HTTP connection per `(scope_key, server_name)`. (Note: Read-only jobs have all MCP hub tools disabled.)
 - Inspect resolved workspace context and live MCP pool stats with:
   - `./bin/relayctl context --cwd <dir> [--caller-host <auto|claude|codex|agy>]`
   - `./bin/relayctl mcp`
@@ -93,7 +93,7 @@ Precedence (highest to lowest — explicit flag > matched model profile > env va
 - `model`: `--model` -> `RELAY_MODEL` -> `config.json` `model` (resolved via `models.<name>.model` when `<name>` matches a catalog alias, or passed through as a raw model ID returned by `GET <base_url>/models`)
 - `max_concurrent`: `--max-concurrent` -> `RELAY_MAX_CONCURRENT` -> `config.json` `max_concurrent` -> `8` (FIFO semaphore, `1..64`)
 - `wire_mode`: `--wire-mode` -> matched `models.<name>.wire_mode` -> `RELAY_WIRE_MODE` -> `config.json` `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
-- State & socket: `${RELAY_STATE_DIR:-<relay_home>/state}` (`0700`) holding `relayd.sock` (`0600`), `relayd.pid`/`lock`/`log`, and isolated `codex-home/` (on Linux, auto-falls back to `features.use_legacy_landlock = true` when AppArmor/userns blocks `bwrap`; override with `RELAY_LINUX_SANDBOX=auto|bwrap|landlock`)
+- State & socket: `${RELAY_STATE_DIR:-<relay_home>/state}` (`0700`) holding `relayd.sock` (`0600`), `relayd.pid`/`lock`/`log`, and isolated `codex-home/` (on Linux, auto-falls back to `features.use_legacy_landlock = true` when AppArmor/userns blocks `bwrap`; override with `RELAY_LINUX_SANDBOX=auto|bwrap|landlock`). While legacy Landlock fallback mode is active, `workspace-write` (the default) is unavailable (Codex exits `101` for commands and `apply_patch`), so `WorkerStart`/`relayctl start` rejects it immediately and `WorkerDoctor`/`relayctl doctor` warns; `read-only` jobs still run (`read_only: true` / `--read-only` or `sandbox: "read-only"`), or repair `bwrap`.
 
 ## Worker Rules
 

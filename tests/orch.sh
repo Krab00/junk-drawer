@@ -2044,6 +2044,46 @@ needs "security-auditor.md (SEC-02 F3)" "$sa_md" \
     'only when **both** independent refuters return `rejected`'
 lacks "security-auditor.md (SEC-02 F3)" "$sa_md" '(a general-purpose subagent, model pinned'
 
+# ADHOC-9: security-auditor files_unread contract, standalone over-budget rule, security-audit --resume path and checkpoint rules
+sa_cmd_file="$plugin/skills/security-audit/commands/security-audit.md"
+sa_role_file="$plugin/skills/orch/roles/security-auditor.md"
+sa_skill_md=$(flat "$(cat "$plugin/skills/security-audit/SKILL.md")")
+sa_method=$(flat "$(section "$sa_role_file" '^## Method$' '^## Output ')")
+sa_output=$(flat "$(section "$sa_role_file" '^## Output ' '^## Return value$')")
+sa_cmd_s1=$(flat "$(section "$sa_cmd_file" '^## 1[.] Arguments$' '^## 2[.] Fix the scope$')")
+sa_cmd_s2=$(flat "$(section "$sa_cmd_file" '^## 2[.] Fix the scope$' '^## 3[.] Units and budget$')")
+sa_cmd_s3=$(flat "$(section "$sa_cmd_file" '^## 3[.] Units and budget$' '^## 4[.] The run dir')")
+sa_cmd_s6=$(flat "$(section "$sa_cmd_file" '^## 6[.] Merge and gate$' '^## 7[.] The checkpoint$')")
+sa_cmd_s7=$(flat "$(section "$sa_cmd_file" '^## 7[.] The checkpoint$' '^## 8[.] The reply$')")
+sa_cmd_s8=$(flat "$(section "$sa_cmd_file" '^## 8[.] The reply$' '^## ')")
+needs "security-auditor.md Method (ADHOC-9 AC1/AC4)" "$sa_method" \
+    'every in-scope file you could not read in depth (skipped files, and files only grepped or partially scanned beyond the budget) goes into `files_unread` in `run.json` as a plain repo-relative file path (not a unit slug) and makes the run `incomplete`.' \
+    '**Running alone above budget.** If you run directly on a scope larger than your budget (for example `repo` over 60 files, or an explicit `budget` from the caller), do not read past the budget or drop files silently: audit the files nearest an entry point first up to the budget, return the unread list via `files_unread` in `<out dir>/run.json` (and list those files in `security-auditor.md`) while keeping your final message as the single `security-gate` line, and end `incomplete` so the caller can resume over `files_unread` as `paths` units (passing your `findings.json` as known findings).'
+needs "security-auditor.md Output (ADHOC-9 AC1)" "$sa_output" \
+    '"files_unread": ["..."]' \
+    '`files_unread` lists every in-scope file not read in depth as a plain repo-relative file path (never a unit slug and without range notes) whenever `status` is `incomplete` (or `[]` if the run is `incomplete` only because a candidate went unrefuted); omit it or write `[]` when `complete`. A `complete` run must never have a non-empty `files_unread`.' \
+    'then the files not reviewed (matching `files_unread` in `run.json`).'
+needs "security-audit SKILL.md (ADHOC-9 AC2)" "$sa_skill_md" \
+    '--resume continues an incomplete run over its files_unread list.' \
+    'argument-hint: "[full|last] [--budget N] [--from <ref>] [--resume <run dir|latest>] [--severity low|medium|high] [<path>...]"' \
+    '`--resume <run dir|latest>`, `--severity low|medium|high` and trailing paths.'
+needs "security-audit.md §1 (ADHOC-9 AC2)" "$sa_cmd_s1" \
+    '`--resume <run dir|latest>`: resume an `incomplete` earlier run by auditing its `files_unread` list as `paths` units and merging the findings with that run.'
+needs "security-audit.md §2 (ADHOC-9 AC2)" "$sa_cmd_s2" \
+    'Stop without auditing if `<prev>/run.json` or `<prev>/findings.json` is missing or malformed, if `status` is not `incomplete` (an already-complete run needs no resume), if `files_unread` is missing or empty (for example a run written before `files_unread` existed, or one incomplete only from an unrefuted candidate — never guess file lists from unit slugs; offer `full` or `last --from <ref>`), or if `<prev>.head_sha` differs from `head`'
+needs "security-audit.md §3 (ADHOC-9 AC2)" "$sa_cmd_s3" \
+    '`--resume`: cut `<prev>.files_unread` into `paths` units (about 60 files or fewer each), the areas nearest the entry points first, within `--budget` (default 6).' \
+    'Give each new unit a slug that does not collide with any `<prev>/units/<slug>/` (for example `resume-1`, `resume-2`, …), so merged finding ids never collide with carried-forward findings from `<prev>`.'
+needs "security-audit.md §6 (ADHOC-9 AC1/AC2)" "$sa_cmd_s6" \
+    'If `<prev>/units/` exists, copy every `<prev>/units/<slug>/` whose `run.json` has `status == "complete"` and `head_sha == head` into `<run>/units/<slug>/` before running `merge`' \
+    'Run `security-checkpoint merge` above, passing `--uncovered` only for resumed units left out by `--budget` (not `<prev>`'"'"'s old `not_covered` slugs).' \
+    'after `merge` and before `security-gate` merge those remaining findings from `<prev>/findings.json` into `<run>/findings.json` (prefix unprefixed ids from a standalone `<prev>` with `prev:`; skip an existing id; drop a carried-forward finding only when every file in its `locations` belongs to resumed units that finished `complete`, since those files were passed as `known findings` and re-checked)' \
+    'When `<run>/run.json` has `status == "incomplete"`, write that array to `files_unread` in `<run>/run.json` via a temp file moved into place (`[]` if only an unrefuted candidate made the run incomplete). On `--resume`, this replaces `<prev>`'"'"'s `files_unread` with only what remains unread in this run. When `status == "complete"`, omit `files_unread` or set it to `[]`.'
+needs "security-audit.md §7 (ADHOC-9 AC3)" "$sa_cmd_s7" \
+    'A resumed run that covers the whole remaining list and ends `complete` moves the checkpoint under the same rules as a normal complete run; an `INCOMPLETE` resumed run still exits 5 and leaves the checkpoint unchanged.'
+needs "security-audit.md §8 (ADHOC-9 AC2)" "$sa_cmd_s8" \
+    'when `status` is `incomplete` and `files_unread` is non-empty, the unread file count and the resume command, e.g. `/junkd:security-audit --resume <run>`'
+
 # F4: policy/decisions/instructions read from <base>; diffs touching .orch/, AGENTS.md, CLAUDE.md -> PM-REVIEW blocking auto_merge
 needs "orch.md §4 (SEC-02 F4)" "$s4_sec2" \
     'read `.orch/TEST-POLICY.md`, `.orch/decisions.md`, and root `AGENTS.md`/`CLAUDE.md` from `<base>`' \
@@ -2133,8 +2173,13 @@ needs "orch.md §0 (FREE-1 AC6)" "$s0" \
     'lock <owner> | unlock [owner]' \
     'acquire the repo-wide run lock with `${CLAUDE_PLUGIN_ROOT}/bin/orch-state lock <session-id>`' \
     'If the lock is refused because another run holds it, STOP cleanly without modifying any task or run state and report the current holder.' \
-    'While `.orch/.lock` is held, `orch-state reset-stale` (and `--run reset-stale`) refuses to run so a second session cannot reset live work.' \
+    'Once held, run `orch-state reset-stale --owner <session-id>` (and `--run reset-stale --owner <session-id>`): it proceeds for the lock holder and refuses when another owner holds the lock or when no `--owner` is given, so a second session cannot reset live work.' \
     'Release the lock at End (including on early stop or error) with `${CLAUDE_PLUGIN_ROOT}/bin/orch-state unlock <session-id>`.'
+lacks "orch.md §0 (ADHOC-4 AC4)" "$s0" \
+    'While `.orch/.lock` is held, `orch-state reset-stale` (and `--run reset-stale`) refuses to run so a second session cannot reset live work.'
+needs "orch.md §1 (ADHOC-4 AC4)" "$s1" \
+    '2. `orch-state reset-stale --owner <session-id>` — any `in_progress` task (leftover from a killed run) returns to `todo`.' \
+    'run `orch-state reset-stale --blocked --owner <session-id>` (every `blocked` task back to `todo`, fresh rounds).'
 needs "orch.md §6 (FREE-1 AC6)" "$s6" \
     'releases the run lock with `orch-state unlock <session-id>`.' \
     'stop early, release the run lock (`orch-state unlock <session-id>`)'
@@ -2144,6 +2189,16 @@ needs "orch.md Free mode (FREE-1 AC6)" "$sfree" \
 help_out=$("$bin/orch-state" --help)
 rg -qF 'orch-state lock <owner>' <<<"$help_out" || fail "orch-state --help: missing lock <owner>"
 rg -qF 'orch-state unlock [owner]' <<<"$help_out" || fail "orch-state --help: missing unlock [owner]"
+rg -qF 'orch-state reset-stale [--blocked] [--owner <id>]' <<<"$help_out" || fail "orch-state --help: missing reset-stale --owner"
+rg -qF 'refuses while .orch/.lock is held without --owner, by another owner, or by an unknown holder;' <<<"$help_out" || fail "orch-state --help: missing reset-stale refusal summary"
+rg -qF 'lock <owner>, then reset-stale --owner <owner>' <<<"$help_out" || fail "orch-state --help: missing the lock-then-reset-stale order"
+if rg -q 'refuses while \.orch/\.lock is held$' <<<"$help_out"; then fail "orch-state --help: stale unconditional refusal text remains"; fi
+# Symlink parity: plugin-root and junkd-skill orch-state both resolve to skills/orch/bin/orch-state
+[ -L "$plugin/skills/junkd/bin/orch-state" ] || fail "skills/junkd/bin/orch-state is not a symlink"
+[ "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$plugin/skills/junkd/bin/orch-state")" = \
+  "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$plugin/skills/orch/bin/orch-state")" ] || fail "skills/junkd/bin/orch-state resolves elsewhere"
+[ "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$bin/orch-state")" = \
+  "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$plugin/skills/orch/bin/orch-state")" ] || fail "bin/orch-state resolves elsewhere"
 
 # Functional tests for lock/unlock, lock-respecting reset-stale / --run reset-stale, --run reset-stale --blocked, and .gitignore symlink guard
 lock_repo="$tmp/lock-repo"
@@ -2190,12 +2245,59 @@ printf -- '---\nbackend: adhoc\ntasks_dir: .orch/tasks\n---\n' > "$lock_repo/.or
     for rs in "reset-stale" "reset-stale --blocked" "--run reset-stale" "--run reset-stale --blocked"; do
         rc=0; err=$("$bin/orch-state" $rs 2>&1) || rc=$?
         [ "$rc" -ne 0 ] || fail "$rs succeeded while locked: $err"
-        rg -q "reset-stale refused.*sess-1" <<<"$err" || fail "$rs wrong stderr while locked: $err"
+        rg -q "reset-stale refused.*run lock held by 'sess-1'" <<<"$err" || fail "$rs wrong stderr while locked: $err"
     done
     rg -q '^status: in_progress$' .orch/tasks/L-1.md || fail "locked reset-stale modified L-1"
     rg -q '^status: blocked$' .orch/tasks/L-2.md || fail "locked reset-stale modified L-2"
     rg -q '^status: in_progress$' .orch/runs/FREE-10.md || fail "locked --run reset-stale modified FREE-10"
     rg -q '^status: blocked$' .orch/runs/FREE-11.md || fail "locked --run reset-stale modified FREE-11"
+    [ -d .orch/.lock ] && [ "$(cat .orch/.lock/owner)" = "sess-1" ] || fail "refused bare reset-stale dropped lock"
+
+    # AC1: the lock owner may run reset-stale --owner <id> (default and --run, with and without --blocked, and via symlink)
+    out=$("$plugin/skills/junkd/bin/orch-state" reset-stale --owner sess-1) || fail "owner reset-stale via symlink failed: $out"
+    [ "$out" = "reset L-1 (in_progress -> todo)" ] || fail "owner reset-stale output: $out"
+    rg -q '^status: todo$' .orch/tasks/L-1.md || fail "owner reset-stale did not reset L-1"
+    rg -q '^status: blocked$' .orch/tasks/L-2.md || fail "owner reset-stale touched blocked L-2"
+    [ -d .orch/.lock ] && [ "$(cat .orch/.lock/owner)" = "sess-1" ] || fail "owner reset-stale dropped the lock"
+    out=$("$bin/orch-state" reset-stale --blocked --owner sess-1) || fail "owner reset-stale --blocked failed: $out"
+    [ "$out" = "reset L-2 (blocked -> todo)" ] || fail "owner reset-stale --blocked output: $out"
+    rg -q '^status: todo$' .orch/tasks/L-2.md || fail "owner reset-stale --blocked did not reset L-2"
+    out=$("$bin/orch-state" reset-stale --owner sess-1 --blocked) || fail "owner reset-stale --owner before --blocked failed: $out"
+    [ "$out" = "no stale tasks" ] || fail "owner reset-stale --owner before --blocked output: $out"
+    out=$("$bin/orch-state" --run reset-stale --owner sess-1) || fail "owner --run reset-stale failed: $out"
+    [ "$out" = "reset FREE-10 (in_progress -> todo)" ] || fail "owner --run reset-stale output: $out"
+    rg -q '^status: todo$' .orch/runs/FREE-10.md || fail "owner --run reset-stale did not reset FREE-10"
+    rg -q '^status: blocked$' .orch/runs/FREE-11.md || fail "owner --run reset-stale touched blocked FREE-11"
+    out=$("$bin/orch-state" --run reset-stale --blocked --owner sess-1) || fail "owner --run reset-stale --blocked failed: $out"
+    [ "$out" = "reset FREE-11 (blocked -> todo)" ] || fail "owner --run reset-stale --blocked output: $out"
+    rg -q '^status: todo$' .orch/runs/FREE-11.md || fail "owner --run reset-stale --blocked did not reset FREE-11"
+    # restore the fixture state the later unlocked checks expect
+    "$bin/orch-state" set L-1 in_progress >/dev/null
+    "$bin/orch-state" set L-2 blocked >/dev/null
+    "$bin/orch-state" --run set FREE-10 in_progress >/dev/null
+    "$bin/orch-state" --run set FREE-11 blocked >/dev/null
+
+    # AC2: another owner's --owner is refused, and bad/missing --owner values are refused (no state or lock changes)
+    for rs in "reset-stale --owner sess-2" "reset-stale --blocked --owner sess-2" "--run reset-stale --owner sess-2" "--run reset-stale --blocked --owner sess-2" "reset-stale --owner sess-1 --owner sess-2"; do
+        rc=0; err=$("$bin/orch-state" $rs 2>&1) || rc=$?
+        [ "$rc" -ne 0 ] || fail "$rs succeeded with another owner's lock: $err"
+        rg -q "reset-stale refused.*run lock held by 'sess-1'" <<<"$err" || fail "$rs wrong stderr with another owner: $err"
+    done
+    for bad_owner in '' '   ' 'a/b' 'a\b' $'a\nb'; do
+        rc=0; err=$("$bin/orch-state" reset-stale --owner "$bad_owner" 2>&1) || rc=$?
+        [ "$rc" -ne 0 ] || fail "reset-stale --owner: bad owner accepted"
+        rg -qF 'bad lock owner' <<<"$err" || fail "reset-stale --owner bad owner wrong stderr: $err"
+    done
+    for missing in "reset-stale --owner" "reset-stale --blocked --owner"; do
+        rc=0; err=$("$bin/orch-state" $missing 2>&1) || rc=$?
+        [ "$rc" -ne 0 ] || fail "$missing: missing value accepted"
+        rg -qF -- '--owner needs a value' <<<"$err" || fail "$missing wrong stderr: $err"
+    done
+    rg -q '^status: in_progress$' .orch/tasks/L-1.md || fail "refused owner reset-stale modified L-1"
+    rg -q '^status: blocked$' .orch/tasks/L-2.md || fail "refused owner reset-stale modified L-2"
+    rg -q '^status: in_progress$' .orch/runs/FREE-10.md || fail "refused owner --run reset-stale modified FREE-10"
+    rg -q '^status: blocked$' .orch/runs/FREE-11.md || fail "refused owner --run reset-stale modified FREE-11"
+    [ -d .orch/.lock ] && [ "$(cat .orch/.lock/owner)" = "sess-1" ] || fail "refused owner reset-stale dropped lock"
 
     # unlock with mismatched or invalid owner refuses and preserves lock
     err=$("$bin/orch-state" unlock sess-2 2>&1 && echo ACCEPTED || true)
@@ -2224,6 +2326,14 @@ printf -- '---\nbackend: adhoc\ntasks_dir: .orch/tasks\n---\n' > "$lock_repo/.or
     rg -q "lock held by 'unknown'" <<<"$err" || fail "orphan lock: lock wrong stderr: $err"
     err=$("$bin/orch-state" unlock sess-1 2>&1 && echo ACCEPTED || true)
     rg -q "lock held by 'unknown', not 'sess-1'" <<<"$err" || fail "orphan lock: unlock mismatch wrong stderr: $err"
+    err=$("$bin/orch-state" reset-stale 2>&1 && echo ACCEPTED || true)
+    rg -q "reset-stale refused.*run lock held by 'unknown'" <<<"$err" || fail "orphan lock: reset-stale wrong stderr: $err"
+    err=$("$bin/orch-state" reset-stale --owner sess-1 2>&1 && echo ACCEPTED || true)
+    rg -q "reset-stale refused.*run lock held by 'unknown'" <<<"$err" || fail "orphan lock: reset-stale --owner wrong stderr: $err"
+    : > .orch/.lock/owner
+    err=$("$bin/orch-state" reset-stale --owner sess-1 2>&1 && echo ACCEPTED || true)
+    rg -q "reset-stale refused.*run lock held by 'unknown'" <<<"$err" || fail "empty owner lock: reset-stale --owner wrong stderr: $err"
+    rg -q '^status: in_progress$' .orch/tasks/L-1.md || fail "orphan/empty owner lock: reset-stale modified L-1"
     "$bin/orch-state" unlock >/dev/null && [ ! -e .orch/.lock ] || fail "orphan lock: bare unlock did not clear"
 
     # Unlocked: reset-stale and --run reset-stale (--blocked vs without --blocked)
@@ -2241,34 +2351,77 @@ printf -- '---\nbackend: adhoc\ntasks_dir: .orch/tasks\n---\n' > "$lock_repo/.or
     rg -q '^status: todo$' .orch/tasks/L-1.md || fail "unlocked reset-stale did not reset L-1"
     rg -q '^status: blocked$' .orch/tasks/L-2.md || fail "unlocked reset-stale touched blocked L-2"
 
-    # Symlink / non-dir escape probes on .orch/.lock and .orch/.lock/owner
+    # AC3: without a lock, reset-stale works with --owner too (default and --run, with and without --blocked)
+    "$bin/orch-state" set L-1 in_progress >/dev/null
+    "$bin/orch-state" set L-2 blocked >/dev/null
+    out=$("$bin/orch-state" reset-stale --owner sess-1) || fail "unlocked reset-stale --owner failed: $out"
+    [ "$out" = "reset L-1 (in_progress -> todo)" ] || fail "unlocked reset-stale --owner output: $out"
+    rg -q '^status: todo$' .orch/tasks/L-1.md || fail "unlocked reset-stale --owner did not reset L-1"
+    rg -q '^status: blocked$' .orch/tasks/L-2.md || fail "unlocked reset-stale --owner touched blocked L-2"
+    out=$("$bin/orch-state" reset-stale --blocked --owner sess-1) || fail "unlocked reset-stale --blocked --owner failed: $out"
+    [ "$out" = "reset L-2 (blocked -> todo)" ] || fail "unlocked reset-stale --blocked --owner output: $out"
+    rg -q '^status: todo$' .orch/tasks/L-2.md || fail "unlocked reset-stale --blocked --owner did not reset L-2"
+    "$bin/orch-state" --run set FREE-10 in_progress >/dev/null
+    "$bin/orch-state" --run set FREE-11 blocked >/dev/null
+    out=$("$bin/orch-state" --run reset-stale --owner sess-1) || fail "unlocked --run reset-stale --owner failed: $out"
+    [ "$out" = "reset FREE-10 (in_progress -> todo)" ] || fail "unlocked --run reset-stale --owner output: $out"
+    rg -q '^status: todo$' .orch/runs/FREE-10.md || fail "unlocked --run reset-stale --owner did not reset FREE-10"
+    rg -q '^status: blocked$' .orch/runs/FREE-11.md || fail "unlocked --run reset-stale --owner touched blocked FREE-11"
+    out=$("$bin/orch-state" --run reset-stale --blocked --owner sess-1) || fail "unlocked --run reset-stale --blocked --owner failed: $out"
+    [ "$out" = "reset FREE-11 (blocked -> todo)" ] || fail "unlocked --run reset-stale --blocked --owner output: $out"
+    rg -q '^status: todo$' .orch/runs/FREE-11.md || fail "unlocked --run reset-stale --blocked --owner did not reset FREE-11"
+    if "$bin/orch-state" reset-stale --owner 2>/dev/null; then fail "unlocked reset-stale --owner: missing value accepted"; fi
+    if "$bin/orch-state" reset-stale --owner 'a/b' 2>/dev/null; then fail "unlocked reset-stale --owner: bad owner accepted"; fi
+
+    # Symlink / non-dir escape probes on .orch/.lock and .orch/.lock/owner (with matching owner text in targets)
+    "$bin/orch-state" set L-1 in_progress >/dev/null
+    "$bin/orch-state" --run set FREE-10 in_progress >/dev/null
     mkdir -p "$tmp/lock-ext"
     printf 'sentinel\n' > "$tmp/lock-ext/keep"
+    printf 'sess-1\n' > "$tmp/lock-ext/owner"
     ln -s "$tmp/lock-ext" .orch/.lock
-    for cmd in "lock sess-1" "unlock sess-1" "unlock" "reset-stale" "--run reset-stale"; do
+    for cmd in "lock sess-1" "unlock sess-1" "unlock" "reset-stale" "reset-stale --owner sess-1" "--run reset-stale" "--run reset-stale --owner sess-1"; do
         if "$bin/orch-state" $cmd >/dev/null 2>&1; then fail "symlink .orch/.lock: $cmd accepted"; fi
     done
+    rg -q '^status: in_progress$' .orch/tasks/L-1.md || fail "symlink .orch/.lock: reset-stale modified L-1"
+    rg -q '^status: in_progress$' .orch/runs/FREE-10.md || fail "symlink .orch/.lock: --run reset-stale modified FREE-10"
     [ -f "$tmp/lock-ext/keep" ] && [ -L .orch/.lock ] || fail "symlink .orch/.lock touched external target or removed link"
     rm .orch/.lock
 
     ln -s "$tmp/lock-dangling-target" .orch/.lock
-    for cmd in "lock sess-1" "unlock" "reset-stale"; do
-        if "$bin/orch-state" $cmd >/dev/null 2>&1; then fail "dangling symlink .orch/.lock: $cmd accepted"; fi
+    for cmd in "lock sess-1" "unlock" "reset-stale" "reset-stale --owner sess-1"; do
+        rc=0; err=$("$bin/orch-state" $cmd 2>&1) || rc=$?
+        [ "$rc" -ne 0 ] || fail "dangling symlink .orch/.lock: $cmd accepted"
+        case "$cmd" in *reset-stale*) rg -q "run lock held by 'unknown'" <<<"$err" || fail "dangling symlink .orch/.lock: $cmd wrong stderr: $err" ;; esac
     done
+    rg -q '^status: in_progress$' .orch/tasks/L-1.md || fail "dangling symlink .orch/.lock: reset-stale modified L-1"
     [ ! -e "$tmp/lock-dangling-target" ] || fail "dangling symlink .orch/.lock created external target"
     rm .orch/.lock
 
     printf 'not-a-dir\n' > .orch/.lock
     if "$bin/orch-state" lock sess-1 >/dev/null 2>&1; then fail "file .orch/.lock: lock accepted"; fi
     if "$bin/orch-state" unlock >/dev/null 2>&1; then fail "file .orch/.lock: unlock accepted"; fi
+    for cmd in "reset-stale" "reset-stale --owner sess-1"; do
+        rc=0; err=$("$bin/orch-state" $cmd 2>&1) || rc=$?
+        [ "$rc" -ne 0 ] || fail "file .orch/.lock: $cmd accepted"
+        rg -q "run lock held by 'unknown'" <<<"$err" || fail "file .orch/.lock: $cmd wrong stderr: $err"
+    done
+    rg -q '^status: in_progress$' .orch/tasks/L-1.md || fail "file .orch/.lock: reset-stale modified L-1"
     rm .orch/.lock
 
     mkdir .orch/.lock
     ln -s "$tmp/lock-ext/keep" .orch/.lock/owner
-    for cmd in "lock sess-1" "unlock sess-1" "unlock" "reset-stale"; do
+    for cmd in "lock sess-1" "unlock sess-1" "unlock" "reset-stale" "reset-stale --owner sess-1"; do
         if "$bin/orch-state" $cmd >/dev/null 2>&1; then fail "symlink .orch/.lock/owner: $cmd accepted"; fi
     done
     [ "$(cat "$tmp/lock-ext/keep")" = "sentinel" ] || fail "symlink .orch/.lock/owner modified target"
+    rm .orch/.lock/owner
+    ln -s "$tmp/lock-ext/owner" .orch/.lock/owner
+    rc=0; err=$("$bin/orch-state" reset-stale --owner sess-1 2>&1) || rc=$?
+    [ "$rc" -ne 0 ] || fail "symlink .orch/.lock/owner matching text: reset-stale --owner sess-1 accepted"
+    rg -q "run lock held by 'unknown'" <<<"$err" || fail "symlink .orch/.lock/owner matching text wrong stderr: $err"
+    rg -q '^status: in_progress$' .orch/tasks/L-1.md || fail "symlink .orch/.lock/owner matching text: reset-stale modified L-1"
+    [ "$(cat "$tmp/lock-ext/owner")" = "sess-1" ] || fail "symlink .orch/.lock/owner modified matching owner target"
     rm -rf .orch/.lock
 
     # .orch/runs/.gitignore symlink guard (existing target and dangling target)
@@ -2331,5 +2484,31 @@ lacks "orch-guide.html (all not chain)" "$(flat "$(cat "$plugin/docs/orch-guide.
 needs "README.md (all parallel waves)" "$readme" \
     '| `/junkd:orch all` | **Parallelism-first wave drain** until no eligible `todo` remains — runs parallel waves (like repeated `batch` waves over file-disjoint tasks) wherever possible; serial `chain` only on deps, overlapping files, or high risk |'
 lacks "README.md (all not chain)" "$readme" 'Drain the backlog (chain until no `todo` remains)'
+
+# ---------------------------------------------------------------- ADHOC-8: warn when security gate is off
+s0_sec=$(flat "$(section "$orch_md" '^## 0[.] ' '^## 0a[.] ')")
+needs "orch.md §0 (ADHOC-8)" "$s0_sec" \
+    "A capability the project doesn't declare is skipped without inventing a check for a layer that doesn't exist — silently for \`web\`/\`api\`/\`tests\`, while absent \`capabilities.security\` prints the run-start notice in §0a and the closing \`SECURITY: not run\` line in §7."
+lacks "orch.md §0 (ADHOC-8)" "$s0_sec" \
+    "A capability the project doesn't declare is silently skipped"
+s0a_sec=$(flat "$(section "$orch_md" '^## 0a[.] ' '^## Canonical')")
+needs "orch.md §0a (ADHOC-8)" "$s0a_sec" \
+    'Default on when the config declares `capabilities.security`; otherwise there is no such stage, and the run prints the run-start notice below.' \
+    '**Security gate off notice (run start):** in every run mode that would otherwise reach the **Security gate** (`all`, `batch`, `chain`, `--single-pr`, explicit `<ID...>`, single task including adhoc free text, and `free`), when `.orch/config.md` does not declare `capabilities.security`, print one line at run start (right after §0 and §0a, before §1 or spawning work): `SECURITY GATE OFF: capabilities.security not declared in .orch/config.md`.' \
+    'This line is informational only: do not stop, ask no question, and wait for no confirmation because of it; unattended modes (`/loop`, `--unattended`, `JUNKD_FACTORY_WORKER=1`) continue normally.' \
+    'The closing `SECURITY: not run — capabilities.security not declared` line in §7 stays.'
+wn0=$(rg -n -m1 -F '**Security gate off notice (run start):**' "$orch_md" | cut -d: -f1)
+[ -n "$wn0" ] && [ "$wn0" -gt "$a0" ] && [ "$wn0" -lt "$a1" ] ||
+    fail "orch.md: the security-gate-off notice is not inside §0a before §1"
+needs "orch.md Security gate (ADHOC-8)" "$sgate" \
+    'Not declared → it does not run; §0a prints the run-start notice once, and §7 prints `SECURITY: not run — capabilities.security not declared`.'
+lacks "orch.md Security gate (ADHOC-8)" "$sgate" \
+    'Not declared → it does not run, and §7 says so once.'
+needs "init.md §3 (ADHOC-8)" "$(flat "$(section "$init_md" '^## 3[.] ' '^## 4[.] ')")" \
+    'When the written `.orch/config.md` leaves `capabilities.security` out (no surface found, or declined by the user), state in the closing summary (the "how to start" message after §4–§6) that the end-of-run security gate is off and no security audit will run, and show how to turn it on by adding `security: { severity: high }` (or `medium` / `low`) under `capabilities:` in `.orch/config.md`.'
+needs "init.md §4 (ADHOC-8)" "$(flat "$(section "$init_md" '^## 4[.] ' '^## 5[.] ')")" \
+    'once tasks exist (when `capabilities.security` was left out, include the security-gate-off notice and how to turn it on from §3).'
+needs "orch-init SKILL.md (ADHOC-8)" "$(flat "$(cat "$plugin/skills/orch-init/SKILL.md")")" \
+    'When it leaves `capabilities.security` out, state in the closing summary that the end-of-run security gate is off and how to turn it on by adding `security: { severity: high }` (or `medium` / `low`) under `capabilities:` in `.orch/config.md` (matching §3 of `./commands/init.md`).'
 
 echo "orch tests passed"

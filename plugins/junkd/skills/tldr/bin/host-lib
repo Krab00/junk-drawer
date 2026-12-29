@@ -12,7 +12,8 @@
 #   opencode  ${XDG_DATA_HOME:-$HOME/.local/share}/opencode/junk-drawer/handoffs/  .../opencode/junk-drawer/tldr-on
 #   agy       ${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/handoffs/  .../junk-drawer/tldr-on
 # JD_HANDOFFS is the handoffs folder, JD_FLAGS the folder of tldr-on (and, on Claude Code, tldr-off), JD_CFG the
-# Claude Code config dir (claude only).
+# Claude Code config dir (claude only). JD_DATA, when set in the environment, overrides the default data directory
+# for codex, kimi, opencode, and agy.
 #
 # Order:
 #   1. JUNK_DRAWER_RUNTIME (claude, codex, kimi, opencode or agy); any other value is an error.
@@ -110,10 +111,10 @@ jd_host() {
             JD_FLAGS="$JD_CFG/junkd"
             return 0
             ;;
-        codex) JD_DATA="${CODEX_HOME:-$HOME/.codex}/junk-drawer" ;;
-        kimi) JD_DATA="${KIMI_CODE_HOME:-$HOME/.kimi-code}/junk-drawer" ;;
-        opencode) JD_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/junk-drawer" ;;
-        agy) JD_DATA="${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer" ;;
+        codex) JD_DATA="${JD_DATA:-${CODEX_HOME:-$HOME/.codex}/junk-drawer}" ;;
+        kimi) JD_DATA="${JD_DATA:-${KIMI_CODE_HOME:-$HOME/.kimi-code}/junk-drawer}" ;;
+        opencode) JD_DATA="${JD_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode/junk-drawer}" ;;
+        agy) JD_DATA="${JD_DATA:-${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer}" ;;
     esac
     JD_HANDOFFS="$JD_DATA/handoffs"
     JD_FLAGS="$JD_DATA"

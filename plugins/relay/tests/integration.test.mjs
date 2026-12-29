@@ -892,7 +892,7 @@ describe('relay live integration with codex app-server & mock OpenAI-compatible 
         model: 'test-model',
         max_concurrent: 8,
         wire_mode: 'chat_bridge',
-        mcp_idle_ttl_ms: 250,
+        mcp_idle_ttl_ms: 1000,
         quiet: true,
       },
       ctx.env,
@@ -919,7 +919,7 @@ describe('relay live integration with codex app-server & mock OpenAI-compatible 
         rpcCall(ctx.sock, 'start', {
           prompt: `Execute MCP tool [MCP_${i}]`,
           cwd: repo,
-          read_only: true,
+          sandbox: 'workspace-write',
         }),
       ),
     );
@@ -973,7 +973,7 @@ describe('relay live integration with codex app-server & mock OpenAI-compatible 
     assert.equal(cleanCtx.mcp_servers.find((m) => m.name === 'shared_echo')?.scope_key, 'global');
     assert.equal(cleanCtx.skills.find((s) => s.name === 'override-skill')?.description, 'GLOBAL_OVERRIDE_LOSE');
 
-    // Repo-scoped MCP server must shut down cleanly after idle TTL (250ms) expires
+    // Repo-scoped MCP server must shut down cleanly after idle TTL (1000ms) expires
     await waitFor(
       async () => {
         const st = await rpcCall(ctx.sock, 'mcp_status', {});
@@ -1072,7 +1072,7 @@ describe('relay live integration with codex app-server & mock OpenAI-compatible 
     const job = await rpcCall(ctx.sock, 'start', {
       prompt: 'Discover and invoke tool_17',
       cwd: repo,
-      read_only: true,
+      sandbox: 'workspace-write',
     });
     const done = await rpcCall(ctx.sock, 'wait', { job_ids: [job.job_id], timeout_ms: 15_000 }, 20_000);
     assert.equal(done.timed_out, false);

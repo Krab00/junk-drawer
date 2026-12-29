@@ -5,9 +5,9 @@
 // so the world answers every feature's session start too; handoff stays disarmed (its defaults).
 import { expect, test } from 'claude-code/testing'
 import type { Engine, Mounted, Plugin } from 'claude-code/testing'
-import type { Args, On } from 'claude-code'
-import { O, ORCH_MODEL_DEFAULTS, ORCH_MODEL_FIELDS, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, parseStageModel, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
-import { orchCatchDeny } from './orch'
+import type { Args, EngineInterface, On, ToolCallInput } from 'claude-code'
+import { O, ORCH_MODEL_DEFAULTS, ORCH_MODEL_FIELDS, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, parseStageModel, pluginBinDir, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
+import { orchCatchDeny, orchToolDeny } from './orch'
 import { rowsOf } from './settings'
 import { declaresSecurity, hasModelFlags, hasStageFlags, isRun, isUnattended, modelArgs, nextStageModel, stageArgs, stageRows, unsupportedBackend } from './orch-stages'
 
@@ -192,6 +192,127 @@ test('Read: only the session scratchpad, the config dir\'s orch state, handoffs 
     `${SCRATCH}/../../../etc/passwd`, `${SCRATCH}/..`, `${CFG}/settings.json`, '/repo/claude-1/a/b/scratchpad/secret.ts',
     `${CFG}/projects/-repo/s1.jsonl`, `${CFG}/projects/-repo/x/memory/a.md`, `${CFG}/orch`, `${CFG}/orchestra/a.md`]
   for (const p of outside) expect(orchGuard(main('Read', { file_path: p }), st(), on_), p).toMatch(/may not run Read/)
+})
+
+test("ADHOC-7: Read allows this plugin's own skills/ .md files only; escapes, other plugins, non-.md, missing root, Write and Edit are denied", () => {
+  const read = (file_path: string, extra: Partial<OrchState> = {}) => orchGuard(main('Read', { file_path }), st(extra), on_)
+  const write = (file_path: string, exists = true, extra: Partial<OrchState> = {}) => orchGuard(main('Write', { file_path, content: 'x' }), st({ exists, ...extra }), on_)
+  const edit = (file_path: string, extra: Partial<OrchState> = {}) => orchGuard(main('Edit', { file_path, old_string: 'a', new_string: 'b' }), st(extra), on_)
+  const denyText = "Read outside the scratchpad, the repo's .orch/ task store, this plugin's skills/ .md files, the orch state dir, the handoffs and the project memory"
+
+  // AC1: .md files under this plugin root's skills/ directory (nested, uppercase .MD, normalized slashes/dots, case alias, symlinked root)
+  for (const p of [
+    '/p/skills/top.md',
+    '/p/skills/orch/SKILL.md',
+    '/p/skills/orch/commands/orch.md',
+    '/p/skills/direction/commands/direction.md',
+    '/p/skills/security-audit/commands/security-audit.md',
+    '/p/skills/orch/roles/implementer.md',
+    '/p/skills/orch/commands/ORCH.MD',
+    '/p//skills/./orch/SKILL.md',
+    '/P/Skills/Orch/SKILL.md',
+    '/p/skills/a..b/note.md',
+  ]) {
+    expect(read(p), p).toBeUndefined()
+  }
+  expect(read('/p/skills/orch/SKILL.md', { binDir: '/p//bin/' })).toBeUndefined()
+  expect(read('/p/skills/orch/SKILL.md', { binDir: '/p/./bin/' })).toBeUndefined()
+  expect(read('/p/skills/orch-init/commands/init.md', {
+    placed: { path: '/real/p/skills/orch/commands/init.md', configDir: CFG, binDir: '/real/p/bin/', repo: REPO },
+  })).toBeUndefined()
+
+  // AC2 & AC4: denied outside skills/ .md — repo .md, other plugins, plugin files outside skills/, prefix boundary, non-.md, .. traversal, symlink escapes
+  const denied = [
+    '/repo/README.md',
+    '/repo/docs/guide.md',
+    '/repo/skills/orch/SKILL.md',
+    '/repo/plugins/junkd/skills/orch/SKILL.md',
+    '/other/plugins/other/skills/orch/SKILL.md',
+    '/kit/plugins/other/skills/a/SKILL.md',
+    '/p-evil/skills/orch/SKILL.md',
+    '/p/README.md',
+    '/p/hooks/orch-lib.ts',
+    '/p/hooks/a.md',
+    '/p/agents/implementer.md',
+    '/p/docs/orch-guide.md',
+    '/p/skills',
+    '/p/skills-evil/a.md',
+    '/p/skills2/a.md',
+    '/p/xskills/a.md',
+    '/p/skills/orch/bin/orch-state',
+    '/p/skills/orch/scripts/orch-context.sh',
+    '/p/skills/orch/agents/openai.yaml',
+    '/p/skills/orch/dashboard/scale.js',
+    '/p/skills/orch/commands/orch.md.sh',
+    '/p/skills/orch/commands/orch.txt',
+    '/p/skills/orch/commands/md',
+    '/p/skills/a.mdx',
+    '/p/skills/../README.md',
+    '/p/skills/orch/../../README.md',
+    '/p/skills/orch/../direction/SKILL.md',
+    '/p/skills/..',
+  ]
+  for (const p of denied) {
+    expect(read(p), p).toContain(denyText)
+  }
+
+  // Symlink escapes and non-.md link targets via placed, plus unplaceable
+  const placedAt = (path: string, binDir = BIN) => ({ placed: { path, configDir: CFG, binDir, repo: REPO } })
+  for (const target of [
+    '/p/README.md',
+    '/etc/passwd',
+    '/repo/README.md',
+    '/p/skills-evil/a.md',
+    '/p/skills/orch/scripts/orch-context.sh',
+    '/real/p/skills/../README.md',
+  ]) {
+    expect(read('/p/skills/orch/escape.md', placedAt(target)), target).toContain(denyText)
+  }
+  expect(read('/p/skills/orch/script.sh', placedAt('/p/skills/orch/SKILL.md'))).toContain(denyText)
+  expect(read('/p/skills/orch/SKILL.md', { placed: null })).toMatch(/can't be placed/)
+
+  // Missing, malformed, or root binDir fails closed (no CLAUDE_PLUGIN_ROOT fallback)
+  for (const binDir of ['', '/bin/', '//bin/', '/', 'bin/', '/p/bin', '/p/binx', '/p/bin//', '/p/../q/bin/']) {
+    expect(read('/p/skills/orch/SKILL.md', { binDir }), `binDir=${JSON.stringify(binDir)}`).toContain(denyText)
+  }
+  expect(read('/skills/a.md', { binDir: '/bin/' })).toContain(denyText)
+
+  // AC3: Write (existing and new), Edit, and other tools remain denied for plugin skills/ .md paths
+  for (const p of ['/p/skills/orch/SKILL.md', '/p/skills/orch/new.md']) {
+    expect(write(p, true), `Write existing ${p}`).toMatch(/may Write only/)
+    expect(write(p, false), `Write new ${p}`).toMatch(/may Write only/)
+    expect(edit(p), `Edit ${p}`).toMatch(/may not run Edit/)
+  }
+  expect(orchGuard(main('Grep', { pattern: 'x', path: '/p/skills/orch/SKILL.md' }), st(), on_)).toMatch(/may not run Grep/)
+  expect(orchGuard(main('Bash', { command: 'cat /p/skills/orch/SKILL.md' }), st(), on_)).toMatch(/may not run Bash/)
+})
+
+test('ADHOC-7: pluginBinDir rejects empty and root plugin roots and normalizes trailing slashes', () => {
+  expect(pluginBinDir('')).toBe('')
+  expect(pluginBinDir('/')).toBe('')
+  expect(pluginBinDir('///')).toBe('')
+  expect(pluginBinDir('/p')).toBe('/p/bin/')
+  expect(pluginBinDir('/p/')).toBe('/p/bin/')
+})
+
+test('ADHOC-7: orchToolDeny wires $.plugin.root through pluginBinDir', async () => {
+  const denyWith = (root: string, command: string) => {
+    const fake = {
+      plugin: { root },
+      session: { model: async () => FABLE },
+      env: { get: async (k: string) => (k === 'CLAUDE_CONFIG_DIR' ? CFG : undefined) },
+    } as unknown as EngineInterface
+    return orchToolDeny(fake, { tool: 'Bash', command } as unknown as ToolCallInput)
+  }
+  try {
+    applyOrchSettings({})
+    expect(await denyWith('', '/bin/orch-state')).toMatch(/may not run Bash/)
+    expect(await denyWith('/', '//bin/orch-state')).toMatch(/may not run Bash/)
+    expect(await denyWith('///', '////bin/orch-state')).toMatch(/may not run Bash/)
+    expect(await denyWith('/p/', '/p/bin/orch-state')).toBeUndefined()
+  } finally {
+    applyOrchSettings({})
+  }
 })
 
 test('Write: the Read roots or a new .md file; never settings, loaded config, a .claude dir, the plugin or a .. path', () => {
@@ -1097,6 +1218,70 @@ test('a Read whose spelling is a root but which lands outside (handoffs linked o
   expect(denial(await $.tool.call({ tool: 'Read', file_path: `${CFG}/handoffs/a.md` }))).toBeUndefined()
   rec.links[`${CFG}/handoffs`] = '/repo/src'
   expect(denial(await $.tool.call({ tool: 'Read', file_path: `${CFG}/handoffs/a.md` }))).toMatch(/may not run Read/)
+})
+
+test('ADHOC-7 (module): guarded main loop can Read plugin skills/ .md (including intra-skills link) and is denied on escapes, non-.md, Write and Edit', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  const read = (file_path: string) => $.tool.call({ tool: 'Read', file_path })
+  const write = (file_path: string) => $.tool.call({ tool: 'Write', file_path, content: '# x' })
+  const edit = (file_path: string) => $.tool.call({ tool: 'Edit', file_path, old_string: 'a', new_string: 'b' })
+
+  for (const p of [
+    `${ROOT}/skills/direction/commands/direction.md`,
+    `${ROOT}/skills/orch/commands/orch.md`,
+    `${ROOT}/skills/security-audit/commands/security-audit.md`,
+  ]) {
+    rec.files[p] = '# spec\n'
+    expect(denial(await read(p)), p).toBeUndefined()
+  }
+  // Intra-skills symlink like skills/orch-init/commands -> ../orch/commands
+  rec.links[`${ROOT}/skills/orch-init/commands`] = `${ROOT}/skills/orch/commands`
+  rec.files[`${ROOT}/skills/orch/commands/init.md`] = '# init\n'
+  rec.files[`${ROOT}/skills/orch-init/commands/init.md`] = '# init\n'
+  expect(denial(await read(`${ROOT}/skills/orch-init/commands/init.md`))).toBeUndefined()
+
+  // Escapes, non-.md, sibling prefix, plugin README, and .. traversal are denied
+  rec.files[`${ROOT}/README.md`] = '# readme\n'
+  rec.files[`${ROOT}/skills-evil/a.md`] = '# evil\n'
+  rec.files[`${ROOT}/skills/orch/script.sh`] = '#!/bin/sh\n'
+  rec.files['/repo/README.md'] = '# repo\n'
+  rec.files[`${ROOT}/skills/orch/escape-repo.md`] = '# repo\n'
+  rec.files[`${ROOT}/skills/orch/escape-readme.md`] = '# readme\n'
+  rec.files[`${ROOT}/skills/orch/escape-script.md`] = '#!/bin/sh\n'
+  rec.files[`${ROOT}/skills/ext/guide.md`] = '# guide\n'
+  rec.links[`${ROOT}/skills/orch/escape-repo.md`] = '/repo/README.md'
+  rec.links[`${ROOT}/skills/orch/escape-readme.md`] = `${ROOT}/README.md`
+  rec.links[`${ROOT}/skills/orch/escape-script.md`] = `${ROOT}/skills/orch/script.sh`
+  rec.links[`${ROOT}/skills/ext`] = '/repo/docs'
+  for (const p of [
+    `${ROOT}/README.md`,
+    `${ROOT}/skills-evil/a.md`,
+    `${ROOT}/skills/orch/script.sh`,
+    `${ROOT}/skills/../README.md`,
+    `${ROOT}/skills/orch/escape-repo.md`,
+    `${ROOT}/skills/orch/escape-readme.md`,
+    `${ROOT}/skills/orch/escape-script.md`,
+    `${ROOT}/skills/ext/guide.md`,
+    '/repo/README.md',
+  ]) {
+    expect(denial(await read(p)), p).toMatch(/this plugin's skills\/ \.md files/)
+  }
+  // Dangling symlink inside skills/ cannot be placed and is denied
+  rec.dangling[`${ROOT}/skills/orch`] = ['dangling.md']
+  expect(denial(await read(`${ROOT}/skills/orch/dangling.md`))).toMatch(/can't be placed/)
+
+  // Symlinked plugin root: orchPlace resolves $.plugin.root alongside the file path
+  rec.links[ROOT] = '/real/plugin'
+  expect(denial(await read(`${ROOT}/skills/orch/commands/orch.md`))).toBeUndefined()
+  expect(denial(await read(`${ROOT}/skills/orch-init/commands/init.md`))).toBeUndefined()
+  expect(denial(await read(`${ROOT}/skills/orch/escape-readme.md`))).toMatch(/this plugin's skills\/ \.md files/)
+  delete rec.links[ROOT]
+
+  // Write and Edit stay denied on plugin skills/ .md files
+  expect(denial(await write(`${ROOT}/skills/orch/commands/orch.md`))).toMatch(/may Write only/)
+  expect(denial(await write(`${ROOT}/skills/orch/commands/new.md`))).toMatch(/may Write only/)
+  expect(denial(await edit(`${ROOT}/skills/orch/commands/orch.md`))).toMatch(/may not run Edit/)
 })
 
 test('a named agent that left the list is still known by name through its record', async ($, on) => {

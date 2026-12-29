@@ -6,9 +6,10 @@
 #                                   # `!` marks a task whose frontmatter has `critical: true` (True, TRUE)
 #                                   # Files starting with `_` (_notes.md) are not tasks: hidden
 #   orch-state set <id> <status>    # status in: todo|in_progress|done|blocked (a CRLF file is rewritten LF)
-#   orch-state reset-stale [--blocked]
+#   orch-state reset-stale [--blocked] [--owner <id>]
 #                                   # in_progress -> todo (a crashed run); --blocked: blocked -> todo too;
-#                                   # refuses while .orch/.lock is held
+#                                   # refuses while .orch/.lock is held without --owner, by another owner, or by an unknown holder;
+#                                   # --owner <id> proceeds for the lock holder: lock <owner>, then reset-stale --owner <owner>
 #   orch-state lock <owner>         # acquire atomic repo-wide run lock (.orch/.lock); idempotent for same owner
 #   orch-state unlock [owner]       # release .orch/.lock (idempotent when absent; refuses mismatched owner)
 #   orch-state new <id> [title...]  # write a skeleton task file (spec layout)
@@ -495,15 +496,25 @@ case "$cmd" in
     ;;
   reset-stale)
     blocked=""
-    for a in "$@"; do
-      case "$a" in --blocked) blocked=1 ;; *) echo "orch: reset-stale: unknown flag '$a'" >&2; exit 1 ;; esac
+    owner=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --blocked) blocked=1 ;;
+        --owner)
+          [ $# -ge 2 ] || { echo "orch: reset-stale: --owner needs a value" >&2; exit 1; }
+          owner=$(_lock_owner "$2"); shift ;;
+        *) echo "orch: reset-stale: unknown flag '$1'" >&2; exit 1 ;;
+      esac
+      shift
     done
     ld="$root/.orch/.lock"
     if [ -e "$ld" ] || [ -L "$ld" ]; then
       holder=""
       [ ! -L "$ld" ] && [ -d "$ld" ] && [ ! -L "$ld/owner" ] && [ -f "$ld/owner" ] && holder=$(cat "$ld/owner" 2>/dev/null || true)
-      echo "orch: reset-stale refused — run lock held by '${holder:-unknown}' ($ld); unlock first" >&2
-      exit 1
+      if [ -z "$owner" ] || [ -z "$holder" ] || [ "$holder" != "$owner" ]; then
+        echo "orch: reset-stale refused — run lock held by '${holder:-unknown}' ($ld); unlock first" >&2
+        exit 1
+      fi
     fi
     n=0
     while IFS= read -r f; do

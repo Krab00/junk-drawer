@@ -337,15 +337,15 @@ done <<'EOF'
 ## 2. The range: `--since` and `--head`|2. the base commit of the run: inside an orch run, the commit the run's base branch pointed at when the run started;
 ## 2. The range: `--since` and `--head`|Resolve both to full shas before the passes start; the report names both ends and how `<since>` was chosen.
 ## 2. The range: `--since` and `--head`|When `<head>` is not the checked-out commit, every pass reads the code at `<head>` through `git show <head>:<path>` and `git grep -n <pattern> <head> --`, never by a checkout.
-## 3. One pass per spec file|Spawn one read-only agent per spec file, all in parallel. On Claude Code it is a fresh `Explore`-class agent with `model: sonnet`; never `junkd:implementer` or another role that writes.
-## 3. One pass per spec file|Brief each one with: the spec file's path, the repo root, `<since>` and `<head>`, the output of `git log --oneline <since>..<head>`, the done tasks (id, title, task file path), and these rules:
+## 3. One pass per spec file|Spawn one read-only agent per pass — one pass for a spec file of 200 lines or fewer, one per range for a split spec file — all in parallel. On Claude Code it is a fresh `Explore`-class agent with `model: sonnet`; never `junkd:implementer` or another role that writes.
+## 3. One pass per spec file|Brief each one with: the spec file's path, its line range (when split), the repo root, `<since>` and `<head>`, the output of `git log --oneline <since>..<head>`, the done tasks (id, title, task file path), and these rules:
 ## 3. One pass per spec file|- The row quotes the requirement's sentence **verbatim** (the first sentence that states the claim), with its place in the file: the heading text or the item number.
 ## 3. One pass per spec file|- UNVERIFIABLE is for prose with no checkable claim, never for "did not look".
 ## 3. One pass per spec file|A claim the agent could not find evidence for after searching is `MISSING`.
 ## 3. One pass per spec file|- Evidence is one or more of: `path:line` at `<head>`, a test name (`path::test name`), a task id. `MET`, `PARTIAL` and `CONTRADICTED` rows carry at least one; `MISSING` rows name where the agent looked.
 ## 3. One pass per spec file|Never assign `MET` if any clause of the requirement is uncovered, unexercised, or backed only by a mock/stub without a real code path — those are `PARTIAL`.
-### Completeness check|After each spec pass returns, check the spec file against the returned table to verify whether any requirement in the spec was omitted or multiple multi-part requirements were merged into a single row.
-### Completeness check|Only when gaps or merges are detected, spawn one fresh read-only agent (the same class/model as the first pass) scoped strictly to the omitted or merged items, and merge its rows back into the spec's table in file order before §4.
+### Completeness check|After each spec pass returns, compare the merged rows of all passes against the requirement index one to one: every index row must appear exactly once in the merged rows, by line.
+### Completeness check|A mismatch — a missing row, a duplicate, or multiple multi-part requirements merged into a single row — triggers one fresh read-only agent (the same class/model as the first pass) scoped strictly to the missing or merged rows, and its rows are merged back into the spec's table in file order before §4.
 ## 3. One pass per spec file|- The agent reads and runs read-only commands only (`git log`, `git show`, `git grep`, file reads). It edits nothing, creates nothing and runs no test that writes.
 ## 3. One pass per spec file|| # | Requirement | Verdict | Evidence | Reasoning |
 ## 4. One pass for undocumented work|Brief it with `git diff --stat <since>..<head>`, the done tasks, and the merged requirement rows (their evidence column above all).
@@ -434,6 +434,9 @@ rg -qF 'one checkbox per `PARTIAL`, `MISSING`, `CONTRADICTED` or undocumented ro
     { echo "junkd: docs/orch-guide.md does not include PARTIAL in Decisions"; exit 1; }
 rg -qF '### The direction check: the sum of the tasks against the specs' "$junkd/docs/orch-guide.md" || { echo "junkd: docs/orch-guide.md lacks the direction check"; exit 1; }
 rg -qF 'all nineteen skills' "$root/README.md" || { echo "README.md does not count nineteen skills"; exit 1; }
+
+# The direction spec-pinning tests: the split rule, the requirement index, the completeness comparison, the report table.
+bash "$root/tests/direction.sh" >/dev/null 2>&1 || { echo "tests/direction.sh failed; run it alone for the reason"; exit 1; }
 
 # $.junkd.schema() is a mirror of the manifest's userConfig (a hooks module cannot import JSON): every row's key,
 # type, title and default appear together on one SCHEMA line of settings.ts, a choice row's options too, the group
