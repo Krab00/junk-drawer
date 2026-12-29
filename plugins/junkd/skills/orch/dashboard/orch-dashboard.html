@@ -762,8 +762,9 @@ function poll(){
     if(done||seq!==pollSeq)return;
     done=true;clearTimeout(wd);
     s.onload=s.onerror=null;s.remove();busy=false;
-    if(!ok||!window.ORCH){window.ORCH=cur;mUn.hidden=false;tickAge();return}
+    if(!ok||!window.ORCH){ORCH_UNREACHABLE=true;window.ORCH=cur;mUn.hidden=false;tickAge();return}
     cur=window.ORCH;
+    ORCH_UNREACHABLE=false;
     mUn.hidden=true;tickAge();
     var sig=stateSig(cur);
     if(sig!==lastSig){

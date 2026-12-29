@@ -290,6 +290,7 @@ if (pollBlock) {
   appendedScripts.at(-1).onload()
   ok(sandbox.window.ORCH && sandbox.window.ORCH.tasks[0].id === 'T1', 'parse error restores previous window.ORCH')
   ok(mUn.hidden === false, 'parse error marks status.js unreachable')
+  ok(sandbox.ORCH_UNREACHABLE === true, 'parse error sets ORCH_UNREACHABLE = true')
   ok(renderCount === 4, 'parse error does not wipe/rebuild DOM')
 
   // 4. Busy watchdog recovery & monotonic generation guard against late script callback
@@ -309,6 +310,7 @@ if (pollBlock) {
   ok(hungScript.onload === null && hungScript.onerror === null, 'watchdog detaches late callbacks')
   ok(sandbox.window.ORCH && sandbox.window.ORCH.tasks[0].id === 'T1', 'watchdog restores previous window.ORCH')
   ok(mUn.hidden === false, 'watchdog marks unreachable when stalled')
+  ok(sandbox.ORCH_UNREACHABLE === true, 'watchdog sets ORCH_UNREACHABLE = true')
 
   // Polling is un-wedged! visibilitychange (hidden=true ignored, hidden=false triggers) and focus trigger poll()
   sandbox.document.hidden = true
@@ -328,10 +330,12 @@ if (pollBlock) {
   sandbox.window.ORCH = recovered
   appendedScripts.at(-1).onload()
   ok(mUn.hidden === true && renderCount === 4, 'recovered identical state clears unreachable without extra DOM rebuild')
+  ok(sandbox.ORCH_UNREACHABLE === false, 'poll recovery clears ORCH_UNREACHABLE = false')
   winListeners.focus[0]()
   ok(appendedScripts.length === 7, 'window focus triggers immediate poll()')
   appendedScripts.at(-1).onerror()
   ok(mUn.hidden === false && sandbox.window.ORCH && sandbox.window.ORCH.tasks[0].id === 'T1', 'onerror restores prev and clears busy')
+  ok(sandbox.ORCH_UNREACHABLE === true, 'onerror sets ORCH_UNREACHABLE = true')
 }
 if (failed) { console.log(`${failed} poll check(s) failed`); process.exit(1) }
 console.log('page: polling, watchdog, change-detection and parse-error checks passed')
@@ -591,8 +595,35 @@ if (scriptMatch) {
       querySelectorAll() { return [] },
     }
   }
-  const byId = {}
-  for (const id of ['hdr', 'wlbl', 'mm', 'ctl', 'bnow', 'gw', 'gantt', 'legend', 'btog', 'bcnt', 'board', 'events', 'ov', 'otitle', 'oclose', 'agents', 'dt', 'dbd', 'detail', 'dname', 'dtclose', 'dinfo', 'evn', 'evwrap', 'aev']) byId[id] = makeNode('div', id)
+  function walk(node, pred, out = []) {
+    if (!node) return out
+    if (pred(node)) out.push(node)
+    for (const ch of node.children || []) walk(ch, pred, out)
+    return out
+  }
+  function runDashboard(initialOrch) {
+    const ids = {}
+    for (const id of ['hdr', 'wlbl', 'mm', 'ctl', 'bnow', 'gw', 'gantt', 'legend', 'btog', 'bcnt', 'board', 'events', 'ov', 'otitle', 'oclose', 'agents', 'dt', 'dbd', 'detail', 'dname', 'dtclose', 'dinfo', 'evn', 'evwrap', 'aev']) ids[id] = makeNode('div', id)
+    const scripts = []
+    let pollFn = null
+    const w = { OrchScale: S, addEventListener() {} }
+    if (initialOrch !== undefined) w.ORCH = initialOrch
+    const head = makeNode('head')
+    head.appendChild = ch => { scripts.push(ch); return ch }
+    const d = {
+      hidden: false, activeElement: null, body: makeNode('body'), head, documentElement: makeNode('html'),
+      getElementById(id) { return ids[id] || null }, createElement(tag) { return makeNode(tag) },
+      createTextNode(txt) { return { textContent: String(txt), children: [] } }, querySelectorAll() { return [] }, addEventListener() {},
+    }
+    const sb = {
+      window: w, document: d, OrchScale: S, Date, Math, JSON, Object, Array, Number, String, isFinite, parseFloat,
+      getComputedStyle() { return { getPropertyValue() { return '220' } } },
+      localStorage: { getItem() { return null }, setItem() {} },
+      setInterval(fn) { pollFn = fn; return 1 }, setTimeout() { return 1 }, clearTimeout() {},
+    }
+    vm.runInNewContext(scriptMatch[1], sb)
+    return { byId: ids, win: w, scripts, poll: () => pollFn && pollFn() }
+  }
   const NOW = 1_800_000_000_000
   const orchData = {
     mock: false, generatedAt: NOW, repo: 'junk-drawer', branch: 'main',
@@ -605,28 +636,12 @@ if (scriptMatch) {
         { agent: 'a', model: 'm', kind: 'implement', start: NOW - 120_000, end: NOW - 60_000, ctx: '1k' },
         { agent: 'b', model: 'm', kind: 'verify', start: NOW - 60_000, end: NOW - 30_000, ctx: '1k' } ] },
       { id: 'T5', title: 'todo no phases', column: 'todo' },
+      { id: 'T6', title: 'progress no phases', column: 'progress' },
+      { id: 'T7', title: 'verify no phases', column: 'verify' },
     ],
     agents: [], events: [], usage: {}, watchdog: {},
   }
-  const win = { ORCH: orchData, OrchScale: S, addEventListener() {} }
-  const doc = {
-    hidden: false, activeElement: null, body: makeNode('body'), head: makeNode('head'), documentElement: makeNode('html'),
-    getElementById(id) { return byId[id] || null }, createElement(tag) { return makeNode(tag) },
-    createTextNode(txt) { return { textContent: String(txt), children: [] } }, querySelectorAll() { return [] }, addEventListener() {},
-  }
-  const sandbox = {
-    window: win, document: doc, OrchScale: S, Date, Math, JSON, Object, Array, Number, String, isFinite, parseFloat,
-    getComputedStyle() { return { getPropertyValue() { return '220' } } },
-    localStorage: { getItem() { return null }, setItem() {} }, setInterval() { return 1 }, setTimeout() { return 1 }, clearTimeout() {},
-  }
-  vm.runInNewContext(scriptMatch[1], sandbox)
-
-  function walk(node, pred, out = []) {
-    if (!node) return out
-    if (pred(node)) out.push(node)
-    for (const ch of node.children || []) walk(ch, pred, out)
-    return out
-  }
+  const { byId } = runDashboard(orchData)
   const rows = walk(byId.gantt, n => n.classList && n.classList.contains('g-row') && n.dataset && n.dataset.id)
   const row = id => rows.find(r => r.dataset.id === id)
   const bars = r => walk(r, n => n.classList && n.classList.contains('bar'))
@@ -653,9 +668,52 @@ if (scriptMatch) {
   ok(t4 && bars(t4).length === 2 && planBars(t4).length === 0 && eta(t4) === null,
     `AC4: done with phases keeps its two phase bars, no forecast bar, no ETA (${t4 && bars(t4).length} bars, ${t4 && eta(t4)})`)
   ok(t5 && eta(t5) !== null, 'AC4: a todo task still shows an ETA label')
-  // AC3: no events shows an explicit empty state naming the hooks module
+  // M9: progress and verify tasks without phases still get forecast bars and ETA
+  for (const id of ['T6', 'T7']) {
+    const r = row(id)
+    ok(r, `row ${id} rendered`)
+    ok(r && planBars(r).length === 2 && eta(r) !== null,
+      `${id}: non-done task without phases keeps two forecast bars and ETA (${r && planBars(r).length} plan bars, ${r && eta(r)})`)
+  }
+  // AC3 / M8: reachable empty events list renders li.none naming the hooks module
+  ok(byId.events.children.length === 1 && byId.events.children[0].tagName === 'LI' && byId.events.children[0].className === 'none',
+    `M8: reachable empty events renders single li.none (${byId.events.children.map(c => c.tagName + '.' + c.className).join(',')})`)
   ok(byId.events.textContent === 'no events recorded: hooks module not loaded',
     `AC3: empty events state names the hooks module (${byId.events.textContent})`)
+
+  // M6 / recovery transition: initial unreachable omits hooks module note, and poll() recovery updates #events
+  const un = runDashboard(undefined)
+  const mUnEl = walk(un.byId.hdr, n => n.textContent === 'status.js unreachable')[0]
+  ok(mUnEl && mUnEl.hidden === false, 'unreachable initial load shows status.js unreachable badge')
+  ok(un.byId.events.children.length === 1 && un.byId.events.children[0].tagName === 'LI' && un.byId.events.children[0].className === 'none',
+    `M8: unreachable empty events renders single li.none (${un.byId.events.children.map(c => c.tagName + '.' + c.className).join(',')})`)
+  ok(un.byId.events.textContent === 'no events recorded',
+    `M6: unreachable empty events omits hooks module suffix (${un.byId.events.textContent})`)
+  un.poll()
+  ok(un.scripts.length === 1, 'unreachable page polls for status.js')
+  un.win.ORCH = { mock: false, generatedAt: NOW, repo: 'junk-drawer', branch: 'main', window: { start: NOW - 3 * 3600_000, end: NOW }, tasks: [], agents: [], events: [], usage: {}, watchdog: {} }
+  un.scripts.at(-1).onload()
+  ok(mUnEl && mUnEl.hidden === true, 'poll recovery hides status.js unreachable badge')
+  ok(un.byId.events.children.length === 1 && un.byId.events.children[0].className === 'none' && un.byId.events.textContent === 'no events recorded: hooks module not loaded',
+    `recovery: poll loading valid status.js with events: [] switches #events to hooks module message (${un.byId.events.textContent})`)
+
+  // M7: non-empty events renders event items and no li.none / empty-state message
+  const evDash = runDashboard({
+    mock: false, generatedAt: NOW, repo: 'junk-drawer', branch: 'main',
+    window: { start: NOW - 3 * 3600_000, end: NOW },
+    tasks: [], agents: [],
+    events: [
+      { t: NOW - 60_000, kind: 'pass', text: 'T1 verified' },
+      { t: NOW - 30_000, kind: 'fail', text: 'T2 retry' },
+    ],
+    usage: {}, watchdog: {},
+  })
+  ok(evDash.byId.events.children.length === 2, `M7: non-empty events renders 2 items (got ${evDash.byId.events.children.length})`)
+  ok(evDash.byId.events.children.every(li => !li.classList.contains('none')), 'M7: non-empty events renders no li.none')
+  ok(!evDash.byId.events.textContent.includes('no events recorded'), 'M7: non-empty events omits empty-state text')
+  ok(evDash.byId.events.textContent.includes('T1 verified') && evDash.byId.events.textContent.includes('T2 retry') &&
+    evDash.byId.events.children[0].className === 'pass' && evDash.byId.events.children[1].className === 'fail',
+    `M7: non-empty events renders event text and kind classes (${evDash.byId.events.textContent})`)
 }
 if (failed) { console.log(`${failed} done-without-phases check(s) failed`); process.exit(1) }
 console.log('page: done-without-phases and empty-events checks passed')
