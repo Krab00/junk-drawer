@@ -289,6 +289,22 @@ const inRoots = (path: string, cfg: string) => {
 
 // The repo's task store (.orch/: the config, the task files, notes), which /junkd:orch reads and writes first.
 const inStore = (path: string, repo: string) => repo !== '' && under(path, `${repo}/.orch`)
+// `${plugin root}/bin/` for a non-empty, non-root plugin root; '' otherwise.
+export const pluginBinDir = (root: string): string => {
+  const trimmed = root.length > 1 ? root.replace(/\/+$/, '') || '/' : root
+  return root && trimmed !== '/' ? `${trimmed}/bin/` : ''
+}
+// This plugin's root, derived from binDir (`${plugin root}/bin/`). '' when binDir is empty, malformed, or `/`.
+const pluginRootOf = (binDir: string): string => {
+  if (!binDir.startsWith('/') || !binDir.endsWith('/bin/')) return ''
+  const root = norm(binDir.slice(0, -'/bin/'.length))
+  return root === '' || root === '/' || DOTDOT.test(root) ? '' : root
+}
+// Read of this plugin's own skill Markdown files (`<plugin root>/skills/**/*.md`).
+const inPluginSkills = (path: string, binDir: string) => {
+  const root = pluginRootOf(binDir)
+  return root !== '' && under(path, `${root}/skills`) && /\.md$/i.test(path)
+}
 // Write in the store: a .md only (task files, notes), never the existing config: its tasks_dir steers the
 // bin scripts. A new config.md passes as any new .md does; changing one is delegated.
 const storeWrite = (path: string, repo: string) =>
@@ -307,9 +323,9 @@ const forbidden = (path: string, s: OrchState) => {
 // Read and Write of one spelling of the path, against the dirs spelled alike.
 function pathRule(tool: string, path: string, s: OrchState): string | undefined {
   if (tool === 'Read')
-    return (inRoots(path, s.configDir) || inStore(path, s.repo)) && !DOTDOT.test(path)
+    return (inRoots(path, s.configDir) || inStore(path, s.repo) || inPluginSkills(path, s.binDir)) && !DOTDOT.test(path)
       ? undefined
-      : deny("Read outside the scratchpad, the repo's .orch/ task store, the orch state dir, the handoffs and the project memory")
+      : deny("Read outside the scratchpad, the repo's .orch/ task store, this plugin's skills/ .md files, the orch state dir, the handoffs and the project memory")
   if (!forbidden(path, s) && (inRoots(path, s.configDir) || storeWrite(path, s.repo) || (path.endsWith('.md') && s.exists === false))) return undefined
   return `${PREFIX} the main loop may Write only to the scratchpad, a .md in the repo's .orch/ task store (not an existing config.md), the orch state dir, the handoffs, the project memory or a new .md file, never to settings, Claude Code config (a .claude dir, the skills, agents, rules, commands, hooks of any plugin, CLAUDE.md, AGENTS.md, SKILL.md, anything else in the config dir) or this plugin. For ${path}, ask the user for a target path or delegate.`
 }
