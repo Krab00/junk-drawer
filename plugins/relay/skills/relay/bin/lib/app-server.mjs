@@ -2005,9 +2005,7 @@ export class RelayJobManager extends EventEmitter {
           toolName === 'mcp_list_tools' ||
           toolName === 'mcp_call_tool' ||
           (toolName.startsWith('mcp_') && toolName.includes('__')) ||
-          namespace.startsWith('mcp_') ||
-          Boolean(job.mcp_dynamic_map?.has(toolName)) ||
-          Boolean(namespace && job.mcp_namespace_map?.has(`${namespace}\0${toolName}`));
+          namespace.startsWith('mcp_');
         if (isMcpTool) {
           this.codex.replyResult(id, {
             contentItems: [{ type: 'inputText', text: 'MCP tools are disabled for read-only jobs' }],

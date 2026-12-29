@@ -892,7 +892,7 @@ describe('relay live integration with codex app-server & mock OpenAI-compatible 
         model: 'test-model',
         max_concurrent: 8,
         wire_mode: 'chat_bridge',
-        mcp_idle_ttl_ms: 250,
+        mcp_idle_ttl_ms: 1000,
         quiet: true,
       },
       ctx.env,
@@ -973,7 +973,7 @@ describe('relay live integration with codex app-server & mock OpenAI-compatible 
     assert.equal(cleanCtx.mcp_servers.find((m) => m.name === 'shared_echo')?.scope_key, 'global');
     assert.equal(cleanCtx.skills.find((s) => s.name === 'override-skill')?.description, 'GLOBAL_OVERRIDE_LOSE');
 
-    // Repo-scoped MCP server must shut down cleanly after idle TTL (250ms) expires
+    // Repo-scoped MCP server must shut down cleanly after idle TTL (1000ms) expires
     await waitFor(
       async () => {
         const st = await rpcCall(ctx.sock, 'mcp_status', {});

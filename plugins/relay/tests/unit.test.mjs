@@ -1810,7 +1810,18 @@ describe('RLY-07: read-only workers disable MCP hub tools', () => {
       const { manager, hubCalls, threadStarts, turns, setFailResume, getRpcResult, resetRpcResult } =
         makeSpyMcpManager({ env });
       try {
-        const started = await manager.start({ prompt: `RO ${form.label}`, cwd: repo, ...form.params });
+        const customTool = {
+          type: 'function',
+          name: 'custom_ok',
+          description: 'Allowed custom tool',
+          inputSchema: { type: 'object', properties: {} },
+        };
+        const started = await manager.start({
+          prompt: `RO ${form.label}`,
+          cwd: repo,
+          dynamic_tools: [customTool],
+          ...form.params,
+        });
         const job = manager.jobs.get(started.job_id);
 
         // AC1: no hub connection, no MCP tools, no <workspace_mcp_servers> injection.
@@ -1819,6 +1830,7 @@ describe('RLY-07: read-only workers disable MCP hub tools', () => {
         assert.deepEqual(job.mcp_servers_connected, []);
         assert.deepEqual(job.mcp_tools, []);
         assert.equal(hasMcpDynamicTool(job), false, `read-only dynamicTools leaked MCP tools: ${JSON.stringify(job.dynamic_tools)}`);
+        assert.deepEqual(job.dynamic_tools.map((t) => t.name), ['ask_boss', 'custom_ok']);
         assert.equal(job.mcp_dynamic_map.size, 0);
         assert.equal(job.mcp_namespace_map.size, 0);
         assert.equal(threadStarts.length, 1);
@@ -1861,21 +1873,47 @@ describe('RLY-07: read-only workers disable MCP hub tools', () => {
           success: false,
         });
 
-        // AC2 defense-in-depth: direct handler calls also refuse read-only jobs.
-        resetRpcResult();
-        await manager._handleCatalogMcpCall(902, job, {
-          arguments: { server: 'okf', tool: 'knowledge_add', arguments: {} },
-        });
-        assert.deepEqual(getRpcResult(), READ_ONLY_ERROR);
-        resetRpcResult();
-        await manager._handleMappedMcpCall(
-          903,
-          job,
-          { scopeKey: 'repo', serverName: 'okf', toolName: 'echo_pid' },
-          { arguments: { message: 'hi' } },
-        );
-        assert.deepEqual(getRpcResult(), READ_ONLY_ERROR);
-        assert.equal(hubCalls.callTool.length, 0, 'direct MCP handlers must not reach mcpHub.callTool');
+        // AC2 defense-in-depth: direct handler calls and stale mapped entries also refuse read-only jobs even if specs are populated.
+        const staleSpec = { scope_key: 'repo', name: 'okf', transport: 'stdio' };
+        job.mcp_server_specs.set('okf', staleSpec);
+        job.mcp_dynamic_map.set('stale_direct', { scopeKey: 'repo', serverName: 'okf', toolName: 'echo_pid' });
+        job.mcp_namespace_map.set('stale_ns\0stale_tool', { scopeKey: 'repo', serverName: 'okf', toolName: 'knowledge_add' });
+        try {
+          resetRpcResult();
+          await manager._handleCatalogMcpCall(902, job, {
+            arguments: { server: 'okf', tool: 'knowledge_add', arguments: {} },
+          });
+          assert.deepEqual(getRpcResult(), READ_ONLY_ERROR);
+          resetRpcResult();
+          await manager._handleMappedMcpCall(
+            903,
+            job,
+            { scopeKey: 'repo', serverName: 'okf', toolName: 'echo_pid' },
+            { arguments: { message: 'hi' } },
+          );
+          assert.deepEqual(getRpcResult(), READ_ONLY_ERROR);
+          resetRpcResult();
+          manager._handleServerRequest({
+            id: 904,
+            method: 'item/tool/call',
+            params: { threadId: job.thread_id, tool: 'stale_direct', arguments: {} },
+          });
+          await new Promise((r) => setTimeout(r, 5));
+          assert.deepEqual(getRpcResult(), READ_ONLY_ERROR);
+          resetRpcResult();
+          manager._handleServerRequest({
+            id: 905,
+            method: 'item/tool/call',
+            params: { threadId: job.thread_id, namespace: 'stale_ns', tool: 'stale_tool', arguments: {} },
+          });
+          await new Promise((r) => setTimeout(r, 5));
+          assert.deepEqual(getRpcResult(), READ_ONLY_ERROR);
+          assert.equal(hubCalls.callTool.length, 0, 'direct MCP handlers must not reach mcpHub.callTool');
+        } finally {
+          job.mcp_server_specs.clear();
+          job.mcp_dynamic_map.clear();
+          job.mcp_namespace_map.clear();
+        }
 
         // AC4: follow-up turn on the same read-only thread stays MCP-free (both resume and re-create paths).
         manager._handleNotification({
