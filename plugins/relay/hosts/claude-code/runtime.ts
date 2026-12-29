@@ -13,6 +13,8 @@ import {
   safeUiLog,
   stripControl,
   truncateText,
+  VALID_REASONING_EFFORTS,
+  type ReasoningEffort,
   type RelayOptionsState,
   type RelayRuntime,
   type SubscriberHandle,
@@ -110,6 +112,20 @@ export function parseWireMode(raw: unknown): { ok: true; value: WireMode | undef
   return { ok: true, value: mode }
 }
 
+const VALID_REASONING_EFFORT_SET = new Set<string>(VALID_REASONING_EFFORTS)
+
+export function parseReasoningEffort(raw: unknown): { ok: true; value: ReasoningEffort | undefined } | { ok: false; error: string } {
+  const allowed = VALID_REASONING_EFFORTS.join(', ')
+  if (raw === undefined || raw === null || raw === '') return { ok: true, value: undefined }
+  if (typeof raw !== 'string') return { ok: false, error: `reasoning_effort must be one of ${allowed}` }
+  if (hasControlChars(raw)) return { ok: false, error: 'reasoning_effort must not contain control characters' }
+  const val = raw.trim().toLowerCase()
+  if (!VALID_REASONING_EFFORT_SET.has(val)) {
+    return { ok: false, error: `reasoning_effort must be one of ${allowed}` }
+  }
+  return { ok: true, value: val as ReasoningEffort }
+}
+
 export function resolvePath(base: string, target: string): string {
   const combined = target.startsWith('/') ? target : `${base.replace(/\/+$/, '')}/${target}`
   const parts: string[] = []
@@ -181,6 +197,7 @@ export interface RelayModelProfile {
   description: string
   base_url?: string
   wire_mode?: string
+  reasoning_effort?: ReasoningEffort
   max_concurrent?: number
   has_api_key?: boolean
 }
@@ -357,6 +374,8 @@ export async function readModelsCatalog(rt: RelayRuntime, $: EngineInterface): P
         const baseUrl = baseUrlRes && baseUrlRes.ok && baseUrlRes.value ? baseUrlRes.value : undefined
         const wireModeRes = parseWireMode(entry.wire_mode)
         const wireMode = wireModeRes.ok ? wireModeRes.value : undefined
+        const reasoningEffortRes = parseReasoningEffort(entry.reasoning_effort)
+        const reasoningEffort = reasoningEffortRes.ok ? reasoningEffortRes.value : undefined
         const maxConcurrentRes = parseMaxConcurrent(entry.max_concurrent)
         const maxConcurrent = maxConcurrentRes.ok ? maxConcurrentRes.value : undefined
         const hasApiKey = Boolean(
@@ -370,6 +389,7 @@ export async function readModelsCatalog(rt: RelayRuntime, $: EngineInterface): P
           description,
           ...(baseUrl ? { base_url: baseUrl } : {}),
           ...(wireMode ? { wire_mode: wireMode } : {}),
+          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
           ...(maxConcurrent !== undefined ? { max_concurrent: maxConcurrent } : {}),
           has_api_key: hasApiKey,
         }
@@ -402,6 +422,7 @@ export function buildWorkerStartDescription(
     if (entry.model && entry.model !== entry.name) parts.push(`[${entry.model}]`)
     const hints: string[] = []
     if (entry.wire_mode) hints.push(entry.wire_mode)
+    if (entry.reasoning_effort) hints.push(`effort ${entry.reasoning_effort}`)
     if (entry.base_url) hints.push('custom endpoint')
     if (entry.max_concurrent !== undefined) hints.push(`max ${entry.max_concurrent}`)
     if (hints.length > 0) parts.push(`(${hints.join(', ')})`)
@@ -416,6 +437,7 @@ export async function buildConfigFlags(
   overrides: {
     base_url?: unknown
     model?: unknown
+    reasoning_effort?: unknown
     max_concurrent?: unknown
     wire_mode?: unknown
   } = {},
@@ -455,6 +477,16 @@ export async function buildConfigFlags(
     if (v.value && (state.wireModeCustomized || v.value !== DEFAULT_WIRE_MODE)) {
       flags.push('--wire-mode', v.value)
     }
+  }
+
+  if (overrides.reasoning_effort !== undefined && overrides.reasoning_effort !== '') {
+    const v = parseReasoningEffort(overrides.reasoning_effort)
+    if (!v.ok) return v
+    if (v.value) flags.push('--reasoning-effort', v.value)
+  } else if (!profile?.reasoning_effort && state.reasoningEffortRaw !== undefined && state.reasoningEffortRaw !== '') {
+    const v = parseReasoningEffort(state.reasoningEffortRaw)
+    if (!v.ok) return v
+    if (v.value) flags.push('--reasoning-effort', v.value)
   }
 
   if (overrides.max_concurrent !== undefined && overrides.max_concurrent !== '') {

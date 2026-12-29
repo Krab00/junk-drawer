@@ -1,4 +1,4 @@
-# relay (0.3.4)
+# relay (0.3.5)
 
 Non-blocking async subagent orchestration plugin (`relayd` / `relayctl`) multiplexing **one** `codex app-server` child process across concurrent worker threads, with a built-in streaming `/v1/responses <-> /v1/chat/completions` SSE bridge for any OpenAI-compatible API endpoint, 3-layer `Repo > Plugin > Global` Skill & MCP Hub discovery, a fail-closed Trust Gate, and native host workflows for **Claude Code**, **Antigravity CLI (`agy`)**, and **Codex CLI**.
 
@@ -77,12 +77,13 @@ Or use environment overrides per shell (`RELAY_BASE_URL`, `RELAY_API_KEY`, `RELA
 
 ### Unified Home & Configuration Precedence (highest to lowest)
 
-1. **Per-call CLI / RPC / Mod flags**: CLI/RPC flags `--base-url`, `--api-key`, `--model`, `--max-concurrent`, `--wire-mode` (or `WorkerStart` arguments `base_url`, `model`, `max_concurrent`, `wire_mode`, `sandbox` — `api_key` is never a `WorkerStart` argument and is resolved strictly from Claude Code `userConfig`, matched model profile, environment variables, or `config.json`).
-2. **Matched model profile (`config.json` `models.<name>`)**: When the selected model matches an alias in `models`, its `model` ID and any profile-level `base_url`, `api_key` / `api_key_file`, and `wire_mode` override environment and top-level defaults.
+1. **Per-call CLI / RPC / Mod flags**: CLI/RPC flags `--base-url`, `--api-key`, `--model`, `--reasoning-effort`, `--max-concurrent`, `--wire-mode` (or `WorkerStart` arguments `base_url`, `model`, `reasoning_effort`, `max_concurrent`, `wire_mode`, `sandbox` — `api_key` is never a `WorkerStart` argument and is resolved strictly from Claude Code `userConfig`, matched model profile, environment variables, or `config.json`).
+2. **Matched model profile (`config.json` `models.<name>`)**: When the selected model matches an alias in `models`, its `model` ID and any profile-level `base_url`, `api_key` / `api_key_file`, `wire_mode`, and `reasoning_effort` override environment and top-level defaults.
 3. **Environment variables**:
    - `base_url`: `RELAY_BASE_URL` -> config file `base_url` -> `""` (unset; fails closed until configured)
    - `api_key`: `RELAY_API_KEY` -> config file `api_key` -> config file `api_key_file` -> `""` (optional for unauthenticated local gateways)
    - `model`: `RELAY_MODEL` -> config file `model` -> `""`
+   - `reasoning_effort`: `RELAY_REASONING_EFFORT` -> config file `reasoning_effort` -> unset (`none` | `minimal` | `low` | `medium` | `high` | `xhigh`; per-call overrides always win, and unset omits `model_reasoning_effort` / `effort`)
    - `max_concurrent`: `RELAY_MAX_CONCURRENT` -> config file `max_concurrent` -> `8` (validated integer `1..64`; when explicitly set in `config.json`, acts as a hard upper ceiling for per-call `--max-concurrent`, `RELAY_MAX_CONCURRENT`, `WorkerStart`, and daemon `start` RPC overrides)
    - `wire_mode`: `RELAY_WIRE_MODE` -> config file `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
 4. **Top-level config file & Claude Code `userConfig`**: `${RELAY_CONFIG:-<relay_home>/config.json}` where `<relay_home>` is `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` (Claude Code Mod options pass through when set).
@@ -99,7 +100,7 @@ Example `~/.junk-drawer/relay/config.json` (`0600` permissions):
 }
 ```
 
-Supported `relayctl config` keys: `base_url`, `api_key`, `api_key_file`, `model`, `max_concurrent`, `wire_mode`, `retry_max_attempts`, `retry_max_wait_ms`, `mcp_idle_ttl_ms`, `mcp_idle_ttl_s`, `mcp_direct_tool_limit`.
+Supported `relayctl config` keys: `base_url`, `api_key`, `api_key_file`, `model`, `reasoning_effort`, `max_concurrent`, `wire_mode`, `retry_max_attempts`, `retry_max_wait_ms`, `mcp_idle_ttl_ms`, `mcp_idle_ttl_s`, `mcp_direct_tool_limit`.
 
 > **Security**: `api_key` is kept strictly in process memory (`RELAY_API_KEY` is scrubbed before spawning `codex app-server` and MCP servers), stored only in `0600` `config.json` (or `api_key_file`), strictly redacted (`<redacted>`) by `init` / `config show` / `config get` / `config set` / `models` / `doctor` / `status`, and never written to `codex-home/config.toml`. `api_key` inheritance is origin-bound — overriding `base_url` or using a custom-endpoint profile with a different origin never forwards another endpoint's key — and embedded URL credentials (`user:pass@host`) in `base_url` are rejected.
 
@@ -137,11 +138,12 @@ Manage the catalog from the CLI:
 # List configured model aliases, descriptions, and default marker
 ./plugins/relay/skills/relay/bin/relayctl models list
 
-# Add or update a model profile (optional --base-url, --api-key-file/--api-key-stdin, --wire-mode, --max-concurrent/--clear-max-concurrent, --default)
+# Add or update a model profile (optional --base-url, --api-key-file/--api-key-stdin, --wire-mode, --reasoning-effort/--clear-reasoning-effort, --max-concurrent/--clear-max-concurrent, --default)
 ./plugins/relay/skills/relay/bin/relayctl models add fast \
   --model "coder-fast" \
   --description "Fast local model for read-only audits, search, and small edits" \
   --base-url "http://127.0.0.1:8000/v1" \
+  --reasoning-effort low \
   --max-concurrent 2
 
 # Set the default alias or remove an entry
@@ -149,9 +151,9 @@ Manage the catalog from the CLI:
 ./plugins/relay/skills/relay/bin/relayctl models rm fast
 ```
 
-- **Precedence**: explicit CLI/tool flag (`--base-url`, `--wire-mode`, `--api-key`) > matched `models.<name>` profile > environment variables (`RELAY_*`) > top-level `config.json` defaults. Raw model IDs not listed in `models` still pass through unchanged.
-- **Per-model concurrency & live updates**: optional `models.<name>.max_concurrent` (`1..64`) caps concurrent turns for that model independently (with non-head-of-line-blocking FIFO queueing so a saturated model never blocks another model with free slots). When global `max_concurrent` is not explicitly set in `config.json`, per-model limits combine naturally (e.g. `2 + 1 = 3`); when global `max_concurrent` IS set in `config.json`, it acts as an additional outer ceiling. Running `relayctl config set/unset max_concurrent` or `relayctl models add/rm` reloads a running `relayd` live without restarting or killing in-flight jobs (and never spawns `relayd` when stopped).
-- **Updating profiles**: `relayctl models add <existing>` updates the named profile while preserving omitted optional fields (`base_url`, `api_key` / `api_key_file`, `wire_mode`, `max_concurrent`).
+- **Precedence**: explicit CLI/tool flag (`--base-url`, `--wire-mode`, `--reasoning-effort`, `--api-key`) > matched `models.<name>` profile > environment variables (`RELAY_*`) > top-level `config.json` defaults. Raw model IDs not listed in `models` still pass through unchanged.
+- **Per-model concurrency & live updates**: optional `models.<name>.max_concurrent` (`1..64`) caps concurrent turns for that model independently (with non-head-of-line-blocking FIFO queueing so a saturated model never blocks another model with free slots). When global `max_concurrent` is not explicitly set in `config.json`, per-model limits combine naturally (e.g. `2 + 1 = 3`); when global `max_concurrent` IS set in `config.json`, it acts as an additional outer ceiling. Running `relayctl config set/unset max_concurrent` (or `reasoning_effort`) and `relayctl models add/rm` reloads a running `relayd` live without restarting or killing in-flight jobs (and never spawns `relayd` when stopped).
+- **Updating profiles**: `relayctl models add <existing>` updates the named profile while preserving omitted optional fields (`base_url`, `api_key` / `api_key_file`, `wire_mode`, `reasoning_effort`, `max_concurrent`).
 - **How each host surfaces model descriptions**:
   - **Claude Code**: dynamically embeds the configured model catalog and descriptions into the `mcp__relay__WorkerStart` tool description so the agent sees every alias and its purpose when launching workers.
   - **Antigravity CLI (`agy`)**: injects the configured model catalog at session startup via the packaged root `hooks.json` `SessionStart` hook (`./skills/relay:relay/bin/relayctl agy-hook SessionStart`), paired with `SKILL.md`.

@@ -156,6 +156,8 @@ test('Ctrl+X T (ui.key Prompt) registers exact matcher and toggles /ctasks pane 
       baseUrlCustomized: false,
       apiKey: '',
       modelRaw: undefined,
+      reasoningEffortRaw: undefined,
+      reasoningEffortCustomized: false,
       maxConcurrentRaw: undefined,
       maxConcurrentCustomized: false,
       wireModeRaw: undefined,

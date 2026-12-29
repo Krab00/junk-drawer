@@ -83,6 +83,7 @@ const BOOLEAN_FLAGS = new Set([
   'no-prompt',
   'default',
   'clear-max-concurrent',
+  'clear-reasoning-effort',
 ]);
 
 export function parseCliArgs(argv) {
@@ -778,6 +779,7 @@ async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
         `  base_url:              ${effective.base_url || '(unset)'} (${details.sources.base_url})`,
         `  api_key:               ${effective.api_key_configured ? REDACTED_VALUE : '(not configured)'} (${details.sources.api_key})`,
         `  model:                 ${effective.model || '(unset)'} (${details.sources.model})`,
+        `  reasoning_effort:      ${effective.reasoning_effort || '(unset)'} (${details.sources.reasoning_effort})`,
         `  max_concurrent:        ${effective.max_concurrent} (${details.sources.max_concurrent})`,
         `  wire_mode:             ${effective.wire_mode} (${details.sources.wire_mode})`,
         `  retry_max_attempts:    ${effective.retry_max_attempts} (${details.sources.retry_max_attempts})`,
@@ -829,6 +831,11 @@ async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
         fileVal = details.fileCfg.model !== undefined ? details.fileCfg.model : null;
         configured = Boolean(effectiveVal);
         source = details.sources.model;
+      } else if (key === 'reasoning_effort') {
+        effectiveVal = details.config.reasoning_effort || null;
+        fileVal = details.fileCfg.reasoning_effort !== undefined ? details.fileCfg.reasoning_effort : null;
+        configured = Boolean(effectiveVal);
+        source = details.sources.reasoning_effort;
       } else {
         effectiveVal = details.config[key];
         fileVal = details.fileCfg[key] !== undefined ? details.fileCfg[key] : null;
@@ -895,8 +902,8 @@ async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
       writeConfigFileAtomic(paths.configFile, fileCfg);
 
       const reload =
-        key === 'max_concurrent'
-          ? await tryReloadLiveDaemon(paths.socketPath, { applyGlobalMax: true })
+        key === 'max_concurrent' || key === 'reasoning_effort'
+          ? await tryReloadLiveDaemon(paths.socketPath, { applyGlobalMax: key === 'max_concurrent' })
           : null;
 
       const displayValue = key === 'api_key' ? REDACTED_VALUE : validatedValue;
@@ -943,8 +950,8 @@ async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
       }
 
       const reload =
-        key === 'max_concurrent'
-          ? await tryReloadLiveDaemon(paths.socketPath, { applyGlobalMax: true })
+        key === 'max_concurrent' || key === 'reasoning_effort'
+          ? await tryReloadLiveDaemon(paths.socketPath, { applyGlobalMax: key === 'max_concurrent' })
           : null;
 
       if (flags.json) {
@@ -1060,12 +1067,16 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
         const safeName = stripAnsiAndControl(m.name).replace(/\s+/g, ' ').trim();
         const safeModel = m.model ? stripAnsiAndControl(m.model).replace(/\s+/g, ' ').trim() : '';
         const safeWire = m.wire_mode ? stripAnsiAndControl(m.wire_mode).replace(/\s+/g, ' ').trim() : '';
+        const safeEffort = m.reasoning_effort
+          ? stripAnsiAndControl(m.reasoning_effort).replace(/\s+/g, ' ').trim()
+          : '';
         const safeBaseUrl = m.base_url ? stripAnsiAndControl(m.base_url).replace(/\s+/g, ' ').trim() : '';
         const safeKeyFile = m.api_key_file ? stripAnsiAndControl(m.api_key_file).replace(/\s+/g, ' ').trim() : '';
         const safeDesc = stripAnsiAndControl(m.description).replace(/\s+/g, ' ').trim();
         const meta = [];
         if (safeModel && safeModel !== safeName) meta.push(`model=${safeModel}`);
         if (safeWire) meta.push(`wire=${safeWire}`);
+        if (safeEffort) meta.push(`reasoning_effort=${safeEffort}`);
         if (m.max_concurrent !== null && m.max_concurrent !== undefined) {
           meta.push(`max_concurrent=${m.max_concurrent}`);
         }
@@ -1086,7 +1097,7 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
     case 'add': {
       if (positionals.length !== 2) {
         throw new Error(
-          'Usage: relayctl models add <name> --description <text> [--model <id>] [--base-url <url>] [--api-key <key> | --api-key-stdin | --api-key-file <path>] [--wire-mode <mode>] [--max-concurrent <1..64> | --clear-max-concurrent] [--default] [--json]',
+          'Usage: relayctl models add <name> --description <text> [--model <id>] [--base-url <url>] [--api-key <key> | --api-key-stdin | --api-key-file <path>] [--wire-mode <mode>] [--reasoning-effort <none|minimal|low|medium|high|xhigh> | --clear-reasoning-effort] [--max-concurrent <1..64> | --clear-max-concurrent] [--default] [--json]',
         );
       }
       const name = validateModelName(positionals[1]);
@@ -1095,6 +1106,9 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
       }
       if (flags['max-concurrent'] !== undefined && flags['clear-max-concurrent']) {
         throw new Error('Options --max-concurrent and --clear-max-concurrent are mutually exclusive');
+      }
+      if (flags['reasoning-effort'] !== undefined && flags['clear-reasoning-effort']) {
+        throw new Error('Options --reasoning-effort and --clear-reasoning-effort are mutually exclusive');
       }
 
       const keySources = [
@@ -1126,6 +1140,11 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
         rawEntry.wire_mode = flags['wire-mode'];
       } else if (existingEntry?.wire_mode !== undefined) {
         rawEntry.wire_mode = existingEntry.wire_mode;
+      }
+      if (flags['reasoning-effort'] !== undefined) {
+        rawEntry.reasoning_effort = flags['reasoning-effort'];
+      } else if (!flags['clear-reasoning-effort'] && existingEntry?.reasoning_effort !== undefined) {
+        rawEntry.reasoning_effort = existingEntry.reasoning_effort;
       }
       if (flags['max-concurrent'] !== undefined) {
         rawEntry.max_concurrent = flags['max-concurrent'];
@@ -1168,6 +1187,7 @@ async function handleModels(flags, positionals, pathOptions, env = process.env) 
       if (validated.api_key !== undefined) storedEntry.api_key = validated.api_key;
       if (validated.api_key_file !== undefined) storedEntry.api_key_file = validated.api_key_file;
       if (validated.wire_mode !== undefined) storedEntry.wire_mode = validated.wire_mode;
+      if (validated.reasoning_effort !== undefined) storedEntry.reasoning_effort = validated.reasoning_effort;
       if (validated.max_concurrent !== undefined) storedEntry.max_concurrent = validated.max_concurrent;
       nextModels[name] = storedEntry;
 
@@ -1815,12 +1835,14 @@ Usage:
   relayctl models add <name> --description <text> [--model <id>] [--base-url <url>]
                       [--api-key <key> | --api-key-stdin | --api-key-file <path>]
                       [--wire-mode <chat_bridge|responses>]
+                      [--reasoning-effort <none|minimal|low|medium|high|xhigh> | --clear-reasoning-effort]
                       [--max-concurrent <1..64> | --clear-max-concurrent] [--default] [--json]
   relayctl models rm <name> [--json]
   relayctl models default <name> [--json]
   relayctl ps [--all | --active | --done] [--limit <N>] [--no-spawn] [--json]
   relayctl start (--prompt <text> | --prompt-file <path>) [--cwd <dir>] [--model <id>]
                  [--base-url <url>] [--api-key <key>] [--wire-mode <chat_bridge|responses>]
+                 [--reasoning-effort <none|minimal|low|medium|high|xhigh>]
                  [--max-concurrent <1..64>] [--read-only]
                  [--sandbox <read-only|workspace-write|danger-full-access>]
                  [--instructions <text> | --instructions-file <path>] [--caller <id>]
@@ -1856,6 +1878,7 @@ async function main() {
     base_url: flags['base-url'],
     api_key: flags['api-key'],
     model: flags.model,
+    reasoning_effort: flags['reasoning-effort'] !== undefined ? flags['reasoning-effort'] : undefined,
     wire_mode: flags['wire-mode'],
     max_concurrent: flags['max-concurrent'] !== undefined ? flags['max-concurrent'] : undefined,
     mcp_idle_ttl_s: flags['mcp-idle-ttl-s'] !== undefined ? flags['mcp-idle-ttl-s'] : undefined,
@@ -2060,6 +2083,9 @@ async function main() {
     }
     if (cfgDetails.sources.wire_mode !== 'default' || rpcParams.model_resolved) {
       rpcParams.wire_mode = cfg.wire_mode;
+    }
+    if (cfgDetails.sources.reasoning_effort !== 'unset' && cfg.reasoning_effort) {
+      rpcParams.reasoning_effort = cfg.reasoning_effort;
     }
     if (cfgDetails.sources.max_concurrent !== 'default') {
       rpcParams.max_concurrent = cfg.max_concurrent;

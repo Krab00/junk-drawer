@@ -19,6 +19,15 @@ export const MIN_MAX_CONCURRENT = 1;
 export const MAX_MAX_CONCURRENT = 64;
 export const DEFAULT_WIRE_MODE = 'chat_bridge';
 export const VALID_WIRE_MODES = new Set(['chat_bridge', 'responses']);
+export const VALID_REASONING_EFFORTS = Object.freeze([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+]);
+const VALID_REASONING_EFFORT_SET = new Set(VALID_REASONING_EFFORTS);
 export const DEFAULT_RETRY_MAX_ATTEMPTS = 4;
 export const DEFAULT_RETRY_MAX_WAIT_MS = 60_000;
 export const DEFAULT_MCP_IDLE_TTL_MS = 600_000;
@@ -31,6 +40,7 @@ export const SUPPORTED_CONFIG_KEYS = Object.freeze([
   'api_key',
   'api_key_file',
   'model',
+  'reasoning_effort',
   'max_concurrent',
   'wire_mode',
   'retry_max_attempts',
@@ -48,6 +58,7 @@ export const SUPPORTED_MODEL_ENTRY_KEYS = Object.freeze([
   'api_key',
   'api_key_file',
   'wire_mode',
+  'reasoning_effort',
   'max_concurrent',
 ]);
 const SUPPORTED_MODEL_ENTRY_KEY_SET = new Set(SUPPORTED_MODEL_ENTRY_KEYS);
@@ -169,6 +180,13 @@ export function validateModelEntry(name, rawEntry) {
     entry.wire_mode = parseWireMode(rawEntry.wire_mode);
   }
 
+  if (rawEntry.reasoning_effort !== undefined) {
+    entry.reasoning_effort = normalizeReasoningEffort(
+      rawEntry.reasoning_effort,
+      `reasoning_effort for model "${validName}"`,
+    );
+  }
+
   if (rawEntry.max_concurrent !== undefined) {
     entry.max_concurrent = parseStrictIntInRange(
       rawEntry.max_concurrent,
@@ -235,6 +253,7 @@ export function redactModelsCatalog(catalog, defaultModel = '') {
       is_default: Boolean(def) && entry.name === def,
       base_url: entry.base_url ? stripUrlCredentials(entry.base_url) : null,
       wire_mode: entry.wire_mode || null,
+      reasoning_effort: entry.reasoning_effort || null,
       max_concurrent: entry.max_concurrent ?? null,
       api_key_configured: Boolean(entry.api_key || entry.api_key_file),
       api_key_file: entry.api_key_file || null,
@@ -270,6 +289,7 @@ export function formatModelsCatalogForPrompt(catalog, defaultModel = '') {
     }
     const hints = [];
     if (entry.wire_mode) hints.push(entry.wire_mode);
+    if (entry.reasoning_effort) hints.push(`effort ${entry.reasoning_effort}`);
     if (entry.base_url) hints.push('custom endpoint');
     if (entry.max_concurrent !== undefined) hints.push(`max ${entry.max_concurrent}`);
     if (hints.length > 0) {
@@ -544,6 +564,8 @@ export function validateConfigEntry(key, rawValue) {
       }
       return trimmed;
     }
+    case 'reasoning_effort':
+      return normalizeReasoningEffort(rawValue, 'reasoning_effort');
     case 'max_concurrent':
       return parseStrictIntInRange(rawValue, MIN_MAX_CONCURRENT, MAX_MAX_CONCURRENT, 'max_concurrent');
     case 'wire_mode': {
@@ -658,6 +680,21 @@ function parseBoundedInt(raw, fallback, min, max, name) {
     throw new Error(`Invalid ${name} "${raw}": expected integer`);
   }
   return Math.max(min, Math.min(max, num));
+}
+
+/**
+ * Validate and normalize reasoning_effort (trimmed, lowercased).
+ */
+export function normalizeReasoningEffort(raw, label = 'reasoning_effort') {
+  const allowed = VALID_REASONING_EFFORTS.join(', ');
+  if (typeof raw !== 'string' || hasControlNewlineOrNull(raw)) {
+    throw new Error(`Invalid ${label}: expected one of ${allowed}`);
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || !VALID_REASONING_EFFORT_SET.has(normalized)) {
+    throw new Error(`Invalid ${label} "${normalized}": expected one of ${allowed}`);
+  }
+  return normalized;
 }
 
 /**
@@ -887,6 +924,24 @@ export function resolveConfigWithDetails(
   const model = matchedProfile ? matchedProfile.model : rawModel;
   const model_profile = matchedProfile ? matchedProfile.name : null;
 
+  let reasoning_effort = null;
+  if (options.reasoning_effort !== undefined && options.reasoning_effort !== null) {
+    reasoning_effort = normalizeReasoningEffort(options.reasoning_effort, 'reasoning_effort');
+    sources.reasoning_effort = 'flag';
+  } else if (matchedProfile?.reasoning_effort) {
+    reasoning_effort = matchedProfile.reasoning_effort;
+    sources.reasoning_effort = 'model_profile';
+  } else if (firstNonEmpty(env.RELAY_REASONING_EFFORT)) {
+    reasoning_effort = normalizeReasoningEffort(env.RELAY_REASONING_EFFORT, 'RELAY_REASONING_EFFORT');
+    sources.reasoning_effort = 'env:RELAY_REASONING_EFFORT';
+  } else if (fileCfg.reasoning_effort !== undefined && fileCfg.reasoning_effort !== null) {
+    reasoning_effort = normalizeReasoningEffort(fileCfg.reasoning_effort, 'reasoning_effort');
+    sources.reasoning_effort = 'config_file';
+  } else {
+    reasoning_effort = null;
+    sources.reasoning_effort = 'unset';
+  }
+
   let base_url = '';
   if (firstNonEmpty(options.base_url)) {
     base_url = normalizeBaseUrl(options.base_url);
@@ -1110,6 +1165,7 @@ export function resolveConfigWithDetails(
       api_key,
       model,
       model_profile,
+      reasoning_effort,
       models,
       max_concurrent,
       wire_mode,
@@ -1135,6 +1191,7 @@ export function resolveConfigWithDetails(
  * - base_url: options.base_url -> model_profile.base_url -> RELAY_BASE_URL -> config.base_url -> "" (unset)
  * - api_key:  options.api_key (when non-empty) -> model_profile.api_key -> model_profile.api_key_file -> RELAY_API_KEY -> config.api_key -> config.api_key_file -> ""
  * - model:    options.model -> RELAY_MODEL -> config.model -> "" (resolved via config.models alias if matched)
+ * - reasoning_effort: options.reasoning_effort -> model_profile.reasoning_effort -> RELAY_REASONING_EFFORT -> config.reasoning_effort -> null (unset)
  * - max_concurrent: options.max_concurrent -> RELAY_MAX_CONCURRENT -> config.max_concurrent -> 8
  * - wire_mode: options.wire_mode -> model_profile.wire_mode -> RELAY_WIRE_MODE -> config.wire_mode -> "chat_bridge"
  */
@@ -1187,6 +1244,7 @@ export function redactConfig(cfg) {
     api_key_configured: Boolean(cfg.api_key),
     model: cfg.model || null,
     model_profile: cfg.model_profile || null,
+    reasoning_effort: cfg.reasoning_effort || null,
     models_count: Array.isArray(cfg.models) ? cfg.models.length : 0,
     models: Array.isArray(cfg.models) ? cfg.models : [],
     max_concurrent: cfg.max_concurrent,

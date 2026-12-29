@@ -988,6 +988,79 @@ test('Multi-model catalog: session.start embeds models catalog into WorkerStart.
   await endSession($)
 })
 
+test('RLY-10: reasoning_effort schema, config.set validation, model profile effort display, default omission, and per-call override', {
+  options: {
+    base_url: BASE,
+    api_key: KEY,
+    model: MODEL,
+    reasoning_effort: 'medium',
+  },
+}, async ($, on) => {
+  const cfgPath = '/tmp/relay-effort-home/.junk-drawer/relay/config.json'
+  const w = world(on, {
+    existingFiles: [RELAYCTL, cfgPath],
+    env: { HOME: '/tmp/relay-effort-home' },
+  })
+  on('fs.read', (_$, e) => {
+    if (e.path === cfgPath) {
+      return {
+        value: JSON.stringify({
+          models: {
+            deep: {
+              model: 'raw-deep',
+              description: 'Deep coder',
+              reasoning_effort: 'high',
+            },
+            plain: {
+              model: 'raw-plain',
+              description: 'Plain coder',
+            },
+          },
+        }),
+      }
+    }
+    return { deny: 'ENOENT' } as never
+  })
+
+  let seq = 0
+  w.exec = () => {
+    seq += 1
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({ job_id: `job_eff_${seq}`, thread_id: `thr_eff_${seq}`, status: 'running' }),
+      stderr: '',
+    }
+  }
+
+  await startSession($)
+
+  const ws = w.registered.find(r => r.name === 'WorkerStart')!
+  expect(ws.description).toContain('effort high')
+  const schema = ws.inputSchema as { properties: Record<string, { enum?: string[] }> }
+  expect(schema.properties.reasoning_effort?.enum).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh'])
+
+  // 1) Matched profile with reasoning_effort omits plugin default --reasoning-effort.
+  await callTool($, 'WorkerStart', { prompt: 'Profile default', model: 'deep' })
+  expect(w.runs[0]!.argv).not.toContain('--reasoning-effort')
+
+  // 2) Profile without reasoning_effort forwards plugin default --reasoning-effort medium.
+  await callTool($, 'WorkerStart', { prompt: 'Plugin default', model: 'plain' })
+  expect(w.runs[1]!.argv[w.runs[1]!.argv.indexOf('--reasoning-effort') + 1]).toBe('medium')
+
+  // 3) Explicit WorkerStart reasoning_effort overrides both profile and plugin default.
+  await callTool($, 'WorkerStart', { prompt: 'Override effort', model: 'deep', reasoning_effort: 'xhigh' })
+  expect(w.runs[2]!.argv[w.runs[2]!.argv.indexOf('--reasoning-effort') + 1]).toBe('xhigh')
+
+  // 4) config.set relay.reasoning_effort validates and updates default.
+  const badEff = await $.config.set({ key: 'relay.reasoning_effort', value: 'turbo' })
+  expect('deny' in badEff && badEff.deny).toContain('none, minimal, low, medium, high, xhigh')
+  await $.config.set({ key: 'relay.reasoning_effort', value: 'LOW' })
+  await callTool($, 'WorkerStart', { prompt: 'After config.set', model: 'plain' })
+  expect(w.runs[3]!.argv[w.runs[3]!.argv.indexOf('--reasoning-effort') + 1]).toBe('low')
+
+  await endSession($)
+})
+
 test('Multi-model catalog: WorkerStart omits CC default --base-url/--wire-mode when selected profile defines overrides, while explicit WorkerStart overrides win', {
   options: {
     base_url: BASE,

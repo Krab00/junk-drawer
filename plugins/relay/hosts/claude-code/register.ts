@@ -6,6 +6,7 @@ import {
   hasControlChars,
   isActiveStatus,
   redact,
+  VALID_REASONING_EFFORTS,
   type RelayRuntime,
   type TrackedJob,
 } from './types'
@@ -27,6 +28,7 @@ import {
   lookupModelProfile,
   mergeMetadataIntoJob,
   parseMaxConcurrent,
+  parseReasoningEffort,
   parseWireMode,
   readModelsCatalog,
   reconcileActiveJobs,
@@ -53,6 +55,7 @@ const WORKER_START_SCHEMA = {
     cwd: { type: 'string', description: 'Working directory for the worker (defaults to session cwd).' },
     read_only: { type: 'boolean', description: 'Run worker in read-only sandbox (safe for parallel inspection in shared cwd; disables MCP hub tools).' },
     model: { type: 'string', description: 'Optional configured model alias from the relay models catalog or raw upstream model ID override.' },
+    reasoning_effort: { type: 'string', enum: [...VALID_REASONING_EFFORTS], description: 'Optional reasoning effort override (none, minimal, low, medium, high, xhigh). Always overrides any default configured on the model profile, environment, or config.json.' },
     base_url: { type: 'string', description: 'Optional upstream API base URL override (http:// or https://).' },
     wire_mode: { type: 'string', enum: ['chat_bridge', 'responses'], description: 'Optional upstream wire protocol override.' },
     max_concurrent: { type: 'integer', minimum: 1, maximum: 64, description: 'Optional relayd FIFO concurrency cap override (1..64; cannot exceed explicit config.json max_concurrent ceiling or any model\'s configured models.<name>.max_concurrent cap). Update limits live via `relayctl config set max_concurrent <N>` or `relayctl models add <name> --max-concurrent <N>`.' },
@@ -109,6 +112,8 @@ export const register: Register = (on, options) => {
       baseUrlCustomized: false,
       apiKey: initialKey,
       modelRaw: rawOpts.model,
+      reasoningEffortRaw: rawOpts.reasoning_effort,
+      reasoningEffortCustomized: false,
       maxConcurrentRaw: rawOpts.max_concurrent,
       maxConcurrentCustomized: false,
       wireModeRaw: rawOpts.wire_mode,
@@ -163,6 +168,14 @@ export const register: Register = (on, options) => {
     rt.options.modelRaw = v.value
     return next(e)
   }).catch((_$, e, next) => (next.called ? next(e) : { deny: 'relay: invalid model' }))
+
+  on('config.set', { key: 'relay.reasoning_effort' }, (_$, e, next) => {
+    const v = parseReasoningEffort(e.value)
+    if (!v.ok) return { deny: `relay: ${v.error}` }
+    rt.options.reasoningEffortRaw = v.value
+    rt.options.reasoningEffortCustomized = true
+    return next(e)
+  }).catch((_$, e, next) => (next.called ? next(e) : { deny: 'relay: invalid reasoning_effort' }))
 
   on('config.set', { key: 'relay.max_concurrent' }, (_$, e, next) => {
     const v = parseMaxConcurrent(e.value)
@@ -249,6 +262,7 @@ export const register: Register = (on, options) => {
       cwd?: unknown
       read_only?: unknown
       model?: unknown
+      reasoning_effort?: unknown
       base_url?: unknown
       wire_mode?: unknown
       max_concurrent?: unknown
@@ -283,6 +297,7 @@ export const register: Register = (on, options) => {
       {
         base_url: ev.base_url,
         model: ev.model,
+        reasoning_effort: ev.reasoning_effort,
         wire_mode: ev.wire_mode,
         max_concurrent: ev.max_concurrent,
       },

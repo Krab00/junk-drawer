@@ -10,6 +10,8 @@ export const MAX_WAKE_PREVIEW_CHARS = 2000
 export const MAX_STEP_LOG_ENTRIES = 100
 
 export type WireMode = 'chat_bridge' | 'responses'
+export const VALID_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const
+export type ReasoningEffort = (typeof VALID_REASONING_EFFORTS)[number]
 export type ChildToken = Awaited<ReturnType<EngineInterface['process']['open']>>['token']
 export type FilterMode = 'all' | 'active' | 'done'
 export type TerminalWakeEventType = 'job.done' | 'job.failed' | 'job.cancelled'
@@ -43,6 +45,8 @@ export interface RelayOptionsState {
   baseUrlCustomized: boolean
   apiKey: string
   modelRaw: unknown
+  reasoningEffortRaw: unknown
+  reasoningEffortCustomized: boolean
   maxConcurrentRaw: unknown
   maxConcurrentCustomized: boolean
   wireModeRaw: unknown

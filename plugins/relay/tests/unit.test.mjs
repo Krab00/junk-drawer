@@ -25,12 +25,14 @@ import {
   REDACTED_VALUE,
   SUPPORTED_CONFIG_KEYS,
   SUPPORTED_MODEL_ENTRY_KEYS,
+  VALID_REASONING_EFFORTS,
   collectConfigSecrets,
   ensureRelayDirs,
   formatModelsCatalogForPrompt,
   getUrlOrigin,
   normalizeBaseUrl,
   normalizeModelsCatalog,
+  normalizeReasoningEffort,
   readConfigFile,
   readSafeRegularFile,
   redactConfig,
@@ -156,11 +158,12 @@ describe('config.mjs', () => {
   });
 
   it('validates all supported config keys strictly and rejects unknown or out-of-range values', () => {
-    assert.equal(SUPPORTED_CONFIG_KEYS.length, 11);
+    assert.equal(SUPPORTED_CONFIG_KEYS.length, 12);
     assert.equal(validateConfigEntry('base_url', 'https://api.example.invalid/v1/'), 'https://api.example.invalid/v1');
     assert.equal(validateConfigEntry('api_key', '  relay_tok_123 \n'), 'relay_tok_123');
     assert.equal(validateConfigEntry('api_key_file', './relay.key'), './relay.key');
     assert.equal(validateConfigEntry('model', 'qwen3-coder-next'), 'qwen3-coder-next');
+    assert.equal(validateConfigEntry('reasoning_effort', '  XHIGH '), 'xhigh');
     assert.equal(validateConfigEntry('max_concurrent', '16'), 16);
     assert.equal(validateConfigEntry('wire_mode', 'responses'), 'responses');
     assert.equal(validateConfigEntry('retry_max_attempts', '0'), 0);
@@ -178,6 +181,8 @@ describe('config.mjs', () => {
     assert.throws(() => validateConfigEntry('max_concurrent', '3.5'), /integer/);
     assert.throws(() => validateConfigEntry('max_concurrent', 'abc'), /integer/);
     assert.throws(() => validateConfigEntry('wire_mode', 'grpc'), /Invalid wire_mode/);
+    assert.throws(() => validateConfigEntry('reasoning_effort', 'ultra'), /none, minimal, low, medium, high, xhigh/);
+    assert.throws(() => validateConfigEntry('reasoning_effort', ''), /none, minimal, low, medium, high, xhigh/);
     assert.throws(() => validateConfigEntry('retry_max_attempts', '11'), /between 0 and 10/);
     assert.throws(() => validateConfigEntry('retry_max_wait_ms', '300001'), /between 0 and 300000/);
     assert.throws(() => validateConfigEntry('mcp_idle_ttl_ms', '-5'), /between 0 and 86400000/);
@@ -776,6 +781,7 @@ describe('multi-model catalog (config.mjs + app-server.mjs)', () => {
       'api_key',
       'api_key_file',
       'wire_mode',
+      'reasoning_effort',
       'max_concurrent',
     ]);
 
@@ -2583,6 +2589,211 @@ describe('RLY-09 hardening: bridge 503/cached_tokens, linked worktree writableRo
       assert.equal(midRes.action, 'turn_followup_queued');
       assert.equal(manager.modelActiveSlots.get('mistral-nano'), 1);
       assert.equal(manager.activeSlots, 2);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+});
+
+describe('RLY-10: reasoning_effort config, precedence, thread/turn forwarding, and reload', () => {
+  it('validates VALID_REASONING_EFFORTS, normalizes case/whitespace, rejects invalid values, and enforces exact precedence', () => {
+    assert.deepEqual(VALID_REASONING_EFFORTS, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
+    for (const level of VALID_REASONING_EFFORTS) {
+      assert.equal(normalizeReasoningEffort(`  ${level.toUpperCase()}  `), level);
+    }
+    for (const bad of ['', '   ', 'ultra', 'max', 'high\nlow', 42, null, {}]) {
+      assert.throws(
+        () => normalizeReasoningEffort(bad),
+        /expected one of none, minimal, low, medium, high, xhigh/,
+        `expected rejection for ${JSON.stringify(bad)}`,
+      );
+    }
+    assert.throws(
+      () => validateModelEntry('bad-eff', { description: 'bad', reasoning_effort: 'turbo' }),
+      /reasoning_effort for model "bad-eff".*none, minimal, low, medium, high, xhigh/,
+    );
+
+    const tmp = makeTmpDir('relay-rly10-prec-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true, mode: 0o700 });
+    const cfgFile = path.join(relayHome, 'config.json');
+
+    // Unset everywhere -> null & source 'unset'
+    fs.writeFileSync(cfgFile, JSON.stringify({ base_url: 'http://127.0.0.1:9000/v1' }), { mode: 0o600 });
+    const dUnset = resolveConfigWithDetails({}, { HOME: tmp });
+    assert.equal(dUnset.config.reasoning_effort, null);
+    assert.equal(dUnset.sources.reasoning_effort, 'unset');
+    assert.equal(redactConfig(dUnset.config).reasoning_effort, null);
+
+    // Full precedence: per-call flag > matched model profile > RELAY_REASONING_EFFORT env > config.json top-level > unset
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        base_url: 'http://127.0.0.1:9000/v1',
+        reasoning_effort: 'low',
+        models: {
+          fast: { model: 'raw-fast', description: 'Fast model without override' },
+          deep: { model: 'raw-deep', description: 'Deep model', reasoning_effort: 'high' },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const dGlobal = resolveConfigWithDetails({ model: 'fast' }, { HOME: tmp });
+    assert.equal(dGlobal.config.reasoning_effort, 'low');
+    assert.equal(dGlobal.sources.reasoning_effort, 'config_file');
+    assert.equal(redactConfig(dGlobal.config).reasoning_effort, 'low');
+
+    const dEnv = resolveConfigWithDetails(
+      { model: 'fast' },
+      { HOME: tmp, RELAY_REASONING_EFFORT: ' Medium ' },
+    );
+    assert.equal(dEnv.config.reasoning_effort, 'medium');
+    assert.equal(dEnv.sources.reasoning_effort, 'env:RELAY_REASONING_EFFORT');
+
+    const dProfile = resolveConfigWithDetails(
+      { model: 'deep' },
+      { HOME: tmp, RELAY_REASONING_EFFORT: 'minimal' },
+    );
+    assert.equal(dProfile.config.reasoning_effort, 'high');
+    assert.equal(dProfile.sources.reasoning_effort, 'model_profile');
+
+    const dFlag = resolveConfigWithDetails(
+      { model: 'deep', reasoning_effort: 'XHIGH' },
+      { HOME: tmp, RELAY_REASONING_EFFORT: 'minimal' },
+    );
+    assert.equal(dFlag.config.reasoning_effort, 'xhigh');
+    assert.equal(dFlag.sources.reasoning_effort, 'flag');
+
+    const catalog = normalizeModelsCatalog({
+      fast: { model: 'raw-fast', description: 'Fast model' },
+      deep: { model: 'raw-deep', description: 'Deep model', reasoning_effort: 'high' },
+    });
+    const redactedCatalog = redactModelsCatalog(catalog, 'fast');
+    assert.equal(redactedCatalog[0].reasoning_effort, null);
+    assert.equal(redactedCatalog[1].reasoning_effort, 'high');
+    const promptBlock = formatModelsCatalogForPrompt(catalog, 'fast');
+    assert.match(promptBlock, /- fast \(default\) \[raw-fast\]: Fast model/);
+    assert.match(promptBlock, /- deep \[raw-deep\] \(effort high\): Deep model/);
+  });
+
+  it('RelayJobManager sets per-thread model_reasoning_effort & per-turn effort, isolates concurrent jobs, omits when unset, validates before slot acquisition, and reloads config', async () => {
+    const tmp = makeTmpDir('relay-rly10-mgr-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true, mode: 0o700 });
+    const cfgFile = path.join(relayHome, 'config.json');
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        base_url: 'http://127.0.0.1:1/v1',
+        models: {
+          plain: { model: 'raw-plain', description: 'No effort set' },
+          deep: { model: 'raw-deep', description: 'High effort', reasoning_effort: 'high' },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const env = { HOME: tmp };
+    const startupCfg = resolveConfig({}, env);
+    const fakeBridge = {
+      baseUrl: 'http://127.0.0.1:1',
+      port: 1,
+      token: 'bridge-tok-rly10',
+      registerRoute: (id) => `http://127.0.0.1:1/r/${id}`,
+      unregisterRoute: () => {},
+      bindThread: () => {},
+      unbindThread: () => {},
+    };
+    const threadStarts = [];
+    const turnStarts = [];
+    const manager = new RelayJobManager({ config: startupCfg, bridge: fakeBridge, env });
+    manager.codex.ensureStarted = async () => {};
+    manager.codex.request = async (method, params) => {
+      if (method === 'thread/start') {
+        threadStarts.push(params);
+        return { thread: { id: `thr_r10_${threadStarts.length}` } };
+      }
+      if (method === 'turn/start') {
+        turnStarts.push(params);
+        return { turn: { id: `turn_r10_${turnStarts.length}` } };
+      }
+      return {};
+    };
+
+    try {
+      // Invalid reasoning_effort rejected before acquiring slot.
+      await assert.rejects(
+        () => manager.start({ prompt: 'bad', cwd: tmp, read_only: true, reasoning_effort: 'ultra' }),
+        /expected one of none, minimal, low, medium, high, xhigh/,
+      );
+      assert.equal(manager.activeSlots, 0);
+      assert.equal(manager.jobs.size, 0);
+
+      // 1. Unset everywhere -> omit model_reasoning_effort and effort.
+      const jUnset = await manager.start({ prompt: 'unset', cwd: tmp, read_only: true, model: 'plain' });
+      await manager.jobs.get(jUnset.job_id)._turnPromise;
+      assert.equal(manager.status(jUnset.job_id).reasoning_effort, null);
+      assert.equal('model_reasoning_effort' in threadStarts[0].config, false);
+      assert.equal('effort' in turnStarts[0], false);
+
+      // 2. Concurrent jobs: profile default ('high') and per-call override ('none') never interfere.
+      const [jDeep, jOverride] = await Promise.all([
+        manager.start({ prompt: 'deep default', cwd: tmp, read_only: true, model: 'deep' }),
+        manager.start({ prompt: 'override none', cwd: tmp, read_only: true, model: 'deep', reasoning_effort: 'NONE' }),
+      ]);
+      await Promise.all([
+        manager.jobs.get(jDeep.job_id)._turnPromise,
+        manager.jobs.get(jOverride.job_id)._turnPromise,
+      ]);
+      assert.equal(manager.status(jDeep.job_id).reasoning_effort, 'high');
+      assert.equal(manager.status(jOverride.job_id).reasoning_effort, 'none');
+      const deepThread = threadStarts.find((t) => t.config.model_reasoning_effort === 'high');
+      const noneThread = threadStarts.find((t) => t.config.model_reasoning_effort === 'none');
+      assert.ok(deepThread && noneThread);
+      const deepTurn = turnStarts.find((t) => t.effort === 'high');
+      const noneTurn = turnStarts.find((t) => t.effort === 'none');
+      assert.ok(deepTurn && noneTurn);
+
+      // 3. reloadConfig picks up updated global reasoning_effort and fails closed on invalid config.
+      fs.writeFileSync(
+        cfgFile,
+        JSON.stringify({
+          base_url: 'http://127.0.0.1:1/v1',
+          reasoning_effort: 'minimal',
+          models: {
+            plain: { model: 'raw-plain', description: 'No effort set' },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const reloaded = manager.reloadConfig();
+      assert.equal(reloaded.reasoning_effort, 'minimal');
+      const jReloaded = await manager.start({ prompt: 'after reload', cwd: tmp, read_only: true, model: 'plain' });
+      await manager.jobs.get(jReloaded.job_id)._turnPromise;
+      assert.equal(manager.status(jReloaded.job_id).reasoning_effort, 'minimal');
+      assert.equal(threadStarts.at(-1).config.model_reasoning_effort, 'minimal');
+      assert.equal(turnStarts.at(-1).effort, 'minimal');
+
+      fs.writeFileSync(
+        cfgFile,
+        JSON.stringify({ base_url: 'http://127.0.0.1:1/v1', reasoning_effort: 'invalid' }),
+        { mode: 0o600 },
+      );
+      assert.throws(() => manager.reloadConfig(), /none, minimal, low, medium, high, xhigh/);
+      assert.equal(manager.config.reasoning_effort, 'minimal');
+
+      // 4. Bridge translation forwards trimmed reasoning.effort -> reasoning_effort, omits when unset.
+      const withEffort = responsesToChatCompletionsBody(
+        { model: 'm', input: [{ role: 'user', content: 'hi' }], reasoning: { effort: ' xhigh ' } },
+        'fallback',
+      );
+      assert.equal(withEffort.reasoning_effort, 'xhigh');
+      const withoutEffort = responsesToChatCompletionsBody(
+        { model: 'm', input: [{ role: 'user', content: 'hi' }] },
+        'fallback',
+      );
+      assert.equal('reasoning_effort' in withoutEffort, false);
     } finally {
       await manager.shutdown();
     }
