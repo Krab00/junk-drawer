@@ -3,8 +3,8 @@
 # Inspired by cloudflare/security-audit-skill (MIT, Copyright (c) 2025-2026 Cloudflare, Inc.); no text copied.
 # Deps: bash + jq.
 #   security-gate <out dir> [--threshold informational|low|medium|high|critical]
-#       Reads <out dir>/findings.json and <out dir>/run.json, checks their shape (required keys, enums, counts that
-#       match the findings: one per verdict, candidates = their sum, hardening a number), then prints ONE line and exits:
+#       Reads <out dir>/findings.json and <out dir>/run.json, checks their shape (required keys, optional files_unread,
+#       enums, counts that match the findings: one per verdict, candidates = their sum, hardening a number), then prints ONE line and exits:
 #         SECURITY: FAIL ...        exit 1  a `confirmed` finding at or above the threshold
 #         SECURITY: INCOMPLETE ...  exit 2  a file missing or invalid, or run.json status is not complete
 #         SECURITY: PASS ...        exit 0  otherwise
@@ -78,6 +78,13 @@ errors=$(jq -rn --slurpfile F "$f" --slurpfile R "$r" '
     (if ($run.status | IN("complete","incomplete")) then [] else ["run.json: bad status \($run.status)"] end) +
     (if ($run.files_reviewed | type) == "array" and ($run.files_reviewed | all(str)) then [] else
       ["run.json: files_reviewed must be an array of strings"] end) +
+    (if ($run | has("files_unread")) then
+       if ($run.files_unread | type) != "array" or (($run.files_unread | all(nestr)) | not)
+       then ["run.json: files_unread must be an array of non-empty strings"]
+       elif $run.status == "complete" and ($run.files_unread | length) > 0
+       then ["run.json: status cannot be complete when files_unread is non-empty"]
+       else [] end
+     else [] end) +
     (if ($run.counts | type) != "object" then ["run.json: counts must be an object"]
      elif ($fs | type) != "array" then []
      else ([$fs[] | select(type == "object" and (.verdict | IN("confirmed","needs_validation","rejected")))]

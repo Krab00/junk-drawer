@@ -51,8 +51,16 @@ files you write.
    Read the code as of its head: in the checkout you were given when it is at that head, else
    `git show <head>:<path>`. `paths`/`repo`:
    `head_sha` = `git rev-parse HEAD`, `base_sha` = null; `repo` lists `git ls-files` and skips
-   vendored, generated, lock, binary and test-fixture files. Over the budget → review the files
-   nearest an entry point first, and every file you could not review makes the run `incomplete`.
+   vendored, generated, lock, binary and test-fixture files. Over the budget → review the files nearest an entry
+   point first up to the budget; every in-scope file you could not read in depth (skipped files, and files only grepped
+   or partially scanned beyond the budget) goes into `files_unread` in `run.json` as a plain repo-relative file path
+   (not a unit slug) and makes the run `incomplete`.
+   **Running alone above budget.** If you run directly on a scope larger than your budget (for example `repo` over 60
+   files, or an explicit `budget` from the caller), do not read past the budget or drop files silently: audit the files
+   nearest an entry point first up to the budget, return the unread list via `files_unread` in `<out dir>/run.json` (and
+   list those files in `security-auditor.md`) while keeping your final message as the single `security-gate` line, and
+   end `incomplete` so the caller can resume over `files_unread` as `paths` units (passing your `findings.json` as known
+   findings).
 2. **Recon, only what the scope touches.** In a few lines of notes (your own context, not a file):
    the entry points the scope adds or changes (HTTP routes, CLI args, hook/stdin payloads, message
    handlers, file and env reads, webhook/CI triggers, LLM tool calls), the trust boundaries they
@@ -160,13 +168,16 @@ raise them again), every key present:
  "base_sha": "<sha or null>", "head_sha": "<sha>", "threshold": "<as used>",
  "status": "complete|incomplete", "incomplete_reason": "<only when incomplete>",
  "counts": {"candidates": 0, "confirmed": 0, "needs_validation": 0, "rejected": 0, "hardening": 0},
- "refuter_calls": 0, "files_reviewed": ["..."]}
+ "refuter_calls": 0, "files_reviewed": ["..."], "files_unread": ["..."]}
 ```
 
 `counts.confirmed|needs_validation|rejected` must equal the findings of that verdict, and
 `counts.candidates` = the survivors of your gate, `impact-doubt` ones included, so it equals their sum
 (the gate checks both). `counts.hardening` = the number of hardening bullets in the report.
 `files_reviewed` lists partial or grep-only reads with a range note (`src/a.ts (lines 1-200)`).
+`files_unread` lists every in-scope file not read in depth as a plain repo-relative file path (never a unit slug and
+without range notes) whenever `status` is `incomplete` (or `[]` if the run is `incomplete` only because a candidate went
+unrefuted); omit it or write `[]` when `complete`. A `complete` run must never have a non-empty `files_unread`.
 `incomplete` whenever a scoped file went unread, the budget cut the review short, or a candidate at
 or above the threshold went unrefuted. `incomplete_reason` is a short cause with no finding detail (no trace,
 scenario or fix): it may be published.
@@ -174,7 +185,7 @@ scenario or fix): it may be published.
 `security-auditor.md` — the human report, short: scope and SHAs, status, a table of confirmed and
 needs_validation findings (id, severity, class, location, one-line title), per confirmed finding the
 exploit scenario and the fix in two or three lines, then the hardening notes as bullets, then the
-files not reviewed. List every hardening note you met, not a sample: each weakness with no attacker
+files not reviewed (matching `files_unread` in `run.json`). List every hardening note you met, not a sample: each weakness with no attacker
 path, each guard that is not a boundary, each candidate you dropped at your gate, one bullet with its
 `file:line` and why it is not a finding. Never name it `REPORT.md` or anything starting with report,
 summary, findings or analysis: Claude Code refuses such Writes from a subagent.
