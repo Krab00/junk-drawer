@@ -7,7 +7,7 @@ import type { CommandRunResult, EngineInterface, On, RenderInput, ToolCallInput 
 import type { JunkdOrchField as OrchField, JunkdValue } from '../types'
 import type { HideInput, OpenInput, SetResult, ShowInput } from './feature'
 import { isSets, shutSet } from './set'
-import { O, PREFIX, applyOrchSettings, coerce, guardActive, isField, orchGuard, orchSpawn, recipient, transcriptTokens, type AgentRecord, type OrchState } from './orch-lib'
+import { O, PREFIX, applyOrchSettings, coerce, guardActive, isField, orchGuard, orchSpawn, pluginBinDir, recipient, transcriptTokens, type AgentRecord, type OrchState } from './orch-lib'
 import { orchView, stagesView, type Els } from './orch-views'
 import { STAGE_MODEL_FIELD, declaresSecurity, hasModelFlags, hasStageFlags, isRun, isUnattended, nextStageModel, stageArgs, stageRows, unsupportedBackend, type StageRow } from './orch-stages'
 import { configKey, configKeys, fieldOf, groupOptions, keyOf } from './settings'
@@ -96,7 +96,6 @@ async function placed($: $, path: string): Promise<string | undefined> {
 // A Read, Write, Edit or WorkerStart path as it lands, with the config dir, the plugin's bin/, the repo and any
 // extra protected dirs resolved alike (a dir that doesn't resolve keeps its spelling).
 const stripSlash = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') || '/' : p)
-const pluginBinDir = (root: string) => (root && stripSlash(root) !== '/' ? `${stripSlash(root)}/bin/` : '')
 async function orchPlace($: $, path: string, cfg: string, repo: string, protectedDirs?: string[]): Promise<OrchState['placed']> {
   const to = path.startsWith('/') ? await placed($, path) : undefined
   if (to === undefined) return null

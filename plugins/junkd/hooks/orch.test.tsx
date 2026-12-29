@@ -6,7 +6,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { Engine, Mounted, Plugin } from 'claude-code/testing'
 import type { Args, On } from 'claude-code'
-import { O, ORCH_MODEL_DEFAULTS, ORCH_MODEL_FIELDS, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, parseStageModel, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
+import { O, ORCH_MODEL_DEFAULTS, ORCH_MODEL_FIELDS, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, parseStageModel, pluginBinDir, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
 import { orchCatchDeny } from './orch'
 import { rowsOf } from './settings'
 import { declaresSecurity, hasModelFlags, hasStageFlags, isRun, isUnattended, modelArgs, nextStageModel, stageArgs, stageRows, unsupportedBackend } from './orch-stages'
@@ -272,7 +272,7 @@ test("ADHOC-7: Read allows this plugin's own skills/ .md files only; escapes, ot
   expect(read('/p/skills/orch/SKILL.md', { placed: null })).toMatch(/can't be placed/)
 
   // Missing, malformed, or root binDir fails closed (no CLAUDE_PLUGIN_ROOT fallback)
-  for (const binDir of ['', '/bin/', '//bin/', '/', 'bin/', '/p/bin', '/p/../q/bin/']) {
+  for (const binDir of ['', '/bin/', '//bin/', '/', 'bin/', '/p/bin', '/p/binx', '/p/bin//', '/p/../q/bin/']) {
     expect(read('/p/skills/orch/SKILL.md', { binDir }), `binDir=${JSON.stringify(binDir)}`).toContain(denyText)
   }
   expect(read('/skills/a.md', { binDir: '/bin/' })).toContain(denyText)
@@ -285,6 +285,14 @@ test("ADHOC-7: Read allows this plugin's own skills/ .md files only; escapes, ot
   }
   expect(orchGuard(main('Grep', { pattern: 'x', path: '/p/skills/orch/SKILL.md' }), st(), on_)).toMatch(/may not run Grep/)
   expect(orchGuard(main('Bash', { command: 'cat /p/skills/orch/SKILL.md' }), st(), on_)).toMatch(/may not run Bash/)
+})
+
+test('ADHOC-7: pluginBinDir rejects empty and root plugin roots and normalizes trailing slashes', () => {
+  expect(pluginBinDir('')).toBe('')
+  expect(pluginBinDir('/')).toBe('')
+  expect(pluginBinDir('///')).toBe('')
+  expect(pluginBinDir('/p')).toBe('/p/bin/')
+  expect(pluginBinDir('/p/')).toBe('/p/bin/')
 })
 
 test('Write: the Read roots or a new .md file; never settings, loaded config, a .claude dir, the plugin or a .. path', () => {

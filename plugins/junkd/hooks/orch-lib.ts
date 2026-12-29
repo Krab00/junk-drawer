@@ -289,6 +289,11 @@ const inRoots = (path: string, cfg: string) => {
 
 // The repo's task store (.orch/: the config, the task files, notes), which /junkd:orch reads and writes first.
 const inStore = (path: string, repo: string) => repo !== '' && under(path, `${repo}/.orch`)
+// `${plugin root}/bin/` for a non-empty, non-root plugin root; '' otherwise.
+export const pluginBinDir = (root: string): string => {
+  const trimmed = root.length > 1 ? root.replace(/\/+$/, '') || '/' : root
+  return root && trimmed !== '/' ? `${trimmed}/bin/` : ''
+}
 // This plugin's root, derived from binDir (`${plugin root}/bin/`). '' when binDir is empty, malformed, or `/`.
 const pluginRootOf = (binDir: string): string => {
   if (!binDir.startsWith('/') || !binDir.endsWith('/bin/')) return ''
