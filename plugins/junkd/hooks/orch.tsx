@@ -96,17 +96,18 @@ async function placed($: $, path: string): Promise<string | undefined> {
 // A Read, Write, Edit or WorkerStart path as it lands, with the config dir, the plugin's bin/, the repo and any
 // extra protected dirs resolved alike (a dir that doesn't resolve keeps its spelling).
 const stripSlash = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') || '/' : p)
+const pluginBinDir = (root: string) => (root && stripSlash(root) !== '/' ? `${stripSlash(root)}/bin/` : '')
 async function orchPlace($: $, path: string, cfg: string, repo: string, protectedDirs?: string[]): Promise<OrchState['placed']> {
   const to = path.startsWith('/') ? await placed($, path) : undefined
   if (to === undefined) return null
-  const root = (await realPath($, $.plugin.root)) ?? $.plugin.root
+  const root = $.plugin.root ? ((await realPath($, $.plugin.root)) ?? $.plugin.root) : ''
   const resolvedProtected = protectedDirs
     ? await Promise.all(protectedDirs.map(async p => (await placed($, stripSlash(p))) ?? (await realPath($, p)) ?? p))
     : undefined
   return {
     path: to,
     configDir: (await realPath($, cfg)) ?? cfg,
-    binDir: `${root.replace(/\/$/, '')}/bin/`,
+    binDir: pluginBinDir(root),
     repo: repo && ((await realPath($, repo)) ?? repo),
     ...(resolvedProtected ? { protectedDirs: resolvedProtected } : {}),
   }
@@ -191,7 +192,7 @@ async function orchCheck($: $, e: { tool: string; agentId?: string; [k: string]:
     : workerPlaceTarget !== undefined
       ? await orchPlace($, workerPlaceTarget, cfg, repo, protectedDirs)
       : undefined
-  return orchGuard(e, { model, binDir: `${$.plugin.root}/bin/`, configDir: cfg, repo, cwd: sessionCwd, protectedDirs, exists, agent, placed: where })
+  return orchGuard(e, { model, binDir: pluginBinDir($.plugin.root ?? ''), configDir: cfg, repo, cwd: sessionCwd, protectedDirs, exists, agent, placed: where })
 }
 
 // ------------------------------------------------------------------ settings
