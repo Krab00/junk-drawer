@@ -45,6 +45,8 @@ const HINTS: Record<OrchField, string> = {
   delegate_tools: 'exact external tool names the main loop may call (comma-separated; empty = none)',
   model_task_draft: 'model for task-draft roles (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
   model_implement: 'model for implementer / lead-implementer (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
+  model_implement_critical: 'model for critical tasks in round 1 (and fix rounds when model_implement_fix is default)',
+  model_implement_fix: 'model for fix rounds r2..rR (overrides model_implement_critical and model_implement)',
   model_verify: 'model for verify-coordinator (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
   model_ui: 'model for ui-reviewer (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
   model_test_plan: 'model for test-planner (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
@@ -52,6 +54,7 @@ const HINTS: Record<OrchField, string> = {
   model_direction: 'model for direction check (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
   model_pr_monitor: 'model for pr-monitor (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
   model_ops: 'model for orch-ops (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
+  concurrency_budgets: 'mixed pool caps (empty/none/default, or native=<1-64>,relay:<alias>=<1-64>)',
 }
 
 // The engine empties a field on Enter and only puts `value` back when it changed, so every Enter draws the field

@@ -6,7 +6,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { Engine, Mounted, Plugin } from 'claude-code/testing'
 import type { Args, EngineInterface, On, ToolCallInput } from 'claude-code'
-import { O, ORCH_MODEL_DEFAULTS, ORCH_MODEL_FIELDS, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, parseStageModel, pluginBinDir, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
+import { O, ORCH_MODEL_DEFAULTS, ORCH_MODEL_FIELDS, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, parseConcurrencyBudgets, parseStageModel, pluginBinDir, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
 import { orchCatchDeny, orchToolDeny } from './orch'
 import { rowsOf } from './settings'
 import { declaresSecurity, hasModelFlags, hasStageFlags, isRun, isUnattended, modelArgs, nextStageModel, stageArgs, stageRows, unsupportedBackend } from './orch-stages'
@@ -19,7 +19,7 @@ const OPUS = 'claude-opus-5-5'
 const BIN = '/p/bin/'
 const RELAY_TOOLS = ['mcp__relay__WorkerStart', 'mcp__relay__WorkerSend', 'mcp__relay__WorkerStatus', 'mcp__relay__WorkerCancel', 'mcp__relay__WorkerDoctor'] as const
 const DEFAULT_DELEGATE_TOOLS = RELAY_TOOLS.join(',')
-const on_: OrchValues = { enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, ...ORCH_MODEL_DEFAULTS }
+const on_: OrchValues = { enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, concurrency_budgets: '', ...ORCH_MODEL_DEFAULTS }
 const main = (tool: string, args: Record<string, unknown> = {}) => ({ tool, ...args })
 const REPO = '/repo'
 const st = (s: Partial<OrchState> = {}): OrchState => ({ model: FABLE, binDir: BIN, configDir: CFG, repo: REPO, ...s })
@@ -701,11 +701,11 @@ test('T35: a recipient is trimmed and its id read in lower case, so a known suba
 
 test('settings: defaults for missing or wrong types, the number rows clamped to their bounds at load', () => {
   applyOrchSettings({})
-  expect({ ...O }).toEqual({ enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, ...ORCH_MODEL_DEFAULTS })
-  applyOrchSettings({ enabled: false, guard: 'always', implementer_ctx_k: 5000, allow_fable_agents: true, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 99, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 121, stall_minutes: 500, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One, mcp__b__Two', model_implement: 'sonnet', model_verify: 'Gemini Helium (High)', model_ops: 'relay:mistral-nano' })
-  expect({ ...O }).toEqual({ enabled: false, guard: 'always', allow_fable_agents: true, implementer_ctx_k: 1000, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 10, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 120, stall_minutes: 120, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One,mcp__b__Two', ...ORCH_MODEL_DEFAULTS, model_implement: 'sonnet', model_verify: 'Gemini Helium (High)', model_ops: 'relay:mistral-nano' })
-  applyOrchSettings({ enabled: 'yes', guard: 'sometimes', implementer_ctx_k: 10.4, allow_fable_agents: 'yes', ui_review: 'no', monitor_pr: 'on', inject_rules: 1, rounds: 0, claude_md: 'true', watchdog: 'on', idle_stop: 1, idle_stop_minutes: 0, stall_minutes: 'x', auto_merge: 'on', merge_method: 'fast-forward', auto_merge_allow_pm_review: 1, delegate_tools: 42, model_implement: 'opus; rm -rf /', model_verify: 123 })
-  expect({ ...O }).toEqual({ enabled: false, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 50, ui_review: false, monitor_pr: false, inject_rules: false, rounds: 1, claude_md: false, watchdog: false, idle_stop: false, idle_stop_minutes: 1, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, ...ORCH_MODEL_DEFAULTS })
+  expect({ ...O }).toEqual({ enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, concurrency_budgets: '', ...ORCH_MODEL_DEFAULTS })
+  applyOrchSettings({ enabled: false, guard: 'always', implementer_ctx_k: 5000, allow_fable_agents: true, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 99, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 121, stall_minutes: 500, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One, mcp__b__Two', concurrency_budgets: 'native=3, relay:deepseek-41-flash=2', model_implement: 'sonnet', model_implement_critical: 'opus', model_implement_fix: 'relay:deepseek-41-flash', model_verify: 'Gemini Helium (High)', model_ops: 'relay:mistral-nano' })
+  expect({ ...O }).toEqual({ enabled: false, guard: 'always', allow_fable_agents: true, implementer_ctx_k: 1000, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 10, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 120, stall_minutes: 120, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One,mcp__b__Two', concurrency_budgets: 'native=3,relay:deepseek-41-flash=2', ...ORCH_MODEL_DEFAULTS, model_implement: 'sonnet', model_implement_critical: 'opus', model_implement_fix: 'relay:deepseek-41-flash', model_verify: 'Gemini Helium (High)', model_ops: 'relay:mistral-nano' })
+  applyOrchSettings({ enabled: 'yes', guard: 'sometimes', implementer_ctx_k: 10.4, allow_fable_agents: 'yes', ui_review: 'no', monitor_pr: 'on', inject_rules: 1, rounds: 0, claude_md: 'true', watchdog: 'on', idle_stop: 1, idle_stop_minutes: 0, stall_minutes: 'x', auto_merge: 'on', merge_method: 'fast-forward', auto_merge_allow_pm_review: 1, delegate_tools: 42, concurrency_budgets: 'native=0', model_implement: 'opus; rm -rf /', model_implement_critical: 'relay:bad name', model_implement_fix: '$(id)', model_verify: 123 })
+  expect({ ...O }).toEqual({ enabled: false, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 50, ui_review: false, monitor_pr: false, inject_rules: false, rounds: 1, claude_md: false, watchdog: false, idle_stop: false, idle_stop_minutes: 1, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, concurrency_budgets: '', ...ORCH_MODEL_DEFAULTS })
   // claude_md at load, one assertion per value: only a JSON true is on (the default is off)
   for (const [v, want] of [[true, true], [undefined, false], [false, false], ['true', false], ['on', false], [1, false], [null, false]] as const) {
     applyOrchSettings(v === undefined ? {} : { claude_md: v })
@@ -803,7 +803,7 @@ test('coerce: one check for every write path; the exact bounds of the number row
 })
 
 test("SCHEMA is settings.ts's orch rows, by field and in manifest order: enabled first, the guard and the merge method the choice rows", () => {
-  expect(SCHEMA.map(f => f.key)).toEqual(['enabled', 'guard', 'allow_fable_agents', 'implementer_ctx_k', 'ui_review', 'monitor_pr', 'inject_rules', 'rounds', 'claude_md', 'dashboard_refresh', 'dashboard_window_h', 'watchdog', 'idle_stop', 'idle_stop_minutes', 'stall_minutes', 'auto_merge', 'merge_method', 'auto_merge_allow_pm_review', 'delegate_tools', ...ORCH_MODEL_FIELDS])
+  expect(SCHEMA.map(f => f.key)).toEqual(['enabled', 'guard', 'allow_fable_agents', 'implementer_ctx_k', 'ui_review', 'monitor_pr', 'inject_rules', 'rounds', 'claude_md', 'dashboard_refresh', 'dashboard_window_h', 'watchdog', 'idle_stop', 'idle_stop_minutes', 'stall_minutes', 'auto_merge', 'merge_method', 'auto_merge_allow_pm_review', 'delegate_tools', ...ORCH_MODEL_FIELDS, 'concurrency_budgets'])
   expect(SCHEMA.map(f => ({ ...f, key: `orch_${f.key}` }))).toEqual(rowsOf('orch').map(({ group: _g, field: _f, ...f }) => f))
   expect(SCHEMA.filter(f => f.options).map(f => [f.key, f.options])).toEqual([['guard', ['fable', 'always', 'off']], ['merge_method', ['squash', 'merge', 'rebase']]])
   expect(SCHEMA.filter(f => f.key.startsWith('auto_merge') || f.key === 'merge_method').map(f => [f.key, f.default, f.main])).toEqual([['auto_merge', false, false], ['merge_method', 'merge', false], ['auto_merge_allow_pm_review', false, false]])
@@ -854,6 +854,53 @@ test('stage model validation: parseStageModel & coerce accept default/native/nam
     expect(parseStageModel(bad), String(bad)).toBeUndefined()
     const c = coerce('model_implement', bad)
     expect(c.error, String(bad)).toMatch(/not a valid model_implement/)
+  }
+})
+
+test('concurrency budget validation: parseConcurrencyBudgets & coerce accept empty/none/default and unique pool caps in 1..64', () => {
+  for (const [raw, want] of [
+    ['', ''],
+    ['   ', ''],
+    ['none', ''],
+    ['NONE', ''],
+    ['default', ''],
+    [' DEFAULT ', ''],
+    ['native=1', 'native=1'],
+    ['Native=64', 'native=64'],
+    ['native=3, relay:deepseek-41-flash=2, relay:mistral-nano=2', 'native=3,relay:deepseek-41-flash=2,relay:mistral-nano=2'],
+    ['relay:model.v1_2/a:b=02', 'relay:model.v1_2/a:b=2'],
+  ] as const) {
+    expect(parseConcurrencyBudgets(raw), raw).toBe(want)
+    expect(coerce('concurrency_budgets', raw), raw).toEqual({ value: want })
+  }
+  for (const bad of [
+    'native=0',
+    'native=65',
+    'native=-1',
+    'native=+2',
+    'native=1.5',
+    'native=abc',
+    'native=',
+    'native',
+    'native=2=3',
+    'native=2,',
+    ',native=2',
+    'native=2,,relay:a=1',
+    'opus=2',
+    'RELAY:deepseek-41-flash=2',
+    'relay:=2',
+    'relay:bad name=2',
+    'native=2,NATIVE=3',
+    'relay:a=1,relay:a=2',
+    'native=2\nrelay:a=1',
+    123,
+    true,
+    null,
+    ['native=2'],
+  ]) {
+    expect(parseConcurrencyBudgets(bad), String(bad)).toBeUndefined()
+    const c = coerce('concurrency_budgets', bad)
+    expect(c.error, String(bad)).toMatch(/not a valid concurrency_budgets/)
   }
 })
 
@@ -1794,7 +1841,7 @@ test("the script's answer: an updated line is a toast, up to date or skipped is 
 
 // ------------------------------------------------------------------ $.junkd's orch rows and the pane
 
-const MANIFEST_KEYS = ['orch_enabled', 'orch_guard', 'orch_allow_fable_agents', 'orch_implementer_ctx_k', 'orch_ui_review', 'orch_monitor_pr', 'orch_inject_rules', 'orch_rounds', 'orch_claude_md', 'orch_dashboard_refresh', 'orch_dashboard_window_h', 'orch_watchdog', 'orch_idle_stop', 'orch_idle_stop_minutes', 'orch_stall_minutes', 'orch_auto_merge', 'orch_merge_method', 'orch_auto_merge_allow_pm_review', 'orch_delegate_tools', ...ORCH_MODEL_FIELDS.map(f => `orch_${f}`)]
+const MANIFEST_KEYS = ['orch_enabled', 'orch_guard', 'orch_allow_fable_agents', 'orch_implementer_ctx_k', 'orch_ui_review', 'orch_monitor_pr', 'orch_inject_rules', 'orch_rounds', 'orch_claude_md', 'orch_dashboard_refresh', 'orch_dashboard_window_h', 'orch_watchdog', 'orch_idle_stop', 'orch_idle_stop_minutes', 'orch_stall_minutes', 'orch_auto_merge', 'orch_merge_method', 'orch_auto_merge_allow_pm_review', 'orch_delegate_tools', ...ORCH_MODEL_FIELDS.map(f => `orch_${f}`), 'orch_concurrency_budgets']
 
 test("$.junkd: the orch calls answer; schema's orch rows mirror the manifest; get answers the defaults; guard is the choice row", WITH_FRAME, async ($, on) => {
   world(on)

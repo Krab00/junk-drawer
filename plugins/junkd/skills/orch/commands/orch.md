@@ -1,6 +1,6 @@
 ---
-description: "Project-agnostic orchestration loop: pick tasks from the canonical store, delegate implementation + verification to subagents, gate every acceptance criterion on tool evidence, round-cap the fix loop, open draft PRs (merged only by the opt-in auto-merge after its fail-closed gate). Config-driven via .orch/config.md. Usage: /junkd:orch <free text> | free [<text|tracker URL|tracker key|run id>] | <ID...> | batch [N] | chain [N] | all [--base <b>] [--rounds R] [--deep] [--models <spec>] [--hotfix] [--single-pr[=<b>]] [--auto-merge | --no-auto-merge] [--skip <ids|none>] [--with <ids>]"
-argument-hint: "[<free text> | free [<text|URL|key|run id>] | <ID...> | batch [N] | chain [N] | all | panel | watchdog [on|off]] [--rounds R] [--base <branch>] [--deep] [--models <spec>] [--hotfix] [--single-pr[=<branch>]] [--auto-merge | --no-auto-merge] [--skip <ids|none>] [--with <ids>]"
+description: "Project-agnostic orchestration loop: pick tasks from the canonical store, delegate implementation + verification to subagents, gate every acceptance criterion on tool evidence, round-cap the fix loop, open draft PRs (merged only by the opt-in auto-merge after its fail-closed gate). Config-driven via .orch/config.md. Usage: /junkd:orch <free text> | free [<text|tracker URL|tracker key|run id>] | <ID...> | batch [N] | chain [N] | all [--base <b>] [--rounds R] [--deep] [--models <spec>] [--budgets <spec|none>] [--hotfix] [--single-pr[=<b>]] [--auto-merge | --no-auto-merge] [--skip <ids|none>] [--with <ids>]"
+argument-hint: "[<free text> | free [<text|URL|key|run id>] | <ID...> | batch [N] | chain [N] | all | panel | watchdog [on|off]] [--rounds R] [--base <branch>] [--deep] [--models <spec>] [--budgets <spec|none>] [--hotfix] [--single-pr[=<branch>]] [--auto-merge | --no-auto-merge] [--skip <ids|none>] [--with <ids>]"
 allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-state:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-worktree:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-deps:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-sync:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/orch-watch:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/pr-wait:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/pr-checks:*), Bash(git:*), Bash(gh:*), Task, Read, Write, Edit, Bash(${CLAUDE_PLUGIN_ROOT}/bin/task-draft-state:*), Skill, AskUserQuestion, SendMessage
 ---
 
@@ -41,9 +41,9 @@ Then run `${CLAUDE_PLUGIN_ROOT}/bin/orch-state settings` — the user's plugin s
 plugin's `orch_*` rows in `settings.json`, user-global, no config needed), one `key=value` per line
 without the `orch_` prefix. Use them as the run's baseline, with **live model refresh**: before every
 new stage or wave spawn (§3, §4, §5, §6, **Security gate**), re-read `${CLAUDE_PLUGIN_ROOT}/bin/orch-state settings`
-(via `orch-ops` or a lightweight call); if any `model_<stage>` changed in `settings.json` relative to the
+(via `orch-ops` or a lightweight call); if any `model_<stage>` or `concurrency_budgets` changed in `settings.json` relative to the
 previous read (for example, edited live in `junkd-web` or `/junkd:orch panel`), the new value takes effect
-immediately for this and subsequent spawns — overriding even the starting `--models` value:
+immediately for this and subsequent spawns — overriding even the starting `--models` or `--budgets` value:
 
 - `enabled` — read by the hooks module (the main-loop guard) and the SessionStart hook; nothing to
   do here. A run you were asked for goes ahead either way.
@@ -65,11 +65,18 @@ immediately for this and subsequent spawns — overriding even the starting `--m
 - `implementer_ctx_k=<n>` — the fix-round context cap (§5): a fix round goes to the same
   implementer only while its context is under `<n>`k tokens; above it, a fresh implementer.
 - `inject_rules` — read by the SessionStart hook; nothing to do here.
-- `model_task_draft`, `model_implement`, `model_verify`, `model_ui`, `model_test_plan`, `model_security`,
+- `model_task_draft`, `model_implement`, `model_implement_critical`, `model_implement_fix`, `model_verify`, `model_ui`, `model_test_plan`, `model_security`,
   `model_direction`, `model_pr_monitor`, `model_ops` — per-stage model overrides (each defaults to `default`,
   meaning keep the role's pinned model). Each accepts `default`, a native host model name or tier (e.g.
   `opus`, `sonnet`, `haiku`, `pro`, `flash`, `inherit`, `Gemini Helium (High)`), or `relay:<alias>` (e.g.
-  `relay:deepseek-41-flash`, `relay:mistral-nano`); see §0a and **Stage models & relay workers**.
+  `relay:deepseek-41-flash`, `relay:mistral-nano`); `model_implement_critical` and `model_implement_fix`
+  route round 1 vs fix rounds and `critical: true` tasks (see §0a and **Stage models & relay workers**).
+- `concurrency_budgets=<spec>` — optional mixed pool concurrency caps (default empty `""`, meaning no
+  per-pool cap override). Valid format: empty / `none` / `default` (clears to `""`), or comma-separated
+  unique `<pool>=<N>` pairs where `<pool>` is `native` or `relay:<alias>` and `<N>` is an integer in `1..64`
+  (for example `native=3,relay:deepseek-41-flash=2,relay:mistral-nano=2`). `--budgets <spec|none>` sets the
+  starting override for this run; live `settings.json` refresh or `STEER: budgets <spec|none>` supersedes it
+  for subsequent spawns (**Stage models & relay workers**).
 
 **Session env:** the orchestrator session runs with `ENABLE_STOP_REVIEW=0` (recommended, set by the
 user where the session starts, never from a hook). It turns off only the Stop-time diff review of the
@@ -136,10 +143,14 @@ does not have in `--with` → stop and tell the user which id and why, with the 
 `--skip` of a stage this run does not have (`security` without `capabilities.security`, `direction` outside `all` /
 `--single-pr`, any stage a `free` run lacks) → go on without it and print `stage <id>: not in this run` in §7.
 `--models <spec>` (`--models default` or comma-separated `<stage>=<value>` pairs such as
-`--models implement=sonnet,verify=opus` or `--models "implement=Gemini Helium (High),direction=relay:deepseek-41-flash"`,
-covering `task-draft`, `implement`, `verify`, `ui`, `test-plan`, `security`, `direction`, `pr-monitor`, `ops`) sets
+`--models implement=sonnet,verify=opus` or `--models "implement=Gemini Helium (High),implement-critical=pro,implement-fix=opus,direction=relay:deepseek-41-flash"`,
+covering `task-draft`, `implement`, `implement-critical`, `implement-fix`, `verify`, `ui`, `test-plan`, `security`, `direction`, `pr-monitor`, `ops`) sets
 starting per-stage model overrides for this run; a later live `settings.json` change (§0) or `STEER:` `model`
 directive (**Live steering & hotfix**) supersedes it.
+`--budgets <spec|none>` (for example `--budgets native=3,relay:deepseek-41-flash=2,relay:mistral-nano=2` or
+`--budgets none` to clear) sets starting mixed concurrency pool caps for this run; a later live `settings.json`
+change (§0) or `STEER: budgets <spec|none>` directive (**Live steering & hotfix**) supersedes it for subsequent
+spawns, mirroring `--models` precedence.
 
 When to ask:
 
@@ -238,6 +249,7 @@ A `free` run makes no orch worktree: it stays in the checkout it started in and 
 Flags (any mode): `--rounds R` (fix-loop cap; default the `rounds` setting, §0); `--base <branch>` (start point
 instead of config `default_base`); `--deep` (force `lead-implementer` fan-out — see **Deep mode**);
 `--models <spec>` (per-stage model overrides for this run, e.g. `--models default` or `--models implement=sonnet,verify=opus`, §0a / **Stage models & relay workers**);
+`--budgets <spec|none>` (mixed pool concurrency caps for this run, e.g. `--budgets native=3,relay:deepseek-41-flash=2` or `--budgets none`, §0a / **Stage models & relay workers**);
 `--hotfix` (lightweight per-task verification profile with `auto_merge` hard-blocked — see **Live steering & hotfix**);
 `--single-pr[=<branch>]` (one integration branch + one draft PR for the whole run — see
 **Single-PR mode**); `--auto-merge` and `--no-auto-merge` (the run's `auto_merge`, overriding the setting for this run; `--no-auto-merge`
@@ -270,8 +282,10 @@ files + git; the loop keys off the final `BACKLOG:` line and stops on `DRAINED`,
    them across waves/batches, or fall back to serial `chain` only when deps, overlapping files, or
    genuine high risk require sequential execution (prefer parallel waves wherever safe). In
    `batch`, pick up to N eligible file-disjoint tasks; in `all`, pick a full wave of eligible
-   file-disjoint tasks (capped only by practical concurrency/port slots, or 1 task / `chain` only
-   when no safe parallel cut exists); `orch-state set <id> in_progress` for each.
+   file-disjoint tasks (capped only by practical concurrency/port slots, or by `concurrency_budgets` when set —
+   filling each budgeted pool up to its cap concurrently while honoring `critical: true` routing and `relayctl status`
+   ceilings, **Stage models & relay workers** — or 1 task / `chain` only when no safe parallel cut exists);
+   `orch-state set <id> in_progress` for each.
 5. Mid-run `STEER:` directives that add or reprioritize a `todo` task are handled live without waiting for a wave boundary — see **Live steering & hotfix**.
 
 ### 1b. Task drafting (egm)
@@ -378,10 +392,12 @@ Per task:
    **config facts it needs** (dev-server run commands, ports from `orch-worktree`, test commands
    from `capabilities.tests`) — the agent assumes no stack; you feed it from the config. In
    `batch` and parallel `all` waves, spawn all wave task implementers in parallel.
-   Before spawning, refresh `orch-state settings` (§0 live model refresh) and resolve `model_implement`: if
-   `default`, omit the model parameter (use the role definition); if non-`default`, pass it explicitly or
-   dispatch via `relay:<alias>` (**Stage models & relay workers**). When spawning `lead-implementer`, include
-   any non-`default` `model_implement` in its brief so its L2 slice sub-implementers use it too.
+   Before spawning, refresh `orch-state settings` (§0 live model refresh) and resolve the round-1 implementer
+   model (**Stage models & relay workers**): if `critical: true` and `model_implement_critical` is non-`default`,
+   use `model_implement_critical`; otherwise use `model_implement`. If the resolved model is `default`, omit the
+   model parameter (use the role definition); if non-`default`, pass it explicitly or dispatch via `relay:<alias>`.
+   When spawning `lead-implementer`, include any non-`default` resolved implementer model in its brief so its
+   L2 slice sub-implementers use it too.
 
 ### 4. Verify — delegate the whole thing to `verify-coordinator` (never trust the implementer)
 
@@ -568,8 +584,15 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
     context is under `implementer_ctx_k`k tokens (§0); past it, a fresh one handed the diff.
   - **Final round (R)** — a **FRESH** implementer, handed the diff (`git diff <base>...<branch>`)
     + a short analysis of *why the previous attempts keep failing* (a new pair of eyes).
-  - Before any fresh implementer or fresh `verify-coordinator` spawn in a fix round, refresh `orch-state settings`
-    (§0) and apply the current `model_implement` / `model_verify` / `model_ui` / `model_test_plan` (**Stage models & relay workers**).
+  - Before any fix-round implementer or fresh `verify-coordinator` spawn, refresh `orch-state settings`
+    (§0) and apply the current `model_implement` / `model_implement_critical` / `model_implement_fix` /
+    `model_verify` / `model_ui` / `model_test_plan` and `concurrency_budgets` (**Stage models & relay workers**).
+    For fix rounds (`r2..rR`), resolve `model_implement_fix` first if non-`default`, else `model_implement_critical`
+    if `critical: true` and non-`default`, else `model_implement`. When that resolved fix-round model differs
+    from the previous round's implementer model (for example switching between a native host model and
+    `relay:<alias>`, or between two different models), spawn a **fresh** implementer on the resolved fix-round
+    model (handed `git diff <base>...<branch>` and why previous rounds failed) rather than sending a follow-up
+    message (`SendMessage`) to the previous-round implementer.
   - **Still failing after round R** → append the escalation reason + remaining FAILs to the task
     file, `orch-state set <id> blocked`, move on.
 - **Task resolved (`done` or `blocked`)** → `orch-ops` runs `orch-deps reap --apply --branch <branch>`: the
@@ -588,13 +611,16 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
   wherever possible, consuming wave verdicts as coordinators finish and starting the next wave once
   newly unblocked/disjoint tasks are ready; fall back to serial `chain` (or a single-task wave)
   **only** when remaining tasks have unsatisfied `deps`, overlapping files, or genuine high risk.
+  When `concurrency_budgets` is active (§0 / **Stage models & relay workers**), waves fill each budgeted pool
+  (`native`, `relay:<alias>`) up to its cap concurrently while honoring `critical: true` routing (never
+  downgrading a critical task into a non-critical pool) and `relayctl status` per-model ceilings.
 - **After an auto-merge** (`chain`, `all`): `orch-ops` runs `git fetch origin <base>` before the next wave or task starts, and the next wave or task branches
   from `origin/<base>` (its PR's base is `<base>`), not from the merged branch. In serial `chain` (or a serial fallback), if the previous task was not merged
   (held as draft) → the next task stacks on the previous branch as before; in parallel `all` waves without `auto_merge`, independent wave tasks branch from `<base>` (or `origin/<base>` after any merge) and ship separate draft PRs (or merge into the integration branch under `--single-pr`). Under auto-merge a PR whose base is not
   `<base>` is never merged: it stays draft with the reason `stacked on unmerged <id>`. After a merge every diff and
   scope uses `origin/<base>`, never a stale local `<base>`. `<base>` is never a task branch: a run whose `--base`
   starts with the config's `branch_prefix` (a resume onto a held task) has auto-merge off.
-- **Live steering & hotfix:** handle incoming `STEER:` directives mid-wave or mid-chain (parallel injection of file-disjoint `todo` tasks without releasing `.orch/.lock`, live `model <stage>=<value>` updates, per-task `hotfix`) — see **Live steering & hotfix**.
+- **Live steering & hotfix:** handle incoming `STEER:` directives mid-wave or mid-chain (parallel injection of file-disjoint `todo` tasks without releasing `.orch/.lock`, live `model <stage>=<value>` and `budgets <spec|none>` updates, per-task `hotfix`) — see **Live steering & hotfix**.
 - **Direction check, `all` or `--single-pr` only, end of run:** when `.orch/config.md` declares `specs:`, run the direction check (`/junkd:direction`; `$direction` on Codex, `/skill:direction` on Kimi Code, `/direction` on OpenCode) after the last task resolves and before the PR step and the push, with `--head` the branch that holds the run's code (in `batch --single-pr` or parallel `all --single-pr`, the integration branch once merged, or the last finished branch when `all` ran strictly as a serial `chain`; in serial `chain`, the last finished branch; in parallel `all` without `--single-pr`, `origin/<base>` after auto-merge, or per finished task branch / a temporary combined ref from `<base>` when `auto_merge` is off — never assuming an integration branch exists without `--single-pr`). `batch`, `chain` and single-task runs do not run it unless the user asks. Its decisions stay open for the human; §7 quotes its last line. With the `direction` stage skipped (§0a) it does not run. Before running it, refresh `orch-state settings` (§0) and pass any non-`default` `model_direction` override (`direction.md` §3 / **Stage models & relay workers**).
 - **`--single-pr` only, end of run:** build the single PR (see **Single-PR mode**) before the push.
 - **Security gate, end of run (all modes):** when `.orch/config.md` declares `capabilities.security` and the `security` stage is on (§0a), run the **Security gate** after every task of this invocation is resolved, after the single-PR build and before the push.
@@ -610,7 +636,7 @@ Security is not a per-task check of the verify leg: with `capabilities.security`
   `--no-auto-merge`, so a resume merges exactly when the run did. (In parallel `all` waves without auto-merge, resume remaining independent tasks from `--base <base>`.) Every resume command you print ends with the run's settled stages,
   `--skip <ids|none>` [`--with <ids>`] (§0a), so the next run does not ask again. A `free` run keeps them in its
   plan's `stages:` line instead, which its resume reuses. Also include the run's settled `--models <spec>`
-  (e.g. `--models default` or explicit overrides) in the resume command so resume does not ask about models again
+  (e.g. `--models default` or explicit overrides) and `--budgets <spec|none>` (when set) in the resume command so resume does not ask about models again
   (a `free` run keeps `- models: <spec>` in its plan's `## Run state` instead).
 
 ## Deep mode (`--deep` / large tasks)
@@ -641,8 +667,12 @@ or delivered via LS wakeup from `ahandoff-ctl steer` / `junkd-web`):
   without waiting for the wave boundary and without releasing `.orch/.lock`. If it conflicts on files with an
   active task, queue it as first in the next wave and state that briefly.
 - **Mid-run model change:** a directive `model <stage>=<value>` (e.g. `model implement=Gemini Helium (High)`,
-  `model implement=relay:deepseek-41-flash`, `model verify=default`) immediately updates the active run's
-  stage-model map for all subsequent spawns (both L1 spawns and L2 briefs).
+  `model implement-critical=pro`, `model implement-fix=opus`, `model implement=relay:deepseek-41-flash`,
+  `model verify=default`) immediately updates the active run's stage-model map for all subsequent spawns
+  (both L1 spawns and L2 briefs).
+- **Mid-run concurrency budget change:** a directive `budgets <spec|none>` (e.g.
+  `budgets native=3,relay:deepseek-41-flash=2` or `budgets none`) immediately updates the active run's mixed
+  pool caps for all subsequent spawns — superseding `--budgets` just like `STEER: model` supersedes `--models`.
 - **Per-task `hotfix` / lightweight profile:** triggered for a single task by task frontmatter
   `profile: hotfix` or `skip_stages: [...]`, the `--hotfix` flag, or `STEER: hotfix <id> [--skip ...]`.
   It applies a lightweight verification profile **to that task only** without weakening the rest of the
@@ -655,6 +685,40 @@ or delivered via LS wakeup from `ahandoff-ctl steer` / `junkd-web`):
 
 Every stage resolves its model from `orch-state settings` (`model_<stage>`, refreshed before each spawn per §0),
 `--models <spec>` (§0a), and any live `STEER:` `model` directive (**Live steering & hotfix**):
+
+**Implementer routing precedence (`r1` vs `r2..rR`, `critical: true`):**
+
+| Round | `critical: true` | Resolution order (first non-`default` wins) |
+| --- | --- | --- |
+| Round 1 (`r1`) | no | `model_implement` → role pinned default |
+| Round 1 (`r1`) | yes | `model_implement_critical` → `model_implement` → role pinned default |
+| Fix rounds (`r2..rR`) | no | `model_implement_fix` → `model_implement` → role pinned default |
+| Fix rounds (`r2..rR`) | yes | `model_implement_fix` → `model_implement_critical` → `model_implement` → role pinned default |
+
+When both `model_implement_critical` and `model_implement_fix` are `default`, behavior is identical to using
+`model_implement` for all tasks and rounds.
+
+**Fresh implementer on model switch:** when a fix round (`r2..rR`) resolves to a different model than the
+previous round's implementer (for example `r1` ran on a native host model and `implement-fix` is
+`relay:<alias>`, or vice versa, or two different models), spawn a **fresh** implementer on the resolved
+fix-round model handed `git diff <base>...<branch>` and why previous rounds failed — never try to
+`SendMessage` the previous-round implementer across a model change.
+
+**Mixed concurrency budgets (`orch_concurrency_budgets` / `--budgets` / `STEER: budgets`):**
+
+- **Format:** empty string, `none`, or `default` clears budgets (`""`); otherwise comma-separated unique
+  `<pool>=<N>` pairs where `<pool>` is `native` (native host subagents) or `relay:<alias>` (same alias regex as
+  stage models) and `<N>` is an integer in `1..64` (for example
+  `native=3,relay:deepseek-41-flash=2,relay:mistral-nano=2`).
+- **Precedence:** `--budgets <spec|none>` sets the starting runtime override; a live `settings.json` update
+  (§0) or `STEER: budgets <spec|none>` overrides `--budgets` for subsequent spawns, mirroring `--models`.
+- **Wave scheduling:** waves fill each budgeted pool up to its cap concurrently across eligible file-disjoint
+  tasks (for example, `native=3,relay:deepseek-41-flash=2,relay:mistral-nano=2` can run up to 3 native,
+  2 `deepseek-41-flash`, and 2 `mistral-nano` workers simultaneously).
+- **No criticality downgrade:** never downgrade a `critical: true` task to a non-critical pool merely because
+  another pool has free slots; if its resolved pool is full, wait for a slot in that pool.
+- **Relay ceilings:** always bound each `relay:<alias>` pool by the smaller of its budget cap and the
+  per-model ceiling reported by `relayctl status`.
 
 - **Native host models:** when the resolved model is `default`, omit the model argument so the role's pinned
   definition applies. When non-`default` and native (not prefixed with `relay:`):

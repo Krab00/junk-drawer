@@ -25,8 +25,9 @@
 #   orch-state settings             # the user settings /junkd:orch runs with, one key=value per line:
 #                                   # enabled, rounds, ui_review, monitor_pr, implementer_ctx_k, inject_rules,
 #                                   # auto_merge, merge_method, auto_merge_allow_pm_review, plus per-stage models:
-#                                   # model_task_draft, model_implement, model_verify, model_ui, model_test_plan,
-#                                   # model_security, model_direction, model_pr_monitor, model_ops. Read from
+#                                   # model_task_draft, model_implement, model_implement_critical, model_implement_fix,
+#                                   # model_verify, model_ui, model_test_plan, model_security, model_direction,
+#                                   # model_pr_monitor, model_ops, and concurrency_budgets. Read from
 #                                   # ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json pluginConfigs["junkd@<marketplace>"]
 #                                   # .options.orch_<key> (the jd-rule entry), clamped as the hooks module does; on
 #                                   # Antigravity CLI (agy) from the junkd-cfg store $JD_DATA/settings.json (default
@@ -131,15 +132,45 @@ _settings() {
             else "default" end
           end
       end;
+    def budgets($k):
+      if (.[$k] | type) != "string" then ""
+      else (.[$k] | gsub("^\\s+|\\s+$"; "")) as $s
+        | if $s == "" or ($s | ascii_downcase) == "none" or ($s | ascii_downcase) == "default" then ""
+          elif ($s | test("[\\r\\n\\t]")) then ""
+          else
+            try (
+              reduce ($s | split(","))[] as $part ({seen: {}, out: []};
+                ($part | gsub("^\\s+|\\s+$"; "")) as $p
+                | if $p == "" then error("empty") else . end
+                | ($p | split("=")) as $kv
+                | if ($kv | length) != 2 then error("eq") else . end
+                | ($kv[0] | gsub("^\\s+|\\s+$"; "")) as $raw_pool
+                | ($kv[1] | gsub("^\\s+|\\s+$"; "")) as $raw_n
+                | (if ($raw_pool | ascii_downcase) == "native" then "native"
+                   elif ($raw_pool | test("^relay:[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")) then $raw_pool
+                   else error("pool") end) as $pool
+                | if ($raw_n | test("^[0-9]+$")) | not then error("num") else . end
+                | ($raw_n | tonumber) as $n
+                | if $n < 1 or $n > 64 then error("range") else . end
+                | if .seen[$pool] then error("dup") else . end
+                | .seen[$pool] = true
+                | .out += ["\($pool)=\($n)"]
+              ) | .out | join(",")
+            ) catch ""
+          end
+      end;
     '"$opts"'
     | "enabled=\(sw("orch_enabled"))", "rounds=\(num("orch_rounds"; 1; 10; 3))", "ui_review=\(sw("orch_ui_review"))",
       "monitor_pr=\(off("orch_monitor_pr"))", "implementer_ctx_k=\(num("orch_implementer_ctx_k"; 50; 1000; 400))", "inject_rules=\(sw("orch_inject_rules"))",
       "auto_merge=\(off("orch_auto_merge"))", "merge_method=\(method("orch_merge_method"))", "auto_merge_allow_pm_review=\(off("orch_auto_merge_allow_pm_review"))",
-      "model_task_draft=\(model("orch_model_task_draft"))", "model_implement=\(model("orch_model_implement"))", "model_verify=\(model("orch_model_verify"))",
+      "model_task_draft=\(model("orch_model_task_draft"))", "model_implement=\(model("orch_model_implement"))",
+      "model_implement_critical=\(model("orch_model_implement_critical"))", "model_implement_fix=\(model("orch_model_implement_fix"))",
+      "model_verify=\(model("orch_model_verify"))",
       "model_ui=\(model("orch_model_ui"))", "model_test_plan=\(model("orch_model_test_plan"))", "model_security=\(model("orch_model_security"))",
-      "model_direction=\(model("orch_model_direction"))", "model_pr_monitor=\(model("orch_model_pr_monitor"))", "model_ops=\(model("orch_model_ops"))"
+      "model_direction=\(model("orch_model_direction"))", "model_pr_monitor=\(model("orch_model_pr_monitor"))", "model_ops=\(model("orch_model_ops"))",
+      "concurrency_budgets=\(budgets("orch_concurrency_budgets"))"
   ' "$file" 2>/dev/null) ||
-    out=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false\nmodel_task_draft=default\nmodel_implement=default\nmodel_verify=default\nmodel_ui=default\nmodel_test_plan=default\nmodel_security=default\nmodel_direction=default\nmodel_pr_monitor=default\nmodel_ops=default'
+    out=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false\nmodel_task_draft=default\nmodel_implement=default\nmodel_implement_critical=default\nmodel_implement_fix=default\nmodel_verify=default\nmodel_ui=default\nmodel_test_plan=default\nmodel_security=default\nmodel_direction=default\nmodel_pr_monitor=default\nmodel_ops=default\nconcurrency_budgets='
   echo "$out"
 }
 
