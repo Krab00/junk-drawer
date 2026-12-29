@@ -1656,9 +1656,11 @@ describe('Linux sandbox mode detection & Landlock fallback', () => {
       assert.equal(docBwJson.daemon.warnings, undefined);
     }
 
-    // 9. relayctl doctor still synthesizes top-level warning if a daemon reports use_legacy_landlock without warnings[].
+    // 9. relayctl doctor still synthesizes top-level warning if a daemon reports use_legacy_landlock without warnings[],
+    //    filters blank/non-string daemon.warnings entries, preserves valid custom warnings, and deduplicates.
     const mockDir = makeTmpDir();
     const mockSock = path.join(mockDir, 'relayd.sock');
+    let mockWarnings;
     const mockSrv = net.createServer((conn) => {
       let buf = '';
       conn.on('data', (chunk) => {
@@ -1676,6 +1678,7 @@ describe('Linux sandbox mode detection & Landlock fallback', () => {
                 use_legacy_landlock: true,
                 reason: 'bwrap_blocked_fallback_landlock',
               },
+              ...(mockWarnings !== undefined ? { warnings: mockWarnings } : {}),
             },
           })}\n`,
         );
@@ -1683,18 +1686,29 @@ describe('Linux sandbox mode detection & Landlock fallback', () => {
     });
     await new Promise((r) => mockSrv.listen(mockSock, r));
     registerCleanup(() => new Promise((r) => mockSrv.close(() => r())));
-    const docSynth = await execFileAsync(RELAYCTL_BIN, ['doctor', '--no-spawn', '--json'], {
-      env: {
-        HOME: mockDir,
-        PATH: process.env.PATH,
-        RELAY_STATE_DIR: mockDir,
-        RELAY_SOCK: mockSock,
-        RELAY_BASE_URL: 'http://127.0.0.1:9999/v1',
-      },
-    });
+    const mockEnv = {
+      HOME: mockDir,
+      PATH: process.env.PATH,
+      RELAY_STATE_DIR: mockDir,
+      RELAY_SOCK: mockSock,
+      RELAY_BASE_URL: 'http://127.0.0.1:9999/v1',
+    };
+    const docSynth = await execFileAsync(RELAYCTL_BIN, ['doctor', '--no-spawn', '--json'], { env: mockEnv });
     const docSynthJson = JSON.parse(docSynth.stdout);
     assert.equal(docSynthJson.ok, true);
     assert.deepEqual(docSynthJson.warnings, [LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR]);
+
+    mockWarnings = ['', '   ', 42, 'other warning'];
+    const docFiltered = await execFileAsync(RELAYCTL_BIN, ['doctor', '--no-spawn', '--json'], { env: mockEnv });
+    const docFilteredJson = JSON.parse(docFiltered.stdout);
+    assert.equal(docFilteredJson.ok, true);
+    assert.deepEqual(docFilteredJson.warnings, ['other warning', LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR]);
+
+    mockWarnings = ['', '   ', 42, 'other warning', LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR];
+    const docDeduped = await execFileAsync(RELAYCTL_BIN, ['doctor', '--no-spawn', '--json'], { env: mockEnv });
+    const docDedupedJson = JSON.parse(docDeduped.stdout);
+    assert.equal(docDedupedJson.ok, true);
+    assert.deepEqual(docDedupedJson.warnings, ['other warning', LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR]);
 
     // 10. AC5: README.md and SKILL.md document the legacy Landlock workspace-write limit.
     const readmeText = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'README.md'), 'utf8');
