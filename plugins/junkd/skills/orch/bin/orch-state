@@ -6,8 +6,12 @@
 #                                   # `!` marks a task whose frontmatter has `critical: true` (True, TRUE)
 #                                   # Files starting with `_` (_notes.md) are not tasks: hidden
 #   orch-state set <id> <status>    # status in: todo|in_progress|done|blocked (a CRLF file is rewritten LF)
-#   orch-state reset-stale [--blocked]
-#                                   # in_progress -> todo (a crashed run); --blocked: blocked -> todo too
+#   orch-state reset-stale [--blocked] [--owner <id>]
+#                                   # in_progress -> todo (a crashed run); --blocked: blocked -> todo too;
+#                                   # refuses while .orch/.lock is held without --owner, by another owner, or by an unknown holder;
+#                                   # --owner <id> proceeds for the lock holder: lock <owner>, then reset-stale --owner <owner>
+#   orch-state lock <owner>         # acquire atomic repo-wide run lock (.orch/.lock); idempotent for same owner
+#   orch-state unlock [owner]       # release .orch/.lock (idempotent when absent; refuses mismatched owner)
 #   orch-state new <id> [title...]  # write a skeleton task file (spec layout)
 #   orch-state cfg <key>            # print a top-level key of the config's frontmatter
 #   orch-state tasks-dir            # print the task dir (tasks_dir, checked to be a folder under .orch/)
@@ -20,7 +24,10 @@
 #   orch-state root                 # print the project root the scripts use (see _root)
 #   orch-state settings             # the user settings /junkd:orch runs with, one key=value per line:
 #                                   # enabled, rounds, ui_review, monitor_pr, implementer_ctx_k, inject_rules,
-#                                   # auto_merge, merge_method, auto_merge_allow_pm_review. Read from
+#                                   # auto_merge, merge_method, auto_merge_allow_pm_review, plus per-stage models:
+#                                   # model_task_draft, model_implement, model_implement_critical, model_implement_fix,
+#                                   # model_verify, model_ui, model_test_plan, model_security, model_direction,
+#                                   # model_pr_monitor, model_ops, and concurrency_budgets. Read from
 #                                   # ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json pluginConfigs["junkd@<marketplace>"]
 #                                   # .options.orch_<key> (the jd-rule entry), clamped as the hooks module does; on
 #                                   # Antigravity CLI (agy) from the junkd-cfg store $JD_DATA/settings.json (default
@@ -86,7 +93,10 @@ _settings() {
     real_here=$(cd -P "${self%/*}" 2>/dev/null && pwd) || real_here=.
     hostlib="$real_here/../../handoff/bin/host-lib"
     [ -f "$hostlib" ] || hostlib="$real_here/../../junkd:handoff/bin/host-lib"
-    if ( . "$hostlib" 2>/dev/null && jd_host 2>/dev/null && [ "${JD_HOST:-}" = agy ] ); then is_agy=1; fi
+    case "$real_here/" in
+      */.gemini/config/plugins/*|*/.antigravity-plugin/*|*/antigravity-cli/*) is_agy=1 ;;
+      *) if ( . "$hostlib" 2>/dev/null && jd_host 2>/dev/null && [ "${JD_HOST:-}" = agy ] ); then is_agy=1; fi ;;
+    esac
   fi
   if [ "$is_agy" = 1 ]; then
     file="${JD_DATA:-$agy_app/junk-drawer}/settings.json"
@@ -109,12 +119,58 @@ _settings() {
     def off($k): .[$k] == true;
     def method($k): (if (.[$k] | type) == "string" then (.[$k] | gsub("^\\s+|\\s+$"; "") | ascii_downcase) else "" end) as $m
       | if $m == "squash" or $m == "merge" or $m == "rebase" then $m else "merge" end;
+    def model($k):
+      if (.[$k] | type) != "string" then "default"
+      else (.[$k] | gsub("^\\s+|\\s+$"; "")) as $s
+        | if $s == "" or ($s | test("[\\r\\n\\t]")) then "default"
+          else ($s | ascii_downcase) as $l
+          | if $l == "default" then "default"
+            elif ($l | startswith("relay:")) then
+              if ($s | test("^relay:[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")) then $s else "default" end
+            elif $l == "opus" or $l == "sonnet" or $l == "haiku" or $l == "fable" or $l == "inherit" or $l == "pro" or $l == "flash" or $l == "flash_lite" then $l
+            elif ($s | test("^[A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,79}$")) then $s
+            else "default" end
+          end
+      end;
+    def budgets($k):
+      if (.[$k] | type) != "string" then ""
+      else (.[$k] | gsub("^\\s+|\\s+$"; "")) as $s
+        | if $s == "" or ($s | ascii_downcase) == "none" or ($s | ascii_downcase) == "default" then ""
+          elif ($s | test("[\\r\\n\\t]")) then ""
+          else
+            try (
+              reduce ($s | split(","))[] as $part ({seen: {}, out: []};
+                ($part | gsub("^\\s+|\\s+$"; "")) as $p
+                | if $p == "" then error("empty") else . end
+                | ($p | split("=")) as $kv
+                | if ($kv | length) != 2 then error("eq") else . end
+                | ($kv[0] | gsub("^\\s+|\\s+$"; "")) as $raw_pool
+                | ($kv[1] | gsub("^\\s+|\\s+$"; "")) as $raw_n
+                | (if ($raw_pool | ascii_downcase) == "native" then "native"
+                   elif ($raw_pool | test("^relay:[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")) then $raw_pool
+                   else error("pool") end) as $pool
+                | if ($raw_n | test("^[0-9]+$")) | not then error("num") else . end
+                | ($raw_n | tonumber) as $n
+                | if $n < 1 or $n > 64 then error("range") else . end
+                | if .seen[$pool] then error("dup") else . end
+                | .seen[$pool] = true
+                | .out += ["\($pool)=\($n)"]
+              ) | .out | join(",")
+            ) catch ""
+          end
+      end;
     '"$opts"'
     | "enabled=\(sw("orch_enabled"))", "rounds=\(num("orch_rounds"; 1; 10; 3))", "ui_review=\(sw("orch_ui_review"))",
       "monitor_pr=\(off("orch_monitor_pr"))", "implementer_ctx_k=\(num("orch_implementer_ctx_k"; 50; 1000; 400))", "inject_rules=\(sw("orch_inject_rules"))",
-      "auto_merge=\(off("orch_auto_merge"))", "merge_method=\(method("orch_merge_method"))", "auto_merge_allow_pm_review=\(off("orch_auto_merge_allow_pm_review"))"
+      "auto_merge=\(off("orch_auto_merge"))", "merge_method=\(method("orch_merge_method"))", "auto_merge_allow_pm_review=\(off("orch_auto_merge_allow_pm_review"))",
+      "model_task_draft=\(model("orch_model_task_draft"))", "model_implement=\(model("orch_model_implement"))",
+      "model_implement_critical=\(model("orch_model_implement_critical"))", "model_implement_fix=\(model("orch_model_implement_fix"))",
+      "model_verify=\(model("orch_model_verify"))",
+      "model_ui=\(model("orch_model_ui"))", "model_test_plan=\(model("orch_model_test_plan"))", "model_security=\(model("orch_model_security"))",
+      "model_direction=\(model("orch_model_direction"))", "model_pr_monitor=\(model("orch_model_pr_monitor"))", "model_ops=\(model("orch_model_ops"))",
+      "concurrency_budgets=\(budgets("orch_concurrency_budgets"))"
   ' "$file" 2>/dev/null) ||
-    out=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false'
+    out=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false\nmodel_task_draft=default\nmodel_implement=default\nmodel_implement_critical=default\nmodel_implement_fix=default\nmodel_verify=default\nmodel_ui=default\nmodel_test_plan=default\nmodel_security=default\nmodel_direction=default\nmodel_pr_monitor=default\nmodel_ops=default\nconcurrency_budgets='
   echo "$out"
 }
 
@@ -196,6 +252,49 @@ tasks_dir=$(_tasks_dir "${tasks_dir:-.orch/tasks}")
 [ -z "$run" ] || tasks_dir=$(_tasks_dir .orch/runs)
 file_for(){ echo "$tasks_dir/$1.md"; }
 
+# _lock_owner <owner>: validate lock owner (non-empty single line; no / \ or control chars).
+_lock_owner() {
+  local o="${1:-}"
+  case "$o" in
+    ""|*/*|*\\*|*$'\n'*|*$'\r'*|*$'\t'*)
+      echo "orch: bad lock owner (non-empty single line; no / \\ or control chars)" >&2
+      exit 1
+      ;;
+  esac
+  if LC_ALL=C awk -v s="$o" 'BEGIN { exit (s ~ /[\001-\037\177]/ ? 0 : 1) }'; then
+    echo "orch: bad lock owner (non-empty single line; no / \\ or control chars)" >&2
+    exit 1
+  fi
+  if [ -z "$(printf '%s' "$o" | tr -d '[:space:]')" ]; then
+    echo "orch: bad lock owner (non-empty single line; no / \\ or control chars)" >&2
+    exit 1
+  fi
+  printf '%s\n' "$o"
+}
+
+# _lock_dir: return $root/.orch/.lock after checking .orch, .lock and .lock/owner are not symlinks and stay under $root/.orch.
+_lock_dir() {
+  local top real_orch ld
+  top=$(cd -P "$root" && pwd)
+  if [ -L "$root/.orch" ]; then
+    echo "orch: .orch is a symlink; refusing lock" >&2; exit 1
+  fi
+  mkdir -p "$root/.orch"
+  real_orch=$(cd -P "$root/.orch" && pwd)
+  [ "$real_orch" = "$top/.orch" ] || { echo "orch: .orch resolves outside project ($real_orch)" >&2; exit 1; }
+  ld="$root/.orch/.lock"
+  if [ -L "$ld" ]; then
+    echo "orch: lock path '$ld' is a symlink" >&2; exit 1
+  fi
+  if [ -e "$ld" ] && [ ! -d "$ld" ]; then
+    echo "orch: lock path '$ld' is not a directory" >&2; exit 1
+  fi
+  if [ -L "$ld/owner" ]; then
+    echo "orch: lock owner path '$ld/owner' is a symlink" >&2; exit 1
+  fi
+  echo "$ld"
+}
+
 # _task_files -> the task files of tasks_dir: *.md minus the `_`-prefixed ones (_notes.md).
 _task_files() {
   shopt -s nullglob
@@ -204,6 +303,150 @@ _task_files() {
     case "$(basename "$f")" in _*) continue ;; esac
     echo "$f"
   done
+}
+
+_dash_hash8() {
+  local txt="$1" h=""
+  if [ -n "${_jd_hostlib:-}" ] && [ -f "$_jd_hostlib" ]; then
+    h=$( . "$_jd_hostlib" 2>/dev/null && jd_hash8 "$txt" ) || h=""
+  fi
+  if [ -z "$h" ]; then
+    h=$(printf '%s' "$txt" | shasum -a 1 2>/dev/null) || h=""
+    [ -n "$h" ] || h=$(printf '%s' "$txt" | sha1sum 2>/dev/null) || h=""
+    [ -n "$h" ] || h=$(printf '%s' "$txt" | md5sum 2>/dev/null) || h=""
+    [ -n "$h" ] || h=$(printf '%s' "$txt" | md5 -q 2>/dev/null) || h=""
+    h="${h:0:8}"
+  fi
+  printf '%s' "$h"
+}
+
+_dash_add_cand() {
+  local dir="$1" h8
+  [ -n "$dir" ] && [ -d "$dir" ] || return 0
+  h8=$(_dash_hash8 "$dir")
+  if [[ "$h8" =~ ^[0-9a-f]{8}$ ]]; then
+    case "$_cand_seen" in *" $h8 "*) ;; *)
+      _cand_seen="$_cand_seen$h8 "
+      _cand_hashes+=("$h8")
+      _cand_repos+=("$dir")
+      ;;
+    esac
+  fi
+}
+
+_dash_spawn_refresh() {
+  local orch_status="$1" repo_dir="$2" d="$3" host="$4" tasks_root="$5" sid="${6:-}"
+  case "$d" in */junkd/orch/dashboard/*) [ -z "${CLAUDECODE:-}${CLAUDE_PLUGIN_ROOT:-}" ] || return 0 ;; esac
+  [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/open" ] && [ ! -L "$d/open" ] || return 0
+  (
+    cd "$repo_dir" || exit 0
+    export ORCH_STATUS_NO_USAGE=1 JD_HOST="$host" JUNK_DRAWER_RUNTIME="$host"
+    [ -z "$tasks_root" ] || export ORCH_TASKS_ROOT="$tasks_root"
+    [ -z "$sid" ] || export ORCH_SESSION="$sid"
+    "$orch_status" --no-open --out "$d" </dev/null >/dev/null 2>&1 &
+  ) 2>/dev/null || true
+}
+
+# Trigger an asynchronous, non-blocking orch-status refresh when an open dashboard marker exists for this repo.
+_refresh_open_dashboard() {
+  [ "${ORCH_STATE_NO_REFRESH:-}" = 1 ] && return 0
+  local self link real_here hostlib orch_status
+  self="$0"
+  while [ -L "$self" ]; do
+    link=$(readlink "$self" 2>/dev/null) || break
+    case "$link" in /*) self="$link" ;; *) self="${self%/*}/$link" ;; esac
+  done
+  real_here=$(cd -P "${self%/*}" 2>/dev/null && pwd) || real_here=.
+  orch_status="$real_here/orch-status"
+  [ -x "$orch_status" ] || return 0
+  hostlib="$real_here/../../junkd:handoff/bin/host-lib"
+  [ -f "$hostlib" ] || hostlib="$real_here/../../handoff/bin/host-lib"
+  _jd_hostlib=""
+  [ -f "$hostlib" ] && _jd_hostlib="$hostlib"
+
+  local cfg agy_app jd_data codex_base explicit_host="" inferred_host=""
+  local check_claude=0 check_agy=0 check_codex=0
+  cfg="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
+  agy_app="${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}"
+  jd_data="${JD_DATA:-$agy_app/junk-drawer}"
+  codex_base="${CODEX_HOME:-${HOME:-}/.codex}/junk-drawer/orch/dashboard"
+
+  case "${JD_HOST:-${JUNK_DRAWER_RUNTIME:-}}" in
+    claude|codex|agy|kimi|opencode) explicit_host="${JD_HOST:-${JUNK_DRAWER_RUNTIME:-}}" ;;
+  esac
+  if [ -n "$explicit_host" ]; then
+    case "$explicit_host" in
+      claude) check_claude=1 ;;
+      agy) check_agy=1 ;;
+      codex) check_codex=1 ;;
+    esac
+  else
+    case "$real_here/" in
+      */.gemini/config/plugins/*|*/.antigravity-plugin/*|*/antigravity-cli/*) inferred_host=agy ;;
+      */.codex/*) inferred_host=codex ;;
+      *)
+        if [ -n "$_jd_hostlib" ]; then
+          inferred_host=$( . "$_jd_hostlib" 2>/dev/null && jd_host 2>/dev/null && printf '%s' "${JD_HOST:-}" ) || inferred_host=""
+        fi
+        ;;
+    esac
+    [ -z "$inferred_host" ] || true
+    check_claude=1
+    check_agy=1
+    check_codex=1
+  fi
+  [ -n "${CLAUDECODE:-}${CLAUDE_PLUGIN_ROOT:-}" ] && check_claude=0
+
+  local top wt wt_real cdir line h repo_dir tasks_root="${root:-}"
+  local -a wt_cands=() _cand_hashes=() _cand_repos=()
+  _cand_seen=" "
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || top=""
+  [ -n "$top" ] && wt_cands+=("$top")
+  [ -n "$tasks_root" ] && [ "$tasks_root" != "$top" ] && wt_cands+=("$tasks_root")
+  if [ -n "$top" ]; then
+    while IFS= read -r line; do
+      case "$line" in "worktree "*) wt_cands+=("${line#worktree }") ;; esac
+    done < <(git worktree list --porcelain 2>/dev/null || true)
+    cdir=$(git rev-parse --git-common-dir 2>/dev/null) || cdir=""
+    if [ -n "$cdir" ]; then
+      wt=$(cd -P "$cdir/.." 2>/dev/null && pwd) || wt=""
+      [ -n "$wt" ] && wt_cands+=("$wt")
+    fi
+  fi
+  for wt in "${wt_cands[@]+"${wt_cands[@]}"}"; do
+    [ -n "$wt" ] && [ -d "$wt" ] || continue
+    _dash_add_cand "$wt"
+    wt_real=$(cd -P "$wt" 2>/dev/null && pwd) || wt_real=""
+    [ -n "$wt_real" ] && [ "$wt_real" != "$wt" ] && _dash_add_cand "$wt_real"
+  done
+  if [ "${#_cand_hashes[@]}" -eq 0 ]; then
+    _cand_hashes=("_none")
+    _cand_repos=("${tasks_root:-$PWD}")
+  fi
+
+  local d sid i=0 n_cand="${#_cand_hashes[@]}"
+  while [ "$i" -lt "$n_cand" ]; do
+    h="${_cand_hashes[$i]}"
+    repo_dir="${_cand_repos[$i]}"
+    i=$((i + 1))
+    [ -d "$repo_dir" ] || repo_dir="${tasks_root:-$PWD}"
+
+    [ "$check_claude" = 1 ] && _dash_spawn_refresh "$orch_status" "$repo_dir" "$cfg/junkd/orch/dashboard/$h" claude "$tasks_root"
+    [ "$check_agy" = 1 ] && _dash_spawn_refresh "$orch_status" "$repo_dir" "$jd_data/orch/dashboard/$h" agy "$tasks_root"
+    if [ "$check_codex" = 1 ] && [ -d "$codex_base/$h" ] && [ ! -L "$codex_base/$h" ]; then
+      if [ -n "${ORCH_SESSION:-}" ] && [[ "${ORCH_SESSION}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+        _dash_spawn_refresh "$orch_status" "$repo_dir" "$codex_base/$h/$ORCH_SESSION" codex "$tasks_root" "$ORCH_SESSION"
+      else
+        for d in "$codex_base/$h"/*; do
+          [ -d "$d" ] && [ ! -L "$d" ] || continue
+          sid=$(basename "$d")
+          [[ "$sid" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+          _dash_spawn_refresh "$orch_status" "$repo_dir" "$d" codex "$tasks_root" "$sid"
+        done
+      fi
+    fi
+  done
+  return 0
 }
 
 cmd="${1:-}"; shift || true
@@ -237,22 +480,87 @@ case "$cmd" in
     ' "$f" > "$tmp"
     mv "$tmp" "$f"
     echo "$id -> $st"
+    _refresh_open_dashboard
+    ;;
+  lock)
+    [ $# -eq 1 ] || { echo "usage: orch-state lock <owner>" >&2; exit 1; }
+    owner=$(_lock_owner "$1")
+    ld=$(_lock_dir)
+    if mkdir "$ld" 2>/dev/null; then
+      tmp_own=$(mktemp "$ld/.owner.XXXXXX")
+      printf '%s\n' "$owner" > "$tmp_own"
+      mv "$tmp_own" "$ld/owner"
+      echo "locked ($owner)"
+      _refresh_open_dashboard
+    else
+      [ ! -L "$ld" ] && [ -d "$ld" ] && [ ! -L "$ld/owner" ] || { echo "orch: lock path '$ld' is invalid" >&2; exit 1; }
+      holder=""
+      [ -f "$ld/owner" ] && holder=$(cat "$ld/owner" 2>/dev/null || true)
+      if [ -n "$holder" ] && [ "$holder" = "$owner" ]; then
+        echo "locked ($owner)"
+      else
+        echo "orch: lock held by '${holder:-unknown}' ($ld)" >&2
+        exit 1
+      fi
+    fi
+    ;;
+  unlock)
+    [ $# -le 1 ] || { echo "usage: orch-state unlock [owner]" >&2; exit 1; }
+    owner=""
+    if [ $# -eq 1 ]; then
+      owner=$(_lock_owner "$1")
+    fi
+    ld=$(_lock_dir)
+    if [ ! -e "$ld" ]; then
+      echo "unlocked"
+      exit 0
+    fi
+    holder=""
+    [ -f "$ld/owner" ] && holder=$(cat "$ld/owner" 2>/dev/null || true)
+    if [ -n "$owner" ] && [ "$holder" != "$owner" ]; then
+      echo "orch: lock held by '${holder:-unknown}', not '$owner' ($ld)" >&2
+      exit 1
+    fi
+    rm -rf "$ld"
+    echo "unlocked"
+    _refresh_open_dashboard
     ;;
   reset-stale)
     blocked=""
-    for a in "$@"; do
-      case "$a" in --blocked) blocked=1 ;; *) echo "orch: reset-stale: unknown flag '$a'" >&2; exit 1 ;; esac
+    owner=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --blocked) blocked=1 ;;
+        --owner)
+          [ $# -ge 2 ] || { echo "orch: reset-stale: --owner needs a value" >&2; exit 1; }
+          owner=$(_lock_owner "$2"); shift ;;
+        *) echo "orch: reset-stale: unknown flag '$1'" >&2; exit 1 ;;
+      esac
+      shift
     done
+    ld="$root/.orch/.lock"
+    if [ -e "$ld" ] || [ -L "$ld" ]; then
+      holder=""
+      [ ! -L "$ld" ] && [ -d "$ld" ] && [ ! -L "$ld/owner" ] && [ -f "$ld/owner" ] && holder=$(cat "$ld/owner" 2>/dev/null || true)
+      if [ -z "$owner" ] || [ -z "$holder" ] || [ "$holder" != "$owner" ]; then
+        echo "orch: reset-stale refused — run lock held by '${holder:-unknown}' ($ld); unlock first" >&2
+        exit 1
+      fi
+    fi
     n=0
     while IFS= read -r f; do
       [ -n "$f" ] || continue
       st=$(_fm_get "$f" status)
       if [ "$st" = in_progress ] || { [ "$st" = blocked ] && [ -n "$blocked" ]; }; then
         id=$(basename "$f" .md)
-        "$0" ${run:+--run} set "$id" todo >/dev/null; echo "reset $id ($st -> todo)"; n=$((n+1))
+        ORCH_STATE_NO_REFRESH=1 "$0" ${run:+--run} set "$id" todo >/dev/null; echo "reset $id ($st -> todo)"; n=$((n+1))
       fi
     done < <(_task_files)
-    [ "$n" -gt 0 ] || echo "no stale tasks"
+    if [ "$n" -gt 0 ]; then
+      _refresh_open_dashboard
+    else
+      echo "no stale tasks"
+    fi
     ;;
   new)
     id=$(_id "${1:?usage: orch-state new <id> [title...]}"); shift || true
@@ -288,6 +596,7 @@ EOF
 - stage: plan
 EOF
     echo "created $f"
+    _refresh_open_dashboard
     ;;
   *) echo "orch-state: unknown command '$cmd'" >&2; exit 1;;
 esac

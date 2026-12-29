@@ -232,7 +232,17 @@ def append_factory_log(repo_root: str, phase: str, message: str) -> None:
         os.close(fd)
 
 
-def drain_inbox(repo_root: str) -> List[Dict[str, Any]]:
+def _normalize_inbox_cmd(item: Dict[str, Any]) -> str:
+    cmd = str(item.get("cmd") or "").strip().lower()
+    if cmd == "off":
+        return "stop"
+    return cmd
+
+
+def drain_inbox(
+    repo_root: str,
+    accept_cmds: Optional[Set[str]] = None,
+) -> List[Dict[str, Any]]:
     factory_dir = ensure_factory_dir(repo_root)
     lock_path = os.path.join(factory_dir, ".inbox.lock")
     inbox_path = os.path.join(factory_dir, "inbox.json")
@@ -248,8 +258,46 @@ def drain_inbox(repo_root: str) -> List[Dict[str, Any]]:
         items = read_factory_json(repo_root, "inbox.json", [])
         if not isinstance(items, list) or not items:
             return []
-        atomic_write_factory_json(repo_root, "inbox.json", [])
-        return [x for x in items if isinstance(x, dict)]
+        valid_items = [x for x in items if isinstance(x, dict)]
+        if accept_cmds is None:
+            atomic_write_factory_json(repo_root, "inbox.json", [])
+            return valid_items
+
+        taken: List[Dict[str, Any]] = []
+        kept: List[Dict[str, Any]] = []
+        for item in valid_items:
+            if _normalize_inbox_cmd(item) in accept_cmds:
+                taken.append(item)
+            else:
+                kept.append(item)
+        if taken or len(kept) != len(items):
+            atomic_write_factory_json(repo_root, "inbox.json", kept)
+        return taken
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def requeue_inbox_items(repo_root: str, items: List[Dict[str, Any]]) -> None:
+    if not items:
+        return
+    factory_dir = ensure_factory_dir(repo_root)
+    lock_path = os.path.join(factory_dir, ".inbox.lock")
+    inbox_path = os.path.join(factory_dir, "inbox.json")
+    if os.path.islink(lock_path) or os.path.islink(inbox_path):
+        raise SymlinkSecurityError(f"refusing symlink in factory inbox: {inbox_path}")
+
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(lock_path, flags, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        existing = read_factory_json(repo_root, "inbox.json", [])
+        if not isinstance(existing, list):
+            existing = []
+        valid_existing = [x for x in existing if isinstance(x, dict)]
+        atomic_write_factory_json(repo_root, "inbox.json", list(items) + valid_existing)
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -791,7 +839,8 @@ class FactorySupervisor:
 
         step = min(self.poll_interval, 0.2)
         while not self.stop_signal_received:
-            for item in drain_inbox(self.repo_root):
+            items = drain_inbox(self.repo_root, {"set_threshold", "stop", "pause", "resume"})
+            for idx, item in enumerate(items):
                 cmd = self.apply_common_inbox_item(item)
                 if cmd == "stop":
                     return "STOP"
@@ -799,6 +848,7 @@ class FactorySupervisor:
                     val = item.get("value")
                     if isinstance(val, str) and val.strip():
                         self.state["prompt"] = val.strip()
+                    requeue_inbox_items(self.repo_root, items[idx + 1 :])
                     self.log("Resuming supervisor from PAUSED")
                     return "RESUME"
             time.sleep(step)
@@ -862,14 +912,16 @@ class FactorySupervisor:
                     terminate_worker_group(proc)
                     break
 
-                # Poll inbox while worker is active
-                for item in drain_inbox(self.repo_root):
+                # Poll inbox while worker is active (keep unhandled commands like `answer` queued)
+                items = drain_inbox(self.repo_root, {"set_threshold", "stop", "pause"})
+                for idx, item in enumerate(items):
                     icmd = self.apply_common_inbox_item(item)
                     if icmd == "stop":
                         outcome.interrupted_by = "stop"
                         terminate_worker_group(proc)
                         break
                     if icmd == "pause":
+                        requeue_inbox_items(self.repo_root, items[idx + 1 :])
                         outcome.interrupted_by = "pause"
                         terminate_worker_group(proc)
                         break
@@ -1112,13 +1164,16 @@ class FactorySupervisor:
         deadline = time.monotonic() + wait_sec
         step = min(self.poll_interval, 0.2)
         while not self.stop_signal_received:
-            for item in drain_inbox(self.repo_root):
+            items = drain_inbox(self.repo_root, {"set_threshold", "stop", "pause", "resume"})
+            for idx, item in enumerate(items):
                 cmd = self.apply_common_inbox_item(item)
                 if cmd == "stop":
                     return "STOP"
                 if cmd == "pause":
+                    requeue_inbox_items(self.repo_root, items[idx + 1 :])
                     return "PAUSED"
                 if cmd == "resume":
+                    requeue_inbox_items(self.repo_root, items[idx + 1 :])
                     self.state["resume_at"] = ""
                     return "CONTINUE"
             rem = deadline - time.monotonic()
@@ -1158,14 +1213,17 @@ class FactorySupervisor:
         step = min(self.poll_interval, 0.2)
 
         while not self.stop_signal_received:
-            for item in drain_inbox(self.repo_root):
+            items = drain_inbox(self.repo_root, {"set_threshold", "stop", "pause", "answer"})
+            for idx, item in enumerate(items):
                 cmd = self.apply_common_inbox_item(item)
                 if cmd == "stop":
                     return "STOP", ""
                 if cmd == "pause":
+                    requeue_inbox_items(self.repo_root, items[idx + 1 :])
                     return "PAUSED", ""
                 if cmd == "answer":
                     ans = str(item.get("value") or "").strip()
+                    requeue_inbox_items(self.repo_root, items[idx + 1 :])
                     self._clear_question_fields()
                     return "ANSWER", ans
             rem = mono_deadline - time.monotonic()
@@ -1200,7 +1258,10 @@ class FactorySupervisor:
                 # Drain any queued inbox commands before spawning turn
                 pending_ctrl: Optional[str] = None
                 pending_answer: Optional[str] = None
-                for item in drain_inbox(self.repo_root):
+                turn_accept: Set[str] = {"set_threshold", "stop", "pause", "resume"}
+                if self.state["worker_conversation_id"]:
+                    turn_accept.add("answer")
+                for item in drain_inbox(self.repo_root, turn_accept):
                     icmd = self.apply_common_inbox_item(item)
                     if icmd == "stop":
                         pending_ctrl = "stop"
@@ -1210,7 +1271,10 @@ class FactorySupervisor:
                     elif icmd == "resume" and pending_ctrl == "pause":
                         pending_ctrl = None
                     elif icmd == "answer":
-                        pending_answer = str(item.get("value") or "").strip()
+                        if pending_answer is not None:
+                            requeue_inbox_items(self.repo_root, [item])
+                        else:
+                            pending_answer = str(item.get("value") or "").strip()
 
                 if pending_ctrl == "stop":
                     self.save_state(phase="STOPPED", message="Stopped via inbox command")

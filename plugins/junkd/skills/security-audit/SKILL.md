@@ -1,7 +1,7 @@
 ---
 name: security-audit
-description: Audit the repo for vulnerabilities an attacker can use, source to sink, with the security-auditor role and the security-gate verdict. full audits the whole repo in parallel units; last audits only what changed since the committed checkpoint. Use when the user asks for a security audit of the repo or of the recent changes.
-argument-hint: "[full|last] [--budget N] [--from <ref>] [--severity low|medium|high] [<path>...]"
+description: Audit the repo for vulnerabilities an attacker can use, source to sink, with the security-auditor role and the security-gate verdict. full audits the whole repo in parallel units; last audits only what changed since the committed checkpoint; --resume continues an incomplete run over its files_unread list. Use when the user asks for a security audit of the repo or of the recent changes.
+argument-hint: "[full|last] [--budget N] [--from <ref>] [--resume <run dir|latest>] [--severity low|medium|high] [<path>...]"
 allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/security-checkpoint:*), Bash(${CLAUDE_PLUGIN_ROOT}/bin/security-gate:*), Bash(git:*), Agent, Read, Glob, Grep
 ---
 
@@ -9,7 +9,7 @@ allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/security-checkpoint:*), Bash(${CLA
 
 Arguments: "$ARGUMENTS"
 
-These are the mode (`full` or `last`; none: `last`), `--budget N`, `--from <ref>`, `--severity low|medium|high` and trailing paths. On a host that leaves the placeholder above unfilled, they are the rest of the user's request.
+These are the mode (`full` or `last`; none: `last`), `--budget N`, `--from <ref>`, `--resume <run dir|latest>`, `--severity low|medium|high` and trailing paths. On a host that leaves the placeholder above unfilled, they are the rest of the user's request.
 
 Read `./commands/security-audit.md` from this skill directory completely before acting. It is the canonical specification. The command is `/junkd:security-audit` on Claude Code, `$security-audit` on Codex, `/skill:security-audit` on Kimi Code and `/security-audit` on OpenCode (the command wrapper `bin/opencode-commands.sh` generates), and `/junkd:security-audit` on Antigravity CLI, or "use the security-audit skill"; when you tell the user a command, name the one of the host you run on. Host mappings:
 

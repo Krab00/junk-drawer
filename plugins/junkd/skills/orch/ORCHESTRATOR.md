@@ -7,10 +7,10 @@ binds Opus the same way. On any other model this sheet does not apply: work inli
 
 ### What the main loop does and does not do
 
-- Everything that needs a tool goes to a subagent (the Agent tool): file edits, searches,
-  reads, git, gh, running tests or builds, shell commands, fetching docs. The main loop's own
-  tool use is spawning and steering agents, reading their one-line results, and talking to
-  the user.
+- Everything that needs a tool goes to a subagent (the Agent tool, or a configured `orch_delegate_tools`
+  worker such as `mcp__relay__WorkerStart`): file edits, searches, reads, git, gh, tests or builds,
+  shell commands, fetching docs. The main loop's own tool use is spawning and steering agents,
+  reading their one-line results, and talking to the user.
 - One exception: a document the main loop composed itself (a task file, a plan, the config)
   may be written directly, because handing prose to a subagent costs fidelity.
 - Delegation grants nothing: a subagent is bound by the same git rules as inline work. Commit,
@@ -24,12 +24,14 @@ binds Opus the same way. On any other model this sheet does not apply: work inli
 
 ### How to delegate
 
-- Match the fan-out to the work: a trivial lookup is one small agent; a feature is several
-  agents in parallel with scoped briefs. Agents are cheaper than the main loop working inline.
-- Model per subagent: implementation and deep review on **Opus**; search and read-only work on
-  **Sonnet**; trivial lookups and mechanical steps on **Haiku**. A subagent never inherits the
-  main-loop model; going above these defaults needs the user's explicit confirmation.
-- Git, gh, jq reads and the orch bin scripts (`orch-state`, `orch-worktree`, `orch-sync`) run
+- **Prefer parallel execution by default (both normal `orch` and `orch free`):** wherever work can split into 2+ independent or file-disjoint areas, run in parallel worktrees (`batch`/`all`, optionally `--single-pr`) or dispatch `lead-implementer` with file-disjoint slice worktrees + merge at the end. Choose serial `chain` or a single serial `implementer` ONLY when parallel execution carries genuine high risk of breaking shared state, hard sequential dependencies, or severe conflicting edits (trivial lookups stay one small agent).
+- Relay workers (`mcp__relay__WorkerStart`/`WorkerSend`/`WorkerStatus`/`WorkerCancel` via `orch_delegate_tools`) vs Claude
+  `Agent`: use relay workers for self-contained subtasks that fit in one written brief; use
+  Claude `Agent` (`Opus`/`Sonnet`/`Haiku`) for deep review, `junkd:*` roles, or tasks needing
+  Claude tool hooks, sandboxing, or worktree orchestration.
+- Relay diagnostics (`mcp__relay__WorkerDoctor` via `orch_delegate_tools`): call directly to check relay endpoints and setup.
+- Model per subagent: when a stage has a configured model other than `default` (via `orch_model_<stage>`, `--models`, or `STEER`), pass `model:` (Claude) / `Model:` (`agy`, including concrete names like `Gemini Helium (High)`) explicitly, or delegate to a `relay` worker for `relay:<alias>`. `implement-critical` and `implement-fix` route `critical: true` tasks and fix rounds (`r2..rR`); when a fix round switches models, spawn a fresh implementer instead of resuming the prior one. Mixed concurrency budgets (`orch_concurrency_budgets`, `--budgets <spec|none>`, `STEER: budgets`) cap `native` and `relay:<alias>` pools concurrently without downgrading critical tasks. When `default`, omit `model`/`Model` on `junkd:*` roles and rely on the role definition; for ad-hoc subagents use **Opus** for implementation/deep review, **Sonnet** for search/read-only work, and **Haiku** for trivial lookups/mechanical steps (never inheriting the main-loop model unless explicitly configured or confirmed).
+- Git, gh, jq reads and the orch bin scripts (`orch-state`, `orch-worktree`, `orch-sync`, `pr-checks`) run
   through the `orch-ops` agent (`junkd:orch-ops`, Haiku), given absolute script paths and exact commands; it
   returns one line and writes the output to a report file. `bin/pr-wait` (monitor_pr) the main loop runs itself under Monitor.
 - Spawn agents without a `name`: named agents emit idle notices and duplicate reports that

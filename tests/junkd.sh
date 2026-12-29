@@ -318,4 +318,87 @@ out=$(printf '{}' | env -u CLAUDE_AGENT_ID PATH="$tmp/bin" JUNKD_SETUP_PATH_DIRS
 [ -z "$out" ] || fail "no jq, no file: hook printed output: $out"
 [ ! -e "$settings" ] || fail "no jq, no file: settings.json was created"
 
+# ---------------------------------------------------------------- junkd-cfg & orch-state per-stage models
+jcfg="$plugin/skills/junkd/bin/junkd-cfg"
+ostate="$plugin/skills/orch/bin/orch-state"
+mcfg="$tmp/model-cfg"
+stage_keys=(
+    orch_model_task_draft
+    orch_model_implement
+    orch_model_implement_critical
+    orch_model_implement_fix
+    orch_model_verify
+    orch_model_ui
+    orch_model_test_plan
+    orch_model_security
+    orch_model_direction
+    orch_model_pr_monitor
+    orch_model_ops
+)
+for k in "${stage_keys[@]}"; do
+    [ "$("$jcfg" --data-dir "$mcfg" get "$k")" = default ] || fail "junkd-cfg default $k is not default"
+done
+[ "$("$jcfg" --data-dir "$mcfg" get orch_concurrency_budgets)" = "" ] || fail "junkd-cfg default orch_concurrency_budgets is not empty"
+schema_models=$("$jcfg" schema)
+for k in "${stage_keys[@]}"; do
+    jq -e --arg k "$k" '.[] | select(.key == $k) | .group == "orch" and .tab == "orch" and .type == "string" and .default == "default"' <<<"$schema_models" >/dev/null ||
+        fail "junkd-cfg schema missing or malformed entry for $k"
+done
+jq -e '.[] | select(.key == "orch_concurrency_budgets") | .group == "orch" and .tab == "orch" and .type == "string" and .default == ""' <<<"$schema_models" >/dev/null ||
+    fail "junkd-cfg schema missing or malformed entry for orch_concurrency_budgets"
+# Valid stage model values: default, empty -> default, native CC/agy aliases, explicit IDs (incl. Helium), relay:<model>
+"$jcfg" --data-dir "$mcfg" set orch_model_implement="default"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_implement)" = default ] || fail "junkd-cfg orch_model_implement=default failed"
+"$jcfg" --data-dir "$mcfg" set orch_model_implement=""
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_implement)" = default ] || fail "junkd-cfg empty orch_model_implement did not normalize to default"
+"$jcfg" --data-dir "$mcfg" set orch_model_implement="Gemini Helium (High)" orch_model_implement_critical="pro" orch_model_implement_fix="relay:deepseek-41-flash" orch_model_verify="relay:deepseek-41-flash" orch_model_ops="flash_lite" orch_model_ui="Sonnet"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_implement)" = "Gemini Helium (High)" ] || fail "junkd-cfg Gemini Helium (High) failed"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_implement_critical)" = "pro" ] || fail "junkd-cfg orch_model_implement_critical failed"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_implement_fix)" = "relay:deepseek-41-flash" ] || fail "junkd-cfg orch_model_implement_fix failed"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_verify)" = "relay:deepseek-41-flash" ] || fail "junkd-cfg relay:deepseek-41-flash failed"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_ops)" = "flash_lite" ] || fail "junkd-cfg flash_lite failed"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_model_ui)" = "sonnet" ] || fail "junkd-cfg Sonnet normalization failed"
+# Valid concurrency budgets and clearing/normalization
+for clear in '' '   ' 'none' 'NONE' 'default' 'DEFAULT'; do
+    "$jcfg" --data-dir "$mcfg" set orch_concurrency_budgets "$clear"
+    [ "$("$jcfg" --data-dir "$mcfg" get orch_concurrency_budgets)" = "" ] || fail "junkd-cfg orch_concurrency_budgets '$clear' did not clear to empty"
+done
+"$jcfg" --data-dir "$mcfg" set orch_concurrency_budgets="Native=3, relay:deepseek-41-flash=2, relay:mistral-nano=64"
+[ "$("$jcfg" --data-dir "$mcfg" get orch_concurrency_budgets)" = "native=3,relay:deepseek-41-flash=2,relay:mistral-nano=64" ] ||
+    fail "junkd-cfg orch_concurrency_budgets normalization failed"
+"$jcfg" --data-dir "$mcfg" unset orch_concurrency_budgets
+[ "$("$jcfg" --data-dir "$mcfg" get orch_concurrency_budgets)" = "" ] || fail "junkd-cfg unset orch_concurrency_budgets failed"
+"$jcfg" --data-dir "$mcfg" set orch_concurrency_budgets="native=3, relay:deepseek-41-flash=2, relay:mistral-nano=2"
+# Invalid values rejected without modifying settings.json
+cp "$mcfg/settings.json" "$tmp/mcfg.before"
+for bad in 'opus; rm -rf /' '$(whoami)' '`id`' 'relay:' 'relay:bad name' 'relay:foo;bar' '-flag'; do
+    rc=0
+    err=$("$jcfg" --data-dir "$mcfg" set orch_model_implement "$bad" 2>&1) || rc=$?
+    [ "$rc" -ne 0 ] && [ -n "$err" ] || fail "junkd-cfg accepted invalid orch_model_implement '$bad'"
+    cmp -s "$mcfg/settings.json" "$tmp/mcfg.before" || fail "junkd-cfg modified settings.json on invalid '$bad'"
+done
+for bad in 'native=0' 'native=65' 'native=-1' 'native=+2' 'native=1.5' 'native=abc' 'native=' 'native' 'native=2=3' 'native=2,' ',native=2' 'native=2,,relay:a=1' 'opus=2' 'RELAY:deepseek-41-flash=2' 'relay:=2' 'relay:bad name=2' 'native=2,NATIVE=3' 'relay:a=1,relay:a=2'; do
+    rc=0
+    err=$("$jcfg" --data-dir "$mcfg" set orch_concurrency_budgets "$bad" 2>&1) || rc=$?
+    [ "$rc" -ne 0 ] && [ -n "$err" ] || fail "junkd-cfg accepted invalid orch_concurrency_budgets '$bad'"
+    cmp -s "$mcfg/settings.json" "$tmp/mcfg.before" || fail "junkd-cfg modified settings.json on invalid budget '$bad'"
+done
+# orch-state settings emits all 11 model_* lines and concurrency_budgets from the junkd-cfg store on agy
+agy_out=$(env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy JD_DATA="$mcfg" "$ostate" settings)
+for expected in \
+    'model_task_draft=default' \
+    'model_implement=Gemini Helium (High)' \
+    'model_implement_critical=pro' \
+    'model_implement_fix=relay:deepseek-41-flash' \
+    'model_verify=relay:deepseek-41-flash' \
+    'model_ui=sonnet' \
+    'model_test_plan=default' \
+    'model_security=default' \
+    'model_direction=default' \
+    'model_pr_monitor=default' \
+    'model_ops=flash_lite' \
+    'concurrency_budgets=native=3,relay:deepseek-41-flash=2,relay:mistral-nano=2'; do
+    rg -qxF -- "$expected" <<<"$agy_out" || fail "orch-state settings on agy missing '$expected' in:\n$agy_out"
+done
+
 echo "junkd tests passed"

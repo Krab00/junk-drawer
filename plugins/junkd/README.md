@@ -28,7 +28,7 @@ On Antigravity CLI (`agy`) the same seventeen skills answer as `/junkd:<name>` (
 `/junkd:dashboard`, `/junkd:task-draft`, `/junkd:deep-research`, `/junkd:security-audit`; and `/junk-drawer:junk-drawer` for the catalog), installed as a dereferenced native package via `bin/agy-plugin.sh` with 11 converted
 `agents/*.md` roles, root `hooks.json` (`orch-agy-hook`, `tldr-hook`, `ctx-limit-hook`), `statusline-setup --agy`, the
 detached 24/7 `ahandoff` factory, `core_output_style: "off"` by default, and the Duet UI (`/junkd:junkd` TUI arrow menu +
-`/junkd:junkd web` 6-tab `127.0.0.1` panel with automatic SSH tunnel fallback). On Codex the same skills answer as `$handoff`, `$orch`, `$tldr`, `$ctx-limit`… (the model sees them as `junkd:<name>`), on Kimi
+`/junkd:junkd web` 6-tab `127.0.0.1` panel with automatic SSH tunnel fallback). On Codex the skills answer as `$junkd:handoff`, `$junkd:orch`, `$junkd:tldr`, `$junkd:ctx-limit`… (bare names also work when resolved uniquely), on Kimi
 Code as `/skill:<name>`, on OpenCode through the `skill` tool or the `/<name>` wrappers `bin/opencode-commands.sh`
 generates. The hooks module (Claude Code only) adds the in-session auto handoff loop, the TSX panes and `$.junkd` for other mods; the skills, the `bin/` helpers and the shell/Python hooks
 work across hosts.
@@ -85,12 +85,56 @@ The install is live when:
 - `~/.claude/junkd/orch/_agents/<session>/` fills after a subagent of the session stops (the SubagentStop record
   the main-loop guard reads).
 
-`bin/junkd-doctor` checks the same from a shell (Claude Code only; on Codex, Kimi Code and OpenCode it
-prints "Claude Code only" and exits 0). One PASS/FAIL line each: junkd enabled in `settings.json`, its
+`bin/junkd-doctor` checks the same from a Claude Code shell. One PASS/FAIL line each: junkd enabled in `settings.json`, its
 `installed_plugins.json` entry, the `junk-drawer` marketplace a directory source at an existing checkout, the
 checkout's plugin-root `bin`, `agents` and `scripts` links resolving, and this session's `_agents` folder (INFO, not a
 FAIL, when no subagent stopped yet). It reads `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`, writes nothing and exits 1 on
 any FAIL. Run it through the Bash tool of a session, so it sees `CLAUDE_CODE_SESSION_ID`.
+
+### Codex CLI parity
+
+The delegation guard runs against native Codex CLI 0.174.0 and 0.179.0. The native handoff hook suite
+uses 0.174.0. Other checks use fixtures. Desktop hook dispatch, settings and factory integration have not been verified. Codex Desktop does not render the native CLI footer.
+
+| Capability | Codex CLI behavior | Verification |
+|---|---|---|
+| Manual handoff | `$junkd:handoff` saves durable Markdown; `$junkd:handon <id>` loads it in a user-opened fresh thread | `tests/hosts.sh`, `tests/smoke.sh` |
+| Context and terse hooks | Trusted `UserPromptSubmit`; context lookup uses the active thread, and lets the prompt through if usage is unavailable | `tests/ctx.sh`, `tests/smoke.sh` |
+| Interactive checkpoint | Explicitly armed, enabled root thread requests checkpoint at prompt threshold (300k default) or reminds at `PreCompact`; user opens the fresh thread | `tests/ahandoff-codex.sh` |
+| Codex factory | Starts fresh Astra orchestration, checks the active thread context and rotates through a durable checkpoint; verifies the canonical task store before declaring DRAINED | `tests/codex-factory.py` |
+| Settings and EGM | Separate Codex settings and model ladder; automatic drafting defaults off | `tests/hosts.sh`, `tests/task-draft.sh` |
+| Doctor | Read-only working-directory inventory of listed hooks and trust; unavailable inventory reported as unknown | `tests/doctor.sh`, `tests/ahandoff-codex-native.py` |
+| Delegation guard | Trusted `PreToolUse` guards Astra roots by default on ordinary prompts and across turns | `tests/orch-codex-guard.sh`, `tests/orch-codex-native.py` |
+| Dashboard and watchdog | Read-only scoped spawn edges (open/closed) and Git metadata for recorded launch cwd; refresh explicitly; no agent control | `tests/dashboard.sh`, `tests/orch-status.sh` |
+| Native footer | CLI `tui.status_line` items, optional remaining quota percentages; absent quota snapshot hides the item | `tests/hosts.sh` |
+| Cross-host fixture isolation | Smoke runs the orch suite with `CODEX_THREAD_ID` present; fake Antigravity explicitly clears the ambient Codex identity | `tests/smoke.sh`, `tests/orch.sh` |
+| CLI-only limits | No Claude hooks module, TSX panes, tools pane, Duet control panel, automatic 5h quota recovery, or Desktop parity claim | `tests/hosts.sh` (documentation contract) |
+
+The plugin hook file declares `UserPromptSubmit`, `PreCompact` and `PreToolUse` only. Codex CLI must trust these plugin hooks before dispatch; interactive sessions can review trust, while `codex exec` does not prompt for trust. `$junkd:junkd doctor` reads the working-directory hook inventory through app-server `hooks/list`, reporting only listed registration, enabled counts and trust statuses, or unknown when the inventory is unavailable. It does not modify trust or prove that a hook has executed.
+
+Shared orch task files, worktrees, role prompts and helpers work across hosts. Codex-specific settings use `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json` via `junkd-cfg --codex`; terse and context-limit flags retain their separate helper files, and the native footer uses `CODEX_HOME/config.toml`. The other hosts' settings stores do not control Codex; UI-only schema options have no corresponding Codex pane. `$junkd:junkd set egm_enabled=true` enables automatic EGM drafting before criteria freeze (default false). Explicit `$junkd:task-draft <id>` works in either state. Codex requires `EGM_ROOT` pointing to the folder containing `skills/egm-draft/SKILL.md`; it does not discover EGM through the Claude plugin inventory. Its model ladder lives at `CODEX_HOME/junk-drawer/egm/models.json`, with `JUNKD_EGM_MODELS=1` and `JUNKD_EGM_ANSWERS=auto` environment overrides.
+
+With `handoff_enabled=true` (the default), for interactive checkpoint requests use `$junkd:ahandoff arm`, `disarm` or `interactive status` in the project. Save a requested checkpoint with `$junkd:handoff checkpoint` and use its `ah-` id with `$junkd:handon <id>` once in a fresh thread in that project. Continue a selected task with `$junkd:orch <id>`. The default checkpoint threshold is 300k tokens, designed for a 1M context window. It remains the configured token count on smaller windows, without automatic clamping; normal Codex compaction can occur earlier and trigger the checkpoint reminder. Start the backlog factory explicitly with `$junkd:ahandoff start [--base <branch>]` or the installed ahandoff helper `bin/ahandoff-ctl --repo <project> start [--base <branch>]` in Codex. Bare `$junkd:ahandoff` or the helper without arguments shows status. Use `status`, `pause`, `resume`, or `answer "<text>"` after a completed worker reports BACKLOG: WAITING. The explicit `codex <action>` helper prefix is available from external shells. The factory runs `$junkd:orch all` with `gpt-6.3-astra` by default and rotates automatically at the configured threshold after preserving a durable checkpoint. Set `$junkd:junkd set factory_model=<model-id>` to select the model for backlog workers and checkpoint summaries on the next start or resume. DRAINED requires a successful worker report and verified canonical task state. To operate on one explicit task append `--task <id>`; a fresh replacement uses `resume --task <id> --fresh <checkpoint-id>`. Approval failures require interactive handling before retry; the adapter honors Codex approval and sandbox configuration. No automatic quota sleep or reset is implemented for Codex.
+
+After installing or updating, review and trust the `PreToolUse` hook in an interactive Codex session.
+It checks each tool event using the active model and agent identity. The default `orch_guard=fable` setting
+selects Astra on Codex, regardless of version or reasoning effort. All child sessions and non-Astra roots pass
+under the default. Set `orch_guard=always` to guard every root, or set `orch_guard=off` or `orch_enabled=false`
+to disable the guard. Run the installed junkd skill’s `bin/junkd-cfg` by absolute path with
+`--codex set orch_guard=off` from the current thread or your shell.
+
+A guarded root can plan, interact with the user and manage native agents. Delegate tool work, including
+`.orch/` bookkeeping, to children. Exact installed helper paths permit current-project `ahandoff-ctl` arming,
+disarming and status, checkpoint save and load, current-thread `ctx-tokens`, and `junkd-cfg --codex` settings.
+Quote literal paths that contain spaces or shell punctuation. The guard checks explicit directory arguments against
+the working directory reported by the Codex hook. Run checkpoint save and load from the intended project directory,
+since the checkpoint helper uses the working directory where it runs. Use the checkpoint skill’s quoted
+`JUNKD_CHECKPOINT` delimiter when saving Markdown. Delegate factory controls and other project or transcript
+queries to a child.
+
+`orch_delegate_tools` covers MCP tools (by default the Relay MCP tools `mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor` on Claude Code, or any registered MCP server); CLI `relayctl` on Codex/`agy` still goes through a child agent on a guarded root.
+Removing a name disables its MCP entry point. Set `orch_delegate_tools=` to clear the list.
+The guard acts on tool events dispatched by Codex and uses the shell command text Codex provides.
 
 ### Hosts and data roots
 
@@ -119,7 +163,7 @@ naming `JUNK_DRAWER_RUNTIME` and writes nothing: it never falls back to `~/.clau
 instead, so the guard never blocks a prompt on a guess).
 
 Install quirks: Codex drops every symlink (the plugin-root `bin/`, `agents/`, `scripts/` and orch-init's sibling
-links), so the skills run their own `./bin`; its hooks (terse mode, ctx-limit) are `.codex-plugin/hooks.json` (Codex refuses the
+links), so the skills run their own `./bin`; its hooks are `.codex-plugin/hooks.json` (Codex refuses the
 `modules` key of `hooks/hooks.json`) and runs only after you trust it when a session asks you to review the
 plugin's hooks. Kimi Code keeps the symlinks of a local-path install rewritten to absolute paths into your checkout
 (the plugin-root `bin/` and `scripts/`, orch-init's `bin/` and `commands/`): moving the checkout breaks them, and
@@ -196,7 +240,7 @@ Every setting is a `userConfig` row of junkd, keyed `<group>_<field>`, and a `/c
 |---|---|---|
 | core | `core_output_style`, `core_cache_check_sessions` | [Output style](#output-style-ste), [prompt-cache check](#prompt-cache-check-claude-code-only) |
 | handoff | `handoff_enabled`, `handoff_threshold`, `handoff_checkEvery`, `handoff_autoOn`, `handoff_resumeAfterLimit`, `handoff_staleDays`, `handoff_segment` | [handoff settings](#settings-1) |
-| orch | `orch_enabled`, `orch_guard`, `orch_allow_fable_agents`, `orch_implementer_ctx_k`, `orch_ui_review`, `orch_monitor_pr`, `orch_inject_rules`, `orch_rounds`, `orch_claude_md`, `orch_dashboard_refresh`, `orch_dashboard_window_h`, `orch_watchdog`, `orch_idle_stop`, `orch_idle_stop_minutes`, `orch_stall_minutes`, `orch_auto_merge`, `orch_merge_method`, `orch_auto_merge_allow_pm_review` | [orch settings](#settings-2), [dashboard](#dashboard), [watchdog settings](#settings-7) |
+| orch | `orch_enabled`, `orch_guard`, `orch_allow_fable_agents`, `orch_implementer_ctx_k`, `orch_ui_review`, `orch_monitor_pr`, `orch_inject_rules`, `orch_rounds`, `orch_claude_md`, `orch_dashboard_refresh`, `orch_dashboard_window_h`, `orch_watchdog`, `orch_idle_stop`, `orch_idle_stop_minutes`, `orch_stall_minutes`, `orch_auto_merge`, `orch_merge_method`, `orch_auto_merge_allow_pm_review`, `orch_delegate_tools` | [orch settings](#settings-2), [dashboard](#dashboard), [watchdog settings](#settings-7) |
 | tldr | `tldr_enabled`, `tldr_terse`, `tldr_sentences` | [tldr settings](#settings-3) |
 | ctx | `ctx_enabled`, `ctx_threshold`, `ctx_action`, `ctx_cmd` | [ctx-limit settings](#settings-4) |
 | statusline | `statusline_enabled`, `statusline_ctx`, `statusline_branch`, `statusline_worktree`, `statusline_model`, `statusline_effort`, `statusline_limits` | [statusline settings](#settings-5) |
@@ -357,7 +401,7 @@ bounds, the nothing cases, the one count per message id, the 50 MB tail read and
 
 ## handoff
 
-Codex: `$handoff` saves, `$handon <id>` (or `$handoff resume <id>`) restores. Kimi Code: `/skill:handoff` and
+Codex: `$junkd:handoff` saves, `$junkd:handon <id>` (or `$handoff resume <id>`) restores in a fresh thread. The user opens the thread and chooses whether to continue after loading. Kimi Code: `/skill:handoff` and
 `/skill:handon <id>`. Under `codex exec -s workspace-write`, add `--add-dir "${CODEX_HOME:-$HOME/.codex}/junk-drawer"`
 or saving a handoff is refused (the folder is outside the workspace). OpenCode: `/handoff` and `/handon <id>` through the generated wrappers, or "use the handon
 skill". Each host keeps its handoffs apart (see [Hosts and data roots](#hosts-and-data-roots)); Claude Code retains
@@ -418,9 +462,7 @@ controlled via `bin/ahandoff-ctl` or the `/junkd:ahandoff` interactive arrow-key
   live `Factory 24/7 Live Telemetry`, one-click Pause/Resume/Stop, pending question replies, and SSH tunnel fallback.
 
 Pair unattended 24/7 Factory runs with interactive upfront `/junkd:task-draft` — see
-[Workflow: draft upfront, then run the 24/7 Factory](#workflow-draft-upfront-then-run-the-247-factory). On Codex, Kimi
-Code and OpenCode, `skills/ahandoff` reports in one line that the auto handoff loop requires Antigravity CLI (`agy`) or
-Claude Code and points to manual `handoff`/`handon`.
+[Workflow: draft upfront, then run the 24/7 Factory](#workflow-draft-upfront-then-run-the-247-factory). On Codex CLI, use the interactive checkpoint and factory controls in [Codex CLI parity](#codex-cli-parity). Kimi Code and OpenCode support manual `handoff`/`handon`.
 
 Loop: every `checkEvery` tool calls the hook reads context usage. Past `threshold` it denies every tool
 except the handoff itself and tells the model to call the `junkd:handoff` skill and write one. When that
@@ -603,15 +645,15 @@ shortcut over those rows, nothing more.
 |---|---|---|---|
 | Claude Code | yes | yes | yes (hooks module auto-handoff loop) |
 | Antigravity CLI (`agy`) | yes | yes | yes (`/junkd:ahandoff`: detached `ahandoff-run`/`ahandoff-ctl` 24/7 factory + `junkd-web` Tab 2) |
-| Codex | `$handoff` | `$handon <id>` | no (manual) |
+| Codex CLI | `$junkd:handoff` | `$junkd:handon <id>` | trusted checkpoint requests; explicit factory controls |
 | Kimi Code | `/skill:handoff` | `/skill:handon <id>` | no (manual) |
 | OpenCode | `/handoff` (wrapper) or the skill | `/handon <id>` (wrapper) or the skill | no (manual) |
 
 ## orch
 
 Part of the **junkd** plugin. Claude Code: `/junkd:orch-init` once per repository, then `/junkd:orch` with a
-task id, free text, `batch`, `chain`, or `all`. Codex: install the plugin, open a new task, run `$orch-init`,
-then `$orch` the same way. Kimi Code: `/skill:orch-init`, then `/skill:orch`. OpenCode: `/orch-init`, then `/orch`
+task id, free text, `batch`, `chain`, or `all`. Codex: install the plugin, open a new task, run `$junkd:orch-init`,
+then `$junkd:orch <id>` for a selected task (or the other modes above). Kimi Code: `/skill:orch-init`, then `/skill:orch`. OpenCode: `/orch-init`, then `/orch`
 (the generated wrappers), or "use the orch skill". Every host shares `.orch/config.md`, task files, worktrees, and
 helper scripts.
 
@@ -672,8 +714,8 @@ calibration values that must never be guessed).
 `severity: high` when the repo has a web app, an api, or a file whose name matches
 `auth|login|session|token|secret|upload|exec|spawn|sql|query`. Declared (and the `security` stage not
 skipped), once every task of the run is verified and `done`, one `security-auditor` audits the combined
-diff against the base (`<base>...<integration-branch>` with `--single-pr`, `<base>...<last branch>` in
-`chain`/`all`, every done branch's range in a `batch`, `<base>...<branch>` for one task or a `free` run) and
+diff against the base (`<base>...<integration-branch>` with `--single-pr` in `batch`/`all`, `<base>...<last branch>` in
+`chain`, every done branch's range in a `batch` or non-`--single-pr` `all`, `<base>...<branch>` for one task or a `free` run) and
 `bin/security-gate` gives the verdict; the model never decides it. PASS is a line in each task's
 verification section. FAIL sends the task that changed the file back from `done` to a security fix round
 (same implementer, fresh `verify-coordinator`, the gate again), within the task's rounds and at least one;
@@ -702,7 +744,7 @@ above is the run's security verdict.
 | `/junkd:orch <ID> [<ID>…]` | Run explicit tasks from the store |
 | `/junkd:orch batch [N]` | Up to N independent tasks in **parallel** (default N=3) |
 | `/junkd:orch chain [N]` | Task-by-task, each branch **stacked** on the previous |
-| `/junkd:orch all` | Drain the backlog (chain until no `todo` remains) |
+| `/junkd:orch all` | **Parallelism-first wave drain** until no eligible `todo` remains — runs parallel waves (like repeated `batch` waves over file-disjoint tasks) wherever possible; serial `chain` only on deps, overlapping files, or high risk |
 
 Flags (any mode): `--rounds R` (fix-loop cap, default the `rounds` setting) · `--base <branch>` · `--deep` (fan-out a
 big task via `lead-implementer`) · `--single-pr[=<branch>]` (one integration branch + one draft PR
@@ -737,8 +779,11 @@ kept) only after a fail-closed pre-merge gate: every criterion PASS (a `PM-REVIE
 `orch_auto_merge_allow_pm_review`), the security gate and the direction check before the merge when the run has them,
 `pr-wait` exit 0, and a read of the PR's head sha and merge state after it is marked ready (a gap there undoes the
 ready). A PR that reports no checks, on a base that requires none, skips `pr-wait` and gets the line `checks: none`;
-a check read that fails is a gap. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to draft. In `chain` and `all` the next
-task then branches from the refreshed base. The `orch/run` task-files PR is never merged, and a `free` run never
+a check read that fails is a gap. `bin/pr-checks` makes that check. On a private GitHub Free repo, whose rulesets read
+answers 403 with GitHub's plan-upgrade message, the base requires none only when its branch read shows it unprotected
+with no required checks; the line is then `checks: none (no rulesets on this plan)`. Any other 403 or failed read is a
+gap. Any gap leaves the PR draft, with the reason in the task file and the summary; a merge that fails after ready puts the PR back to draft. In `chain` and `all` the next
+task or wave then branches from the refreshed base. The `orch/run` task-files PR is never merged, and a `free` run never
 auto-merges. Off (the default), nothing changes.
 
 ### Autonomous drain
@@ -747,7 +792,7 @@ auto-merges. Off (the default), nothing changes.
 
 ```
 BACKLOG: DRAINED   — no todo tasks remain
-BACKLOG: REMAINING — <count> (<ids>); resume: /junkd:orch <mode> [N] --base <last-finished-branch>
+BACKLOG: REMAINING — <count> (<ids>); resume: /junkd:orch <mode> [N] --base <base | last-finished-branch>
 BACKLOG: BLOCKED   — remaining tasks need a human: <ids + reasons>
 ```
 
@@ -802,6 +847,9 @@ main session only:
   value there (or without `jq`) does its flag file decide, `~/.claude/junkd/orch-off` or
   `~/.claude/junkd/orch-rules-off` (under `CLAUDE_CONFIG_DIR` when set), which the hooks module writes
   while the setting is off;
+- `orch_delegate_tools` controls whether the emitted sheet names the relay workers (`mcp__relay__WorkerStart`)
+  or diagnostics (`mcp__relay__WorkerDoctor`): when empty (`""` or `"[]"`) or omitting either tool,
+  `orch-context.sh` omits that tool's mention (equally on `startup`, `resume`, `clear`, and `compact`);
 - the hook always exits 0, so a missing sheet never blocks a session. It is reached through links
   (`scripts/` → `skills/junkd/scripts/`, whose `orch-context.sh` links to `../../orch/scripts/`) and
   follows them to find the sheet beside the real file.
@@ -842,7 +890,9 @@ toast), and again at every session start from `scripts/setup.sh`, which reads `o
 while `junkd/orch-off` is there), nor while `settings.json` is missing or does not parse. `tests/claude-md.sh`
 (run by `tests/smoke.sh`) covers both modes and the session-start run.
 
-### The main-loop guard (Claude Code only)
+### The Claude Code hooks-module main-loop guard
+
+For the Codex delegation guard, see [Codex CLI parity](#codex-cli-parity).
 
 `hooks/orch.tsx` is orch's part of junkd's hooks module (`hooks/index.tsx`). On a Fable main loop the rule
 sheet says "plan and delegate"; the guard enforces it. It checks the main loop's own tool calls only: a
@@ -864,12 +914,13 @@ Every denial starts with `Orchestrator mode (orch):` and says what to do instead
 | `ListAgents` | always: lists the subagents and the peer sessions it can message |
 | `Agent` | with `model: opus\|sonnet\|haiku`, or as a `junkd:` agent type with no `model` (theirs is pinned). Never as a fork or with `inherit`. With a Fable model only when `allow_fable_agents` is on. An `agent.spawn` hook checks the resolved model again (a fork, `inherit`, or no model on a non-`junkd:` type would run on the main loop's model). |
 | `SendMessage` | to a peer session (a name from `ListAgents`, with or without its ` [ref]`), to `main` or as a protocol reply: always, the engine resolves the name. To a subagent of this session: except to a reviewer (`verify-coordinator`, `ui-reviewer`, `test-planner`, bare or `junkd:`: spawn a new one), to an agent past `implementer_ctx_k` k tokens of context, or to a subagent id nobody knows (`a` and 15 or more hex digits, the shape of a subagent id; any other unknown name is a peer). A stopped agent is known by its `SubagentStop` record (see [Agent records](#agent-records)): its type and the context tokens of its transcript's last usage record, by id and by name. |
-| `Read` | in the session scratchpad, the repo's task store `<repo>/.orch/` (`<repo>` = git's toplevel of the session's cwd; none outside a repo) and, in the config dir (`$CLAUDE_CONFIG_DIR`, else `~/.claude`), `orch/`, `handoffs/` and `projects/*/memory/`. The path must be a plain absolute ASCII path (no `~`, no relative path, no surrounding spaces, no non-ASCII letters) with no `..` segment; symlinks and case aliases are resolved first and where it lands must pass too, and a path that cannot be placed is denied. |
-| `Write` | in the same places as `Read`, except that in the task store only a `.md` file (task files, notes) and never an existing `.orch/config.md` (its `tasks_dir` steers the bin scripts; a new one passes as any new `.md` does), or to a new `.md` file. Never a path with a `..` segment, never to settings, Claude Code config (`CLAUDE.md`, `AGENTS.md`, `SKILL.md`, anything in a `.claude/` dir, any plugin's `agents`, `commands`, `skills`, `hooks`, `rules`, `output-styles`, a `.claude-plugin/` dir), the module's own control files `junkd/orch-off` and `junkd/orch-rules-off` (or any path under those names), the agent records `junkd/orch/_agents/` (any case, any path under it) or this plugin. The path must be a plain absolute ASCII path; symlinks and case aliases are resolved first, and a path that cannot be placed (a link to nothing, a folder that does not resolve) is denied. |
+| `Read` | in the session scratchpad, the repo's task store `<repo>/.orch/` (`<repo>` = git's toplevel of the session's cwd; none outside a repo), this plugin's own `skills/` directory (`.md` files only), and, in the config dir (`$CLAUDE_CONFIG_DIR`, else `~/.claude`), `orch/`, `handoffs/` and `projects/*/memory/`. The path must be a plain absolute ASCII path (no `~`, no relative path, no surrounding spaces, no non-ASCII letters) with no `..` segment; symlinks and case aliases are resolved first and where it lands must pass too, and a path that cannot be placed is denied. |
+| `Write` | in the same places as `Read` (except never this plugin's `skills/`, and in the task store only a `.md` file — task files, notes — and never an existing `.orch/config.md`, whose `tasks_dir` steers the bin scripts; a new one passes as any new `.md` does), or to a new `.md` file. Never a path with a `..` segment, never to settings, Claude Code config (`CLAUDE.md`, `AGENTS.md`, `SKILL.md`, anything in a `.claude/` dir, any plugin's `agents`, `commands`, `skills`, `hooks`, `rules`, `output-styles`, a `.claude-plugin/` dir), the module's own control files `junkd/orch-off` and `junkd/orch-rules-off` (or any path under those names), the agent records `junkd/orch/_agents/` (any case, any path under it) or this plugin. The path must be a plain absolute ASCII path; symlinks and case aliases are resolved first, and a path that cannot be placed (a link to nothing, a folder that does not resolve) is denied. |
 | `Edit` | only on a `.md` in `<repo>/.orch/taskdraft/<id>/` and on a file in `projects/*/memory/` in the config dir (the memory index `MEMORY.md` and its files), with the conditions `Write` has there: a plain absolute ASCII path, no `..` segment, none of `Write`'s never-written paths, and where symlinks and case aliases land must pass too. Every path where `Write` is refused, and every other path, is refused. |
 | `Bash`, `Monitor` | only to run one of this plugin's own `bin/` scripts, by its path under the plugin root, with plain arguments (no quotes, `$`, backticks, `;`, `&`, `\|`, `<`, `>`) |
 | `CronCreate`, `ScheduleWakeup` | only to schedule `/junkd:orch` (or bare `/orch`), `/loop` of an allowed prompt, or a plain prompt, or to stop one |
-| anything else (`MultiEdit`, `NotebookEdit`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, `LSP`, MCP tools, …) | never |
+| tools in `orch_delegate_tools` | always when exact tool name matches (`mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor` by default); never bypasses any dedicated built-in rule above |
+| anything else (`MultiEdit`, `NotebookEdit`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, `LSP`, unlisted MCP tools, …) | never |
 
 If the guard itself throws, the call is denied (`Orchestrator mode (orch): guard error`). Known
 gaps: a `context: fork` skill raises no spawn event, so the guard never sees it; a plugin loaded
@@ -906,6 +957,8 @@ session folders can be removed by hand.
   `SubagentStop` record is the fallback.
 - **`Read`, `Write`:** the task store `<repo>/.orch/` is a root of its own. Writes there take a `.md`
   only and never an existing `config.md`. The config dir's `orch/` stays a root for scratch state.
+  `Read` also takes `.md` files under this plugin's `skills/` directory (never `Write` or `Edit`,
+  and never non-`.md` files or links escaping `skills/`).
 - **`Write`:** refuses anything in any `.claude/` dir, the records folder `junkd/orch/_agents/`, and
   the control files `junkd/orch-off` and `junkd/orch-rules-off` (and any path under them).
 - **`Bash`, `Monitor`:** the script name may not hold a `/`, so a `..` cannot lead out of `bin/`. No
@@ -913,7 +966,7 @@ session folders can be removed by hand.
 
 #### Settings
 
-`/junkd:orch panel` toggles the pane: one Settings tab with the eighteen rows (`tab` moves, `enter` saves a
+`/junkd:orch panel` toggles the pane: one Settings tab with the nineteen rows (`tab` moves, `enter` saves a
 field, a letter flips a switch or focuses a field, the guard's and the merge method's options are buttons, `q` closes) and the
 `dashboard: open ▸` line, which opens [the dashboard](#dashboard) as `/junkd:dashboard` does.
 The same rows are in `/config` under plugin `junkd` (`junkd.orch_<field>`), and the first four and
@@ -939,10 +992,11 @@ The same rows are in `/config` under plugin `junkd` (`junkd.orch_<field>`), and 
 | `orch_auto_merge` | boolean | `false` | Off: PRs stay draft and orch never merges. On: a task PR is marked ready only after the pre-ready phase of the fail-closed pre-merge gate of `/junkd:orch` passes and merged only after its post-ready read passes; any gap leaves it draft (a gap after ready undoes the ready). `--auto-merge` / `--no-auto-merge` override it for one run. Only a JSON `true` turns it on when read |
 | `orch_merge_method` | string (`squash`, `merge`, `rebase`) | `merge` | The `gh pr merge` method of an auto-merge; any other value reads as `merge`. The task branch is never deleted |
 | `orch_auto_merge_allow_pm_review` | boolean | `false` | Off: a task with a `PM-REVIEW` row is never auto-merged; its PR stays draft for a human. On: `PM-REVIEW` rows do not block the gate |
+| `orch_delegate_tools` | string | `mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor` | Comma-separated exact external tool names (for example `mcp__relay__WorkerStart,mcp__relay__WorkerDoctor`) that the guarded main loop may call directly as delegation; empty disables external delegate tools, and built-in tool rules above still apply |
 
 Scope: user-global; project/session overrides: planned.
 
-A value that does not fit (a guard word other than the three, a merge method other than the three, a number out of range or not whole)
+A value that does not fit (a guard word other than the three, a merge method other than the three, a number out of range or not whole, or an invalid delegate tool entry)
 is refused on every write path: the pane, `$.junkd.set` and the `/config` menu alike; a switch takes
 `true`, `'true'` or `'on'` as on, anything else as off.
 
@@ -969,8 +1023,7 @@ as `Junkd`) beside the API reference, typed. The orch part:
 The former `$.orch.show` and `hide` are gone from the noun: the /junkd set opens and closes the orch pane
 inside the module, marked as its own, and leaves it up when the person reopened it since.
 
-The module is Claude-only: Codex and Kimi run the skills, the bin scripts and the SessionStart hook
-as before.
+The module is Claude-only. Codex runs shared skills and bin scripts with the native events listed in the [CLI matrix](#codex-cli-parity); it has no junkd SessionStart hook. Kimi runs shared skills and bin scripts.
 
 ### Under the hood
 
@@ -1000,6 +1053,9 @@ of truth — no separate manifest to drift):
   [t3dotgg/tstack](https://github.com/t3dotgg/tstack) (MIT, Copyright (c) 2026 Theo Browne): one line per new CI,
   review or thread event, exit 0 done, 1 needs action, 2 bad input; state in `~/.local/state/pr-wait/`. Needs
   `python3` and `gh`.
+- `bin/pr-checks` — gate condition 4 of auto-merge: reads the PR's check list, the base's required checks and its
+  rulesets on the verified head and prints one line, `checks: none` (exit 0), `checks: none (no rulesets on this plan)`
+  (exit 4), `checks: required` (exit 3) or `gap: <reason>` (exit 1); 2 bad input.
 - `bin/security-gate <out dir> [--threshold <severity>]` — the verdict of a `security-auditor` run: checks the shape
   of `findings.json` and `run.json`, exit 1 FAIL (a confirmed finding at or above the threshold), 2 INCOMPLETE (a file
   missing or invalid, or the run incomplete), 0 PASS; `needs_validation` never fails it. Needs `jq`. The role is
@@ -1282,8 +1338,8 @@ the one before is a double click to the terminal (it selects text), not a press.
 
 ### Hosts
 
-The line is Claude Code only. Codex: the skill (`$statusline`) proposes the native `[tui].status_line` list in
-`config.toml`. Kimi Code: a fixed footer, themes only. OpenCode: no status line to configure (no `/statusline`
+The custom line is a Claude Code and Antigravity CLI feature. Codex CLI: the skill (`$junkd:statusline`) proposes the native `[tui].status_line` list in
+`config.toml`; Desktop does not render it. Kimi Code: a fixed footer, themes only. OpenCode: no status line to configure (no `/statusline`
 wrapper either: `bin/opencode-commands.sh` skips the skill).
 
 ## tools
@@ -1493,8 +1549,8 @@ deadNote, events[{t, text, kind}]}]`; `events[{t, text, kind: info|pass|fail}]`;
 `usage {fiveHour, week}` (percent); `watchdog {on, minutes}`. The comment at the top of
 `skills/orch/dashboard/status.sample.js` holds the same, with the time formats the page also takes.
 
-**Hosts:** Claude Code has the live writer. Codex, Kimi Code and OpenCode have the `dashboard` skill (`$dashboard`,
-`/skill:dashboard`, `/dashboard`), which runs `orch-status --open`: a snapshot, run it again to refresh.
+**Hosts:** Claude Code has the live writer. Codex CLI, Kimi Code and OpenCode have the `dashboard` skill (`$dashboard`,
+`/skill:dashboard`, `/dashboard`), which runs `orch-status --open`: a snapshot, run it again to refresh. Codex shows the selected thread’s spawn edges (open or closed) and registered Git worktree state; edge status does not establish process liveness. An unavailable database or foreign session produces an empty agent list.
 
 **Settings:** `orch_dashboard_refresh` (seconds between writes while open, default 30, 5–600) and
 `orch_dashboard_window_h` (hours the timeline shows, default 24, 1–168), both clamped in the module (the manifest
@@ -1508,7 +1564,7 @@ A watchdog over the agents of this session, part of orch. It costs no tokens: on
 a 30 s timer in the hooks module; on the other hosts it is the bash script `bin/orch-watch`. No model is in the
 loop, and it never respawns anything.
 
-### The rules
+### The Claude Code watchdog rules
 
 The watchdog looks at each agent the main loop spawned. An agent spawned by another agent is its parent's
 business and is skipped, and the main loop itself is never watched or stopped.
@@ -1559,7 +1615,18 @@ Every stop, death, stall and reported leftover is also one JSON line `{t, agent,
 ${CLAUDE_CONFIG_DIR:-~/.claude}/junkd/orch/watchdog/<session id>.log
 ```
 
-### The other hosts: `bin/orch-watch`
+### Codex CLI: `bin/orch-watch`
+
+`$junkd:orch watchdog` reports the selected project and session’s spawn edges and registered Git worktrees.
+It prints agent, role, edge status (`open` or `closed`), worktree, branch and worktree state. Edge status describes
+the recorded relationship and cannot establish liveness, idle time or a stop verdict. Select a session with `--session ID`,
+`ORCH_SESSION` or `CODEX_THREAD_ID`, in that order. `--once` refreshes the report and exits; otherwise the helper polls
+at `--interval` seconds. `--all` retains the same project and session scope. An unavailable database, missing session
+or foreign session yields an empty agent list. The Codex path is read-only and has no agent-control commands.
+
+### Process-based hosts: `bin/orch-watch`
+
+On Kimi Code, OpenCode, Antigravity CLI and headless Claude Code, the script uses process and stop-record metadata.
 
 ```
 orch-watch [--once] [--all] [--interval S] [--idle-minutes N] [--no-stop] [--session ID]
@@ -1575,8 +1642,8 @@ verdict, by the rules above.
 The records hold no project, so a session belongs to the project whose folder in `projects/` holds its transcript
 (`<session>.jsonl`): this project's folder or one of its worktrees'; a session with no transcript found counts as this
 project's. By default the table has the live agents of this project only (status `idle`, `running`, `alive`), the
-ones marked `stop, report only` included: on these hosts the table is the only place that shows which live agents
-need a manual stop. A last line counts the finished ones (`done`, `gone` rows) and the live agents of other
+ones marked `stop, report only` included. Those verdicts are available only in the process-based report; the
+separate Codex graph report has no stop verdicts. A last line counts the finished ones (`done`, `gone` rows) and the live agents of other
 projects (`5 finished · 2 other projects`). A process in a task worktree belongs to the task's implementer record
 when it has one, not to a newer reviewer record of the same task (a fix round). `--all` lists everything: the
 finished agents, the live agents of other projects
@@ -1588,7 +1655,8 @@ row of `settings.json`, else 10. Without `jq` it says so and exits 0.
 | Host | Watches with | Stops idle leftovers |
 |---|---|---|
 | Claude Code | the hooks module (and `bin/orch-watch` in a headless run) | Yes, through `TaskStop`, while `orch_idle_stop` is on |
-| Codex, Kimi Code, OpenCode | `bin/orch-watch` (the `orch` skill's `./bin/orch-watch`) | No: the host has no agent stop command, so the table only reports (`stop, report only`) |
+| Codex CLI | `bin/orch-watch` (scoped spawn edges and registered worktrees) | Report only; no agent control in junkd |
+| Kimi Code, OpenCode, Antigravity CLI | `bin/orch-watch` (the `orch` skill's `./bin/orch-watch`) | Report only |
 
 `--no-stop` says the same on any host. On Claude Code the plugin root's `bin/orch-watch` is the same script.
 
@@ -1618,16 +1686,16 @@ test name or a task id) and one line of reasoning:
 
 | Verdict | Means |
 |---|---|
-| `MET` | The code does what the sentence says, with evidence |
+| `MET` | The code satisfies every clause of the sentence with real code-path evidence (never partial or mock/stub-only) |
 | `PARTIAL` | Part of it holds; the reasoning names the rest |
 | `MISSING` | Nothing in the code does it |
 | `CONTRADICTED` | The code does the opposite |
 | `UNVERIFIABLE` | Prose with no checkable claim, never "did not look" |
 
 One more agent reads `git diff --stat <since>..<head>` and the done tasks for **undocumented work**: changes no spec
-row claims. The report lands in `.orch/direction/<YYYY-MM-DD>-<short-sha>.md`: a scorecard per spec (counts per
+row claims (after a conditional completeness check that re-runs a fresh read-only pass only if any spec requirement was omitted or multiple multi-part requirements were merged). The report lands in `.orch/direction/<YYYY-MM-DD>-<short-sha>.md`: a scorecard per spec (counts per
 verdict, MET over the rows that are not `UNVERIFIABLE`), the merged table, the undocumented-work table, and a
-Decisions list with one checkbox per `MISSING`, `CONTRADICTED` or undocumented row: change code or update spec.
+Decisions list with one checkbox per `PARTIAL`, `MISSING`, `CONTRADICTED` or undocumented row: change code or update spec (only `UNVERIFIABLE` is excluded).
 Nothing else is written. A confirmed "change code" becomes an `orch-state new` task (`DIR-<n>`) whose criterion
 quotes the spec sentence verbatim; "update spec" is left to you; nothing happens without your confirmation. The last
 line of the reply is `DIRECTION: <met>/<total> MET — <n> decisions in <path>`.
@@ -1685,8 +1753,8 @@ keeps the stored `egm_models`, but every reader takes `egm_models` as off while 
 from `settings.json` on Claude Code (`pluginConfigs`, the entry of [the shell rule](#settings), `.options.egm_enabled` /
 `.options.egm_models` / `.options.egm_answers`) and from
 `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/junk-drawer/settings.json` on Antigravity CLI (it prints
-`answers=auto` only for `auto` in any case, else `answers=manual`). Codex, Kimi Code and OpenCode have no userConfig:
-see [Hosts](#hosts-2).
+`answers=auto` only for `auto` in any case, else `answers=manual`). Codex reads its separate store using `junkd-cfg --codex`; Kimi Code and OpenCode use environment overrides.
+See [Hosts](#hosts-2).
 
 ### The egm tab
 
@@ -1794,11 +1862,11 @@ and their settings edit only junkd's own files (`models.json`, the settings rows
 
 `bin/task-draft-state egm` finds the EGM root with one rule:
 
-1. On **Claude Code**, **Codex**, **Kimi Code** and **OpenCode**: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/installed_plugins.json`,
+1. On **Claude Code**, **Kimi Code** and **OpenCode**: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/installed_plugins.json`,
    `.plugins["egm@egm"]` (the record with `"scope":"user"`, else the first), when `<installPath>/skills/egm-draft/SKILL.md`
    exists; on **Antigravity CLI (`agy`)**: `$EGM_ROOT`, `${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}/egm`, or
    `${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/plugins/egm`.
-2. Else `$EGM_ROOT`, when `$EGM_ROOT/skills/egm-draft/SKILL.md` exists.
+2. On **Codex**, only `$EGM_ROOT` is consulted. On the other hosts it is also the fallback. The file `$EGM_ROOT/skills/egm-draft/SKILL.md` must exist.
 3. Else one hint line, exit 1.
 
 Found, it prints `egm: installed` and `root=<abs>` (exit 0). The hint line per host:
@@ -1815,14 +1883,14 @@ Found, it prints `egm: installed` and `root=<abs>` (exit 0). The hint line per h
 
 | Capability | Claude Code | Antigravity CLI (`agy`) | Codex, Kimi Code, OpenCode |
 |---|---|---|---|
-| `egm_enabled`, `egm_models`, `egm_answers` | userConfig rows, `/junkd` pane and `/config` | `settings.json` under `ANTIGRAVITY_APP_DATA_DIR/junk-drawer`, managed via `junkd-cfg`, `/junkd:junkd` or `junkd-web` Tab 6 (`JUNKD_EGM_MODELS=1` / `JUNKD_EGM_ANSWERS=auto` also override) | none; an explicit `/junkd:task-draft` skips the gate; `egm_models` = `JUNKD_EGM_MODELS=1` (default off); `egm_answers` = `JUNKD_EGM_ANSWERS=auto` (default manual) |
+| `egm_enabled`, `egm_models`, `egm_answers` | userConfig rows, `/junkd` pane and `/config` | `settings.json` under `ANTIGRAVITY_APP_DATA_DIR/junk-drawer`, managed via `junkd-cfg`, `/junkd:junkd` or `junkd-web` Tab 6 (`JUNKD_EGM_MODELS=1` / `JUNKD_EGM_ANSWERS=auto` also override) | Codex: settings under `CODEX_HOME/junk-drawer` via `junkd-cfg --codex`. Kimi and OpenCode: env overrides only. An explicit run skips the gate; `JUNKD_EGM_MODELS=1` and `JUNKD_EGM_ANSWERS=auto` can override defaults on all three hosts. Codex reads persisted `egm_models` only while `egm_enabled=true` |
 | `egm` tab / UI | yes (`egm` tab in `/junkd`) | `junkd-web` Tab 6 (`EGM models.json`, including Gemini ladder seeding) | no |
-| `models.json` | edited in the tab (`~/.claude/junkd/models.json`) | edited in `junkd-web` Tab 6 or by hand (`egm/models.json`, supports `harness: "agy"`) | read only; the user edits the file by hand |
-| EGM detection | `installed_plugins.json`, else `EGM_ROOT` | `$EGM_ROOT`, `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}/egm`, or `ANTIGRAVITY_APP_DATA_DIR/plugins/egm` | `installed_plugins.json` (when Claude Code is also installed), else `EGM_ROOT` |
+| `models.json` | edited in the tab (`~/.claude/junkd/models.json`) | edited in `junkd-web` Tab 6 or by hand (`egm/models.json`, supports `harness: "agy"`) | Codex: `CODEX_HOME/junk-drawer/egm/models.json`; other hosts: user edits the file by hand |
+| EGM detection | `installed_plugins.json`, else `EGM_ROOT` | `$EGM_ROOT`, `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}/egm`, or `ANTIGRAVITY_APP_DATA_DIR/plugins/egm` | Codex: `EGM_ROOT`; others: `installed_plugins.json` (when Claude Code is also installed), else `EGM_ROOT` |
 | Roles | agent types `junkd:task-egm`, `junkd:task-elephant`, `junkd:task-judge`, `junkd:task-goldfish` | `invoke_subagent` with native `TypeName` (`task-egm`, `task-elephant`, `task-judge`, `task-goldfish`) when installed via `bin/agy-plugin.sh` (else `self` with `./roles/<file>` inlined), resumed via `send_message` | the skill reads `./roles/<file>` and inlines its text into a generic subagent; with no subagents, it follows the role in its own thread |
 | EGM reviewers | agent types `egm:egm-*` | `invoke_subagent` (`TypeName: "self"` with `<root>/agents/<file>.md` inlined, or native EGM agents if installed) | generic subagents with `<root>/agents/<file>.md` inlined |
 | Harness `claude` entries | `junkd:task-goldfish` with `model: <id>` | skipped, no message (`agy` entries run via `./bin/harness-agy`) | skipped, no message |
-| orch rule | yes | yes (`orch` checks `task-draft-state settings`) | the text ships, but the rule is off (no junkd userConfig); task-draft runs only when the user invokes it |
+| orch rule | yes | yes (`orch` checks `task-draft-state settings`) | Codex: opt in with `egm_enabled=true`; Kimi and OpenCode: explicit task-draft only |
 | helper path | `${CLAUDE_PLUGIN_ROOT}/bin/<name>` | `./bin/<name>` inside the skill folder (including `./bin/harness-agy`) | `./bin/<name>` inside the skill folder |
 
 The four roles live in `skills/orch/roles/` (the plugin-root `agents/` link); `skills/task-draft/roles/` holds

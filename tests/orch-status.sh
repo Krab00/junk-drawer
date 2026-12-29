@@ -17,7 +17,8 @@ command -v jq >/dev/null || { echo "orch-status tests: jq is needed"; exit 1; }
 tmp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/cfg" ORCH_STATUS_NO_USAGE=1 ORCH_NOW_MS=1800000000000
-unset ORCH_SESSION ORCH_DASHBOARD_WINDOW_H JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+unset CODEX_THREAD_ID CODEX_HOME ORCH_SESSION ORCH_DASHBOARD_WINDOW_H JD_HOST JD_DATA JUNK_DRAWER_RUNTIME \
+  CLAUDECODE CLAUDE_PLUGIN_ROOT RELAY_SOCK RELAY_STATE_DIR RELAY_HOME JUNK_DRAWER_HOME \
   ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR \
   ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA SSH_CONNECTION SSH_TTY
 mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR"
@@ -238,7 +239,8 @@ printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/mv.log"\nexec %s "$@"\n' "$tmp" "$
 chmod +x "$spy/mv"
 (cd "$proj" && PATH="$spy:$PATH" "$bin" --out "$tmp/outa" >/dev/null 2>&1); rc=$?
 ok "$rc" "through the mv spy: exit 0"
-[ "$(cat "$tmp/mv.log" 2>/dev/null)" = "-f $tmp/outa/status.js.tmp $tmp/outa/status.js" ]; ok $? "status.js is written as status.js.tmp, then mv -f onto status.js ($(cat "$tmp/mv.log" 2>/dev/null))"
+mv_line=$(cat "$tmp/mv.log" 2>/dev/null)
+[[ "$mv_line" == "-f $tmp/outa/status.js.tmp."* ]] && [[ "$mv_line" == *" $tmp/outa/status.js" ]]; ok $? "status.js is written to a unique status.js.tmp.*, then mv -f onto status.js ($mv_line)"
 expect "$tmp/outa/status.js" 'S.tasks.length >= 3' "the moved file is the whole status"
 # an mv that refuses: the status.js already there is left whole, no .tmp, exit 1 with the reason
 refuse="$tmp/refuse"
@@ -249,7 +251,7 @@ printf 'window.ORCH = {"mock":false,"generatedAt":1,"tasks":[]};\n' >"$tmp/outa/
 err=$(cd "$proj" && PATH="$refuse:$PATH" "$bin" --out "$tmp/outa" 2>&1 >/dev/null); rc=$?
 [ "$rc" = 1 ] && [[ "$err" == *"cannot write $tmp/outa/status.js"* ]]; ok $? "a refused mv: exit 1, cannot write (rc $rc, $err)"
 [ "$(cat "$tmp/outa/status.js")" = 'window.ORCH = {"mock":false,"generatedAt":1,"tasks":[]};' ]; ok $? "a refused mv: the previous status.js untouched, never half a new one"
-[ ! -e "$tmp/outa/status.js.tmp" ]; ok $? "a refused mv: no .tmp left"
+[ -z "$(ls -A "$tmp/outa" | grep -F .tmp)" ]; ok $? "a refused mv: no .tmp left"
 # a folder it cannot write in: exit 1, nothing there
 if [ "$(id -u)" != 0 ]; then
   mkdir -p "$tmp/ro" && chmod 555 "$tmp/ro"
@@ -330,7 +332,7 @@ cmp -s "$tmp/outso/status.js" "$junkd/skills/orch/dashboard/status.sample.js" &&
 # no opener at all: the path on stderr, still exit 0 (PATH of links to the tools it needs)
 lim="$tmp/lim"
 mkdir -p "$lim"
-for tool in bash git jq cat mkdir mv rm cp dirname readlink ls date printf tail awk sed shasum md5 md5sum env sh; do
+for tool in bash git jq cat mkdir mv rm cp chmod mktemp stat dirname readlink ls date printf tail awk sed shasum md5 md5sum env sh sleep; do
   p=$(command -v "$tool" 2>/dev/null) && [ -n "$p" ] && [ "${p#/}" != "$p" ] && ln -sf "$p" "$lim/$tool"
 done
 ln -sf "$stub/uname" "$lim/uname"
@@ -426,9 +428,592 @@ expect "$fresh_printed" 'S.window.end - S.window.start === 24 * 3600000' "agy wi
 expect "$fresh_printed" 'S.tasks.length >= 3 && S.tasks[1].id === "T2" && S.tasks[2].id === "T10" && S.tasks[2].round === 2' "agy without settings.json: renders non-empty tasks with verification rounds"
 expect "$fresh_printed" 'S.agents.length === 1 && S.agents[0].name === "Implementer T10" && S.agents[0].role === "implementer" && S.agents[0].model === "gemini-2.5-pro" && S.agents[0].status === "running" && S.agents[0].ctx === "27k"' "agy without settings.json: renders running agent with role label and live transcript tokens"
 
+# ---------------------------------------------------------------- Codex thread graph: both public seams refresh only the selected project/session.
+codex_home="$tmp/codex"
+other="$tmp/other"
+mkdir -p "$codex_home" "$other"
+git -C "$other" init -q
+mkdir -p "$proj/.worktrees/foreign"
+git -C "$proj/.worktrees/foreign" init -q
+python3 - "$codex_home/state_5.sqlite" "$proj" "$other" <<'FIXTURE'
+import sqlite3, sys
+db, project, other = sys.argv[1:]
+with sqlite3.connect(db) as c:
+    c.execute("PRAGMA journal_mode=WAL")
+    c.executescript("""
+        CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, agent_nickname TEXT, agent_role TEXT, model TEXT, title TEXT, preview TEXT);
+        CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY, status TEXT);
+    """)
+    for id, cwd in [
+        ("root-a", project), ("child-a", project + "/.worktrees/T10"),
+        ("grandchild-a", project), ("root-b", project), ("child-b", project),
+        ("root-other", other), ("child-other", other), ("cross-project", other),
+        ("nested-foreign", project + "/.worktrees/foreign"),
+        ("missing-nested", project + "/unrelated/missing"),
+    ]:
+        c.execute("INSERT INTO threads VALUES (?, ?, ?, 'implementer', 'codex-model', 'private-title', 'private-preview')", (id, cwd, id))
+    c.executemany("INSERT INTO thread_spawn_edges VALUES (?, ?, 'open')", [
+        ("root-a", "child-a"), ("child-a", "grandchild-a"),
+        ("root-b", "child-b"), ("root-other", "child-other"), ("root-a", "cross-project"),
+        ("root-a", "nested-foreign"), ("root-a", "missing-nested"),
+    ])
+    c.execute("UPDATE thread_spawn_edges SET status = 'closed' WHERE child_thread_id IN ('nested-foreign', 'missing-nested')")
+FIXTURE
+watch="$junkd/bin/orch-watch"
+closed_db="$codex_home/state_5.sqlite"
+closed_before=$(cksum "$closed_db")
+codex_status() { (cd "$1" && shift && CODEX_HOME="$codex_home" CODEX_THREAD_ID=root-a "$bin" "$@"); }
+codex_watch() { (cd "$1" && shift && CODEX_HOME="$codex_home" CODEX_THREAD_ID=root-a "$watch" --once "$@"); }
+snapshot=$(codex_status "$proj")
+expect "$snapshot" 'S.agentStatusSource === "codex" && S.agents.length === 2 && S.agents.some(a => a.name.includes("child-a") && a.status === "open" && a.branch === "task/T10" && a.worktree.endsWith("/.worktrees/T10") && a.worktreeState === "present") && S.agents.some(a => a.name.includes("grandchild-a")) && !JSON.stringify(S.agents).includes("private-")' "Codex dashboard scopes the spawn graph and shows worktree metadata"
+out=$(codex_watch "$proj" --all)
+[[ "$out" == *"child-a"* && "$out" == *"grandchild-a"* && "$out" == *"edge open"* && "$out" == *"task/T10"* && "$out" != *"child-b"* && "$out" != *"other"* && "$out" != *"cross-project"* && "$out" != *"nested-foreign"* && "$out" != *"missing-nested"* ]]; ok $? "Codex watchdog --all remains scoped"
+wrong=$(codex_status "$other")
+expect "$wrong" 'S.agents.length === 0' "Codex dashboard rejects a session belonging to another project"
+out=$(codex_watch "$other")
+[[ "$out" != *"child-a"* && "$out" != *"child-other"* && "$out" != *"cross-project"* ]]; ok $? "Codex watchdog rejects a foreign session"
+second=$(ORCH_SESSION=root-b codex_status "$proj")
+[ "$snapshot" != "$second" ]; ok $? "Codex sessions use separate default snapshots"
+expect "$second" 'S.agents.length === 1 && S.agents[0].name.includes("child-b")' "ORCH_SESSION overrides the current thread"
+out=$(codex_watch "$proj" --session root-b)
+[[ "$out" == *"child-b"* && "$out" != *"child-a"* ]]; ok $? "Codex watchdog accepts an explicit session"
+other_snapshot=$(ORCH_SESSION=root-other codex_status "$other")
+expect "$other_snapshot" 'S.agents.length === 1 && S.agents[0].name.includes("child-other")' "another project reads its own session"
+
+# AC3: exercise a cleanly closed WAL database and a live WAL with an uncommitted
+# writer. Public refreshes preserve all source files and see the committed state.
+closed_unchanged=0
+if [ "$closed_before" = "$(cksum "$closed_db")" ] && [ ! -e "$closed_db-wal" ] && [ ! -e "$closed_db-shm" ]; then
+  closed_unchanged=1
+fi
+git -C "$proj/.worktrees/T10" branch -m task/T10-refreshed
+python3 - "$closed_db" "$proj" "$bin" "$watch" "$tmp" <<'FIXTURE'
+import os, pathlib, sqlite3, subprocess, sys
+db, project, status, watch, tmp = sys.argv[1:]
+source = [pathlib.Path(db + suffix) for suffix in ("", "-wal", "-shm")]
+env = dict(os.environ, CODEX_HOME=str(source[0].parent), CODEX_THREAD_ID="root-a", JUNK_DRAWER_RUNTIME="codex")
+with sqlite3.connect(db) as c:
+    c.execute("PRAGMA wal_autocheckpoint=0")
+    c.execute("UPDATE thread_spawn_edges SET status = 'closed' WHERE child_thread_id = 'child-a'")
+    c.commit()
+    assert source[1].stat().st_size > 0
+    c.execute("BEGIN IMMEDIATE")
+    c.execute("UPDATE thread_spawn_edges SET status = 'open' WHERE child_thread_id = 'child-a'")
+    before = [p.read_bytes() for p in source]
+    snapshot = subprocess.check_output([status], cwd=project, env=env, text=True)
+    report = subprocess.check_output([watch, "--once"], cwd=project + "/.worktrees/T10", env=env, text=True)
+    pathlib.Path(tmp, "codex-refresh-path").write_text(snapshot)
+    pathlib.Path(tmp, "codex-refresh-watch").write_text(report)
+    after = [p.read_bytes() for p in source]
+    c.rollback()
+    assert before == after, "source database or WAL/SHM changed"
+FIXTURE
+rc=$?
+[ "$rc" = 0 ] && [ "$closed_unchanged" = 1 ]; ok $? "Codex reads closed and live WAL databases without changing source files"
+refreshed=$(cat "$tmp/codex-refresh-path")
+[ "$refreshed" = "$snapshot" ]; ok $? "Codex refresh updates the same snapshot"
+expect "$refreshed" 'S.agents.some(a => a.name.includes("child-a") && a.status === "closed" && a.branch === "task/T10-refreshed")' "Codex dashboard refresh reads committed edge and branch state"
+out=$(cat "$tmp/codex-refresh-watch")
+[[ "$out" == *"edge closed"* && "$out" == *"task/T10-refreshed"* && "$out" != *"child-b"* ]]; ok $? "Codex watchdog refresh from a linked worktree"
+
+# Git removal deregisters the closed child checkout; its still-present
+# grandchild must remain reachable at both public seams.
+git -C "$proj" worktree remove "$proj/.worktrees/T10"
+removed=$(codex_status "$proj")
+expect "$removed" 'S.agents.length === 2 && S.agents.some(a => a.name.includes("child-a") && a.status === "closed" && a.branch === "—" && a.worktreeState === "missing") && S.agents.some(a => a.name.includes("grandchild-a") && a.worktreeState === "present")' "Codex dashboard retains a removed orch checkout and its grandchild"
+out=$(codex_watch "$proj")
+[[ "$out" == *"child-a"* && "$out" =~ edge[[:space:]]+closed[[:space:]]+[^[:space:]]+/.worktrees/T10[[:space:]]+—[[:space:]]+missing && "$out" == *"grandchild-a"* && "$out" != *"nested-foreign"* && "$out" != *"missing-nested"* && "$out" != *"child-b"* ]]; ok $? "Codex watchdog retains a removed orch checkout and its grandchild"
+
 # ---------------------------------------------------------------- the layout
 [ -f "$junkd/skills/orch/bin/orch-status" ] && [ ! -L "$junkd/skills/orch/bin/orch-status" ] && [ -x "$junkd/skills/orch/bin/orch-status" ]; ok $? "a real executable in skills/orch/bin"
 [ "$(readlink "$junkd/skills/junkd/bin/orch-status")" = ../../orch/bin/orch-status ]; ok $? "skills/junkd/bin/orch-status links ../../orch/bin/orch-status"
+
+# ---------------------------------------------------------------- event-driven orch-state refresh, concurrency, stale lock & large transcript
+state_bin="$junkd/bin/orch-state"
+wait_js() {
+  local file="$1" expr="$2" i=0
+  while [ "$i" -lt 60 ]; do
+    if [ -f "$file" ] && js "$file" "$expr" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.05
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# Claude open dashboard: orch-state new / set / reset-stale / lock / unlock refresh status.js automatically without blocking
+auto_proj="$tmp/auto-proj"
+mkdir -p "$auto_proj/.orch/tasks"
+git -C "$auto_proj" init -q -b main
+git -C "$auto_proj" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+printf -- '---\ntasks_dir: .orch/tasks\n---\n' >"$auto_proj/.orch/config.md"
+auto_hash=$(. "$junkd/skills/handoff/bin/host-lib" && jd_hash8 "$auto_proj")
+claude_dash="$CLAUDE_CONFIG_DIR/junkd/orch/dashboard/$auto_hash"
+mkdir -p "$claude_dash"
+: > "$claude_dash/open"
+(cd "$auto_proj" && "$state_bin" new T99 "Auto refreshed" >/dev/null)
+wait_js "$claude_dash/status.js" 'S.tasks.some(t => t.id === "T99" && t.column === "todo")'
+ok $? "orch-state new refreshes open Claude dashboard automatically"
+(cd "$auto_proj" && "$state_bin" set T99 in_progress >/dev/null)
+wait_js "$claude_dash/status.js" 'S.tasks.some(t => t.id === "T99" && t.column === "in_progress")'
+ok $? "orch-state set refreshes open Claude dashboard automatically"
+(cd "$auto_proj" && "$state_bin" reset-stale >/dev/null)
+wait_js "$claude_dash/status.js" 'S.tasks.some(t => t.id === "T99" && t.column === "todo")'
+ok $? "orch-state reset-stale refreshes open Claude dashboard automatically"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$claude_dash/.write.lock" ] && break; sleep 0.05; done
+rm -f "$claude_dash/status.js"
+(cd "$auto_proj" && "$state_bin" lock owner-1 >/dev/null)
+wait_js "$claude_dash/status.js" 'S.tasks.some(t => t.id === "T99")'
+ok $? "orch-state lock refreshes open Claude dashboard automatically"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$claude_dash/.write.lock" ] && break; sleep 0.05; done
+rm -f "$claude_dash/status.js"
+(cd "$auto_proj" && "$state_bin" unlock owner-1 >/dev/null)
+wait_js "$claude_dash/status.js" 'S.tasks.some(t => t.id === "T99")'
+ok $? "orch-state unlock refreshes open Claude dashboard automatically"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$claude_dash/.write.lock" ] && break; sleep 0.05; done
+
+# agy open dashboard: orch-state set refreshes $JD_DATA/orch/dashboard/<hash>/status.js
+agy_auto_dir="$agy_jd/orch/dashboard/$auto_hash"
+mkdir -p "$agy_auto_dir"
+: > "$agy_auto_dir/open"
+rm -f "$agy_auto_dir/status.js"
+(cd "$auto_proj" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" "$state_bin" set T99 done >/dev/null)
+wait_js "$agy_auto_dir/status.js" 'S.tasks.some(t => t.id === "T99" && t.column === "done")'
+ok $? "orch-state set refreshes open agy dashboard automatically"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$agy_auto_dir/.write.lock" ] && break; sleep 0.05; done
+
+# Codex open dashboard: orch-state set refreshes $CODEX_HOME/junk-drawer/orch/dashboard/<hash>/<sid>/status.js
+codex_auto_dir="$codex_home/junk-drawer/orch/dashboard/$auto_hash/root-a"
+mkdir -p "$codex_auto_dir"
+: > "$codex_auto_dir/open"
+rm -f "$codex_auto_dir/status.js"
+(cd "$auto_proj" && JUNK_DRAWER_RUNTIME=codex CODEX_HOME="$codex_home" CODEX_THREAD_ID=root-a "$state_bin" set T99 blocked >/dev/null)
+wait_js "$codex_auto_dir/status.js" 'S.tasks.some(t => t.id === "T99" && t.column === "blocked")'
+ok $? "orch-state set refreshes open Codex dashboard automatically"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$codex_auto_dir/.write.lock" ] && break; sleep 0.05; done
+rm -f "$claude_dash/open" "$agy_auto_dir/open" "$codex_auto_dir/open"
+
+# Concurrent orch-status invocations serialize/coalesce cleanly without clobbering .tmp files or leaving lock/dirty markers
+conc_out="$tmp/out-conc"
+conc_pids=""
+for _ in 1 2 3 4 5 6 7 8; do
+  (cd "$proj" && "$bin" --no-open --out "$conc_out" >/dev/null 2>&1) &
+  conc_pids="$conc_pids $!"
+done
+conc_rc=0
+for pid in $conc_pids; do
+  wait "$pid" || conc_rc=1
+done
+[ "$conc_rc" = 0 ]; ok $? "concurrent orch-status runs all exit 0"
+expect "$conc_out/status.js" 'S.tasks.length >= 3' "concurrent orch-status leaves valid status.js"
+[ "$(ls -A "$conc_out")" = status.js ]; ok $? "concurrent orch-status leaves only status.js (no .tmp, .write.lock, or .dirty)"
+
+# Stale lock (>15s) recovery
+stale_out="$tmp/out-stale"
+mkdir -p "$stale_out/.write.lock"
+echo $(( $(date +%s) - 20 )) > "$stale_out/.write.lock/ts"
+(cd "$proj" && "$bin" --no-open --out "$stale_out" >/dev/null 2>&1); rc=$?
+ok "$rc" "stale lock recovery exits 0"
+expect "$stale_out/status.js" 'S.tasks.length >= 3' "stale lock recovery writes valid status.js"
+[ "$(ls -A "$stale_out")" = status.js ]; ok $? "stale lock recovery cleans up lock directory"
+
+# Large (> 4 MB) transcript.jsonl stays fast (< 2s) and captures tail token/model record
+big_app="$tmp/big-agy-app"
+big_jd="$big_app/junk-drawer"
+mkdir -p "$big_jd/orch/_agents/root-big" "$big_app/brain/big-sub/.system_generated/logs"
+printf '{"id":"big-sub","type":"implementer","role":"Impl Big","status":"running","spawned_at":1800000000000}\n' \
+  >"$big_jd/orch/_agents/root-big/big-sub.json"
+python3 - "$big_app/brain/big-sub/.system_generated/logs/transcript.jsonl" <<'PY'
+import sys
+p = sys.argv[1]
+pad_line = '{"step_index":0,"source":"TOOL","type":"TOOL_RESULT","content":"' + ('x' * 1000) + '"}\n'
+with open(p, "w", encoding="utf-8") as f:
+    for _ in range(4500):
+        f.write(pad_line)
+    f.write('{"step_index":4501,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-2.5-pro","input_tokens":45000,"cache_read_tokens":55000}\n')
+PY
+big_res=$(python3 - "$bin" "$proj" "$big_app" "$big_jd" "$tmp/out-big" <<'PY'
+import os, subprocess, sys, time
+bin_p, proj, app, jd, out = sys.argv[1:]
+env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CONFIG_DIR")}
+env.update({"ANTIGRAVITY_APP_DATA_DIR": app, "JD_DATA": jd, "JUNK_DRAWER_RUNTIME": "agy", "ORCH_STATUS_NO_USAGE": "1", "ORCH_SESSION": "root-big"})
+t0 = time.monotonic()
+r = subprocess.run([bin_p, "--no-open", "--out", out], cwd=proj, env=env, capture_output=True, text=True)
+dt = time.monotonic() - t0
+print(f"{r.returncode} {dt:.3f}")
+PY
+)
+big_rc=${big_res%% *}
+big_dt=${big_res##* }
+[ "$big_rc" = 0 ]; ok $? "large transcript orch-status exits 0"
+python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 2.0 else 1)' "$big_dt"; ok $? "large >4MB transcript finishes fast (${big_dt}s < 2.0s)"
+expect "$tmp/out-big/status.js" 'S.agents.some(a => a.name === "Impl Big" && a.ctx === "100k" && a.model === "gemini-2.5-pro")' "large transcript captures tail tokens and model"
+
+# > 512 KiB TOOL_RESULT line after PLANNER_RESPONSE still reports tokens and model (2 MiB window vs old 256 KiB)
+mkdir -p "$big_app/brain/big-tail/.system_generated/logs"
+printf '{"id":"big-tail","type":"implementer","role":"Impl Tail","status":"running","spawned_at":1800000000000}\n' \
+  >"$big_jd/orch/_agents/root-big/big-tail.json"
+python3 - "$big_app/brain/big-tail/.system_generated/logs/transcript.jsonl" <<'PY'
+import sys
+p = sys.argv[1]
+with open(p, "w", encoding="utf-8") as f:
+    f.write('{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-2.5-flash","input_tokens":33000,"cache_read_tokens":44000}\n')
+    f.write('{"step_index":2,"source":"TOOL","type":"TOOL_RESULT","content":"' + ('y' * 700000) + '"}\n')
+PY
+(cd "$proj" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT ANTIGRAVITY_APP_DATA_DIR="$big_app" JD_DATA="$big_jd" JUNK_DRAWER_RUNTIME=agy ORCH_STATUS_NO_USAGE=1 ORCH_SESSION="root-big" "$bin" --no-open --out "$tmp/out-big-tail" >/dev/null 2>&1)
+expect "$tmp/out-big-tail/status.js" 'S.agents.some(a => a.name === "Impl Tail" && a.ctx === "77k" && a.model === "gemini-2.5-flash")' "transcript with >512 KiB trailing TOOL_RESULT still captures tokens and model"
+
+# ---------------------------------------------------------------- Blocker 1: Claude hooks skip & live status.js preservation
+mkdir -p "$claude_dash" "$CLAUDE_CONFIG_DIR/junkd/orch/_agents/sid-live"
+: > "$claude_dash/open"
+printf '{"type":"junkd:verify-coordinator","tokens":30000}\n' >"$CLAUDE_CONFIG_DIR/junkd/orch/_agents/sid-live/ver-T99.json"
+cat > "$claude_dash/status.js" <<'JS'
+window.ORCH = {"mock":false,"generatedAt":1799999900000,"repo":"auto-proj","branch":"main","window":{"start":1799913500000,"end":1799999900000},"tasks":[{"id":"T99","title":"Auto refreshed","column":"in_progress","implementer":"impl-T99","verifier":"ver-T99","worktree":".worktrees/T99","lastActivity":1799999900000,"phases":[{"agent":"impl-T99","model":"opus","kind":"implement","start":1799999800000,"end":1799999900000,"ctx":"42k","id":"a-live","open":true}]}],"agents":[{"id":"a-live","name":"impl-T99","role":"implementer","model":"opus","status":"running","lastCallSec":1,"ctx":"42k","events":[{"t":1799999850000,"text":"Edit foo.ts","kind":"info"}]},{"id":"a-stop","name":"ver-T99","role":"verify-coordinator","model":"sonnet","status":"running","lastCallSec":5,"ctx":"30k"}],"events":[{"t":1799999800000,"text":"impl-T99 started","kind":"info"}],"usage":{},"watchdog":{}};
+JS
+before_claude=$(cat "$claude_dash/status.js")
+(cd "$auto_proj" && CLAUDECODE=1 CLAUDE_PLUGIN_ROOT="$junkd" "$state_bin" set T99 in_progress >/dev/null)
+sleep 0.3
+[ "$(cat "$claude_dash/status.js")" = "$before_claude" ]; ok $? "orch-state inside active Claude hooks session skips clobbering Claude status.js"
+
+# External orch-status --no-open preserves phases, implementer, verifier, worktree, lastActivity, events, and running live agents not yet stopped
+(cd "$auto_proj" && ORCH_SESSION=sid-live "$bin" --no-open --out "$claude_dash" >/dev/null 2>&1)
+expect "$claude_dash/status.js" '
+  S.tasks.find(t => t.id === "T99").column === "in_progress" &&
+  S.tasks.find(t => t.id === "T99").implementer === "impl-T99" &&
+  S.tasks.find(t => t.id === "T99").verifier === "ver-T99" &&
+  S.tasks.find(t => t.id === "T99").worktree === ".worktrees/T99" &&
+  S.tasks.find(t => t.id === "T99").lastActivity === 1799999900000 &&
+  Array.isArray(S.tasks.find(t => t.id === "T99").phases) &&
+  S.tasks.find(t => t.id === "T99").phases[0].agent === "impl-T99" &&
+  S.events.length === 1 && S.events[0].text === "impl-T99 started" &&
+  S.agents.some(a => a.name === "impl-T99" && a.status === "running") &&
+  !S.agents.some(a => a.name === "ver-T99" && a.status === "running") &&
+  S.agents.some(a => a.name === "ver-T99" && a.status === "done")
+' "external orch-status preserves live phases, task metadata, events, and unstopped agents"
+rm -f "$claude_dash/open"
+
+# ---------------------------------------------------------------- Blocker 2: sha1sum fallback & cross-worktree refresh
+sha1_only="$tmp/sha1-only"
+mkdir -p "$sha1_only"
+for tool in bash printf md5sum sha1sum; do
+  p=$(command -v "$tool" 2>/dev/null) && [ -n "$p" ] && ln -sf "$p" "$sha1_only/$tool"
+done
+if [ -x "$sha1_only/sha1sum" ]; then
+  h_sha1=$(PATH="$sha1_only" bash -c '. "$1" && jd_hash8 "$2"' _ "$junkd/bin/host-lib" "/sample/repo")
+  h_py=$(python3 -c 'import hashlib,sys; print(hashlib.sha1(sys.argv[1].encode()).hexdigest()[:8])' "/sample/repo")
+  [ "$h_sha1" = "$h_py" ]; ok $? "host-lib jd_hash8 uses sha1sum when shasum is absent (matches hashlib.sha1)"
+fi
+
+cw_repo="$tmp/cw-repo"
+cw_sib="$tmp/cw-sib"
+mkdir -p "$cw_repo/.orch/tasks"
+git -C "$cw_repo" init -q -b main
+printf -- '---\ntasks_dir: .orch/tasks\n---\n' >"$cw_repo/.orch/config.md"
+printf -- '---\nid: CW1\ntitle: Cross worktree\nstatus: todo\n---\n' >"$cw_repo/.orch/tasks/CW1.md"
+git -C "$cw_repo" add -A
+git -C "$cw_repo" -c user.email=t@t -c user.name=t commit -qm "track orch"
+git -C "$cw_repo" worktree add -q "$cw_repo/.worktrees/orch" -b orch/run main
+git -C "$cw_repo" worktree add -q "$cw_sib" -b feat/sib main
+[ -f "$cw_repo/.worktrees/orch/.orch/tasks/CW1.md" ] && [ -f "$cw_sib/.orch/tasks/CW1.md" ]; ok $? "cross-worktree fixture has tracked .orch in worktrees"
+cw_hash=$(. "$junkd/bin/host-lib" && jd_hash8 "$cw_repo")
+cw_dash="$CLAUDE_CONFIG_DIR/junkd/orch/dashboard/$cw_hash"
+mkdir -p "$cw_dash"
+: > "$cw_dash/open"
+(cd "$cw_repo/.worktrees/orch" && "$state_bin" set CW1 in_progress >/dev/null)
+wait_js "$cw_dash/status.js" 'S.branch === "main" && S.tasks.some(t => t.id === "CW1" && t.column === "in_progress")'
+ok $? "orch-state inside .worktrees/orch (tracked .orch) refreshes main dashboard with main branch header"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$cw_dash/.write.lock" ] && break; sleep 0.05; done
+(cd "$cw_sib" && "$state_bin" set CW1 done >/dev/null)
+wait_js "$cw_dash/status.js" 'S.branch === "main" && S.tasks.some(t => t.id === "CW1" && t.column === "done")'
+ok $? "orch-state inside sibling worktree refreshes main dashboard with main branch header"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$cw_dash/.write.lock" ] && break; sleep 0.05; done
+rm -f "$cw_dash/open"
+
+# ---------------------------------------------------------------- Major 3: unset env vars & Codex child thread discovery
+auto_home="$tmp/auto-home"
+auto_hash2=$(. "$junkd/bin/host-lib" && jd_hash8 "$cw_repo")
+mkdir -p "$auto_home/.gemini/antigravity-cli/junk-drawer/orch/dashboard/$auto_hash2"
+: > "$auto_home/.gemini/antigravity-cli/junk-drawer/orch/dashboard/$auto_hash2/open"
+mkdir -p "$auto_home/.codex/junk-drawer/orch/dashboard/$auto_hash2/root-thr"
+: > "$auto_home/.codex/junk-drawer/orch/dashboard/$auto_hash2/root-thr/open"
+python3 - "$auto_home/.codex/state_5.sqlite" "$cw_repo" <<'PY'
+import sqlite3, sys
+db, repo = sys.argv[1], sys.argv[2]
+with sqlite3.connect(db) as c:
+    c.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, agent_nickname TEXT, agent_role TEXT, model TEXT, title TEXT, first_user_message TEXT)")
+    c.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)")
+    c.execute("INSERT INTO threads VALUES ('root-thr', ?, '', 'orchestrator', 'gpt-5', 'root', 'hi')", (repo,))
+    c.execute("INSERT INTO threads VALUES ('child-thr', ?, 'Worker', 'implementer', 'gpt-5', 'child', 'work')", (repo,))
+    c.execute("INSERT INTO thread_spawn_edges VALUES ('root-thr', 'child-thr', 'open')")
+    c.commit()
+PY
+(cd "$cw_repo" && env -u ANTIGRAVITY_APP_DATA_DIR -u JD_DATA -u CODEX_HOME -u JUNK_DRAWER_RUNTIME -u JD_HOST -u CLAUDE_CONFIG_DIR -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT \
+  HOME="$auto_home" CODEX_THREAD_ID="child-thr" "$state_bin" set CW1 blocked >/dev/null)
+wait_js "$auto_home/.gemini/antigravity-cli/junk-drawer/orch/dashboard/$auto_hash2/status.js" 'S.tasks.some(t => t.id === "CW1" && t.column === "blocked")'
+ok $? "orch-state with unset ANTIGRAVITY_APP_DATA_DIR refreshes default agy dashboard"
+wait_js "$auto_home/.codex/junk-drawer/orch/dashboard/$auto_hash2/root-thr/status.js" 'S.tasks.some(t => t.id === "CW1" && t.column === "blocked") && S.agents.length === 1 && S.agents[0].name.includes("child-thr")'
+ok $? "orch-state from Codex child thread with unset CODEX_HOME refreshes root dashboard with root ORCH_SESSION agents"
+for d in "$auto_home/.gemini/antigravity-cli/junk-drawer/orch/dashboard/$auto_hash2" "$auto_home/.codex/junk-drawer/orch/dashboard/$auto_hash2/root-thr"; do
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d "$d/.write.lock" ] && break; sleep 0.05; done
+done
+
+# ---------------------------------------------------------------- Major 6: >6 .dirty drain & Darwin GNU stat _lock_age
+dirty_out="$tmp/out-dirty"
+dirty_spy="$tmp/dirty-spy"
+mkdir -p "$dirty_spy" "$dirty_out"
+printf '0\n' > "$tmp/dirty.cnt"
+cat > "$dirty_spy/mv" <<SH
+#!/bin/sh
+n=\$(cat "$tmp/dirty.cnt")
+n=\$((n + 1))
+printf '%s\n' "\$n" > "$tmp/dirty.cnt"
+if [ "\$n" -le 7 ]; then
+  : > "$dirty_out/.dirty"
+fi
+exec $(command -v mv) "\$@"
+SH
+chmod +x "$dirty_spy/mv"
+(cd "$proj" && PATH="$dirty_spy:$PATH" "$bin" --no-open --out "$dirty_out" >/dev/null 2>&1); rc=$?
+ok "$rc" ">6 .dirty signals: initial orch-status exits 0"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+  [ "$(cat "$tmp/dirty.cnt")" -ge 8 ] && [ ! -e "$dirty_out/.dirty" ] && [ ! -d "$dirty_out/.write.lock" ] && break
+  sleep 0.05
+done
+[ "$(cat "$tmp/dirty.cnt")" -ge 8 ] && [ ! -e "$dirty_out/.dirty" ] && [ "$(ls -A "$dirty_out")" = status.js ]; ok $? ">6 .dirty signals drain via trailing refresh and leave no .dirty or lock stranded"
+expect "$dirty_out/status.js" 'S.tasks.length >= 3' ">6 .dirty drain writes final valid status.js"
+
+# Darwin GNU stat fallback in _lock_age (no ts file, uname=Darwin, stat rejects -f %m and supports -c %Y)
+gstat_spy="$tmp/gstat-spy"
+gstat_out="$tmp/out-gstat"
+mkdir -p "$gstat_spy" "$gstat_out/.write.lock"
+printf '#!/bin/sh\necho Darwin\n' > "$gstat_spy/uname"
+cat > "$gstat_spy/stat" <<'SH'
+#!/bin/sh
+if [ "$1" = "-f" ]; then
+  echo "stat: invalid option or filesystem info" >&2
+  exit 1
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%Y" ]; then
+  echo $(( $(date +%s) - 25 ))
+  exit 0
+fi
+exit 1
+SH
+chmod +x "$gstat_spy"/*
+(cd "$proj" && PATH="$gstat_spy:$PATH" "$bin" --no-open --out "$gstat_out" >/dev/null 2>&1); rc=$?
+ok "$rc" "Darwin GNU stat fallback in _lock_age recovers stale lock without ts file"
+expect "$gstat_out/status.js" 'S.tasks.length >= 3' "Darwin GNU stat fallback writes valid status.js"
+[ "$(ls -A "$gstat_out")" = status.js ]; ok $? "Darwin GNU stat fallback cleans up lock directory"
+
+# ---------------------------------------------------------------- relayd.sock live & recent relay workers
+relay_root="$tmp/relay-test"
+relay_sock_absent="$relay_root/absent/relayd.sock"
+relay_py_spy="$tmp/relay-py-spy"
+mkdir -p "$relay_py_spy"
+cat > "$relay_py_spy/python3" <<SH
+#!/bin/sh
+: > "$tmp/relay-py-called"
+exit 99
+SH
+chmod +x "$relay_py_spy/python3"
+rm -f "$tmp/relay-py-called"
+(cd "$proj" && RELAY_SOCK="$relay_sock_absent" PATH="$relay_py_spy:$PATH" "$bin" --no-open --out "$tmp/out-relay-absent" >/dev/null 2>&1); rc=$?
+ok "$rc" "relay absent socket: orch-status exits 0"
+[ ! -e "$tmp/relay-py-called" ] && [ ! -e "$relay_sock_absent" ]; ok $? "relay absent socket: zero python3 spawn and never auto-spawns relayd"
+expect "$tmp/out-relay-absent/status.js" '!S.agents.some(a => a.role === "relay" || a.source === "relay")' "relay absent socket: returns no relay agents"
+
+# Linked worktree & unrelated repo for relay scoping tests
+relay_wt="$proj/.worktrees/wt-relay"
+relay_other="$tmp/relay-other-repo"
+mkdir -p "$proj/sub" "$relay_other"
+git -C "$proj" worktree add -q "$relay_wt" -b feat/wt-relay 2>/dev/null
+git -C "$relay_other" init -q -b main
+
+# Mock Unix socket server for relayd.sock (active, waiting_for_boss, done, cancelled, and unrelated repo)
+mkdir -p "$relay_root/state"
+relay_sock="$relay_root/state/relayd.sock"
+python3 - "$relay_sock" "$proj" "$relay_wt" "$relay_other" "$tmp/relay-srv.pid" <<'PY' &
+import json, os, socket, sys
+
+sock_path, proj, wt, other, pid_file = sys.argv[1:6]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(8)
+with open(pid_file, "w") as pf:
+    pf.write(str(os.getpid()))
+
+jobs = [
+    {
+        "job_id": "job_run_1",
+        "label": "audit-auth",
+        "status": "running",
+        "cwd": proj,
+        "model": "coder-35b",
+        "steps": 4,
+        "active_step_label": "Scanning auth middleware",
+        "usage": {"total_tokens": 18400},
+        "started_at": 1799999940000,
+        "updated_at": 1799999990000,
+        "completed_at": None,
+        "tool_calls": [
+            {"id": "c1", "tool": "rg auth src/", "status": "completed", "exit_code": 0, "started_at": 1799999950000},
+            {"id": "c2", "tool": "npm test", "status": "inProgress", "started_at": 1799999990000},
+        ],
+    },
+    {
+        "job_id": "job_wait_2",
+        "status": "waiting_for_boss",
+        "cwd": wt,
+        "model": "openai-compat",
+        "steps": 3,
+        "pending_question": "Drop legacy table?",
+        "started_at": 1799999900000,
+        "updated_at": 1799999985000,
+        "completed_at": None,
+        "tool_calls": [],
+    },
+    {
+        "job_id": "job_done_3",
+        "label": "docs-pass",
+        "status": "done",
+        "cwd": proj + "/sub",
+        "model": None,
+        "steps": 5,
+        "usage": {"input_tokens": 4000, "output_tokens": 1200},
+        "started_at": 1799999700000,
+        "completed_at": 1799999820000,
+        "tool_calls": [
+            {"id": "c3", "cmd": "pytest", "status": "failed", "exit_code": 1, "started_at": 1799999800000},
+        ],
+    },
+    {
+        "job_id": "job_cancel_4",
+        "status": "cancelled",
+        "cwd": proj,
+        "error": "Cancelled by user",
+        "started_at": 1799999600000,
+        "completed_at": 1799999650000,
+        "tool_calls": [],
+    },
+    {
+        "job_id": "job_other_5",
+        "label": "other-repo-job",
+        "status": "running",
+        "cwd": other,
+        "model": "other-model",
+        "started_at": 1799999950000,
+        "tool_calls": [],
+    },
+]
+
+srv.settimeout(10.0)
+try:
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            break
+        with conn:
+            conn.settimeout(2.0)
+            data = conn.recv(4096)
+            if not data:
+                continue
+            req = json.loads(data.decode("utf-8").splitlines()[0])
+            if req.get("method") == "status":
+                resp = {"id": req.get("id", 1), "result": {"jobs": jobs}}
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+finally:
+    srv.close()
+    try:
+        os.unlink(sock_path)
+    except OSError:
+        pass
+PY
+relay_srv_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -S "$relay_sock" ] && break; sleep 0.05; done
+[ -S "$relay_sock" ]; ok $? "mock relayd.sock started"
+
+# Query via RELAY_HOME hierarchy (discovers $RELAY_HOME/state/relayd.sock)
+(cd "$proj" && RELAY_HOME="$relay_root" "$bin" --no-open --out "$tmp/out-relay-live" >/dev/null 2>&1); rc=$?
+ok "$rc" "relay live socket: orch-status exits 0"
+expect "$tmp/out-relay-live/status.js" '
+  const rel = S.agents.filter(a => a.source === "relay");
+  const r1 = rel.find(a => a.id === "job_run_1");
+  const r2 = rel.find(a => a.id === "job_wait_2");
+  const r3 = rel.find(a => a.id === "job_done_3");
+  const r4 = rel.find(a => a.id === "job_cancel_4");
+  rel.length === 4 &&
+  !rel.some(a => a.id === "job_other_5") &&
+  r1 && r1.name === "audit-auth" && r1.role === "relay" && r1.model === "coder-35b" &&
+    r1.status === "running" && r1.lastStep === "Scanning auth middleware" &&
+    r1.tokens === 18400 && r1.ctx === "18k" && r1.startedAt === 1799999940000 && r1.endedAt === null &&
+    r1.lastCallSec === 10 && r1.events.length === 2 &&
+    r1.events[0].text === "npm test (inProgress)" && r1.events[0].kind === "info" &&
+    r1.events[1].text === "rg auth src/ (exit 0)" && r1.events[1].kind === "pass" &&
+  r2 && r2.name === "job_wait_2" && r2.status === "waiting" &&
+    r2.lastStep === "ask_boss: Drop legacy table?" && r2.worktree.endsWith("/.worktrees/wt-relay") &&
+  r3 && r3.name === "docs-pass" && r3.status === "done" && r3.model === "relay" &&
+    r3.lastStep === "step 5" && r3.tokens === 5200 && r3.ctx === "5k" &&
+    r3.endedAt === 1799999820000 && r3.events[0].kind === "fail" &&
+  r4 && r4.status === "failed" && r4.deadNote === "Cancelled by user"
+' "relay live socket: maps running, waiting_for_boss (worktree), done (subdir), cancelled, and excludes unrelated repo"
+
+# agy mode also receives live relay jobs
+(cd "$proj" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy ANTIGRAVITY_APP_DATA_DIR="$agy_app" JD_DATA="$agy_jd" RELAY_SOCK="$relay_sock" "$bin" --no-open --out "$tmp/out-relay-agy" >/dev/null 2>&1); rc=$?
+ok "$rc" "relay live socket on agy: exits 0"
+expect "$tmp/out-relay-agy/status.js" 'S.agents.filter(a => a.source === "relay").length === 4' "relay live socket on agy: includes matching relay jobs"
+
+# Stop mock server and verify stale relay jobs in previous status.js do NOT linger when relayd is gone
+kill "$relay_srv_pid" 2>/dev/null || true
+wait "$relay_srv_pid" 2>/dev/null || true
+rm -f "$relay_sock"
+(cd "$proj" && RELAY_SOCK="$relay_sock" "$bin" --no-open --out "$tmp/out-relay-live" >/dev/null 2>&1); rc=$?
+ok "$rc" "relay stopped: subsequent orch-status exits 0"
+expect "$tmp/out-relay-live/status.js" '!S.agents.some(a => a.source === "relay")' "relay stopped: stale relay rows from previous status.js are not resurrected"
+
+# Unresponsive socket (accepts connection, never sends reply) fails open within timeout
+hung_sock="$relay_root/state/hung.sock"
+python3 - "$hung_sock" <<'PY' &
+import os, socket, sys, time
+p = sys.argv[1]
+if os.path.exists(p): os.unlink(p)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p)
+s.listen(4)
+s.settimeout(5.0)
+try:
+    conn, _ = s.accept()
+    time.sleep(3.0)
+    conn.close()
+except Exception:
+    pass
+finally:
+    s.close()
+    try: os.unlink(p)
+    except OSError: pass
+PY
+hung_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -S "$hung_sock" ] && break; sleep 0.05; done
+hung_res=$(python3 - "$bin" "$proj" "$hung_sock" "$tmp/out-relay-hung" <<'PY'
+import os, subprocess, sys, time
+bin_p, proj, sock, out = sys.argv[1:5]
+env = dict(os.environ, RELAY_SOCK=sock, ORCH_STATUS_NO_USAGE="1")
+t0 = time.monotonic()
+r = subprocess.run([bin_p, "--no-open", "--out", out], cwd=proj, env=env, capture_output=True, text=True)
+print(f"{r.returncode} {time.monotonic() - t0:.3f}")
+PY
+)
+kill "$hung_pid" 2>/dev/null || true
+wait "$hung_pid" 2>/dev/null || true
+hung_rc=${hung_res%% *}
+hung_dt=${hung_res##* }
+[ "$hung_rc" = 0 ]; ok $? "unresponsive relayd.sock: orch-status fails open with exit 0"
+python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 1.5 else 1)' "$hung_dt"; ok $? "unresponsive relayd.sock: bounded timeout (${hung_dt}s < 1.5s)"
+expect "$tmp/out-relay-hung/status.js" 'S.tasks.length >= 3 && !S.agents.some(a => a.source === "relay")' "unresponsive relayd.sock: writes valid status.js without relay agents"
+git -C "$proj" worktree remove --force "$relay_wt" 2>/dev/null || true
 
 echo "orch-status tests: $pass passed, $fails failed"
 [ "$fails" = 0 ] || exit 1

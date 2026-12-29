@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""pr-checks: decide gate condition 4 of /junkd:orch §5 (Pre-merge gate) for one PR.
+
+  pr-checks <pr> --base <base> --head <sha>
+
+<pr> is a PR number (repo from the current checkout) or a PR URL
+(https://<host>/<owner>/<repo>/pull/<n>). <base> is the PR's base branch.
+<sha> is the verified head (40 lowercase hex). <base> must match
+^[A-Za-z0-9._/-]+$, must not start with - or /, end with / or hold ".." (a #,
+%, ?, @ or blank would change the API path); any other base is bad input.
+
+Three reads, each run once, in this order:
+  1. gh pr view <pr> --json url,baseRefName,headRefOid,statusCheckRollup
+     (owner, repo and host come from its url)
+  2. gh api --hostname <host> -i repos/<owner>/<repo>/branches/<base>
+  3. gh api --hostname <host> -i repos/<owner>/<repo>/rules/branches/<base>
+
+gh api -i output (as gh prints it): the status line "HTTP/<ver> <code> <text>"
+ended by LF, then header lines "Name: value" ended by CRLF, then an empty line,
+then the body (no trailing newline). The parser takes the first line as the
+status line and the body as everything after the first empty line (CRLF or LF).
+A read with no such status line is a gap. The rulesets read is paginated and
+GitHub sends a Link header only on a paginated read, so ANY Link header
+(name matched case-insensitively, whatever its value, however many) on read 3
+is a cut read, a gap; the value is never parsed for rel="next".
+
+A gh that ended by a signal (a negative return code, or a code above 128 as a
+shell reports a killed child) is an interrupted read: a gap on every read,
+whatever it printed before it died.
+
+Types are checked exactly, never by truthiness: "an explicit []" is a JSON
+array of length 0 (Python: isinstance(x, list) and len(x) == 0); "protected ==
+false" is the JSON boolean false (x is False). 0, "false", {}, "" and null are
+none of these, so each is a gap.
+
+Stdout is ONE verdict line; nothing else goes to stdout:
+  checks: none
+      rollup an explicit [], branch read HTTP 200 (gh exit 0) whose
+      protection.required_status_checks has contexts == [] and checks == [],
+      rulesets read HTTP 200 (gh exit 0) with a JSON array holding no
+      rule of type required_status_checks. `protected` is not read on this path.
+  checks: none (no rulesets on this plan)
+      rollup an explicit [], branch read HTTP 200 (gh exit 0) with
+      protected == false (a JSON boolean) and contexts == [] and checks == [],
+      rulesets read HTTP 403 with gh exit non-zero and a JSON object body
+      whose .message equals exactly
+      "Upgrade to GitHub Pro or make this repository public to enable this feature."
+      (a private repo on GitHub Free: rulesets are not on its plan).
+  checks: required
+      every read is good (as above, either rulesets path) and checks are
+      reported or required: a non-empty rollup, a non-empty contexts or checks
+      on the HTTP 200 rulesets path, or a required_status_checks rule. With the
+      plan 403 the branch read must still be protected == false with empty
+      contexts and checks (else gap); then a non-empty rollup is required.
+      pr-wait exit 0 stays required.
+  gap: <reason>
+      everything else (fail-closed; the default): headRefOid != --head,
+      baseRefName != --base, a url that names no repo, a read that fails or does
+      not parse, a missing HTTP status line, a cut body, a null or missing
+      statusCheckRollup / protection / required_status_checks / contexts / checks
+      (or protected on the 403 path), 401, 404, 5xx, any 3xx/4xx not matched
+      above, a 403 with any other message (compared for equality on the parsed
+      .message, never a substring of raw output), the plan 403 with
+      protected == true, and an HTTP status that disagrees with gh's exit code.
+      <reason> is a fixed text plus status codes, never text from GitHub.
+
+Stderr carries each read verbatim for the record: the line "read <n>: gh
+<args>", then gh's stdout (for reads 2 and 3 the HTTP status line, headers and
+body), gh's stderr, and the line "gh-exit: <code>".
+
+Exit codes
+  0  checks: none
+  1  gap (also any crash: an unexpected error prints "gap: internal error")
+  2  bad input (usage, a <pr>, <base> or <sha> of the wrong form); no read runs
+  3  checks: required
+  4  checks: none (no rulesets on this plan)
+A caller treats a verdict line and exit code that disagree, or any other
+output, as a gap.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from typing import Any
+
+PR_RE = re.compile(r"[0-9]+|https://[^/\s]+/[^/\s]+/[^/\s]+/pull/[0-9]+")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+BASE_RE = re.compile(r"[A-Za-z0-9._/-]+")
+URL_RE = re.compile(r"https://([^/\s]+)/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/[0-9]+")
+STATUS_RE = re.compile(r"HTTP/\S+ (\d{3})( .*)?")
+PLAN_MESSAGE = "Upgrade to GitHub Pro or make this repository public to enable this feature."
+USAGE = "usage: pr-checks <pr> --base <base> --head <sha>"
+
+
+class Gap(Exception):
+    pass
+
+
+def parse_args(argv: list[str]) -> tuple[str, str, str] | None:
+    if len(argv) != 5:
+        return None
+    opts: dict[str, str] = {}
+    pr = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--base", "--head"):
+            if arg in opts or i + 1 >= len(argv):
+                return None
+            opts[arg] = argv[i + 1]
+            i += 2
+        elif pr is None:
+            pr = arg
+            i += 1
+        else:
+            return None
+    if pr is None or set(opts) != {"--base", "--head"}:
+        return None
+    base, head = opts["--base"], opts["--head"]
+    if not PR_RE.fullmatch(pr) or not SHA_RE.fullmatch(head):
+        return None
+    if (
+        not BASE_RE.fullmatch(base)
+        or base.startswith(("-", "/"))
+        or base.endswith("/")
+        or ".." in base
+    ):
+        return None
+    return pr, base, head
+
+
+def run_gh(n: int, args: list[str]) -> tuple[int, str]:
+    """Run one read, echo it verbatim to stderr, return (exit code, stdout)."""
+    proc = subprocess.run(["gh", *args], capture_output=True)
+    err = sys.stderr.buffer
+    err.write(f"read {n}: gh {' '.join(args)}\n".encode())
+    for chunk in (proc.stdout, proc.stderr):
+        err.write(chunk)
+        if chunk and not chunk.endswith(b"\n"):
+            err.write(b"\n")
+    err.write(f"gh-exit: {proc.returncode}\n".encode())
+    err.flush()
+    if proc.returncode < 0 or proc.returncode > 128:
+        raise Gap(f"read {n} interrupted (gh exit {proc.returncode})")
+    return proc.returncode, proc.stdout.decode("utf-8", errors="replace")
+
+
+def parse_http(n: int, out: str) -> tuple[int, list[tuple[str, str]], Any]:
+    """Split gh api -i output into (status code, headers, parsed JSON body)."""
+    lines = out.split("\n")
+    status = STATUS_RE.fullmatch(lines[0].rstrip("\r"))
+    if not status:
+        raise Gap(f"read {n}: no HTTP status line")
+    end = next((i for i in range(1, len(lines)) if lines[i] in ("", "\r")), None)
+    if end is None:
+        raise Gap(f"read {n}: no end of headers")
+    headers = []
+    for line in lines[1:end]:
+        name, _, value = line.rstrip("\r").partition(":")
+        headers.append((name.strip().lower(), value.strip()))
+    try:
+        body = json.loads("\n".join(lines[end + 1 :]))
+    except ValueError:
+        raise Gap(f"read {n}: body is not JSON (HTTP {status.group(1)})") from None
+    return int(status.group(1)), headers, body
+
+
+def decide(pr: str, base: str, head: str) -> tuple[str, int]:
+    rc, out = run_gh(1, ["pr", "view", pr, "--json", "url,baseRefName,headRefOid,statusCheckRollup"])
+    if rc != 0:
+        raise Gap(f"pr read failed (gh exit {rc})")
+    try:
+        view = json.loads(out)
+    except ValueError:
+        raise Gap("pr read: not JSON") from None
+    if not isinstance(view, dict):
+        raise Gap("pr read: not a JSON object")
+    if view.get("headRefOid") != head:
+        raise Gap("head mismatch")
+    if view.get("baseRefName") != base:
+        raise Gap("base mismatch")
+    url = view.get("url")
+    repo = URL_RE.fullmatch(url) if isinstance(url, str) else None
+    if not repo:
+        raise Gap("pr read: url names no repo")
+    rollup = view.get("statusCheckRollup")
+    if not isinstance(rollup, list):
+        raise Gap("pr read: statusCheckRollup missing or not a list")
+    host, owner, name = repo.groups()
+
+    rc, out = run_gh(2, ["api", "--hostname", host, "-i", f"repos/{owner}/{name}/branches/{base}"])
+    code, _, branch = parse_http(2, out)
+    if code != 200 or rc != 0:
+        raise Gap(f"branch read HTTP {code} (gh exit {rc})")
+    if not isinstance(branch, dict):
+        raise Gap("branch read: not a JSON object")
+    protection = branch.get("protection")
+    if not isinstance(protection, dict):
+        raise Gap("branch read: protection missing or not an object")
+    rsc = protection.get("required_status_checks")
+    if not isinstance(rsc, dict):
+        raise Gap("branch read: required_status_checks missing or not an object")
+    contexts, checks = rsc.get("contexts"), rsc.get("checks")
+    if not isinstance(contexts, list):
+        raise Gap("branch read: required_status_checks.contexts missing or not a list")
+    if not isinstance(checks, list):
+        raise Gap("branch read: required_status_checks.checks missing or not a list")
+
+    rc, out = run_gh(3, ["api", "--hostname", host, "-i", f"repos/{owner}/{name}/rules/branches/{base}"])
+    code, headers, rules = parse_http(3, out)
+    if any(h == "link" for h, _ in headers):
+        raise Gap("rulesets read is paginated (cut)")
+    if code == 200 and rc == 0:
+        if not isinstance(rules, list) or not all(
+            isinstance(r, dict) and isinstance(r.get("type"), str) for r in rules
+        ):
+            raise Gap("rulesets read: not a list of rules")
+        has_rule = any(r["type"] == "required_status_checks" for r in rules)
+        if rollup or contexts or checks or has_rule:
+            return "checks: required", 3
+        return "checks: none", 0
+    if code == 403 and rc != 0 and isinstance(rules, dict) and rules.get("message") == PLAN_MESSAGE:
+        if branch.get("protected") is not False:
+            raise Gap("rulesets read HTTP 403 (plan) on a branch not read as protected == false")
+        if contexts or checks:
+            raise Gap("rulesets read HTTP 403 (plan) with required contexts or checks")
+        if rollup:
+            return "checks: required", 3
+        return "checks: none (no rulesets on this plan)", 4
+    raise Gap(f"rulesets read HTTP {code} (gh exit {rc})")
+
+
+def main(argv: list[str]) -> int:
+    parsed = parse_args(argv)
+    if parsed is None:
+        print(f"pr-checks: bad input\n{USAGE}", file=sys.stderr)
+        return 2
+    try:
+        line, code = decide(*parsed)
+    except Gap as gap:
+        line, code = f"gap: {gap}", 1
+    except Exception:
+        line, code = "gap: internal error", 1
+    print(line)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

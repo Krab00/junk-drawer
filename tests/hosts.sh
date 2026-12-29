@@ -358,6 +358,22 @@ rm -rf "$H" && mkdir -p "$H"
 [ "$("${noh[@]}" JD_DATA="$tmp/jdd" "$jcfg_link" --data-dir "$tmp/jdd2" path)" = "$tmp/jdd2/settings.json" ] ||
     fail "junkd-cfg --data-dir did not override JD_DATA"
 
+# Codex has an opt-in store under CODEX_HOME, even with stale agy/Claude signals.
+codex_cfg="$tmp/codex-settings"
+agy_cfg="$tmp/agy-settings"
+mkdir "$agy_cfg"
+printf '{"egm_enabled":true}\n' > "$agy_cfg/settings.json"
+cp "$agy_cfg/settings.json" "$tmp/agy-before.json"
+codex_setting() {
+    "${noh[@]}" CODEX_HOME="$codex_cfg" JD_DATA="$agy_cfg" ANTIGRAVITY_APP_DATA_DIR="$tmp/agy-app" "$jcfg_link" --codex "$@"
+}
+[ "$(codex_setting path)" = "$codex_cfg/junk-drawer/settings.json" ] || fail "Codex settings path"
+[ "$(codex_setting get egm_enabled)" = false ] || fail "Codex read agy setting"
+codex_setting set egm_enabled=true
+[ "$(codex_setting get egm_enabled)" = true ] || fail "Codex did not save setting"
+[ -f "$codex_cfg/junk-drawer/settings.json" ] || fail "Codex setting file missing"
+cmp -s "$agy_cfg/settings.json" "$tmp/agy-before.json" || fail "Codex changed agy settings"
+
 cfgd="$tmp/cfg-store"
 # Read-only commands check critical agy defaults and create nothing on disk.
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get core_output_style)" = "off" ] || fail "junkd-cfg default core_output_style is not off"
@@ -371,6 +387,7 @@ cfgd="$tmp/cfg-store"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_auto_merge)" = "false" ] || fail "junkd-cfg default orch_auto_merge is not false"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_merge_method)" = "merge" ] || fail "junkd-cfg default orch_merge_method is not merge"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_auto_merge_allow_pm_review)" = "false" ] || fail "junkd-cfg default orch_auto_merge_allow_pm_review is not false"
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_delegate_tools)" = "mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor" ] || fail "junkd-cfg default orch_delegate_tools is not mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor"
 [ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get unknown_future_key --default fallback)" = "fallback" ] ||
     fail "junkd-cfg get --default did not return fallback for unknown key"
 [ ! -e "$cfgd" ] || fail "junkd-cfg read-only commands created $cfgd"
@@ -395,6 +412,7 @@ jq -e '
     and (.[] | select(.key == "orch_auto_merge") | .default == false and .type == "boolean" and .tab == "orch")
     and (.[] | select(.key == "orch_merge_method") | .default == "merge" and .options == ["squash","merge","rebase"] and .tab == "orch")
     and (.[] | select(.key == "orch_auto_merge_allow_pm_review") | .default == false and .type == "boolean" and .tab == "orch")
+    and (.[] | select(.key == "orch_delegate_tools") | .default == "mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor" and .type == "string" and .tab == "orch")
 ' <<<"$schema_json" >/dev/null || fail "junkd-cfg schema missing expected metadata"
 
 # Set (<key>=<val> and <key> <val>), list --json, unset, reset.
@@ -423,6 +441,8 @@ for bad_args in \
     "set orch_auto_merge=maybe" \
     "set orch_merge_method=fast-forward" \
     "set orch_merge_method=squash--admin" \
+    "set orch_delegate_tools=mcp__*" \
+    "set orch_delegate_tools=bad name" \
     "set egm_models=true"; do
     set +e
     # shellcheck disable=SC2086
@@ -442,6 +462,13 @@ am_state() { env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy JD_
 "${noh[@]}" "$jcfg_link" --data-dir "$cfgd" reset orch_merge_method
 "${noh[@]}" "$jcfg_link" --data-dir "$cfgd" reset orch_auto_merge_allow_pm_review
 [ "$(am_state)" = 'auto_merge=false merge_method=merge auto_merge_allow_pm_review=false ' ] || fail "orch-state on agy after a junkd-cfg reset: $(am_state)"
+
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" set orch_delegate_tools=" mcp__a__One , mcp__b__Two , mcp__a__One "
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_delegate_tools)" = "mcp__a__One,mcp__b__Two" ] || fail "junkd-cfg set orch_delegate_tools CSV failed"
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" set orch_delegate_tools=""
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_delegate_tools)" = "" ] || fail "junkd-cfg set orch_delegate_tools empty failed"
+"${noh[@]}" "$jcfg_link" --data-dir "$cfgd" reset orch_delegate_tools
+[ "$("${noh[@]}" "$jcfg_link" --data-dir "$cfgd" get orch_delegate_tools)" = "mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor" ] || fail "junkd-cfg reset orch_delegate_tools failed"
 
 # Cross-field constraint: egm_enabled=true + egm_models=true together succeeds.
 "${noh[@]}" "$jcfg_link" --data-dir "$cfgd" set egm_enabled=true egm_models=true
@@ -512,5 +539,164 @@ rg -qF 'Antigravity CLI' <<<"$jd_inst" && rg -q '^junkd  v' <<<"$jd_inst" &&
     fail "bin/junk-drawer installed agy output unexpected: $jd_inst"
 ! rg -q '/(junkd|junk-drawer):(junkd|junk-drawer):' <<<"$jd_inst" ||
     fail "bin/junk-drawer installed agy double-prefixed a command: $jd_inst"
+
+# ---------------------------------------------------------------- native Codex CLI footer
+if python3 -c 'import tomllib' 2>/dev/null; then
+    footer="$skills/statusline/bin/codex-footer"
+    footer_cfg="$tmp/footer-codex/config.toml"
+    mkdir -p "$(dirname "$footer_cfg")" "$H/.claude" "$H/.kimi-code"
+    printf '{"statusLine":{"type":"command","command":"custom"}}\n' > "$tmp/footer-other-host"
+    cp "$tmp/footer-other-host" "$H/.claude/settings.json"
+    printf 'theme = "custom"\n' > "$tmp/footer-kimi"
+    cp "$tmp/footer-kimi" "$H/.kimi-code/tui.toml"
+    cat > "$footer_cfg" <<'TOML'
+# Keep the original config and formatting.
+model = "gpt-5"
+[tui]
+animations = false
+[features]
+shell_tool = true
+TOML
+    cp "$footer_cfg" "$tmp/footer-original"
+    "${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" >/dev/null
+    cmp "$tmp/footer-original" "$footer_cfg.bak" || fail "Codex footer backup changed"
+    python3 - "$footer_cfg" "$tmp/footer-original" <<'PYTEST'
+import sys
+import tomllib
+from pathlib import Path
+
+actual, original = (tomllib.loads(Path(p).read_text()) for p in sys.argv[1:])
+original["tui"]["status_line"] = [
+    "model-with-reasoning", "context-remaining", "git-branch", "current-dir"
+]
+assert actual == original, actual
+PYTEST
+
+    # An existing (including intentionally disabled) selection survives installation.
+    for selected in '["model-name"]' '[]'; do
+        printf '[tui]\nstatus_line = %s\nanimations = false\n' "$selected" > "$footer_cfg"
+        cp "$footer_cfg" "$tmp/footer-selected"
+        "${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" >/dev/null
+        cmp "$tmp/footer-selected" "$footer_cfg" || fail "Codex footer replaced an existing selection"
+    done
+
+    rm -f "$footer_cfg.bak"
+    printf 'tui = true\n' > "$footer_cfg"
+    cp "$footer_cfg" "$tmp/footer-invalid"
+    if out=$("${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" 2>&1); then
+        fail "Codex footer accepted non-table tui"
+    fi
+    rg -qF 'tui must be a table' <<<"$out" || fail "Codex footer non-table error: $out"
+    cmp "$tmp/footer-invalid" "$footer_cfg" || fail "Codex footer changed invalid config"
+    [ ! -e "$footer_cfg.bak" ] || fail "Codex footer backed up invalid config"
+
+    printf '# Header comment\nmodel = "gpt-5"\n' > "$footer_cfg"
+    cp "$footer_cfg" "$tmp/footer-header"
+    "${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" >/dev/null
+    head -n2 "$footer_cfg" | cmp "$tmp/footer-header" - || fail "Codex footer moved header comments"
+
+    # Opt-in quota items use the native IDs and follow the defaults.
+    rm "$footer_cfg"
+    "${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$footer" --five-hour-limit --weekly-limit >/dev/null
+    python3 - "$footer_cfg" <<'PYTEST'
+import sys
+import tomllib
+from pathlib import Path
+assert tomllib.loads(Path(sys.argv[1]).read_text())["tui"]["status_line"] == [
+    "model-with-reasoning", "context-remaining", "git-branch", "current-dir",
+    "five-hour-limit", "weekly-limit",
+]
+PYTEST
+
+    cmp "$tmp/footer-other-host" "$H/.claude/settings.json" || fail "Codex footer changed Claude config"
+    cmp "$tmp/footer-kimi" "$H/.kimi-code/tui.toml" || fail "Codex footer changed Kimi config"
+else
+    footer_cfg="$tmp/footer-codex/config.toml"
+    mkdir -p "$(dirname "$footer_cfg")"
+    printf '[tui]\nanimations = false\n' > "$footer_cfg"
+    cp "$footer_cfg" "$tmp/footer-original"
+    if out=$("${noh[@]}" CODEX_HOME="$(dirname "$footer_cfg")" "$skills/statusline/bin/codex-footer" 2>&1); then
+        fail "Codex footer unexpectedly succeeded without Python tomllib"
+    fi
+    rg -qF 'Python 3.11+ is required by codex-footer; edit tui.status_line manually.' <<<"$out" ||
+        fail "Codex footer did not report manual fallback"
+    cmp "$tmp/footer-original" "$footer_cfg" || fail "Codex footer changed config without Python tomllib"
+    [ ! -e "$footer_cfg.bak" ] || fail "Codex footer created backup without Python tomllib"
+    echo "hosts tests: Python tomllib unavailable; Codex footer uses the documented manual edit."
+fi
+
+# Host-doc fixture for Codex CLI 0.174.0 native item behavior. The agent's skill
+# is the public entrypoint; the helper configures native items only.
+# Upstream implementation: https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/tui/src/chatwidget/status_surfaces.rs
+# Upstream item reference: https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/skills/src/assets/samples/create-statusline/references/statusline.d.ts
+codex_section=$(sed -n '/^## Codex$/,/^## Antigravity CLI$/p' "$skills/statusline/SKILL.md")
+rg -qF 'The optional native items `five-hour-limit` and `weekly-limit` display remaining percent.' <<<"$codex_section" ||
+    fail "Codex footer quota semantics changed"
+rg -qF 'Each disappears when Codex supplies no matching rate-limit snapshot. Offer them only as opt-ins.' <<<"$codex_section" ||
+    fail "Codex footer missing-snapshot behavior changed"
+rg -qF 'The footer applies to Codex CLI only. Codex Desktop does not render this CLI footer.' <<<"$codex_section" ||
+    fail "Codex footer host scope changed"
+rg -qF 'Do not install or invoke `bin/statusline.sh` or an experimental MCP statusline provider for Codex.' <<<"$codex_section" ||
+    fail "Codex footer native-rendering boundary changed"
+rg -qF '/absolute/path/to/statusline/bin/codex-footer' <<<"$codex_section" || fail "Codex footer helper absent from entrypoint"
+rg -qF 'If Python 3.11+ is unavailable or' <<<"$codex_section" &&
+    rg -qF 'the helper cannot safely insert the list, use the same manual edit and verify the TOML.' <<<"$codex_section" ||
+    fail "Codex footer manual fallback absent from entrypoint"
+rg -qF "Show the exact proposed list and obtain the user's approval before writing it." <<<"$codex_section" ||
+    fail "Codex footer approval absent from entrypoint"
+
+# Public host documentation contract: compare the actual declared events and catalog,
+# and pin the complete capability rows (including their limits and evidence links).
+parity=$(sed -n '/^### Codex CLI parity$/,/^### Hosts and data roots$/p' "$root/plugins/junkd/README.md")
+manifest="$root/plugins/junkd/.codex-plugin/plugin.json"
+hooks=$(jq -r .hooks "$manifest")
+[ "$(jq -cr '.hooks | keys' "$root/plugins/junkd/$hooks")" = '["PreCompact","PreToolUse","UserPromptSubmit"]' ] || fail "Codex events no longer match parity documentation"
+jq -e '.hooks.PreToolUse | length == 1 and (.[0] | has("matcher") | not)' "$root/plugins/junkd/$hooks" >/dev/null || fail "Codex tool matcher no longer matches parity documentation"
+while IFS= read -r row; do
+    rg -qxF "$row" <<<"$parity" || fail "missing or inaccurate Codex parity row: $row"
+done <<'ROWS'
+| Manual handoff | `$junkd:handoff` saves durable Markdown; `$junkd:handon <id>` loads it in a user-opened fresh thread | `tests/hosts.sh`, `tests/smoke.sh` |
+| Context and terse hooks | Trusted `UserPromptSubmit`; context lookup uses the active thread, and lets the prompt through if usage is unavailable | `tests/ctx.sh`, `tests/smoke.sh` |
+| Interactive checkpoint | Explicitly armed, enabled root thread requests checkpoint at prompt threshold (300k default) or reminds at `PreCompact`; user opens the fresh thread | `tests/ahandoff-codex.sh` |
+| Codex factory | Starts fresh Astra orchestration, checks the active thread context and rotates through a durable checkpoint; verifies the canonical task store before declaring DRAINED | `tests/codex-factory.py` |
+| Settings and EGM | Separate Codex settings and model ladder; automatic drafting defaults off | `tests/hosts.sh`, `tests/task-draft.sh` |
+| Doctor | Read-only working-directory inventory of listed hooks and trust; unavailable inventory reported as unknown | `tests/doctor.sh`, `tests/ahandoff-codex-native.py` |
+| Delegation guard | Trusted `PreToolUse` guards Astra roots by default on ordinary prompts and across turns | `tests/orch-codex-guard.sh`, `tests/orch-codex-native.py` |
+| Dashboard and watchdog | Read-only scoped spawn edges (open/closed) and Git metadata for recorded launch cwd; refresh explicitly; no agent control | `tests/dashboard.sh`, `tests/orch-status.sh` |
+| Native footer | CLI `tui.status_line` items, optional remaining quota percentages; absent quota snapshot hides the item | `tests/hosts.sh` |
+| Cross-host fixture isolation | Smoke runs the orch suite with `CODEX_THREAD_ID` present; fake Antigravity explicitly clears the ambient Codex identity | `tests/smoke.sh`, `tests/orch.sh` |
+| CLI-only limits | No Claude hooks module, TSX panes, tools pane, Duet control panel, automatic 5h quota recovery, or Desktop parity claim | `tests/hosts.sh` (documentation contract) |
+ROWS
+for evidence in hosts.sh smoke.sh ctx.sh ahandoff-codex.sh codex-factory.py task-draft.sh doctor.sh ahandoff-codex-native.py orch-codex-guard.sh orch-codex-native.py dashboard.sh orch-status.sh; do
+    [ -f "$root/tests/$evidence" ] || fail "parity evidence missing: $evidence"
+done
+rg -qF 'Codex CLI must trust these plugin hooks before dispatch; interactive sessions can review trust, while `codex exec` does not prompt for trust.' <<<"$parity" || fail "Codex hook trust contract missing"
+rg -qF 'Codex requires `EGM_ROOT` pointing to the folder containing `skills/egm-draft/SKILL.md`; it does not discover EGM through the Claude plugin inventory.' <<<"$parity" || fail "Codex EGM discovery contract missing"
+rg -qF 'Desktop hook dispatch, settings and factory integration have not been verified. Codex Desktop does not render the native CLI footer.' <<<"$parity" || fail "Codex Desktop scope missing"
+catalog=$("${noh[@]}" JUNK_DRAWER_RUNTIME=codex "$root/plugins/junk-drawer/bin/junk-drawer")
+rg -qF 'Save and resume durable context with $junkd:handoff and $junkd:handon' <<<"$catalog" || fail "Codex catalog manual handover missing"
+rg -qF 'Claude Code panes and automatic quota recovery are unavailable here; Desktop parity is unverified.' <<<"$catalog" || fail "Codex catalog limits missing"
+
+# JD_DATA environment variable override tests for codex, kimi, opencode, agy
+probe "JD_DATA override codex" "$tmp/jd_custom/handoffs" "$tmp/jd_custom" "$repo" JUNK_DRAWER_RUNTIME=codex JD_DATA="$tmp/jd_custom"
+probe "JD_DATA override kimi" "$tmp/jd_custom/handoffs" "$tmp/jd_custom" "$repo" JUNK_DRAWER_RUNTIME=kimi JD_DATA="$tmp/jd_custom"
+probe "JD_DATA override opencode" "$tmp/jd_custom/handoffs" "$tmp/jd_custom" "$repo" JUNK_DRAWER_RUNTIME=opencode JD_DATA="$tmp/jd_custom"
+probe "JD_DATA override agy" "$tmp/jd_custom/handoffs" "$tmp/jd_custom" "$repo" JUNK_DRAWER_RUNTIME=agy JD_DATA="$tmp/jd_custom"
+
+# Empty JD_DATA falls back to each host's default directory (not /handoffs)
+probe "empty JD_DATA codex" "$codex_h" "$codex_f" "$repo" JUNK_DRAWER_RUNTIME=codex JD_DATA=""
+probe "empty JD_DATA kimi" "$kimi_h" "$kimi_f" "$repo" JUNK_DRAWER_RUNTIME=kimi JD_DATA=""
+probe "empty JD_DATA opencode" "$oc_h" "$oc_f" "$repo" JUNK_DRAWER_RUNTIME=opencode JD_DATA=""
+probe "empty JD_DATA agy" "$agy_h" "$agy_f" "$repo" JUNK_DRAWER_RUNTIME=agy JD_DATA=""
+
+# JD_DATA takes precedence when set simultaneously with host-specific home env vars
+probe "JD_DATA over CODEX_HOME" "$tmp/jd_prec_codex/handoffs" "$tmp/jd_prec_codex" "$repo" \
+    JUNK_DRAWER_RUNTIME=codex JD_DATA="$tmp/jd_prec_codex" CODEX_HOME="$tmp/cx-jd"
+probe "JD_DATA over KIMI_CODE_HOME" "$tmp/jd_prec_kimi/handoffs" "$tmp/jd_prec_kimi" "$repo" \
+    JUNK_DRAWER_RUNTIME=kimi JD_DATA="$tmp/jd_prec_kimi" KIMI_CODE_HOME="$tmp/km-jd"
+probe "JD_DATA over XDG_DATA_HOME" "$tmp/jd_prec_opencode/handoffs" "$tmp/jd_prec_opencode" "$repo" \
+    JUNK_DRAWER_RUNTIME=opencode JD_DATA="$tmp/jd_prec_opencode" XDG_DATA_HOME="$tmp/xdg-jd"
+probe "JD_DATA over ANTIGRAVITY_APP_DATA_DIR" "$tmp/jd_prec_agy/handoffs" "$tmp/jd_prec_agy" "$repo" \
+    JUNK_DRAWER_RUNTIME=agy JD_DATA="$tmp/jd_prec_agy" ANTIGRAVITY_APP_DATA_DIR="$tmp/agy-jd"
 
 echo "hosts tests passed"

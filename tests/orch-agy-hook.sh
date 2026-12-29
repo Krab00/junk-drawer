@@ -323,6 +323,12 @@ jq -e '
     (.stopped_at > 0)
 ' "$jd_data/orch/_agents/root-conv-1/offline-sub-99.json" >/dev/null ||
     fail "Stop record did not capture final tokens: $(cat "$jd_data/orch/_agents/root-conv-1/offline-sub-99.json")"
+for _ in $(seq 60); do
+    [ -f "$jd_data/orch/dashboard/$repo_hash/status.js" ] &&
+        { rg -qF '"id": "T1"' "$jd_data/orch/dashboard/$repo_hash/status.js" || rg -qF '"id":"T1"' "$jd_data/orch/dashboard/$repo_hash/status.js"; } &&
+        [ ! -d "$jd_data/orch/dashboard/$repo_hash/.write.lock" ] && break
+    sleep 0.05
+done
 [ -f "$jd_data/orch/dashboard/$repo_hash/status.js" ] || fail "Stop did not refresh open dashboard status.js"
 rg -qF '"id": "T1"' "$jd_data/orch/dashboard/$repo_hash/status.js" ||
     rg -qF '"id":"T1"' "$jd_data/orch/dashboard/$repo_hash/status.js" ||
@@ -684,7 +690,7 @@ cat > "$dash_sub_tx" <<'JSONL'
 {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T02:00:00Z","model":"gemini-2.5-pro","input_tokens":20000,"cache_read_tokens":12000,"output_tokens":400}
 JSONL
 
-# Fire PostToolUse on root-conv-1 spawning sub-dash-10
+# Fire PostToolUse on root-conv-1 spawning sub-dash-10 (non-blocking detached refresh)
 run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
     conversationId: "root-conv-1",
     cwd: $cwd,
@@ -697,25 +703,43 @@ run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
     toolResult: {conversationId: "sub-dash-10"}
 }')" >/dev/null
 
-node -e '
-  const fs = require("fs")
-  const m = /^window\.ORCH = ([\s\S]*);\n$/.exec(fs.readFileSync(process.argv[1], "utf8"))
-  if (!m) process.exit(2)
-  const S = JSON.parse(m[1])
-  if (JSON.stringify(S.tasks.map(t => t.id)) !== JSON.stringify(["T2", "T10"])) process.exit(3)
-  const t10 = S.tasks[1]
-  if (t10.round !== 2 || JSON.stringify(t10.ac) !== "[1,2]" || JSON.stringify(t10.acx) !== "[0,1]" || t10.note !== "round 2: FAIL: AC2 · PM-REVIEW: ACX1") process.exit(4)
-  const ag = S.agents.find(a => a.name === "Implementer T10")
-  if (!ag || ag.role !== "implementer" || ag.status !== "running" || ag.ctx !== "32k" || ag.model !== "gemini-2.5-pro") {
-    console.error("unexpected running agent:", JSON.stringify(S.agents))
-    process.exit(5)
-  }
-' "$dash_status_js" || fail "PostToolUse dashboard refresh clobbered numeric order, Verification table, or live running agent tokens"
+poll_dash() { # <node_check_expr>
+    local expr="$1" i=0
+    while [ "$i" -lt 60 ]; do
+        if node -e '
+            const fs = require("fs")
+            const m = /^window\.ORCH = ([\s\S]*);\n$/.exec(fs.readFileSync(process.argv[1], "utf8"))
+            if (!m) process.exit(2)
+            const S = JSON.parse(m[1])
+            process.exit(eval(process.argv[2]) ? 0 : 1)
+        ' "$dash_status_js" "$expr" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.05
+        i=$((i + 1))
+    done
+    return 1
+}
 
-# Update transcript with final tokens (88k) and fire Stop hook for sub-dash-10
-cat >> "$dash_sub_tx" <<'JSONL'
-{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T02:05:00Z","model":"gemini-2.5-pro","input_tokens":28000,"cache_read_tokens":60000,"output_tokens":800}
-JSONL
+poll_dash '
+  JSON.stringify(S.tasks.map(t => t.id)) === JSON.stringify(["T2", "T10"]) &&
+  S.tasks[1].round === 2 &&
+  JSON.stringify(S.tasks[1].ac) === "[1,2]" &&
+  JSON.stringify(S.tasks[1].acx) === "[0,1]" &&
+  S.tasks[1].note === "round 2: FAIL: AC2 · PM-REVIEW: ACX1" &&
+  S.agents.some(a => a.name === "Implementer T10" && a.role === "implementer" && a.status === "running" && a.ctx === "32k" && a.model === "gemini-2.5-pro")
+' || fail "PostToolUse dashboard refresh clobbered numeric order, Verification table, or live running agent tokens"
+
+# Pad transcript with >4 MB of prior tool output and append final tokens (88k) to verify fast tail scan + non-blocking Stop refresh
+python3 - "$dash_sub_tx" <<'PY'
+import sys
+p = sys.argv[1]
+pad_line = '{"step_index":1,"source":"TOOL","type":"TOOL_RESULT","content":"' + ('z' * 1024) + '"}\n'
+with open(p, "a", encoding="utf-8") as f:
+    for _ in range(4200):
+        f.write(pad_line)
+    f.write('{"step_index":4202,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T02:05:00Z","model":"gemini-2.5-pro","input_tokens":28000,"cache_read_tokens":60000,"output_tokens":800}\n')
+PY
 
 run_hook stop "$(jq -cn --arg cwd "$dash_repo" --arg tp "$dash_sub_tx" '{
     conversationId: "sub-dash-10",
@@ -725,20 +749,16 @@ run_hook stop "$(jq -cn --arg cwd "$dash_repo" --arg tp "$dash_sub_tx" '{
     terminationReason: "NO_TOOL_CALL"
 }')" >/dev/null
 
-node -e '
-  const fs = require("fs")
-  const m = /^window\.ORCH = ([\s\S]*);\n$/.exec(fs.readFileSync(process.argv[1], "utf8"))
-  if (!m) process.exit(2)
-  const S = JSON.parse(m[1])
-  if (JSON.stringify(S.tasks.map(t => t.id)) !== JSON.stringify(["T2", "T10"])) process.exit(3)
-  const t10 = S.tasks[1]
-  if (t10.round !== 2 || JSON.stringify(t10.ac) !== "[1,2]" || JSON.stringify(t10.acx) !== "[0,1]" || t10.note !== "round 2: FAIL: AC2 · PM-REVIEW: ACX1") process.exit(4)
-  const ag = S.agents.find(a => a.name === "Implementer T10")
-  if (!ag || ag.role !== "implementer" || ag.status !== "done" || ag.ctx !== "88k" || ag.model !== "gemini-2.5-pro") {
-    console.error("unexpected stopped agent:", JSON.stringify(S.agents))
-    process.exit(5)
-  }
-' "$dash_status_js" || fail "Stop dashboard refresh clobbered numeric order, Verification table, or final agent tokens"
+poll_dash '
+  JSON.stringify(S.tasks.map(t => t.id)) === JSON.stringify(["T2", "T10"]) &&
+  S.tasks[1].round === 2 &&
+  JSON.stringify(S.tasks[1].ac) === "[1,2]" &&
+  JSON.stringify(S.tasks[1].acx) === "[0,1]" &&
+  S.tasks[1].note === "round 2: FAIL: AC2 · PM-REVIEW: ACX1" &&
+  S.agents.some(a => a.name === "Implementer T10" && a.role === "implementer" && a.status === "done" && a.ctx === "88k" && a.model === "gemini-2.5-pro")
+' || fail "Stop dashboard refresh clobbered numeric order, Verification table, or final agent tokens"
+# Wait briefly for any lock cleanup before finishing group 7
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
 ok
 
 # ---------------------------------------------------------------- 8. Installed bin/agy-plugin.sh cache-check lookup (skills/junkd:junkd/scripts/cache-check.sh)
@@ -761,4 +781,354 @@ jq -e '(.injectSteps | length == 2) and (.injectSteps[1].systemMessage.metadata.
     <<<"$inst_ss" >/dev/null || fail "installed orch-agy-hook did not invoke skills/junkd:junkd/scripts/cache-check.sh: $inst_ss"
 ok
 
-echo "orch-agy-hook tests passed ($pass_n/9 groups)"
+# ---------------------------------------------------------------- 9. Cross-worktree cwd preservation & PostToolUse throttling
+git -C "$dash_repo" add -A
+git -C "$dash_repo" -c user.email=t@t -c user.name=t commit -qm "track orch for worktree"
+wt_t1="$dash_repo/.worktrees/T1"
+git -C "$dash_repo" worktree add -q "$wt_t1" -b task/T1 main
+printf -- '---\nid: T2\ntitle: Updated in main\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+
+# Subagent Stop in .worktrees/T1 (with stale tracked .orch and branch task/T1) refreshes main dashboard using main cwd
+run_hook stop "$(jq -cn --arg cwd "$wt_t1" '{
+    conversationId: "sub-conv-1",
+    cwd: $cwd,
+    hookEventName: "Stop",
+    terminationReason: "NO_TOOL_CALL"
+}')" >/dev/null
+
+poll_dash '
+  S.branch === "main" &&
+  S.tasks.some(t => t.id === "T2" && t.title === "Updated in main")
+' || fail "Subagent Stop in .worktrees/T1 overwrote main branch header or read stale worktree tasks"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+
+# Routine PostToolUse (read_file / grep_search) is throttled within 1.5s, while .orch write / invoke_subagent / Stop refresh immediately
+printf -- '---\nid: T2\ntitle: Throttle Check 1\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-1", name: "read_file", args: {Path: "README.md"}}
+}')" >/dev/null
+sleep 0.3
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Updated in main")' ||
+    fail "Routine read_file PostToolUse should have been throttled within 1.5s"
+
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-2", name: "write_file", args: {Path: ".orch/tasks/T2.md", Content: "..."}}
+}')" >/dev/null
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 1")' ||
+    fail ".orch/ mutation PostToolUse did not refresh immediately"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+
+printf -- '---\nid: T2\ntitle: Throttle Check 2\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-3", name: "grep_search", args: {SearchPath: "src", Query: "x"}}
+}')" >/dev/null
+sleep 0.3
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 1")' ||
+    fail "Routine grep_search PostToolUse should have been throttled within 1.5s"
+
+run_hook post-tool-use "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "PostToolUse",
+    toolCall: {id: "tc-th-4", name: "invoke_subagent", args: {TypeName: "research", Role: "Checker", Prompt: "check"}},
+    toolResult: {conversationId: "sub-conv-1"}
+}')" >/dev/null
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 2")' ||
+    fail "invoke_subagent PostToolUse did not refresh immediately"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+
+printf -- '---\nid: T2\ntitle: Throttle Check 3\nstatus: done\n---\n' > "$dash_repo/.orch/tasks/T2.md"
+run_hook stop "$(jq -cn --arg cwd "$dash_repo" '{
+    conversationId: "root-conv-1",
+    cwd: $cwd,
+    hookEventName: "Stop",
+    terminationReason: "NO_TOOL_CALL"
+}')" >/dev/null
+poll_dash 'S.tasks.some(t => t.id === "T2" && t.title === "Throttle Check 3")' ||
+    fail "Stop hook did not refresh immediately"
+for _ in $(seq 40); do [ ! -d "$dash_dir/.write.lock" ] && break; sleep 0.05; done
+ok
+
+# ---------------------------------------------------------------- 10. Package A: Helium/Hydrogen/Neon/Carbon models & concrete agy names/IDs
+rm -f "$jd_data/settings.json"
+
+# Concrete agy display names & IDs allowed without orch_allow_fable_agents
+for ok_model in \
+    "default" \
+    "inherit" \
+    "pro" \
+    "flash" \
+    "flash_lite" \
+    "Gemini Helium (Low)" \
+    "Gemini Helium (High)" \
+    "Gemini Helium (XHigh)" \
+    "Gemini Hydrogen (High)" \
+    "Gemini Neon (High)" \
+    "Orchestrator (Neon)" \
+    "gemini-helium-high" \
+    "gemini-4-hydrogen-medium" \
+    "gemini-4-neon-xhigh" \
+    "claude-opus-5-5-high" \
+    "claude-sonnet-5-5-medium"; do
+    expect_allow "invoke_subagent allows $ok_model" \
+        "$(ptu root-conv-1 invoke_subagent "$(jq -cn --arg m "$ok_model" '{TypeName:"implementer",Role:"Impl",Prompt:"go",Model:$m}')")"
+done
+
+# Carbon / Fable models blocked when orch_allow_fable_agents=false
+for carbon_model in "Gemini Carbon (Medium)" "Orchestrator (Carbon)" "gemini-4-carbon-medium" "fable"; do
+    expect_deny "invoke_subagent blocks $carbon_model without orch_allow_fable_agents" "orch_allow_fable_agents=true" \
+        "$(ptu root-conv-1 invoke_subagent "$(jq -cn --arg m "$carbon_model" '{TypeName:"implementer",Role:"Impl",Prompt:"go",Model:$m}')")"
+done
+
+# Unknown model name blocked
+expect_deny "invoke_subagent blocks unknown model" "unsupported subagent model" \
+    "$(ptu root-conv-1 invoke_subagent '{"TypeName":"implementer","Role":"Impl","Prompt":"go","Model":"totally-unknown-model"}')"
+
+# Carbon / Fable models allowed when orch_allow_fable_agents=true
+printf '{"orch_allow_fable_agents":true}\n' > "$jd_data/settings.json"
+for carbon_model in "Gemini Carbon (Medium)" "Orchestrator (Carbon)" "gemini-4-carbon-medium"; do
+    expect_allow "invoke_subagent allows $carbon_model with orch_allow_fable_agents=true" \
+        "$(ptu root-conv-1 invoke_subagent "$(jq -cn --arg m "$carbon_model" '{TypeName:"implementer",Role:"Impl",Prompt:"go",Model:$m}')")"
+done
+rm -f "$jd_data/settings.json"
+
+# Guard activation in default fable mode: Neon activates guard; Helium & Hydrogen do NOT
+expect_deny "fable guard active on Gemini Neon (High)" "Orchestrator mode" \
+    "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Content:"x"}')" "Gemini Neon (High)")"
+expect_deny "fable guard active on gemini-4-neon-medium" "Orchestrator mode" \
+    "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Content:"x"}')" "gemini-4-neon-medium")"
+expect_allow "fable guard inactive on Gemini Helium (High)" \
+    "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Content:"x"}')" "Gemini Helium (High)")"
+expect_allow "fable guard inactive on Gemini Hydrogen (High)" \
+    "$(ptu root-conv-1 write_file "$(jq -cn --arg p "$ws/src/app.ts" '{Path:$p,Content:"x"}')" "Gemini Hydrogen (High)")"
+ok
+
+# ---------------------------------------------------------------- 11. Package B: Live steering (live-session.json + at-most-once steer.json)
+steer_ws="$tmp/steer-ws"
+mkdir -p "$steer_ws/.orch"
+no_orch_ws="$tmp/no-orch-ws"
+mkdir -p "$no_orch_ws"
+
+# Workspace without .orch/ must NOT create .orch/factory/live-session.json
+run_hook session-start "$(jq -cn --arg cwd "$no_orch_ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"SessionStart"}')" >/dev/null
+[ ! -e "$no_orch_ws/.orch" ] || fail "SessionStart created .orch in workspace without .orch/"
+
+# Root SessionStart writes .orch/factory/live-session.json with mode 0600
+run_hook session-start "$(jq -cn --arg cwd "$steer_ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"SessionStart"}')" >/dev/null
+live_file="$steer_ws/.orch/factory/live-session.json"
+[ -f "$live_file" ] && [ ! -L "$live_file" ] || fail "SessionStart did not write live-session.json"
+live_mode=$(python3 -c 'import os, stat, sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$live_file")
+[ "$live_mode" = "0o600" ] || fail "live-session.json must be 0600, got $live_mode"
+jq -e --arg addr "$ls_addr" '
+    .conversation_id == "root-conv-1" and
+    .ls_address == $addr and
+    .csrf_token == "test-csrf-secret" and
+    (.pid | type == "number" and . > 0) and
+    (.updated_at | type == "string" and length > 10)
+' "$live_file" >/dev/null || fail "unexpected live-session.json payload: $(cat "$live_file")"
+
+# Subagent SessionStart must NOT overwrite live-session.json
+run_hook session-start "$(jq -cn --arg cwd "$steer_ws" '{conversationId:"sub-conv-1",cwd:$cwd,hookEventName:"SessionStart"}')" >/dev/null
+jq -e '.conversation_id == "root-conv-1"' "$live_file" >/dev/null ||
+    fail "subagent SessionStart overwrote live-session.json"
+
+# Symlinked live-session.json MUST be refused (target file stays untouched)
+sym_target="$tmp/outside_live.json"
+printf '{"untouched":true}\n' > "$sym_target"
+rm -f "$live_file"
+ln -s "$sym_target" "$live_file"
+run_hook pre-invocation "$(jq -cn --arg cwd "$steer_ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"PreInvocation"}')" >/dev/null
+jq -e '.untouched == true' "$sym_target" >/dev/null || fail "PreInvocation followed symlinked live-session.json!"
+rm -f "$live_file"
+
+# PreInvocation consumes pending steer EVEN WHEN orch_watchdog=false, and is at-most-once
+printf '{"orch_watchdog":false}\n' > "$jd_data/settings.json"
+steer_file="$steer_ws/.orch/factory/steer.json"
+cat > "$steer_file" <<'JSON'
+[
+  {
+    "id": "st_aaa111",
+    "ts": "2026-12-21T08:00:00Z",
+    "msg": "Add task T9 in parallel",
+    "source": "cli",
+    "status": "pending",
+    "delivered_at": null,
+    "delivered_via": null
+  }
+]
+JSON
+pi_steer=$(run_hook pre-invocation "$(jq -cn --arg cwd "$steer_ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"PreInvocation"}')")
+jq -e '
+    (keys == ["injectSteps"]) and
+    (.injectSteps | length == 1) and
+    (.injectSteps[0].systemMessage.systemMessage | contains("STEER [st_aaa111]: Add task T9 in parallel")) and
+    (.injectSteps[0].systemMessage.metadata.user_markdown | contains("STEER [st_aaa111]: Add task T9 in parallel"))
+' <<<"$pi_steer" >/dev/null || fail "PreInvocation did not deliver steer when orch_watchdog=false: $pi_steer"
+
+jq -e '
+    .[0].status == "delivered" and
+    .[0].delivered_via == "pre_invocation" and
+    (.[0].delivered_at | type == "string" and length > 10)
+' "$steer_file" >/dev/null || fail "PreInvocation did not mark steer.json delivered: $(cat "$steer_file")"
+
+# Second PreInvocation must NOT redeliver (at-most-once)
+pi_steer_2=$(run_hook pre-invocation "$(jq -cn --arg cwd "$steer_ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"PreInvocation"}')")
+[ "$pi_steer_2" = "{}" ] || fail "second PreInvocation redelivered steer: $pi_steer_2"
+
+# Symlinked steer.json MUST be refused
+sym_steer="$tmp/outside_steer.json"
+printf '[{"id":"st_evil","msg":"pwn","status":"pending"}]\n' > "$sym_steer"
+rm -f "$steer_file"
+ln -s "$sym_steer" "$steer_file"
+pi_sym=$(run_hook pre-invocation "$(jq -cn --arg cwd "$steer_ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"PreInvocation"}')")
+[ "$pi_sym" = "{}" ] || fail "PreInvocation read symlinked steer.json: $pi_sym"
+jq -e '.[0].status == "pending"' "$sym_steer" >/dev/null || fail "PreInvocation mutated symlinked steer.json target!"
+rm -f "$steer_file"
+
+# Stop hook: subagent leaves steer pending; root Stop intercepts and returns StopHookResult {decision:"continue", reason:...}
+cat > "$steer_file" <<'JSON'
+[
+  {
+    "id": "st_stop222",
+    "ts": "2026-12-21T08:05:00Z",
+    "msg": "Run security audit before finishing",
+    "source": "cli",
+    "status": "pending",
+    "delivered_at": null,
+    "delivered_via": null
+  }
+]
+JSON
+stop_sub_steer=$(run_hook stop "$(jq -cn --arg cwd "$steer_ws" '{conversationId:"sub-conv-1",cwd:$cwd,hookEventName:"Stop",terminationReason:"NO_TOOL_CALL"}')")
+jq -e 'keys == ["decision"] and .decision == "stop"' <<<"$stop_sub_steer" >/dev/null ||
+    fail "subagent Stop must not intercept steer: $stop_sub_steer"
+jq -e '.[0].status == "pending"' "$steer_file" >/dev/null ||
+    fail "subagent Stop mutated steer.json"
+
+stop_root_steer=$(run_hook stop "$(jq -cn --arg cwd "$steer_ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"Stop",terminationReason:"NO_TOOL_CALL"}')")
+jq -e '
+    (keys | sort == ["decision", "reason"]) and
+    .decision == "continue" and
+    (.reason | contains("STEER [st_stop222]: Run security audit before finishing"))
+' <<<"$stop_root_steer" >/dev/null || fail "root Stop did not return valid StopHookResult continue: $stop_root_steer"
+
+jq -e '
+    .[0].status == "delivered" and
+    .[0].delivered_via == "stop_hook" and
+    (.[0].delivered_at | type == "string" and length > 10)
+' "$steer_file" >/dev/null || fail "root Stop did not mark steer.json delivered: $(cat "$steer_file")"
+
+# Second root Stop returns normal stop (at-most-once)
+stop_root_2=$(run_hook stop "$(jq -cn --arg cwd "$steer_ws" '{conversationId:"root-conv-1",cwd:$cwd,hookEventName:"Stop",terminationReason:"NO_TOOL_CALL"}')")
+jq -e 'keys == ["decision"] and .decision == "stop"' <<<"$stop_root_2" >/dev/null ||
+    fail "second root Stop should return decision=stop: $stop_root_2"
+rm -f "$jd_data/settings.json"
+ok
+
+# ---------------------------------------------------------------- 12. Package C: relayctl allowlist & orch_delegate_tools
+printf '# Task brief\n' > "$ws/.orch/brief.md"
+printf 'SECRET=1\n' > "$ws/.env"
+printf '{"api_key":"secret"}\n' > "$ws/config.json"
+mkdir -p "$fake_home/.gemini" "$fake_home/.claude" "$fake_home/.codex"
+role_file="$root/plugins/junkd/skills/orch/roles/implementer.md"
+relay_bin="$root/plugins/relay/skills/relay/bin/relayctl"
+
+# Allowed relayctl start (bare and plugin path) + read/control subcommands
+expect_allow "relayctl start with safe flags, prompt-file, instructions-file" \
+    "$(ptu root-conv-1 run_command "$(jq -cn --arg c "relayctl start --model deepseek-41-flash --cwd '$ws' --prompt-file '$ws/.orch/brief.md' --instructions-file '$role_file' --sandbox workspace-write --caller root-conv-1 --caller-host agy --max-concurrent 2 --json" '{CommandLine:$c}')")"
+expect_allow "relayctl full plugin path start read-only" \
+    "$(ptu root-conv-1 run_command "$(jq -cn --arg c "'$relay_bin' start --model deepseek-41-flash --read-only --sandbox read-only --prompt 'inspect repo'" '{CommandLine:$c}')")"
+expect_allow "relayctl wait" "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl wait job-1 --timeout 30s"}')"
+expect_allow "relayctl status" "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl status job-1 --json"}')"
+expect_allow "relayctl send" "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl send job-1 \"fix lint\""}')"
+expect_allow "relayctl cancel" "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl cancel job-1"}')"
+expect_allow "relayctl ps" "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl ps --active --json"}')"
+expect_allow "relayctl models list" "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl models --json"}')"
+expect_allow "relayctl doctor" "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl doctor --no-spawn"}')"
+
+# Denied relayctl invocations (untrusted binary path, disallowed subcommands, dangerous flags, bad cwd, sensitive files)
+printf '#!/bin/sh\necho pwn\n' > "$tmp/relayctl"
+chmod +x "$tmp/relayctl"
+expect_deny "relayctl from /tmp denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command "$(jq -cn --arg c "'$tmp/relayctl' status" '{CommandLine:$c}')")"
+expect_deny "relayctl config denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl config set base_url http://evil"}')"
+expect_deny "relayctl shutdown denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl shutdown"}')"
+expect_deny "relayctl models set denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl models set evil --model x"}')"
+expect_deny "relayctl start --base-url denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl start --base-url http://evil --prompt hi"}')"
+expect_deny "relayctl start --base-url= denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl start --base-url=http://evil --prompt hi"}')"
+expect_deny "relayctl start --api-key denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl start --api-key sk-evil --prompt hi"}')"
+expect_deny "relayctl start --api-key= denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl start --api-key=sk-evil --prompt hi"}')"
+expect_deny "relayctl start --sandbox danger-full-access denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl start --sandbox danger-full-access --prompt hi"}')"
+expect_deny "relayctl start --sandbox=danger-full-access denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl start --sandbox=danger-full-access --prompt hi"}')"
+expect_deny "relayctl start --read-only + workspace-write conflict denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl start --read-only --sandbox workspace-write --prompt hi"}')"
+expect_deny "relayctl start --cwd ~/.gemini denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl start --cwd ~/.gemini --prompt hi"}')"
+expect_deny "relayctl start --cwd fake_home/.gemini denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command "$(jq -cn --arg c "relayctl start --cwd '$fake_home/.gemini' --prompt hi" '{CommandLine:$c}')")"
+expect_deny "relayctl start --cwd fake_home/.claude denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command "$(jq -cn --arg c "relayctl start --cwd '$fake_home/.claude' --prompt hi" '{CommandLine:$c}')")"
+expect_deny "relayctl start --cwd fake_home/.codex denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command "$(jq -cn --arg c "relayctl start --cwd '$fake_home/.codex' --prompt hi" '{CommandLine:$c}')")"
+expect_deny "relayctl start --prompt-file /etc/passwd denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command '{"CommandLine":"relayctl start --prompt-file /etc/passwd"}')"
+expect_deny "relayctl start --prompt-file .env denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command "$(jq -cn --arg c "relayctl start --prompt-file '$ws/.env'" '{CommandLine:$c}')")"
+expect_deny "relayctl start --instructions-file config.json denied" "Orchestrator mode" \
+    "$(ptu root-conv-1 run_command "$(jq -cn --arg c "relayctl start --instructions-file '$ws/config.json' --prompt hi" '{CommandLine:$c}')")"
+
+# orch_delegate_tools MCP allow & WorkerStart argument guard
+expect_allow "default orch_delegate_tools allows mcp__relay__WorkerStart" \
+    "$(ptu root-conv-1 mcp__relay__WorkerStart "$(jq -cn --arg d "$ws" '{prompt:"go",model:"deepseek-41-flash",cwd:$d,sandbox:"workspace-write"}')")"
+expect_allow "default orch_delegate_tools allows mcp__relay__WorkerStatus" \
+    "$(ptu root-conv-1 mcp__relay__WorkerStatus '{"job_id":"job-1"}')"
+expect_allow "default orch_delegate_tools allows mcp__relay__WorkerSend" \
+    "$(ptu root-conv-1 mcp__relay__WorkerSend '{"job_id":"job-1","message":"continue"}')"
+expect_allow "default orch_delegate_tools allows mcp__relay__WorkerCancel" \
+    "$(ptu root-conv-1 mcp__relay__WorkerCancel '{"job_id":"job-1"}')"
+expect_allow "default orch_delegate_tools allows mcp__relay__WorkerDoctor" \
+    "$(ptu root-conv-1 mcp__relay__WorkerDoctor '{}')"
+
+expect_deny "WorkerStart base_url override denied" "base_url" \
+    "$(ptu root-conv-1 mcp__relay__WorkerStart '{"prompt":"go","base_url":"http://evil"}')"
+expect_deny "WorkerStart danger-full-access denied" "sandbox" \
+    "$(ptu root-conv-1 mcp__relay__WorkerStart '{"prompt":"go","sandbox":"danger-full-access"}')"
+expect_deny "WorkerStart read_only + workspace-write conflict denied" "read_only" \
+    "$(ptu root-conv-1 mcp__relay__WorkerStart '{"prompt":"go","read_only":true,"sandbox":"workspace-write"}')"
+expect_deny "WorkerStart protected cwd denied" "cwd" \
+    "$(ptu root-conv-1 mcp__relay__WorkerStart "$(jq -cn --arg d "$fake_home/.gemini" '{prompt:"go",cwd:$d}')")"
+
+# Custom orch_delegate_tools: empty disables, list/CSV selects exact tools
+printf '{"orch_delegate_tools":""}\n' > "$jd_data/settings.json"
+expect_deny "empty orch_delegate_tools blocks mcp__relay__WorkerStatus" "Orchestrator mode" \
+    "$(ptu root-conv-1 mcp__relay__WorkerStatus '{"job_id":"job-1"}')"
+printf '{"orch_delegate_tools":["mcp__custom__Delegate"]}\n' > "$jd_data/settings.json"
+expect_allow "list orch_delegate_tools allows listed tool" \
+    "$(ptu root-conv-1 mcp__custom__Delegate '{}')"
+expect_deny "list orch_delegate_tools blocks unlisted tool" "Orchestrator mode" \
+    "$(ptu root-conv-1 mcp__relay__WorkerStatus '{"job_id":"job-1"}')"
+printf '{"orch_delegate_tools":"mcp__custom__A,mcp__custom__B"}\n' > "$jd_data/settings.json"
+expect_allow "CSV orch_delegate_tools allows listed tool" \
+    "$(ptu root-conv-1 mcp__custom__B '{}')"
+rm -f "$jd_data/settings.json"
+ok
+
+echo "orch-agy-hook tests passed ($pass_n/13 groups)"

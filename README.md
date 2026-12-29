@@ -1,16 +1,16 @@
 # junk-drawer
 
 A multi-host marketplace of independently installable plugins for **Claude Code, Antigravity CLI (`agy`), Codex, and Kimi
-Code CLI** — plus a skills-only install path for **OpenCode** and other agents. It holds two plugins: **junkd**, one
+Code CLI** — plus a skills-only install path for **OpenCode** and other agents. It holds three plugins: **junkd**, one
 plugin with durable handoffs (an automatic context-limit continuation and 5h-rate-limit resume on Claude Code and
 Antigravity CLI), a project-agnostic task orchestrator (*orch*) that delegates implementation and verification to subagents and gates
 acceptance criteria on real tool evidence, TL;DR summaries and terse mode, a context-size guard (*ctx-limit*) and
-reader (*ctx-tokens*), a colored status line for Claude Code and Antigravity CLI, and the `/junkd` frame and Duet UI over the marketplace; and
-**junk-drawer**, the marketplace's cheatsheet.
+reader (*ctx-tokens*), a colored status line for Claude Code and Antigravity CLI, and the `/junkd` frame and Duet UI over the marketplace;
+**junk-drawer**, the marketplace's cheatsheet; and **relay**, a non-blocking async worker daemon (`relayd`/`relayctl`) multiplexing `codex app-server` threads with mid-turn steering, `ask_boss` callbacks, and a streaming `/v1/responses <-> /v1/chat/completions` bridge (for any OpenAI-compatible gateway, see `plugins/relay/README.md`).
 
 ## Install in Antigravity CLI (`agy`)
 
-Build and install the native Antigravity CLI packages (`junkd` and `junk-drawer`) from a local clone into
+Build and install the native Antigravity CLI packages (`junkd`, `junk-drawer`, and `relay`) from a local clone into
 `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}`:
 
 ```bash
@@ -23,12 +23,12 @@ git clone https://github.com/Krab00/junk-drawer.git ~/src/junk-drawer
 ```
 
 `bin/agy-plugin.sh` builds dereferenced native bundles (`.antigravity-plugin/plugin.json`, root `hooks.json`, all
-eighteen skills across both plugins, and all 11 orchestrator roles converted into `agents/*.md` with `inherit` / `pro` /
+nineteen skills across all three plugins, and all 11 orchestrator roles converted into `agents/*.md` with `inherit` / `pro` /
 `flash` / `flash_lite` tiers and YAML array `tools: [...]` validated by `agy plugin validate --strict`).
 
 Antigravity CLI notes:
 
-- **All 18 skills** are namespaced as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`, `/junkd:orch`, `/junkd:orch-init`, `/junkd:direction`, `/junkd:tldr`, `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:tools`, `/junkd:explain`, `/junkd:dashboard`, `/junkd:task-draft`, `/junkd:deep-research`, `/junkd:security-audit`) and `/junk-drawer:junk-drawer`.
+- **All 19 skills** are namespaced as `/junkd:<name>` (`/junkd:junkd`, `/junkd:handoff`, `/junkd:handon`, `/junkd:ahandoff`, `/junkd:orch`, `/junkd:orch-init`, `/junkd:direction`, `/junkd:tldr`, `/junkd:ctx-limit`, `/junkd:ctx-tokens`, `/junkd:statusline`, `/junkd:tools`, `/junkd:explain`, `/junkd:dashboard`, `/junkd:task-draft`, `/junkd:deep-research`, `/junkd:security-audit`), `/junk-drawer:junk-drawer`, and `/relay:relay`.
 - **Default `core_output_style: "off"`**: unlike Claude Code, Antigravity CLI leaves Simplified Technical English off by
   default so non-English sessions are never forced into English prose; enable it anytime with
   `junkd-cfg set core_output_style=ste` or `/junkd:junkd`.
@@ -84,6 +84,7 @@ Kimi notes:
 codex plugin marketplace add Krab00/junk-drawer
 codex plugin add junk-drawer@junk-drawer
 codex plugin add junkd@junk-drawer
+codex plugin add relay@junk-drawer
 ```
 
 For local development, run `codex plugin marketplace add .` from the repository root. After an update,
@@ -91,17 +92,21 @@ re-run `codex plugin add junkd@junk-drawer` (and any other changed plugin), then
 new skills and hooks. `codex plugin marketplace upgrade junk-drawer` refreshes only a Git marketplace; for a local
 source it fails with "not configured as a Git marketplace".
 
-Invoke Codex workflows by mentioning their skill, for example `$orch-init`, `$orch`, `$tldr`, or
-`$handoff`; the model sees them as `junkd:<name>`.
+Invoke Codex workflows by their qualified skill names, for example `$junkd:orch-init`, `$junkd:orch`, `$junkd:tldr`,
+or `$junkd:handoff` (bare names also work when resolved uniquely). Save an interactive checkpoint with `$junkd:handoff checkpoint`, open a fresh thread, and invoke
+`$junkd:handon <id>` to load it. Resume a selected orch task with `$junkd:orch <id>` when ready. For detached backlog orchestration, use `$junkd:ahandoff start [--base <branch>]`; bare `$junkd:ahandoff` shows status. The host parity baseline is Codex CLI 0.174.0, with native delegation guard coverage on 0.179.0 as well. See the
+[junkd host parity matrix](plugins/junkd/README.md#codex-cli-parity) for tests and limits. Desktop integration
+is unverified, and Desktop does not render the native CLI footer.
 
 Codex notes:
 
 - Codex's installer drops every symlink: junkd's plugin-root `bin/`, `agents/` and `scripts/`, and orch-init's
   sibling links. The skills' own `bin/` are real files and work; orch-init falls back to the `orch` skill's copies.
-- junkd's hooks (terse mode, the ctx-limit guard) are in `.codex-plugin/hooks.json` (the manifest names it),
-  because Codex refuses the Claude Code-only `modules` key of `hooks/hooks.json`. Codex runs a plugin hook only
-  once you trust it: a new session asks you to review the plugin's hooks ("Trust all and continue"). `codex exec` never asks, so an
-  untrusted hook stays silent there.
+- junkd's hooks are in `.codex-plugin/hooks.json` (the manifest names it): `UserPromptSubmit`, `PreCompact` and
+  `PreToolUse` (all tool events exposed to the hook).
+  Codex refuses the Claude Code-only `modules` key of `hooks/hooks.json`. Review and trust the plugin hooks in
+  an interactive session ("Trust all and continue"), including the updated `PreToolUse` entry after upgrading.
+  `codex exec` does not prompt for trust and only runs previously trusted hooks.
 - Skills in `~/.agents/skills` shadow the plugin's skills of the same name here too: a stale `npx skills add -g`
   copy wins over the installed plugin.
 - junkd keeps its Codex data (handoffs, the terse flag, ctx-limit's `junkd/ctx-limit-*`) in
@@ -114,6 +119,7 @@ Codex notes:
 /plugin marketplace add Krab00/junk-drawer
 /plugin install junk-drawer@junk-drawer
 /plugin install junkd@junk-drawer
+/plugin install relay@junk-drawer
 ```
 
 handoff, orch, tldr, ctx-limit, ctx-tokens and statusline are part of junkd; every command is `/junkd:<name>`
@@ -152,12 +158,26 @@ The install is live when:
 - `~/.claude/junkd/orch/_agents/<session>/` fills after a subagent of the session stops (the SubagentStop record
   the main-loop guard reads).
 
-`plugins/junkd/bin/junkd-doctor` checks the same from a shell (Claude Code only; on Codex, Kimi Code and OpenCode it
-prints "Claude Code only" and exits 0). One PASS/FAIL line each: junkd enabled in `settings.json`, its
+`plugins/junkd/bin/junkd-doctor` checks the same from a Claude Code shell. One PASS/FAIL line each: junkd enabled in `settings.json`, its
 `installed_plugins.json` entry, the `junk-drawer` marketplace a directory source at an existing checkout, the
 checkout's plugin-root `bin`, `agents` and `scripts` links resolving, and this session's `_agents` folder (INFO, not a
 FAIL, when no subagent stopped yet). It reads `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`, writes nothing and exits 1 on
 any FAIL. Run it through the Bash tool of a session, so it sees `CLAUDE_CODE_SESSION_ID`.
+
+On Codex, `$junkd doctor` queries the configured hooks and their trust status for the current working directory.
+Unavailable inventory is reported as unknown. `$junkd set egm_enabled=true` enables automatic EGM drafting before
+criteria freeze (default off). Codex requires `EGM_ROOT` pointing to the folder holding `skills/egm-draft/SKILL.md`.
+The settings file is `${CODEX_HOME:-$HOME/.codex}/junk-drawer/settings.json`, managed by
+`junkd-cfg --codex`. Explicit `$task-draft` works in either state.
+Trusted Codex hooks guard Astra root sessions by default, including ordinary prompts and later turns.
+The guard permits planning, user interaction and native agent management. Delegate direct reads, shell work,
+patches, tests and other MCP calls to a child agent. To guard all root models, run
+`junkd-cfg --codex set orch_guard=always` from your shell. Set `orch_guard=off` or `orch_enabled=false` to
+disable the guard. See the [Codex delegation settings](plugins/junkd/README.md#codex-cli-parity) for
+details. Interactive checkpoint requests require explicit
+arming with `$junkd:ahandoff arm`; inspect it with `$junkd:ahandoff interactive status`. Control the detected Codex factory with `start`, `status`, `pause`, `resume` or `answer "<text>"` after a recorded worker question. Automatic
+quota recovery is unavailable on Codex. The dashboard and watchdog report scoped spawn edges and Git metadata from recorded launch directories,
+with explicit refresh.
 
 ## junkd
 
@@ -173,7 +193,7 @@ line's wiring and `$.junkd` for other mods.
 - Antigravity CLI (`agy`): `bin/agy-plugin.sh --validate` installs `junkd` and `junk-drawer` into
   `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}`; skills answer as `/junkd:<name>` (and `/junk-drawer:junk-drawer`), `statusline-setup --agy on` wires the
   status line, `/junkd:junkd` drives the Duet UI (arrow menu or `/junkd:junkd web`), and `/junkd:ahandoff` runs the 24/7 factory.
-- Codex: `codex plugin add junkd@junk-drawer`; the skills answer as `$handoff`, `$orch-init`, `$orch`, `$direction`,
+- Codex: `codex plugin add junkd@junk-drawer`; the skills answer as `$handoff`, `$ahandoff`, `$orch-init`, `$orch`, `$direction`,
   `$tldr`, `$ctx-limit`, `$ctx-tokens`, `$statusline`.
 - Kimi: `/plugins marketplace /abs/path/to/junk-drawer/kimi-marketplace.json` from a clone (see "Install in Kimi
   Code CLI"); the skills answer as `/skill:<name>`, and its manifest declares tldr's terse-mode hook and
@@ -260,7 +280,7 @@ lifecycle hooks, so `tldr` and `ctx-limit` lose their automatic hook behavior an
 them explicitly instead.
 
 ```bash
-npx skills add Krab00/junk-drawer                     # all eighteen skills
+npx skills add Krab00/junk-drawer                     # all nineteen skills
 npx skills add Krab00/junk-drawer --skill orch        # just one
 npx skills add Krab00/junk-drawer --list              # preview, install nothing
 ```
@@ -312,6 +332,7 @@ Known limits of the skills-only install:
 |---|---|---|
 | `junk-drawer` | Runtime catalog of the marketplace | `/junk-drawer:junk-drawer` (`agy`) / `$junk-drawer` / `/skill:junk-drawer` |
 | `junkd` | handoff (`/junkd:handoff`, `/junkd:handon`; `/junkd:ahandoff` continues past a context threshold and resumes after the 5h rate limit on Claude Code and Antigravity CLI), orch (`/junkd:orch-init`, then `/junkd:orch`: implementation and independent verification through subagents; `/junkd:direction` scores the code against the spec files), tldr (`/junkd:tldr`: summarize on demand, optional persistent terse mode), ctx-limit (`/junkd:ctx-limit`: a context threshold hook that blocks, warns or runs a command), ctx-tokens (`/junkd:ctx-tokens`: context usage from Claude, Antigravity CLI, Codex or Kimi transcripts), statusline (`/junkd:statusline`: the Claude Code and Antigravity CLI status line with a switch per segment; Codex footer configuration; Kimi footer notes), on Claude Code the `/junkd` frame, and on Antigravity CLI the `/junkd:junkd` Duet UI (arrow menu + 6-tab `junkd-web` panel with SSH tunnel fallback) | `/junkd:<name>` (`agy`), `$handoff`, `$orch-init`, `$orch`, `$direction`, `$tldr`, `$ctx-limit`, `$ctx-tokens`, `$statusline` / `/skill:<name>` |
+| `relay` | Non-blocking async worker daemon (`relayd`/`relayctl`) multiplexing `codex app-server` threads with mid-turn steering, `ask_boss` callbacks, and streaming `/v1/responses <-> /v1/chat/completions` translation for any OpenAI-compatible gateway | `/relay:relay` (`agy`) / `$relay` (Codex) |
 
 ## Layout
 

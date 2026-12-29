@@ -1,0 +1,2249 @@
+#!/usr/bin/env node
+/**
+ * relayctl — CLI client for relayd (auto-spawns daemon on demand).
+ * Zero external dependencies — Node.js built-ins only.
+ */
+
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_MAX_CONCURRENT,
+  DEFAULT_WIRE_MODE,
+  LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR,
+  MISSING_BASE_URL_ERROR,
+  REDACTED_VALUE,
+  SUPPORTED_CONFIG_KEYS,
+  SUPPORTED_CONFIG_KEY_SET,
+  assertMaxConcurrentWithinCeiling,
+  collectConfigSecrets,
+  ensureRelayDirs,
+  expandHome,
+  formatModelsCatalogForPrompt,
+  normalizeModelsCatalog,
+  readConfigFile,
+  readSafeRegularFile,
+  redactConfig,
+  redactFileConfig,
+  redactModelsCatalog,
+  resolveConfigWithDetails,
+  resolvePaths,
+  validateConfigEntry,
+  validateModelEntry,
+  validateModelName,
+  writeConfigFileAtomic,
+} from './lib/config.mjs';
+
+function parseDurationMs(raw, fallback = 30_000) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const s = String(raw).trim();
+  let m;
+  if ((m = /^(\d+(?:\.\d+)?)ms$/i.exec(s))) {
+    return Math.round(Number(m[1]));
+  }
+  if ((m = /^(\d+(?:\.\d+)?)s$/i.exec(s))) {
+    return Math.round(Number(m[1]) * 1000);
+  }
+  if ((m = /^(\d+(?:\.\d+)?)$/.exec(s))) {
+    return Math.round(Number(m[1]));
+  }
+  throw new Error(`Invalid duration "${raw}" (expected ms or Ns, e.g. 5000 or 10s)`);
+}
+
+const SEND_KNOWN_FLAGS = new Set([
+  'job',
+  'message',
+  'text',
+  'socket',
+  'relay-home',
+  'junk-drawer-home',
+  'state-dir',
+  'config',
+  'help',
+]);
+
+const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+
+const BOOLEAN_FLAGS = new Set([
+  'read-only',
+  'peek',
+  'all',
+  'active',
+  'done',
+  'probe',
+  'no-spawn',
+  'until-terminal',
+  'json',
+  'help',
+  'api-key-stdin',
+  'stdin',
+  'no-prompt',
+  'default',
+  'clear-max-concurrent',
+  'clear-reasoning-effort',
+]);
+
+export function parseCliArgs(argv) {
+  const args = [...argv];
+  const command = args.shift() || 'help';
+  const flags = {};
+  const positionals = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === '--') {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+
+    // For `relayctl send`, once `<job_id>` is known (via --job or first positional), treat any
+    // non-flag or unrecognized `-...` token (e.g. `relayctl send job-1 "- fix lint"`) and all
+    // following tokens as the literal message payload instead of failing with Unknown short option.
+    if (
+      command === 'send' &&
+      (Boolean(flags.job) || positionals.length >= 1) &&
+      flags.message === undefined &&
+      flags.text === undefined &&
+      a.startsWith('-') &&
+      a !== '-'
+    ) {
+      const eq = a.indexOf('=');
+      const maybeKey = a.startsWith('--') ? (eq !== -1 ? a.slice(2, eq) : a.slice(2)) : null;
+      const isKnownSendFlag = a === '-h' || (maybeKey !== null && SEND_KNOWN_FLAGS.has(maybeKey));
+      if (!isKnownSendFlag) {
+        positionals.push(...args.slice(i));
+        break;
+      }
+    }
+
+    if (!a.startsWith('-') || a === '-' || /^-\d+(?:\.\d+)?$/.test(a)) {
+      positionals.push(a);
+      continue;
+    }
+    if (a === '-h') {
+      flags.help = true;
+      continue;
+    }
+    if (!a.startsWith('--')) {
+      throw new Error(`Unknown short option: ${a} (use --long-flags)`);
+    }
+
+    const eqIdx = a.indexOf('=');
+    const key = eqIdx !== -1 ? a.slice(2, eqIdx) : a.slice(2);
+    const hasInlineVal = eqIdx !== -1;
+    const inlineVal = hasInlineVal ? a.slice(eqIdx + 1) : null;
+
+    if (BOOLEAN_FLAGS.has(key)) {
+      flags[key] = hasInlineVal ? inlineVal !== 'false' && inlineVal !== '0' : true;
+      continue;
+    }
+
+    if (key === 'any') {
+      if (!Array.isArray(flags.any)) {
+        flags.any = [];
+      }
+      if (hasInlineVal) {
+        flags.any.push(...inlineVal.split(',').map((s) => s.trim()).filter(Boolean));
+      } else {
+        while (i + 1 < args.length && !args[i + 1].startsWith('-')) {
+          flags.any.push(args[++i]);
+        }
+      }
+      continue;
+    }
+
+    if (hasInlineVal) {
+      flags[key] = inlineVal;
+    } else if (i + 1 < args.length) {
+      flags[key] = args[++i];
+    } else {
+      throw new Error(`Missing value for flag --${key}`);
+    }
+  }
+
+  return { command, flags, positionals };
+}
+
+export function rpcCall(socketPath, method, params = {}, timeoutMs = 15_000) {
+  return new Promise((resolve, reject) => {
+    const conn = net.createConnection(socketPath);
+    const decoder = new StringDecoder('utf8');
+    let buf = '';
+    let settled = false;
+
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            conn.destroy();
+            reject(new Error(`RPC ${method} timed out after ${timeoutMs}ms`));
+          }, timeoutMs)
+        : null;
+
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      conn.destroy();
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    conn.on('error', (err) => done(err));
+    conn.on('connect', () => {
+      conn.write(`${JSON.stringify({ id: 1, method, params })}\n`);
+    });
+    conn.on('data', (chunk) => {
+      buf += decoder.write(chunk);
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch (err) {
+          done(new Error(`Malformed JSON from relayd: ${err.message}`));
+          return;
+        }
+        if (msg.error) {
+          const e = new Error(msg.error.message || 'RPC error');
+          e.code = msg.error.code;
+          done(e);
+        } else {
+          done(null, msg.result);
+        }
+        return;
+      }
+    });
+    conn.on('end', () => {
+      if (!settled) done(new Error(`Connection closed before ${method} response`));
+    });
+  });
+}
+
+function rpcSubscribe(socketPath, params, onEvent) {
+  return new Promise((resolve, reject) => {
+    const conn = net.createConnection(socketPath);
+    const decoder = new StringDecoder('utf8');
+    let buf = '';
+    let acked = false;
+
+    conn.on('error', (err) => reject(err));
+    conn.on('connect', () => {
+      conn.write(`${JSON.stringify({ id: 1, method: 'subscribe', params })}\n`);
+    });
+    conn.on('data', (chunk) => {
+      buf += decoder.write(chunk);
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.error) {
+          conn.destroy();
+          reject(new Error(msg.error.message || 'subscribe error'));
+          return;
+        }
+        if (!acked && msg.result) {
+          acked = true;
+          continue;
+        }
+        if (msg.event) {
+          onEvent(msg.event);
+        }
+      }
+    });
+    conn.on('end', () => resolve());
+    conn.on('close', () => resolve());
+  });
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function tryAcquireSpawnLock(spawnLockPath, staleMs = 15_000) {
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(spawnLockPath, 'wx', 0o600);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, started_at: Date.now(), token }));
+      fs.closeSync(fd);
+      return {
+        release() {
+          try {
+            const raw = fs.readFileSync(spawnLockPath, 'utf8');
+            if (JSON.parse(raw)?.token === token) {
+              fs.rmSync(spawnLockPath, { force: true });
+            }
+          } catch {}
+        },
+      };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      let isStale = false;
+      try {
+        const st = fs.lstatSync(spawnLockPath);
+        const raw = fs.readFileSync(spawnLockPath, 'utf8');
+        const parsed = JSON.parse(raw);
+        const ageMs = Date.now() - (parsed?.started_at || st.mtimeMs);
+        if ((parsed?.pid && !isPidAlive(parsed.pid)) || ageMs > staleMs) {
+          isStale = true;
+        }
+      } catch {
+        try {
+          const st = fs.lstatSync(spawnLockPath);
+          if (Date.now() - st.mtimeMs > 2000) isStale = true;
+        } catch {}
+      }
+      if (isStale) {
+        try {
+          fs.rmSync(spawnLockPath, { force: true });
+        } catch {}
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+async function ensureDaemon(cfg, env = process.env) {
+  const socketPath = cfg.paths.socketPath;
+  try {
+    return await rpcCall(socketPath, 'ping', {}, 1500);
+  } catch (err) {
+    if (err?.code !== 'ENOENT' && err?.code !== 'ECONNREFUSED' && err?.code !== 'ECONNRESET') {
+      throw err;
+    }
+  }
+
+  ensureRelayDirs(cfg.paths, { includeState: true });
+  const selfDir = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
+  const relaydPath = path.join(selfDir, 'relayd');
+  const spawnLockPath = path.join(cfg.paths.stateDir, 'relayd.spawn.lock');
+
+  const deadline = Date.now() + 8000;
+  let waitDelay = 25;
+
+  while (Date.now() < deadline) {
+    const lock = tryAcquireSpawnLock(spawnLockPath);
+    if (lock) {
+      try {
+        // Re-check ping inside the exclusive spawn lock in case a prior spawner just brought relayd up.
+        try {
+          return await rpcCall(socketPath, 'ping', {}, 1500);
+        } catch (err) {
+          if (err?.code !== 'ENOENT' && err?.code !== 'ECONNREFUSED' && err?.code !== 'ECONNRESET') {
+            throw err;
+          }
+        }
+
+        const logFd = fs.openSync(cfg.paths.logPath, 'a', 0o600);
+        const spawnEnv = {
+          ...env,
+          RELAY_HOME: cfg.paths.relayHome,
+          RELAY_SOCK: cfg.paths.socketPath,
+          RELAY_STATE_DIR: cfg.paths.stateDir,
+          RELAY_CONFIG: cfg.paths.configFile,
+        };
+
+        try {
+          const child = spawn(process.execPath, [relaydPath, '--foreground'], {
+            env: spawnEnv,
+            detached: true,
+            stdio: ['ignore', logFd, logFd],
+          });
+          child.unref();
+        } finally {
+          fs.closeSync(logFd);
+        }
+
+        let pollDelay = 25;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, pollDelay));
+          pollDelay = Math.min(80, pollDelay + 10);
+          try {
+            return await rpcCall(socketPath, 'ping', {}, 1500);
+          } catch {}
+        }
+      } finally {
+        lock.release();
+      }
+      break;
+    }
+
+    await new Promise((r) => setTimeout(r, waitDelay));
+    waitDelay = Math.min(80, waitDelay + 10);
+    try {
+      return await rpcCall(socketPath, 'ping', {}, 1500);
+    } catch {}
+  }
+
+  throw new Error(`Timed out waiting for relayd to listen on ${socketPath}`);
+}
+
+function checkNodeVersion() {
+  const [maj, min] = process.versions.node.split('.').map(Number);
+  const ok = maj > 22 || (maj === 22 && min >= 15);
+  return { version: process.versions.node, ok };
+}
+
+function checkCodexBinary(codexBin) {
+  try {
+    const out = execFileSync(codexBin, ['--version'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    return { ok: true, bin: codexBin, version: out };
+  } catch (err) {
+    return { ok: false, bin: codexBin, error: err?.message || String(err) };
+  }
+}
+
+async function probeUpstream(cfg) {
+  if (!cfg.base_url) {
+    return {
+      ok: false,
+      url: null,
+      latency_ms: 0,
+      error: MISSING_BASE_URL_ERROR,
+    };
+  }
+  const t0 = Date.now();
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 5000);
+  try {
+    const headers = { accept: 'application/json' };
+    if (cfg.api_key) {
+      headers.authorization = `Bearer ${cfg.api_key}`;
+    }
+    const res = await fetch(`${cfg.base_url}/models`, {
+      method: 'GET',
+      headers,
+      signal: ac.signal,
+    });
+    await res.arrayBuffer().catch(() => {});
+    return {
+      ok: res.ok,
+      url: `${cfg.base_url}/models`,
+      status: res.status,
+      latency_ms: Date.now() - t0,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      url: `${cfg.base_url}/models`,
+      latency_ms: Date.now() - t0,
+      error: err?.message || String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function readStdinUtf8() {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => chunks.push(chunk));
+    process.stdin.on('end', () => resolve(chunks.join('')));
+    process.stdin.on('error', (err) => reject(err));
+    process.stdin.resume();
+  });
+}
+
+function promptMaskedApiKey() {
+  return new Promise((resolve, reject) => {
+    const stdin = process.stdin;
+    const stderr = process.stderr;
+    stderr.write('API key (optional, Enter to skip): ');
+    const wasRaw = Boolean(stdin.isRaw);
+    let buf = '';
+
+    const cleanup = () => {
+      stdin.removeListener('data', onData);
+      try {
+        if (stdin.isTTY) stdin.setRawMode(wasRaw);
+      } catch {}
+      stdin.pause();
+    };
+
+    const onData = (chunk) => {
+      const str = chunk.toString('utf8');
+      for (const ch of str) {
+        if (ch === '\u0003') {
+          cleanup();
+          stderr.write('\n');
+          reject(new Error('Aborted by user'));
+          return;
+        }
+        if (ch === '\r' || ch === '\n' || ch === '\u0004') {
+          cleanup();
+          stderr.write('\n');
+          resolve(buf);
+          return;
+        }
+        if (ch === '\u007f' || ch === '\b') {
+          if (buf.length > 0) {
+            buf = buf.slice(0, -1);
+            stderr.write('\b \b');
+          }
+          continue;
+        }
+        if (ch >= ' ') {
+          buf += ch;
+          stderr.write('*');
+        }
+      }
+    };
+
+    try {
+      stdin.setRawMode(true);
+    } catch {
+      cleanup();
+      resolve('');
+      return;
+    }
+    stdin.resume();
+    stdin.on('data', onData);
+  });
+}
+
+function buildEffectiveRedactedView(details) {
+  return {
+    ...redactConfig(details.config),
+    api_key: details.config.api_key ? REDACTED_VALUE : null,
+    ...(details.api_key_error ? { api_key_error: details.api_key_error } : {}),
+    sources: details.sources,
+  };
+}
+
+async function handleInit(flags, positionals, cfgOptions, env = process.env) {
+  if (positionals.length > 0) {
+    throw new Error(`Unexpected positional arguments for init: ${positionals.join(' ')}`);
+  }
+
+  const keySources = [
+    flags['api-key'] !== undefined,
+    Boolean(flags['api-key-stdin']),
+    flags['api-key-file'] !== undefined,
+  ].filter(Boolean).length;
+  if (keySources > 1) {
+    throw new Error('Options --api-key, --api-key-stdin, and --api-key-file are mutually exclusive');
+  }
+
+  const paths = resolvePaths(cfgOptions, env);
+  const existed = fs.existsSync(paths.configFile);
+  const existing = readConfigFile(paths.configFile);
+  const nextCfg = { ...existing };
+
+  if (flags['base-url'] !== undefined) {
+    nextCfg.base_url = validateConfigEntry('base_url', flags['base-url']);
+  } else if (typeof env.RELAY_BASE_URL === 'string' && env.RELAY_BASE_URL.trim()) {
+    nextCfg.base_url = validateConfigEntry('base_url', env.RELAY_BASE_URL);
+  } else if (typeof existing.base_url === 'string' && existing.base_url.trim()) {
+    nextCfg.base_url = validateConfigEntry('base_url', existing.base_url);
+  } else {
+    delete nextCfg.base_url;
+  }
+
+  if (flags.model !== undefined) {
+    nextCfg.model = validateConfigEntry('model', flags.model);
+  } else if (existing.model !== undefined && String(existing.model).trim()) {
+    nextCfg.model = validateConfigEntry('model', String(existing.model));
+  }
+
+  if (flags['max-concurrent'] !== undefined) {
+    nextCfg.max_concurrent = validateConfigEntry('max_concurrent', flags['max-concurrent']);
+  } else if (existing.max_concurrent !== undefined) {
+    nextCfg.max_concurrent = validateConfigEntry('max_concurrent', existing.max_concurrent);
+  } else {
+    nextCfg.max_concurrent = DEFAULT_MAX_CONCURRENT;
+  }
+
+  if (flags['wire-mode'] !== undefined) {
+    nextCfg.wire_mode = validateConfigEntry('wire_mode', flags['wire-mode']);
+  } else if (existing.wire_mode !== undefined) {
+    nextCfg.wire_mode = validateConfigEntry('wire_mode', existing.wire_mode);
+  } else {
+    nextCfg.wire_mode = DEFAULT_WIRE_MODE;
+  }
+
+  let apiKeySource = 'none';
+  if (flags['api-key-stdin']) {
+    const rawKey = await readStdinUtf8();
+    nextCfg.api_key = validateConfigEntry('api_key', rawKey);
+    delete nextCfg.api_key_file;
+    apiKeySource = 'stdin';
+  } else if (flags['api-key'] !== undefined) {
+    nextCfg.api_key = validateConfigEntry('api_key', flags['api-key']);
+    delete nextCfg.api_key_file;
+    apiKeySource = 'flag';
+  } else if (flags['api-key-file'] !== undefined) {
+    const rawPath = validateConfigEntry('api_key_file', flags['api-key-file']);
+    const resolvedKeyFile = path.resolve(expandHome(rawPath, paths.home));
+    let keyContent;
+    try {
+      keyContent = readSafeRegularFile(resolvedKeyFile, { maxBytes: 8192, label: 'api_key_file' });
+    } catch (err) {
+      throw new Error(`Failed to read --api-key-file ${resolvedKeyFile}: ${err.message}`);
+    }
+    validateConfigEntry('api_key', keyContent);
+    nextCfg.api_key_file = resolvedKeyFile;
+    delete nextCfg.api_key;
+    apiKeySource = 'api_key_file';
+  } else if (typeof existing.api_key === 'string' && existing.api_key.trim()) {
+    nextCfg.api_key = validateConfigEntry('api_key', existing.api_key);
+    apiKeySource = 'existing_config';
+  } else if (typeof existing.api_key_file === 'string' && existing.api_key_file.trim()) {
+    apiKeySource = 'existing_config_file';
+  } else if ((env.RELAY_API_KEY || '').trim()) {
+    nextCfg.api_key = validateConfigEntry('api_key', env.RELAY_API_KEY);
+    apiKeySource = 'env:RELAY_API_KEY';
+  } else if (process.stdin.isTTY && process.stdout.isTTY && !flags.json && !flags['no-prompt']) {
+    const entered = await promptMaskedApiKey();
+    if (entered && entered.trim()) {
+      nextCfg.api_key = validateConfigEntry('api_key', entered);
+      apiKeySource = 'prompt';
+    }
+  }
+
+  ensureRelayDirs(paths, { includeRelayHome: true, includeConfigDir: true, includeState: true });
+  writeConfigFileAtomic(paths.configFile, nextCfg);
+
+  const details = resolveConfigWithDetails(cfgOptions, env, { tolerateMissingKeyFile: true });
+  const effective = buildEffectiveRedactedView(details);
+  const fileRedacted = redactFileConfig(nextCfg);
+
+  if (flags.json) {
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          ok: true,
+          created: !existed,
+          junk_drawer_home: paths.junkDrawerHome,
+          relay_home: paths.relayHome,
+          state_dir: paths.stateDir,
+          config_file: paths.configFile,
+          api_key_source: apiKeySource,
+          config: fileRedacted,
+          effective,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return;
+  }
+
+  const apiKeySummary = effective.api_key_configured
+    ? `${REDACTED_VALUE} (${apiKeySource !== 'none' ? apiKeySource : details.sources.api_key})`
+    : '(not configured)';
+
+  const lines = [
+    `Initialized relay home (${existed ? 'updated' : 'created'}):`,
+    `  relay_home:     ${paths.relayHome}`,
+    `  state_dir:      ${paths.stateDir}`,
+    `  config_file:    ${paths.configFile}`,
+    `  base_url:       ${effective.base_url || '(unset)'}`,
+    `  model:          ${effective.model || '(unset)'}`,
+    `  max_concurrent: ${effective.max_concurrent}`,
+    `  wire_mode:      ${effective.wire_mode}`,
+    `  api_key:        ${apiKeySummary}`,
+  ];
+  if (!effective.base_url) {
+    lines.push(
+      '',
+      'Next step: configure your OpenAI-compatible API endpoint with `relayctl config set base_url <url>` (or `RELAY_BASE_URL`).',
+    );
+  }
+  lines.push('');
+  process.stdout.write(lines.join('\n'));
+}
+
+async function tryReloadLiveDaemon(socketPath, { applyGlobalMax = false } = {}) {
+  if (!fs.existsSync(socketPath)) {
+    return { reloaded: false, reason: 'not_running' };
+  }
+  try {
+    const res = await rpcCall(socketPath, 'reload_config', { apply_global_max: applyGlobalMax }, 2000);
+    return { reloaded: true, state: res };
+  } catch (err) {
+    if (
+      err?.code === 'ENOENT' ||
+      err?.code === 'ECONNREFUSED' ||
+      err?.code === 'ECONNRESET' ||
+      err?.code === 'ENOTSOCK'
+    ) {
+      return { reloaded: false, reason: 'not_running' };
+    }
+    if (err?.code === -32601) {
+      return { reloaded: false, reason: 'unsupported' };
+    }
+    return { reloaded: false, reason: 'error', error: err?.message || String(err) };
+  }
+}
+
+async function handleConfig(flags, positionals, cfgOptions, env = process.env) {
+  const sub = positionals[0];
+  if (!sub) {
+    throw new Error('Missing config subcommand (expected: path, show, get, set, unset)');
+  }
+
+  const paths = resolvePaths(cfgOptions, env);
+
+  switch (sub) {
+    case 'path': {
+      if (positionals.length > 1) {
+        throw new Error(`Unexpected arguments for config path: ${positionals.slice(1).join(' ')}`);
+      }
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              config_file: paths.configFile,
+              relay_home: paths.relayHome,
+              junk_drawer_home: paths.junkDrawerHome,
+              state_dir: paths.stateDir,
+              socket_path: paths.socketPath,
+              exists: fs.existsSync(paths.configFile),
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        process.stdout.write(`${paths.configFile}\n`);
+      }
+      return;
+    }
+
+    case 'show': {
+      if (positionals.length > 1) {
+        throw new Error(`Unexpected arguments for config show: ${positionals.slice(1).join(' ')}`);
+      }
+      const details = resolveConfigWithDetails(cfgOptions, env, { tolerateMissingKeyFile: true });
+      const effective = buildEffectiveRedactedView(details);
+      const file = redactFileConfig(details.fileCfg);
+
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              paths: {
+                junk_drawer_home: paths.junkDrawerHome,
+                relay_home: paths.relayHome,
+                config_file: paths.configFile,
+                config_exists: fs.existsSync(paths.configFile),
+                state_dir: paths.stateDir,
+                socket_path: paths.socketPath,
+              },
+              effective,
+              file,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        return;
+      }
+
+      const lines = [
+        'Paths:',
+        `  relay_home:     ${paths.relayHome}`,
+        `  state_dir:      ${paths.stateDir}`,
+        `  config_file:    ${paths.configFile} (${fs.existsSync(paths.configFile) ? 'exists' : 'not created'})`,
+        `  socket_path:    ${paths.socketPath}`,
+        '',
+        'Effective config:',
+        `  base_url:              ${effective.base_url || '(unset)'} (${details.sources.base_url})`,
+        `  api_key:               ${effective.api_key_configured ? REDACTED_VALUE : '(not configured)'} (${details.sources.api_key})`,
+        `  model:                 ${effective.model || '(unset)'} (${details.sources.model})`,
+        `  reasoning_effort:      ${effective.reasoning_effort || '(unset)'} (${details.sources.reasoning_effort})`,
+        `  max_concurrent:        ${effective.max_concurrent} (${details.sources.max_concurrent})`,
+        `  wire_mode:             ${effective.wire_mode} (${details.sources.wire_mode})`,
+        `  retry_max_attempts:    ${effective.retry_max_attempts} (${details.sources.retry_max_attempts})`,
+        `  retry_max_wait_ms:     ${effective.retry_max_wait_ms} (${details.sources.retry_max_wait_ms})`,
+        `  mcp_idle_ttl_ms:       ${effective.mcp_idle_ttl_ms} (${details.sources.mcp_idle_ttl_ms})`,
+        `  mcp_direct_tool_limit: ${effective.mcp_direct_tool_limit} (${details.sources.mcp_direct_tool_limit})`,
+        '',
+        'Stored config.json:',
+        `  ${JSON.stringify(file, null, 2).split('\n').join('\n  ')}`,
+        '',
+      ];
+      process.stdout.write(lines.join('\n'));
+      return;
+    }
+
+    case 'get': {
+      if (positionals.length !== 2) {
+        throw new Error('Usage: relayctl config get <key> [--json]');
+      }
+      const key = positionals[1];
+      if (!SUPPORTED_CONFIG_KEY_SET.has(key)) {
+        throw new Error(`Unknown config key "${key}". Supported keys: ${SUPPORTED_CONFIG_KEYS.join(', ')}`);
+      }
+
+      const details = resolveConfigWithDetails(cfgOptions, env, { tolerateMissingKeyFile: true });
+      let effectiveVal;
+      let fileVal;
+      let configured;
+      let source;
+
+      if (key === 'api_key') {
+        configured = Boolean(details.config.api_key);
+        effectiveVal = configured ? REDACTED_VALUE : null;
+        fileVal =
+          typeof details.fileCfg.api_key === 'string' && details.fileCfg.api_key.trim() ? REDACTED_VALUE : null;
+        source = details.sources.api_key;
+      } else if (key === 'mcp_idle_ttl_s') {
+        effectiveVal = details.config.mcp_idle_ttl_ms / 1000;
+        fileVal = details.fileCfg.mcp_idle_ttl_s !== undefined ? details.fileCfg.mcp_idle_ttl_s : null;
+        configured = details.fileCfg.mcp_idle_ttl_s !== undefined || details.sources.mcp_idle_ttl_ms !== 'default';
+        source = details.sources.mcp_idle_ttl_ms;
+      } else if (key === 'api_key_file') {
+        fileVal = details.fileCfg.api_key_file !== undefined ? details.fileCfg.api_key_file : null;
+        effectiveVal = fileVal;
+        configured = Boolean(fileVal);
+        source = configured ? 'config_file' : 'unset';
+      } else if (key === 'model') {
+        effectiveVal = details.config.model || null;
+        fileVal = details.fileCfg.model !== undefined ? details.fileCfg.model : null;
+        configured = Boolean(effectiveVal);
+        source = details.sources.model;
+      } else if (key === 'reasoning_effort') {
+        effectiveVal = details.config.reasoning_effort || null;
+        fileVal = details.fileCfg.reasoning_effort !== undefined ? details.fileCfg.reasoning_effort : null;
+        configured = Boolean(effectiveVal);
+        source = details.sources.reasoning_effort;
+      } else {
+        effectiveVal = details.config[key];
+        fileVal = details.fileCfg[key] !== undefined ? details.fileCfg[key] : null;
+        configured = effectiveVal !== undefined && effectiveVal !== null && effectiveVal !== '';
+        source = details.sources[key] || 'default';
+      }
+
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              key,
+              value: effectiveVal,
+              effective_value: effectiveVal,
+              file_value: fileVal,
+              configured,
+              source,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        process.stdout.write(`${effectiveVal === null || effectiveVal === undefined ? '' : String(effectiveVal)}\n`);
+      }
+      return;
+    }
+
+    case 'set': {
+      if (positionals.length < 2) {
+        throw new Error('Usage: relayctl config set <key> <value> (or: relayctl config set api_key --stdin)');
+      }
+      const key = positionals[1];
+      if (!SUPPORTED_CONFIG_KEY_SET.has(key)) {
+        throw new Error(`Unknown config key "${key}". Supported keys: ${SUPPORTED_CONFIG_KEYS.join(', ')}`);
+      }
+
+      const useStdin = Boolean(flags.stdin || flags['api-key-stdin']);
+      let validatedValue;
+      if (useStdin) {
+        if (key !== 'api_key') {
+          throw new Error('Flag --stdin is only supported for key "api_key"');
+        }
+        if (positionals.length > 2) {
+          throw new Error('Cannot specify both <value> and --stdin');
+        }
+        const rawStdin = await readStdinUtf8();
+        validatedValue = validateConfigEntry('api_key', rawStdin);
+      } else {
+        if (positionals.length < 3) {
+          throw new Error(
+            `Missing value for "${key}" (usage: relayctl config set ${key} <value>${key === 'api_key' ? ' or --stdin' : ''})`,
+          );
+        }
+        if (positionals.length > 3) {
+          throw new Error(`Unexpected extra arguments for config set ${key}`);
+        }
+        validatedValue = validateConfigEntry(key, positionals[2]);
+      }
+
+      const fileCfg = readConfigFile(paths.configFile);
+      ensureRelayDirs(paths, { includeConfigDir: true });
+      fileCfg[key] = validatedValue;
+      writeConfigFileAtomic(paths.configFile, fileCfg);
+
+      const reload =
+        key === 'max_concurrent' || key === 'reasoning_effort'
+          ? await tryReloadLiveDaemon(paths.socketPath, { applyGlobalMax: key === 'max_concurrent' })
+          : null;
+
+      const displayValue = key === 'api_key' ? REDACTED_VALUE : validatedValue;
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ok: true,
+              key,
+              value: displayValue,
+              config_file: paths.configFile,
+              ...(reload ? { daemon_reloaded: reload.reloaded } : {}),
+              ...(reload?.reason === 'error' ? { reload_error: reload.error } : {}),
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        const suffix = reload?.reloaded ? ' [reloaded live relayd]' : '';
+        process.stdout.write(`Set ${key} = ${displayValue} (${paths.configFile})${suffix}\n`);
+        if (reload?.reason === 'error') {
+          process.stderr.write(`relayctl warning: failed to reload live relayd: ${reload.error}\n`);
+        }
+      }
+      return;
+    }
+
+    case 'unset': {
+      if (positionals.length !== 2) {
+        throw new Error('Usage: relayctl config unset <key> [--json]');
+      }
+      const key = positionals[1];
+      if (!SUPPORTED_CONFIG_KEY_SET.has(key)) {
+        throw new Error(`Unknown config key "${key}". Supported keys: ${SUPPORTED_CONFIG_KEYS.join(', ')}`);
+      }
+
+      let removed = false;
+      if (fs.existsSync(paths.configFile)) {
+        const fileCfg = readConfigFile(paths.configFile);
+        removed = Object.prototype.hasOwnProperty.call(fileCfg, key);
+        delete fileCfg[key];
+        writeConfigFileAtomic(paths.configFile, fileCfg);
+      }
+
+      const reload =
+        key === 'max_concurrent' || key === 'reasoning_effort'
+          ? await tryReloadLiveDaemon(paths.socketPath, { applyGlobalMax: key === 'max_concurrent' })
+          : null;
+
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ok: true,
+              key,
+              removed,
+              config_file: paths.configFile,
+              ...(reload ? { daemon_reloaded: reload.reloaded } : {}),
+              ...(reload?.reason === 'error' ? { reload_error: reload.error } : {}),
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        const suffix = reload?.reloaded ? ' [reloaded live relayd]' : '';
+        process.stdout.write(`${removed ? `Unset ${key}` : `Key ${key} was not set`} (${paths.configFile})${suffix}\n`);
+        if (reload?.reason === 'error') {
+          process.stderr.write(`relayctl warning: failed to reload live relayd: ${reload.error}\n`);
+        }
+      }
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown config subcommand "${sub}" (expected: path, show, get, set, unset)`);
+  }
+}
+
+function readOptionalStdinJson(timeoutMs = 250) {
+  if (process.stdin.isTTY) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const chunks = [];
+    let settled = false;
+    const finish = (raw) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.removeListener('data', onData);
+      process.stdin.removeListener('end', onEnd);
+      process.stdin.removeListener('error', onError);
+      try {
+        process.stdin.pause();
+      } catch {}
+      const text = raw.trim();
+      if (!text) {
+        resolve(null);
+        return;
+      }
+      try {
+        const parsed = JSON.parse(text);
+        resolve(parsed && typeof parsed === 'object' ? parsed : null);
+      } catch {
+        resolve(null);
+      }
+    };
+    const onData = (chunk) => chunks.push(chunk);
+    const onEnd = () => finish(chunks.join(''));
+    const onError = () => finish('');
+    const timer = setTimeout(() => finish(chunks.join('')), timeoutMs);
+    timer.unref?.();
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', onData);
+    process.stdin.on('end', onEnd);
+    process.stdin.on('error', onError);
+    process.stdin.resume();
+  });
+}
+
+async function handleModels(flags, positionals, pathOptions, env = process.env) {
+  const sub = positionals[0] || 'list';
+  const paths = resolvePaths(pathOptions, env);
+
+  switch (sub) {
+    case 'list': {
+      if (positionals.length > 1) {
+        throw new Error(`Unexpected arguments for models list: ${positionals.slice(1).join(' ')}`);
+      }
+      const details = resolveConfigWithDetails(pathOptions, env, { tolerateMissingKeyFile: true });
+      const defaultModel = typeof details.fileCfg.model === 'string' ? details.fileCfg.model.trim() : '';
+      const models = redactModelsCatalog(details.modelsCatalog, defaultModel);
+
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ok: true,
+              config_file: paths.configFile,
+              default_model: defaultModel || null,
+              models,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        return;
+      }
+
+      if (models.length === 0) {
+        process.stdout.write(
+          'No relay models configured. Add one with: relayctl models add <name> --description <text>\n',
+        );
+        return;
+      }
+
+      const lines = [`Configured relay models (${paths.configFile}):`];
+      for (const m of models) {
+        const safeName = stripAnsiAndControl(m.name).replace(/\s+/g, ' ').trim();
+        const safeModel = m.model ? stripAnsiAndControl(m.model).replace(/\s+/g, ' ').trim() : '';
+        const safeWire = m.wire_mode ? stripAnsiAndControl(m.wire_mode).replace(/\s+/g, ' ').trim() : '';
+        const safeEffort = m.reasoning_effort
+          ? stripAnsiAndControl(m.reasoning_effort).replace(/\s+/g, ' ').trim()
+          : '';
+        const safeBaseUrl = m.base_url ? stripAnsiAndControl(m.base_url).replace(/\s+/g, ' ').trim() : '';
+        const safeKeyFile = m.api_key_file ? stripAnsiAndControl(m.api_key_file).replace(/\s+/g, ' ').trim() : '';
+        const safeDesc = stripAnsiAndControl(m.description).replace(/\s+/g, ' ').trim();
+        const meta = [];
+        if (safeModel && safeModel !== safeName) meta.push(`model=${safeModel}`);
+        if (safeWire) meta.push(`wire=${safeWire}`);
+        if (safeEffort) meta.push(`reasoning_effort=${safeEffort}`);
+        if (m.max_concurrent !== null && m.max_concurrent !== undefined) {
+          meta.push(`max_concurrent=${m.max_concurrent}`);
+        }
+        if (safeBaseUrl) meta.push(`base_url=${safeBaseUrl}`);
+        if (safeKeyFile) {
+          meta.push(`api_key_file=${safeKeyFile}`);
+        } else if (m.api_key_configured) {
+          meta.push(`api_key=${REDACTED_VALUE}`);
+        }
+        const suffix = meta.length > 0 ? ` (${meta.join(', ')})` : '';
+        lines.push(`  - ${safeName}${m.is_default ? ' (default)' : ''}${suffix}: ${safeDesc}`);
+      }
+      lines.push('');
+      process.stdout.write(lines.join('\n'));
+      return;
+    }
+
+    case 'add': {
+      if (positionals.length !== 2) {
+        throw new Error(
+          'Usage: relayctl models add <name> --description <text> [--model <id>] [--base-url <url>] [--api-key <key> | --api-key-stdin | --api-key-file <path>] [--wire-mode <mode>] [--reasoning-effort <none|minimal|low|medium|high|xhigh> | --clear-reasoning-effort] [--max-concurrent <1..64> | --clear-max-concurrent] [--default] [--json]',
+        );
+      }
+      const name = validateModelName(positionals[1]);
+      if (flags.description === undefined) {
+        throw new Error('models add requires --description <text>');
+      }
+      if (flags['max-concurrent'] !== undefined && flags['clear-max-concurrent']) {
+        throw new Error('Options --max-concurrent and --clear-max-concurrent are mutually exclusive');
+      }
+      if (flags['reasoning-effort'] !== undefined && flags['clear-reasoning-effort']) {
+        throw new Error('Options --reasoning-effort and --clear-reasoning-effort are mutually exclusive');
+      }
+
+      const keySources = [
+        flags['api-key'] !== undefined,
+        Boolean(flags['api-key-stdin']),
+        flags['api-key-file'] !== undefined,
+      ].filter(Boolean).length;
+      if (keySources > 1) {
+        throw new Error('Options --api-key, --api-key-stdin, and --api-key-file are mutually exclusive');
+      }
+
+      const fileCfg = readConfigFile(paths.configFile);
+      const existingCatalog = normalizeModelsCatalog(fileCfg.models);
+      const updated = Object.prototype.hasOwnProperty.call(existingCatalog, name);
+      const existingEntry = updated ? existingCatalog[name] : null;
+
+      const rawEntry = { description: flags.description };
+      if (flags.model !== undefined) {
+        rawEntry.model = flags.model;
+      } else if (existingEntry && existingEntry.model !== name) {
+        rawEntry.model = existingEntry.model;
+      }
+      if (flags['base-url'] !== undefined) {
+        rawEntry.base_url = flags['base-url'];
+      } else if (existingEntry?.base_url !== undefined) {
+        rawEntry.base_url = existingEntry.base_url;
+      }
+      if (flags['wire-mode'] !== undefined) {
+        rawEntry.wire_mode = flags['wire-mode'];
+      } else if (existingEntry?.wire_mode !== undefined) {
+        rawEntry.wire_mode = existingEntry.wire_mode;
+      }
+      if (flags['reasoning-effort'] !== undefined) {
+        rawEntry.reasoning_effort = flags['reasoning-effort'];
+      } else if (!flags['clear-reasoning-effort'] && existingEntry?.reasoning_effort !== undefined) {
+        rawEntry.reasoning_effort = existingEntry.reasoning_effort;
+      }
+      if (flags['max-concurrent'] !== undefined) {
+        rawEntry.max_concurrent = flags['max-concurrent'];
+      } else if (!flags['clear-max-concurrent'] && existingEntry?.max_concurrent !== undefined) {
+        rawEntry.max_concurrent = existingEntry.max_concurrent;
+      }
+      if (flags['api-key-stdin']) {
+        const rawKey = await readStdinUtf8();
+        rawEntry.api_key = validateConfigEntry('api_key', rawKey);
+      } else if (flags['api-key'] !== undefined) {
+        rawEntry.api_key = validateConfigEntry('api_key', flags['api-key']);
+      } else if (flags['api-key-file'] !== undefined) {
+        const rawPath = validateConfigEntry('api_key_file', flags['api-key-file']);
+        const resolvedKeyFile = path.resolve(expandHome(rawPath, paths.home));
+        let keyContent;
+        try {
+          keyContent = readSafeRegularFile(resolvedKeyFile, { maxBytes: 8192, label: 'api_key_file' });
+        } catch (err) {
+          throw new Error(`Failed to read --api-key-file ${resolvedKeyFile}: ${err.message}`);
+        }
+        validateConfigEntry('api_key', keyContent);
+        rawEntry.api_key_file = resolvedKeyFile;
+      } else if (existingEntry) {
+        if (existingEntry.api_key !== undefined) rawEntry.api_key = existingEntry.api_key;
+        if (existingEntry.api_key_file !== undefined) rawEntry.api_key_file = existingEntry.api_key_file;
+      }
+
+      const validated = validateModelEntry(name, rawEntry);
+
+      const nextModels = Object.create(null);
+      if (fileCfg.models && typeof fileCfg.models === 'object' && !Array.isArray(fileCfg.models)) {
+        for (const [k, v] of Object.entries(fileCfg.models)) {
+          if (k.trim() === name) continue;
+          nextModels[k] = v;
+        }
+      }
+      const storedEntry = { description: validated.description };
+      if (validated.model !== name) storedEntry.model = validated.model;
+      if (validated.base_url !== undefined) storedEntry.base_url = validated.base_url;
+      if (validated.api_key !== undefined) storedEntry.api_key = validated.api_key;
+      if (validated.api_key_file !== undefined) storedEntry.api_key_file = validated.api_key_file;
+      if (validated.wire_mode !== undefined) storedEntry.wire_mode = validated.wire_mode;
+      if (validated.reasoning_effort !== undefined) storedEntry.reasoning_effort = validated.reasoning_effort;
+      if (validated.max_concurrent !== undefined) storedEntry.max_concurrent = validated.max_concurrent;
+      nextModels[name] = storedEntry;
+
+      const nextCfg = { ...fileCfg, models: nextModels };
+      if (flags.default) {
+        nextCfg.model = name;
+      }
+
+      const nextCatalog = normalizeModelsCatalog(nextCfg.models);
+      ensureRelayDirs(paths, { includeConfigDir: true });
+      writeConfigFileAtomic(paths.configFile, nextCfg);
+      const reload = await tryReloadLiveDaemon(paths.socketPath);
+
+      const defaultModel = typeof nextCfg.model === 'string' ? nextCfg.model.trim() : '';
+      const redactedEntry = redactModelsCatalog(nextCatalog, defaultModel).find((m) => m.name === name);
+
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ok: true,
+              action: updated ? 'updated' : 'added',
+              name,
+              is_default: defaultModel === name,
+              model: redactedEntry,
+              config_file: paths.configFile,
+              daemon_reloaded: reload.reloaded,
+              ...(reload.reason === 'error' ? { reload_error: reload.error } : {}),
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        const suffix = reload.reloaded ? ' [reloaded live relayd]' : '';
+        process.stdout.write(
+          `${updated ? 'Updated' : 'Added'} model "${name}"${defaultModel === name ? ' (default)' : ''} (${paths.configFile})${suffix}\n`,
+        );
+        if (reload.reason === 'error') {
+          process.stderr.write(`relayctl warning: failed to reload live relayd: ${reload.error}\n`);
+        }
+      }
+      return;
+    }
+
+    case 'rm':
+    case 'remove': {
+      if (positionals.length !== 2) {
+        throw new Error('Usage: relayctl models rm <name> [--json]');
+      }
+      const name = validateModelName(positionals[1]);
+      const fileCfg = readConfigFile(paths.configFile);
+      const catalog = normalizeModelsCatalog(fileCfg.models);
+      if (!Object.prototype.hasOwnProperty.call(catalog, name)) {
+        throw new Error(`Model "${name}" is not configured`);
+      }
+
+      const nextModels = Object.create(null);
+      if (fileCfg.models && typeof fileCfg.models === 'object' && !Array.isArray(fileCfg.models)) {
+        for (const [k, v] of Object.entries(fileCfg.models)) {
+          if (k.trim() === name) continue;
+          nextModels[k] = v;
+        }
+      }
+      const nextCfg = { ...fileCfg };
+      if (Object.keys(nextModels).length === 0) {
+        delete nextCfg.models;
+      } else {
+        normalizeModelsCatalog(nextModels);
+        nextCfg.models = nextModels;
+      }
+
+      let defaultCleared = false;
+      if (typeof nextCfg.model === 'string' && nextCfg.model.trim() === name) {
+        delete nextCfg.model;
+        defaultCleared = true;
+      }
+
+      ensureRelayDirs(paths, { includeConfigDir: true });
+      writeConfigFileAtomic(paths.configFile, nextCfg);
+      const reload = await tryReloadLiveDaemon(paths.socketPath);
+
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ok: true,
+              removed: name,
+              default_cleared: defaultCleared,
+              config_file: paths.configFile,
+              daemon_reloaded: reload.reloaded,
+              ...(reload.reason === 'error' ? { reload_error: reload.error } : {}),
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        const suffix = reload.reloaded ? ' [reloaded live relayd]' : '';
+        process.stdout.write(
+          `Removed model "${name}"${defaultCleared ? ' (cleared default model)' : ''} (${paths.configFile})${suffix}\n`,
+        );
+        if (reload.reason === 'error') {
+          process.stderr.write(`relayctl warning: failed to reload live relayd: ${reload.error}\n`);
+        }
+      }
+      return;
+    }
+
+    case 'default': {
+      if (positionals.length !== 2) {
+        throw new Error('Usage: relayctl models default <name> [--json]');
+      }
+      const name = validateModelName(positionals[1]);
+      const fileCfg = readConfigFile(paths.configFile);
+      const catalog = normalizeModelsCatalog(fileCfg.models);
+      if (!Object.prototype.hasOwnProperty.call(catalog, name)) {
+        throw new Error(`Model "${name}" is not configured (add it first with "relayctl models add ${name} --description ...")`);
+      }
+
+      const nextCfg = { ...fileCfg, model: name };
+      ensureRelayDirs(paths, { includeConfigDir: true });
+      writeConfigFileAtomic(paths.configFile, nextCfg);
+
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ok: true,
+              default_model: name,
+              config_file: paths.configFile,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        process.stdout.write(`Set default model = ${name} (${paths.configFile})\n`);
+      }
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown models subcommand "${sub}" (expected: list, add, rm, remove, default)`);
+  }
+}
+
+async function isAgySubagentViaLs(payload, env = process.env) {
+  const convId =
+    (typeof payload?.conversationId === 'string' && payload.conversationId.trim()) ||
+    (typeof env.ANTIGRAVITY_CONVERSATION_ID === 'string' && env.ANTIGRAVITY_CONVERSATION_ID.trim()) ||
+    '';
+  const lsAddr = typeof env.ANTIGRAVITY_LS_ADDRESS === 'string' ? env.ANTIGRAVITY_LS_ADDRESS.trim() : '';
+  if (!convId || !lsAddr || !/^[A-Za-z0-9_-]+$/.test(convId)) {
+    return false;
+  }
+  const baseUrl = (/^https?:\/\//i.test(lsAddr) ? lsAddr : 'http://' + lsAddr).replace(/\/+$/, '');
+  const headers = {
+    'Content-Type': 'application/json',
+    'Connect-Protocol-Version': '1',
+  };
+  if (typeof env.ANTIGRAVITY_CSRF_TOKEN === 'string' && env.ANTIGRAVITY_CSRF_TOKEN) {
+    headers['x-antigravity-csrf-token'] = env.ANTIGRAVITY_CSRF_TOKEN;
+  }
+  try {
+    const res = await fetch(`${baseUrl}/product.v1.ConversationService/GetConversation`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ conversationId: convId }),
+      signal: AbortSignal.timeout(500),
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    const parentId =
+      (typeof data?.conversation?.metadata?.parentConversationId === 'string' &&
+        data.conversation.metadata.parentConversationId.trim()) ||
+      (typeof data?.metadata?.parentConversationId === 'string' &&
+        data.metadata.parentConversationId.trim()) ||
+      '';
+    return Boolean(parentId);
+  } catch {
+    return false;
+  }
+}
+
+async function handleAgyHook(positionals, pathOptions, env = process.env) {
+  try {
+    const payload = await readOptionalStdinJson();
+    if (payload?.isSubagent === true || Boolean(payload?.parentConversationId) || env.AGY_SUBAGENT === '1') {
+      process.stdout.write('{}\n');
+      return;
+    }
+    const eventName = positionals[0] || 'SessionStart';
+    if (eventName !== 'SessionStart') {
+      process.stdout.write('{}\n');
+      return;
+    }
+    if (await isAgySubagentViaLs(payload, env)) {
+      process.stdout.write('{}\n');
+      return;
+    }
+    const details = resolveConfigWithDetails(pathOptions, env, { tolerateMissingKeyFile: true });
+    const defaultModel =
+      (typeof env.RELAY_MODEL === 'string' && env.RELAY_MODEL.trim()) ||
+      (typeof details.fileCfg.model === 'string' && details.fileCfg.model.trim()) ||
+      '';
+    const catalogText = formatModelsCatalogForPrompt(details.modelsCatalog, defaultModel);
+    if (!catalogText) {
+      process.stdout.write('{}\n');
+      return;
+    }
+    const rawMessage = `[relay]\n${catalogText}\nWhen spawning a relay worker, pass --model <name> to select the right model.`;
+    const systemMessage = redactSecrets(rawMessage, collectKnownSecrets(details, env));
+    process.stdout.write(
+      `${JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage } }] })}\n`,
+    );
+  } catch {
+    process.stdout.write('{}\n');
+  }
+}
+
+function stripAnsiAndControl(text) {
+  return String(text ?? '')
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b[@-Z\\-_]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ');
+}
+
+function collectKnownSecrets(cfgDetails, env = process.env) {
+  return collectConfigSecrets(cfgDetails, env);
+}
+
+function redactSecrets(text, secrets) {
+  if (typeof text !== 'string' || !text || !secrets || secrets.size === 0) return text;
+  let out = text;
+  for (const secret of secrets) {
+    if (!secret) continue;
+    if (out.includes(secret)) {
+      out = out.split(secret).join(REDACTED_VALUE);
+    }
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+    if (jsonEscaped && jsonEscaped !== secret && out.includes(jsonEscaped)) {
+      out = out.split(jsonEscaped).join(REDACTED_VALUE);
+    }
+  }
+  return out;
+}
+
+function cleanCellText(text, secrets) {
+  return stripAnsiAndControl(redactSecrets(String(text ?? ''), secrets))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function truncateCell(text, maxChars) {
+  const chars = [...String(text ?? '')];
+  if (maxChars <= 0) return '';
+  if (chars.length <= maxChars) return chars.join('');
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}…`;
+}
+
+function displayWidth(str) {
+  let width = 0;
+  for (const ch of String(str ?? '')) {
+    width += /\p{Emoji_Presentation}/u.test(ch) ? 2 : 1;
+  }
+  return width;
+}
+
+function padEndDisplay(str, width) {
+  const pad = Math.max(0, width - displayWidth(str));
+  return `${str}${' '.repeat(pad)}`;
+}
+
+function padStartDisplay(str, width) {
+  const pad = Math.max(0, width - displayWidth(str));
+  return `${' '.repeat(pad)}${str}`;
+}
+
+function isActiveJobStatus(status) {
+  return status === 'running' || status === 'queued' || status === 'waiting_for_boss';
+}
+
+function formatPsState(status, secrets) {
+  switch (status) {
+    case 'running':
+      return '● run';
+    case 'waiting_for_boss':
+      return '❓ ask';
+    case 'queued':
+      return '⏳ queue';
+    case 'done':
+      return '✓ done';
+    case 'failed':
+      return '✗ fail';
+    case 'cancelled':
+      return '■ stop';
+    default:
+      return `• ${truncateCell(cleanCellText(status || 'unknown', secrets), 10)}`;
+  }
+}
+
+function formatPsModel(model, secrets) {
+  let clean = cleanCellText(model || '', secrets);
+  if (!clean) return '—';
+  const slashIdx = clean.lastIndexOf('/');
+  if (slashIdx >= 0 && slashIdx < clean.length - 1) {
+    clean = clean.slice(slashIdx + 1);
+  }
+  return truncateCell(clean, 20);
+}
+
+function formatPsActivity(job, secrets) {
+  const status = typeof job?.status === 'string' ? job.status : '';
+  if (status === 'waiting_for_boss') {
+    const q = cleanCellText(job?.pending_question || '', secrets);
+    return truncateCell(q ? `ask_boss: ${q}` : 'ask_boss: waiting', 48);
+  }
+  if (isActiveJobStatus(status)) {
+    const rawStep = cleanCellText(job?.active_step_label || '', secrets);
+    if (rawStep) {
+      if (rawStep === 'agentMessage') return 'writing answer...';
+      if (rawStep === 'reasoning') return 'thinking...';
+      return truncateCell(rawStep, 48);
+    }
+    const rawTool = cleanCellText(
+      Array.isArray(job?.active_tool) ? job.active_tool.join(' ') : job?.active_tool || '',
+      secrets,
+    );
+    if (rawTool && rawTool !== 'agentMessage' && rawTool !== 'reasoning') {
+      return truncateCell(rawTool, 48);
+    }
+    const label = cleanCellText(job?.label || '', secrets);
+    if (label) return truncateCell(label, 48);
+    return status === 'queued' ? 'queued' : 'thinking...';
+  }
+  if (status === 'failed') {
+    const err = cleanCellText(job?.error || '', secrets);
+    if (err) return truncateCell(err, 48);
+  }
+  const label = cleanCellText(job?.label || '', secrets);
+  if (label) return truncateCell(label, 48);
+  const step = cleanCellText(job?.active_step_label || '', secrets);
+  if (step) return truncateCell(step, 48);
+  return cleanCellText(status || '—', secrets) || '—';
+}
+
+function formatPsAge(job, now) {
+  const start =
+    typeof job?.started_at === 'number' && Number.isFinite(job.started_at)
+      ? job.started_at
+      : typeof job?.created_at === 'number' && Number.isFinite(job.created_at)
+        ? job.created_at
+        : null;
+  if (start === null) return '—';
+  const end = isActiveJobStatus(job?.status)
+    ? now
+    : typeof job?.completed_at === 'number' && Number.isFinite(job.completed_at)
+      ? job.completed_at
+      : typeof job?.updated_at === 'number' && Number.isFinite(job.updated_at)
+        ? job.updated_at
+        : now;
+  const sec = Math.max(0, Math.floor((end - start) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h`;
+  return `${Math.floor(hr / 24)}d`;
+}
+
+function formatPsTokens(usage) {
+  if (!usage || typeof usage !== 'object') return '—';
+  const src = usage.total && typeof usage.total === 'object' ? usage.total : usage;
+  const num = (...vals) => {
+    for (const v of vals) {
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+    return undefined;
+  };
+  const input = num(src.input_tokens, src.inputTokens, src.prompt_tokens, src.promptTokens);
+  const output = num(src.output_tokens, src.outputTokens, src.completion_tokens, src.completionTokens);
+  const total = num(
+    src.total_tokens,
+    src.totalTokens,
+    input !== undefined || output !== undefined ? (input ?? 0) + (output ?? 0) : undefined,
+  );
+  if (total === undefined || total <= 0) return '—';
+  if (total < 1000) return String(Math.round(total));
+  if (total < 1_000_000) {
+    const k = total / 1000;
+    return k >= 10 ? `${Math.round(k)}k` : `${k.toFixed(1)}k`;
+  }
+  return `${(total / 1_000_000).toFixed(1)}M`;
+}
+
+function sanitizeJobForPsJson(job, secrets) {
+  if (!job || typeof job !== 'object') return job;
+  const out = { ...job };
+  for (const field of ['label', 'model', 'active_step_label', 'pending_question', 'output_text', 'reasoning_text', 'error']) {
+    if (typeof out[field] === 'string') {
+      out[field] = redactSecrets(out[field], secrets);
+    }
+  }
+  if (typeof out.active_tool === 'string') {
+    out.active_tool = redactSecrets(out.active_tool, secrets);
+  } else if (Array.isArray(out.active_tool)) {
+    out.active_tool = out.active_tool.map((p) => (typeof p === 'string' ? redactSecrets(p, secrets) : p));
+  }
+  if (Array.isArray(out.tool_calls)) {
+    out.tool_calls = out.tool_calls.map((tc) =>
+      tc && typeof tc === 'object' && typeof tc.tool === 'string'
+        ? { ...tc, tool: redactSecrets(tc.tool, secrets) }
+        : tc,
+    );
+  }
+  return out;
+}
+
+export function formatPsTable(jobs, { secrets = new Set(), now = Date.now() } = {}) {
+  const headers = ['ID', 'STATE', 'MODEL', 'STEP/ACTIVITY', 'AGE', 'TOKENS'];
+  const rows = jobs.map((job) => [
+    truncateCell(cleanCellText(job?.job_id || '—', secrets), 24),
+    formatPsState(job?.status, secrets),
+    formatPsModel(job?.model, secrets),
+    formatPsActivity(job, secrets),
+    formatPsAge(job, now),
+    formatPsTokens(job?.usage),
+  ]);
+
+  const widths = headers.map((h, idx) =>
+    rows.reduce((max, row) => Math.max(max, displayWidth(row[idx])), displayWidth(h)),
+  );
+
+  const renderRow = (cells) =>
+    cells
+      .map((cell, idx) => {
+        if (idx === 4 || idx === 5) return padStartDisplay(cell, widths[idx]);
+        return padEndDisplay(cell, widths[idx]);
+      })
+      .join('  ')
+      .trimEnd();
+
+  return [renderRow(headers), ...rows.map(renderRow)].join('\n');
+}
+
+async function handlePs(flags, positionals, cfgDetails, env = process.env) {
+  if (positionals.length > 0) {
+    throw new Error(`Unexpected positional arguments for ps: ${positionals.join(' ')}`);
+  }
+
+  const filterFlags = [Boolean(flags.all), Boolean(flags.active), Boolean(flags.done)].filter(Boolean).length;
+  if (filterFlags > 1) {
+    throw new Error('Flags --all, --active, and --done are mutually exclusive');
+  }
+  const filterMode = flags.active ? 'active' : flags.done ? 'done' : 'all';
+
+  let limit = 20;
+  if (flags.limit !== undefined) {
+    const rawLimit = String(flags.limit).trim();
+    if (!/^\d+$/.test(rawLimit)) {
+      throw new Error(`Invalid --limit "${flags.limit}": expected a positive integer`);
+    }
+    const parsed = Number(rawLimit);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1000) {
+      throw new Error(`Invalid --limit "${flags.limit}": expected an integer between 1 and 1000`);
+    }
+    limit = parsed;
+  }
+
+  const socketPath = cfgDetails.config.paths.socketPath;
+  const secrets = collectKnownSecrets(cfgDetails, env);
+
+  const writeNotRunning = () => {
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify({ ok: true, running: false, jobs: [] })}\n`);
+    } else {
+      process.stdout.write('No active relay workers.\n');
+    }
+  };
+
+  if (!fs.existsSync(socketPath)) {
+    writeNotRunning();
+    return;
+  }
+
+  let res;
+  try {
+    res = await rpcCall(socketPath, 'status', { job_id: null }, 3000);
+  } catch (err) {
+    if (
+      err?.code === 'ENOENT' ||
+      err?.code === 'ECONNREFUSED' ||
+      err?.code === 'ECONNRESET' ||
+      err?.code === 'ENOTSOCK'
+    ) {
+      writeNotRunning();
+      return;
+    }
+    throw err;
+  }
+
+  const allJobs = Array.isArray(res?.jobs) ? res.jobs.filter((j) => j && typeof j === 'object') : [];
+  const sorted = [...allJobs].sort((a, b) => {
+    const aAct = isActiveJobStatus(a.status) ? 0 : 1;
+    const bAct = isActiveJobStatus(b.status) ? 0 : 1;
+    if (aAct !== bAct) return aAct - bAct;
+    const aTs = Number(a.updated_at || a.started_at || a.created_at || 0);
+    const bTs = Number(b.updated_at || b.started_at || b.created_at || 0);
+    return bTs - aTs;
+  });
+
+  const filtered =
+    filterMode === 'active'
+      ? sorted.filter((j) => isActiveJobStatus(j.status))
+      : filterMode === 'done'
+        ? sorted.filter((j) => !isActiveJobStatus(j.status))
+        : sorted;
+
+  const shown = filtered.slice(0, limit);
+
+  if (flags.json) {
+    process.stdout.write(
+      `${JSON.stringify({
+        ok: true,
+        running: true,
+        filter: filterMode,
+        total: allJobs.length,
+        jobs: shown.map((j) => sanitizeJobForPsJson(j, secrets)),
+      })}\n`,
+    );
+    return;
+  }
+
+  if (shown.length === 0) {
+    process.stdout.write(filterMode === 'done' ? 'No completed relay workers.\n' : 'No active relay workers.\n');
+    return;
+  }
+
+  process.stdout.write(`${formatPsTable(shown, { secrets, now: Date.now() })}\n`);
+}
+
+const LOG_ALLOWED_FLAGS = new Set([
+  'job',
+  'status',
+  'path',
+  'outcome',
+  'error',
+  'relay-home',
+  'junk-drawer-home',
+  'socket',
+  'state-dir',
+  'config',
+  'help',
+]);
+
+function sanitizeLogField(value, secrets, maxLen) {
+  const redacted = redactSecrets(String(value ?? ''), secrets);
+  const flattened = stripAnsiAndControl(redacted)
+    .replace(/[\r\n\t\x00-\x1f\x7f\u2028\u2029]+/g, ' ')
+    .trim();
+  return flattened.length > maxLen ? flattened.slice(0, maxLen).trimEnd() : flattened;
+}
+
+function handleLog(flags, positionals, cfgDetails, env = process.env) {
+  if (positionals.length > 0) {
+    throw new Error(`Unexpected positional arguments for log: ${positionals.join(' ')}`);
+  }
+  for (const key of Object.keys(flags)) {
+    if (!LOG_ALLOWED_FLAGS.has(key)) {
+      throw new Error(`Unsupported flag for log: --${key}`);
+    }
+  }
+
+  const secrets = collectKnownSecrets(cfgDetails, env);
+  const requireField = (name) => {
+    const raw = flags[name];
+    if (typeof raw !== 'string') {
+      throw new Error(`log requires --${name} <value>`);
+    }
+    const clean = sanitizeLogField(raw, secrets, 80);
+    if (!clean) {
+      throw new Error(`log requires a non-empty --${name} value`);
+    }
+    return clean;
+  };
+
+  const job = requireField('job');
+  const status = requireField('status');
+  const wakePath = requireField('path');
+  const outcome = requireField('outcome');
+  const errorText = flags.error !== undefined ? sanitizeLogField(flags.error, secrets, 240) : '';
+
+  let line = `[relayd] ${new Date().toISOString()} wake job=${job} status=${status} path=${wakePath} outcome=${outcome}`;
+  if (errorText) {
+    line += ` error=${errorText}`;
+  }
+
+  const { logPath } = cfgDetails.config.paths;
+  ensureRelayDirs(cfgDetails.config.paths, { includeState: true });
+  fs.appendFileSync(logPath, `${line}\n`, { mode: 0o600 });
+  process.stdout.write(`${JSON.stringify({ ok: true })}\n`);
+}
+
+function readStartTextFile(rawPath, flagName, home) {
+  const trimmed = String(rawPath ?? '').trim();
+  if (!trimmed) {
+    throw new Error(`Flag ${flagName} requires a non-empty file path`);
+  }
+  const resolved = path.resolve(expandHome(trimmed, home));
+  let st;
+  try {
+    st = fs.statSync(resolved);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new Error(`File not found for ${flagName}: ${resolved}`);
+    }
+    throw new Error(`Failed to read ${flagName} (${resolved}): ${err?.message || String(err)}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`Refusing to read non-regular file for ${flagName}: ${resolved}`);
+  }
+  try {
+    return fs.readFileSync(resolved, 'utf8');
+  } catch (err) {
+    throw new Error(`Failed to read ${flagName} (${resolved}): ${err?.message || String(err)}`);
+  }
+}
+
+function printHelp() {
+  process.stdout.write(`relayctl — CLI client for relayd async Codex worker multiplexer
+
+Usage:
+  relayctl init [--base-url <url>] [--model <id>] [--max-concurrent <1..64>]
+                [--wire-mode <chat_bridge|responses>]
+                [--api-key <key> | --api-key-stdin | --api-key-file <path>] [--json]
+  relayctl config path [--json]
+  relayctl config show [--json]
+  relayctl config get <key> [--json]
+  relayctl config set <key> <value> [--json]
+  relayctl config set api_key --stdin [--json]
+  relayctl config unset <key> [--json]
+  relayctl models [list] [--json]
+  relayctl models add <name> --description <text> [--model <id>] [--base-url <url>]
+                      [--api-key <key> | --api-key-stdin | --api-key-file <path>]
+                      [--wire-mode <chat_bridge|responses>]
+                      [--reasoning-effort <none|minimal|low|medium|high|xhigh> | --clear-reasoning-effort]
+                      [--max-concurrent <1..64> | --clear-max-concurrent] [--default] [--json]
+  relayctl models rm <name> [--json]
+  relayctl models default <name> [--json]
+  relayctl ps [--all | --active | --done] [--limit <N>] [--no-spawn] [--json]
+  relayctl start (--prompt <text> | --prompt-file <path>) [--cwd <dir>] [--model <id>]
+                 [--base-url <url>] [--api-key <key>] [--wire-mode <chat_bridge|responses>]
+                 [--reasoning-effort <none|minimal|low|medium|high|xhigh>]
+                 [--max-concurrent <1..64>] [--read-only]
+                 [--sandbox <read-only|workspace-write|danger-full-access>]
+                 [--instructions <text> | --instructions-file <path>] [--caller <id>]
+                 [--caller-host <auto|claude|codex|agy>]
+  relayctl send --job <job_id> --message <message>
+  relayctl send <job_id> [--] <message>
+  relayctl status [job_id]
+  relayctl wait [--any <job_ids...>] [--timeout <ms|Ns>]
+  relayctl inbox [--peek] [--caller <id>] [--all]
+  relayctl cancel <job_id>
+  relayctl subscribe [job_id] [--until-terminal]
+  relayctl context [--cwd <dir>] [--caller-host <auto|claude|codex|agy>]
+  relayctl mcp
+  relayctl log --job <job_id> --status <status> --path <path> --outcome <outcome> [--error <error>]
+  relayctl doctor [--probe] [--no-spawn] [--json]
+  relayctl shutdown
+`);
+}
+
+async function main() {
+  const { command, flags, positionals } = parseCliArgs(process.argv.slice(2));
+  if (command === 'help' || command === '--help' || command === '-h' || flags.help) {
+    printHelp();
+    return;
+  }
+
+  const cfgOptions = {
+    relay_home: flags['relay-home'],
+    junk_drawer_home: flags['junk-drawer-home'],
+    socket_path: flags.socket,
+    state_dir: flags['state-dir'],
+    config_path: flags.config,
+    base_url: flags['base-url'],
+    api_key: flags['api-key'],
+    model: flags.model,
+    reasoning_effort: flags['reasoning-effort'] !== undefined ? flags['reasoning-effort'] : undefined,
+    wire_mode: flags['wire-mode'],
+    max_concurrent: flags['max-concurrent'] !== undefined ? flags['max-concurrent'] : undefined,
+    mcp_idle_ttl_s: flags['mcp-idle-ttl-s'] !== undefined ? flags['mcp-idle-ttl-s'] : undefined,
+    mcp_idle_ttl_ms: flags['mcp-idle-ttl-ms'] !== undefined ? flags['mcp-idle-ttl-ms'] : undefined,
+  };
+
+  const pathOptions = {
+    relay_home: flags['relay-home'],
+    junk_drawer_home: flags['junk-drawer-home'],
+    socket_path: flags.socket,
+    state_dir: flags['state-dir'],
+    config_path: flags.config,
+  };
+
+  if (command === 'agy-hook') {
+    await handleAgyHook(positionals, pathOptions, process.env);
+    return;
+  }
+
+  if (command === 'models') {
+    await handleModels(flags, positionals, pathOptions, process.env);
+    return;
+  }
+
+  if (command === 'init') {
+    await handleInit(flags, positionals, cfgOptions, process.env);
+    return;
+  }
+
+  if (command === 'config') {
+    await handleConfig(flags, positionals, cfgOptions, process.env);
+    return;
+  }
+
+  if (command === 'ps') {
+    const psCfgDetails = resolveConfigWithDetails(cfgOptions, process.env, { tolerateMissingKeyFile: true });
+    await handlePs(flags, positionals, psCfgDetails, process.env);
+    return;
+  }
+
+  if (command === 'log') {
+    const logCfgDetails = resolveConfigWithDetails(pathOptions, process.env, { tolerateMissingKeyFile: true });
+    handleLog(flags, positionals, logCfgDetails, process.env);
+    return;
+  }
+
+  const cfgDetails = resolveConfigWithDetails(cfgOptions, process.env);
+  const cfg = cfgDetails.config;
+
+  if (command === 'shutdown' || command === 'stop') {
+    try {
+      const res = await rpcCall(cfg.paths.socketPath, 'shutdown', {}, 5000);
+      process.stdout.write(`${JSON.stringify(res)}\n`);
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ECONNREFUSED') {
+        process.stdout.write(`${JSON.stringify({ ok: true, already_stopped: true })}\n`);
+        return;
+      }
+      throw err;
+    }
+    return;
+  }
+
+  if (command === 'doctor') {
+    const nodeInfo = checkNodeVersion();
+    const codexInfo = checkCodexBinary(process.env.RELAY_CODEX_BIN || 'codex');
+    let daemonInfo;
+    if (flags['no-spawn']) {
+      try {
+        const res = await rpcCall(cfg.paths.socketPath, 'doctor', {}, 2000);
+        daemonInfo = { reachable: true, ...res };
+      } catch (err) {
+        daemonInfo = { reachable: false, error: err.message };
+      }
+    } else {
+      try {
+        await ensureDaemon(cfg);
+        const res = await rpcCall(cfg.paths.socketPath, 'doctor', {}, 3000);
+        daemonInfo = { reachable: true, ...res };
+      } catch (err) {
+        daemonInfo = { reachable: false, error: err.message };
+      }
+    }
+
+    const baseUrlConfigured = Boolean(cfg.base_url);
+    const issues = [];
+    if (!baseUrlConfigured) {
+      issues.push(MISSING_BASE_URL_ERROR);
+    }
+    const warnings = Array.isArray(daemonInfo.warnings)
+      ? daemonInfo.warnings.filter((w) => typeof w === 'string' && w.trim())
+      : [];
+    if (daemonInfo.linux_sandbox?.use_legacy_landlock && !warnings.includes(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR)) {
+      warnings.push(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR);
+    }
+
+    const report = {
+      ok: Boolean(nodeInfo.ok && codexInfo.ok && daemonInfo.reachable && daemonInfo.ok !== false && baseUrlConfigured),
+      node: nodeInfo,
+      codex: codexInfo,
+      daemon: daemonInfo,
+      config: redactConfig(cfg),
+      base_url_configured: baseUrlConfigured,
+      ...(issues.length > 0 ? { issues } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+
+    if (flags.probe) {
+      report.probe = await probeUpstream(cfg);
+      if (!report.probe.ok) {
+        report.ok = false;
+      }
+    }
+
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    if (!report.ok) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (command === 'start') {
+    if (flags.prompt !== undefined && flags['prompt-file'] !== undefined) {
+      throw new Error('Options --prompt and --prompt-file are mutually exclusive');
+    }
+    if (flags.instructions !== undefined && flags['instructions-file'] !== undefined) {
+      throw new Error('Options --instructions and --instructions-file are mutually exclusive');
+    }
+
+    let prompt;
+    if (flags['prompt-file'] !== undefined) {
+      prompt = readStartTextFile(flags['prompt-file'], '--prompt-file', cfg.paths.home);
+      if (!prompt.trim()) {
+        throw new Error(
+          `Prompt file is empty: ${path.resolve(expandHome(String(flags['prompt-file']).trim(), cfg.paths.home))}`,
+        );
+      }
+    } else {
+      prompt = flags.prompt ?? positionals.join(' ');
+      if (!prompt || !String(prompt).trim()) {
+        throw new Error('start requires --prompt <text>, --prompt-file <path>, or a positional prompt');
+      }
+    }
+
+    let developerInstructions;
+    if (flags['instructions-file'] !== undefined) {
+      developerInstructions = readStartTextFile(flags['instructions-file'], '--instructions-file', cfg.paths.home);
+    } else if (flags.instructions !== undefined) {
+      developerInstructions = String(flags.instructions);
+    }
+
+    let validatedSandbox;
+    if (flags.sandbox !== undefined) {
+      const sb = String(flags.sandbox).trim();
+      if (!ALLOWED_SANDBOXES.has(sb)) {
+        throw new Error(`Invalid sandbox "${flags.sandbox}" (expected read-only, workspace-write, or danger-full-access)`);
+      }
+      validatedSandbox = sb;
+    }
+    if (
+      cfgDetails.sources.max_concurrent === 'flag' ||
+      cfgDetails.sources.max_concurrent === 'env:RELAY_MAX_CONCURRENT'
+    ) {
+      assertMaxConcurrentWithinCeiling(cfg.max_concurrent, cfgDetails.max_concurrent_ceiling);
+    }
+    if (Boolean(flags['read-only']) && validatedSandbox !== undefined && validatedSandbox !== 'read-only') {
+      throw new Error(`--read-only cannot be combined with --sandbox ${validatedSandbox}`);
+    }
+    if (!cfg.base_url) {
+      // Only proceed if an already-running daemon is reachable (it may have been started with --base-url).
+      // Never auto-spawn a fresh daemon only to fail closed on missing base_url.
+      let daemonReachable = false;
+      try {
+        const pingRes = await rpcCall(cfg.paths.socketPath, 'ping', {}, 1500);
+        daemonReachable = Boolean(pingRes?.ok);
+      } catch {}
+      if (!daemonReachable) {
+        throw new Error(MISSING_BASE_URL_ERROR);
+      }
+    } else {
+      await ensureDaemon(cfg);
+    }
+
+    const rpcParams = {
+      prompt: String(prompt),
+      cwd: path.resolve(flags.cwd || process.cwd()),
+      read_only: Boolean(flags['read-only']),
+      caller_id: flags.caller || 'default',
+    };
+    if (cfgDetails.sources.base_url !== 'unset' && cfg.base_url) {
+      rpcParams.base_url = cfg.base_url;
+    }
+    if (cfgDetails.sources.api_key !== 'none' && cfg.api_key) {
+      rpcParams.api_key = cfg.api_key;
+    }
+    if (cfgDetails.sources.model !== 'unset' && cfg.model) {
+      rpcParams.model = cfg.model;
+      rpcParams.model_resolved = true;
+      if (cfg.model_profile) {
+        rpcParams.model_profile = cfg.model_profile;
+      }
+    }
+    if (cfgDetails.sources.wire_mode !== 'default' || rpcParams.model_resolved) {
+      rpcParams.wire_mode = cfg.wire_mode;
+    }
+    if (cfgDetails.sources.reasoning_effort !== 'unset' && cfg.reasoning_effort) {
+      rpcParams.reasoning_effort = cfg.reasoning_effort;
+    }
+    if (cfgDetails.sources.max_concurrent !== 'default') {
+      rpcParams.max_concurrent = cfg.max_concurrent;
+    }
+    if (validatedSandbox !== undefined) {
+      rpcParams.sandbox = validatedSandbox;
+    }
+    if (developerInstructions) rpcParams.developer_instructions = developerInstructions;
+    if (flags['caller-host']) rpcParams.caller_host = flags['caller-host'];
+    const result = await rpcCall(cfg.paths.socketPath, 'start', rpcParams, 15_000);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return;
+  }
+
+  await ensureDaemon(cfg);
+
+  switch (command) {
+
+    case 'send': {
+      const jobId = flags.job || positionals[0];
+      const message = flags.message ?? flags.text ?? positionals.slice(flags.job ? 0 : 1).join(' ');
+      if (!jobId) throw new Error('send requires <job_id>');
+      if (message === undefined || message === null || (positionals.length < (flags.job ? 1 : 2) && flags.message === undefined && flags.text === undefined)) {
+        throw new Error('send requires <message>');
+      }
+      const result = await rpcCall(cfg.paths.socketPath, 'send', { job_id: jobId, message: String(message) }, 15_000);
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    }
+
+    case 'status': {
+      const jobId = flags.job || positionals[0] || null;
+      const result = await rpcCall(cfg.paths.socketPath, 'status', { job_id: jobId }, 10_000);
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    }
+
+    case 'wait': {
+      const anyIds = Array.isArray(flags.any) ? flags.any : [];
+      const jobIds = [...new Set([...anyIds, ...positionals].filter(Boolean))];
+      const timeoutMs = parseDurationMs(flags.timeout, 30_000);
+      const result = await rpcCall(
+        cfg.paths.socketPath,
+        'wait',
+        { job_ids: jobIds, timeout_ms: timeoutMs },
+        timeoutMs + 10_000,
+      );
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    }
+
+    case 'inbox': {
+      const result = await rpcCall(
+        cfg.paths.socketPath,
+        'inbox',
+        {
+          caller_id: flags.caller || null,
+          peek: Boolean(flags.peek),
+          include_all: Boolean(flags.all),
+        },
+        10_000,
+      );
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    }
+
+    case 'cancel': {
+      const jobId = flags.job || positionals[0];
+      if (!jobId) throw new Error('cancel requires <job_id>');
+      const result = await rpcCall(cfg.paths.socketPath, 'cancel', { job_id: jobId }, 15_000);
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return;
+    }
+
+    case 'subscribe': {
+      const jobId = flags.job || positionals[0] || null;
+      await rpcSubscribe(
+        cfg.paths.socketPath,
+        { job_id: jobId, until_terminal: Boolean(flags['until-terminal']) },
+        (ev) => {
+          process.stdout.write(`${JSON.stringify(ev)}\n`);
+        },
+      );
+      return;
+    }
+
+    case 'context': {
+      const result = await rpcCall(
+        cfg.paths.socketPath,
+        'workspace_context',
+        {
+          cwd: path.resolve(flags.cwd || process.cwd()),
+          caller_host: flags['caller-host'] || 'auto',
+        },
+        10_000,
+      );
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return;
+    }
+
+    case 'mcp': {
+      const result = await rpcCall(cfg.paths.socketPath, 'mcp_status', {}, 10_000);
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown command: ${command} (run "relayctl --help")`);
+  }
+}
+
+const isMain = (() => {
+  try {
+    return (
+      Boolean(process.argv[1]) &&
+      fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
+  main().catch((err) => {
+    const secrets = new Set();
+    if (typeof process.env.RELAY_API_KEY === 'string' && process.env.RELAY_API_KEY.trim().length >= 4) {
+      secrets.add(process.env.RELAY_API_KEY.trim());
+    }
+    try {
+      const parsed = parseCliArgs(process.argv.slice(2));
+      if (typeof parsed.flags['api-key'] === 'string' && parsed.flags['api-key'].trim().length >= 4) {
+        secrets.add(parsed.flags['api-key'].trim());
+      }
+      const details = resolveConfigWithDetails(
+        {
+          relay_home: parsed.flags['relay-home'],
+          junk_drawer_home: parsed.flags['junk-drawer-home'],
+          socket_path: parsed.flags.socket,
+          state_dir: parsed.flags['state-dir'],
+          config_path: parsed.flags.config,
+        },
+        process.env,
+        { tolerateMissingKeyFile: true },
+      );
+      for (const s of collectConfigSecrets(details, process.env)) {
+        secrets.add(s);
+      }
+    } catch {
+      try {
+        const paths = resolvePaths({}, process.env);
+        const fileCfg = readConfigFile(paths.configFile);
+        for (const s of collectConfigSecrets({ config: { paths }, fileCfg }, process.env)) {
+          secrets.add(s);
+        }
+      } catch {}
+    }
+    const safeMsg = redactSecrets(err?.message || String(err), secrets);
+    process.stderr.write(`relayctl: ${safeMsg}\n`);
+    process.exit(1);
+  });
+}

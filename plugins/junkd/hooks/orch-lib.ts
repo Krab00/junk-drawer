@@ -1,7 +1,9 @@
 // orch's `$`-free half: the settings and the main-loop guard. orch.tsx does the awaits (the main loop's
 // model, the config dir, whether a Write target exists, the SendMessage target's record) and passes the values in.
-import type { JunkdOrchField as OrchField, JunkdOrchGuard as OrchGuard, JunkdMergeMethod as MergeMethod } from '../types'
+import type { JunkdOrchField as OrchField, JunkdOrchGuard as OrchGuard, JunkdMergeMethod as MergeMethod, JunkdOrchModelField as OrchModelField } from '../types'
 import { rowsOf } from './settings'
+
+export type { OrchModelField }
 
 // One row of the orch group as this file and orch-views.tsx read it: the field (not the `orch_` row key).
 export type OrchSchemaEntry = {
@@ -19,11 +21,13 @@ export type OrchState = {
   binDir: string // `${plugin root}/bin/`
   configDir: string // CLAUDE_CONFIG_DIR or ~/.claude
   repo: string // the session's git toplevel, whose .orch/ is the task store; '' when the session is in no repo
+  cwd?: string // session cwd for WorkerStart when e.cwd is omitted/blank
+  protectedDirs?: string[] // extra protected roots (e.g. ~/.claude, ~/.junk-drawer, JUNK_DRAWER_HOME, RELAY_HOME)
   exists?: boolean // Write: whether file_path exists already
   agent?: AgentRecord | null // SendMessage: the target, null = no agent of that id or name is known
-  // Read/Write: where file_path lands (symlinks, case and Unicode aliases resolved) and the two dirs resolved the
-  // same way; null = it can't be placed (its folder doesn't resolve). Left out, only the spelling is checked.
-  placed?: { path: string; configDir: string; binDir: string; repo: string } | null
+  // Read/Write/WorkerStart: where the target path lands (symlinks, case and Unicode aliases resolved) and the dirs
+  // resolved the same way; null = it can't be placed (its folder doesn't resolve). Left out, only the spelling is checked.
+  placed?: { path: string; configDir: string; binDir: string; repo: string; protectedDirs?: string[] } | null
 }
 
 // The orch rows of settings.ts (the one mirror of plugin.json's userConfig; tests/smoke.sh holds it to the
@@ -54,20 +58,142 @@ export const ORCH_RANGE: Record<OrchNumberField, readonly [number, number]> = { 
 // two number rows refuse a value out of their bounds.
 export const CLAMPED: ReadonlySet<string> = new Set(['idle_stop_minutes', 'stall_minutes'])
 const clampTo = (key: OrchNumberField, n: number) => Math.min(ORCH_RANGE[key][1], Math.max(ORCH_RANGE[key][0], Math.round(n)))
+export type OrchModelValues = Record<OrchModelField, string>
+export const ORCH_MODEL_FIELDS: readonly OrchModelField[] = [
+  'model_task_draft',
+  'model_implement',
+  'model_implement_critical',
+  'model_implement_fix',
+  'model_verify',
+  'model_ui',
+  'model_test_plan',
+  'model_security',
+  'model_direction',
+  'model_pr_monitor',
+  'model_ops',
+]
+const ORCH_MODEL_FIELD_SET: ReadonlySet<string> = new Set(ORCH_MODEL_FIELDS)
+export const isModelField = (key: unknown): key is OrchModelField => typeof key === 'string' && ORCH_MODEL_FIELD_SET.has(key)
+export const ORCH_MODEL_DEFAULTS: OrchModelValues = {
+  model_task_draft: 'default',
+  model_implement: 'default',
+  model_implement_critical: 'default',
+  model_implement_fix: 'default',
+  model_verify: 'default',
+  model_ui: 'default',
+  model_test_plan: 'default',
+  model_security: 'default',
+  model_direction: 'default',
+  model_pr_monitor: 'default',
+  model_ops: 'default',
+}
+const NATIVE_STAGE_MODELS = new Set(['default', 'opus', 'sonnet', 'haiku', 'fable', 'inherit', 'pro', 'flash', 'flash_lite'])
+const RELAY_STAGE_MODEL = /^relay:[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$/
+const NAMED_STAGE_MODEL = /^[A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,79}$/
+const CONCURRENCY_BUDGET_COUNT = /^[0-9]+$/
+
+// Validates and normalizes a per-stage model override ("" / "default" -> "default", native Claude/agy aliases,
+// explicit model IDs such as "Gemini Helium (High)", or "relay:<model>"). Returns undefined on invalid input.
+export function parseStageModel(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const s = raw.trim()
+  if (s === '') return 'default'
+  if (/[\r\n\t]/.test(s)) return undefined
+  const low = s.toLowerCase()
+  if (low === 'default') return 'default'
+  if (low.startsWith('relay:')) return RELAY_STAGE_MODEL.test(s) ? s : undefined
+  if (NATIVE_STAGE_MODELS.has(low)) return low
+  return NAMED_STAGE_MODEL.test(s) ? s : undefined
+}
+
+// Validates and normalizes mixed concurrency budgets: empty / "none" / "default" -> "", or comma-separated
+// <pool>=<N> pairs (pool: "native" or "relay:<alias>", integer N in 1..64, no duplicates). Returns undefined on invalid input.
+export function parseConcurrencyBudgets(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const s = raw.trim()
+  if (s === '') return ''
+  if (/[\r\n\t]/.test(s)) return undefined
+  const low = s.toLowerCase()
+  if (low === 'none' || low === 'default') return ''
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const rawPart of s.split(',')) {
+    const part = rawPart.trim()
+    if (!part) return undefined
+    const eq = part.indexOf('=')
+    if (eq < 0 || part.indexOf('=', eq + 1) >= 0) return undefined
+    const rawPool = part.slice(0, eq).trim()
+    const rawN = part.slice(eq + 1).trim()
+    const pool = rawPool.toLowerCase() === 'native' ? 'native' : RELAY_STAGE_MODEL.test(rawPool) ? rawPool : ''
+    if (!pool || !CONCURRENCY_BUDGET_COUNT.test(rawN)) return undefined
+    const n = Number(rawN)
+    if (!Number.isInteger(n) || n < 1 || n > 64) return undefined
+    if (seen.has(pool)) return undefined
+    seen.add(pool)
+    out.push(`${pool}=${n}`)
+  }
+  return out.join(',')
+}
+
 export type OrchValues = {
   enabled: boolean; guard: OrchGuard; allow_fable_agents: boolean; implementer_ctx_k: number; ui_review: boolean; monitor_pr: boolean; inject_rules: boolean; rounds: number; claude_md: boolean
   watchdog: boolean; idle_stop: boolean; idle_stop_minutes: number; stall_minutes: number
-  auto_merge: boolean; merge_method: MergeMethod; auto_merge_allow_pm_review: boolean
-} & DashValues
+  auto_merge: boolean; merge_method: MergeMethod; auto_merge_allow_pm_review: boolean; delegate_tools: string; concurrency_budgets: string
+} & DashValues & OrchModelValues
+export const DEFAULT_DELEGATE_TOOLS = 'mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor'
+const DELEGATE_TOOL = /^[A-Za-z0-9_.-]+$/
 export const O: OrchValues = {
   enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false,
   watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, ...DASH_DEFAULTS,
-  auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false,
+  auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, concurrency_budgets: '',
+  ...ORCH_MODEL_DEFAULTS,
 }
+
+// Parses comma-separated exact tool names, a JSON array string of them, or a string[] (empty = none).
+// Returns undefined on non-string/non-array, malformed JSON, or any invalid/wildcard/whitespace tool name.
+export function parseDelegateTools(raw: unknown): string[] | undefined {
+  let items: unknown[]
+  let allowEmpty = true
+  if (Array.isArray(raw)) {
+    items = raw
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === '') return []
+    if (trimmed.startsWith('[')) {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch {
+        return undefined
+      }
+      if (!Array.isArray(parsed)) return undefined
+      items = parsed
+    } else {
+      items = trimmed.split(',').map(s => s.trim()).filter(Boolean)
+      allowEmpty = false
+    }
+  } else {
+    return undefined
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of items) {
+    if (typeof item !== 'string') return undefined
+    const name = item.trim()
+    if (!DELEGATE_TOOL.test(name)) return undefined
+    if (!seen.has(name)) {
+      seen.add(name)
+      out.push(name)
+    }
+  }
+  return allowEmpty || out.length > 0 ? out : undefined
+}
+
+const delegateToolsSet = (raw: unknown): Set<string> => new Set(parseDelegateTools(raw) ?? [])
 
 // A raw value (typed in the pane, handed to $.junkd.set, or written in the /config menu) to the field's kind;
 // `error` when it does not fit. The one check for every write path.
-export type Coerced = { value: OrchGuard | MergeMethod | number | boolean; error?: undefined } | { error: string; value?: undefined }
+export type Coerced = { value: string | number | boolean; error?: undefined } | { error: string; value?: undefined }
 export function coerce(key: OrchField, raw: unknown): Coerced {
   if (key === 'guard') {
     const v = String(raw).trim().toLowerCase()
@@ -76,6 +202,24 @@ export function coerce(key: OrchField, raw: unknown): Coerced {
   if (key === 'merge_method') {
     const v = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
     return v === 'squash' || v === 'merge' || v === 'rebase' ? { value: v } : { error: `${String(raw)} is not a valid merge_method (squash, merge or rebase)` }
+  }
+  if (key === 'delegate_tools') {
+    const parsed = parseDelegateTools(raw)
+    return parsed !== undefined
+      ? { value: parsed.join(',') }
+      : { error: `${String(raw)} is not a valid delegate_tools (comma-separated exact tool names, or empty)` }
+  }
+  if (isModelField(key)) {
+    const parsed = parseStageModel(raw)
+    return parsed !== undefined
+      ? { value: parsed }
+      : { error: `${String(raw)} is not a valid ${key} (default, opus|sonnet|haiku|fable, inherit|pro|flash|flash_lite, model ID, or relay:<model>)` }
+  }
+  if (key === 'concurrency_budgets') {
+    const parsed = parseConcurrencyBudgets(raw)
+    return parsed !== undefined
+      ? { value: parsed }
+      : { error: `${String(raw)} is not a valid concurrency_budgets (empty/none/default, or unique comma-separated native=<1-64> and relay:<alias>=<1-64> pairs)` }
   }
   if (isDashField(key)) {
     const n = asNumber(raw)
@@ -113,6 +257,14 @@ export function applyOrchSettings(v: Record<string, unknown>): void {
   O.auto_merge_allow_pm_review = v.auto_merge_allow_pm_review === true
   const m = coerce('merge_method', v.merge_method)
   O.merge_method = m.error === undefined ? (m.value as MergeMethod) : 'merge'
+  const d = parseDelegateTools(v.delegate_tools)
+  O.delegate_tools = d !== undefined ? d.join(',') : DEFAULT_DELEGATE_TOOLS
+  const b = parseConcurrencyBudgets(v.concurrency_budgets)
+  O.concurrency_budgets = b !== undefined ? b : ''
+  for (const key of ORCH_MODEL_FIELDS) {
+    const parsed = parseStageModel(v[key])
+    O[key] = parsed ?? 'default'
+  }
   for (const key of ['implementer_ctx_k', 'rounds', 'idle_stop_minutes', 'stall_minutes'] as const) {
     const x = v[key]
     const n = Math.round(typeof x === 'number' ? x : typeof x === 'string' && x.trim() ? Number(x) : NaN)
@@ -179,6 +331,22 @@ const inRoots = (path: string, cfg: string) => {
 
 // The repo's task store (.orch/: the config, the task files, notes), which /junkd:orch reads and writes first.
 const inStore = (path: string, repo: string) => repo !== '' && under(path, `${repo}/.orch`)
+// `${plugin root}/bin/` for a non-empty, non-root plugin root; '' otherwise.
+export const pluginBinDir = (root: string): string => {
+  const trimmed = root.length > 1 ? root.replace(/\/+$/, '') || '/' : root
+  return root && trimmed !== '/' ? `${trimmed}/bin/` : ''
+}
+// This plugin's root, derived from binDir (`${plugin root}/bin/`). '' when binDir is empty, malformed, or `/`.
+const pluginRootOf = (binDir: string): string => {
+  if (!binDir.startsWith('/') || !binDir.endsWith('/bin/')) return ''
+  const root = norm(binDir.slice(0, -'/bin/'.length))
+  return root === '' || root === '/' || DOTDOT.test(root) ? '' : root
+}
+// Read of this plugin's own skill Markdown files (`<plugin root>/skills/**/*.md`).
+const inPluginSkills = (path: string, binDir: string) => {
+  const root = pluginRootOf(binDir)
+  return root !== '' && under(path, `${root}/skills`) && /\.md$/i.test(path)
+}
 // Write in the store: a .md only (task files, notes), never the existing config: its tasks_dir steers the
 // bin scripts. A new config.md passes as any new .md does; changing one is delegated.
 const storeWrite = (path: string, repo: string) =>
@@ -197,9 +365,9 @@ const forbidden = (path: string, s: OrchState) => {
 // Read and Write of one spelling of the path, against the dirs spelled alike.
 function pathRule(tool: string, path: string, s: OrchState): string | undefined {
   if (tool === 'Read')
-    return (inRoots(path, s.configDir) || inStore(path, s.repo)) && !DOTDOT.test(path)
+    return (inRoots(path, s.configDir) || inStore(path, s.repo) || inPluginSkills(path, s.binDir)) && !DOTDOT.test(path)
       ? undefined
-      : deny("Read outside the scratchpad, the repo's .orch/ task store, the orch state dir, the handoffs and the project memory")
+      : deny("Read outside the scratchpad, the repo's .orch/ task store, this plugin's skills/ .md files, the orch state dir, the handoffs and the project memory")
   if (!forbidden(path, s) && (inRoots(path, s.configDir) || storeWrite(path, s.repo) || (path.endsWith('.md') && s.exists === false))) return undefined
   return `${PREFIX} the main loop may Write only to the scratchpad, a .md in the repo's .orch/ task store (not an existing config.md), the orch state dir, the handoffs, the project memory or a new .md file, never to settings, Claude Code config (a .claude dir, the skills, agents, rules, commands, hooks of any plugin, CLAUDE.md, AGENTS.md, SKILL.md, anything else in the config dir) or this plugin. For ${path}, ask the user for a target path or delegate.`
 }
@@ -229,6 +397,76 @@ function isBinCall(command: string, binDir: string): boolean {
     args = args.slice(1)
   }
   return ARGS.test(args)
+}
+
+const stripSlash = (p: string) => (p === '' || p === '/' ? '/' : p.replace(/\/+$/, '') || '/')
+const sameOrUnder = (a: string, b: string) => {
+  const al = stripSlash(a).toLowerCase()
+  const bl = stripSlash(b).toLowerCase()
+  return al === bl || (bl === '/' ? al.startsWith('/') : al.startsWith(`${bl}/`))
+}
+
+// Whether a relay worker's cwd targets or encloses a protected config/plugin directory.
+function unsafeWorkerDir(dir: string, s: OrchState): boolean {
+  const d = stripSlash(dir)
+  if (d === '/' || /\/\.claude(\/|$)/i.test(d) || /\/\.junk-drawer(\/|$)/i.test(d) || NEVER_WRITE.test(`${d}/`)) return true
+  if (s.configDir !== '') {
+    const cfg = stripSlash(norm(s.configDir))
+    if (sameOrUnder(d, cfg) || sameOrUnder(cfg, d)) return true
+  }
+  for (const raw of s.protectedDirs ?? []) {
+    if (!raw) continue
+    const p = stripSlash(norm(raw))
+    if (sameOrUnder(d, p) || sameOrUnder(p, d)) return true
+  }
+  const pluginRoot = s.binDir !== '' ? stripSlash(s.binDir.replace(/\/bin\/$/, '')) : ''
+  if (pluginRoot !== '') {
+    const repo = s.repo !== '' ? stripSlash(s.repo) : ''
+    if (sameOrUnder(d, pluginRoot)) return true
+    if (sameOrUnder(pluginRoot, d) && (!repo || !sameOrUnder(pluginRoot, repo) || !sameOrUnder(d, repo))) return true
+  }
+  const market = /^(.*)\/plugins\/[^/]+\/bin\/$/i.exec(s.binDir)?.[1]
+  if (market !== undefined) {
+    const m = stripSlash(market)
+    if (sameOrUnder(d, m) && LOADED.test(`${d}/`.slice(m === '/' ? 0 : m.length))) return true
+  }
+  return false
+}
+
+// Guard arguments of mcp__relay__WorkerStart when it is allowed via orch_delegate_tools: no endpoint override,
+// no unsandboxed or conflicting sandbox/read_only mode, and no cwd targeting/enclosing protected config or plugin dirs.
+function workerStartRule(e: { [k: string]: unknown }, s: OrchState): string | undefined {
+  if (e.base_url !== undefined && e.base_url !== null && (typeof e.base_url !== 'string' || e.base_url.trim() !== ''))
+    return `${PREFIX} mcp__relay__WorkerStart may not override base_url from the guarded main loop.`
+  if (e.sandbox !== undefined && e.sandbox !== null && e.sandbox !== 'read-only' && e.sandbox !== 'workspace-write')
+    return `${PREFIX} mcp__relay__WorkerStart sandbox must be "read-only" or "workspace-write" from the guarded main loop.`
+  if (e.read_only === true && typeof e.sandbox === 'string' && e.sandbox !== 'read-only')
+    return `${PREFIX} mcp__relay__WorkerStart read_only conflicts with writable sandbox "${e.sandbox}".`
+  const hasExplicitCwd = e.cwd !== undefined && e.cwd !== null && (typeof e.cwd !== 'string' || e.cwd.trim() !== '')
+  if (hasExplicitCwd) {
+    if (typeof e.cwd !== 'string')
+      return `${PREFIX} mcp__relay__WorkerStart cwd must be a plain absolute ASCII path.`
+    const raw = e.cwd
+    if (raw !== raw.trim() || !PLAIN_PATH.test(raw) || DOTDOT.test(raw))
+      return `${PREFIX} mcp__relay__WorkerStart cwd "${raw}": use a plain absolute ASCII path without "..".`
+    if (unsafeWorkerDir(norm(raw), s))
+      return `${PREFIX} mcp__relay__WorkerStart cwd "${raw}" targets or encloses a protected config/plugin directory.`
+    if (s.placed === null)
+      return `${PREFIX} mcp__relay__WorkerStart cwd ${raw}: the path can't be placed (its folder doesn't resolve, or it is a link to nothing).`
+    if (s.placed && unsafeWorkerDir(norm(s.placed.path), { ...s, ...s.placed }))
+      return `${PREFIX} mcp__relay__WorkerStart cwd "${raw}" resolves to a protected config/plugin directory.`
+  } else if (typeof s.cwd === 'string' && s.cwd.length > 0) {
+    const raw = s.cwd
+    if (raw !== raw.trim() || !PLAIN_PATH.test(raw) || DOTDOT.test(raw))
+      return `${PREFIX} mcp__relay__WorkerStart inherited session cwd "${raw}" is not a plain absolute ASCII path without "..".`
+    if (unsafeWorkerDir(norm(raw), s))
+      return `${PREFIX} mcp__relay__WorkerStart inherited session cwd "${raw}" targets or encloses a protected config/plugin directory.`
+    if (s.placed === null)
+      return `${PREFIX} mcp__relay__WorkerStart inherited session cwd ${raw}: the path can't be placed (its folder doesn't resolve, or it is a link to nothing).`
+    if (s.placed && unsafeWorkerDir(norm(s.placed.path), { ...s, ...s.placed }))
+      return `${PREFIX} mcp__relay__WorkerStart inherited session cwd "${raw}" resolves to a protected config/plugin directory.`
+  }
+  return undefined
 }
 
 // Whether the guard holds the main loop right now: never while orch is disabled; else `fable` = the main loop's
@@ -284,7 +522,10 @@ export function orchGuard(e: { tool: string; agentId?: string; [k: string]: unkn
       return undefined
     }
   }
-  return ALLOW.has(e.tool) ? undefined : deny(e.tool)
+  if (ALLOW.has(e.tool)) return undefined
+  if (!delegateToolsSet(o.delegate_tools).has(e.tool)) return deny(e.tool)
+  if (e.tool === 'mcp__relay__WorkerStart') return workerStartRule(e, s)
+  return undefined
 }
 
 // agent.spawn, as the engine resolved the Agent call: the backstop of the Agent rule above, on the main loop only.

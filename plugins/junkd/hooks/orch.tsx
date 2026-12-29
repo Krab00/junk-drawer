@@ -4,12 +4,12 @@
 // `enabled` off switches the guard off whole (tool.call, agent.spawn and their .catch pass, guardState is inactive)
 // and, through the flag file junkd/orch-off, the rule sheet scripts/orch-context.sh prints; the pane still works.
 import type { CommandRunResult, EngineInterface, On, RenderInput, ToolCallInput } from 'claude-code'
-import type { JunkdOrchField as OrchField, JunkdOrchGuard as OrchGuard, JunkdMergeMethod as MergeMethod } from '../types'
+import type { JunkdOrchField as OrchField, JunkdValue } from '../types'
 import type { HideInput, OpenInput, SetResult, ShowInput } from './feature'
 import { isSets, shutSet } from './set'
-import { O, PREFIX, applyOrchSettings, coerce, guardActive, isField, orchGuard, orchSpawn, recipient, transcriptTokens, type AgentRecord, type OrchState } from './orch-lib'
+import { O, PREFIX, applyOrchSettings, coerce, guardActive, isField, orchGuard, orchSpawn, pluginBinDir, recipient, transcriptTokens, type AgentRecord, type OrchState } from './orch-lib'
 import { orchView, stagesView, type Els } from './orch-views'
-import { declaresSecurity, hasStageFlags, isRun, isUnattended, stageArgs, stageRows, unsupportedBackend, type StageRow } from './orch-stages'
+import { STAGE_MODEL_FIELD, declaresSecurity, hasModelFlags, hasStageFlags, isRun, isUnattended, nextStageModel, stageArgs, stageRows, unsupportedBackend, type StageRow } from './orch-stages'
 import { configKey, configKeys, fieldOf, groupOptions, keyOf } from './settings'
 import { toolsSpawned } from './tools-pane'
 import { dashboardAgentStop, dashboardClose, dashboardOpen, dashboardRetime, dashboardSpawned } from './dashboard.tsx'
@@ -93,18 +93,47 @@ async function placed($: $, path: string): Promise<string | undefined> {
   return entries && !entries.some(x => x.isLink && x.name.toLowerCase() === lower) ? `${dir}/${name}` : undefined
 }
 
-// A Read or Write path as it lands, with the config dir, the plugin's bin/ and the repo resolved alike (a dir that
-// doesn't resolve keeps its spelling). ponytail: the dirs are resolved on every call; cache them if it ever shows.
-async function orchPlace($: $, path: string, cfg: string, repo: string): Promise<OrchState['placed']> {
+// A Read, Write, Edit or WorkerStart path as it lands, with the config dir, the plugin's bin/, the repo and any
+// extra protected dirs resolved alike (a dir that doesn't resolve keeps its spelling).
+const stripSlash = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') || '/' : p)
+async function orchPlace($: $, path: string, cfg: string, repo: string, protectedDirs?: string[]): Promise<OrchState['placed']> {
   const to = path.startsWith('/') ? await placed($, path) : undefined
   if (to === undefined) return null
-  const root = (await realPath($, $.plugin.root)) ?? $.plugin.root
+  const root = $.plugin.root ? ((await realPath($, $.plugin.root)) ?? $.plugin.root) : ''
+  const resolvedProtected = protectedDirs
+    ? await Promise.all(protectedDirs.map(async p => (await placed($, stripSlash(p))) ?? (await realPath($, p)) ?? p))
+    : undefined
   return {
     path: to,
     configDir: (await realPath($, cfg)) ?? cfg,
-    binDir: `${root.replace(/\/$/, '')}/bin/`,
+    binDir: pluginBinDir(root),
     repo: repo && ((await realPath($, repo)) ?? repo),
+    ...(resolvedProtected ? { protectedDirs: resolvedProtected } : {}),
   }
+}
+
+// Extra protected roots for mcp__relay__WorkerStart even when CLAUDE_CONFIG_DIR is outside $HOME.
+async function workerProtectedDirs($: $): Promise<string[]> {
+  const envHome = (await $.env.get('HOME').catch(() => undefined)) || (await homeDir($).catch(() => ''))
+  const jdHome = await $.env.get('JUNK_DRAWER_HOME').catch(() => undefined)
+  const relayHome = await $.env.get('RELAY_HOME').catch(() => undefined)
+  const raw = [
+    envHome ? `${envHome.replace(/\/+$/, '')}/.claude` : '',
+    envHome ? `${envHome.replace(/\/+$/, '')}/.junk-drawer` : '',
+    jdHome ?? '',
+    relayHome ?? '',
+  ]
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    const p = item.trim()
+    if (!p.startsWith('/')) continue
+    if (!seen.has(p)) {
+      seen.add(p)
+      out.push(p)
+    }
+  }
+  return out
 }
 
 // The session's repo (git's toplevel of its cwd), whose .orch/ is the task store /junkd:orch reads first; '' when the
@@ -143,9 +172,26 @@ async function orchCheck($: $, e: { tool: string; agentId?: string; [k: string]:
   const exists = e.tool === 'Write' ? await $.fs.exists(String(e.file_path ?? '')).catch(() => true) : undefined
   const agent = e.tool === 'SendMessage' ? await orchAgent($, String(e.to)) : undefined
   const pathTool = e.tool === 'Read' || e.tool === 'Write' || e.tool === 'Edit'
-  const repo = pathTool ? await sessionRepo($) : ''
-  const where = pathTool ? await orchPlace($, String(e.file_path ?? ''), cfg, repo) : undefined
-  return orchGuard(e, { model, binDir: `${$.plugin.root}/bin/`, configDir: cfg, repo, exists, agent, placed: where })
+  const isWorkerStart = e.tool === 'mcp__relay__WorkerStart'
+  let workerRawCwd: string | undefined
+  let sessionCwd: string | undefined
+  if (isWorkerStart) {
+    if (typeof e.cwd === 'string' && e.cwd.trim() !== '') {
+      workerRawCwd = e.cwd
+    } else if (e.cwd === undefined || e.cwd === null || (typeof e.cwd === 'string' && e.cwd.trim() === '')) {
+      sessionCwd = (await $.session.cwd().catch(() => '')) || '/'
+      workerRawCwd = sessionCwd
+    }
+  }
+  const workerPlaceTarget = workerRawCwd !== undefined ? stripSlash(workerRawCwd) : undefined
+  const protectedDirs = isWorkerStart ? await workerProtectedDirs($) : undefined
+  const repo = pathTool || isWorkerStart ? await sessionRepo($) : ''
+  const where = pathTool
+    ? await orchPlace($, String(e.file_path ?? ''), cfg, repo)
+    : workerPlaceTarget !== undefined
+      ? await orchPlace($, workerPlaceTarget, cfg, repo, protectedDirs)
+      : undefined
+  return orchGuard(e, { model, binDir: pluginBinDir($.plugin.root ?? ''), configDir: cfg, repo, cwd: sessionCwd, protectedDirs, exists, agent, placed: where })
 }
 
 // ------------------------------------------------------------------ settings
@@ -190,7 +236,7 @@ async function runClaudeMd($: $): Promise<void> {
 // A value the row took lands in O (and, for enabled and inject_rules, in the flag file; claude_md runs its script).
 // Idempotent: a write of ours passes the other plugins' config.set hooks and skips our own, so setOption applies it;
 // the menu's write reaches the hook.
-async function apply($: $, key: OrchField, value: OrchGuard | MergeMethod | number | boolean): Promise<void> {
+async function apply($: $, key: OrchField, value: JunkdValue): Promise<void> {
   ;(O as Record<string, unknown>)[key] = value
   if (key === 'enabled' || key === 'inject_rules') await writeFlag($, key)
   if (key === 'claude_md') await runClaudeMd($)
@@ -440,8 +486,8 @@ export function registerOrch(on: On, options: Record<string, unknown>): void {
       await togglePane($)
       return {}
     }
-    // A run the person typed, its stages not given: the stage picker first.
-    if (e.origin.kind === 'composer' && isRun(e.args) && !hasStageFlags(e.args) && !isUnattended(e.args)) return pickStages($, e, () => next(e))
+    // A run the person typed, its stages/models not given: the stage picker first.
+    if (e.origin.kind === 'composer' && isRun(e.args) && !hasStageFlags(e.args) && !hasModelFlags(e.args) && !isUnattended(e.args)) return pickStages($, e, () => next(e))
     return next(e)
   })
 
@@ -461,6 +507,12 @@ export function registerOrch(on: On, options: Record<string, unknown>): void {
       flip: id => {
         const row = p.rows.find(r => r.id === id)
         if (row && !row.locked) row.on = !row.on
+        redraw($)
+        void focusRun($)
+      },
+      cycleModel: id => {
+        const row = p.rows.find(r => r.id === id)
+        if (row && STAGE_MODEL_FIELD[id]) row.model = nextStageModel(row.model)
         redraw($)
         void focusRun($)
       },

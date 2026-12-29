@@ -4,13 +4,15 @@
 # Never into a subagent: skipped when CLAUDE_AGENT_ID is set or the hook input carries an
 # agent_id. Off entirely with ORCH_INJECT_RULES=0, or when the orch_enabled or the orch_inject_rules
 # setting is off. The settings are read from ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json
-# itself (pluginConfigs["junkd@<marketplace>"].options.orch_enabled / .orch_inject_rules, the
-# jd-rule entry: a shell hook reads no plugin setting, and this hook runs before the hooks
-# module does at a session start): true goes on, any other value skips. Only for a setting that is
-# not there (or when jq is missing, or the file does not parse) its flag file decides, which the
-# hooks module writes while the setting is off: .../junkd/orch-off (orch_enabled) and
-# .../junkd/orch-rules-off (orch_inject_rules). Always exits 0: a hook failure would block the
-# session for a sheet of advice.
+# itself (pluginConfigs["junkd@<marketplace>"].options.orch_enabled / .orch_inject_rules /
+# .orch_delegate_tools, the jd-rule entry: a shell hook reads no plugin setting, and this hook runs
+# before the hooks module does at a session start): true goes on, any other value skips. Only for
+# a setting that is not there (or when jq is missing, or the file does not parse) its flag file
+# decides, which the hooks module writes while the setting is off: .../junkd/orch-off (orch_enabled)
+# and .../junkd/orch-rules-off (orch_inject_rules). orch_delegate_tools defaults to
+# mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor;
+# when empty or omitting a relay tool, its mention is omitted from the emitted sheet (equally on startup, resume, clear and compact). Always exits 0:
+# a hook failure would block the session for a sheet of advice.
 set -u
 
 input=""
@@ -51,14 +53,42 @@ jd_warn() {
 # <<< jd-rule
 
 cfg="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
-# "<orch_enabled> <orch_inject_rules>", each true, false or unset.
+# "<orch_enabled> <orch_inject_rules> <delegate_mode> <relay_workers> <has_doctor>", switches true|false|unset,
+# delegate_mode all|custom|none (unset or invalid orch_delegate_tools defaults to all).
 jd_warn "$cfg/settings.json"
 settings=$(jq -rs --arg mk "$jd_mk" "$jd_rule"'(if length == 1 then .[0] else error end).pluginConfigs
     | jd_opts($mk)
     | def sw($k): if has($k) then .[$k] == true else "unset" end;
-      "\(sw("orch_enabled")) \(sw("orch_inject_rules"))"' \
-    "$cfg/settings.json" 2>/dev/null) || settings="unset unset"
-read -r s_enabled s_rules _ <<<"$settings"
+      def trim: gsub("^\\s+|\\s+$"; "");
+      def dt_list:
+        if (type == "array") then
+          if all(.[]; (type == "string") and (trim | test("^[A-Za-z0-9_.-]+$"))) then map(trim) else null end
+        elif (type == "string") then
+          (trim) as $t
+          | if $t == "" then []
+            elif ($t | startswith("[")) then
+              (($t | fromjson?) // null) as $p
+              | if ($p | type) == "array" and all($p[]; (type == "string") and (trim | test("^[A-Za-z0-9_.-]+$"))) then ($p | map(trim)) else null end
+            else
+              ($t | split(",") | map(trim) | map(select(. != ""))) as $items
+              | if ($items | length) > 0 and all($items[]; test("^[A-Za-z0-9_.-]+$")) then $items else null end
+            end
+        else null end;
+      def delegate_state:
+        (if has("orch_delegate_tools") then (.orch_delegate_tools | dt_list) else null end) as $list
+        | if $list == null then "all - 1"
+          elif ($list | length) == 0 then "none - 0"
+          else
+            (["WorkerStart", "WorkerSend", "WorkerStatus", "WorkerCancel"]
+              | map(select(. as $n | any($list[]; . == ("mcp__relay__" + $n))))) as $workers
+            | (if any($list[]; . == "mcp__relay__WorkerDoctor") then 1 else 0 end) as $doc
+            | if ($workers | length) == 4 and $doc == 1 then "all - 1"
+              else "custom \(if ($workers | length) > 0 then ($workers | join(",")) else "-" end) \($doc)"
+              end
+          end;
+      "\(sw("orch_enabled")) \(sw("orch_inject_rules")) \(delegate_state)"' \
+    "$cfg/settings.json" 2>/dev/null) || settings="unset unset all - 1"
+read -r s_enabled s_rules s_delegate s_workers s_doctor _ <<<"$settings"
 # on <setting> <flag>: whether the switch is on; a file only is a flag (a directory of that name is none)
 on() {
     case "$1" in
@@ -80,5 +110,70 @@ while [ -L "$src" ]; do
     case "$to" in /*) src=$to ;; *) src="$dir/$to" ;; esac
 done
 sheet="$(cd -P "$(dirname "$src")" && cd .. && pwd)/ORCHESTRATOR.md"
-[ -f "$sheet" ] && cat "$sheet"
+[ -f "$sheet" ] || exit 0
+if [ "${s_delegate:-all}" = all ]; then
+    cat "$sheet"
+    exit 0
+fi
+
+# Filter out relay tool mentions omitted from orch_delegate_tools.
+has_workers=0
+first_worker=""
+worker_label=""
+if [ "${s_workers:--}" != "-" ] && [ -n "${s_workers:-}" ]; then
+    has_workers=1
+    IFS=',' read -r -a w_arr <<<"$s_workers"
+    first_worker="${w_arr[0]}"
+    worker_label="\`mcp__relay__${first_worker}\`"
+    for ((i = 1; i < ${#w_arr[@]}; i++)); do
+        worker_label="${worker_label}/\`${w_arr[i]}\`"
+    done
+fi
+has_doctor="${s_doctor:-0}"
+
+skip_bullet=0
+while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$skip_bullet" = 1 ]; then
+        case "$line" in
+            "  "*) continue ;;
+            *) skip_bullet=0 ;;
+        esac
+    fi
+    case "$line" in
+        "- Relay workers ("*)
+            if [ "$has_workers" = 0 ]; then
+                skip_bullet=1
+                continue
+            fi
+            printf '%s\n' "- Relay workers (${worker_label} via \`orch_delegate_tools\`) vs Claude"
+            continue
+            ;;
+        "- Relay diagnostics ("*)
+            if [ "$has_doctor" = 0 ]; then
+                skip_bullet=1
+                continue
+            fi
+            ;;
+        '- Everything that needs a tool goes to a subagent (the Agent tool, or a configured `orch_delegate_tools`')
+            if [ "$has_workers" = 0 ]; then
+                continue
+            fi
+            ;;
+        '  worker such as `mcp__relay__WorkerStart`):'*)
+            rest=${line#'  worker such as `mcp__relay__WorkerStart`):'}
+            if [ "$has_workers" = 0 ]; then
+                if [ "$s_delegate" = none ]; then
+                    printf '%s%s\n' '- Everything that needs a tool goes to a subagent (the Agent tool):' "$rest"
+                else
+                    printf '%s%s\n' '- Everything that needs a tool goes to a subagent (the Agent tool, or a configured `orch_delegate_tools` worker):' "$rest"
+                fi
+                continue
+            elif [ "$first_worker" != WorkerStart ]; then
+                printf '  worker such as `mcp__relay__%s`):%s\n' "$first_worker" "$rest"
+                continue
+            fi
+            ;;
+    esac
+    printf '%s\n' "$line"
+done < "$sheet"
 exit 0

@@ -138,6 +138,60 @@ d=$(fixture nl incomplete high)
 jq '.incomplete_reason = "two\nlines"' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
 run "$d"; expect 2 "SECURITY: INCOMPLETE (two lines)" "newline in the reason"
 
+case_ "files_unread: accepted on incomplete and empty/omitted on complete; malformed or contradictory rejected"
+# incomplete with valid files_unread (verdict stays INCOMPLETE, exit 2)
+d=$(fixture unread_inc incomplete high "$(finding B1 confirmed '"low"')")
+jq '.files_unread = ["src/b.ts", "src/c.ts"]' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+run "$d"; expect 2 "SECURITY: INCOMPLETE (budget hit: 2 files unreviewed)" "incomplete with valid files_unread"
+case "$out" in *"confirmed=1 (>=high: 0) needs_validation=0 rejected=0 status=incomplete dir=$d") ;; *) fail "incomplete files_unread line: $out" ;; esac
+
+# incomplete with valid files_unread and confirmed high -> FAIL still wins over incomplete
+d=$(fixture unread_fail incomplete high "$(finding F1 confirmed '"high"')")
+jq '.files_unread = ["src/b.ts"]' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+run "$d"; expect 1 "SECURITY: FAIL" "incomplete with files_unread and confirmed high"
+case "$out" in *"confirmed=1 (>=high: 1) needs_validation=0 rejected=0 status=incomplete dir=$d") ;; *) fail "fail with files_unread line: $out" ;; esac
+
+# incomplete with empty files_unread (e.g. unrefuted candidate)
+d=$(fixture unread_inc_empty incomplete high)
+jq '.files_unread = []' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+run "$d"; expect 2 "SECURITY: INCOMPLETE (budget hit: 2 files unreviewed)" "incomplete with empty files_unread"
+
+# incomplete with empty files_unread and a carried-forward needs_validation finding -> INCOMPLETE (exit 2)
+d=$(fixture unread_nv incomplete high "$(finding N1 needs_validation null)")
+jq '.files_unread = [] | .incomplete_reason = "carried-forward needs_validation: N1"' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+run "$d"; expect 2 "SECURITY: INCOMPLETE (carried-forward needs_validation: N1)" "incomplete with empty files_unread and needs_validation"
+case "$out" in *"needs_validation=1"*"status=incomplete"*) ;; *) fail "incomplete needs_validation line: $out" ;; esac
+
+# complete with empty files_unread -> PASS
+d=$(fixture unread_cmp_empty complete high)
+jq '.files_unread = []' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+run "$d"; expect 0 "SECURITY: PASS" "complete with empty files_unread"
+case "$out" in *"confirmed=0 (>=high: 0) needs_validation=0 rejected=0 status=complete dir=$d") ;; *) fail "complete empty files_unread line: $out" ;; esac
+
+# complete with files_unread omitted -> PASS (existing shape)
+d=$(fixture unread_cmp_omit complete high)
+jq -e 'has("files_unread") | not' "$d/run.json" >/dev/null || fail "fixture unexpectedly set files_unread"
+run "$d"; expect 0 "SECURITY: PASS" "complete with files_unread omitted"
+
+# complete with non-empty files_unread -> invalid (never PASS or FAIL)
+d=$(fixture unread_cmp_nonempty complete high)
+jq '.files_unread = ["src/b.ts"]' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+run "$d"; expect 2 "SECURITY: INCOMPLETE (invalid: run.json: status cannot be complete when files_unread is non-empty)" "complete with non-empty files_unread"
+
+d=$(fixture unread_cmp_high complete high "$(finding F1 confirmed '"high"')")
+jq '.files_unread = ["src/b.ts"]' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+run "$d"; expect 2 "SECURITY: INCOMPLETE (invalid: run.json: status cannot be complete when files_unread is non-empty)" "complete with non-empty files_unread and confirmed high"
+
+# malformed files_unread values (on both incomplete and complete runs)
+for bad in '"src/b.ts"' 'null' '{}' '[123]' '[""]' '["src/b.ts", ""]'; do
+    for st in incomplete complete; do
+        d=$(fixture "unread_bad_${st}_$$" "$st" high)
+        jq ".files_unread = $bad" "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+        run "$d"; expect 2 "SECURITY: INCOMPLETE (invalid: run.json: files_unread must be an array of non-empty strings)" "files_unread=$bad on $st"
+        rm -rf "$d"
+    done
+done
+
 case_ "usage"
 run; expect 2 "usage: security-gate" "no args"
 run "$d" "$d"; expect 2 "usage: security-gate" "two dirs"

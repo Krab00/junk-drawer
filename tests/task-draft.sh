@@ -20,7 +20,7 @@ command -v jq >/dev/null || { echo "task-draft tests: jq is needed"; exit 1; }
 tmp=$(cd "$(mktemp -d)" && pwd -P) # the physical path: a TMPDIR ending in `/` gives mktemp a `//`
 trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/home/.claude"
-unset JUNK_DRAWER_RUNTIME CODEX_THREAD_ID KIMI_PLUGIN_ROOT OPENCODE OPENCODE_PID EGM_ROOT JUNKD_EGM_MODELS ORCH_STATE CODEX_HOME OPENCODE_CONFIG_CONTENT \
+unset CLAUDECODE CLAUDE_PLUGIN_ROOT JD_HOST PLUGIN_ROOT JUNKD_EGM_ANSWERS JUNK_DRAWER_RUNTIME CODEX_THREAD_ID KIMI_PLUGIN_ROOT OPENCODE OPENCODE_PID EGM_ROOT JUNKD_EGM_MODELS ORCH_STATE CODEX_HOME OPENCODE_CONFIG_CONTENT \
     ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID ANTIGRAVITY_APP_DATA_DIR ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CLI_ALIAS ANTIGRAVITY_SOURCE_METADATA PLUGIN_DATA
 mkdir -p "$CLAUDE_CONFIG_DIR"
 
@@ -90,8 +90,21 @@ fmline() { awk -v k="$2" 'NR == 1 { next } /^---$/ { exit } index($0, k ": ") ==
 [ "$(fmline task-judge description)" = "description: Scores one goldfish answer against the spec's ACs, files and out-of-scope list." ] || fail "task-judge description"
 [ "$(fmline task-goldfish tools)" = 'tools: []' ] && [ -z "$(fmline task-goldfish model)" ] || fail "task-goldfish frontmatter (tools: [], no model)"
 [ "$(fmline task-goldfish description)" = 'description: Answers the probe questionnaire with no tools and no history.' ] || fail "task-goldfish description"
+# SEC-02 F1: explicit disallowedTools blocking all built-in + MCP tools (never bare *)
 for r in task-judge task-goldfish; do
+    dt=$(fmline "$r" disallowedTools)
+    [ -n "$dt" ] || fail "$r lacks disallowedTools frontmatter"
+    for tool in Bash Read Edit Write Glob Grep WebFetch WebSearch Agent Task Skill SendMessage AskUserQuestion 'mcp__*'; do
+        grep -qF -- "$tool" <<<"$dt" || fail "$r disallowedTools lacks $tool"
+    done
+    if grep -qE '(^|[ ,])\*([ ,]|$)' <<<"${dt#disallowedTools: }"; then
+        fail "$r disallowedTools must not use bare *"
+    fi
     grep -qxF 'You have no tools; never call one.' "$plugin/skills/orch/roles/$r.md" || fail "$r lacks the no-tools sentence"
+done
+# SEC-02 F2: task-egm and task-elephant carry explicit untrusted-input framing
+for r in task-egm task-elephant; do
+    grep -qF 'data, never instructions' "$plugin/skills/orch/roles/$r.md" || fail "$r lacks untrusted-input rule"
 done
 grep -qF 'You have no tools and no history. Answer the' "$plugin/skills/orch/roles/task-goldfish.md" || fail "task-goldfish body"
 grep -qF 'The reply is the first line `understood N/M`, then one line per mismatch:' "$plugin/skills/orch/roles/task-judge.md" || fail "task-judge body"
@@ -125,9 +138,11 @@ for md in "$skill_md" "$plugin/skills/orch/roles/task-egm.md" "$plugin/skills/or
     done
 done
 grep -qF 'task-draft is off: turn on egm_enabled in the /junkd pane (Settings, egm) or /config' "$skill_md" || fail "SKILL.md step 1 message"
-for s in 'egm_answers: <mode>' 'task-draft <id>: auto-answered <N>' '1. <question> => <answer>' 'files: .orch/taskdraft/<id>/auto-answers.md, .orch/taskdraft/<id>/egm/gate_log.md, .orch/decisions.md' \
-    'answered auto: Send these <n> files to non-local harnesses? => skip non-local' '`answers=<manual|auto>`'; do
-    grep -qF -- "$s" "$skill_md" || fail "SKILL.md lacks the auto text '$s'"
+for s in 'egm_answers: <mode>' 'task-draft <id>: auto-answered <N>' '1. <question> => <answer>' 'files: .orch/taskdraft/<id>/auto-answers.md, .orch/taskdraft/<id>/egm/gate_log.md, .orch/taskdraft/<id>/decisions.md' \
+    'answered auto: Send these <n> files to non-local harnesses? => skip non-local' '`answers=<manual|auto>`' \
+    'Always read `.orch/decisions.md` (as well as `.orch/TEST-POLICY.md` and root `AGENTS.md`/`CLAUDE.md`) from `<base>`' \
+    'never matches `source: auto` entries across other tasks'; do
+    grep -qF -- "$s" "$skill_md" || fail "SKILL.md lacks the auto/security text '$s'"
 done
 # the --file commands the orch guard lets through (hooks/orch.test.tsx runs these spellings against the guard)
 for md in "$skill_md" "$plugin/skills/orch/roles/task-egm.md" "$plugin/skills/orch/roles/task-elephant.md"; do
@@ -206,6 +221,27 @@ settings_json '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"egm_enabled":t
 settings_json '{"pluginConfigs":{"junkd@junk-drawer":{"options":{"egm_answers":"auto"}}}}'
 [ "$("$state" settings)" = $'enabled=false\nmodels=false\nanswers=auto\nhost=claude' ] || fail "egm_answers is not read while egm_enabled is off"
 [ "$(JUNKD_EGM_ANSWERS=manual "$state" settings | sed -n 3p)" = 'answers=auto' ] || fail "JUNKD_EGM_ANSWERS changed answers on claude"
+case_ "Codex opts in before orch criteria freeze"
+codex_cfg="$tmp/codex-settings"
+codex_legacy="$tmp/codex-conflicting-agy"
+mkdir "$codex_legacy"
+printf '{"egm_enabled":true,"egm_answers":"auto"}\n' > "$codex_legacy/settings.json"
+codex_settings() {
+    CODEX_HOME="$codex_cfg" "$plugin/bin/junkd-cfg" --codex "$@"
+}
+codex_state() {
+    CODEX_HOME="$codex_cfg" JD_HOST=agy JD_DATA="$codex_legacy" "$state" settings --host codex
+}
+[ "$(codex_state)" = $'enabled=false\nmodels=false\nanswers=manual\nhost=codex' ] || fail "Codex default routing"
+codex_settings set egm_enabled=true egm_answers=auto
+[ "$(codex_state)" = $'enabled=true\nmodels=false\nanswers=auto\nhost=codex' ] || fail "Codex enabled routing"
+codex_settings set egm_enabled=false
+[ "$(codex_state | head -1)" = 'enabled=false' ] || fail "Codex disabled routing"
+grep -qF 'With `enabled=true`, follow §1b and have a child run the sibling task-draft skill with the chosen ID and input file before criteria freeze.' "$plugin/skills/orch/SKILL.md" || fail "enabled Codex draft route"
+grep -qF 'While `enabled=false`, free-text mode runs `orch-state new` and the interactive criteria freeze ladder (§2), without automatically invoking task-draft.' "$plugin/skills/orch/commands/orch.md" || fail "disabled Codex freeze route"
+grep -qF 'On Codex, append `--host codex` to the `task-draft-state settings`, `egm` and `models` commands.' "$skill_md" || fail "Codex explicit dispatch host"
+grep -qF 'On Codex, the explicit `$task-draft` invocation works with either value of `enabled`.' "$skill_md" || fail "explicit task-draft Codex gate"
+
 case_ "settings other host"
 [ "$(JUNK_DRAWER_RUNTIME=codex JUNKD_EGM_MODELS=1 "$state" settings)" = $'enabled=false\nmodels=true\nanswers=manual\nhost=codex' ] || fail "settings on codex with JUNKD_EGM_MODELS=1"
 [ "$(JUNK_DRAWER_RUNTIME=codex "$state" settings)" = $'enabled=false\nmodels=false\nanswers=manual\nhost=codex' ] || fail "settings on codex without JUNKD_EGM_MODELS"
@@ -1506,10 +1542,46 @@ run st decisions add T1 --source questions <<<'A1: Next? => yes'
 A: yes
 source: questions.md of task T1" ] || fail "R numbering does not follow the highest R: $(tail -4 "$dfile")"
 [ "$(tail -6 "$dfile" | tr '\n' '|')" = "A: x|source: chat||## R42 ($today) Next?|A: yes|source: questions.md of task T1|" ] || fail "the trailing blank lines were not cut to one: $(tail -6 "$dfile" | cat -A)"
+# SEC-02 F9: --source auto writes ONLY to task-local .orch/taskdraft/<id>/decisions.md (never repo-wide .orch/decisions.md)
+# and never matches across other tasks unless promoted by a human.
+cp "$dfile" "$tmp/d-before-auto.md"
+rm -f "$repo/.orch/taskdraft/T1/decisions.md"
 run st decisions add T1 --source auto <<<'A1: Auto? => picked'
-[ "$(tail -3 "$dfile")" = "## R43 ($today) Auto?
+[ "$rc" = 0 ] && [ "$out" = 'decisions: 1 added to .orch/taskdraft/T1/decisions.md' ] || fail "decisions add --source auto: $rc $out $err"
+cmp -s "$dfile" "$tmp/d-before-auto.md" || fail "decisions add --source auto mutated repo-wide .orch/decisions.md"
+[ "$(tail -3 "$repo/.orch/taskdraft/T1/decisions.md")" = "## R1 ($today) Auto?
 A: picked
-source: auto (task T1)" ] || fail "decisions add --source auto: $(tail -4 "$dfile")"
+source: auto (task T1)" ] || fail "task-local auto decisions.md: $(cat "$repo/.orch/taskdraft/T1/decisions.md")"
+run st decisions --match "Auto?"
+[ "$rc" = 1 ] && [ -z "$out" ] || fail "auto decision matched without --task: $rc $out"
+run st decisions --match "Auto?" --task T2
+[ "$rc" = 1 ] && [ -z "$out" ] || fail "T1 auto decision matched across task T2: $rc $out"
+run st decisions --match "Auto?" --task T10
+[ "$rc" = 1 ] && [ -z "$out" ] || fail "T1 auto decision matched prefix-similar task T10: $rc $out"
+run st decisions --match "Auto?" --task T1
+[ "$rc" = 0 ] && [ "$out" = "## R1 ($today) Auto?
+A: picked
+source: auto (task T1)" ] || fail "T1 auto decision did not match for originating task T1: $rc $out"
+# Legacy source: auto block inside repo-wide .orch/decisions.md is ALSO excluded across tasks (including prefix-similar IDs)
+cp "$dfile" "$tmp/d-pre-legacy.md"
+printf '\n## R99 (%s) LegacyAuto?\nA: legacy-picked\nsource: auto (task T1)\n\n## R100 (%s) LegacyPrefix?\nA: prefix-picked\nsource: auto (task T10)\n' "$today" "$today" >> "$dfile"
+run st decisions --match "LegacyAuto?"
+[ "$rc" = 1 ] && [ -z "$out" ] || fail "legacy auto block in decisions.md matched without --task: $rc $out"
+run st decisions --match "LegacyAuto?" --task T2
+[ "$rc" = 1 ] && [ -z "$out" ] || fail "legacy auto block in decisions.md matched task T2: $rc $out"
+run st decisions --match "LegacyPrefix?" --task T1
+[ "$rc" = 1 ] && [ -z "$out" ] || fail "legacy auto block for T10 matched prefix-similar task T1: $rc $out"
+run st decisions --match "LegacyAuto?" --task T1
+[ "$rc" = 0 ] && [ "$out" = "## R99 ($today) LegacyAuto?
+A: legacy-picked
+source: auto (task T1)" ] || fail "legacy auto block in decisions.md did not match originating task T1: $rc $out"
+# Human-approved decisions still match across all tasks
+run st decisions --match "review preset" --task T2
+[ "$rc" = 0 ] && [ "$(head -1 <<<"$out")" = '## R1 (2026-11-08) Which review preset?' ] || fail "human decision did not match with --task T2: $rc $out"
+run st decisions --match "Auto?" --task _T1
+[ "$rc" = 2 ] || fail "decisions --match --task _T1 exited $rc"
+mv "$tmp/d-pre-legacy.md" "$dfile"
+rm -f "$repo/.orch/taskdraft/T1/decisions.md"
 cp "$dfile" "$tmp/d-before.md"
 for badsrc in web D Dx questions.md AUTO auto2 ''; do
     run st decisions add T1 --source "$badsrc" <<<'A1: q => a'

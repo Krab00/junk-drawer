@@ -15,7 +15,9 @@
 #     --no-stop         report only (every host but Claude Code reports only anyway: none has an agent stop command;
 #                       on Claude Code the junkd hooks module stops idle leftovers itself)
 #     --session ID      the session whose records to read (default: the newest folder)
-# What it reads:
+# Codex reads the selected session’s spawn edges and registered Git worktrees (with --session, ORCH_SESSION,
+# or CODEX_THREAD_ID, in that order). Edge state is metadata, never a process liveness verdict. --all stays scoped.
+# What it reads on the other hosts:
 #   - the stop records ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/junkd/orch/_agents/<session>/*.json that
 #     scripts/orch-agent-stop.sh writes ({type, tokens}, by agent id and by name; the module's own carry a deadNote).
 #     A record's mtime is when the agent finished.
@@ -101,6 +103,12 @@ hostlib="$real_here/../../handoff/bin/host-lib"
 [ -f "$hostlib" ] || hostlib="$real_here/../../junkd:handoff/bin/host-lib"
 agy_app="${ANTIGRAVITY_APP_DATA_DIR:-${HOME:-}/.gemini/antigravity-cli}"
 jd_data="${JD_DATA:-$agy_app/junk-drawer}"
+is_codex=0
+if [ "${JD_HOST:-}" = codex ] || [ "${JUNK_DRAWER_RUNTIME:-}" = codex ]; then
+  is_codex=1
+elif [ -z "${JD_HOST:-}" ] && [ -z "${JUNK_DRAWER_RUNTIME:-}" ]; then
+  if ( . "$hostlib" 2>/dev/null && jd_host 2>/dev/null && [ "${JD_HOST:-}" = codex ] ); then is_codex=1; fi
+fi
 is_agy=0
 if [ "${JD_HOST:-}" = agy ] || [ "${JUNK_DRAWER_RUNTIME:-}" = agy ]; then
   is_agy=1
@@ -116,7 +124,9 @@ fi
 # The idle minutes when not given: orch_idle_stop_minutes of the jd-rule options of settings.json (or $JD_DATA/settings.json
 # on agy), rounded and clamped 1-120 as orch-lib.ts does; 10 when missing or unreadable.
 if [ -z "$idle_minutes" ]; then
-  if [ "$is_agy" = 1 ]; then
+  if [ "$is_codex" = 1 ]; then
+    idle_minutes=10
+  elif [ "$is_agy" = 1 ]; then
     idle_minutes=$(jq -rs --arg mk "$jd_mk" "$jd_rule"'
       (if length == 1 and (.[0] | type) == "object" then .[0] else error end)
       | (.orch_idle_stop_minutes // ((((.pluginConfigs? | objects) // {}) | jd_opts($mk) // {}).orch_idle_stop_minutes)) as $x
@@ -212,7 +222,20 @@ session_here() {
   [ "$d" = "$penc" ] || [[ "$d" == "$penc"--* ]]
 }
 
+codex_table() {
+  local sid="${session:-${ORCH_SESSION:-${CODEX_THREAD_ID:-}}}" records='[]'
+  if command -v python3 >/dev/null 2>&1; then
+    records=$(python3 "$real_here/orch-codex-status" "$sid") || records='[]'
+  fi
+  echo "orch-watch · session ${sid:-none} · Codex spawn edges · report only"
+  {
+    printf 'agent\trole\tstatus\tworktree\tbranch\tworktree state\n'
+    jq -r '.[] | [.name, .role, ("edge " + .status), .worktree, .branch, .worktreeState] | @tsv' <<<"$records"
+  } | column -t -s $'\t'
+}
+
 table() {
+  if [ "$is_codex" = 1 ]; then codex_table; return; fi
   local now dir sid f stem body key at prev rows='' procs='' pid args cmd cwd task fin=0 other=0
   now=$(date +%s)
   sid=$session

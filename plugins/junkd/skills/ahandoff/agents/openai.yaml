@@ -1,4 +1,4 @@
 interface:
   display_name: "Ahandoff"
-  short_description: "Auto handoff loop (Claude Code only); use $handoff to save by hand"
+  short_description: "Arm interactive checkpoint requests or control the auto handoff loop"
   default_prompt: "Use $ahandoff to arm the auto handoff loop."

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Central settings store for junkd on Antigravity CLI (agy) and shell helpers.
+"""Central settings store for junkd on Antigravity CLI (agy) and Codex.
 
-Reads, validates, and atomically writes $JD_DATA/settings.json.
+Reads, validates, and atomically writes the host-specific settings.json.
 """
 
 import json
@@ -383,6 +383,149 @@ SCHEMA: List[Dict[str, Any]] = [
         "title": "Auto-merge: allow PM-REVIEW rows",
         "description": "Off (default): a task with a PM-REVIEW row is never auto-merged; its PR stays draft for a human. On: PM-REVIEW rows do not block an auto-merge.",
     },
+    {
+        "key": "orch_delegate_tools",
+        "group": "orch",
+        "tab": "orch",
+        "field": "delegate_tools",
+        "type": "string",
+        "default": "mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor",
+        "main": False,
+        "title": "Main-loop delegate tools",
+        "description": "Comma-separated exact tool names (for example mcp__relay__WorkerStart,mcp__relay__WorkerDoctor) that the guarded main loop may call directly as delegation; empty disables external delegate tools.",
+    },
+    {
+        "key": "orch_model_task_draft",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_task_draft",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: task-draft",
+        "description": "Model for the task-draft stage (task-egm, task-elephant, task-judge). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_implement",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_implement",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: implement",
+        "description": "Model for the implement stage (implementer, lead-implementer). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_implement_critical",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_implement_critical",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: implement-critical",
+        "description": "Model for the implement stage on critical tasks (critical: true). Round 1 uses it over model_implement; fix rounds use model_implement_fix first, then this, then model_implement. Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_implement_fix",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_implement_fix",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: implement-fix",
+        "description": "Model for fix rounds (r2..rR) of the implement stage. Overrides model_implement_critical and model_implement when non-default; spawns a fresh implementer if it differs from the previous round's model. Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_verify",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_verify",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: verify",
+        "description": "Model for the verify stage (verify-coordinator). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_ui",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_ui",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: ui",
+        "description": "Model for the ui review stage (ui-reviewer). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_test_plan",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_test_plan",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: test-plan",
+        "description": "Model for the test-plan stage (test-planner). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_security",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_security",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: security",
+        "description": "Model for the security stage (security-auditor and refuters). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_direction",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_direction",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: direction",
+        "description": "Model for the direction check stage. Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_pr_monitor",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_pr_monitor",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: pr-monitor",
+        "description": "Model for the pr-monitor stage. Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_ops",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_ops",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: ops",
+        "description": "Model for orch-ops mechanical commands. Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_concurrency_budgets",
+        "group": "orch",
+        "tab": "orch",
+        "field": "concurrency_budgets",
+        "type": "string",
+        "default": "",
+        "main": False,
+        "title": "Concurrency budgets",
+        "description": "Optional mixed pool concurrency caps: empty, none, or default clears; otherwise comma-separated <pool>=<N> pairs with unique pool names (native or relay:<alias>) and integer N in 1-64 (for example native=3,relay:deepseek-41-flash=2,relay:mistral-nano=2).",
+    },
     # ── tldr (tab: junkd) ────────────────────────────────────────────────────
     {
         "key": "tldr_enabled",
@@ -621,9 +764,148 @@ SCHEMA: List[Dict[str, Any]] = [
     },
 ]
 
+CODEX_SCHEMA = [
+    *SCHEMA,
+    {
+        "key": "factory_model",
+        "group": "handoff",
+        "tab": "handoff",
+        "field": "factory_model",
+        "type": "string",
+        "default": "gpt-6.3-astra",
+        "nonempty": True,
+        "main": False,
+        "title": "Codex backlog factory model",
+        "description": "Model identifier for Codex backlog workers and their checkpoint summaries.",
+    },
+]
+
 BY_KEY: Dict[str, Dict[str, Any]] = {entry["key"]: entry for entry in SCHEMA}
 TOKEN_SUFFIX_RE = re.compile(r"^(\d+)([kKmM]?)$")
 INT_RE = re.compile(r"^[+-]?\d+$")
+DELEGATE_TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+ORCH_MODEL_KEYS = {
+    "orch_model_task_draft",
+    "orch_model_implement",
+    "orch_model_implement_critical",
+    "orch_model_implement_fix",
+    "orch_model_verify",
+    "orch_model_ui",
+    "orch_model_test_plan",
+    "orch_model_security",
+    "orch_model_direction",
+    "orch_model_pr_monitor",
+    "orch_model_ops",
+}
+NATIVE_STAGE_MODELS = {
+    "default",
+    "opus",
+    "sonnet",
+    "haiku",
+    "fable",
+    "inherit",
+    "pro",
+    "flash",
+    "flash_lite",
+}
+RELAY_STAGE_MODEL_RE = re.compile(r"^relay:[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}\Z")
+NAMED_STAGE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,79}\Z")
+CONCURRENCY_BUDGET_COUNT_RE = re.compile(r"^[0-9]+\Z")
+
+
+def parse_stage_model(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if s == "":
+        return "default"
+    if any(ch in s for ch in ("\r", "\n", "\t")):
+        return None
+    low = s.lower()
+    if low == "default":
+        return "default"
+    if low.startswith("relay:"):
+        return s if RELAY_STAGE_MODEL_RE.fullmatch(s) else None
+    if low in NATIVE_STAGE_MODELS:
+        return low
+    return s if NAMED_STAGE_MODEL_RE.fullmatch(s) else None
+
+
+def parse_concurrency_budgets(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if s == "":
+        return ""
+    if any(ch in s for ch in ("\r", "\n", "\t")):
+        return None
+    low = s.lower()
+    if low in ("none", "default"):
+        return ""
+    seen = set()
+    out: List[str] = []
+    for raw_part in s.split(","):
+        part = raw_part.strip()
+        if not part:
+            return None
+        if "=" not in part:
+            return None
+        raw_pool, raw_n = part.split("=", 1)
+        if "=" in raw_n:
+            return None
+        raw_pool = raw_pool.strip()
+        raw_n = raw_n.strip()
+        if raw_pool.lower() == "native":
+            pool = "native"
+        elif RELAY_STAGE_MODEL_RE.fullmatch(raw_pool):
+            pool = raw_pool
+        else:
+            return None
+        if not CONCURRENCY_BUDGET_COUNT_RE.fullmatch(raw_n):
+            return None
+        n = int(raw_n)
+        if n < 1 or n > 64:
+            return None
+        if pool in seen:
+            return None
+        seen.add(pool)
+        out.append(f"{pool}={n}")
+    return ",".join(out)
+
+
+def parse_delegate_tools(raw: Any) -> Optional[List[str]]:
+    allow_empty = True
+    if isinstance(raw, list):
+        items: List[Any] = raw
+    elif isinstance(raw, str):
+        trimmed = raw.strip()
+        if trimmed == "":
+            return []
+        if trimmed.startswith("["):
+            try:
+                parsed = json.loads(trimmed)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(parsed, list):
+                return None
+            items = parsed
+        else:
+            items = [p.strip() for p in trimmed.split(",") if p.strip()]
+            allow_empty = False
+    else:
+        return None
+    out: List[str] = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, str):
+            return None
+        name = item.strip()
+        if not DELEGATE_TOOL_RE.fullmatch(name):
+            return None
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out if (allow_empty or out) else None
 
 
 def die(msg: str, code: int = 1) -> "NoReturn":  # type: ignore[name-defined]
@@ -631,8 +913,12 @@ def die(msg: str, code: int = 1) -> "NoReturn":  # type: ignore[name-defined]
     sys.exit(code)
 
 
-def resolve_data_dir(cli_dir: Optional[str]) -> str:
-    if cli_dir is not None:
+def resolve_data_dir(cli_dir: Optional[str], codex: bool) -> str:
+    if codex:
+        if cli_dir is not None:
+            die("--codex cannot be combined with --data-dir", 2)
+        raw = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "junk-drawer")
+    elif cli_dir is not None:
         if not cli_dir.strip():
             die("--data-dir requires a non-empty directory path", 2)
         raw = cli_dir
@@ -715,9 +1001,32 @@ def coerce_value(entry: Dict[str, Any], raw: Any) -> Tuple[Optional[Any], Option
         return n, None
 
     if kind == "string":
+        if key == "orch_delegate_tools":
+            parsed_tools = parse_delegate_tools(raw)
+            if parsed_tools is None:
+                return None, f"invalid value for {key}: {raw!r} (expected comma-separated exact tool names or empty)"
+            return ",".join(parsed_tools), None
+        if key in ORCH_MODEL_KEYS:
+            parsed_model = parse_stage_model(raw)
+            if parsed_model is None:
+                return None, (
+                    f"invalid value for {key}: {raw!r} "
+                    "(expected default, opus/sonnet/haiku/fable, inherit/pro/flash/flash_lite, model ID, or relay:<model>)"
+                )
+            return parsed_model, None
+        if key == "orch_concurrency_budgets":
+            parsed_budgets = parse_concurrency_budgets(raw)
+            if parsed_budgets is None:
+                return None, (
+                    f"invalid value for {key}: {raw!r} "
+                    "(expected empty/none/default, or unique comma-separated native=<1-64> and relay:<alias>=<1-64> pairs)"
+                )
+            return parsed_budgets, None
         if isinstance(raw, (dict, list, bool)) or raw is None:
             return None, f"invalid string for {key}: {raw!r}"
         s = str(raw).strip()
+        if entry.get("nonempty") and not s:
+            return None, f"{key} requires a non-empty value"
         opts = entry.get("options")
         if opts is not None:
             low = s.lower()
@@ -749,9 +1058,9 @@ def load_stored(data_dir: str, settings_path: str) -> Dict[str, Any]:
     return parsed
 
 
-def effective_settings(stored: Dict[str, Any]) -> Dict[str, Any]:
+def effective_settings(stored: Dict[str, Any], schema=SCHEMA) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
-    for entry in SCHEMA:
+    for entry in schema:
         k = entry["key"]
         if k in stored and stored[k] is not None:
             val, err = coerce_value(entry, stored[k])
@@ -761,7 +1070,7 @@ def effective_settings(stored: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def atomic_write(data_dir: str, settings_path: str, data: Dict[str, Any]) -> None:
+def atomic_write(data_dir: str, settings_path: str, data: Dict[str, Any], schema=SCHEMA) -> None:
     check_no_symlink(data_dir, settings_path)
     try:
         os.makedirs(data_dir, exist_ok=True)
@@ -771,7 +1080,7 @@ def atomic_write(data_dir: str, settings_path: str, data: Dict[str, Any]) -> Non
 
     # Keep canonical schema order first, followed by any preserved unknown keys.
     ordered: Dict[str, Any] = {}
-    for entry in SCHEMA:
+    for entry in schema:
         k = entry["key"]
         if k in data:
             ordered[k] = data[k]
@@ -815,9 +1124,9 @@ def format_scalar(val: Any) -> str:
     return str(val)
 
 
-def schema_output() -> List[Dict[str, Any]]:
+def schema_output(schema=SCHEMA) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
-    for entry in SCHEMA:
+    for entry in schema:
         row: Dict[str, Any] = {
             "key": entry["key"],
             "group": entry["group"],
@@ -848,7 +1157,7 @@ def schema_output() -> List[Dict[str, Any]]:
 
 def usage(out=sys.stderr, code: int = 2) -> "NoReturn":  # type: ignore[name-defined]
     out.write(
-        "usage: junkd-cfg [--data-dir <dir>] <command> [args...]\n"
+        "usage: junkd-cfg [--codex | --data-dir <dir>] <command> [args...]\n"
         "commands:\n"
         "  get <key> [--default <val>]          print effective scalar value\n"
         "  set <key>=<val>... | <key> <val>...  validate and atomically save settings\n"
@@ -863,6 +1172,7 @@ def usage(out=sys.stderr, code: int = 2) -> "NoReturn":  # type: ignore[name-def
 
 def main(argv: List[str]) -> int:
     cli_data_dir: Optional[str] = None
+    codex = False
     json_flag = False
     schema_flag = False
     all_flag = False
@@ -878,6 +1188,10 @@ def main(argv: List[str]) -> int:
         tok = argv[idx]
         if tok in ("-h", "--help"):
             usage(sys.stdout, 0)
+        if tok == "--codex":
+            codex = True
+            idx += 1
+            continue
         if tok == "--data-dir":
             if idx + 1 >= n:
                 die("--data-dir requires a directory argument", 2)
@@ -943,7 +1257,9 @@ def main(argv: List[str]) -> int:
         pos.append(tok)
         i += 1
 
-    data_dir = resolve_data_dir(cli_data_dir)
+    schema = CODEX_SCHEMA if codex else SCHEMA
+    by_key = {entry["key"]: entry for entry in schema}
+    data_dir = resolve_data_dir(cli_data_dir, codex)
     settings_path = os.path.join(data_dir, "settings.json")
 
     if subcmd == "path":
@@ -956,18 +1272,18 @@ def main(argv: List[str]) -> int:
     if subcmd == "schema" or (subcmd == "list" and schema_flag):
         if pos:
             die("schema takes no positional arguments", 2)
-        sys.stdout.write(json.dumps(schema_output(), indent=2) + "\n")
+        sys.stdout.write(json.dumps(schema_output(schema), indent=2) + "\n")
         return 0
 
     if subcmd == "list":
         if pos:
             die("list takes no positional arguments", 2)
         stored = load_stored(data_dir, settings_path)
-        eff = effective_settings(stored)
+        eff = effective_settings(stored, schema)
         if json_flag:
             sys.stdout.write(json.dumps(eff, indent=2) + "\n")
         else:
-            for entry in SCHEMA:
+            for entry in schema:
                 k = entry["key"]
                 sys.stdout.write(f"{k}={format_scalar(eff[k])}\n")
         return 0
@@ -977,12 +1293,12 @@ def main(argv: List[str]) -> int:
             die("usage: junkd-cfg get <key> [--default <val>]", 2)
         key = pos[0]
         stored = load_stored(data_dir, settings_path)
-        if key not in BY_KEY:
+        if key not in by_key:
             if has_default:
                 sys.stdout.write(f"{default_val}\n")
                 return 0
             die(f"unknown setting '{key}'")
-        eff = effective_settings(stored)
+        eff = effective_settings(stored, schema)
         sys.stdout.write(f"{format_scalar(eff[key])}\n")
         return 0
 
@@ -1009,19 +1325,19 @@ def main(argv: List[str]) -> int:
         updated = dict(stored)
         touched_keys = set()
         for k, raw_v in pairs:
-            if k not in BY_KEY:
+            if k not in by_key:
                 die(f"unknown setting '{k}'")
-            val, err = coerce_value(BY_KEY[k], raw_v)
+            val, err = coerce_value(by_key[k], raw_v)
             if err is not None:
                 die(err)
             updated[k] = val
             touched_keys.add(k)
 
-        cand_eff = effective_settings(updated)
+        cand_eff = effective_settings(updated, schema)
         if "egm_models" in touched_keys and cand_eff["egm_models"] is True and not cand_eff["egm_enabled"]:
             die("egm_models requires egm_enabled=true")
 
-        atomic_write(data_dir, settings_path, updated)
+        atomic_write(data_dir, settings_path, updated, schema)
         return 0
 
     if subcmd in ("unset", "reset"):
@@ -1036,7 +1352,7 @@ def main(argv: List[str]) -> int:
             return 0
 
         for k in pos:
-            if k not in BY_KEY:
+            if k not in by_key:
                 die(f"unknown setting '{k}'")
         stored = load_stored(data_dir, settings_path)
         if not stored and not os.path.exists(settings_path):
@@ -1048,7 +1364,7 @@ def main(argv: List[str]) -> int:
                 del updated[k]
                 changed = True
         if changed or os.path.exists(settings_path):
-            atomic_write(data_dir, settings_path, updated)
+            atomic_write(data_dir, settings_path, updated, schema)
         return 0
 
     die(f"unknown command '{subcmd}'", 2)

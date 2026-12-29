@@ -4,10 +4,10 @@
 import type { ElementTable, RenderInput } from 'claude-code'
 import type { JunkdOrchField as OrchField } from '../types'
 import type { OrchSchemaEntry } from './orch-lib'
-import { ORCH_RANGE, SCHEMA, type OrchValues } from './orch-lib'
+import { ORCH_RANGE, SCHEMA, coerce, type OrchValues } from './orch-lib'
 import { DASH_RANGE, isDashField } from './orch-lib'
 import { CLAMPED } from './orch-lib'
-import type { StageId, StageRow } from './orch-stages'
+import { STAGE_MODEL_FIELD, type StageId, type StageRow } from './orch-stages'
 
 export type Els = Pick<ElementTable<'terminal'>, 'Box' | 'Text' | 'Button' | 'Input'>
 export type OrchActs = { close(): void; set(key: OrchField, value: unknown): void; refuse(text: string): void; focus(key: string): void } & DashActs
@@ -42,6 +42,19 @@ const HINTS: Record<OrchField, string> = {
   auto_merge: 'ready: pre-ready gate; merge: post-ready read; off: draft',
   merge_method: 'gh pr merge --<method>; the task branch is kept',
   auto_merge_allow_pm_review: 'PM-REVIEW rows may pass an auto-merge; off: draft',
+  delegate_tools: 'exact external tool names the main loop may call (comma-separated; empty = none)',
+  model_task_draft: 'model for task-draft roles (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
+  model_implement: 'model for implementer / lead-implementer (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
+  model_implement_critical: 'model for critical tasks in round 1 (and fix rounds when model_implement_fix is default)',
+  model_implement_fix: 'model for fix rounds r2..rR (overrides model_implement_critical and model_implement)',
+  model_verify: 'model for verify-coordinator (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
+  model_ui: 'model for ui-reviewer (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
+  model_test_plan: 'model for test-planner (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
+  model_security: 'model for security-auditor & refuters (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
+  model_direction: 'model for direction check (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
+  model_pr_monitor: 'model for pr-monitor (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
+  model_ops: 'model for orch-ops (default, opus/sonnet/haiku/fable, model ID, or relay:<model>)',
+  concurrency_budgets: 'mixed pool caps (empty/none/default, or native=<1-64>,relay:<alias>=<1-64>)',
 }
 
 // The engine empties a field on Enter and only puts `value` back when it changed, so every Enter draws the field
@@ -141,7 +154,7 @@ const Footer = ({ c, note, hints }: { c: Draw; note: string; hints: Hint[] }) =>
   )
 }
 // A labelled one-line field: the label (a hotkey Button that focuses the field), then the Input in a border.
-const Field = ({ c, k, label, hotkey, hint, value, onLabel, onSubmit }: { c: Draw; k: string; label: string; hotkey: string; hint: string; value: string; onLabel: () => void; onSubmit: (v: string) => void }) => (
+const Field = ({ c, k, label, hotkey, hint, value, onLabel, onSubmit }: { c: Draw; k: string; label: string; hotkey?: string; hint: string; value: string; onLabel: () => void; onSubmit: (v: string) => void }) => (
   <c.ui.Box flexDirection="column">
     <c.ui.Box flexDirection="row" gap={1}>
       <c.ui.Button key={`${k}-focus`} plain hotkey={hotkey} label={label} onPress={onLabel} />
@@ -161,15 +174,18 @@ export const hotkeyOf = (key: OrchField): string | undefined => {
 }
 
 // The stage picker of a /junkd:orch run (orch-stages.ts): one row per stage as `[x]`/`[ ]`, a letter flips a row,
-// the locked rows drawn dim; orch.tsx keeps the ring on `run ▸`, so enter (or r) runs; q or esc cancels.
-export type StageActs = { flip(id: StageId): void; run(): void; cancel(): void }
+// a digit cycles a stage's model (default -> opus -> sonnet -> haiku), the locked rows drawn dim; orch.tsx keeps
+// the ring on `run ▸`, so enter (or r) runs; q or esc cancels.
+export type StageActs = { flip(id: StageId): void; cycleModel(id: StageId): void; run(): void; cancel(): void }
 export function stagesView(els: Els, props: RenderInput<'Pane'>['props'], args: string, rows: readonly StageRow[], act: StageActs) {
   const { Box, Text, Button } = els
   const c: Draw = { ui: els }
   const free = rows.filter(r => !r.locked)
+  const modelRows = rows.filter(r => STAGE_MODEL_FIELD[r.id] !== undefined)
   const box = (on: boolean) => (on ? '[x]' : '[ ]')
   const last = LETTERS[Math.max(0, free.length - 1)]!
   const W = Math.max(...rows.map(r => r.id.length))
+  const MW = Math.max(9, ...modelRows.map(r => r.model.length + 2))
   return (
     <Box flexDirection="column" paddingRight={EDGE} minHeight={props.placement === 'dock' ? props.scroll?.bodyRows : undefined}>
       <Title c={c} text="Stages" sub={`/junkd:orch ${args.trim()}`.trim()} />
@@ -177,12 +193,18 @@ export function stagesView(els: Els, props: RenderInput<'Pane'>['props'], args: 
       <Box flexDirection="column" marginTop={1}>
         {rows.map(r => {
           const i = free.indexOf(r)
+          const mi = modelRows.indexOf(r)
           return (
             <Box key={`stage-row:${r.id}`} flexDirection="row" columnGap={2}>
               {r.locked ? (
                 <Text dimColor>{`   ${box(true)} ${r.id.padEnd(W)}`}</Text>
               ) : (
                 <Button key={`stage:${r.id}`} plain hotkey={LETTERS[i]} label={`${box(r.on)} ${r.id.padEnd(W)}`} onPress={() => act.flip(r.id)} />
+              )}
+              {mi >= 0 ? (
+                <Button key={`stage-model:${r.id}`} plain hotkey={String(mi + 1)} label={`[${r.model}]`.padEnd(MW)} onPress={() => act.cycleModel(r.id)} />
+              ) : (
+                <Text dimColor>{' '.repeat(MW + 3)}</Text>
               )}
               <Text color={P.secondary}>{r.locked ? `locked · ${r.hint}` : `${r.hint}${r.on === r.def ? '' : ` · default ${r.def ? 'on' : 'off'}`}`}</Text>
             </Box>
@@ -194,7 +216,7 @@ export function stagesView(els: Els, props: RenderInput<'Pane'>['props'], args: 
         <Button key="stages:cancel" plain hotkey="q" label="cancel" dimColor onPress={act.cancel} />
       </Box>
       <Rule c={c} />
-      <Text color={P.secondary}>{`a-${last} flip · enter or r run · q or esc cancel`}</Text>
+      <Text color={P.secondary}>{`a-${last} flip · 1-${modelRows.length} model · enter or r run · q or esc cancel`}</Text>
     </Box>
   )
 }
@@ -213,13 +235,26 @@ export function orchView(els: Els, props: RenderInput<'Pane'>['props'], values: 
         </Row>
       )
     }
-    const hotkey = hotkeyOf(s.key)!
+    const hotkey = hotkeyOf(s.key)
     if (s.type === 'boolean') {
       return (
         <Row c={c} w={30} label={s.title}>
-          <Switch c={c} k={id} hotkey={hotkey} on={current === true} flip={() => act.set(s.key, current !== true)} />
+          <Switch c={c} k={id} hotkey={hotkey!} on={current === true} flip={() => act.set(s.key, current !== true)} />
           <Text color={P.secondary}>{HINTS[s.key]}</Text>
         </Row>
+      )
+    }
+    if (s.type === 'string') {
+      return (
+        <Box paddingLeft={2} flexDirection="column">
+          <Field c={c} k={id} label={s.title} hotkey={hotkey} hint={HINTS[s.key]} value={draft[id] ?? String(current)}
+            onLabel={() => act.focus(fieldKey(id))}
+            onSubmit={v => {
+              const c_ = coerce(s.key, v)
+              if (c_.error === undefined) return act.set(s.key, c_.value)
+              act.refuse(`✗ ${c_.error}`)
+            }} />
+        </Box>
       )
     }
     if (isDashField(s.key)) {
@@ -251,7 +286,7 @@ export function orchView(els: Els, props: RenderInput<'Pane'>['props'], values: 
       </Box>
     )
   }
-  const last = LETTERS[keyed().length - 1]!
+  const last = LETTERS[Math.min(keyed().length, LETTERS.length) - 1]!
   const keys: Hint[] = [['tab', 'move'], ['enter', 'save field'], [`a-${last}`, 'setting'], ['q', 'close']]
   return (
     <Box flexDirection="column" paddingRight={EDGE} minHeight={props.placement === 'dock' ? props.scroll?.bodyRows : undefined}>

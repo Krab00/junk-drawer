@@ -5,11 +5,11 @@
 // so the world answers every feature's session start too; handoff stays disarmed (its defaults).
 import { expect, test } from 'claude-code/testing'
 import type { Engine, Mounted, Plugin } from 'claude-code/testing'
-import type { Args, On } from 'claude-code'
-import { O, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
-import { orchCatchDeny } from './orch'
+import type { Args, EngineInterface, On, ToolCallInput } from 'claude-code'
+import { O, ORCH_MODEL_DEFAULTS, ORCH_MODEL_FIELDS, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, parseConcurrencyBudgets, parseStageModel, pluginBinDir, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
+import { orchCatchDeny, orchToolDeny } from './orch'
 import { rowsOf } from './settings'
-import { declaresSecurity, hasStageFlags, isRun, isUnattended, stageArgs, stageRows, unsupportedBackend } from './orch-stages'
+import { declaresSecurity, hasModelFlags, hasStageFlags, isRun, isUnattended, modelArgs, nextStageModel, stageArgs, stageRows, unsupportedBackend } from './orch-stages'
 
 // O as the module defines it, before any test or load writes to it: the auto-merge rows start off.
 const O_AT_IMPORT = { ...O }
@@ -17,7 +17,9 @@ const CFG = '/fake/claude'
 const FABLE = 'claude-fable-5-1'
 const OPUS = 'claude-opus-5-5'
 const BIN = '/p/bin/'
-const on_: OrchValues = { enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false }
+const RELAY_TOOLS = ['mcp__relay__WorkerStart', 'mcp__relay__WorkerSend', 'mcp__relay__WorkerStatus', 'mcp__relay__WorkerCancel', 'mcp__relay__WorkerDoctor'] as const
+const DEFAULT_DELEGATE_TOOLS = RELAY_TOOLS.join(',')
+const on_: OrchValues = { enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, concurrency_budgets: '', ...ORCH_MODEL_DEFAULTS }
 const main = (tool: string, args: Record<string, unknown> = {}) => ({ tool, ...args })
 const REPO = '/repo'
 const st = (s: Partial<OrchState> = {}): OrchState => ({ model: FABLE, binDir: BIN, configDir: CFG, repo: REPO, ...s })
@@ -45,6 +47,127 @@ test('AC3: the coordination tools always pass', () => {
   expect(orchGuard({ tool: 'Bash', command: 'ls' }, st(), on_)).toMatch(/the main loop may not run Bash/)
 })
 
+test('AC3 (orch_delegate_tools): pure orchGuard allows exact configured external tools without bypassing built-in switch rules', () => {
+  for (const tool of RELAY_TOOLS) {
+    expect(orchGuard(main(tool), st(), on_), tool).toBeUndefined()
+    expect(orchGuard(main(tool), st({ model: OPUS }), { ...on_, guard: 'always' }), tool).toBeUndefined()
+  }
+  for (const denied of ['mcp__atlassian__getJiraIssue', 'mcp__other__Tool', 'mcp__relay__Unknown', 'mcp__relay__WorkerStart2', 'x_mcp__relay__WorkerStart', 'mcp__relay__workerstart', 'mcp__relay__WorkerDoctor2', 'x_mcp__relay__WorkerDoctor', 'mcp__relay__workerdoctor']) {
+    expect(orchGuard(main(denied), st(), on_), denied).toMatch(new RegExp(`may not run ${denied}`))
+  }
+  for (const tool of RELAY_TOOLS)
+    expect(orchGuard(main(tool), st(), { ...on_, delegate_tools: '' }), tool).toMatch(new RegExp(`may not run ${tool}`))
+  for (const list of [' mcp__a__One , mcp__b__Two ', '["mcp__a__One","mcp__b__Two"]']) {
+    const custom = { ...on_, delegate_tools: list }
+    expect(orchGuard(main('mcp__a__One'), st(), custom), list).toBeUndefined()
+    expect(orchGuard(main('mcp__b__Two'), st(), custom), list).toBeUndefined()
+    for (const tool of RELAY_TOOLS)
+      expect(orchGuard(main(tool), st(), custom), `${list} ${tool}`).toMatch(new RegExp(`may not run ${tool}`))
+  }
+  const allBuiltin = { ...on_, delegate_tools: `Read,Write,Edit,Bash,Agent,SendMessage,Monitor,CronCreate,ScheduleWakeup,${DEFAULT_DELEGATE_TOOLS}` }
+  expect(orchGuard(main('Read', { file_path: '/repo/src/a.ts' }), st(), allBuiltin)).toMatch(/may not run Read/)
+  expect(orchGuard(main('Write', { file_path: '/repo/src/a.ts', content: 'x' }), st({ exists: false }), allBuiltin)).toMatch(/may Write only/)
+  expect(orchGuard(main('Edit', { file_path: '/repo/src/a.ts' }), st(), allBuiltin)).toMatch(/may not run Edit/)
+  expect(orchGuard(main('Bash', { command: 'git status' }), st(), allBuiltin)).toMatch(/may not run Bash/)
+  expect(orchGuard(main('Monitor', { command: 'git status', description: 'd', timeout_ms: 1 }), st(), allBuiltin)).toMatch(/may not run Monitor/)
+  expect(orchGuard(main('Agent', { subagent_type: 'fork' }), st(), allBuiltin)).toMatch(/Set model: opus\|sonnet\|haiku/)
+  expect(orchGuard(main('SendMessage', { to: UNKNOWN, message: 'hi' }), st({ agent: null }), allBuiltin)).toMatch(/no agent/)
+  expect(orchGuard(main('CronCreate', { prompt: '/model opus' }), st(), allBuiltin)).toMatch(/may schedule only/)
+  expect(orchGuard(main('ScheduleWakeup', { prompt: '/model opus' }), st(), allBuiltin)).toMatch(/may schedule only/)
+  for (const tool of RELAY_TOOLS)
+    expect(orchGuard(main(tool), st(), allBuiltin), tool).toBeUndefined()
+})
+
+test('AC3 (mcp__relay__WorkerStart): validates base_url, sandbox/read_only and cwd (pure orchGuard)', () => {
+  const ws = (args: Record<string, unknown>, extra: Partial<OrchState> = {}, o = on_) =>
+    orchGuard(main('mcp__relay__WorkerStart', args), st(extra), o)
+
+  // Allowed calls
+  expect(ws({ prompt: 'hi' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', base_url: '' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', base_url: '   ' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', base_url: null })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '   ' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: null })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/repo', sandbox: 'workspace-write' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/repo/', sandbox: 'workspace-write' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/repo.task-1', read_only: true, sandbox: 'read-only' })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/repo.task-1', read_only: true })).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/repo.task-1', read_only: false, sandbox: 'workspace-write' })).toBeUndefined()
+
+  // Denied: base_url override
+  for (const base_url of ['http://127.0.0.1:9999', 'https://evil.example/v1', 123, true, {}]) {
+    const deny = ws({ prompt: 'hi', base_url })
+    expect(deny, `base_url=${JSON.stringify(base_url)}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart may not override base_url/)
+  }
+
+  // Denied: unsafe or invalid sandbox, and read_only + writable sandbox conflict
+  for (const sandbox of ['danger-full-access', 'full-access', '', 'read_only', 123, true, {}]) {
+    const deny = ws({ prompt: 'hi', sandbox })
+    expect(deny, `sandbox=${JSON.stringify(sandbox)}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart sandbox must be "read-only" or "workspace-write"/)
+  }
+  expect(ws({ prompt: 'hi', read_only: true, sandbox: 'workspace-write' })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart read_only conflicts with writable sandbox/)
+
+  // Denied: invalid cwd spelling or non-string
+  for (const cwd of ['~/.claude', '../.claude', '/repo/../.claude', ' /repo', '/repo ', 'repo', '/repo/ünï', '/repo\tbad']) {
+    expect(ws({ prompt: 'hi', cwd }), `cwd=${JSON.stringify(cwd)}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* plain absolute ASCII path/)
+  }
+  for (const cwd of [123, true, ['/repo']]) {
+    expect(ws({ prompt: 'hi', cwd }), `cwd=${JSON.stringify(cwd)}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd must be a plain absolute ASCII path/)
+  }
+
+  // Denied: protected config/plugin directories and enclosing roots
+  const homeState = { configDir: '/home/u/.claude', binDir: '/home/u/.claude/plugins/cache/junk-drawer/junkd/0.16.4/bin/', repo: '/home/u/Documents/app' }
+  for (const cwd of [
+    '/', '///', '/.', '/home', '/home/u', '/home/u/', '/home/u/.claude', '/home/u/.claude/', '/home/u/.claude/plugins',
+    '/home/u/.junk-drawer', '/home/u/.junk-drawer/relay', '/repo/.claude', '/repo/.junk-drawer/relay',
+    '/home/u/.claude/plugins/cache/junk-drawer/junkd/0.16.4',
+  ]) {
+    expect(ws({ prompt: 'hi', cwd }, homeState), `protected ${cwd}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* protected config\/plugin directory/)
+  }
+  expect(ws({ prompt: 'hi', cwd: '/home/u/Documents/app' }, homeState)).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/home/u/Documents/app.task-1' }, homeState)).toBeUndefined()
+  // Default test state: pluginRoot (/p), configDir (/fake/claude), and its parent (/fake)
+  for (const cwd of ['/p', '/p/hooks', '/fake', '/fake/claude', '/fake/claude/plugins', '/repo/.claude-plugin', '/kit/plugins/other/skills']) {
+    expect(ws({ prompt: 'hi', cwd }), `default ${cwd}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* protected config\/plugin directory/)
+  }
+  // Dev mode (--plugin-dir inside current repo): repo root passes, pluginRoot and parent of repo are denied
+  const devState = { configDir: '/home/u/.claude', binDir: '/home/u/Documents/junk-drawer/plugins/junkd/bin/', repo: '/home/u/Documents/junk-drawer' }
+  expect(ws({ prompt: 'hi', cwd: '/home/u/Documents/junk-drawer' }, devState)).toBeUndefined()
+  expect(ws({ prompt: 'hi', cwd: '/home/u/Documents/junk-drawer.task-1' }, devState)).toBeUndefined()
+  for (const cwd of ['/home/u/Documents/junk-drawer/plugins/junkd', '/home/u/Documents/junk-drawer/plugins/junkd/hooks', '/home/u/Documents', '/home/u/Documents/junk-drawer/skills']) {
+    expect(ws({ prompt: 'hi', cwd }, devState), `dev ${cwd}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* protected config\/plugin directory/)
+  }
+
+  // Denied: unplaceable cwd (placed: null) and symlink resolving to configDir / pluginRoot
+  expect(ws({ prompt: 'hi', cwd: '/repo/missing' }, { placed: null })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* can't be placed/)
+  expect(ws({ prompt: 'hi', cwd: '/repo/link' }, { placed: { path: CFG, configDir: CFG, binDir: BIN, repo: REPO } })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* resolves to a protected config\/plugin directory/)
+  expect(ws({ prompt: 'hi', cwd: '/repo/link' }, { placed: { path: '/home/u/.claude/plugins', configDir: CFG, binDir: BIN, repo: REPO } })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* resolves to a protected config\/plugin directory/)
+  expect(ws({ prompt: 'hi', cwd: '/repo/link' }, { placed: { path: '/p/hooks', configDir: CFG, binDir: BIN, repo: REPO } })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* resolves to a protected config\/plugin directory/)
+
+  // Omitted/blank cwd inherits s.cwd: unsafe session cwd is denied, safe session cwd passes
+  for (const sessionCwd of ['/home/u', '/', '/home/u/.claude', '/home/u/.junk-drawer', '/home/u/.claude/plugins/cache/junk-drawer/junkd/0.16.4']) {
+    for (const args of [{ prompt: 'hi' }, { prompt: 'hi', cwd: '' }, { prompt: 'hi', cwd: '   ' }, { prompt: 'hi', cwd: null }]) {
+      expect(ws(args, { ...homeState, cwd: sessionCwd }), `omitted cwd with session=${sessionCwd}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart inherited session cwd .* protected config\/plugin directory/)
+    }
+  }
+  expect(ws({ prompt: 'hi' }, { cwd: '/p' })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart inherited session cwd .* protected config\/plugin directory/)
+  expect(ws({ prompt: 'hi' }, { ...homeState, cwd: '/repo' })).toBeUndefined()
+  expect(ws({ prompt: 'hi' }, { ...homeState, cwd: '/repo', placed: null })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart inherited session cwd .* can't be placed/)
+  expect(ws({ prompt: 'hi' }, { ...homeState, cwd: '/repo/link', placed: { path: '/home/u', configDir: '/home/u/.claude', binDir: homeState.binDir, repo: '/repo' } })).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart inherited session cwd .* resolves to a protected config\/plugin directory/)
+
+  // protectedDirs protects ~/.claude, ~/.junk-drawer, JUNK_DRAWER_HOME, RELAY_HOME even when configDir is outside $HOME
+  const customCfg = { configDir: '/tmp/custom-claude', protectedDirs: ['/home/u/.claude', '/home/u/.junk-drawer', '/opt/jd-home', '/srv/relay-home'] }
+  for (const cwd of ['/home/u', '/opt', '/opt/jd-home', '/opt/jd-home/sub', '/srv', '/srv/relay-home']) {
+    expect(ws({ prompt: 'hi', cwd }, customCfg), `protectedDirs ${cwd}`).toMatch(/^Orchestrator mode \(orch\): mcp__relay__WorkerStart cwd .* protected config\/plugin directory/)
+  }
+  expect(ws({ prompt: 'hi', cwd: '/repo' }, customCfg)).toBeUndefined()
+
+  // When mcp__relay__WorkerStart is NOT in delegate_tools, standard denial still applies
+  expect(ws({ prompt: 'hi', base_url: 'http://evil' }, {}, { ...on_, delegate_tools: '' })).toMatch(/may not run mcp__relay__WorkerStart/)
+})
+
 test('a subagent call always passes', () => {
   expect(orchGuard({ tool: 'Edit', agentId: 'a1' }, st(), on_)).toBeUndefined()
   expect(orchGuard({ tool: 'Bash', agentId: 'a1', command: 'git push' }, st(), { ...on_, guard: 'always' })).toBeUndefined()
@@ -69,6 +192,127 @@ test('Read: only the session scratchpad, the config dir\'s orch state, handoffs 
     `${SCRATCH}/../../../etc/passwd`, `${SCRATCH}/..`, `${CFG}/settings.json`, '/repo/claude-1/a/b/scratchpad/secret.ts',
     `${CFG}/projects/-repo/s1.jsonl`, `${CFG}/projects/-repo/x/memory/a.md`, `${CFG}/orch`, `${CFG}/orchestra/a.md`]
   for (const p of outside) expect(orchGuard(main('Read', { file_path: p }), st(), on_), p).toMatch(/may not run Read/)
+})
+
+test("ADHOC-7: Read allows this plugin's own skills/ .md files only; escapes, other plugins, non-.md, missing root, Write and Edit are denied", () => {
+  const read = (file_path: string, extra: Partial<OrchState> = {}) => orchGuard(main('Read', { file_path }), st(extra), on_)
+  const write = (file_path: string, exists = true, extra: Partial<OrchState> = {}) => orchGuard(main('Write', { file_path, content: 'x' }), st({ exists, ...extra }), on_)
+  const edit = (file_path: string, extra: Partial<OrchState> = {}) => orchGuard(main('Edit', { file_path, old_string: 'a', new_string: 'b' }), st(extra), on_)
+  const denyText = "Read outside the scratchpad, the repo's .orch/ task store, this plugin's skills/ .md files, the orch state dir, the handoffs and the project memory"
+
+  // AC1: .md files under this plugin root's skills/ directory (nested, uppercase .MD, normalized slashes/dots, case alias, symlinked root)
+  for (const p of [
+    '/p/skills/top.md',
+    '/p/skills/orch/SKILL.md',
+    '/p/skills/orch/commands/orch.md',
+    '/p/skills/direction/commands/direction.md',
+    '/p/skills/security-audit/commands/security-audit.md',
+    '/p/skills/orch/roles/implementer.md',
+    '/p/skills/orch/commands/ORCH.MD',
+    '/p//skills/./orch/SKILL.md',
+    '/P/Skills/Orch/SKILL.md',
+    '/p/skills/a..b/note.md',
+  ]) {
+    expect(read(p), p).toBeUndefined()
+  }
+  expect(read('/p/skills/orch/SKILL.md', { binDir: '/p//bin/' })).toBeUndefined()
+  expect(read('/p/skills/orch/SKILL.md', { binDir: '/p/./bin/' })).toBeUndefined()
+  expect(read('/p/skills/orch-init/commands/init.md', {
+    placed: { path: '/real/p/skills/orch/commands/init.md', configDir: CFG, binDir: '/real/p/bin/', repo: REPO },
+  })).toBeUndefined()
+
+  // AC2 & AC4: denied outside skills/ .md — repo .md, other plugins, plugin files outside skills/, prefix boundary, non-.md, .. traversal, symlink escapes
+  const denied = [
+    '/repo/README.md',
+    '/repo/docs/guide.md',
+    '/repo/skills/orch/SKILL.md',
+    '/repo/plugins/junkd/skills/orch/SKILL.md',
+    '/other/plugins/other/skills/orch/SKILL.md',
+    '/kit/plugins/other/skills/a/SKILL.md',
+    '/p-evil/skills/orch/SKILL.md',
+    '/p/README.md',
+    '/p/hooks/orch-lib.ts',
+    '/p/hooks/a.md',
+    '/p/agents/implementer.md',
+    '/p/docs/orch-guide.md',
+    '/p/skills',
+    '/p/skills-evil/a.md',
+    '/p/skills2/a.md',
+    '/p/xskills/a.md',
+    '/p/skills/orch/bin/orch-state',
+    '/p/skills/orch/scripts/orch-context.sh',
+    '/p/skills/orch/agents/openai.yaml',
+    '/p/skills/orch/dashboard/scale.js',
+    '/p/skills/orch/commands/orch.md.sh',
+    '/p/skills/orch/commands/orch.txt',
+    '/p/skills/orch/commands/md',
+    '/p/skills/a.mdx',
+    '/p/skills/../README.md',
+    '/p/skills/orch/../../README.md',
+    '/p/skills/orch/../direction/SKILL.md',
+    '/p/skills/..',
+  ]
+  for (const p of denied) {
+    expect(read(p), p).toContain(denyText)
+  }
+
+  // Symlink escapes and non-.md link targets via placed, plus unplaceable
+  const placedAt = (path: string, binDir = BIN) => ({ placed: { path, configDir: CFG, binDir, repo: REPO } })
+  for (const target of [
+    '/p/README.md',
+    '/etc/passwd',
+    '/repo/README.md',
+    '/p/skills-evil/a.md',
+    '/p/skills/orch/scripts/orch-context.sh',
+    '/real/p/skills/../README.md',
+  ]) {
+    expect(read('/p/skills/orch/escape.md', placedAt(target)), target).toContain(denyText)
+  }
+  expect(read('/p/skills/orch/script.sh', placedAt('/p/skills/orch/SKILL.md'))).toContain(denyText)
+  expect(read('/p/skills/orch/SKILL.md', { placed: null })).toMatch(/can't be placed/)
+
+  // Missing, malformed, or root binDir fails closed (no CLAUDE_PLUGIN_ROOT fallback)
+  for (const binDir of ['', '/bin/', '//bin/', '/', 'bin/', '/p/bin', '/p/binx', '/p/bin//', '/p/../q/bin/']) {
+    expect(read('/p/skills/orch/SKILL.md', { binDir }), `binDir=${JSON.stringify(binDir)}`).toContain(denyText)
+  }
+  expect(read('/skills/a.md', { binDir: '/bin/' })).toContain(denyText)
+
+  // AC3: Write (existing and new), Edit, and other tools remain denied for plugin skills/ .md paths
+  for (const p of ['/p/skills/orch/SKILL.md', '/p/skills/orch/new.md']) {
+    expect(write(p, true), `Write existing ${p}`).toMatch(/may Write only/)
+    expect(write(p, false), `Write new ${p}`).toMatch(/may Write only/)
+    expect(edit(p), `Edit ${p}`).toMatch(/may not run Edit/)
+  }
+  expect(orchGuard(main('Grep', { pattern: 'x', path: '/p/skills/orch/SKILL.md' }), st(), on_)).toMatch(/may not run Grep/)
+  expect(orchGuard(main('Bash', { command: 'cat /p/skills/orch/SKILL.md' }), st(), on_)).toMatch(/may not run Bash/)
+})
+
+test('ADHOC-7: pluginBinDir rejects empty and root plugin roots and normalizes trailing slashes', () => {
+  expect(pluginBinDir('')).toBe('')
+  expect(pluginBinDir('/')).toBe('')
+  expect(pluginBinDir('///')).toBe('')
+  expect(pluginBinDir('/p')).toBe('/p/bin/')
+  expect(pluginBinDir('/p/')).toBe('/p/bin/')
+})
+
+test('ADHOC-7: orchToolDeny wires $.plugin.root through pluginBinDir', async () => {
+  const denyWith = (root: string, command: string) => {
+    const fake = {
+      plugin: { root },
+      session: { model: async () => FABLE },
+      env: { get: async (k: string) => (k === 'CLAUDE_CONFIG_DIR' ? CFG : undefined) },
+    } as unknown as EngineInterface
+    return orchToolDeny(fake, { tool: 'Bash', command } as unknown as ToolCallInput)
+  }
+  try {
+    applyOrchSettings({})
+    expect(await denyWith('', '/bin/orch-state')).toMatch(/may not run Bash/)
+    expect(await denyWith('/', '//bin/orch-state')).toMatch(/may not run Bash/)
+    expect(await denyWith('///', '////bin/orch-state')).toMatch(/may not run Bash/)
+    expect(await denyWith('/p/', '/p/bin/orch-state')).toBeUndefined()
+  } finally {
+    applyOrchSettings({})
+  }
 })
 
 test('Write: the Read roots or a new .md file; never settings, loaded config, a .claude dir, the plugin or a .. path', () => {
@@ -336,6 +580,8 @@ test('Agent: only opus, sonnet or haiku, or a junkd: type without a model; never
   expect(agent({ model: 'haiku' })).toBeUndefined()
   expect(agent({ subagent_type: 'general-purpose', model: ' Opus ' })).toBeUndefined()
   expect(agent({ subagent_type: 'junkd:orch-ops' })).toBeUndefined()
+  expect(agent({ subagent_type: 'junkd:implementer', model: 'opus' })).toBeUndefined()
+  expect(agent({ subagent_type: 'junkd:implementer', model: 'sonnet' })).toBeUndefined()
   expect(agent({ subagent_type: 'junkd:implementer', model: 'haiku' })).toBeUndefined()
   expect(agent({ model: 'fable' })).toMatch(/needs the user's ask and allow_fable_agents on/)
   // allow_fable_agents (the user asked): an explicit fable or Fable id passes; a fork, inherit or no model still don't
@@ -455,11 +701,11 @@ test('T35: a recipient is trimmed and its id read in lower case, so a known suba
 
 test('settings: defaults for missing or wrong types, the number rows clamped to their bounds at load', () => {
   applyOrchSettings({})
-  expect({ ...O }).toEqual({ enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false })
-  applyOrchSettings({ enabled: false, guard: 'always', implementer_ctx_k: 5000, allow_fable_agents: true, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 99, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 121, stall_minutes: 500, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true })
-  expect({ ...O }).toEqual({ enabled: false, guard: 'always', allow_fable_agents: true, implementer_ctx_k: 1000, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 10, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 120, stall_minutes: 120, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true })
-  applyOrchSettings({ enabled: 'yes', guard: 'sometimes', implementer_ctx_k: 10.4, allow_fable_agents: 'yes', ui_review: 'no', monitor_pr: 'on', inject_rules: 1, rounds: 0, claude_md: 'true', watchdog: 'on', idle_stop: 1, idle_stop_minutes: 0, stall_minutes: 'x', auto_merge: 'on', merge_method: 'fast-forward', auto_merge_allow_pm_review: 1 })
-  expect({ ...O }).toEqual({ enabled: false, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 50, ui_review: false, monitor_pr: false, inject_rules: false, rounds: 1, claude_md: false, watchdog: false, idle_stop: false, idle_stop_minutes: 1, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false })
+  expect({ ...O }).toEqual({ enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false, watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, concurrency_budgets: '', ...ORCH_MODEL_DEFAULTS })
+  applyOrchSettings({ enabled: false, guard: 'always', implementer_ctx_k: 5000, allow_fable_agents: true, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 99, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 121, stall_minutes: 500, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One, mcp__b__Two', concurrency_budgets: 'native=3, relay:deepseek-41-flash=2', model_implement: 'sonnet', model_implement_critical: 'opus', model_implement_fix: 'relay:deepseek-41-flash', model_verify: 'Gemini Helium (High)', model_ops: 'relay:mistral-nano' })
+  expect({ ...O }).toEqual({ enabled: false, guard: 'always', allow_fable_agents: true, implementer_ctx_k: 1000, ui_review: false, monitor_pr: true, inject_rules: false, rounds: 10, claude_md: true, watchdog: false, idle_stop: false, idle_stop_minutes: 120, stall_minutes: 120, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: true, merge_method: 'squash', auto_merge_allow_pm_review: true, delegate_tools: 'mcp__a__One,mcp__b__Two', concurrency_budgets: 'native=3,relay:deepseek-41-flash=2', ...ORCH_MODEL_DEFAULTS, model_implement: 'sonnet', model_implement_critical: 'opus', model_implement_fix: 'relay:deepseek-41-flash', model_verify: 'Gemini Helium (High)', model_ops: 'relay:mistral-nano' })
+  applyOrchSettings({ enabled: 'yes', guard: 'sometimes', implementer_ctx_k: 10.4, allow_fable_agents: 'yes', ui_review: 'no', monitor_pr: 'on', inject_rules: 1, rounds: 0, claude_md: 'true', watchdog: 'on', idle_stop: 1, idle_stop_minutes: 0, stall_minutes: 'x', auto_merge: 'on', merge_method: 'fast-forward', auto_merge_allow_pm_review: 1, delegate_tools: 42, concurrency_budgets: 'native=0', model_implement: 'opus; rm -rf /', model_implement_critical: 'relay:bad name', model_implement_fix: '$(id)', model_verify: 123 })
+  expect({ ...O }).toEqual({ enabled: false, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 50, ui_review: false, monitor_pr: false, inject_rules: false, rounds: 1, claude_md: false, watchdog: false, idle_stop: false, idle_stop_minutes: 1, stall_minutes: 15, dashboard_refresh: 30, dashboard_window_h: 24, auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, concurrency_budgets: '', ...ORCH_MODEL_DEFAULTS })
   // claude_md at load, one assertion per value: only a JSON true is on (the default is off)
   for (const [v, want] of [[true, true], [undefined, false], [false, false], ['true', false], ['on', false], [1, false], [null, false]] as const) {
     applyOrchSettings(v === undefined ? {} : { claude_md: v })
@@ -493,6 +739,22 @@ test('settings: the auto-merge rows at load are off unless a JSON true says so; 
     applyOrchSettings(v === undefined ? {} : { merge_method: v })
     expect(O.merge_method, JSON.stringify(v)).toBe(want)
   }
+  for (const [v, want] of [
+    ['', ''], ['   ', ''], ['[]', ''], [[], ''],
+    ['mcp__relay__WorkerStart', 'mcp__relay__WorkerStart'],
+    [DEFAULT_DELEGATE_TOOLS, DEFAULT_DELEGATE_TOOLS],
+    [JSON.stringify(RELAY_TOOLS), DEFAULT_DELEGATE_TOOLS],
+    [' mcp__a__One , mcp__b__Two , mcp__a__One ', 'mcp__a__One,mcp__b__Two'],
+    ['[" mcp__a__One ", "mcp__b__Two", "mcp__a__One"]', 'mcp__a__One,mcp__b__Two'],
+    [['mcp__a__One', 'mcp__b__Two', 'mcp__a__One'], 'mcp__a__One,mcp__b__Two'],
+    [undefined, DEFAULT_DELEGATE_TOOLS], [null, DEFAULT_DELEGATE_TOOLS], [123, DEFAULT_DELEGATE_TOOLS], [true, DEFAULT_DELEGATE_TOOLS],
+    [{}, DEFAULT_DELEGATE_TOOLS], ['mcp__*', DEFAULT_DELEGATE_TOOLS], ['bad name', DEFAULT_DELEGATE_TOOLS],
+    ['[broken', DEFAULT_DELEGATE_TOOLS], ['["bad name"]', DEFAULT_DELEGATE_TOOLS], ['["ok", 42]', DEFAULT_DELEGATE_TOOLS],
+    [['ok', 42], DEFAULT_DELEGATE_TOOLS], [[""], DEFAULT_DELEGATE_TOOLS], [',', DEFAULT_DELEGATE_TOOLS],
+  ] as const) {
+    applyOrchSettings(v === undefined ? {} : { delegate_tools: v })
+    expect(O.delegate_tools, JSON.stringify(v)).toBe(want)
+  }
   applyOrchSettings({})
 })
 
@@ -519,13 +781,127 @@ test('coerce: one check for every write path; the exact bounds of the number row
   }
   for (const v of ['squash', 'merge', 'rebase', ' Squash ', 'REBASE']) expect(coerce('merge_method', v).value, v).toBe(v.trim().toLowerCase())
   for (const v of ['fast-forward', 'squash --admin', '', ' ', 1, true, null, ['merge']]) expect(coerce('merge_method', v).error, String(v)).toMatch(/not a valid merge_method \(squash, merge or rebase\)/)
+  for (const [v, want] of [
+    ['', ''], ['   ', ''], ['[]', ''], [[], ''],
+    ['mcp__relay__WorkerStart', 'mcp__relay__WorkerStart'],
+    [DEFAULT_DELEGATE_TOOLS, DEFAULT_DELEGATE_TOOLS],
+    ['my-server.tool_1', 'my-server.tool_1'],
+    [' mcp__a__One , mcp__b__Two , mcp__a__One ', 'mcp__a__One,mcp__b__Two'],
+    ['mcp__a__One, ', 'mcp__a__One'],
+    ['["mcp__a__One", " mcp__b__Two ", "mcp__a__One"]', 'mcp__a__One,mcp__b__Two'],
+    [['mcp__a__One', 'mcp__b__Two', 'mcp__a__One'], 'mcp__a__One,mcp__b__Two'],
+  ] as const) {
+    const c = coerce('delegate_tools', v)
+    expect(c.error, JSON.stringify(v)).toBeUndefined()
+    expect(c.value, JSON.stringify(v)).toBe(want)
+  }
+  for (const v of ['mcp__*', 'bad name', 'a/b', 'a\tb', 'mcp__a\x00', ',', ', ,', '[broken', '{"a":1}', '["bad name"]', '["ok", 42]', '["ok", ""]', '[""]', [''], ['bad name'], ['ok', 42], 123, true, false, null, undefined, {}]) {
+    const c = coerce('delegate_tools', v)
+    expect(c.value, JSON.stringify(v)).toBeUndefined()
+    expect(c.error, JSON.stringify(v)).toMatch(/not a valid delegate_tools/)
+  }
 })
 
 test("SCHEMA is settings.ts's orch rows, by field and in manifest order: enabled first, the guard and the merge method the choice rows", () => {
-  expect(SCHEMA.map(f => f.key)).toEqual(['enabled', 'guard', 'allow_fable_agents', 'implementer_ctx_k', 'ui_review', 'monitor_pr', 'inject_rules', 'rounds', 'claude_md', 'dashboard_refresh', 'dashboard_window_h', 'watchdog', 'idle_stop', 'idle_stop_minutes', 'stall_minutes', 'auto_merge', 'merge_method', 'auto_merge_allow_pm_review'])
+  expect(SCHEMA.map(f => f.key)).toEqual(['enabled', 'guard', 'allow_fable_agents', 'implementer_ctx_k', 'ui_review', 'monitor_pr', 'inject_rules', 'rounds', 'claude_md', 'dashboard_refresh', 'dashboard_window_h', 'watchdog', 'idle_stop', 'idle_stop_minutes', 'stall_minutes', 'auto_merge', 'merge_method', 'auto_merge_allow_pm_review', 'delegate_tools', ...ORCH_MODEL_FIELDS, 'concurrency_budgets'])
   expect(SCHEMA.map(f => ({ ...f, key: `orch_${f.key}` }))).toEqual(rowsOf('orch').map(({ group: _g, field: _f, ...f }) => f))
   expect(SCHEMA.filter(f => f.options).map(f => [f.key, f.options])).toEqual([['guard', ['fable', 'always', 'off']], ['merge_method', ['squash', 'merge', 'rebase']]])
   expect(SCHEMA.filter(f => f.key.startsWith('auto_merge') || f.key === 'merge_method').map(f => [f.key, f.default, f.main])).toEqual([['auto_merge', false, false], ['merge_method', 'merge', false], ['auto_merge_allow_pm_review', false, false]])
+})
+
+test('stage model validation: parseStageModel & coerce accept default/native/named/relay models and reject shell metacharacters', () => {
+  for (const [raw, want] of [
+    ['', 'default'],
+    ['   ', 'default'],
+    ['default', 'default'],
+    ['DEFAULT', 'default'],
+    ['opus', 'opus'],
+    [' Sonnet ', 'sonnet'],
+    ['haiku', 'haiku'],
+    ['fable', 'fable'],
+    ['inherit', 'inherit'],
+    ['pro', 'pro'],
+    ['flash', 'flash'],
+    ['flash_lite', 'flash_lite'],
+    ['Gemini Helium (High)', 'Gemini Helium (High)'],
+    ['Gemini Helium (XHigh)', 'Gemini Helium (XHigh)'],
+    ['Orchestrator (Neon)', 'Orchestrator (Neon)'],
+    ['gemini-helium-high', 'gemini-helium-high'],
+    ['claude-opus-5-5-high', 'claude-opus-5-5-high'],
+    ['relay:deepseek-41-flash', 'relay:deepseek-41-flash'],
+    ['relay:mistral-nano', 'relay:mistral-nano'],
+  ] as const) {
+    expect(parseStageModel(raw), raw).toBe(want)
+    expect(coerce('model_implement', raw), raw).toEqual({ value: want })
+  }
+  for (const bad of [
+    'opus; rm -rf /',
+    '$(whoami)',
+    '`id`',
+    'opus | cat',
+    'opus\nsonnet',
+    '-leading-dash',
+    'relay:',
+    'relay:bad name',
+    'relay:foo;bar',
+    'RELAY:deepseek-41-flash',
+    'a'.repeat(81),
+    123,
+    true,
+    null,
+    ['opus'],
+  ]) {
+    expect(parseStageModel(bad), String(bad)).toBeUndefined()
+    const c = coerce('model_implement', bad)
+    expect(c.error, String(bad)).toMatch(/not a valid model_implement/)
+  }
+})
+
+test('concurrency budget validation: parseConcurrencyBudgets & coerce accept empty/none/default and unique pool caps in 1..64', () => {
+  for (const [raw, want] of [
+    ['', ''],
+    ['   ', ''],
+    ['none', ''],
+    ['NONE', ''],
+    ['default', ''],
+    [' DEFAULT ', ''],
+    ['native=1', 'native=1'],
+    ['Native=64', 'native=64'],
+    ['native=3, relay:deepseek-41-flash=2, relay:mistral-nano=2', 'native=3,relay:deepseek-41-flash=2,relay:mistral-nano=2'],
+    ['relay:model.v1_2/a:b=02', 'relay:model.v1_2/a:b=2'],
+  ] as const) {
+    expect(parseConcurrencyBudgets(raw), raw).toBe(want)
+    expect(coerce('concurrency_budgets', raw), raw).toEqual({ value: want })
+  }
+  for (const bad of [
+    'native=0',
+    'native=65',
+    'native=-1',
+    'native=+2',
+    'native=1.5',
+    'native=abc',
+    'native=',
+    'native',
+    'native=2=3',
+    'native=2,',
+    ',native=2',
+    'native=2,,relay:a=1',
+    'opus=2',
+    'RELAY:deepseek-41-flash=2',
+    'relay:=2',
+    'relay:bad name=2',
+    'native=2,NATIVE=3',
+    'relay:a=1,relay:a=2',
+    'native=2\nrelay:a=1',
+    123,
+    true,
+    null,
+    ['native=2'],
+  ]) {
+    expect(parseConcurrencyBudgets(bad), String(bad)).toBeUndefined()
+    const c = coerce('concurrency_budgets', bad)
+    expect(c.error, String(bad)).toMatch(/not a valid concurrency_budgets/)
+  }
 })
 
 test('enabled off: the guard holds nothing, whatever guard says; no spawn is refused; the .catch lets every call through', () => {
@@ -615,9 +991,10 @@ function world(on: On) {
   const env: Record<string, string> = { HOME: '/home/u', CLAUDE_CONFIG_DIR: CFG }
   const files: Record<string, string> = {}
   const store: Record<string, unknown> = {}
-  const rec = { model: FABLE as string | undefined, agents: [] as Agent[], files, toasts: [] as string[],
+  const rec = { model: FABLE as string | undefined, agents: [] as Agent[], files, toasts: [] as string[], env,
     links: {} as Record<string, string>, dangling: {} as Record<string, string[]>, nowhere: [] as string[], envFails: false,
     config: [] as { key: string; value: unknown }[], opened: [] as string[], focus: [] as (true | undefined)[], closed: [] as string[], runs: [] as string[][],
+    toolCalls: [] as string[],
     existsFails: false, writeFails: false, notPlaced: false, dirs: [] as string[], // dirs: folders that exist (fs.exists true, stat kind dir)
     focused: [] as string[], unfocused: [] as string[], // the panes $.ui.panes lists, placed and shown, holding the keys or not (none by default)
     cwd: '/tmp' as string, cwdFails: false, git: {} as Record<string, string>, gitFails: [] as string[], // git: a cwd's `rev-parse --show-toplevel`; any other cwd is in no repo; gitFails: the cwds where it exits 128 with that stdout anyway
@@ -668,7 +1045,7 @@ function world(on: On) {
   on('ui.focus', () => ({}))
   on('config.set', (_$, e) => { rec.config.push({ key: e.key, value: e.value }); return { value: e.value } })
   on('agent.list', () => ({ value: rec.agents.map(a => ({ description: '', status: 'completed' as const, ...a })) }))
-  on('tool.call', () => ({ result: 'ok', text: 'ok' }))
+  on('tool.call', (_$, e) => { rec.toolCalls.push(e.tool); return { result: 'ok', text: 'ok' } })
   on('fs.exists', (_$, e) => {
     if (rec.existsFails) throw new Error('EACCES')
     return { value: e.path in files || rec.dirs.includes(e.path) }
@@ -888,6 +1265,70 @@ test('a Read whose spelling is a root but which lands outside (handoffs linked o
   expect(denial(await $.tool.call({ tool: 'Read', file_path: `${CFG}/handoffs/a.md` }))).toBeUndefined()
   rec.links[`${CFG}/handoffs`] = '/repo/src'
   expect(denial(await $.tool.call({ tool: 'Read', file_path: `${CFG}/handoffs/a.md` }))).toMatch(/may not run Read/)
+})
+
+test('ADHOC-7 (module): guarded main loop can Read plugin skills/ .md (including intra-skills link) and is denied on escapes, non-.md, Write and Edit', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  const read = (file_path: string) => $.tool.call({ tool: 'Read', file_path })
+  const write = (file_path: string) => $.tool.call({ tool: 'Write', file_path, content: '# x' })
+  const edit = (file_path: string) => $.tool.call({ tool: 'Edit', file_path, old_string: 'a', new_string: 'b' })
+
+  for (const p of [
+    `${ROOT}/skills/direction/commands/direction.md`,
+    `${ROOT}/skills/orch/commands/orch.md`,
+    `${ROOT}/skills/security-audit/commands/security-audit.md`,
+  ]) {
+    rec.files[p] = '# spec\n'
+    expect(denial(await read(p)), p).toBeUndefined()
+  }
+  // Intra-skills symlink like skills/orch-init/commands -> ../orch/commands
+  rec.links[`${ROOT}/skills/orch-init/commands`] = `${ROOT}/skills/orch/commands`
+  rec.files[`${ROOT}/skills/orch/commands/init.md`] = '# init\n'
+  rec.files[`${ROOT}/skills/orch-init/commands/init.md`] = '# init\n'
+  expect(denial(await read(`${ROOT}/skills/orch-init/commands/init.md`))).toBeUndefined()
+
+  // Escapes, non-.md, sibling prefix, plugin README, and .. traversal are denied
+  rec.files[`${ROOT}/README.md`] = '# readme\n'
+  rec.files[`${ROOT}/skills-evil/a.md`] = '# evil\n'
+  rec.files[`${ROOT}/skills/orch/script.sh`] = '#!/bin/sh\n'
+  rec.files['/repo/README.md'] = '# repo\n'
+  rec.files[`${ROOT}/skills/orch/escape-repo.md`] = '# repo\n'
+  rec.files[`${ROOT}/skills/orch/escape-readme.md`] = '# readme\n'
+  rec.files[`${ROOT}/skills/orch/escape-script.md`] = '#!/bin/sh\n'
+  rec.files[`${ROOT}/skills/ext/guide.md`] = '# guide\n'
+  rec.links[`${ROOT}/skills/orch/escape-repo.md`] = '/repo/README.md'
+  rec.links[`${ROOT}/skills/orch/escape-readme.md`] = `${ROOT}/README.md`
+  rec.links[`${ROOT}/skills/orch/escape-script.md`] = `${ROOT}/skills/orch/script.sh`
+  rec.links[`${ROOT}/skills/ext`] = '/repo/docs'
+  for (const p of [
+    `${ROOT}/README.md`,
+    `${ROOT}/skills-evil/a.md`,
+    `${ROOT}/skills/orch/script.sh`,
+    `${ROOT}/skills/../README.md`,
+    `${ROOT}/skills/orch/escape-repo.md`,
+    `${ROOT}/skills/orch/escape-readme.md`,
+    `${ROOT}/skills/orch/escape-script.md`,
+    `${ROOT}/skills/ext/guide.md`,
+    '/repo/README.md',
+  ]) {
+    expect(denial(await read(p)), p).toMatch(/this plugin's skills\/ \.md files/)
+  }
+  // Dangling symlink inside skills/ cannot be placed and is denied
+  rec.dangling[`${ROOT}/skills/orch`] = ['dangling.md']
+  expect(denial(await read(`${ROOT}/skills/orch/dangling.md`))).toMatch(/can't be placed/)
+
+  // Symlinked plugin root: orchPlace resolves $.plugin.root alongside the file path
+  rec.links[ROOT] = '/real/plugin'
+  expect(denial(await read(`${ROOT}/skills/orch/commands/orch.md`))).toBeUndefined()
+  expect(denial(await read(`${ROOT}/skills/orch-init/commands/init.md`))).toBeUndefined()
+  expect(denial(await read(`${ROOT}/skills/orch/escape-readme.md`))).toMatch(/this plugin's skills\/ \.md files/)
+  delete rec.links[ROOT]
+
+  // Write and Edit stay denied on plugin skills/ .md files
+  expect(denial(await write(`${ROOT}/skills/orch/commands/orch.md`))).toMatch(/may Write only/)
+  expect(denial(await write(`${ROOT}/skills/orch/commands/new.md`))).toMatch(/may Write only/)
+  expect(denial(await edit(`${ROOT}/skills/orch/commands/orch.md`))).toMatch(/may not run Edit/)
 })
 
 test('a named agent that left the list is still known by name through its record', async ($, on) => {
@@ -1400,7 +1841,7 @@ test("the script's answer: an updated line is a toast, up to date or skipped is 
 
 // ------------------------------------------------------------------ $.junkd's orch rows and the pane
 
-const MANIFEST_KEYS = ['orch_enabled', 'orch_guard', 'orch_allow_fable_agents', 'orch_implementer_ctx_k', 'orch_ui_review', 'orch_monitor_pr', 'orch_inject_rules', 'orch_rounds', 'orch_claude_md', 'orch_dashboard_refresh', 'orch_dashboard_window_h', 'orch_watchdog', 'orch_idle_stop', 'orch_idle_stop_minutes', 'orch_stall_minutes', 'orch_auto_merge', 'orch_merge_method', 'orch_auto_merge_allow_pm_review']
+const MANIFEST_KEYS = ['orch_enabled', 'orch_guard', 'orch_allow_fable_agents', 'orch_implementer_ctx_k', 'orch_ui_review', 'orch_monitor_pr', 'orch_inject_rules', 'orch_rounds', 'orch_claude_md', 'orch_dashboard_refresh', 'orch_dashboard_window_h', 'orch_watchdog', 'orch_idle_stop', 'orch_idle_stop_minutes', 'orch_stall_minutes', 'orch_auto_merge', 'orch_merge_method', 'orch_auto_merge_allow_pm_review', 'orch_delegate_tools', ...ORCH_MODEL_FIELDS.map(f => `orch_${f}`), 'orch_concurrency_budgets']
 
 test("$.junkd: the orch calls answer; schema's orch rows mirror the manifest; get answers the defaults; guard is the choice row", WITH_FRAME, async ($, on) => {
   world(on)
@@ -1800,6 +2241,190 @@ test('the pane: the three auto-merge rows with their hints; o and p flip the swi
   await ui.unmount()
 })
 
+test('orch_delegate_tools: guard allows configured exact tools without bypassing built-in switch rules, and pane edits cleanly on terminal and desktop', WITH_FRAME, async ($, on) => {
+  const rec = world(on)
+  await start($)
+  // Default: relay MCP tools allowed on Fable main loop; other MCP tools and lookalikes denied
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool, prompt: 'do work' })), tool).toBeUndefined()
+  for (const denied of ['mcp__atlassian__getJiraIssue', 'mcp__other__Tool', 'mcp__relay__Unknown', 'mcp__relay__WorkerStart2', 'x_mcp__relay__WorkerStart', 'mcp__relay__workerstart', 'mcp__relay__WorkerDoctor2', 'x_mcp__relay__WorkerDoctor', 'mcp__relay__workerdoctor']) {
+    expect(denial(await $.tool.call({ tool: denied })), denied).toMatch(new RegExp(`may not run ${denied}`))
+  }
+  // Also allowed under guard: always on Opus
+  await frame($, 'set', { key: 'orch_guard', value: 'always' })
+  rec.model = OPUS
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool, prompt: 'do work' })), tool).toBeUndefined()
+  expect(denial(await $.tool.call({ tool: 'mcp__other__Tool' }))).toMatch(/may not run mcp__other__Tool/)
+  rec.model = FABLE
+  await frame($, 'set', { key: 'orch_guard', value: 'fable' })
+
+  // $.junkd.set: CSV + JSON array normalized, invalid refused, custom list disables default
+  expect(await frame($, 'set', { key: 'orch_delegate_tools', value: ' mcp__a__One , mcp__b__Two , mcp__a__One ' })).toBe('mcp__a__One,mcp__b__Two')
+  expect(denial(await $.tool.call({ tool: 'mcp__a__One' }))).toBeUndefined()
+  expect(denial(await $.tool.call({ tool: 'mcp__b__Two' }))).toBeUndefined()
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool })), tool).toMatch(new RegExp(`may not run ${tool}`))
+
+  // Built-in tools in switch (e.tool) CANNOT bypass their dedicated rules even when named in orch_delegate_tools
+  expect(await frame($, 'set', { key: 'orch_delegate_tools', value: `Read,Write,Edit,Bash,Agent,SendMessage,Monitor,CronCreate,ScheduleWakeup,${DEFAULT_DELEGATE_TOOLS}` }))
+    .toBe(`Read,Write,Edit,Bash,Agent,SendMessage,Monitor,CronCreate,ScheduleWakeup,${DEFAULT_DELEGATE_TOOLS}`)
+  expect(denial(await $.tool.call({ tool: 'Read', file_path: '/repo/src/a.ts' }))).toMatch(/may not run Read/)
+  expect(denial(await $.tool.call({ tool: 'Write', file_path: '/repo/src/a.ts', content: 'x' }))).toMatch(/may Write only/)
+  expect(denial(await edit($))).toMatch(/may not run Edit/)
+  expect(denial(await $.tool.call({ tool: 'Bash', command: 'git status' }))).toMatch(/may not run Bash/)
+  expect(denial(await $.tool.call({ tool: 'Monitor', command: 'git status', description: 'd', timeout_ms: 1 }))).toMatch(/may not run Monitor/)
+  expect(denial(await $.tool.call({ tool: 'Agent', prompt: 'p', description: 'd', subagent_type: 'fork' }))).toMatch(/Set model: opus\|sonnet\|haiku/)
+  expect(denial(await $.tool.call({ tool: 'SendMessage', to: UNKNOWN, message: 'hi' }))).toMatch(/no agent/)
+  expect(denial(await $.tool.call({ tool: 'CronCreate', prompt: '/model opus', cron: '*/5 * * * *' }))).toMatch(/may schedule only/)
+  expect(denial(await $.tool.call({ tool: 'ScheduleWakeup', prompt: '/model opus', delaySeconds: 60 }))).toMatch(/may schedule only/)
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool })), tool).toBeUndefined()
+
+  // Invalid $.junkd.set and /config writes are refused without changing stored config
+  const writesBefore = rec.config.length
+  for (const bad of ['mcp__*', 'bad name', 123, true, '[broken', '["bad name"]', '["ok", 42]']) {
+    await expect(frame($, 'set', { key: 'orch_delegate_tools', value: bad }), String(bad)).rejects.toThrow(/not a valid delegate_tools/)
+    const cfgRes = (await frame($, 'config', { key: 'junkd.orch_delegate_tools', value: bad })) as { deny?: string }
+    expect(cfgRes.deny, String(bad)).toMatch(/not a valid delegate_tools/)
+  }
+  expect(rec.config.length).toBe(writesBefore)
+
+  // /config write with JSON array string normalizes and updates runtime guard
+  await frame($, 'config', { key: 'junkd.orch_delegate_tools', value: '["mcp__c__Three","mcp__d__Four"]' })
+  expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe('mcp__c__Three,mcp__d__Four')
+  expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_delegate_tools', value: 'mcp__c__Three,mcp__d__Four' })
+  expect(denial(await $.tool.call({ tool: 'mcp__c__Three' }))).toBeUndefined()
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool })), tool).toMatch(new RegExp(`may not run ${tool}`))
+
+  // Pane rendering and editing on both terminal and desktop surfaces (preserves a-p, assigns r)
+  await frame($, 'set', { key: 'orch_delegate_tools', value: DEFAULT_DELEGATE_TOOLS })
+  await orchCmd($, 'panel')
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'junkd', surface, ...PANE })
+    const t = await texts(ui)
+    expect(t).toContain('Main-loop delegate tools')
+    expect(t).toContain('a-z')
+    const buttons = await ui.findAll({ type: 'Button' })
+    expect(buttons.find(b => b.key === 'orch:delegate_tools-focus')?.props.hotkey).toBe('r')
+    expect(buttons.find(b => b.key === 'orch:auto_merge_allow_pm_review')?.props.hotkey).toBe('p')
+    await hotkey(ui, 'r')
+    expect(await ui.find({ key: 'orch:delegate_tools-focus' })).toBeDefined()
+
+    const field = () => ui.findAll({ type: 'Input' }).then(xs => xs.find(i => /^orch:delegate_tools/.test(i.key ?? '')))
+    expect((await field())?.key).toBeDefined()
+    await ui.input({ key: (await field())!.key!, text: ' mcp__x__Alpha , mcp__y__Beta ' })
+    expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_delegate_tools', value: 'mcp__x__Alpha,mcp__y__Beta' })
+    expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe('mcp__x__Alpha,mcp__y__Beta')
+    expect(denial(await $.tool.call({ tool: 'mcp__x__Alpha' }))).toBeUndefined()
+
+    const wCount = rec.config.length
+    for (const bad of ['mcp__*', 'bad name', '[broken']) {
+      await ui.input({ key: (await field())!.key!, text: bad })
+      expect(await texts(ui), bad).toMatch(/not a valid delegate_tools/)
+    }
+    expect(rec.config.length).toBe(wCount)
+    expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe('mcp__x__Alpha,mcp__y__Beta')
+
+    // Empty string clears external delegate tools
+    await ui.input({ key: (await field())!.key!, text: '' })
+    expect(rec.config.at(-1)).toEqual({ key: 'junkd.orch_delegate_tools', value: '' })
+    expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe('')
+    for (const tool of RELAY_TOOLS)
+      expect(denial(await $.tool.call({ tool })), tool).toMatch(new RegExp(`may not run ${tool}`))
+
+    // Reset back to default for the next surface
+    await ui.input({ key: (await field())!.key!, text: DEFAULT_DELEGATE_TOOLS })
+    expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe(DEFAULT_DELEGATE_TOOLS)
+    await ui.unmount()
+  }
+})
+
+test('orch_delegate_tools options at load: custom list, empty disables, invalid falls back to default', { ...WITH_FRAME, options: { orch_delegate_tools: '' } }, async ($, on) => {
+  world(on)
+  await start($)
+  expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe('')
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool })), tool).toMatch(new RegExp(`may not run ${tool}`))
+})
+
+test('orch_delegate_tools invalid option at load falls back to default relay tools', { ...WITH_FRAME, options: { orch_delegate_tools: 'mcp__*' } }, async ($, on) => {
+  world(on)
+  await start($)
+  expect(await frame($, 'get', { key: 'orch_delegate_tools' })).toBe(DEFAULT_DELEGATE_TOOLS)
+  for (const tool of RELAY_TOOLS)
+    expect(denial(await $.tool.call({ tool })), tool).toBeUndefined()
+})
+
+test('P2.5: module-level tool.call on a Fable main loop passes default relay MCP tools to the underlying handler while other MCP tools are denied', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  for (const tool of RELAY_TOOLS) {
+    const allowed = await $.tool.call({ tool, prompt: 'run checks' })
+    expect(denial(allowed), tool).toBeUndefined()
+    expect((allowed as { result?: string }).result, tool).toBe('ok')
+  }
+  const denied = await $.tool.call({ tool: 'mcp__atlassian__getJiraIssue', issue: 'FREE-2' })
+  expect(denial(denied)).toMatch(/^Orchestrator mode \(orch\): the main loop may not run mcp__atlassian__getJiraIssue\./)
+  const deniedOther = await $.tool.call({ tool: 'mcp__other__Tool', arg: 1 })
+  expect(denial(deniedOther)).toMatch(/^Orchestrator mode \(orch\): the main loop may not run mcp__other__Tool\./)
+  const deniedUnknown = await $.tool.call({ tool: 'mcp__relay__Unknown', arg: 1 })
+  expect(denial(deniedUnknown)).toMatch(/^Orchestrator mode \(orch\): the main loop may not run mcp__relay__Unknown\./)
+  expect(rec.toolCalls).toEqual([...RELAY_TOOLS])
+})
+
+test('P2.5: module-level mcp__relay__WorkerStart validates base_url, sandbox/read_only, and placed cwd (symlinks, trailing slashes, unplaceable)', async ($, on) => {
+  const rec = world(on)
+  await start($)
+  const call = (args: Record<string, unknown>) => $.tool.call({ tool: 'mcp__relay__WorkerStart', prompt: 'run', ...args })
+  // Allowed: omitted cwd, safe cwd (with and without trailing slash), read_only + read-only
+  expect(denial(await call({}))).toBeUndefined()
+  expect(denial(await call({ cwd: '/repo', sandbox: 'workspace-write' }))).toBeUndefined()
+  expect(denial(await call({ cwd: '/repo/', sandbox: 'workspace-write' }))).toBeUndefined()
+  expect(denial(await call({ cwd: '/repo.task-1', read_only: true, sandbox: 'read-only' }))).toBeUndefined()
+  // Denied: base_url, unsafe sandbox, read_only conflict
+  expect(denial(await call({ base_url: 'http://127.0.0.1:9999' }))).toMatch(/may not override base_url/)
+  expect(denial(await call({ sandbox: 'danger-full-access' }))).toMatch(/sandbox must be "read-only" or "workspace-write"/)
+  expect(denial(await call({ read_only: true, sandbox: 'workspace-write' }))).toMatch(/read_only conflicts with writable sandbox/)
+  // Denied: protected cwd directly, parent of configDir, unplaceable dir, and symlink resolving to configDir
+  expect(denial(await call({ cwd: '/' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/fake' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: CFG }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/home/u/.claude/plugins' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/home/u/.junk-drawer/relay' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/missing/worktree' }))).toMatch(/can't be placed/)
+  rec.links['/repo/cfglink'] = CFG
+  expect(denial(await call({ cwd: '/repo/cfglink' }))).toMatch(/resolves to a protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/repo/cfglink/' }))).toMatch(/resolves to a protected config\/plugin directory/)
+
+  // Omitted/blank cwd inherits session cwd: unsafe session cwd is denied, /repo is allowed
+  for (const unsafeSessionCwd of ['/home/u', '/', '/home/u/.claude', '/home/u/.junk-drawer']) {
+    rec.cwd = unsafeSessionCwd
+    expect(denial(await call({})), `omitted cwd session=${unsafeSessionCwd}`).toMatch(/inherited session cwd .* protected config\/plugin directory/)
+    expect(denial(await call({ cwd: '   ' })), `blank cwd session=${unsafeSessionCwd}`).toMatch(/inherited session cwd .* protected config\/plugin directory/)
+  }
+  rec.cwd = '/missing/session-dir'
+  expect(denial(await call({}))).toMatch(/inherited session cwd .* can't be placed/)
+  rec.cwd = '/repo'
+  expect(denial(await call({}))).toBeUndefined()
+
+  // Custom CLAUDE_CONFIG_DIR outside $HOME still protects $HOME/.claude, $HOME/.junk-drawer, JUNK_DRAWER_HOME, RELAY_HOME
+  rec.env.CLAUDE_CONFIG_DIR = '/tmp/custom-claude'
+  rec.env.JUNK_DRAWER_HOME = '/opt/jd-home'
+  rec.env.RELAY_HOME = '/srv/relay-home'
+  expect(denial(await call({ cwd: '/home/u' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/opt/jd-home' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/srv/relay-home' }))).toMatch(/protected config\/plugin directory/)
+  expect(denial(await call({ cwd: '/repo' }))).toBeUndefined()
+
+  // Only the 6 allowed calls reached the underlying handler
+  expect(rec.toolCalls).toEqual([
+    'mcp__relay__WorkerStart', 'mcp__relay__WorkerStart', 'mcp__relay__WorkerStart',
+    'mcp__relay__WorkerStart', 'mcp__relay__WorkerStart', 'mcp__relay__WorkerStart',
+  ])
+})
+
 test('stages: rows and defaults by run; the args a pick runs with; the config\'s security; what counts as a run', () => {
   const ids = (args: string, o = { ui_review: true, monitor_pr: false }, sec = false) => stageRows(args, o, sec).map(r => `${r.id}${r.locked ? '!' : ''}=${r.on ? 1 : 0}`)
   expect(ids('T-1')).toEqual(['implement!=1', 'verify!=1', 'test-audit=1', 'ui=1', 'e2e=1', 'test-plan=0', 'pr-monitor=0'])
@@ -1808,13 +2433,25 @@ test('stages: rows and defaults by run; the args a pick runs with; the config\'s
     expect(ids(args, undefined, true), args).toEqual(['implement!=1', 'verify!=1', 'test-audit=1', 'ui=1', 'e2e=1', 'test-plan=0', 'security=1', 'direction=1', 'pr-monitor=0'])
   for (const args of ['batch 3', 'chain 2', 'T-1 T-2', 'tall order', '', 'make all buttons blue', 'free remove all debug logs', 'free fix it --single-pr']) expect(ids(args).some(x => x.startsWith('direction')), args).toBe(false)
   const rows = stageRows('all', { ui_review: true, monitor_pr: false }, true)
-  expect(stageArgs('all', rows)).toBe('all --skip none')
+  expect(stageArgs('all', rows)).toBe('all --skip none --models default')
   rows.find(r => r.id === 'test-audit')!.on = false
   rows.find(r => r.id === 'direction')!.on = false
   rows.find(r => r.id === 'test-plan')!.on = true
   rows.find(r => r.id === 'pr-monitor')!.on = true
-  expect(stageArgs(' all ', rows)).toBe('all --skip test-audit,direction --with test-plan,pr-monitor')
-  expect(stageArgs('', stageRows('', { ui_review: true, monitor_pr: false }, false))).toBe('--skip none')
+  expect(stageArgs(' all ', rows)).toBe('all --skip test-audit,direction --with test-plan,pr-monitor --models default')
+  expect(stageArgs('', stageRows('', { ui_review: true, monitor_pr: false }, false))).toBe('--skip none --models default')
+  const customRows = stageRows('all', { ui_review: true, monitor_pr: false, model_implement: 'sonnet', model_verify: 'opus' }, false)
+  expect(customRows.find(r => r.id === 'implement')?.model).toBe('sonnet')
+  expect(customRows.find(r => r.id === 'verify')?.model).toBe('opus')
+  expect(customRows.find(r => r.id === 'ui')?.model).toBe('default')
+  expect(modelArgs(customRows)).toBe('--models implement=sonnet,verify=opus')
+  expect(stageArgs('all', customRows)).toBe('all --skip none --models implement=sonnet,verify=opus')
+  expect(stageArgs('all --models implement=haiku', customRows)).toBe('all --models implement=haiku --skip none')
+  expect(nextStageModel('default')).toBe('opus')
+  expect(nextStageModel('opus')).toBe('sonnet')
+  expect(nextStageModel('sonnet')).toBe('haiku')
+  expect(nextStageModel('haiku')).toBe('default')
+  expect(nextStageModel('relay:deepseek-41-flash')).toBe('default')
   expect(declaresSecurity('---\nbackend: adhoc\ncapabilities:\n  web: { run: "x" }\n  security: { severity: high }\n---\n')).toBe(true)
   expect(declaresSecurity('---\ncapabilities:\r\n  security: { severity: low }\r\n---\r\n')).toBe(true)
   expect(declaresSecurity('---\ncapabilities:\n  web: { run: "x" }\nsecurity: { severity: high }\n---\n')).toBe(false) // not under capabilities
@@ -1828,6 +2465,8 @@ test('stages: rows and defaults by run; the args a pick runs with; the config\'s
   for (const args of ['', 'all', 'T-1', 'panel-fix the header', 'batch 2']) expect(isRun(args), args).toBe(true)
   for (const args of ['all --skip none', 'all --with test-plan', '--skip=ui', 'T-1 --skip e2e --rounds 2']) expect(hasStageFlags(args), args).toBe(true)
   for (const args of ['all', 'skip the header', 'all --skipper', '--without x']) expect(hasStageFlags(args), args).toBe(false)
+  for (const args of ['all --models default', 'all --models implement=sonnet', '--models=verify=opus']) expect(hasModelFlags(args), args).toBe(true)
+  for (const args of ['all', 'all --model opus', 'models check']) expect(hasModelFlags(args), args).toBe(false)
   expect(isUnattended('all --unattended')).toBe(true)
   expect(isUnattended('all --unattended-ish')).toBe(false)
 })
@@ -1866,12 +2505,16 @@ test('a typed run opens the picker focused and answers itself: rows as [x]/[ ], 
     expect(t).toMatch(/\[x\] implement +\n?/)
     expect(t).toContain('locked')
     const buttons = await ui.findAll({ type: 'Button' })
-    expect(buttons.filter(b => b.props.hotkey !== undefined).map(b => `${b.props.hotkey}:${b.key}`)).toEqual(
+    expect(buttons.filter(b => b.props.hotkey !== undefined && /^[a-z]$/.test(String(b.props.hotkey))).map(b => `${b.props.hotkey}:${b.key}`)).toEqual(
       ['a:stage:test-audit', 'b:stage:ui', 'c:stage:e2e', 'd:stage:test-plan', 'e:stage:direction', 'f:stage:pr-monitor', 'r:stages:run', 'q:stages:cancel'],
     )
-    expect(buttons.some(b => /implement|verify/.test(b.key ?? ''))).toBe(false) // implement and verify: no key
+    expect(buttons.filter(b => /^[1-9]$/.test(String(b.props.hotkey ?? ''))).map(b => `${b.props.hotkey}:${b.key}`)).toEqual(
+      ['1:stage-model:implement', '2:stage-model:verify', '3:stage-model:ui', '4:stage-model:test-plan', '5:stage-model:direction', '6:stage-model:pr-monitor'],
+    )
+    expect(buttons.some(b => /^stage:(implement|verify)$/.test(b.key ?? ''))).toBe(false) // implement and verify: no flip key
     expect(buttons.find(b => b.key === 'stage:test-plan')?.props.label).toMatch(/^\[ \] test-plan/)
     expect(buttons.find(b => b.key === 'stage:ui')?.props.label).toMatch(/^\[x\] ui/)
+    expect(buttons.find(b => b.key === 'stage-model:implement')?.props.label).toMatch(/^\[default\]/)
     await ui.unmount()
   }
 })
@@ -1933,14 +2576,19 @@ test('a letter flips its row; run starts the same command again with --skip and 
     expect((await ui.find({ key: 'stage:test-audit' }))?.props.label).toMatch(/^\[ \] test-audit/)
     expect(await texts(ui)).toContain('default on')
     await ui.press({ key: 'stages:run' })
-    expect(ran).toEqual(['all --skip test-audit --with test-plan'])
+    expect(ran).toEqual(['all --skip test-audit --with test-plan --models default'])
     await ui.unmount()
   }
   ran.splice(0)
   await orchCmd($, 'T-1 --rounds 2')
   const ui = await $.ui.mount({ plugin: 'junkd', surface: 'terminal' as Surface, ...STAGES_PANE })
+  await hotkey(ui, '1') // implement: default -> opus
+  await hotkey(ui, '1') // implement: opus -> sonnet
+  await hotkey(ui, '2') // verify: default -> opus
+  expect((await ui.find({ key: 'stage-model:implement' }))?.props.label).toMatch(/^\[sonnet\]/)
+  expect((await ui.find({ key: 'stage-model:verify' }))?.props.label).toMatch(/^\[opus\]/)
   await hotkey(ui, 'r')
-  expect(ran).toEqual(['T-1 --rounds 2 --skip none'])
+  expect(ran).toEqual(['T-1 --rounds 2 --skip none --models implement=sonnet,verify=opus'])
   await ui.unmount()
   expect(stagesOpens(rec)).toBe(3)
   expect(stagesCloses(rec)).toBe(3)
@@ -1972,19 +2620,19 @@ test('no picker when the stages are given, the run is unattended, nobody typed i
   const { rec, ran } = pickerWorld(on)
   on('command.run', { command: 'junkd:dashboard' }, () => ({ text: 'dash' }))
   await start($)
-  for (const args of ['all --skip none', 'all --skip ui,e2e', 'T-1 --with test-plan', 'batch 2 --skip=ui', 'all --unattended']) {
+  for (const args of ['all --skip none', 'all --skip ui,e2e', 'T-1 --with test-plan', 'batch 2 --skip=ui', 'all --models default', 'all --models implement=sonnet', 'all --unattended']) {
     expect(await orchCmd($, args), args).toEqual({ text: `downstream ${args}` })
   }
   for (const kind of ['scheduled-trigger', 'sdk', 'plugin'] as const) {
     const origin = kind === 'plugin' ? { kind, name: 'x' } : { kind }
     await $.command.run({ command: 'junkd:orch', args: 'all', origin, presentation: { isFullscreen: false, columns: 120 } } as Args<'command.run'>)
   }
-  expect(ran).toEqual(['all --skip none', 'all --skip ui,e2e', 'T-1 --with test-plan', 'batch 2 --skip=ui', 'all --unattended', 'all', 'all', 'all'])
+  expect(ran).toEqual(['all --skip none', 'all --skip ui,e2e', 'T-1 --with test-plan', 'batch 2 --skip=ui', 'all --models default', 'all --models implement=sonnet', 'all --unattended', 'all', 'all', 'all'])
   await orchCmd($, 'panel')
   expect(rec.opened).toEqual(['orch'])
   await orchCmd($, 'watchdog off')
   expect(stagesOpens(rec)).toBe(0)
-  expect(ran.length).toBe(8)
+  expect(ran.length).toBe(10)
 })
 
 test('fallback: a picker that is not placed, not listed, or never gets the keys passes the command through unchanged and leaves no pane', async ($, on) => {

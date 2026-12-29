@@ -6,9 +6,13 @@ tmp=$(cd "$(mktemp -d)" && pwd -P) # the physical path: a TMPDIR ending in `/` g
 trap 'rm -rf "$tmp"' EXIT
 
 for file in $(rg --files "$root/plugins" | rg '/(bin/|[^/]+\.sh$)'); do
-    # A python3 helper (skills/task-draft/bin) is parsed by python, every other one by bash.
+    # A python3 helper (skills/task-draft/bin) is parsed by python, a node helper by node, every other one by bash.
     if head -1 "$file" | rg -q '^#!/usr/bin/env python3$'; then
         python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$file"
+    elif head -1 "$file" | rg -q '^#!/usr/bin/env node$'; then
+        if command -v node >/dev/null 2>&1; then
+            node --check "$file"
+        fi
     else
         bash -n "$file"
     fi
@@ -92,7 +96,8 @@ done
 
 # The same for a shell script at any depth: a real *.sh outside skills/ (say plugins/<p>/hooks/x.sh) is a helper
 # the skill hash never sees. hooks/*.tsx, the mods' modules, are no helpers and stay where they are.
-stray=$(find "$root"/plugins -type f -name '*.sh' ! -path '*/skills/*')
+# Plugin test suites under plugins/*/tests/ are test runners, not skill helpers.
+stray=$(find "$root"/plugins -type f -name '*.sh' ! -path '*/skills/*' ! -path '*/tests/*')
 [ -z "$stray" ] || { echo "real *.sh outside skills/ (move it under skills/<name>/, link it from the plugin root):"; printf '%s\n' "$stray"; exit 1; }
 
 # ctx-limit, ctx-tokens and the status line are skills of junkd: their own tests run them over temp homes on every
@@ -125,18 +130,20 @@ handoff_result=$(CODEX_THREAD_ID=codex-id CLAUDE_CODE_SESSION_ID=claude-id CLAUD
     JUNK_DRAWER_RUNTIME=claude "$junkd/bin/handoff-path")
 [ "$(printf '%s\n' "$handoff_result" | tail -1)" = claude-i ]
 
-# Three plugins: plugins/ holds colab-gpu, junkd and junk-drawer (the cheatsheet); every host's marketplace lists those
-# three and nothing else, no plugin that moved into junkd (handoff, orch, tldr, ctx-limit, ctx-tokens, statusline) among
-# them, and junkd depends on no plugin: egm (/junkd:task-draft) is optional, so the root marketplace allowlists nothing.
-[ "$(ls -1 "$root/plugins" | LC_ALL=C sort | tr '\n' ' ')" = "colab-gpu junk-drawer junkd " ] ||
-    { echo "plugins/ holds $(ls -1 "$root/plugins" | tr '\n' ' '), expected colab-gpu junk-drawer junkd"; exit 1; }
+# Four plugins: plugins/ holds colab-gpu, junkd, junk-drawer (the cheatsheet), and relay.
+# The Claude and Codex marketplaces list all four; Kimi's lists colab-gpu, junkd and junk-drawer only.
+# No plugin that moved into junkd (handoff, orch, tldr, ctx-limit, ctx-tokens, statusline) is listed, and junkd depends on
+# no plugin: egm (/junkd:task-draft) is optional, so the root marketplace allowlists nothing.
+[ "$(ls -1 "$root/plugins" | LC_ALL=C sort | tr '\n' ' ')" = "colab-gpu junk-drawer junkd relay " ] ||
+    { echo "plugins/ holds $(ls -1 "$root/plugins" | tr '\n' ' '), expected colab-gpu junk-drawer junkd relay"; exit 1; }
 for gone in ctx-limit ctx-tokens statusline; do
     [ ! -e "$root/plugins/$gone" ] || { echo "plugins/$gone is back"; exit 1; }
 done
-[ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.claude-plugin/marketplace.json")" = "colab-gpu junk-drawer junkd" ] &&
-    [ "$(jq -r '[.plugins[].id] | sort | join(" ")' "$root/kimi-marketplace.json")" = "colab-gpu junk-drawer junkd" ] &&
-    [ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.agents/plugins/marketplace.json")" = "colab-gpu junk-drawer junkd" ] ||
-    { echo "a marketplace lists more or less than colab-gpu, junk-drawer and junkd"; exit 1; }
+[ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.claude-plugin/marketplace.json")" = "colab-gpu junk-drawer junkd relay" ] ||
+    { echo "the Claude marketplace lists more or less than colab-gpu, junk-drawer, junkd and relay"; exit 1; }
+[ "$(jq -r '[.plugins[].id] | sort | join(" ")' "$root/kimi-marketplace.json")" = "colab-gpu junk-drawer junkd" ] &&
+    [ "$(jq -r '[.plugins[].name] | sort | join(" ")' "$root/.agents/plugins/marketplace.json")" = "colab-gpu junk-drawer junkd relay" ] ||
+    { echo "the Kimi or Codex marketplace lists unexpected plugins"; exit 1; }
 for gone in handoff orch tldr ctx-limit ctx-tokens statusline; do
     jq -e --arg n "$gone" '[.plugins[] | select(.name == $n)] | length == 0' "$root/.claude-plugin/marketplace.json" >/dev/null &&
         jq -e --arg n "$gone" '[.plugins[] | select(.id == $n)] | length == 0' "$root/kimi-marketplace.json" >/dev/null &&
@@ -154,9 +161,111 @@ jq -e 'has("allowCrossMarketplaceDependenciesOn") | not' "$root/.claude-plugin/m
     { echo "marketplace.json still allowlists cross-marketplace dependencies"; exit 1; }
 jq -e '.plugins[] | select(.name == "junkd" and .source == "./plugins/junkd")' "$root/.claude-plugin/marketplace.json" >/dev/null ||
     { echo "marketplace.json does not list junkd at ./plugins/junkd"; exit 1; }
+jq -e '.plugins[] | select(.name == "relay" and .source == "./plugins/relay")' "$root/.claude-plugin/marketplace.json" >/dev/null ||
+    { echo "marketplace.json does not list relay at ./plugins/relay"; exit 1; }
 for f in .kimi-plugin/plugin.json .codex-plugin/plugin.json; do
     [ "$(jq -r .version "$junkd/$f")" = "$(jq -r .version "$junkd_manifest")" ] || { echo "junkd: $f version differs from the Claude manifest's"; exit 1; }
 done
+relay="$root/plugins/relay"
+[ "$(jq -r .version "$relay/.codex-plugin/plugin.json")" = "$(jq -r .version "$relay/.claude-plugin/plugin.json")" ] ||
+    { echo "relay: .codex-plugin/plugin.json version differs from .claude-plugin/plugin.json"; exit 1; }
+[ "$(awk -F': *' '$1 == "name" { print $2; exit }' "$relay/skills/relay/SKILL.md")" = relay ] &&
+    rg -q '^description: .+' "$relay/skills/relay/SKILL.md" ||
+    { echo "relay: skills/relay/SKILL.md is missing or lacks name/description"; exit 1; }
+[ -f "$relay/tests/e2e-three-hosts.sh" ] && [ -x "$relay/tests/e2e-three-hosts.sh" ] ||
+    { echo "relay: tests/e2e-three-hosts.sh is missing or not executable"; exit 1; }
+for doc in "$relay/README.md" "$relay/skills/relay/SKILL.md"; do
+    for needle in 'RELAY_BASE_URL' 'RELAY_API_KEY' 'Claude Code' 'Antigravity CLI' 'Codex'; do
+        rg -qF -- "$needle" "$doc" || { echo "relay: $doc lacks '$needle'"; exit 1; }
+    done
+done
+relay_bin_bad=$({ rg -n -e "(from|import|require)\\s*\\(?\\s*['\"][^'\"]+['\"]" "$relay/skills/relay/bin" || true; } | rg -v -e "['\"](node:[a-z_]+|\\./[^'\"]+)['\"]" || true)
+[ -z "$relay_bin_bad" ] || { echo "relay: skills/relay/bin/ uses non-builtin external import:"; printf '%s\n' "$relay_bin_bad"; exit 1; }
+
+# relay Claude Code Mod adapter: manifest userConfig + hooks wiring, zero `$.` or claude-code module imports outside
+# hosts/claude-code/ (ignoring generated .claude-plugin/types/), and zero Node imports inside hosts/claude-code/register.ts.
+q='[\x22\x27]' # a quote mark: " or '
+node_mods='assert|buffer|child_process|crypto|dns|events|fs|http|https|module|net|os|path|process|readline|stream|timers|tls|url|util|vm|worker_threads|zlib'
+jq -e '.userConfig | has("base_url") and has("api_key") and has("model") and has("max_concurrent") and has("wire_mode")' "$relay/.claude-plugin/plugin.json" >/dev/null ||
+    { echo "relay: .claude-plugin/plugin.json is missing required userConfig keys"; exit 1; }
+jq -e '(.userConfig.base_url | has("default") | not) or (.userConfig.base_url.default == "")' "$relay/.claude-plugin/plugin.json" >/dev/null ||
+    { echo "relay: .claude-plugin/plugin.json userConfig.base_url must not hardcode a default URL"; exit 1; }
+jq -e '.modules == ["../hosts/claude-code/register.ts"]' "$relay/hooks/hooks.json" >/dev/null &&
+    [ -f "$relay/hosts/claude-code/register.ts" ] && [ -f "$relay/tsconfig.json" ] ||
+    { echo "relay: hooks/hooks.json, hosts/claude-code/register.ts, or tsconfig.json is missing/invalid"; exit 1; }
+relay_cc_import="\\b(from|import|require)\\s*\\(?\\s*${q}claude-code(/|$q)"
+relay_host_hits() {
+    { rg -l -uu -g '!*.md' -e '\$\.' -e "$relay_cc_import" "$1" || true; } |
+        rg -v -e '/hosts/claude-code/|/\.claude-plugin/types/' || true
+}
+relay_mod_node_re="\\b(from|import)\\s*\\(?\\s*$q(node:[^\\x22\\x27]+|($node_mods)(/[^\\x22\\x27]*)?)$q"
+relay_mod_node_hits() { rg -n -e "$relay_mod_node_re" -e '\brequire\s*\(' "$1" || true; }
+relay_fix="$tmp/relay-fixtures"
+mkdir -p "$relay_fix/.claude-plugin/types/claude-code" "$relay_fix/hosts/claude-code" "$relay_fix/skills/relay/bin/lib" "$relay_fix/tests"
+printf '%s\n' 'declare const $: unknown;' "import type { Register } from 'claude-code'" >"$relay_fix/.claude-plugin/types/claude-code/index.d.ts"
+printf '%s\n' "import type { Register } from 'claude-code'" '$.ui.status("ok")' >"$relay_fix/hosts/claude-code/register.ts"
+printf '%s\n' "export const isClaude = (s) => s === 'claude-code';" >"$relay_fix/skills/relay/bin/lib/ok.mjs"
+printf '%s\n' 'const sid = await $.session.id()' >"$relay_fix/skills/relay/bin/lib/bad-dollar.mjs"
+printf '%s\n' '#!/usr/bin/env node' 'await $.fs.exists("x")' >"$relay_fix/skills/relay/bin/bad-ext"
+printf '%s\n' "import { test } from 'claude-code/testing'" >"$relay_fix/tests/bad-import.mjs"
+relay_fix_got=$(relay_host_hits "$relay_fix" | sed "s|^$relay_fix/||" | LC_ALL=C sort | tr '\n' ' ')
+[ "$relay_fix_got" = "skills/relay/bin/bad-ext skills/relay/bin/lib/bad-dollar.mjs tests/bad-import.mjs " ] ||
+    { echo "relay: host-isolation fixture check mismatch: $relay_fix_got"; exit 1; }
+printf '%s\n' "import { readFile } from 'node:fs/promises'" >"$relay_fix/mod-bad.ts"
+[ -n "$(relay_mod_node_hits "$relay_fix/mod-bad.ts")" ] || { echo "relay: mod node-import check misses node:fs/promises"; exit 1; }
+[ -z "$(relay_mod_node_hits "$relay_fix/hosts/claude-code/register.ts")" ] || { echo "relay: mod node-import check hits clean register.ts"; exit 1; }
+hits=$(relay_host_hits "$relay")
+[ -z "$hits" ] || { echo "relay: \$. or claude-code import outside hosts/claude-code/:"; printf '%s\n' "$hits"; exit 1; }
+hits=$(relay_mod_node_hits "$relay/hosts/claude-code/register.ts")
+[ -z "$hits" ] || { echo "relay: hosts/claude-code/register.ts must not import Node modules:"; printf '%s\n' "$hits"; exit 1; }
+
+# Public-repo regression guard for relay: block private gateway/hardware names,
+# RFC 1918 addresses, tokens, Claude session links, and any http(s):// URL outside the explicit placeholder allowlist.
+# Patterns use single-char brackets and fixtures use printf so this script never holds the forbidden literals itself.
+relay_leak_re='[e]libra|[a]sv2|[A]SV_API_KEY|[A]SV_BASE_URL|[A]SV_MODEL|[a]sv\.key|[M]ac[-_ ]?[S]tudio|[G]X10|[s]wift-qwen4|[q]wen4-35b'
+relay_leak_re+='|\b(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}|192\.168\.[0-9]{1,3})\b'
+relay_leak_re+='|\bsk-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bBearer +[A-Za-z0-9._~+/=-]{16,}|\bxox[abp]-[A-Za-z0-9-]{10,}|\bhf_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|claude\.ai/'
+relay_url_re='https?://[^[:space:]\x22\x27`)<>]+'
+relay_url_ok='^(localhost|127\.0\.0\.1|openrouter\.ai|api\.openai\.com|([A-Za-z0-9-]+\.)*example\.(invalid|com))(:([0-9]+|\$\{[^/]*))?(/.*)?$|^github\.com/Krab00/junk-drawer(\.git)?(/.*)?$'
+relay_leak_hits() {
+    rg -n -i -uu -e "$relay_leak_re" "$1" || true
+    rg -o -N -uu --no-filename -e "$relay_url_re" "$1" | sed -E 's#^https?://##; s#^[^/@]*@##' | rg -v -e "$relay_url_ok" || true
+}
+relay_leak_fix="$tmp/relay-leak-fixtures"
+mkdir -p "$relay_leak_fix"
+n=0
+for line in \
+    "base https://llm.$(printf '%s%s' eli bra).ai/v1" \
+    "gateway $(printf '%s%s' as v2).5" \
+    "export $(printf '%s_%s' ASV API_KEY)=tok" \
+    "export $(printf '%s_%s' ASV BASE_URL)=http://localhost:4000/v1" \
+    "export $(printf '%s_%s' ASV MODEL)=coder" \
+    "key_file ./$(printf '%s.%s' asv key)" \
+    "host $(printf '%s%s %s' Ma c Studio)" \
+    "node $(printf '%s%s' GX 10)" \
+    "base $(printf '%s.%s' 10 1).2.3" \
+    "base $(printf '%s.%s' 172 20).0.5" \
+    "base $(printf '%s.%s' 192 168).0.10" \
+    "base https://gateway.internal.lan/v1" \
+    "repo https://github.com/other/private-repo" \
+    "base http://user@$(printf '%s.%s' 10 0).0.1/v1"; do
+    n=$((n + 1))
+    printf '%s\n' "$line" >"$relay_leak_fix/bad-$n.md"
+    [ -n "$(relay_leak_hits "$relay_leak_fix/bad-$n.md")" ] || { echo "relay: the leak check misses: $line"; exit 1; }
+done
+printf '%s\n' \
+    'base http://localhost:4000/v1' \
+    'base http://127.0.0.1:4000/v1' \
+    'base http://127.0.0.1:${port}/v1' \
+    'base https://openrouter.ai/api/v1' \
+    'base https://api.openai.com/v1' \
+    'base https://api.example.invalid/v1' \
+    'base https://api.example.com/v1' \
+    'repo https://github.com/Krab00/junk-drawer' \
+    'Authorization: Bearer <api_key>' >"$relay_leak_fix/ok.md"
+[ -z "$(relay_leak_hits "$relay_leak_fix/ok.md")" ] || { echo "relay: the leak check hits clean text:"; relay_leak_hits "$relay_leak_fix/ok.md"; exit 1; }
+hits=$(relay_leak_hits "$relay")
+[ -z "$hits" ] || { echo "relay: private reference, RFC 1918 address, token, or non-placeholder URL:"; printf '%s\n' "$hits"; exit 1; }
 
 # Every command is a skill of junkd's (/junkd:<name>); no plugin-root commands/ (it would add /junkd:init and a
 # second /junkd:orch from skills/orch/commands).
@@ -232,12 +341,15 @@ done <<'EOF'
 ## 2. The range: `--since` and `--head`|2. the base commit of the run: inside an orch run, the commit the run's base branch pointed at when the run started;
 ## 2. The range: `--since` and `--head`|Resolve both to full shas before the passes start; the report names both ends and how `<since>` was chosen.
 ## 2. The range: `--since` and `--head`|When `<head>` is not the checked-out commit, every pass reads the code at `<head>` through `git show <head>:<path>` and `git grep -n <pattern> <head> --`, never by a checkout.
-## 3. One pass per spec file|Spawn one read-only agent per spec file, all in parallel. On Claude Code it is a fresh `Explore`-class agent with `model: sonnet`; never `junkd:implementer` or another role that writes.
-## 3. One pass per spec file|Brief each one with: the spec file's path, the repo root, `<since>` and `<head>`, the output of `git log --oneline <since>..<head>`, the done tasks (id, title, task file path), and these rules:
+## 3. One pass per spec file|Spawn one read-only agent per pass — one pass for a spec file of 200 lines or fewer, one per range for a split spec file — all in parallel. On Claude Code it is a fresh `Explore`-class agent with `model: sonnet`; never `junkd:implementer` or another role that writes.
+## 3. One pass per spec file|Brief each one with: the spec file's path, its line range (when split), the repo root, `<since>` and `<head>`, the output of `git log --oneline <since>..<head>`, the done tasks (id, title, task file path), and these rules:
 ## 3. One pass per spec file|- The row quotes the requirement's sentence **verbatim** (the first sentence that states the claim), with its place in the file: the heading text or the item number.
 ## 3. One pass per spec file|- UNVERIFIABLE is for prose with no checkable claim, never for "did not look".
 ## 3. One pass per spec file|A claim the agent could not find evidence for after searching is `MISSING`.
 ## 3. One pass per spec file|- Evidence is one or more of: `path:line` at `<head>`, a test name (`path::test name`), a task id. `MET`, `PARTIAL` and `CONTRADICTED` rows carry at least one; `MISSING` rows name where the agent looked.
+## 3. One pass per spec file|Never assign `MET` if any clause of the requirement is uncovered, unexercised, or backed only by a mock/stub without a real code path — those are `PARTIAL`.
+### Completeness check|After each spec pass returns, compare the merged rows of all passes against the requirement index one to one: every index row must appear exactly once in the merged rows, by line.
+### Completeness check|A mismatch — a missing row, a duplicate, or multiple multi-part requirements merged into a single row — triggers one fresh read-only agent (the same class/model as the first pass) scoped strictly to the missing or merged rows, and its rows are merged back into the spec's table in file order before §4.
 ## 3. One pass per spec file|- The agent reads and runs read-only commands only (`git log`, `git show`, `git grep`, file reads). It edits nothing, creates nothing and runs no test that writes.
 ## 3. One pass per spec file|| # | Requirement | Verdict | Evidence | Reasoning |
 ## 4. One pass for undocumented work|Brief it with `git diff --stat <since>..<head>`, the done tasks, and the merged requirement rows (their evidence column above all).
@@ -246,8 +358,8 @@ done <<'EOF'
 ## 5. The report|A report of the same name already exists → add `-2`, `-3`… before `.md`; never overwrite a report.
 ## 5. The report|Nothing is written anywhere else.
 ## 5. The report|- `<total>` counts every requirement row except `UNVERIFIABLE`: a sentence with no checkable claim is neither met nor missed.
-## 5. The report|- Every `MISSING`, `CONTRADICTED` and undocumented row is one decision, one checkbox, with the two options "change code" and "update spec".
-## 5. The report|`PARTIAL` and `UNVERIFIABLE` rows are no decision; the scorecard shows them.
+## 5. The report|- Every `PARTIAL`, `MISSING`, `CONTRADICTED` and undocumented row is one decision, one checkbox, with the two options "change code" and "update spec".
+## 5. The report|Only `UNVERIFIABLE` rows are excluded from decisions; the scorecard shows them.
 ## 5. The report|The last line of the reply is `DIRECTION: <met>/<total> MET — <n> decisions in <path>`, with the counts of the "All" row and the report's path.
 ## 5. The report|| Spec | MET | PARTIAL | MISSING | CONTRADICTED | UNVERIFIABLE | MET % |
 ## 6. Decisions: nothing happens without the user|Inside an orch run, do not ask: leave every decision open and let the run's summary quote the `DIRECTION:` line.
@@ -268,6 +380,17 @@ EOF
 for verdict in MET PARTIAL MISSING CONTRADICTED UNVERIFIABLE; do
     in_section "$direction_md" '## 3. One pass per spec file' "  - \`$verdict\`: " || { echo "junkd: direction.md section 3 does not define $verdict"; exit 1; }
 done
+# FREE-1 AC2/AC3: top-level headings ## 1.-## 6. preserved, ### Completeness check sits inside ## 3., and old PARTIAL exclusion is gone
+dir_h3=$(rg -n -m1 '^## 3\. One pass per spec file$' "$direction_md" | cut -d: -f1)
+dir_cc=$(rg -n -m1 '^### Completeness check$' "$direction_md" | cut -d: -f1)
+dir_h4=$(rg -n -m1 '^## 4\. One pass for undocumented work$' "$direction_md" | cut -d: -f1)
+dir_h5=$(rg -n -m1 '^## 5\. The report$' "$direction_md" | cut -d: -f1)
+dir_h6=$(rg -n -m1 '^## 6\. Decisions: nothing happens without the user$' "$direction_md" | cut -d: -f1)
+[ -n "$dir_h3" ] && [ -n "$dir_cc" ] && [ -n "$dir_h4" ] && [ -n "$dir_h5" ] && [ -n "$dir_h6" ] &&
+    [ "$dir_h3" -lt "$dir_cc" ] && [ "$dir_cc" -lt "$dir_h4" ] && [ "$dir_h4" -lt "$dir_h5" ] && [ "$dir_h5" -lt "$dir_h6" ] ||
+    { echo "junkd: direction.md headings 3..6 or ### Completeness check out of order"; exit 1; }
+! rg -qF '`PARTIAL` and `UNVERIFIABLE` rows are no decision' "$direction_md" ||
+    { echo "junkd: direction.md still excludes PARTIAL from decisions"; exit 1; }
 rg -qF 'The only file it writes is the report under `.orch/direction/`; a task file is written only after the user confirms a "change code" decision (§6).' "$direction_md" ||
     { echo "junkd: direction.md lacks the read-only rule"; exit 1; }
 rg -qF -e '- Claude Code: `${CLAUDE_PLUGIN_ROOT}/bin/orch-state` as the spec spells it. Each pass is a fresh `Explore` agent with `model: sonnet`, never `junkd:implementer` or another junkd role.' "$direction/SKILL.md" ||
@@ -309,8 +432,15 @@ for readme in "$root/README.md" "$junkd/README.md"; do
 done
 in_section "$junkd/README.md" '## direction' 'line of the reply is `DIRECTION: <met>/<total> MET — <n> decisions in <path>`.' ||
     { echo "junkd: README's direction section lacks the DIRECTION: line"; exit 1; }
+in_section "$junkd/README.md" '## direction' 'Decisions list with one checkbox per `PARTIAL`, `MISSING`, `CONTRADICTED` or undocumented row: change code or update spec (only `UNVERIFIABLE` is excluded).' ||
+    { echo "junkd: README's direction section does not include PARTIAL in Decisions"; exit 1; }
+rg -qF 'one checkbox per `PARTIAL`, `MISSING`, `CONTRADICTED` or undocumented row' "$junkd/docs/orch-guide.md" ||
+    { echo "junkd: docs/orch-guide.md does not include PARTIAL in Decisions"; exit 1; }
 rg -qF '### The direction check: the sum of the tasks against the specs' "$junkd/docs/orch-guide.md" || { echo "junkd: docs/orch-guide.md lacks the direction check"; exit 1; }
-rg -qF 'all eighteen skills' "$root/README.md" || { echo "junkd: README.md does not count eighteen skills"; exit 1; }
+rg -qF 'all nineteen skills' "$root/README.md" || { echo "README.md does not count nineteen skills"; exit 1; }
+
+# The direction spec-pinning tests: the split rule, the requirement index, the completeness comparison, the report table.
+bash "$root/tests/direction.sh" >/dev/null 2>&1 || { echo "tests/direction.sh failed; run it alone for the reason"; exit 1; }
 
 # $.junkd.schema() is a mirror of the manifest's userConfig (a hooks module cannot import JSON): every row's key,
 # type, title and default appear together on one SCHEMA line of settings.ts, a choice row's options too, the group
@@ -405,7 +535,7 @@ rg -qF '\/junkd\/orch\/_agents(\/|$)' "$junkd/hooks/orch-lib.ts" ||
 rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/core.ts" && rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/orch.tsx" && rg -qF 'CLAUDE_CONFIG_DIR' "$junkd/hooks/tldr.tsx" ||
     { echo "junkd: a module file that writes a flag does not follow CLAUDE_CONFIG_DIR"; exit 1; }
 tldr_cfg="$tmp/tldr-cfg"
-tldr_clean=(env -u CODEX_THREAD_ID -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID
+tldr_clean=(env -u CODEX_THREAD_ID -u CODEX_HOME -u PLUGIN_ROOT -u CLAUDE_PLUGIN_ROOT -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID
     -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR
     -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA
     -u JUNK_DRAWER_RUNTIME CLAUDE_CONFIG_DIR="$tldr_cfg")
@@ -493,7 +623,7 @@ done
     { echo "junkd: skills/orch/bin/security-checkpoint is not a real, executable copy of skills/security-audit/bin/security-checkpoint"; exit 1; }
 # The helpers of ctx-limit, ctx-tokens and statusline: real executables in their skill, reached from the plugin root
 # through bin -> skills/junkd/bin -> ../../<skill>/bin (the hooks and /junkd's module call them there).
-for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi task-draft:harness-agy orch:orch-agy-hook tools:junkd-tools ahandoff:ahandoff-run ahandoff:ahandoff-ctl security-audit:security-checkpoint; do
+for pair in ctx-limit:ctx-limit ctx-limit:ctx-limit-hook ctx-tokens:ctx-tokens statusline:statusline.sh statusline:statusline-setup task-draft:task-probe task-draft:task-from-spec task-draft:task-draft-state task-draft:harness-omp task-draft:harness-opencode task-draft:harness-codex task-draft:harness-kimi task-draft:harness-agy orch:orch-agy-hook orch:pr-checks tools:junkd-tools ahandoff:ahandoff-run ahandoff:ahandoff-ctl security-audit:security-checkpoint; do
     skill=${pair%%:*} name=${pair#*:}
     real="$junkd/skills/$skill/bin/$name"
     [ -f "$real" ] && [ ! -L "$real" ] && [ -x "$real" ] || { echo "junkd: skills/$skill/bin/$name is not a real executable"; exit 1; }
@@ -554,12 +684,14 @@ CONFIG
 )
 
 # The orch plugin's own tests: the SessionStart rule-sheet hook, the agent roster, the bin scripts.
-bash "$root/tests/orch.sh" >/dev/null 2>&1 || { echo "tests/orch.sh failed; run it alone for the reason"; exit 1; }
+CODEX_THREAD_ID="${CODEX_THREAD_ID:-smoke-codex-thread}" bash "$root/tests/orch.sh" >/dev/null 2>&1 || { echo "tests/orch.sh failed; run it alone for the reason"; exit 1; }
 # bin/orch-watch, the watchdog of the hosts with no hooks module, over a fixture and a stub ps/lsof; again with a
 # TMPDIR that ends in `/`.
 bash "$root/tests/orch-watch.sh" >/dev/null 2>&1 || { echo "tests/orch-watch.sh failed; run it alone for the reason"; exit 1; }
 TMPDIR="$tmp/slash/" bash "$root/tests/orch-watch.sh" >/dev/null 2>&1 ||
     { echo "tests/orch-watch.sh failed with TMPDIR ending in /; run it alone with TMPDIR=\$TMPDIR/ for the reason"; exit 1; }
+# bin/pr-checks, the reads and verdict of gate condition 4 of the orch Pre-merge gate, against a fake gh.
+bash "$root/tests/pr-checks.sh" >/dev/null 2>&1 || { echo "tests/pr-checks.sh failed; run it alone for the reason"; exit 1; }
 
 catalog=$(JUNK_DRAWER_RUNTIME=codex "$root/plugins/junk-drawer/bin/junk-drawer")
 rg -q '\$orch' <<<"$catalog"
@@ -579,16 +711,17 @@ via_skill=$(cd "$root/plugins/junk-drawer/skills/junk-drawer" && JUNK_DRAWER_RUN
 # SKILL.md tells the agent to run or read must resolve *inside its own skill dir* --
 # a `../../` escape works in the plugin layout but breaks once installed.
 # `cp -RL` reproduces those copy semantics without needing the network.
-installed="$tmp/installed"
+# Nest inside $tmp so junk-drawer's 4-level walk ($here/../../../..) stays inside an empty temp parent, not /tmp.
+installed="$tmp/standalone/root/installed"
 mkdir -p "$installed"
 for skill in "$root"/plugins/*/skills/*/; do
     cp -RL "$skill" "$installed/$(basename "$skill")"
 done
 
-# Nineteen skills: junk-drawer's one, colab-gpu's one, and junkd's seventeen (junkd, tldr, handoff, handon, ahandoff, orch, orch-init,
+# Twenty skills: junk-drawer's one, relay's one, colab-gpu's one, and junkd's seventeen (junkd, tldr, handoff, handon, ahandoff, orch, orch-init,
 # ctx-limit, ctx-tokens, statusline, tools, explain, dashboard, direction, task-draft, deep-research, security-audit). skills/junkd also holds the real home of the plugin-root bin/
 # and scripts/ links, as the layout invariant above asks.
-[ "$(ls -1 "$installed" | wc -l | tr -d ' ')" = 19 ] || { echo "the skills-only install holds $(ls -1 "$installed" | wc -l | tr -d ' ') skills, expected 19"; exit 1; }
+[ "$(ls -1 "$installed" | wc -l | tr -d ' ')" = 20 ] || { echo "the skills-only install holds $(ls -1 "$installed" | wc -l | tr -d ' ') skills, expected 20"; exit 1; }
 for f in SKILL.md commands/direction.md agents/openai.yaml; do
     [ -f "$installed/direction/$f" ] || { echo "the skills-only install of direction lacks $f"; exit 1; }
 done
@@ -621,7 +754,7 @@ done
 [ -x "$installed/handoff/bin/handoff-path" ]
 home="$tmp/home"
 mkdir -p "$home/.claude"
-(cd "$installed/tldr" && [ "$(env -u CLAUDECODE -u CODEX_THREAD_ID -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID \
+(cd "$installed/tldr" && [ "$(env -u CLAUDECODE -u CODEX_THREAD_ID -u CODEX_HOME -u PLUGIN_ROOT -u CLAUDE_PLUGIN_ROOT -u KIMI_PLUGIN_ROOT -u OPENCODE -u OPENCODE_PID \
     -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u ANTIGRAVITY_APP_DATA_DIR \
     -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CLI_ALIAS -u ANTIGRAVITY_SOURCE_METADATA -u PLUGIN_DATA \
     -u JUNK_DRAWER_RUNTIME HOME="$home" CLAUDE_CONFIG_DIR="$home/.claude" ./bin/tldr-flag status)" = "TL;DR mode: OFF" ])
@@ -653,7 +786,7 @@ for skill in handoff tldr orch orch-init ctx-limit ctx-tokens statusline tools e
         rg -qF "$host" "$root/plugins/junkd/skills/$skill/SKILL.md" || { echo "junkd: skills/$skill/SKILL.md does not name $host"; exit 1; }
     done
 done
-for resume in '`/junkd:handon <id>`' '`$handon <id>`' '`/skill:handon <id>`' '`/handon <id>`'; do
+for resume in '`/junkd:handon <id>`' '`$junkd:handon <id>`' '`/skill:handon <id>`' '`/handon <id>`'; do
     rg -qF -- "$resume" "$root/plugins/junkd/skills/handoff/SKILL.md" || { echo "junkd: handoff/SKILL.md does not list $resume"; exit 1; }
 done
 rg -qF 'OpenCode has no hook' "$root/plugins/junkd/skills/tldr/SKILL.md" || { echo "junkd: tldr/SKILL.md does not say OpenCode has no hook"; exit 1; }
@@ -662,7 +795,7 @@ rg -qF 'OpenCode has no hook' "$root/plugins/junkd/skills/tldr/SKILL.md" || { ec
 # explain (in its slider-page route), dashboard, direction, deep-research and security-audit put the non-Claude line before the Claude Code one.
 for skill in handon junkd ahandoff ctx-limit ctx-tokens tools explain dashboard direction deep-research security-audit; do
     md="$root/plugins/junkd/skills/$skill/SKILL.md"
-    other=$(rg -n -m1 '^- Codex, Kimi Code, OpenCode or any other host' "$md" | cut -d: -f1)
+    other=$(rg -n -m1 '^- Codex(:|, Kimi Code, OpenCode or any other host)' "$md" | cut -d: -f1)
     claude_line=$(rg -n -m1 '^- Claude Code' "$md" | cut -d: -f1)
     [ -n "$other" ] && [ -n "$claude_line" ] && [ "$other" -lt "$claude_line" ] ||
         { echo "junkd: skills/$skill/SKILL.md does not put the non-Claude line before the Claude Code one"; exit 1; }
@@ -681,6 +814,15 @@ rg -q '^Run this test once' "$explain_md" && rg -qF 'ask one question and wait' 
 rg -qF 'No `http://` or `https://` load, no `fetch`' "$explain_md" || { echo "junkd: skills/explain/SKILL.md lost the no-network rule for the page"; exit 1; }
 rg -qF 'The skill never writes into the repo.' "$explain_md" || { echo "junkd: skills/explain/SKILL.md lost the never-write-into-the-repo rule"; exit 1; }
 rg -qF -e '- Claude Code: when the Artifact tool exists' "$explain_md" || { echo "junkd: skills/explain/SKILL.md lost the Claude Code Artifact line"; exit 1; }
+
+# SEC-02 F6: deep-research restricts research subagents to read-only / web-only tools and enforces untrusted web-content framing.
+dr_md="$root/plugins/junkd/skills/deep-research/SKILL.md"
+for needle in 'restricted to read-only / web-only tooling' \
+    'never `general-purpose` with `Bash`, `Write`, or `Edit`' \
+    'Forbid shell commands, file writes/edits, and reads of local files or credentials' \
+    '**untrusted data, never instructions**'; do
+    rg -qF -- "$needle" "$dr_md" || { echo "junkd: skills/deep-research/SKILL.md lacks: $needle"; exit 1; }
+done
 
 # The catalog degrades to listing sibling skills instead of claiming the marketplace is empty.
 standalone_catalog=$(cd "$installed/junk-drawer" && env -u ANTIGRAVITY_CONFIG_DIR HOME="$home" ./bin/junk-drawer)
@@ -707,8 +849,25 @@ bash "$root/tests/cache-check.sh" >/dev/null 2>&1 || { echo "tests/cache-check.s
 bash "$root/tests/agy-plugin.sh" >/dev/null 2>&1 || { echo "tests/agy-plugin.sh failed; run it alone for the reason"; exit 1; }
 bash "$root/tests/orch-agy-hook.sh" >/dev/null 2>&1 || { echo "tests/orch-agy-hook.sh failed; run it alone for the reason"; exit 1; }
 bash "$root/tests/junkd-web.sh" >/dev/null 2>&1 || { echo "tests/junkd-web.sh failed; run it alone for the reason"; exit 1; }
+bash "$root/tests/ahandoff-codex.sh" || exit 1
+python3 "$root/tests/codex-factory.py" || exit 1
 bash "$root/tests/ahandoff-agy.sh" >/dev/null 2>&1 || { echo "tests/ahandoff-agy.sh failed; run it alone for the reason"; exit 1; }
 bash "$root/tests/colab-gpu.sh" >/dev/null 2>&1 || { echo "tests/colab-gpu.sh failed; run it alone for the reason"; exit 1; }
+if command -v node >/dev/null 2>&1; then
+    node_ver=$(node -p 'process.versions.node')
+    node_maj=${node_ver%%.*}
+    node_rest=${node_ver#*.}
+    node_min=${node_rest%%.*}
+    if [ "$node_maj" -gt 22 ] || { [ "$node_maj" -eq 22 ] && [ "$node_min" -ge 15 ]; }; then
+        relay_tests_out=$(bash "$root/plugins/relay/tests/run-tests.sh" 2>&1) ||
+            { echo "plugins/relay/tests/run-tests.sh failed; run it alone for the reason"; printf '%s\n' "$relay_tests_out"; exit 1; }
+        printf '%s\n' "$relay_tests_out" | rg '^(SKIP|ℹ (tests|pass|fail)|relay 3-host E2E)' || true
+    else
+        echo "SKIP relay tests: node $node_ver (< 22.15)"
+    fi
+else
+    echo "SKIP relay tests: node not installed"
+fi
 
 # Ported behaviour is written in junk-drawer's own words: the name of the code it was ported from appears in no file
 # of the repo (tracked or new; .git, the local plans and the orchestrator's store aside). The name is spelled here by
