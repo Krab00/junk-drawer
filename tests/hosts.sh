@@ -683,4 +683,20 @@ probe "JD_DATA override kimi" "$tmp/jd_custom/handoffs" "$tmp/jd_custom" "$repo"
 probe "JD_DATA override opencode" "$tmp/jd_custom/handoffs" "$tmp/jd_custom" "$repo" JUNK_DRAWER_RUNTIME=opencode JD_DATA="$tmp/jd_custom"
 probe "JD_DATA override agy" "$tmp/jd_custom/handoffs" "$tmp/jd_custom" "$repo" JUNK_DRAWER_RUNTIME=agy JD_DATA="$tmp/jd_custom"
 
+# Empty JD_DATA falls back to each host's default directory (not /handoffs)
+probe "empty JD_DATA codex" "$codex_h" "$codex_f" "$repo" JUNK_DRAWER_RUNTIME=codex JD_DATA=""
+probe "empty JD_DATA kimi" "$kimi_h" "$kimi_f" "$repo" JUNK_DRAWER_RUNTIME=kimi JD_DATA=""
+probe "empty JD_DATA opencode" "$oc_h" "$oc_f" "$repo" JUNK_DRAWER_RUNTIME=opencode JD_DATA=""
+probe "empty JD_DATA agy" "$agy_h" "$agy_f" "$repo" JUNK_DRAWER_RUNTIME=agy JD_DATA=""
+
+# JD_DATA takes precedence when set simultaneously with host-specific home env vars
+probe "JD_DATA over CODEX_HOME" "$tmp/jd_prec_codex/handoffs" "$tmp/jd_prec_codex" "$repo" \
+    JUNK_DRAWER_RUNTIME=codex JD_DATA="$tmp/jd_prec_codex" CODEX_HOME="$tmp/cx-jd"
+probe "JD_DATA over KIMI_CODE_HOME" "$tmp/jd_prec_kimi/handoffs" "$tmp/jd_prec_kimi" "$repo" \
+    JUNK_DRAWER_RUNTIME=kimi JD_DATA="$tmp/jd_prec_kimi" KIMI_CODE_HOME="$tmp/km-jd"
+probe "JD_DATA over XDG_DATA_HOME" "$tmp/jd_prec_opencode/handoffs" "$tmp/jd_prec_opencode" "$repo" \
+    JUNK_DRAWER_RUNTIME=opencode JD_DATA="$tmp/jd_prec_opencode" XDG_DATA_HOME="$tmp/xdg-jd"
+probe "JD_DATA over ANTIGRAVITY_APP_DATA_DIR" "$tmp/jd_prec_agy/handoffs" "$tmp/jd_prec_agy" "$repo" \
+    JUNK_DRAWER_RUNTIME=agy JD_DATA="$tmp/jd_prec_agy" ANTIGRAVITY_APP_DATA_DIR="$tmp/agy-jd"
+
 echo "hosts tests passed"
