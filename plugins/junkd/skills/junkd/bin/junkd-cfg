@@ -417,6 +417,28 @@ SCHEMA: List[Dict[str, Any]] = [
         "description": "Model for the implement stage (implementer, lead-implementer). Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
     },
     {
+        "key": "orch_model_implement_critical",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_implement_critical",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: implement-critical",
+        "description": "Model for the implement stage on critical tasks (critical: true). Round 1 uses it over model_implement; fix rounds use model_implement_fix first, then this, then model_implement. Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_model_implement_fix",
+        "group": "orch",
+        "tab": "orch",
+        "field": "model_implement_fix",
+        "type": "string",
+        "default": "default",
+        "main": False,
+        "title": "Stage model: implement-fix",
+        "description": "Model for fix rounds (r2..rR) of the implement stage. Overrides model_implement_critical and model_implement when non-default; spawns a fresh implementer if it differs from the previous round's model. Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
         "key": "orch_model_verify",
         "group": "orch",
         "tab": "orch",
@@ -492,6 +514,17 @@ SCHEMA: List[Dict[str, Any]] = [
         "main": False,
         "title": "Stage model: ops",
         "description": "Model for orch-ops mechanical commands. Examples: default, opus/sonnet/haiku/fable, pro/flash/flash_lite/inherit, Gemini Helium (High), or relay:deepseek-41-flash.",
+    },
+    {
+        "key": "orch_concurrency_budgets",
+        "group": "orch",
+        "tab": "orch",
+        "field": "concurrency_budgets",
+        "type": "string",
+        "default": "",
+        "main": False,
+        "title": "Concurrency budgets",
+        "description": "Optional mixed pool concurrency caps: empty, none, or default clears; otherwise comma-separated <pool>=<N> pairs with unique pool names (native or relay:<alias>) and integer N in 1-64 (for example native=3,relay:deepseek-41-flash=2,relay:mistral-nano=2).",
     },
     # ── tldr (tab: junkd) ────────────────────────────────────────────────────
     {
@@ -754,6 +787,8 @@ DELEGATE_TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 ORCH_MODEL_KEYS = {
     "orch_model_task_draft",
     "orch_model_implement",
+    "orch_model_implement_critical",
+    "orch_model_implement_fix",
     "orch_model_verify",
     "orch_model_ui",
     "orch_model_test_plan",
@@ -775,6 +810,7 @@ NATIVE_STAGE_MODELS = {
 }
 RELAY_STAGE_MODEL_RE = re.compile(r"^relay:[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}\Z")
 NAMED_STAGE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,79}\Z")
+CONCURRENCY_BUDGET_COUNT_RE = re.compile(r"^[0-9]+\Z")
 
 
 def parse_stage_model(raw: Any) -> Optional[str]:
@@ -793,6 +829,48 @@ def parse_stage_model(raw: Any) -> Optional[str]:
     if low in NATIVE_STAGE_MODELS:
         return low
     return s if NAMED_STAGE_MODEL_RE.fullmatch(s) else None
+
+
+def parse_concurrency_budgets(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if s == "":
+        return ""
+    if any(ch in s for ch in ("\r", "\n", "\t")):
+        return None
+    low = s.lower()
+    if low in ("none", "default"):
+        return ""
+    seen = set()
+    out: List[str] = []
+    for raw_part in s.split(","):
+        part = raw_part.strip()
+        if not part:
+            return None
+        if "=" not in part:
+            return None
+        raw_pool, raw_n = part.split("=", 1)
+        if "=" in raw_n:
+            return None
+        raw_pool = raw_pool.strip()
+        raw_n = raw_n.strip()
+        if raw_pool.lower() == "native":
+            pool = "native"
+        elif RELAY_STAGE_MODEL_RE.fullmatch(raw_pool):
+            pool = raw_pool
+        else:
+            return None
+        if not CONCURRENCY_BUDGET_COUNT_RE.fullmatch(raw_n):
+            return None
+        n = int(raw_n)
+        if n < 1 or n > 64:
+            return None
+        if pool in seen:
+            return None
+        seen.add(pool)
+        out.append(f"{pool}={n}")
+    return ",".join(out)
 
 
 def parse_delegate_tools(raw: Any) -> Optional[List[str]]:
@@ -936,6 +1014,14 @@ def coerce_value(entry: Dict[str, Any], raw: Any) -> Tuple[Optional[Any], Option
                     "(expected default, opus/sonnet/haiku/fable, inherit/pro/flash/flash_lite, model ID, or relay:<model>)"
                 )
             return parsed_model, None
+        if key == "orch_concurrency_budgets":
+            parsed_budgets = parse_concurrency_budgets(raw)
+            if parsed_budgets is None:
+                return None, (
+                    f"invalid value for {key}: {raw!r} "
+                    "(expected empty/none/default, or unique comma-separated native=<1-64> and relay:<alias>=<1-64> pairs)"
+                )
+            return parsed_budgets, None
         if isinstance(raw, (dict, list, bool)) or raw is None:
             return None, f"invalid string for {key}: {raw!r}"
         s = str(raw).strip()

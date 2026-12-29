@@ -1310,14 +1310,14 @@ git init -q "$tmp/w/.worktreesX/p"
 
 # orch-state settings: the user settings /orch runs with, from settings.json pluginConfigs (no config needed)
 settings_json="$CLAUDE_CONFIG_DIR/settings.json"
-defaults=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false\nmodel_task_draft=default\nmodel_implement=default\nmodel_verify=default\nmodel_ui=default\nmodel_test_plan=default\nmodel_security=default\nmodel_direction=default\nmodel_pr_monitor=default\nmodel_ops=default'
+defaults=$'enabled=true\nrounds=3\nui_review=true\nmonitor_pr=false\nimplementer_ctx_k=400\ninject_rules=true\nauto_merge=false\nmerge_method=merge\nauto_merge_allow_pm_review=false\nmodel_task_draft=default\nmodel_implement=default\nmodel_implement_critical=default\nmodel_implement_fix=default\nmodel_verify=default\nmodel_ui=default\nmodel_test_plan=default\nmodel_security=default\nmodel_direction=default\nmodel_pr_monitor=default\nmodel_ops=default\nconcurrency_budgets='
 settings() { (cd "$tmp" && "$bin/orch-state" settings); }   # $tmp: no repo, no .orch/config.md
 mkdir -p "$CLAUDE_CONFIG_DIR"
 rm -f "$settings_json"
 [ "$(settings)" = "$defaults" ] || fail "settings, no settings.json: expected the defaults, got: $(settings)"
 # opts <json of junkd@junk-drawer's options> -> what settings prints
 opts() { printf '{"theme":"dark","pluginConfigs":{"tldr@junk-drawer":{"options":{"orch_rounds":9}},"junkd@junk-drawer":{"options":%s}}}\n' "$1" > "$settings_json"; settings; }
-[ "$(opts '{"orch_enabled":false,"orch_rounds":5,"orch_ui_review":false,"orch_monitor_pr":true,"orch_implementer_ctx_k":600,"orch_inject_rules":false,"orch_auto_merge":true,"orch_merge_method":"squash","orch_auto_merge_allow_pm_review":true}')" = $'enabled=false\nrounds=5\nui_review=false\nmonitor_pr=true\nimplementer_ctx_k=600\ninject_rules=false\nauto_merge=true\nmerge_method=squash\nauto_merge_allow_pm_review=true\nmodel_task_draft=default\nmodel_implement=default\nmodel_verify=default\nmodel_ui=default\nmodel_test_plan=default\nmodel_security=default\nmodel_direction=default\nmodel_pr_monitor=default\nmodel_ops=default' ] ||
+[ "$(opts '{"orch_enabled":false,"orch_rounds":5,"orch_ui_review":false,"orch_monitor_pr":true,"orch_implementer_ctx_k":600,"orch_inject_rules":false,"orch_auto_merge":true,"orch_merge_method":"squash","orch_auto_merge_allow_pm_review":true}')" = $'enabled=false\nrounds=5\nui_review=false\nmonitor_pr=true\nimplementer_ctx_k=600\ninject_rules=false\nauto_merge=true\nmerge_method=squash\nauto_merge_allow_pm_review=true\nmodel_task_draft=default\nmodel_implement=default\nmodel_implement_critical=default\nmodel_implement_fix=default\nmodel_verify=default\nmodel_ui=default\nmodel_test_plan=default\nmodel_security=default\nmodel_direction=default\nmodel_pr_monitor=default\nmodel_ops=default\nconcurrency_budgets=' ] ||
     fail "settings: values not read: $(settings)"
 [ "$(opts '{"orch_enabled":true,"orch_ui_review":true,"orch_inject_rules":true}')" = "$defaults" ] || fail "settings: explicit true switches: $(settings)"
 # the keys without their orch_ prefix (the old plugin's) are no setting of junkd's
@@ -1370,12 +1370,12 @@ done
 [ "$(opts '{"auto_merge":true}' | rg '^auto_merge=')" = auto_merge=false ] || fail "settings: unprefixed auto_merge read"
 printf '{"pluginConfigs":{"tldr@junk-drawer":{"options":{"orch_auto_merge":true}},"junkd@junk-drawer":{"options":{}}}}' > "$settings_json"
 [ "$(settings | rg '^auto_merge=')" = auto_merge=false ] || fail "settings: another plugin's orch_auto_merge read"
-# per-stage model settings (all 9 keys): defaults, native aliases, explicit model IDs, relay:<model>, and invalid rejection
-for mk in model_task_draft model_implement model_verify model_ui model_test_plan model_security model_direction model_pr_monitor model_ops; do
+# per-stage model settings (all 11 keys): defaults, native aliases, explicit model IDs, relay:<model>, and invalid rejection
+for mk in model_task_draft model_implement model_implement_critical model_implement_fix model_verify model_ui model_test_plan model_security model_direction model_pr_monitor model_ops; do
     [ "$(opts '{}' | rg "^$mk=")" = "$mk=default" ] || fail "settings: $mk default is not default"
 done
-got=$(opts '{"orch_model_task_draft":"Opus","orch_model_implement":"Gemini Helium (High)","orch_model_verify":"pro","orch_model_ui":"flash","orch_model_test_plan":"flash_lite","orch_model_security":"inherit","orch_model_direction":"sonnet","orch_model_pr_monitor":"haiku","orch_model_ops":"relay:mistral-nano"}' | rg '^model_' | tr '\n' ' ')
-[ "$got" = 'model_task_draft=opus model_implement=Gemini Helium (High) model_verify=pro model_ui=flash model_test_plan=flash_lite model_security=inherit model_direction=sonnet model_pr_monitor=haiku model_ops=relay:mistral-nano ' ] ||
+got=$(opts '{"orch_model_task_draft":"Opus","orch_model_implement":"Gemini Helium (High)","orch_model_implement_critical":"pro","orch_model_implement_fix":"relay:deepseek-41-flash","orch_model_verify":"pro","orch_model_ui":"flash","orch_model_test_plan":"flash_lite","orch_model_security":"inherit","orch_model_direction":"sonnet","orch_model_pr_monitor":"haiku","orch_model_ops":"relay:mistral-nano"}' | rg '^model_' | tr '\n' ' ')
+[ "$got" = 'model_task_draft=opus model_implement=Gemini Helium (High) model_implement_critical=pro model_implement_fix=relay:deepseek-41-flash model_verify=pro model_ui=flash model_test_plan=flash_lite model_security=inherit model_direction=sonnet model_pr_monitor=haiku model_ops=relay:mistral-nano ' ] ||
     fail "settings: stage models not read: $got"
 for bad in '"opus; rm -rf /"' '"$(whoami)"' '"relay:"' '"relay:bad name"' '"relay:foo;bar"' '"a\nb"' '123' 'true' 'null' '["opus"]'; do
     got=$(opts "{\"orch_model_implement\":$bad}" | rg '^model_implement=')
@@ -1383,6 +1383,18 @@ for bad in '"opus; rm -rf /"' '"$(whoami)"' '"relay:"' '"relay:bad name"' '"rela
 done
 [ "$(opts '{"orch_model_implement":""}' | rg '^model_implement=')" = model_implement=default ] || fail "settings: empty orch_model_implement did not normalize to default"
 [ "$(opts '{"orch_model_implement":"relay:deepseek-41-flash"}' | rg '^model_implement=')" = 'model_implement=relay:deepseek-41-flash' ] || fail "settings: relay model not preserved"
+# concurrency_budgets: default empty, valid normalization, none/default clearing, invalid fallback to empty
+[ "$(opts '{}' | rg '^concurrency_budgets=')" = 'concurrency_budgets=' ] || fail "settings: concurrency_budgets default is not empty"
+for clear in '""' '"   "' '"none"' '"NONE"' '"default"' '" DEFAULT "'; do
+    [ "$(opts "{\"orch_concurrency_budgets\":$clear}" | rg '^concurrency_budgets=')" = 'concurrency_budgets=' ] ||
+        fail "settings: concurrency_budgets $clear did not clear to empty"
+done
+[ "$(opts '{"orch_concurrency_budgets":"Native=3, relay:deepseek-41-flash=2, relay:mistral-nano=64"}' | rg '^concurrency_budgets=')" = 'concurrency_budgets=native=3,relay:deepseek-41-flash=2,relay:mistral-nano=64' ] ||
+    fail "settings: concurrency_budgets valid normalization failed"
+for bad in '"native=0"' '"native=65"' '"native=-1"' '"native=+2"' '"native=1.5"' '"native=abc"' '"native="' '"native"' '"native=2=3"' '"native=2,"' '",native=2"' '"native=2,,relay:a=1"' '"opus=2"' '"RELAY:deepseek-41-flash=2"' '"relay:=2"' '"relay:bad name=2"' '"native=2,NATIVE=3"' '"relay:a=1,relay:a=2"' '"native=2\nrelay:a=1"' '123' 'true' 'null' '["native=2"]'; do
+    got=$(opts "{\"orch_concurrency_budgets\":$bad}" | rg '^concurrency_budgets=')
+    [ "$got" = 'concurrency_budgets=' ] || fail "settings: invalid orch_concurrency_budgets $bad: expected empty, got $got"
+done
 # agy (ADHOC-1 AC15): the junkd-cfg store $JD_DATA/settings.json, top-level keys over its pluginConfigs entry, the
 # same default-off rules; every other host never reads it
 agyst="$tmp/agy-store"
@@ -1390,8 +1402,8 @@ mkdir -p "$agyst"
 agy() { (cd "$tmp" && env -u CLAUDECODE -u CLAUDE_PLUGIN_ROOT JUNK_DRAWER_RUNTIME=agy JD_DATA="$agyst" "$bin/orch-state" settings); }
 rm -f "$agyst/settings.json"
 [ "$(agy)" = "$defaults" ] || fail "settings on agy, no store: expected the defaults, got: $(agy)"
-printf '{"orch_auto_merge":true,"orch_merge_method":"rebase","orch_auto_merge_allow_pm_review":true,"orch_rounds":5,"orch_model_implement":"Gemini Helium (High)","orch_model_ops":"relay:deepseek-41-flash"}' > "$agyst/settings.json"
-[ "$(agy | rg '^(rounds|auto_merge|merge_method|auto_merge_allow_pm_review|model_implement|model_ops)=' | tr '\n' ' ')" = 'rounds=5 auto_merge=true merge_method=rebase auto_merge_allow_pm_review=true model_implement=Gemini Helium (High) model_ops=relay:deepseek-41-flash ' ] ||
+printf '{"orch_auto_merge":true,"orch_merge_method":"rebase","orch_auto_merge_allow_pm_review":true,"orch_rounds":5,"orch_model_implement":"Gemini Helium (High)","orch_model_implement_critical":"pro","orch_model_implement_fix":"relay:deepseek-41-flash","orch_model_ops":"relay:deepseek-41-flash","orch_concurrency_budgets":"native=3, relay:deepseek-41-flash=2"}' > "$agyst/settings.json"
+[ "$(agy | rg '^(rounds|auto_merge|merge_method|auto_merge_allow_pm_review|model_implement|model_implement_critical|model_implement_fix|model_ops|concurrency_budgets)=' | tr '\n' ' ')" = 'rounds=5 auto_merge=true merge_method=rebase auto_merge_allow_pm_review=true model_implement=Gemini Helium (High) model_implement_critical=pro model_implement_fix=relay:deepseek-41-flash model_ops=relay:deepseek-41-flash concurrency_budgets=native=3,relay:deepseek-41-flash=2 ' ] ||
     fail "settings on agy: the store not read: $(agy)"
 printf '{"orch_auto_merge":false,"orch_merge_method":"squash","orch_auto_merge_allow_pm_review":false}' > "$agyst/settings.json"
 [ "$(agy | rg '^(auto_merge|merge_method|auto_merge_allow_pm_review)=' | tr '\n' ' ')" = 'auto_merge=false merge_method=squash auto_merge_allow_pm_review=false ' ] ||
@@ -2510,5 +2522,40 @@ needs "init.md §4 (ADHOC-8)" "$(flat "$(section "$init_md" '^## 4[.] ' '^## 5[.
     'once tasks exist (when `capabilities.security` was left out, include the security-gate-off notice and how to turn it on from §3).'
 needs "orch-init SKILL.md (ADHOC-8)" "$(flat "$(cat "$plugin/skills/orch-init/SKILL.md")")" \
     'When it leaves `capabilities.security` out, state in the closing summary that the end-of-run security gate is off and how to turn it on by adding `security: { severity: high }` (or `medium` / `low`) under `capabilities:` in `.orch/config.md` (matching §3 of `./commands/init.md`).'
+
+# ADHOC-11: implement-critical, implement-fix routing precedence, fresh implementer on model switch, and mixed concurrency budgets
+s0_r=$(flat "$(section "$orch_md" '^## 0[.] ' '^## 0a[.] ')")
+s0a_r=$(flat "$(section "$orch_md" '^## 0a[.] ' '^## Canonical')")
+s1_r=$(flat "$(section "$orch_md" '^### 1[.] Sync' '^### 1b[.] ')")
+s3_r=$(flat "$(section "$orch_md" '^### 3[.] ' '^### 4[.] ')")
+s5_r=$(flat "$(section "$orch_md" '^### 5[.] ' '^### 6[.] ')")
+s6_r=$(flat "$(section "$orch_md" '^### 6[.] ' '^## Deep mode')")
+s_steer_r=$(flat "$(section "$orch_md" '^## Live steering' '^## Stage models')")
+s_models_r=$(flat "$(section "$orch_md" '^## Stage models' '^## Single-PR')")
+needs "orch.md §0 (ADHOC-11)" "$s0_r" \
+    '`model_implement_critical`' '`model_implement_fix`' '`concurrency_budgets=<spec>`' '`--budgets <spec|none>`' '`STEER: budgets <spec|none>`'
+needs "orch.md §0a (ADHOC-11)" "$s0a_r" \
+    '`implement-critical`' '`implement-fix`' '`--budgets <spec|none>`' '`STEER: budgets <spec|none>`'
+needs "orch.md §1 (ADHOC-11)" "$s1_r" \
+    '`concurrency_budgets`'
+needs "orch.md §3 (ADHOC-11)" "$s3_r" \
+    'if `critical: true` and `model_implement_critical` is non-`default`, use `model_implement_critical`; otherwise use `model_implement`.'
+needs "orch.md §5 (ADHOC-11)" "$s5_r" \
+    '`model_implement_critical`' '`model_implement_fix`' '`concurrency_budgets`' \
+    'spawn a **fresh** implementer on the resolved fix-round model' \
+    'rather than sending a follow-up message (`SendMessage`) to the previous-round implementer.'
+needs "orch.md §6 (ADHOC-11)" "$s6_r" \
+    '`concurrency_budgets`' '`budgets <spec|none>`' 'never downgrading a critical task into a non-critical pool'
+needs "orch.md Live steering (ADHOC-11)" "$s_steer_r" \
+    'model implement-critical=pro' 'model implement-fix=opus' 'budgets <spec|none>'
+needs "orch.md Stage models (ADHOC-11)" "$s_models_r" \
+    'Implementer routing precedence (`r1` vs `r2..rR`, `critical: true`)' \
+    '| Round 1 (`r1`) | yes | `model_implement_critical` → `model_implement` → role pinned default |' \
+    '| Fix rounds (`r2..rR`) | yes | `model_implement_fix` → `model_implement_critical` → `model_implement` → role pinned default |' \
+    'Fresh implementer on model switch:' \
+    'never try to `SendMessage` the previous-round implementer across a model change.' \
+    'Mixed concurrency budgets (`orch_concurrency_budgets` / `--budgets` / `STEER: budgets`):' \
+    'never downgrade a `critical: true` task to a non-critical pool' \
+    '`relayctl status`'
 
 echo "orch tests passed"

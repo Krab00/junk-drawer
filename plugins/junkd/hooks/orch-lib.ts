@@ -62,6 +62,8 @@ export type OrchModelValues = Record<OrchModelField, string>
 export const ORCH_MODEL_FIELDS: readonly OrchModelField[] = [
   'model_task_draft',
   'model_implement',
+  'model_implement_critical',
+  'model_implement_fix',
   'model_verify',
   'model_ui',
   'model_test_plan',
@@ -75,6 +77,8 @@ export const isModelField = (key: unknown): key is OrchModelField => typeof key 
 export const ORCH_MODEL_DEFAULTS: OrchModelValues = {
   model_task_draft: 'default',
   model_implement: 'default',
+  model_implement_critical: 'default',
+  model_implement_fix: 'default',
   model_verify: 'default',
   model_ui: 'default',
   model_test_plan: 'default',
@@ -86,6 +90,7 @@ export const ORCH_MODEL_DEFAULTS: OrchModelValues = {
 const NATIVE_STAGE_MODELS = new Set(['default', 'opus', 'sonnet', 'haiku', 'fable', 'inherit', 'pro', 'flash', 'flash_lite'])
 const RELAY_STAGE_MODEL = /^relay:[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$/
 const NAMED_STAGE_MODEL = /^[A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,79}$/
+const CONCURRENCY_BUDGET_COUNT = /^[0-9]+$/
 
 // Validates and normalizes a per-stage model override ("" / "default" -> "default", native Claude/agy aliases,
 // explicit model IDs such as "Gemini Helium (High)", or "relay:<model>"). Returns undefined on invalid input.
@@ -101,17 +106,46 @@ export function parseStageModel(raw: unknown): string | undefined {
   return NAMED_STAGE_MODEL.test(s) ? s : undefined
 }
 
+// Validates and normalizes mixed concurrency budgets: empty / "none" / "default" -> "", or comma-separated
+// <pool>=<N> pairs (pool: "native" or "relay:<alias>", integer N in 1..64, no duplicates). Returns undefined on invalid input.
+export function parseConcurrencyBudgets(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const s = raw.trim()
+  if (s === '') return ''
+  if (/[\r\n\t]/.test(s)) return undefined
+  const low = s.toLowerCase()
+  if (low === 'none' || low === 'default') return ''
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const rawPart of s.split(',')) {
+    const part = rawPart.trim()
+    if (!part) return undefined
+    const eq = part.indexOf('=')
+    if (eq < 0 || part.indexOf('=', eq + 1) >= 0) return undefined
+    const rawPool = part.slice(0, eq).trim()
+    const rawN = part.slice(eq + 1).trim()
+    const pool = rawPool.toLowerCase() === 'native' ? 'native' : RELAY_STAGE_MODEL.test(rawPool) ? rawPool : ''
+    if (!pool || !CONCURRENCY_BUDGET_COUNT.test(rawN)) return undefined
+    const n = Number(rawN)
+    if (!Number.isInteger(n) || n < 1 || n > 64) return undefined
+    if (seen.has(pool)) return undefined
+    seen.add(pool)
+    out.push(`${pool}=${n}`)
+  }
+  return out.join(',')
+}
+
 export type OrchValues = {
   enabled: boolean; guard: OrchGuard; allow_fable_agents: boolean; implementer_ctx_k: number; ui_review: boolean; monitor_pr: boolean; inject_rules: boolean; rounds: number; claude_md: boolean
   watchdog: boolean; idle_stop: boolean; idle_stop_minutes: number; stall_minutes: number
-  auto_merge: boolean; merge_method: MergeMethod; auto_merge_allow_pm_review: boolean; delegate_tools: string
+  auto_merge: boolean; merge_method: MergeMethod; auto_merge_allow_pm_review: boolean; delegate_tools: string; concurrency_budgets: string
 } & DashValues & OrchModelValues
 export const DEFAULT_DELEGATE_TOOLS = 'mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor'
 const DELEGATE_TOOL = /^[A-Za-z0-9_.-]+$/
 export const O: OrchValues = {
   enabled: true, guard: 'fable', allow_fable_agents: false, implementer_ctx_k: 400, ui_review: true, monitor_pr: false, inject_rules: true, rounds: 3, claude_md: false,
   watchdog: true, idle_stop: true, idle_stop_minutes: 10, stall_minutes: 15, ...DASH_DEFAULTS,
-  auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS,
+  auto_merge: false, merge_method: 'merge', auto_merge_allow_pm_review: false, delegate_tools: DEFAULT_DELEGATE_TOOLS, concurrency_budgets: '',
   ...ORCH_MODEL_DEFAULTS,
 }
 
@@ -181,6 +215,12 @@ export function coerce(key: OrchField, raw: unknown): Coerced {
       ? { value: parsed }
       : { error: `${String(raw)} is not a valid ${key} (default, opus|sonnet|haiku|fable, inherit|pro|flash|flash_lite, model ID, or relay:<model>)` }
   }
+  if (key === 'concurrency_budgets') {
+    const parsed = parseConcurrencyBudgets(raw)
+    return parsed !== undefined
+      ? { value: parsed }
+      : { error: `${String(raw)} is not a valid concurrency_budgets (empty/none/default, or unique comma-separated native=<1-64> and relay:<alias>=<1-64> pairs)` }
+  }
   if (isDashField(key)) {
     const n = asNumber(raw)
     const [lo, hi] = DASH_RANGE[key]
@@ -219,6 +259,8 @@ export function applyOrchSettings(v: Record<string, unknown>): void {
   O.merge_method = m.error === undefined ? (m.value as MergeMethod) : 'merge'
   const d = parseDelegateTools(v.delegate_tools)
   O.delegate_tools = d !== undefined ? d.join(',') : DEFAULT_DELEGATE_TOOLS
+  const b = parseConcurrencyBudgets(v.concurrency_budgets)
+  O.concurrency_budgets = b !== undefined ? b : ''
   for (const key of ORCH_MODEL_FIELDS) {
     const parsed = parseStageModel(v[key])
     O[key] = parsed ?? 'default'

@@ -48,8 +48,7 @@ task branch** (which carries the frozen contract); a slice-scoped plan — the E
 the contract it builds against, and the explicit instruction **"your scope is this slice's files
 only — do not touch other slices' files."** Sub-implementers are **leaves — they do not fan out
 further** (max depth: orchestrator → lead → sub). They build their slice, write its tests, run
-their own build/lint, and report. If the orchestrator's brief specifies `model_implement` (a value
-other than `default`), pass that model to every slice sub-implementer you spawn (or follow the
+their own build/lint, and report. If the orchestrator's brief specifies a resolved implementer model (`model_implement`, `model_implement_critical`, or `model_implement_fix`, other than `default`), pass that model to every slice sub-implementer you spawn (or follow the
 brief's `relay:` instructions when prefixed with `relay:`); when `default` or omitted, keep the
 role's pinned default.
 

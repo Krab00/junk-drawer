@@ -380,12 +380,12 @@ st, state_raw, _ = req("/api/state")
 assert st == 200, state_raw
 state = json.loads(state_raw)
 assert state["ok"] is True
-assert state["version"] == "0.18.1", f"expected version 0.18.1, got {state['version']}"
+assert state["version"] == "0.18.2", f"expected version 0.18.2, got {state['version']}"
 csrf = state["csrf_token"]
 assert len(csrf) == 32
 assert state["settings"]["core_output_style"] == "off"
 assert state["settings"]["handoff_threshold"] == 300
-assert len(state["schema"]) == 60, f"expected 60 schema entries, got {len(state['schema'])}"
+assert len(state["schema"]) == 63, f"expected 63 schema entries, got {len(state['schema'])}"
 presets = state.get("orch_model_presets") or []
 for expected_preset in (
     "default",
@@ -411,6 +411,8 @@ by_key = {row["key"]: row for row in state["schema"]}
 for stage_key in (
     "orch_model_task_draft",
     "orch_model_implement",
+    "orch_model_implement_critical",
+    "orch_model_implement_fix",
     "orch_model_verify",
     "orch_model_ui",
     "orch_model_test_plan",
@@ -420,6 +422,7 @@ for stage_key in (
     "orch_model_ops",
 ):
     assert stage_key in by_key and by_key[stage_key]["group"] == "orch", stage_key
+assert "orch_concurrency_budgets" in by_key and by_key["orch_concurrency_budgets"]["group"] == "orch" and by_key["orch_concurrency_budgets"]["default"] == ""
 assert by_key["orch_delegate_tools"]["default"] == "mcp__relay__WorkerStart,mcp__relay__WorkerSend,mcp__relay__WorkerStatus,mcp__relay__WorkerCancel,mcp__relay__WorkerDoctor", by_key["orch_delegate_tools"]
 assert by_key["orch_delegate_tools"]["type"] == "string", by_key["orch_delegate_tools"]
 assert by_key["handoff_enabled"]["title"] == "Auto handoff: master enable"
@@ -496,22 +499,47 @@ assert disk_settings["orch_model_implement"] == "Gemini Helium (High)"
 st_upd_relay, upd_relay_raw, _ = req(
     "/api/settings",
     method="POST",
-    body={"updates": {"orch_model_implement": "relay:deepseek-41-flash"}},
+    body={
+        "updates": {
+            "orch_model_implement": "relay:deepseek-41-flash",
+            "orch_model_implement_critical": "pro",
+            "orch_model_implement_fix": "opus",
+            "orch_concurrency_budgets": "native=3, relay:deepseek-41-flash=2",
+        }
+    },
     headers=auth_hdr,
 )
 assert st_upd_relay == 200, upd_relay_raw
-assert json.loads(upd_relay_raw)["settings"]["orch_model_implement"] == "relay:deepseek-41-flash"
+upd_relay = json.loads(upd_relay_raw)["settings"]
+assert upd_relay["orch_model_implement"] == "relay:deepseek-41-flash"
+assert upd_relay["orch_model_implement_critical"] == "pro"
+assert upd_relay["orch_model_implement_fix"] == "opus"
+assert upd_relay["orch_concurrency_budgets"] == "native=3,relay:deepseek-41-flash=2"
 disk_settings = json.loads(open(os.path.join(data_dir, "settings.json"), encoding="utf-8").read())
 assert disk_settings["orch_model_implement"] == "relay:deepseek-41-flash"
+assert disk_settings["orch_model_implement_critical"] == "pro"
+assert disk_settings["orch_model_implement_fix"] == "opus"
+assert disk_settings["orch_concurrency_budgets"] == "native=3,relay:deepseek-41-flash=2"
 
 # Invalid value -> 400, disk untouched
 st_inv, _, _ = req("/api/settings", method="POST", body={"updates": {"core_output_style": "markdown"}}, headers=auth_hdr)
 assert st_inv == 400
 st_inv_del, _, _ = req("/api/settings", method="POST", body={"updates": {"orch_delegate_tools": "mcp__*"}}, headers=auth_hdr)
 assert st_inv_del == 400
+st_inv_bgt, _, _ = req("/api/settings", method="POST", body={"updates": {"orch_concurrency_budgets": "native=0"}}, headers=auth_hdr)
+assert st_inv_bgt == 400
+st_inv_bgt2, _, _ = req("/api/settings", method="POST", body={"updates": {"orch_concurrency_budgets": "native=2,NATIVE=3"}}, headers=auth_hdr)
+assert st_inv_bgt2 == 400
 st_egm_dep, _, _ = req("/api/settings", method="POST", body={"updates": {"egm_models": True}}, headers=auth_hdr)
 assert st_egm_dep == 400
 assert json.loads(open(os.path.join(data_dir, "settings.json"), encoding="utf-8").read()) == disk_settings
+
+# Clearing budgets with "none"
+st_clr_bgt, clr_bgt_raw, _ = req("/api/settings", method="POST", body={"updates": {"orch_concurrency_budgets": "none"}}, headers=auth_hdr)
+assert st_clr_bgt == 200, clr_bgt_raw
+assert json.loads(clr_bgt_raw)["settings"]["orch_concurrency_budgets"] == ""
+disk_settings = json.loads(open(os.path.join(data_dir, "settings.json"), encoding="utf-8").read())
+assert disk_settings["orch_concurrency_budgets"] == ""
 
 # E. EGM models.json CRUD: seed Gemini ladder, add/update agy harness, .bak backup, 400 rejections, symlink refusal
 models_path = os.path.join(data_dir, "egm", "models.json")
