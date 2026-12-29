@@ -245,7 +245,7 @@ def detect_plugin_version() -> str:
                     return obj["version"]
         except Exception:
             pass
-    return "0.18.0"
+    return "0.18.1"
 
 
 def is_ssh_or_headless(platform_override: Optional[str] = None) -> Tuple[bool, str]:
@@ -1485,7 +1485,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
   <header>
     <div class="brand">
       <h1><span class="plus">✚</span> junkd</h1>
-      <span class="meta-pill" id="hdr-version">v0.18.0</span>
+      <span class="meta-pill" id="hdr-version">v0.18.1</span>
       <span class="meta-pill" id="hdr-repo">repo</span>
     </div>
     <div class="hdr-actions">
@@ -2293,7 +2293,7 @@ HTML_DOCUMENT = """<!DOCTYPE html>
       APP.settings = st.settings || {};
       APP.orchModelPresets = st.orch_model_presets || [];
       renderModelPresets();
-      document.getElementById("hdr-version").textContent = "v" + (st.version || "0.18.0");
+      document.getElementById("hdr-version").textContent = "v" + (st.version || "0.18.1");
       document.getElementById("hdr-repo").textContent = st.repo_name || st.repo_root || "";
       document.getElementById("settings-path-label").textContent = "Settings file: " + (st.settings_path || "");
 
