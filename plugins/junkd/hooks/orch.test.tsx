@@ -5,9 +5,9 @@
 // so the world answers every feature's session start too; handoff stays disarmed (its defaults).
 import { expect, test } from 'claude-code/testing'
 import type { Engine, Mounted, Plugin } from 'claude-code/testing'
-import type { Args, On } from 'claude-code'
+import type { Args, EngineInterface, On, ToolCallInput } from 'claude-code'
 import { O, ORCH_MODEL_DEFAULTS, ORCH_MODEL_FIELDS, SCHEMA, applyOrchSettings, coerce, guardActive, orchGuard, orchSpawn, parseStageModel, pluginBinDir, transcriptTokens, type OrchState, type OrchValues } from './orch-lib'
-import { orchCatchDeny } from './orch'
+import { orchCatchDeny, orchToolDeny } from './orch'
 import { rowsOf } from './settings'
 import { declaresSecurity, hasModelFlags, hasStageFlags, isRun, isUnattended, modelArgs, nextStageModel, stageArgs, stageRows, unsupportedBackend } from './orch-stages'
 
@@ -293,6 +293,26 @@ test('ADHOC-7: pluginBinDir rejects empty and root plugin roots and normalizes t
   expect(pluginBinDir('///')).toBe('')
   expect(pluginBinDir('/p')).toBe('/p/bin/')
   expect(pluginBinDir('/p/')).toBe('/p/bin/')
+})
+
+test('ADHOC-7: orchToolDeny wires $.plugin.root through pluginBinDir', async () => {
+  const denyWith = (root: string, command: string) => {
+    const fake = {
+      plugin: { root },
+      session: { model: async () => FABLE },
+      env: { get: async (k: string) => (k === 'CLAUDE_CONFIG_DIR' ? CFG : undefined) },
+    } as unknown as EngineInterface
+    return orchToolDeny(fake, { tool: 'Bash', command } as unknown as ToolCallInput)
+  }
+  try {
+    applyOrchSettings({})
+    expect(await denyWith('', '/bin/orch-state')).toMatch(/may not run Bash/)
+    expect(await denyWith('/', '//bin/orch-state')).toMatch(/may not run Bash/)
+    expect(await denyWith('///', '////bin/orch-state')).toMatch(/may not run Bash/)
+    expect(await denyWith('/p/', '/p/bin/orch-state')).toBeUndefined()
+  } finally {
+    applyOrchSettings({})
+  }
 })
 
 test('Write: the Read roots or a new .md file; never settings, loaded config, a .claude dir, the plugin or a .. path', () => {
