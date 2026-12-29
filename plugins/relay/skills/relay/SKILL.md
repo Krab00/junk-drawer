@@ -4,7 +4,7 @@ description: Spawn, steer, monitor, pause/answer (ask_boss), and resume concurre
 argument-hint: "[init | config | models | ps | start | send | status | wait | inbox | cancel | subscribe | context | mcp | doctor | shutdown]"
 ---
 
-# relay (0.3.4)
+# relay (0.3.5)
 
 `relay` orchestrates concurrent, non-blocking background workers multiplexed over a single `codex app-server` daemon (`./bin/relayd`) driven by `./bin/relayctl`. Its built-in loopback HTTP bridge translates OpenAI Responses API calls (`POST /v1/responses`) into streaming `/v1/chat/completions` SSE for any configured OpenAI-compatible gateway or passes `/v1/responses` through directly (`wire_mode = "responses"`).
 
@@ -15,7 +15,7 @@ argument-hint: "[init | config | models | ps | start | send | status | wait | in
 Use the registered concurrency-safe Mod tools (`isConcurrencySafe: true`) instead of shell polling:
 
 1. **Preflight**: Call `mcp__relay__WorkerDoctor` (`{ probe: true }`) if endpoint or `codex` health is unverified.
-2. **Launch non-blocking**: Call `mcp__relay__WorkerStart` (`{ prompt, cwd, read_only, sandbox, model, base_url, wire_mode, max_concurrent, instructions }`). Configured models and their descriptions from `~/.junk-drawer/relay/config.json` are automatically shown in `WorkerStart`, and `model` accepts either an alias from the catalog or a raw model ID. Returns `{ job_id, thread_id, status }` (`"running"` or `"queued"`) immediately.
+2. **Launch non-blocking**: Call `mcp__relay__WorkerStart` (`{ prompt, cwd, read_only, sandbox, model, reasoning_effort, base_url, wire_mode, max_concurrent, instructions }`). Configured models and their descriptions from `~/.junk-drawer/relay/config.json` are automatically shown in `WorkerStart`, and `model` accepts either an alias from the catalog or a raw model ID. `reasoning_effort` (`none|minimal|low|medium|high|xhigh`) overrides any configured default per call. Returns `{ job_id, thread_id, status }` (`"running"` or `"queued"`) immediately.
 3. **Monitor & stop natively**:
    - Press **`Ctrl+X T`** or run **`/ctasks`** to open the dedicated interactive Relay Agents panel (shows only `relay` workers with true model badge, human-readable step, elapsed time, token usage, `ask_boss` question box, tool call history, and output preview; hotkeys: `↑`/`↓` select, `Enter` expand, `x` cancel, `f` filter, `r` refresh, `q` close).
    - Main-loop workers also appear natively in **`/tasks`** and under the prompt (**`Shift+↓`**) via zero-token mirror subagents; press **`Enter`** to view live steps or **`x`** to stop a worker immediately.
@@ -30,7 +30,7 @@ Invoke `./bin/relayctl` directly from this skill directory (`/relay:relay`, wher
    ```bash
    ./bin/relayctl start --cwd <dir> --caller-host agy --model <name> --prompt "<task>"
    ```
-   Pass `--model <name>` (a catalog alias or raw model ID; omit to use the configured default), `--read-only` for parallel audits/reviews in a shared directory, or `--max-concurrent <1..64>` to throttle. For multi-line briefs or role instructions without shell metacharacters, use `--prompt-file <path>` (mutually exclusive with `--prompt`) and `--instructions-file <path>` (mutually exclusive with `--instructions`).
+   Pass `--model <name>` (a catalog alias or raw model ID; omit to use the configured default), `--reasoning-effort <none|minimal|low|medium|high|xhigh>` to override the configured default per call, `--read-only` for parallel audits/reviews in a shared directory, or `--max-concurrent <1..64>` to throttle. For multi-line briefs or role instructions without shell metacharacters, use `--prompt-file <path>` (mutually exclusive with `--prompt`) and `--instructions-file <path>` (mutually exclusive with `--instructions`).
 2. **Reactive wakeup (never `sleep`-poll)**:
    Run the barrier in the background with `run_command` setting `WaitMsBeforeAsync: 500`:
    ```bash
@@ -82,8 +82,8 @@ Every worker resolves Skills and MCP servers with **`Repo > Plugin > Global`** p
 Initialize or manage `${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}` (`0700` home/state dirs, `0600` atomic `config.json`) via `./bin/relayctl`:
 
 - `./bin/relayctl init [--base-url <url>] [--model <id>] [--max-concurrent <1..64>] [--wire-mode <chat_bridge|responses>] [--api-key-stdin | --api-key-file <path>] [--json]`
-- `./bin/relayctl config path [--json]` / `show [--json]` / `get <key> [--json]` / `set <key> <value>` / `set api_key --stdin` / `unset <key>` (strictly redacts `api_key` in all output; `set`/`unset max_concurrent` live-reloads a running `relayd` without restarting or killing in-flight jobs)
-- `./bin/relayctl models [list] [--json]` / `add <name> --model <id> --description "<text>" [--base-url <url>] [--api-key-file <path> | --api-key-stdin] [--wire-mode <chat_bridge|responses>] [--max-concurrent <1..64> | --clear-max-concurrent] [--default]` / `rm <name>` / `default <name>` (live-reloads a running `relayd` when present without spawning one if stopped)
+- `./bin/relayctl config path [--json]` / `show [--json]` / `get <key> [--json]` / `set <key> <value>` / `set api_key --stdin` / `unset <key>` (strictly redacts `api_key` in all output; `set`/`unset max_concurrent` and `reasoning_effort` live-reload a running `relayd` without restarting or killing in-flight jobs)
+- `./bin/relayctl models [list] [--json]` / `add <name> --model <id> --description "<text>" [--base-url <url>] [--api-key-file <path> | --api-key-stdin] [--wire-mode <chat_bridge|responses>] [--reasoning-effort <none|minimal|low|medium|high|xhigh> | --clear-reasoning-effort] [--max-concurrent <1..64> | --clear-max-concurrent] [--default]` / `rm <name>` / `default <name>` (live-reloads a running `relayd` when present without spawning one if stopped)
   Example: `./bin/relayctl models add fast --model "coder-fast" --description "Quick audits and small edits" --base-url "http://127.0.0.1:8000/v1"` (or `--base-url "https://api.example.com/v1"`).
 
 Precedence (highest to lowest — explicit flag > matched model profile > env var > top-level `config.json` default):
@@ -91,6 +91,7 @@ Precedence (highest to lowest — explicit flag > matched model profile > env va
 - `base_url`: `--base-url` -> matched `models.<name>.base_url` -> `RELAY_BASE_URL` -> `${RELAY_CONFIG:-${RELAY_HOME:-${JUNK_DRAWER_HOME:-~/.junk-drawer}/relay}/config.json}` -> `""` (unset; fails closed on worker launch or `--probe` until configured, e.g. `http://localhost:4000/v1` or `https://openrouter.ai/api/v1`)
 - `api_key`: `--api-key` -> matched `models.<name>.api_key` / `api_key_file` -> `RELAY_API_KEY` -> `config.json` `api_key` / `api_key_file` -> empty (for unauthenticated local gateways)
 - `model`: `--model` -> `RELAY_MODEL` -> `config.json` `model` (resolved via `models.<name>.model` when `<name>` matches a catalog alias, or passed through as a raw model ID returned by `GET <base_url>/models`)
+- `reasoning_effort`: `--reasoning-effort` / `WorkerStart` `reasoning_effort` / `start` RPC `params.reasoning_effort` -> matched `models.<name>.reasoning_effort` -> `RELAY_REASONING_EFFORT` -> `config.json` `reasoning_effort` -> unset (omits `model_reasoning_effort` and `effort`). Allowed values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`.
 - `max_concurrent`: `--max-concurrent` -> `RELAY_MAX_CONCURRENT` -> `config.json` `max_concurrent` -> `8` (FIFO semaphore, `1..64`). When `config.json` explicitly sets `max_concurrent`, it acts as a hard upper ceiling for per-call overrides (raising above it fails fast with an error pointing to `relayctl config set max_concurrent <N>`). Optional `models.<name>.max_concurrent` sets per-model caps enforced alongside the global cap with non-blocking FIFO queueing (when global `max_concurrent` is unset in `config.json`, per-model caps combine naturally without needing a manual global bump). `relayctl config set/unset max_concurrent` and `relayctl models add/rm` update a running `relayd` live without restarting or killing in-flight jobs.
 - `wire_mode`: `--wire-mode` -> matched `models.<name>.wire_mode` -> `RELAY_WIRE_MODE` -> `config.json` `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
 - State & socket: `${RELAY_STATE_DIR:-<relay_home>/state}` (`0700`) holding `relayd.sock` (`0600`), `relayd.pid`/`lock`/`log`, and isolated `codex-home/` (on Linux, auto-falls back to `features.use_legacy_landlock = true` when AppArmor/userns blocks `bwrap`; override with `RELAY_LINUX_SANDBOX=auto|bwrap|landlock`). While legacy Landlock fallback mode is active, `workspace-write` (the default) is unavailable (Codex exits `101` for commands and `apply_patch`), so `WorkerStart`/`relayctl start` rejects it immediately and `WorkerDoctor`/`relayctl doctor` warns; `read-only` jobs still run (`read_only: true` / `--read-only` or `sandbox: "read-only"`), or repair `bwrap`.

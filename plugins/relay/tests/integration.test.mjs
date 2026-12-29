@@ -1439,4 +1439,124 @@ describe('relay live integration with codex app-server & mock OpenAI-compatible 
       assert.equal(w.triggered.status, 'done');
     }
   });
+
+  it('RLY-10 E2E: mock upstream captures reasoning_effort for global default, profile default, per-call override, concurrent jobs, live reload, and invalid RPC rejection', async () => {
+    const ctx = makeTempEnv('relay-int-rly10-');
+    const relayHome = path.join(ctx.dir, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true, mode: 0o700 });
+    const cfgFile = path.join(relayHome, 'config.json');
+    const seenByTag = new Map();
+
+    const mock = await createMockGatewayServer(async (req, res, body) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'raw-fast' }, { id: 'raw-deep' }] }));
+        return;
+      }
+      if (req.url !== '/v1/chat/completions') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const text = JSON.stringify(body.messages || []);
+      const match = /EFFORT_TAG_([A-Z0-9_]+)/.exec(text);
+      if (match) {
+        seenByTag.set(match[1], {
+          model: body.model,
+          has_reasoning_effort: Object.prototype.hasOwnProperty.call(body, 'reasoning_effort'),
+          reasoning_effort: body.reasoning_effort,
+        });
+      }
+      writeChatSseChunks(res, { content: `EFFORT:${body.reasoning_effort ?? 'unset'}` });
+    });
+
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        base_url: mock.baseUrl,
+        reasoning_effort: 'low',
+        models: {
+          fast: { model: 'raw-fast', description: 'Fast' },
+          deep: { model: 'raw-deep', description: 'Deep', reasoning_effort: 'high' },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const daemon = await startRelayDaemon(
+      {
+        socket_path: ctx.sock,
+        state_dir: ctx.dir,
+        config_path: cfgFile,
+        quiet: true,
+      },
+      ctx.env,
+    );
+    registerCleanup(() => daemon.shutdown());
+
+    const envWithCfg = { ...ctx.env, RELAY_CONFIG: cfgFile, RELAY_SOCK: ctx.sock, RELAY_STATE_DIR: ctx.dir };
+
+    const waitDone = async (jobId) => {
+      const w = await rpcCall(ctx.sock, 'wait', { job_ids: [jobId], timeout_ms: 15_000 }, 20_000);
+      assert.equal(w.timed_out, false);
+      assert.equal(w.triggered.status, 'done');
+      return w.triggered;
+    };
+
+    // Invalid RPC reasoning_effort rejected cleanly.
+    await assert.rejects(
+      () => rpcCall(ctx.sock, 'start', { prompt: 'bad', cwd: ctx.dir, read_only: true, reasoning_effort: 'turbo' }),
+      /none, minimal, low, medium, high, xhigh/,
+    );
+
+    // 1. Global config default ('low')
+    const rGlobal = await runRelayctlWithStdin(
+      ['start', '--cwd', ctx.dir, '--read-only', '--model', 'fast', '--prompt', 'EFFORT_TAG_GLOBAL'],
+      envWithCfg,
+    );
+    assert.equal(rGlobal.code, 0, rGlobal.stderr);
+    const snapGlobal = await waitDone(JSON.parse(rGlobal.stdout).job_id);
+    assert.equal(snapGlobal.reasoning_effort, 'low');
+    assert.equal(seenByTag.get('GLOBAL').reasoning_effort, 'low');
+
+    // 2. Concurrent profile default ('high') and per-call override ('xhigh') on the same daemon.
+    const [rProf, rOver] = await Promise.all([
+      runRelayctlWithStdin(
+        ['start', '--cwd', ctx.dir, '--read-only', '--model', 'deep', '--prompt', 'EFFORT_TAG_PROFILE'],
+        envWithCfg,
+      ),
+      runRelayctlWithStdin(
+        ['start', '--cwd', ctx.dir, '--read-only', '--model', 'deep', '--reasoning-effort', 'xhigh', '--prompt', 'EFFORT_TAG_OVERRIDE'],
+        envWithCfg,
+      ),
+    ]);
+    assert.equal(rProf.code, 0, rProf.stderr);
+    assert.equal(rOver.code, 0, rOver.stderr);
+    const [snapProf, snapOver] = await Promise.all([
+      waitDone(JSON.parse(rProf.stdout).job_id),
+      waitDone(JSON.parse(rOver.stdout).job_id),
+    ]);
+    assert.equal(snapProf.reasoning_effort, 'high');
+    assert.equal(snapOver.reasoning_effort, 'xhigh');
+    assert.equal(seenByTag.get('PROFILE').reasoning_effort, 'high');
+    assert.equal(seenByTag.get('OVERRIDE').reasoning_effort, 'xhigh');
+
+    // Global codex-home/config.toml must NOT be mutated with model_reasoning_effort.
+    const codexToml = fs.readFileSync(path.join(ctx.dir, 'codex-home', 'config.toml'), 'utf8');
+    assert.equal(codexToml.includes('model_reasoning_effort'), false);
+
+    // 3. Live config set reasoning_effort medium updates subsequent jobs without restart.
+    const setMed = await runRelayctlWithStdin(['config', 'set', 'reasoning_effort', 'medium', '--json'], envWithCfg);
+    assert.equal(setMed.code, 0, setMed.stderr);
+    assert.equal(JSON.parse(setMed.stdout).daemon_reloaded, true);
+
+    const rMed = await runRelayctlWithStdin(
+      ['start', '--cwd', ctx.dir, '--read-only', '--model', 'fast', '--prompt', 'EFFORT_TAG_RELOADED'],
+      envWithCfg,
+    );
+    assert.equal(rMed.code, 0, rMed.stderr);
+    const snapMed = await waitDone(JSON.parse(rMed.stdout).job_id);
+    assert.equal(snapMed.reasoning_effort, 'medium');
+    assert.equal(seenByTag.get('RELOADED').reasoning_effort, 'medium');
+  });
 });

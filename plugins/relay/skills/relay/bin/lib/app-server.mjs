@@ -20,6 +20,7 @@ import {
   collectConfigSecrets,
   getUrlOrigin,
   normalizeModelsCatalog,
+  normalizeReasoningEffort,
   parseMaxConcurrent,
   readConfigFile,
   readSafeRegularFile,
@@ -714,6 +715,7 @@ function sanitizeJobSnapshot(job) {
     cwd: job.cwd,
     model: job.model || null,
     model_profile: job.model_profile || null,
+    reasoning_effort: job.reasoning_effort || null,
     base_url: job.base_url ? stripUrlCredentials(job.base_url) : job.base_url,
     wire_mode: job.wire_mode,
     read_only: job.read_only,
@@ -866,7 +868,7 @@ class CodexAppServerProcess extends EventEmitter {
     });
 
     await this.request('initialize', {
-      clientInfo: { name: 'relayd', version: '0.3.4' },
+      clientInfo: { name: 'relayd', version: '0.3.5' },
       capabilities: { experimentalApi: true },
     });
     this.notify('initialized', {});
@@ -1127,6 +1129,10 @@ export class RelayJobManager extends EventEmitter {
       fileCfg.max_concurrent !== undefined && fileCfg.max_concurrent !== null
         ? parseMaxConcurrent(fileCfg.max_concurrent)
         : null;
+    const fileReasoningEffort =
+      fileCfg.reasoning_effort !== undefined && fileCfg.reasoning_effort !== null
+        ? normalizeReasoningEffort(fileCfg.reasoning_effort, 'reasoning_effort')
+        : null;
     const modelsCatalog = normalizeModelsCatalog(fileCfg.models);
     const modelLimits = new Map();
     const modelRawToProfiles = new Map();
@@ -1143,7 +1149,15 @@ export class RelayJobManager extends EventEmitter {
       }
       profiles.push(entry.name);
     }
-    return { fileCfg, fileCeiling, modelsCatalog, modelLimits, modelRawToProfiles, sumModelLimits };
+    return {
+      fileCfg,
+      fileCeiling,
+      fileReasoningEffort,
+      modelsCatalog,
+      modelLimits,
+      modelRawToProfiles,
+      sumModelLimits,
+    };
   }
 
   _initConcurrencyFromConfig(configDetails) {
@@ -1217,6 +1231,11 @@ export class RelayJobManager extends EventEmitter {
     }
 
     this.config.max_concurrent = this.maxConcurrent;
+    const envReasoningEffort =
+      typeof this.env?.RELAY_REASONING_EFFORT === 'string' && this.env.RELAY_REASONING_EFFORT.trim()
+        ? normalizeReasoningEffort(this.env.RELAY_REASONING_EFFORT, 'RELAY_REASONING_EFFORT')
+        : null;
+    this.config.reasoning_effort = envReasoningEffort ?? snapshot.fileReasoningEffort ?? null;
     this.config.models = redactModelsCatalog(
       snapshot.modelsCatalog,
       typeof snapshot.fileCfg.model === 'string' ? snapshot.fileCfg.model : '',
@@ -1233,6 +1252,7 @@ export class RelayJobManager extends EventEmitter {
       ok: true,
       max_concurrent: this.maxConcurrent,
       max_concurrent_ceiling: this.maxConcurrentCeiling,
+      reasoning_effort: this.config.reasoning_effort,
       model_concurrency: this._buildModelConcurrencyStats(),
       active_count: this.activeSlots,
       queued_count: this.waitQueue.length,
@@ -1583,6 +1603,10 @@ export class RelayJobManager extends EventEmitter {
         base_url: nonEmptyStr(params.base_url),
         api_key: nonEmptyStr(params.api_key),
         model: nonEmptyStr(params.model),
+        reasoning_effort:
+          params.reasoning_effort !== undefined && params.reasoning_effort !== null
+            ? params.reasoning_effort
+            : undefined,
         wire_mode: nonEmptyStr(params.wire_mode),
         max_concurrent: requestedMaxConcurrent ?? this.maxConcurrent,
         retry_max_attempts: params.retry_max_attempts ?? this.config.retry_max_attempts,
@@ -1665,6 +1689,7 @@ export class RelayJobManager extends EventEmitter {
       cwd,
       model: jobCfg.model,
       model_profile: effectiveModelProfile,
+      reasoning_effort: jobCfg.reasoning_effort || null,
       base_url: jobCfg.base_url,
       wire_mode: jobCfg.wire_mode,
       read_only: readOnly,
@@ -1818,6 +1843,9 @@ export class RelayJobManager extends EventEmitter {
       if (overriddenSkillPaths.length > 0) {
         threadConfig['skills.config'] = overriddenSkillPaths.map((p) => ({ path: p, enabled: false }));
       }
+      if (job.reasoning_effort) {
+        threadConfig.model_reasoning_effort = job.reasoning_effort;
+      }
 
       const threadParams = {
         cwd: job.cwd,
@@ -1894,6 +1922,9 @@ export class RelayJobManager extends EventEmitter {
         threadId: job.thread_id,
         input: [{ type: 'text', text: promptText }],
       };
+      if (job.reasoning_effort) {
+        turnParams.effort = job.reasoning_effort;
+      }
       if (job.sandbox === 'workspace-write') {
         const writableRoots = resolveLinkedWorktreeWritableRoots(job.cwd);
         if (writableRoots) {

@@ -1365,4 +1365,129 @@ describe('relayctl log', () => {
     assert.equal(reloadCalls[0].params.apply_global_max, true);
     assert.equal(reloadCalls[1].params.apply_global_max, true);
   });
+
+  it('RLY-10 CLI: reasoning_effort config set/get/show/unset, models add/list/preserve/clear, validation, forwarding, and live reload', async () => {
+    const tmp = makeTmpDir('relay-rly10-cli-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    const stateDir = path.join(relayHome, 'state');
+    const sock = path.join(stateDir, 'relayd.sock');
+    const env = { HOME: tmp };
+
+    assert.equal((await runRelayctl(['config', 'set', 'base_url', 'https://api.example.invalid/v1'], env)).code, 0);
+
+    // 1. Daemon stopped: config set/get/show/unset work without spawning relayd.
+    const badCfg = await runRelayctl(['config', 'set', 'reasoning_effort', 'bogus'], env);
+    assert.notEqual(badCfg.code, 0);
+    assert.match(badCfg.stderr, /none, minimal, low, medium, high, xhigh/);
+
+    const setStopped = await runRelayctl(['config', 'set', 'reasoning_effort', '  MEDIUM  ', '--json'], env);
+    assert.equal(setStopped.code, 0, setStopped.stderr);
+    const setJson = JSON.parse(setStopped.stdout);
+    assert.equal(setJson.value, 'medium');
+    assert.equal(setJson.daemon_reloaded, false);
+    assert.equal(fs.existsSync(sock), false);
+
+    const getVal = await runRelayctl(['config', 'get', 'reasoning_effort'], env);
+    assert.equal(getVal.code, 0, getVal.stderr);
+    assert.equal(getVal.stdout.trim(), 'medium');
+
+    const showVal = await runRelayctl(['config', 'show'], env);
+    assert.equal(showVal.code, 0, showVal.stderr);
+    assert.match(showVal.stdout, /reasoning_effort:\s+medium \(config_file\)/);
+
+    const helpRes = await runRelayctl(['--help'], env);
+    assert.equal(helpRes.code, 0);
+    assert.match(helpRes.stdout, /--reasoning-effort <none\|minimal\|low\|medium\|high\|xhigh>/);
+    assert.match(helpRes.stdout, /--clear-reasoning-effort/);
+
+    // 2. models add --reasoning-effort / mutual exclusion / invalid / preserve / --clear-reasoning-effort / list.
+    const conflict = await runRelayctl(
+      ['models', 'add', 'deep', '--description', 'Deep', '--reasoning-effort', 'high', '--clear-reasoning-effort'],
+      env,
+    );
+    assert.notEqual(conflict.code, 0);
+    assert.match(conflict.stderr, /mutually exclusive/);
+
+    const badModelEffort = await runRelayctl(
+      ['models', 'add', 'deep', '--description', 'Deep', '--reasoning-effort', 'turbo'],
+      env,
+    );
+    assert.notEqual(badModelEffort.code, 0);
+    assert.match(badModelEffort.stderr, /none, minimal, low, medium, high, xhigh/);
+
+    const addDeep = await runRelayctl(
+      ['models', 'add', 'deep', '--model', 'raw-deep', '--description', 'Deep model', '--reasoning-effort', 'HIGH', '--json'],
+      env,
+    );
+    assert.equal(addDeep.code, 0, addDeep.stderr);
+    assert.equal(JSON.parse(addDeep.stdout).model.reasoning_effort, 'high');
+
+    // Omitting --reasoning-effort preserves 'high'.
+    const updDeep = await runRelayctl(
+      ['models', 'add', 'deep', '--description', 'Deep updated', '--json'],
+      env,
+    );
+    assert.equal(updDeep.code, 0, updDeep.stderr);
+    assert.equal(JSON.parse(updDeep.stdout).model.reasoning_effort, 'high');
+
+    const listText = await runRelayctl(['models', 'list'], env);
+    assert.equal(listText.code, 0, listText.stderr);
+    assert.match(listText.stdout, /reasoning_effort=high/);
+
+    // Invalid start flag rejected cleanly before spawning relayd.
+    const badStart = await runRelayctl(['start', '--prompt', 'hi', '--reasoning-effort', 'ultra'], env);
+    assert.notEqual(badStart.code, 0);
+    assert.match(badStart.stderr, /none, minimal, low, medium, high, xhigh/);
+    assert.equal(fs.existsSync(sock), false);
+
+    // 3. Mock daemon verifies forwarded params and live reload_config on set/unset/clear.
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const { calls } = await startMockDaemon(sock, {
+      start: () => ({ job_id: 'job_r10', thread_id: 'thr_r10', status: 'running' }),
+      reload_config: (params) => ({ ok: true, apply_global_max: Boolean(params?.apply_global_max) }),
+    });
+
+    // Global config default -> 'medium'
+    await runRelayctl(['start', '--prompt', 'global'], env);
+    // Env overrides global -> 'low'
+    await runRelayctl(['start', '--prompt', 'env'], { ...env, RELAY_REASONING_EFFORT: 'low' });
+    // Model profile overrides env -> 'high'
+    await runRelayctl(['start', '--prompt', 'profile', '--model', 'deep'], { ...env, RELAY_REASONING_EFFORT: 'low' });
+    // Per-call CLI flag overrides profile -> 'xhigh'
+    await runRelayctl(['start', '--prompt', 'flag', '--model', 'deep', '--reasoning-effort', 'XHIGH'], {
+      ...env,
+      RELAY_REASONING_EFFORT: 'low',
+    });
+
+    const startCalls = calls.filter((c) => c.method === 'start');
+    assert.equal(startCalls[0].params.reasoning_effort, 'medium');
+    assert.equal(startCalls[1].params.reasoning_effort, 'low');
+    assert.equal(startCalls[2].params.reasoning_effort, 'high');
+    assert.equal(startCalls[3].params.reasoning_effort, 'xhigh');
+
+    const liveSet = await runRelayctl(['config', 'set', 'reasoning_effort', 'minimal', '--json'], env);
+    assert.equal(liveSet.code, 0, liveSet.stderr);
+    assert.equal(JSON.parse(liveSet.stdout).daemon_reloaded, true);
+
+    const liveUnset = await runRelayctl(['config', 'unset', 'reasoning_effort', '--json'], env);
+    assert.equal(liveUnset.code, 0, liveUnset.stderr);
+    assert.equal(JSON.parse(liveUnset.stdout).daemon_reloaded, true);
+
+    // Unset everywhere -> omit reasoning_effort in start RPC.
+    await runRelayctl(['start', '--prompt', 'unset'], env);
+    assert.equal('reasoning_effort' in calls.filter((c) => c.method === 'start')[4].params, false);
+
+    const liveClear = await runRelayctl(
+      ['models', 'add', 'deep', '--description', 'Cleared', '--clear-reasoning-effort', '--json'],
+      env,
+    );
+    assert.equal(liveClear.code, 0, liveClear.stderr);
+    assert.equal(JSON.parse(liveClear.stdout).model.reasoning_effort, null);
+    assert.equal(JSON.parse(liveClear.stdout).daemon_reloaded, true);
+
+    const reloadCalls = calls.filter((c) => c.method === 'reload_config');
+    assert.equal(reloadCalls.length, 3);
+    assert.equal(reloadCalls[0].params.apply_global_max, false);
+    assert.equal(reloadCalls[1].params.apply_global_max, false);
+  });
 });
