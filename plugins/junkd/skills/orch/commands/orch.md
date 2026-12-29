@@ -79,8 +79,9 @@ commits. The security check of a run is the end-of-run **Security gate**, which 
 from `done`.
 
 The config's `capabilities` block **gates** which checks run (§4/§6). A capability the
-project doesn't declare is silently skipped — never invent a check for a layer that doesn't
-exist. The mechanics live in three zero-dep scripts you drive (never hand-edit frontmatter
+project doesn't declare is skipped without inventing a check for a layer that doesn't
+exist — silently for `web`/`api`/`tests`, while absent `capabilities.security` prints the
+run-start notice in §0a and the closing `SECURITY: not run` line in §7. The mechanics live in three zero-dep scripts you drive (never hand-edit frontmatter
 or reinvent their logic):
 
 - `${CLAUDE_PLUGIN_ROOT}/bin/orch-state list | set <id> <status> | reset-stale [--blocked] [--owner <id>] | new <id> [title] | lock <owner> | unlock [owner] | settings`
@@ -124,7 +125,7 @@ selection, no worktree yet), settle which stages this run has. The stages, in pi
   (§4); `--with test-plan` runs it for every task, `--skip test-plan` for none.
 - `security` — the end-of-run **Security gate**: one `security-auditor` run over the run's combined diff once
   every task is resolved. Default on when the config declares `capabilities.security`; otherwise there is no
-  such stage.
+  such stage, and the run prints the run-start notice below.
 - `direction` — the end-of-run direction check (§6). Default on in `all` or `--single-pr`; in any other run
   there is no such stage.
 - `pr-monitor` — `pr-wait` on each draft PR (§5 **Monitor PR**). Default: the `monitor_pr` setting.
@@ -174,6 +175,14 @@ The settled set holds for the whole run, re-verify rounds included. A skipped st
 - Every PR body and the final summary (§7) carry the line `Stages skipped (user): <ids>` when any was skipped.
 - A skipped stage produces no `PASS` and no `FAIL` row and never blocks `done` by itself; `implement` and
   `verify` cannot be skipped, so the `done` gate keeps its meaning.
+
+**Security gate off notice (run start):** in every run mode that would otherwise reach the **Security gate**
+(`all`, `batch`, `chain`, `--single-pr`, explicit `<ID...>`, single task including adhoc free text, and
+`free`), when `.orch/config.md` does not declare `capabilities.security`, print one line at run start (right
+after §0 and §0a, before §1 or spawning work): `SECURITY GATE OFF: capabilities.security not declared in .orch/config.md`.
+This line is informational only: do not stop, ask no question, and wait for no confirmation because of it;
+unattended modes (`/loop`, `--unattended`, `JUNKD_FACTORY_WORKER=1`) continue normally. The closing
+`SECURITY: not run — capabilities.security not declared` line in §7 stays.
 
 ## Canonical task file (single source of truth — no separate manifest)
 
@@ -697,7 +706,7 @@ condition 2 says. With `auto_merge` off nothing here changes.
 
 ONE `security-auditor` run over what this invocation delivers, after every task it picked is resolved (§5) and
 before §6's `orch-sync push`. It runs only when the config declares `capabilities.security` and the `security`
-stage is on (§0a). Not declared → it does not run, and §7 says so once. Skipped by the user → it does not run:
+stage is on (§0a). Not declared → it does not run; §0a prints the run-start notice once, and §7 prints `SECURITY: not run — capabilities.security not declared`. Skipped by the user → it does not run:
 each task this invocation finished gets the line `security: SKIPPED (user)` in its verification section, and §7
 prints `SECURITY: SKIPPED (user)`. No task finished `done` (and no `free` run whose verify PASSed) → nothing to audit; §7 says so. It also runs when the
 run stops early (§6 context guard), over the tasks finished so far. On Claude Code the auditor is the agent type

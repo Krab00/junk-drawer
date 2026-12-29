@@ -2445,4 +2445,30 @@ needs "README.md (all parallel waves)" "$readme" \
     '| `/junkd:orch all` | **Parallelism-first wave drain** until no eligible `todo` remains — runs parallel waves (like repeated `batch` waves over file-disjoint tasks) wherever possible; serial `chain` only on deps, overlapping files, or high risk |'
 lacks "README.md (all not chain)" "$readme" 'Drain the backlog (chain until no `todo` remains)'
 
+# ---------------------------------------------------------------- ADHOC-8: warn when security gate is off
+s0_sec=$(flat "$(section "$orch_md" '^## 0[.] ' '^## 0a[.] ')")
+needs "orch.md §0 (ADHOC-8)" "$s0_sec" \
+    "A capability the project doesn't declare is skipped without inventing a check for a layer that doesn't exist — silently for \`web\`/\`api\`/\`tests\`, while absent \`capabilities.security\` prints the run-start notice in §0a and the closing \`SECURITY: not run\` line in §7."
+lacks "orch.md §0 (ADHOC-8)" "$s0_sec" \
+    "A capability the project doesn't declare is silently skipped"
+s0a_sec=$(flat "$(section "$orch_md" '^## 0a[.] ' '^## Canonical')")
+needs "orch.md §0a (ADHOC-8)" "$s0a_sec" \
+    'Default on when the config declares `capabilities.security`; otherwise there is no such stage, and the run prints the run-start notice below.' \
+    '**Security gate off notice (run start):** in every run mode that would otherwise reach the **Security gate** (`all`, `batch`, `chain`, `--single-pr`, explicit `<ID...>`, single task including adhoc free text, and `free`), when `.orch/config.md` does not declare `capabilities.security`, print one line at run start (right after §0 and §0a, before §1 or spawning work): `SECURITY GATE OFF: capabilities.security not declared in .orch/config.md`.' \
+    'This line is informational only: do not stop, ask no question, and wait for no confirmation because of it; unattended modes (`/loop`, `--unattended`, `JUNKD_FACTORY_WORKER=1`) continue normally.' \
+    'The closing `SECURITY: not run — capabilities.security not declared` line in §7 stays.'
+wn0=$(rg -n -m1 -F '**Security gate off notice (run start):**' "$orch_md" | cut -d: -f1)
+[ -n "$wn0" ] && [ "$wn0" -gt "$a0" ] && [ "$wn0" -lt "$a1" ] ||
+    fail "orch.md: the security-gate-off notice is not inside §0a before §1"
+needs "orch.md Security gate (ADHOC-8)" "$sgate" \
+    'Not declared → it does not run; §0a prints the run-start notice once, and §7 prints `SECURITY: not run — capabilities.security not declared`.'
+lacks "orch.md Security gate (ADHOC-8)" "$sgate" \
+    'Not declared → it does not run, and §7 says so once.'
+needs "init.md §3 (ADHOC-8)" "$(flat "$(section "$init_md" '^## 3[.] ' '^## 4[.] ')")" \
+    'When the written `.orch/config.md` leaves `capabilities.security` out (no surface found, or declined by the user), state in the closing summary (the "how to start" message after §4–§6) that the end-of-run security gate is off and no security audit will run, and show how to turn it on by adding `security: { severity: high }` (or `medium` / `low`) under `capabilities:` in `.orch/config.md`.'
+needs "init.md §4 (ADHOC-8)" "$(flat "$(section "$init_md" '^## 4[.] ' '^## 5[.] ')")" \
+    'once tasks exist (when `capabilities.security` was left out, include the security-gate-off notice and how to turn it on from §3).'
+needs "orch-init SKILL.md (ADHOC-8)" "$(flat "$(cat "$plugin/skills/orch-init/SKILL.md")")" \
+    'When it leaves `capabilities.security` out, state in the closing summary that the end-of-run security gate is off and how to turn it on by adding `security: { severity: high }` (or `medium` / `low`) under `capabilities:` in `.orch/config.md` (matching §3 of `./commands/init.md`).'
+
 echo "orch tests passed"

@@ -52,6 +52,10 @@ it with `severity: high` only when the scan found its surface (step 1), and say 
 the api, or the file names); the user may lower it to `medium` or `low`. Declared, it makes the end of
 every run audit the run's combined diff with the `security-auditor` role, gated by `bin/security-gate`
 (`capabilities.security`, see `/junkd:orch` **Security gate**); without it no security check runs.
+When the written `.orch/config.md` leaves `capabilities.security` out (no surface found, or declined by the
+user), state in the closing summary (the "how to start" message after §4–§6) that the end-of-run security
+gate is off and no security audit will run, and show how to turn it on by adding
+`security: { severity: high }` (or `medium` / `low`) under `capabilities:` in `.orch/config.md`.
 
 ```markdown
 ---
@@ -82,7 +86,8 @@ After the user confirms:
 2. Create `tasks_dir`.
 3. Confirm `${CLAUDE_PLUGIN_ROOT}/bin/orch-state list` runs clean against the new config (empty
    store is fine), then tell the user how to start: `/junkd:orch <free text>` for an adhoc task, or
-   `/junkd:orch batch` once tasks exist. If `.orch/config.md` already exists, show the diff and
+   `/junkd:orch batch` once tasks exist (when `capabilities.security` was left out, include the
+   security-gate-off notice and how to turn it on from §3). If `.orch/config.md` already exists, show the diff and
    ask before overwriting — never clobber a hand-tuned config silently.
 
 ## 5. Binding rules → checks
