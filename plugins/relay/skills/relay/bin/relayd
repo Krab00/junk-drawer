@@ -13,7 +13,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { RelayJobManager } from './lib/app-server.mjs';
 import { createBridgeServer } from './lib/bridge.mjs';
-import { ensureRelayDirs, redactConfig, resolveConfig } from './lib/config.mjs';
+import { LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR, ensureRelayDirs, redactConfig, resolveConfig } from './lib/config.mjs';
 
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -490,6 +490,11 @@ export async function startRelayDaemon(options = {}, env = process.env) {
             return;
           }
           case 'doctor': {
+            const stats = manager.getStats();
+            const warnings = [];
+            if (stats.linux_sandbox?.use_legacy_landlock) {
+              warnings.push(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR);
+            }
             sendLine({
               id,
               result: {
@@ -497,7 +502,8 @@ export async function startRelayDaemon(options = {}, env = process.env) {
                 pid: process.pid,
                 started_at: startedAt,
                 init_error: initError,
-                ...manager.getStats(),
+                ...stats,
+                ...(warnings.length > 0 ? { warnings } : {}),
                 config: redactConfig(config),
               },
             });

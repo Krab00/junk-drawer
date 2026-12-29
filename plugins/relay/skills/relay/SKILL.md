@@ -93,7 +93,7 @@ Precedence (highest to lowest — explicit flag > matched model profile > env va
 - `model`: `--model` -> `RELAY_MODEL` -> `config.json` `model` (resolved via `models.<name>.model` when `<name>` matches a catalog alias, or passed through as a raw model ID returned by `GET <base_url>/models`)
 - `max_concurrent`: `--max-concurrent` -> `RELAY_MAX_CONCURRENT` -> `config.json` `max_concurrent` -> `8` (FIFO semaphore, `1..64`)
 - `wire_mode`: `--wire-mode` -> matched `models.<name>.wire_mode` -> `RELAY_WIRE_MODE` -> `config.json` `wire_mode` -> `"chat_bridge"` (`"chat_bridge"` | `"responses"`)
-- State & socket: `${RELAY_STATE_DIR:-<relay_home>/state}` (`0700`) holding `relayd.sock` (`0600`), `relayd.pid`/`lock`/`log`, and isolated `codex-home/` (on Linux, auto-falls back to `features.use_legacy_landlock = true` when AppArmor/userns blocks `bwrap`; override with `RELAY_LINUX_SANDBOX=auto|bwrap|landlock`)
+- State & socket: `${RELAY_STATE_DIR:-<relay_home>/state}` (`0700`) holding `relayd.sock` (`0600`), `relayd.pid`/`lock`/`log`, and isolated `codex-home/` (on Linux, auto-falls back to `features.use_legacy_landlock = true` when AppArmor/userns blocks `bwrap`; override with `RELAY_LINUX_SANDBOX=auto|bwrap|landlock`). While legacy Landlock fallback mode is active, `workspace-write` (the default) is unavailable (Codex exits `101` for commands and `apply_patch`), so `WorkerStart`/`relayctl start` rejects it immediately and `WorkerDoctor`/`relayctl doctor` warns; `read-only` jobs still run (`read_only: true` / `--read-only` or `sandbox: "read-only"`), or repair `bwrap`.
 
 ## Worker Rules
 

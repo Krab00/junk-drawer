@@ -1,20 +1,22 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { promisify } from 'node:util';
 import {
   RelayJobManager,
+  assertSandboxCompatibleWithLinuxSandbox,
   buildCodexConfigToml,
   buildMcpDynamicTools,
   detectLinuxSandboxMode,
 } from '../skills/relay/bin/lib/app-server.mjs';
 import { createBridgeServer, responsesToChatCompletionsBody } from '../skills/relay/bin/lib/bridge.mjs';
-import { resolveConfig } from '../skills/relay/bin/lib/config.mjs';
+import { LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR, resolveConfig } from '../skills/relay/bin/lib/config.mjs';
 import {
   evaluateTrustGate,
   parseToml,
@@ -22,6 +24,9 @@ import {
 } from '../skills/relay/bin/lib/discovery.mjs';
 import { McpHub } from '../skills/relay/bin/lib/mcp-hub.mjs';
 import { startRelayDaemon } from '../skills/relay/bin/relayd';
+
+const execFileAsync = promisify(execFile);
+const RELAYCTL_BIN = path.resolve(import.meta.dirname, '..', 'bin', 'relayctl');
 
 const cleanups = [];
 function registerCleanup(fn) {
@@ -1337,5 +1342,372 @@ describe('Linux sandbox mode detection & Landlock fallback', () => {
       const daemonToml = fs.readFileSync(path.join(daemonDir, 'codex-home', 'config.toml'), 'utf8');
       assert.ok(daemonToml.includes('[features]\nuse_legacy_landlock = true\n'));
     }
+  });
+
+  it('rejects workspace-write in legacy Landlock fallback mode across start, cold init, queue, and followup while allowing read-only', async () => {
+    // 1. Direct helper checks across modes/sandboxes.
+    for (const sb of [null, undefined, { mode: 'bwrap', useLegacyLandlock: false, reason: 'bwrap_ok' }]) {
+      assert.doesNotThrow(() => assertSandboxCompatibleWithLinuxSandbox('workspace-write', sb));
+    }
+    const ll = { mode: 'landlock', useLegacyLandlock: true, reason: 'bwrap_blocked_fallback_landlock' };
+    assert.throws(
+      () => assertSandboxCompatibleWithLinuxSandbox('workspace-write', ll),
+      (err) => err.message === LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR,
+    );
+    assert.match(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR, /workspace-write/);
+    assert.match(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR, /legacy Landlock fallback mode/);
+    assert.match(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR, /read_only: true/);
+    assert.match(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR, /bwrap/);
+    assert.doesNotThrow(() => assertSandboxCompatibleWithLinuxSandbox('read-only', ll));
+    assert.doesNotThrow(() => assertSandboxCompatibleWithLinuxSandbox('danger-full-access', ll));
+
+    // 2. RelayJobManager: fallback active after init rejects default & explicit workspace-write before mutating state/routes.
+    const tmp = makeTmpDir();
+    const cfg = resolveConfig(
+      { state_dir: tmp, base_url: 'http://127.0.0.1:9999/v1', max_concurrent: 2 },
+      { HOME: tmp, PATH: process.env.PATH },
+    );
+    const registeredRoutes = [];
+    const fakeBridge = {
+      port: 12345,
+      baseUrl: 'http://127.0.0.1:12345',
+      token: 'tok',
+      registerRoute: (id) => {
+        registeredRoutes.push(id);
+        return `http://127.0.0.1:12345/route/${id}/v1`;
+      },
+      bindThread() {},
+      unbindThread() {},
+      unregisterRoute() {},
+    };
+    const fakeCodex = writeFakeCodexScript(
+      tmp,
+      `
+      process.stdin.setEncoding('utf8');
+      let buf = '';
+      process.stdin.on('data', (d) => {
+        buf += d;
+        const lines = buf.split('\\n');
+        buf = lines.pop();
+        for (const l of lines) {
+          if (!l.trim()) continue;
+          const msg = JSON.parse(l);
+          if (msg.method === 'initialize') {
+            process.stdout.write(JSON.stringify({ id: msg.id, result: { ok: true } }) + '\\n');
+          } else if (msg.method === 'thread/start') {
+            process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'thr_ll_' + msg.id } } }) + '\\n');
+          } else if (msg.method === 'turn/start') {
+            process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn_' + msg.id } } }) + '\\n');
+          } else if (msg.id !== undefined) {
+            process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+          }
+        }
+      });
+      `,
+    );
+
+    const manager = new RelayJobManager({
+      config: cfg,
+      bridge: fakeBridge,
+      codexBin: fakeCodex,
+      env: { HOME: tmp, PATH: process.env.PATH },
+      platform: 'linux',
+      runProbe: (_bin, args) => {
+        if (args[1] === '--') {
+          return { status: 1, stdout: '', stderr: 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    registerCleanup(() => manager.shutdown());
+    await manager.init();
+
+    const seenCodexRequests = [];
+    const origRequest = manager.codex.request.bind(manager.codex);
+    manager.codex.request = async (method, params) => {
+      seenCodexRequests.push({ method, params });
+      return origRequest(method, params);
+    };
+
+    for (const req of [
+      { prompt: 'Default workspace-write', cwd: tmp, max_concurrent: 5 },
+      { prompt: 'Explicit false read_only', cwd: tmp, read_only: false, max_concurrent: 5 },
+      { prompt: 'Explicit workspace-write', cwd: tmp, sandbox: 'workspace-write', max_concurrent: 5 },
+    ]) {
+      await assert.rejects(
+        () => manager.start(req),
+        (err) => err.message === LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR,
+      );
+    }
+    assert.equal(registeredRoutes.length, 0);
+    assert.equal(manager.jobs.size, 0);
+    assert.equal(manager.waitQueue.length, 0);
+    assert.equal(manager.maxConcurrent, 2);
+    assert.equal(seenCodexRequests.filter((r) => r.method === 'thread/start').length, 0);
+
+    // 3. AC3: read_only: true and sandbox: 'read-only' still run in fallback mode.
+    const roDefault = await manager.start({ prompt: 'Read-only flag', cwd: tmp, read_only: true });
+    const roExplicit = await manager.start({ prompt: 'Read-only sandbox', cwd: tmp, sandbox: 'read-only' });
+    assert.equal(manager.status(roDefault.job_id).sandbox, 'read-only');
+    assert.equal(manager.status(roExplicit.job_id).sandbox, 'read-only');
+    const threadStarts = seenCodexRequests.filter((r) => r.method === 'thread/start');
+    assert.equal(threadStarts.length, 2);
+    assert.ok(threadStarts.every((r) => r.params.sandbox === 'read-only'));
+
+    // 4. Even when all slots are full (queue path), workspace-write is rejected immediately instead of queueing.
+    await assert.rejects(
+      () => manager.start({ prompt: 'Should not queue', cwd: tmp }),
+      (err) => err.message === LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR,
+    );
+    assert.equal(manager.waitQueue.length, 0);
+
+    // 5. Follow-up on a terminal workspace-write job fails closed after a restart flips fallback active.
+    const wsFollowupJob = {
+      job_id: 'job_ws_followup',
+      route_id: 'rt_ws',
+      route_url: 'http://127.0.0.1:12345/route/rt_ws/v1',
+      route_cfg: cfg,
+      caller_id: 'default',
+      caller_host: 'auto',
+      prompt: 'Earlier write',
+      label: 'Earlier write',
+      cwd: tmp,
+      model: 'mock',
+      base_url: cfg.base_url,
+      wire_mode: 'chat_bridge',
+      read_only: false,
+      sandbox: 'workspace-write',
+      developer_instructions: null,
+      user_dynamic_tools: [],
+      dynamic_tools: [],
+      status: 'done',
+      thread_id: 'thr_prev_ws',
+      turn_id: null,
+      active_step: null,
+      active_tool: null,
+      active_step_label: null,
+      _active_tools: new Map(),
+      steps: 1,
+      output_text: '',
+      _streaming_text: '',
+      reasoning_text: '',
+      tool_calls: [],
+      pending_ask_boss: null,
+      error: null,
+      usage: null,
+      created_at: Date.now(),
+      started_at: Date.now(),
+      updated_at: Date.now(),
+      completed_at: Date.now(),
+      _knownSecrets: new Set(),
+      _codexGeneration: manager._codexGeneration - 1,
+      _holdingSlot: false,
+      _cancelRequested: false,
+      _pendingSteers: [],
+      _createPromise: null,
+      _launchPromise: null,
+      _turnPromise: null,
+    };
+    manager.jobs.set(wsFollowupJob.job_id, wsFollowupJob);
+    manager.maxConcurrent = 3;
+    const reqsBeforeFollowup = seenCodexRequests.length;
+    await assert.rejects(
+      () => manager.send(wsFollowupJob.job_id, 'continue writing'),
+      (err) => err.message === LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR,
+    );
+    assert.equal(seenCodexRequests.slice(reqsBeforeFollowup).some((r) => r.method === 'thread/resume' || r.method === 'thread/start'), false);
+
+    // 6. Cold/deferred start (linuxSandbox === null at start() time, becomes landlock during ensureStarted()).
+    const coldTmp = makeTmpDir();
+    const coldCfg = resolveConfig(
+      { state_dir: coldTmp, base_url: 'http://127.0.0.1:9999/v1', max_concurrent: 2 },
+      { HOME: coldTmp, PATH: process.env.PATH },
+    );
+    const coldManager = new RelayJobManager({
+      config: coldCfg,
+      bridge: fakeBridge,
+      codexBin: fakeCodex,
+      env: { HOME: coldTmp, PATH: process.env.PATH },
+      platform: 'linux',
+      runProbe: (_bin, args) => {
+        if (args[1] === '--') {
+          return { status: 1, stdout: '', stderr: 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    registerCleanup(() => coldManager.shutdown());
+    assert.equal(coldManager.codex.linuxSandbox, null);
+    const coldRequests = [];
+    const origColdReq = coldManager.codex.request.bind(coldManager.codex);
+    coldManager.codex.request = async (method, params) => {
+      coldRequests.push({ method, params });
+      return origColdReq(method, params);
+    };
+    await assert.rejects(
+      () => coldManager.start({ prompt: 'Cold workspace-write', cwd: coldTmp }),
+      (err) => err.message === LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR,
+    );
+    assert.equal(coldManager.getStats().active_count, 0);
+    // Warmup thread in _spawnAndInit uses sandbox 'read-only'; no user workspace-write thread/start may happen.
+    assert.equal(coldRequests.some((r) => r.method === 'thread/start' && r.params?.sandbox === 'workspace-write'), false);
+    const coldJob = [...coldManager.jobs.values()][0];
+    assert.equal(coldJob.status, 'failed');
+    assert.equal(coldJob.error, LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR);
+
+    // 7. Non-fallback (bwrap) still allows default and explicit workspace-write.
+    const bwrapTmp = makeTmpDir();
+    const bwrapCfg = resolveConfig(
+      { state_dir: bwrapTmp, base_url: 'http://127.0.0.1:9999/v1', max_concurrent: 2 },
+      { HOME: bwrapTmp, PATH: process.env.PATH },
+    );
+    const bwrapManager = new RelayJobManager({
+      config: bwrapCfg,
+      bridge: fakeBridge,
+      codexBin: fakeCodex,
+      env: { HOME: bwrapTmp, PATH: process.env.PATH },
+      platform: 'linux',
+      runProbe: () => ({ status: 0, stdout: '', stderr: '' }),
+    });
+    registerCleanup(() => bwrapManager.shutdown());
+    await bwrapManager.init();
+    const wsDefaultOk = await bwrapManager.start({ prompt: 'Bwrap default', cwd: bwrapTmp });
+    const wsExplicitOk = await bwrapManager.start({ prompt: 'Bwrap explicit', cwd: bwrapTmp, sandbox: 'workspace-write' });
+    assert.equal(bwrapManager.status(wsDefaultOk.job_id).sandbox, 'workspace-write');
+    assert.equal(bwrapManager.status(wsExplicitOk.job_id).sandbox, 'workspace-write');
+
+    // 8. End-to-end relayctl doctor/start and relayd doctor RPC in landlock vs bwrap mode on Linux.
+    if (process.platform === 'linux') {
+      const llState = path.join(tmp, 'cli-ll');
+      fs.mkdirSync(llState, { recursive: true, mode: 0o700 });
+      const llSock = path.join(llState, 'relayd.sock');
+      const llDaemon = await startRelayDaemon(
+        { codexBin: fakeCodex, quiet: true },
+        {
+          HOME: tmp,
+          PATH: process.env.PATH,
+          RELAY_STATE_DIR: llState,
+          RELAY_SOCK: llSock,
+          RELAY_BASE_URL: 'http://127.0.0.1:9999/v1',
+          RELAY_LINUX_SANDBOX: 'landlock',
+        },
+      );
+      registerCleanup(() => llDaemon.shutdown());
+      const llEnv = {
+        HOME: tmp,
+        PATH: process.env.PATH,
+        RELAY_STATE_DIR: llState,
+        RELAY_SOCK: llSock,
+        RELAY_BASE_URL: 'http://127.0.0.1:9999/v1',
+      };
+
+      const docLl = await execFileAsync(RELAYCTL_BIN, ['doctor', '--no-spawn', '--json'], { env: llEnv });
+      const docLlJson = JSON.parse(docLl.stdout);
+      assert.equal(docLlJson.ok, true);
+      assert.deepEqual(docLlJson.daemon.linux_sandbox, {
+        mode: 'landlock',
+        use_legacy_landlock: true,
+        reason: 'override_landlock',
+      });
+      assert.deepEqual(docLlJson.daemon.warnings, [LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR]);
+      assert.deepEqual(docLlJson.warnings, [LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR]);
+
+      await assert.rejects(
+        () => execFileAsync(RELAYCTL_BIN, ['start', '--prompt', 'CLI default ws'], { env: llEnv }),
+        (err) => err.code === 1 && err.stderr.includes(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR),
+      );
+      await assert.rejects(
+        () => execFileAsync(RELAYCTL_BIN, ['start', '--sandbox', 'workspace-write', '--prompt', 'CLI explicit ws'], { env: llEnv }),
+        (err) => err.code === 1 && err.stderr.includes(LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR),
+      );
+      const roCli = await execFileAsync(
+        RELAYCTL_BIN,
+        ['start', '--read-only', '--cwd', tmp, '--prompt', 'CLI read-only'],
+        { env: llEnv },
+      );
+      assert.ok(JSON.parse(roCli.stdout).job_id);
+
+      const bwState = path.join(tmp, 'cli-bw');
+      fs.mkdirSync(bwState, { recursive: true, mode: 0o700 });
+      const bwSock = path.join(bwState, 'relayd.sock');
+      const bwDaemon = await startRelayDaemon(
+        { codexBin: fakeCodex, quiet: true },
+        {
+          HOME: tmp,
+          PATH: process.env.PATH,
+          RELAY_STATE_DIR: bwState,
+          RELAY_SOCK: bwSock,
+          RELAY_BASE_URL: 'http://127.0.0.1:9999/v1',
+          RELAY_LINUX_SANDBOX: 'bwrap',
+        },
+      );
+      registerCleanup(() => bwDaemon.shutdown());
+      const bwEnv = {
+        HOME: tmp,
+        PATH: process.env.PATH,
+        RELAY_STATE_DIR: bwState,
+        RELAY_SOCK: bwSock,
+        RELAY_BASE_URL: 'http://127.0.0.1:9999/v1',
+      };
+      const docBw = await execFileAsync(RELAYCTL_BIN, ['doctor', '--no-spawn', '--json'], { env: bwEnv });
+      const docBwJson = JSON.parse(docBw.stdout);
+      assert.equal(docBwJson.ok, true);
+      assert.equal(docBwJson.warnings, undefined);
+      assert.equal(docBwJson.daemon.warnings, undefined);
+    }
+
+    // 9. relayctl doctor still synthesizes top-level warning if a daemon reports use_legacy_landlock without warnings[].
+    const mockDir = makeTmpDir();
+    const mockSock = path.join(mockDir, 'relayd.sock');
+    const mockSrv = net.createServer((conn) => {
+      let buf = '';
+      conn.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl === -1) return;
+        const req = JSON.parse(buf.slice(0, nl));
+        conn.write(
+          `${JSON.stringify({
+            id: req.id,
+            result: {
+              ok: true,
+              linux_sandbox: {
+                mode: 'landlock',
+                use_legacy_landlock: true,
+                reason: 'bwrap_blocked_fallback_landlock',
+              },
+            },
+          })}\n`,
+        );
+      });
+    });
+    await new Promise((r) => mockSrv.listen(mockSock, r));
+    registerCleanup(() => new Promise((r) => mockSrv.close(() => r())));
+    const docSynth = await execFileAsync(RELAYCTL_BIN, ['doctor', '--no-spawn', '--json'], {
+      env: {
+        HOME: mockDir,
+        PATH: process.env.PATH,
+        RELAY_STATE_DIR: mockDir,
+        RELAY_SOCK: mockSock,
+        RELAY_BASE_URL: 'http://127.0.0.1:9999/v1',
+      },
+    });
+    const docSynthJson = JSON.parse(docSynth.stdout);
+    assert.equal(docSynthJson.ok, true);
+    assert.deepEqual(docSynthJson.warnings, [LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR]);
+
+    // 10. AC5: README.md and SKILL.md document the legacy Landlock workspace-write limit.
+    const readmeText = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'README.md'), 'utf8');
+    const skillText = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'skills', 'relay', 'SKILL.md'), 'utf8');
+    assert.ok(
+      readmeText.includes(
+        'While legacy Landlock fallback mode is active, `workspace-write` (the default) fails in Codex (exit `101` for both shell commands and `apply_patch`), so `relayd`/`WorkerStart` rejects `workspace-write` immediately and `relayctl doctor`/`WorkerDoctor` reports a warning that `workspace-write` is unavailable; `read-only` jobs still run (pass `read_only: true` / `--read-only` or `sandbox: "read-only"`), or repair `bwrap` to leave fallback mode.',
+      ),
+    );
+    assert.ok(
+      skillText.includes(
+        'While legacy Landlock fallback mode is active, `workspace-write` (the default) is unavailable (Codex exits `101` for commands and `apply_patch`), so `WorkerStart`/`relayctl start` rejects it immediately and `WorkerDoctor`/`relayctl doctor` warns; `read-only` jobs still run (`read_only: true` / `--read-only` or `sandbox: "read-only"`), or repair `bwrap`.',
+      ),
+    );
   });
 });
