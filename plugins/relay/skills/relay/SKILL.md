@@ -59,7 +59,7 @@ Codex drops plugin-root symlinks on install, so always run `./bin/relayctl` dire
    ./bin/relayctl models
    ./bin/relayctl start --cwd <dir> --caller-host codex --model <name> --prompt "<task>"
    ```
-   (`--read-only` for safe parallel read-only tasks; returns `{ job_id, thread_id, status }` immediately.)
+   (`--read-only` or `--sandbox read-only` for safe parallel read-only tasks; read-only workers receive no MCP hub tools and cannot execute MCP tools; returns `{ job_id, thread_id, status }` immediately.)
 2. **Reactive wait & inbox**:
    - `./bin/relayctl wait --any <active_job_ids...> --timeout 60s` — returns as soon as any target worker reaches `waiting_for_boss`, `done`, `failed`, or `cancelled`.
    - `./bin/relayctl inbox` (or `--peek`) — read and drain queued `ask_boss` questions and completion notifications.
@@ -72,7 +72,7 @@ Codex drops plugin-root symlinks on install, so always run `./bin/relayctl` dire
 
 Every worker resolves Skills and MCP servers with **`Repo > Plugin > Global`** precedence:
 - **Skills**: Global (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`) < Enabled Plugins < Repo (`.{agents,claude,codex,gemini}/skills`), deduplicated by skill name.
-- **Pooled MCP Hub & Trust Gate**: Repo MCP sources (`.mcp.json`, `~/.claude.json` project servers, `.codex/config.toml`, `.agents/mcp_config.json`) are gated fail-closed by the caller host's workspace trust (`hasTrustDialogAccepted` + `enabledMcpjsonServers` for Claude Code, `trustedWorkspaces` for `agy`, `trust_level = "trusted"` for Codex). Trusted servers share 1 pooled stdio/HTTP connection per `(scope_key, server_name)`.
+- **Pooled MCP Hub & Trust Gate**: Repo MCP sources (`.mcp.json`, `~/.claude.json` project servers, `.codex/config.toml`, `.agents/mcp_config.json`) are gated fail-closed by the caller host's workspace trust (`hasTrustDialogAccepted` + `enabledMcpjsonServers` for Claude Code, `trustedWorkspaces` for `agy`, `trust_level = "trusted"` for Codex). Trusted servers share 1 pooled stdio/HTTP connection per `(scope_key, server_name)`. (Note: Read-only jobs have all MCP hub tools disabled.)
 - Inspect resolved workspace context and live MCP pool stats with:
   - `./bin/relayctl context --cwd <dir> [--caller-host <auto|claude|codex|agy>]`
   - `./bin/relayctl mcp`

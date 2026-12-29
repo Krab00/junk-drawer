@@ -218,7 +218,7 @@ export function buildMcpDynamicTools({
   return { dynamicTools, dynamicMap, namespaceMap, serverSpecs, progressiveOnly };
 }
 
-function buildWorkspaceDeveloperInstructions({ userInstructions, context, mcpTools, mcpErrors, progressiveOnly }) {
+function buildWorkspaceDeveloperInstructions({ userInstructions, context, mcpTools, mcpErrors, progressiveOnly, isReadOnly = false }) {
   const sections = [];
   if (typeof userInstructions === 'string' && userInstructions.trim()) {
     sections.push(userInstructions.trim());
@@ -240,7 +240,7 @@ function buildWorkspaceDeveloperInstructions({ userInstructions, context, mcpToo
     sections.push(lines.join('\n'));
   }
 
-  if (context && Array.isArray(context.mcp_servers) && context.mcp_servers.length > 0) {
+  if (!isReadOnly && context && Array.isArray(context.mcp_servers) && context.mcp_servers.length > 0) {
     const lines = [
       '<workspace_mcp_servers>',
       `Available pooled MCP servers (${progressiveOnly ? 'call mcp_list_tools then mcp_call_tool' : 'direct mcp_<server>__<tool> or mcp_list_tools / mcp_call_tool'}):`,
@@ -1372,15 +1372,19 @@ export class RelayJobManager extends EventEmitter {
       job.workspace_context = context;
       await this._syncSharedSkills(context);
 
-      const mcpConnected = await this.mcpHub.connectContextServers(context.mcp_servers);
-      const mcpDynamic = buildMcpDynamicTools({
-        mcpServers: context.mcp_servers,
-        mcpTools: mcpConnected.tools,
-        wireMode: job.wire_mode,
-        model: job.model,
-        directLimit: job.mcp_direct_tool_limit,
-        deferLoading: job.mcp_defer_loading,
-      });
+      const isReadOnly = Boolean(job.read_only || job.sandbox === 'read-only');
+
+      const mcpConnected = isReadOnly ? { servers: [], tools: [], errors: [] } : await this.mcpHub.connectContextServers(context.mcp_servers);
+      const mcpDynamic = isReadOnly
+        ? { dynamicMap: new Map(), namespaceMap: new Map(), serverSpecs: new Map(), dynamicTools: [], progressiveOnly: false }
+        : buildMcpDynamicTools({
+            mcpServers: context.mcp_servers,
+            mcpTools: mcpConnected.tools,
+            wireMode: job.wire_mode,
+            model: job.model,
+            directLimit: job.mcp_direct_tool_limit,
+            deferLoading: job.mcp_defer_loading,
+          });
 
       job.mcp_servers_connected = mcpConnected.servers;
       job.mcp_tools = mcpConnected.tools;
@@ -1398,6 +1402,7 @@ export class RelayJobManager extends EventEmitter {
         mcpTools: mcpConnected.tools,
         mcpErrors: mcpConnected.errors,
         progressiveOnly: mcpDynamic.progressiveOnly,
+        isReadOnly,
       });
 
       const providerId = `relay_${job.route_id}`;
@@ -1993,6 +1998,23 @@ export class RelayJobManager extends EventEmitter {
         return;
       }
 
+      if (job.read_only || job.sandbox === 'read-only') {
+        const toolName = typeof params.tool === 'string' ? params.tool : '';
+        const namespace = typeof params.namespace === 'string' ? params.namespace : '';
+        const isMcpTool =
+          toolName === 'mcp_list_tools' ||
+          toolName === 'mcp_call_tool' ||
+          (toolName.startsWith('mcp_') && toolName.includes('__')) ||
+          namespace.startsWith('mcp_');
+        if (isMcpTool) {
+          this.codex.replyResult(id, {
+            contentItems: [{ type: 'inputText', text: 'MCP tools are disabled for read-only jobs' }],
+            success: false,
+          });
+          return;
+        }
+      }
+
       if (params.tool === 'mcp_list_tools') {
         const rawArgs =
           typeof params.arguments === 'string'
@@ -2081,6 +2103,13 @@ export class RelayJobManager extends EventEmitter {
 
   async _handleCatalogMcpCall(rpcId, job, params) {
     try {
+      if (job.read_only || job.sandbox === 'read-only') {
+        this.codex.replyResult(rpcId, {
+          contentItems: [{ type: 'inputText', text: 'MCP tools are disabled for read-only jobs' }],
+          success: false,
+        });
+        return;
+      }
       const parsedArgsObj =
         typeof params.arguments === 'string' ? JSON.parse(params.arguments || '{}') : params.arguments;
       if (!parsedArgsObj || typeof parsedArgsObj !== 'object' || Array.isArray(parsedArgsObj)) {
@@ -2124,6 +2153,13 @@ export class RelayJobManager extends EventEmitter {
 
   async _handleMappedMcpCall(rpcId, job, mappedTool, params) {
     try {
+      if (job.read_only || job.sandbox === 'read-only') {
+        this.codex.replyResult(rpcId, {
+          contentItems: [{ type: 'inputText', text: 'MCP tools are disabled for read-only jobs' }],
+          success: false,
+        });
+        return;
+      }
       const parsedArgs =
         typeof params.arguments === 'string'
           ? JSON.parse(params.arguments || '{}')

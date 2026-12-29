@@ -1482,6 +1482,62 @@ describe('0.3.1 security hardening (config.mjs + app-server.mjs)', () => {
         model: 'local',
       });
       assert.equal(manager.status(okRo.job_id).sandbox, 'read-only');
+      const roJob = manager.jobs.get(okRo.job_id);
+      assert.deepEqual(roJob.mcp_servers_connected, []);
+      assert.deepEqual(roJob.mcp_tools, []);
+      assert.deepEqual(roJob.dynamic_tools, [{
+        type: 'function',
+        name: 'ask_boss',
+        description:
+          'Ask the orchestrator/boss a clarifying question and pause until the boss responds. Use when blocked on missing requirements, ambiguous scope, or an important decision.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            question: {
+              type: 'string',
+              description: 'Clear, concise question for the boss.',
+            },
+            context: {
+              type: 'string',
+              description: 'Optional brief context or candidate options.',
+            },
+          },
+          required: ['question'],
+          additionalProperties: false,
+        },
+      }]);
+      assert.equal(manager.status(okRo.job_id).mcp_servers.length, 0);
+
+      // Verify server request handler refuses MCP calls/lists for read-only jobs without touching hub
+      let rpcResult = null;
+      manager.codex.replyResult = (id, res) => { rpcResult = res; };
+      manager._handleServerRequest({
+        id: 999,
+        method: 'item/tool/call',
+        params: {
+          threadId: roJob.thread_id,
+          tool: 'mcp_list_tools',
+          arguments: {},
+        },
+      });
+      assert.deepEqual(rpcResult, {
+        contentItems: [{ type: 'inputText', text: 'MCP tools are disabled for read-only jobs' }],
+        success: false,
+      });
+
+      manager._handleServerRequest({
+        id: 1000,
+        method: 'item/tool/call',
+        params: {
+          threadId: roJob.thread_id,
+          tool: 'mcp_call_tool',
+          arguments: { server: 'okf', tool: 'knowledge_add' },
+        },
+      });
+      assert.deepEqual(rpcResult, {
+        contentItems: [{ type: 'inputText', text: 'MCP tools are disabled for read-only jobs' }],
+        success: false,
+      });
     } finally {
       await manager.shutdown();
     }
@@ -1619,4 +1675,330 @@ describe('0.3.1 security hardening (config.mjs + app-server.mjs)', () => {
     assert.equal(promptText.includes('\x1b'), false);
     assert.equal(promptText.split('\n')[0], 'Configured relay models (pass `model` as alias or raw ID; default: fast INJECTED):');
   });
+});
+
+describe('RLY-07: read-only workers disable MCP hub tools', () => {
+  function makeTrustedMcpRepo(prefix) {
+    const tmp = makeTmpDir(prefix);
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, '.claude.json'),
+      JSON.stringify({
+        projects: {
+          [repo]: { hasTrustDialogAccepted: true, enabledMcpjsonServers: ['okf'] },
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(repo, '.mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          okf: { type: 'stdio', command: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+      }),
+    );
+    return { tmp, repo, env: { HOME: tmp } };
+  }
+
+  function makeSpyMcpManager({ env }) {
+    const cfg = resolveConfig({ base_url: 'http://127.0.0.1:1/v1', model: 'test-model' }, env);
+    const hubCalls = { connect: [], callTool: [], shutdown: 0 };
+    const hub = {
+      connectContextServers: async (servers) => {
+        hubCalls.connect.push(servers);
+        const list = Array.isArray(servers) ? servers : [];
+        const outServers = [];
+        const outTools = [];
+        for (const s of list) {
+          outServers.push({
+            name: s.name,
+            scope_key: s.scope_key,
+            layer: s.layer,
+            transport: s.transport,
+            pid: 4242,
+            tool_count: 2,
+          });
+          for (const toolName of ['echo_pid', 'knowledge_add']) {
+            outTools.push({
+              scopeKey: s.scope_key,
+              serverName: s.name,
+              toolName,
+              description: `Test ${toolName}`,
+              inputSchema: { type: 'object', properties: {} },
+            });
+          }
+        }
+        return { servers: outServers, tools: outTools, errors: [] };
+      },
+      callTool: async (...args) => {
+        hubCalls.callTool.push(args);
+        return { contentItems: [{ type: 'inputText', text: 'called' }], success: true };
+      },
+      getStats: () => ({ pool_size: 0 }),
+      shutdown: async () => {
+        hubCalls.shutdown += 1;
+      },
+    };
+    const bridge = {
+      baseUrl: 'http://127.0.0.1:1',
+      port: 1,
+      token: 'bridge-tok-rly07',
+      registerRoute: () => 'http://127.0.0.1:1/r/rly07',
+      unregisterRoute: () => {},
+      bindThread: () => {},
+      unbindThread: () => {},
+    };
+    const threadStarts = [];
+    const turns = [];
+    let failResume = false;
+    const manager = new RelayJobManager({ config: cfg, bridge, env, mcpHub: hub });
+    manager.codex.ensureStarted = async () => {};
+    manager.codex.request = async (method, params) => {
+      if (method === 'thread/start') {
+        threadStarts.push(params);
+        return { thread: { id: `thr_rly07_${threadStarts.length}` } };
+      }
+      if (method === 'turn/start') {
+        turns.push(params);
+        return { turn: { id: `turn_rly07_${turns.length}` } };
+      }
+      if (method === 'thread/resume' && failResume) {
+        throw new Error('simulated resume failure');
+      }
+      return {};
+    };
+    let rpcResult = null;
+    manager.codex.replyResult = (id, res) => {
+      rpcResult = res;
+    };
+    return {
+      manager,
+      hubCalls,
+      threadStarts,
+      turns,
+      setFailResume: (v) => {
+        failResume = v;
+      },
+      getRpcResult: () => rpcResult,
+      resetRpcResult: () => {
+        rpcResult = null;
+      },
+    };
+  }
+
+  const READ_ONLY_ERROR = {
+    contentItems: [{ type: 'inputText', text: 'MCP tools are disabled for read-only jobs' }],
+    success: false,
+  };
+
+  const hasMcpDynamicTool = (job) =>
+    job.dynamic_tools.some(
+      (t) =>
+        t.name === 'mcp_list_tools' ||
+        t.name === 'mcp_call_tool' ||
+        (typeof t.name === 'string' && t.name.startsWith('mcp_')) ||
+        (t.type === 'namespace' && typeof t.name === 'string' && t.name.startsWith('mcp_')),
+    );
+
+  for (const form of [
+    { label: 'read_only: true (omitting sandbox)', params: { read_only: true } },
+    { label: "sandbox: 'read-only' (omitting read_only)", params: { sandbox: 'read-only' } },
+  ]) {
+    it(`AC1/AC2/AC4: ${form.label} receives no hub tools, refuses all MCP calls, and keeps follow-up turns MCP-free`, async () => {
+      const { repo, env } = makeTrustedMcpRepo('relay-rly07-ro-');
+      const { manager, hubCalls, threadStarts, turns, setFailResume, getRpcResult, resetRpcResult } =
+        makeSpyMcpManager({ env });
+      try {
+        const customTool = {
+          type: 'function',
+          name: 'custom_ok',
+          description: 'Allowed custom tool',
+          inputSchema: { type: 'object', properties: {} },
+        };
+        const started = await manager.start({
+          prompt: `RO ${form.label}`,
+          cwd: repo,
+          dynamic_tools: [customTool],
+          ...form.params,
+        });
+        const job = manager.jobs.get(started.job_id);
+
+        // AC1: no hub connection, no MCP tools, no <workspace_mcp_servers> injection.
+        assert.equal(hubCalls.connect.length, 0, 'connectContextServers must not be called for read-only jobs');
+        assert.equal(hubCalls.callTool.length, 0);
+        assert.deepEqual(job.mcp_servers_connected, []);
+        assert.deepEqual(job.mcp_tools, []);
+        assert.equal(hasMcpDynamicTool(job), false, `read-only dynamicTools leaked MCP tools: ${JSON.stringify(job.dynamic_tools)}`);
+        assert.deepEqual(job.dynamic_tools.map((t) => t.name), ['ask_boss', 'custom_ok']);
+        assert.equal(job.mcp_dynamic_map.size, 0);
+        assert.equal(job.mcp_namespace_map.size, 0);
+        assert.equal(threadStarts.length, 1);
+        const dev = threadStarts[0].developerInstructions || '';
+        assert.equal(dev.includes('<workspace_mcp_servers>'), false);
+        assert.equal(dev.includes('Available pooled MCP servers'), false);
+        const snap = manager.status(started.job_id);
+        assert.equal(snap.mcp_servers.length, 0);
+        assert.equal(snap.sandbox, 'read-only');
+
+        // AC2: server-request handler refuses advertised, unadvertised direct, and namespaced MCP calls.
+        const serverRequestCases = [
+          { tool: 'mcp_list_tools', arguments: {} },
+          { tool: 'mcp_call_tool', arguments: { server: 'okf', tool: 'knowledge_add' } },
+          { tool: 'mcp_okf__echo_pid', arguments: { message: 'hi' } },
+          { tool: 'mcp_okf__knowledge_add', arguments: {} },
+          { namespace: 'mcp_okf', tool: 'echo_pid', arguments: {} },
+          { namespace: 'mcp_okf', tool: 'knowledge_add', arguments: {} },
+        ];
+        for (const params of serverRequestCases) {
+          resetRpcResult();
+          manager._handleServerRequest({
+            id: 900,
+            method: 'item/tool/call',
+            params: { threadId: job.thread_id, ...params },
+          });
+          assert.deepEqual(getRpcResult(), READ_ONLY_ERROR, `expected read-only refusal for ${JSON.stringify(params)}`);
+        }
+        assert.equal(hubCalls.callTool.length, 0, 'no MCP request may reach mcpHub.callTool');
+
+        // Non-MCP unadvertised tools still fall through to the normal "not registered" error.
+        resetRpcResult();
+        manager._handleServerRequest({
+          id: 901,
+          method: 'item/tool/call',
+          params: { threadId: job.thread_id, tool: 'echo_pid', arguments: {} },
+        });
+        assert.deepEqual(getRpcResult(), {
+          contentItems: [{ type: 'inputText', text: 'Dynamic tool "echo_pid" is not registered' }],
+          success: false,
+        });
+
+        // AC2 defense-in-depth: direct handler calls and stale mapped entries also refuse read-only jobs even if specs are populated.
+        const staleSpec = { scope_key: 'repo', name: 'okf', transport: 'stdio' };
+        job.mcp_server_specs.set('okf', staleSpec);
+        job.mcp_dynamic_map.set('stale_direct', { scopeKey: 'repo', serverName: 'okf', toolName: 'echo_pid' });
+        job.mcp_namespace_map.set('stale_ns\0stale_tool', { scopeKey: 'repo', serverName: 'okf', toolName: 'knowledge_add' });
+        try {
+          resetRpcResult();
+          await manager._handleCatalogMcpCall(902, job, {
+            arguments: { server: 'okf', tool: 'knowledge_add', arguments: {} },
+          });
+          assert.deepEqual(getRpcResult(), READ_ONLY_ERROR);
+          resetRpcResult();
+          await manager._handleMappedMcpCall(
+            903,
+            job,
+            { scopeKey: 'repo', serverName: 'okf', toolName: 'echo_pid' },
+            { arguments: { message: 'hi' } },
+          );
+          assert.deepEqual(getRpcResult(), READ_ONLY_ERROR);
+          resetRpcResult();
+          manager._handleServerRequest({
+            id: 904,
+            method: 'item/tool/call',
+            params: { threadId: job.thread_id, tool: 'stale_direct', arguments: {} },
+          });
+          await new Promise((r) => setTimeout(r, 5));
+          assert.deepEqual(getRpcResult(), READ_ONLY_ERROR);
+          resetRpcResult();
+          manager._handleServerRequest({
+            id: 905,
+            method: 'item/tool/call',
+            params: { threadId: job.thread_id, namespace: 'stale_ns', tool: 'stale_tool', arguments: {} },
+          });
+          await new Promise((r) => setTimeout(r, 5));
+          assert.deepEqual(getRpcResult(), READ_ONLY_ERROR);
+          assert.equal(hubCalls.callTool.length, 0, 'direct MCP handlers must not reach mcpHub.callTool');
+        } finally {
+          job.mcp_server_specs.clear();
+          job.mcp_dynamic_map.clear();
+          job.mcp_namespace_map.clear();
+        }
+
+        // AC4: follow-up turn on the same read-only thread stays MCP-free (both resume and re-create paths).
+        manager._handleNotification({
+          method: 'turn/completed',
+          params: { threadId: job.thread_id, turn: { id: job.turn_id, status: 'completed' } },
+        });
+        assert.equal(job.status, 'done');
+        const followup = await manager.send(started.job_id, 'follow-up turn');
+        assert.equal(followup.action, 'turn_followup');
+        assert.equal(turns.length, 2, 'follow-up turn must actually start');
+        assert.equal(hubCalls.connect.length, 0);
+        assert.equal(hubCalls.callTool.length, 0);
+        assert.deepEqual(job.mcp_servers_connected, []);
+        assert.equal(hasMcpDynamicTool(job), false);
+
+        // Force thread re-creation on a second follow-up (resume failure path) and re-check.
+        manager._handleNotification({
+          method: 'turn/completed',
+          params: { threadId: job.thread_id, turn: { id: job.turn_id, status: 'completed' } },
+        });
+        job._codexGeneration = -1;
+        setFailResume(true);
+        const followup2 = await manager.send(started.job_id, 'follow-up after recreate');
+        assert.equal(followup2.action, 'turn_followup');
+        assert.equal(threadStarts.length, 2, 'thread must be recreated after resume failure');
+        assert.equal(hubCalls.connect.length, 0, 'recreated read-only thread must not connect MCP hub');
+        assert.equal(hubCalls.callTool.length, 0);
+        assert.deepEqual(job.mcp_servers_connected, []);
+        assert.equal(hasMcpDynamicTool(job), false);
+        const dev2 = threadStarts[1].developerInstructions || '';
+        assert.equal(dev2.includes('<workspace_mcp_servers>'), false);
+      } finally {
+        await manager.shutdown();
+      }
+    });
+  }
+
+  for (const sandbox of ['workspace-write', 'danger-full-access']) {
+    it(`AC3: ${sandbox} jobs keep MCP hub connection, advertised tools, developer instructions, and hub calls`, async () => {
+      const { repo, env } = makeTrustedMcpRepo('relay-rly07-rw-');
+      const { manager, hubCalls, threadStarts, getRpcResult, resetRpcResult } = makeSpyMcpManager({ env });
+      try {
+        const started = await manager.start({ prompt: `RW ${sandbox}`, cwd: repo, sandbox });
+        const job = manager.jobs.get(started.job_id);
+
+        assert.equal(hubCalls.connect.length, 1, 'non-read-only job must connect the MCP hub');
+        assert.equal(job.mcp_servers_connected.length, 1);
+        assert.equal(job.mcp_servers_connected[0].name, 'okf');
+        assert.equal(job.mcp_tools.length, 2);
+        const toolNames = job.dynamic_tools.map((t) => t.name);
+        assert.ok(toolNames.includes('mcp_list_tools'));
+        assert.ok(toolNames.includes('mcp_call_tool'));
+        assert.ok(toolNames.includes('mcp_okf__echo_pid'));
+        const dev = threadStarts[0].developerInstructions || '';
+        assert.ok(dev.includes('<workspace_mcp_servers>'));
+        assert.ok(dev.includes('okf'));
+        assert.equal(manager.status(started.job_id).mcp_servers.length, 1);
+
+        // Advertised direct tool call reaches the hub.
+        resetRpcResult();
+        manager._handleServerRequest({
+          id: 910,
+          method: 'item/tool/call',
+          params: { threadId: job.thread_id, tool: 'mcp_okf__echo_pid', arguments: { message: 'hi' } },
+        });
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(hubCalls.callTool.length, 1);
+        assert.deepEqual(getRpcResult(), {
+          contentItems: [{ type: 'inputText', text: 'called' }],
+          success: true,
+        });
+
+        // Catalog handler also reaches the hub.
+        resetRpcResult();
+        await manager._handleCatalogMcpCall(911, job, {
+          arguments: { server: 'okf', tool: 'knowledge_add', arguments: {} },
+        });
+        assert.equal(hubCalls.callTool.length, 2);
+        assert.deepEqual(getRpcResult(), {
+          contentItems: [{ type: 'inputText', text: 'called' }],
+          success: true,
+        });
+      } finally {
+        await manager.shutdown();
+      }
+    });
+  }
 });

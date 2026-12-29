@@ -44,20 +44,20 @@ import {
 
 const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access'])
 const BASE_WORKER_START_DESC =
-  'Launch a non-blocking background Codex worker via relayd and return { job_id, thread_id, status } immediately. Live progress renders in /tasks and /ctasks (Ctrl+X T), and completion or ask_boss pauses wake you automatically.'
+  'Launch a non-blocking background Codex worker via relayd and return { job_id, thread_id, status } immediately. Live progress renders in /tasks and /ctasks (Ctrl+X T), and completion or ask_boss pauses wake you automatically. Read-only workers (read_only: true or sandbox: "read-only") disable MCP hub tools.'
 
 const WORKER_START_SCHEMA = {
   type: 'object',
   properties: {
     prompt: { type: 'string', description: 'Task prompt for the background worker.' },
     cwd: { type: 'string', description: 'Working directory for the worker (defaults to session cwd).' },
-    read_only: { type: 'boolean', description: 'Run worker in read-only sandbox (safe for parallel inspection in shared cwd).' },
+    read_only: { type: 'boolean', description: 'Run worker in read-only sandbox (safe for parallel inspection in shared cwd; disables MCP hub tools).' },
     model: { type: 'string', description: 'Optional configured model alias from the relay models catalog or raw upstream model ID override.' },
     base_url: { type: 'string', description: 'Optional upstream API base URL override (http:// or https://).' },
     wire_mode: { type: 'string', enum: ['chat_bridge', 'responses'], description: 'Optional upstream wire protocol override.' },
     max_concurrent: { type: 'integer', minimum: 1, maximum: 64, description: 'Optional relayd FIFO concurrency cap override (1..64).' },
     instructions: { type: 'string', description: 'Optional developer instructions for the worker thread.' },
-    sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'], description: 'Optional explicit sandbox override.' },
+    sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'], description: 'Optional explicit sandbox override ("read-only" disables MCP hub tools).' },
   },
   required: ['prompt'],
   additionalProperties: false,

@@ -265,6 +265,7 @@ Every job resolves Skills and MCP servers through `resolveWorkspaceContext(cwd, 
   - Supports `stdio` (NDJSON) and `Streamable HTTP` (`POST` + SSE/JSON) servers, pooled by `(scope_key, server_name)` so many concurrent workers share **1** MCP server PID.
   - Repo-scoped connections shut down cleanly after idle TTL (`RELAY_MCP_IDLE_TTL_S`, default `600s`).
   - Exposes `mcp_list_tools` + `mcp_call_tool` (plus direct `mcp_<server>__<tool>` when total tools <= `RELAY_MCP_DIRECT_TOOL_LIMIT`, default `16`, or native `deferLoading: true` namespaces in `responses` mode on `gpt-5*`).
+  - **Read-only workers disable MCP hub tools**: jobs started with `read_only: true` or `sandbox: "read-only"` receive no MCP hub tools (`dynamicTools` has no MCP entries and `<workspace_mcp_servers>` is omitted from developer instructions), and all MCP calls (`mcp_list_tools`, `mcp_call_tool`, direct `mcp_<server>__<tool>`, and namespaced calls) are refused with an explicit error without reaching the hub.
 
 Inspect discovery, Trust Gate status, and live pooled connections at any time:
 
