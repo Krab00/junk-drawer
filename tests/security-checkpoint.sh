@@ -125,6 +125,25 @@ run set "$rf" --mode last; expect 5 "set on a FAIL run"
 case "$out" in *"checkpoint not moved: SECURITY: FAIL"*) ;; *) fail "set FAIL message: $out" ;; esac
 [ "$(cat "$repo/.orch/security/checkpoint.json")" = "$before" ] || fail "a FAIL run moved the checkpoint"
 
+case_ "resume carrying forward needs_validation stays incomplete with files_unread []: gate exits 2 and set leaves the checkpoint unchanged"
+run init; rnv=$out
+unit "$rnv" resume-1 complete needs_validation
+run merge "$rnv" --kind repo --value . --threshold high; expect 0 "merge for resumed needs_validation"
+jq '.status = "incomplete" | .incomplete_reason = "carried-forward needs_validation: resume-1:SA-1" | .files_unread = []' "$rnv/run.json" >"$rnv/r.tmp" && mv "$rnv/r.tmp" "$rnv/run.json"
+set +e; gate=$("$root/plugins/junkd/bin/security-gate" "$rnv"); grc=$?; set -e
+[ "$grc" = 2 ] || fail "gate on resumed needs_validation: $grc $gate"
+case "$gate" in "SECURITY: INCOMPLETE (carried-forward needs_validation: resume-1:SA-1)"*"needs_validation=1"*"status=incomplete"*) ;; *) fail "gate resumed needs_validation line: $gate" ;; esac
+before=$(cat "$repo/.orch/security/checkpoint.json")
+run set "$rnv" --mode full; expect 5 "set on resumed needs_validation"
+case "$out" in *"checkpoint not moved: SECURITY: INCOMPLETE (carried-forward needs_validation: resume-1:SA-1)"*) ;; *) fail "set resumed needs_validation message: $out" ;; esac
+[ "$(cat "$repo/.orch/security/checkpoint.json")" = "$before" ] || fail "a resumed needs_validation run moved the checkpoint"
+
+case_ "security-audit.md: --resume carrying forward needs_validation stays incomplete"
+sa_cmd="$root/plugins/junkd/skills/security-audit/commands/security-audit.md"
+grep -Fq 'verdict == "needs_validation"' "$sa_cmd" || fail "security-audit.md missing the --resume needs_validation rule"
+grep -Fq 'restore or keep `<run>/run.json`'\''s `status` as' "$sa_cmd" || fail "security-audit.md missing the status restore rule"
+grep -Fq 'A resumed run carrying forward `needs_validation` findings stays `incomplete`' "$sa_cmd" || fail "security-audit.md §7 missing the resumed needs_validation clarification"
+
 case_ "resolve: ancestor sha and provenance"
 run resolve; expect 0 "resolve ancestor, file not committed"
 [ "$out" = "$c2 checkpoint"$'\n'"provenance: checkpoint.json never committed; uncommitted local changes" ] || fail "resolve printed $out"
