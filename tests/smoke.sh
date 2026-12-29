@@ -435,6 +435,9 @@ rg -qF 'one checkbox per `PARTIAL`, `MISSING`, `CONTRADICTED` or undocumented ro
 rg -qF '### The direction check: the sum of the tasks against the specs' "$junkd/docs/orch-guide.md" || { echo "junkd: docs/orch-guide.md lacks the direction check"; exit 1; }
 rg -qF 'all nineteen skills' "$root/README.md" || { echo "README.md does not count nineteen skills"; exit 1; }
 
+# The direction spec-pinning tests: the split rule, the requirement index, the completeness comparison, the report table.
+bash "$root/tests/direction.sh" >/dev/null 2>&1 || { echo "tests/direction.sh failed; run it alone for the reason"; exit 1; }
+
 # $.junkd.schema() is a mirror of the manifest's userConfig (a hooks module cannot import JSON): every row's key,
 # type, title and default appear together on one SCHEMA line of settings.ts, a choice row's options too, the group
 # and field are the key split at its first `_`, and the mirror holds the manifest's rows in the manifest's order.
