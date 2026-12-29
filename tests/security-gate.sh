@@ -156,6 +156,12 @@ d=$(fixture unread_inc_empty incomplete high)
 jq '.files_unread = []' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
 run "$d"; expect 2 "SECURITY: INCOMPLETE (budget hit: 2 files unreviewed)" "incomplete with empty files_unread"
 
+# incomplete with empty files_unread and a carried-forward needs_validation finding -> INCOMPLETE (exit 2)
+d=$(fixture unread_nv incomplete high "$(finding N1 needs_validation null)")
+jq '.files_unread = [] | .incomplete_reason = "carried-forward needs_validation: N1"' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"
+run "$d"; expect 2 "SECURITY: INCOMPLETE (carried-forward needs_validation: N1)" "incomplete with empty files_unread and needs_validation"
+case "$out" in *"needs_validation=1"*"status=incomplete"*) ;; *) fail "incomplete needs_validation line: $out" ;; esac
+
 # complete with empty files_unread -> PASS
 d=$(fixture unread_cmp_empty complete high)
 jq '.files_unread = []' "$d/run.json" >"$d/r.tmp" && mv "$d/r.tmp" "$d/run.json"

@@ -127,7 +127,12 @@ unit left out by `--budget`) so §6 can record `files_unread` if any file goes u
     as `known findings` and re-checked), recompute `counts.confirmed`, `counts.needs_validation`, `counts.rejected`, and
     `counts.candidates` (their sum) from `<run>/findings.json`, add those un-copied sources' `counts.hardening` and
     `refuter_calls`, union their `files_reviewed`, and append their report (`security-audit.md` or
-    `security-auditor.md`) to `<run>/security-audit.md`.
+    `security-auditor.md`) to `<run>/security-audit.md`. If any carried-forward finding (or the merged run) has
+    `verdict == "needs_validation"` (`counts.needs_validation > 0`), restore or keep `<run>/run.json`'s `status` as
+    `"incomplete"` and preserve or append an explicit `incomplete_reason` (citing the carried-forward `needs_validation`
+    finding ids and/or `<prev>.incomplete_reason`), so `security-gate` emits `SECURITY: INCOMPLETE` (exit 2) and
+    `security-checkpoint set` does not advance `.orch/security/checkpoint.json`. With no remaining unread files,
+    `files_unread` in `<run>/run.json` becomes `[]` per the next bullet.
 - One `--uncovered` per unit the budget left out.
 - The merge writes `<run>/findings.json` (ids prefixed `<slug>:`), `<run>/run.json` (counts summed; `incomplete`
   when a unit is incomplete or invalid, audited another head, or was not covered) and `<run>/security-audit.md`
@@ -150,6 +155,8 @@ Run `<bin>/security-checkpoint set <run> --mode <full|last>`, with `--restricted
 `--restricted` whenever the original run was path-restricted (including `<prev>.scope.kind` = `paths`). A resumed run
 that covers the whole remaining list and ends `complete` moves the checkpoint under the same rules as a normal complete
 run; an `INCOMPLETE` resumed run still exits 5 and leaves the checkpoint unchanged.
+A resumed run carrying forward `needs_validation` findings stays `incomplete` even when all `files_unread` are covered,
+so `security-gate` reports `INCOMPLETE` and `security-checkpoint set` exits 5 leaving the checkpoint unchanged.
 It writes the checkpoint at the audited `head` only when the gate is PASS (not FAIL, so the next `last` run re-audits the same range with the fix), the run was not
 path-restricted, and a `last` range starts at or before the existing checkpoint (exit 0); otherwise it exits 5,
 leaves the file as it was and prints why. A `--from` after the checkpoint is refused because the commits between the
