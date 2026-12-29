@@ -1262,4 +1262,107 @@ describe('relayctl log', () => {
     assert.equal(fs.existsSync(path.join(stateDir, 'relayd.pid')), false);
     assert.equal(fs.existsSync(path.join(stateDir, 'relayd.sock')), false);
   });
+
+  it('RLY-09 CLI: ceiling enforcement, models --max-concurrent / --clear-max-concurrent, model_profile forwarding, and non-spawning live reload', async () => {
+    const tmp = makeTmpDir('relay-rly09-cli-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    const stateDir = path.join(relayHome, 'state');
+    const sock = path.join(stateDir, 'relayd.sock');
+    const env = { HOME: tmp };
+
+    // 1. Daemon stopped: config set / unset / models add / rm succeed without spawning relayd.
+    assert.equal((await runRelayctl(['config', 'set', 'base_url', 'https://api.example.invalid/v1'], env)).code, 0);
+    const setMaxStopped = await runRelayctl(['config', 'set', 'max_concurrent', '2', '--json'], env);
+    assert.equal(setMaxStopped.code, 0, setMaxStopped.stderr);
+    assert.equal(JSON.parse(setMaxStopped.stdout).daemon_reloaded, false);
+    assert.equal(fs.existsSync(sock), false);
+
+    // 2. Ceiling enforcement on relayctl start (--max-concurrent and RELAY_MAX_CONCURRENT).
+    const tooHighFlag = await runRelayctl(['start', '--prompt', 'hi', '--max-concurrent', '5'], env);
+    assert.notEqual(tooHighFlag.code, 0);
+    assert.match(tooHighFlag.stderr, /exceeds configured ceiling \(2\)/);
+    assert.match(tooHighFlag.stderr, /relayctl config set max_concurrent 5/);
+
+    const tooHighEnv = await runRelayctl(['start', '--prompt', 'hi'], { ...env, RELAY_MAX_CONCURRENT: '4' });
+    assert.notEqual(tooHighEnv.code, 0);
+    assert.match(tooHighEnv.stderr, /exceeds configured ceiling \(2\)/);
+    assert.match(tooHighEnv.stderr, /relayctl config set max_concurrent 4/);
+
+    // 3. models add --max-concurrent / mutual exclusion / preserve on update / --clear-max-concurrent / models list.
+    const conflict = await runRelayctl(
+      ['models', 'add', 'fast', '--description', 'Fast', '--max-concurrent', '2', '--clear-max-concurrent'],
+      env,
+    );
+    assert.notEqual(conflict.code, 0);
+    assert.match(conflict.stderr, /mutually exclusive/);
+
+    const badCap = await runRelayctl(
+      ['models', 'add', 'fast', '--description', 'Fast', '--max-concurrent', '0'],
+      env,
+    );
+    assert.notEqual(badCap.code, 0);
+    assert.match(badCap.stderr, /max_concurrent for model "fast"/);
+
+    const addFast = await runRelayctl(
+      ['models', 'add', 'fast', '--model', 'raw-fast-v1', '--description', 'Fast model', '--max-concurrent', '3', '--json'],
+      env,
+    );
+    assert.equal(addFast.code, 0, addFast.stderr);
+    const addedJson = JSON.parse(addFast.stdout);
+    assert.equal(addedJson.model.max_concurrent, 3);
+    assert.equal(addedJson.daemon_reloaded, false);
+    assert.equal(fs.existsSync(sock), false);
+
+    // Omitting --max-concurrent on update preserves 3.
+    const updFast = await runRelayctl(
+      ['models', 'add', 'fast', '--description', 'Fast model updated', '--json'],
+      env,
+    );
+    assert.equal(updFast.code, 0, updFast.stderr);
+    assert.equal(JSON.parse(updFast.stdout).model.max_concurrent, 3);
+
+    const listText = await runRelayctl(['models', 'list'], env);
+    assert.equal(listText.code, 0, listText.stderr);
+    assert.match(listText.stdout, /max_concurrent=3/);
+
+    // 4. Start mock daemon -> start forwards model_profile; config set/unset & models add/rm send reload_config.
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const { calls } = await startMockDaemon(sock, {
+      start: () => ({ job_id: 'job_p1', thread_id: 'thr_p1', status: 'running' }),
+      reload_config: (params) => ({ ok: true, apply_global_max: Boolean(params?.apply_global_max) }),
+    });
+
+    const startAlias = await runRelayctl(['start', '--prompt', 'Use alias', '--model', 'fast', '--max-concurrent', '2'], env);
+    assert.equal(startAlias.code, 0, startAlias.stderr);
+    const startRpc = calls.find((c) => c.method === 'start');
+    assert.equal(startRpc.params.model, 'raw-fast-v1');
+    assert.equal(startRpc.params.model_resolved, true);
+    assert.equal(startRpc.params.model_profile, 'fast');
+    assert.equal(startRpc.params.max_concurrent, 2);
+
+    const liveSet = await runRelayctl(['config', 'set', 'max_concurrent', '6', '--json'], env);
+    assert.equal(liveSet.code, 0, liveSet.stderr);
+    assert.equal(JSON.parse(liveSet.stdout).daemon_reloaded, true);
+
+    const liveUnset = await runRelayctl(['config', 'unset', 'max_concurrent', '--json'], env);
+    assert.equal(liveUnset.code, 0, liveUnset.stderr);
+    assert.equal(JSON.parse(liveUnset.stdout).daemon_reloaded, true);
+
+    const liveClear = await runRelayctl(
+      ['models', 'add', 'fast', '--description', 'No cap', '--clear-max-concurrent', '--json'],
+      env,
+    );
+    assert.equal(liveClear.code, 0, liveClear.stderr);
+    assert.equal(JSON.parse(liveClear.stdout).model.max_concurrent, null);
+    assert.equal(JSON.parse(liveClear.stdout).daemon_reloaded, true);
+
+    const liveRm = await runRelayctl(['models', 'rm', 'fast', '--json'], env);
+    assert.equal(liveRm.code, 0, liveRm.stderr);
+    assert.equal(JSON.parse(liveRm.stdout).daemon_reloaded, true);
+
+    const reloadCalls = calls.filter((c) => c.method === 'reload_config');
+    assert.equal(reloadCalls.length, 4);
+    assert.equal(reloadCalls[0].params.apply_global_max, true);
+    assert.equal(reloadCalls[1].params.apply_global_max, true);
+  });
 });

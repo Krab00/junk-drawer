@@ -10,6 +10,7 @@ import {
   formatStepLabel,
   formatTaskLabel,
   normalizeUsage,
+  resolveLinkedWorktreeWritableRoots,
 } from '../skills/relay/bin/lib/app-server.mjs';
 import {
   createBridgeServer,
@@ -775,6 +776,7 @@ describe('multi-model catalog (config.mjs + app-server.mjs)', () => {
       'api_key',
       'api_key_file',
       'wire_mode',
+      'max_concurrent',
     ]);
 
     assert.equal(validateModelName(' fast '), 'fast');
@@ -2001,4 +2003,588 @@ describe('RLY-07: read-only workers disable MCP hub tools', () => {
       }
     });
   }
+});
+
+describe('RLY-09 hardening: bridge 503/cached_tokens, linked worktree writableRoots, ceilings, per-model limits, live reload, follow-up gate', () => {
+  it('retries transient 503, fails fast on model_not_loaded 503 preserving body, and falls back to cache_read_input_tokens', async () => {
+    let transientAttempts = 0;
+    let nonTransientAttempts = 0;
+    const upstream = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        const text = JSON.stringify(body.messages ?? body.input ?? '');
+
+        if (text.includes('TRANSIENT_503')) {
+          transientAttempts += 1;
+          if (transientAttempts === 1) {
+            res.writeHead(503, { 'retry-after': '0.01', 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'No healthy target can serve deepseek-41-flash' } }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: '503 recovered' } }],
+              usage: {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 120,
+                cache_read_input_tokens: 77,
+              },
+            }),
+          );
+          return;
+        }
+
+        if (text.includes('MODEL_NOT_LOADED_503')) {
+          nonTransientAttempts += 1;
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: 'model_not_loaded', message: 'Model is not loaded' } }));
+          return;
+        }
+
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: 'prefer prompt_tokens_details' } }],
+            usage: {
+              prompt_tokens: 100,
+              completion_tokens: 10,
+              total_tokens: 110,
+              prompt_tokens_details: { cached_tokens: 12 },
+              cache_read_input_tokens: 99,
+            },
+          }),
+        );
+      });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const port = upstream.address().port;
+    const bridge = await createBridgeServer({
+      defaultConfig: {
+        base_url: `http://127.0.0.1:${port}/v1`,
+        api_key: '',
+        model: 'm1',
+        wire_mode: 'chat_bridge',
+        retry_max_attempts: 3,
+        retry_max_wait_ms: 5000,
+      },
+    });
+
+    try {
+      // (a) Transient 503 retries and succeeds + (c) cache_read_input_tokens fallback
+      const r1 = await fetch(`${bridge.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.token}` },
+        body: JSON.stringify({ model: 'm1', input: 'TRANSIENT_503' }),
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(transientAttempts, 2);
+      const t1 = await r1.text();
+      assert.match(t1, /503 recovered/);
+      assert.match(t1, /"cached_tokens":77/);
+
+      // (b) model_not_loaded 503 fails fast on attempt 1 with original body intact
+      const r2 = await fetch(`${bridge.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.token}` },
+        body: JSON.stringify({ model: 'm1', input: 'MODEL_NOT_LOADED_503' }),
+      });
+      assert.equal(r2.status, 503);
+      assert.equal(nonTransientAttempts, 1);
+      const parsed2 = await r2.json();
+      assert.equal(parsed2.error.code, 'model_not_loaded');
+      assert.equal(parsed2.error.message, 'Model is not loaded');
+
+      // Prefer prompt_tokens_details.cached_tokens when both are present
+      const r3 = await fetch(`${bridge.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.token}` },
+        body: JSON.stringify({ model: 'm1', input: 'BOTH_CACHED_FIELDS' }),
+      });
+      assert.equal(r3.status, 200);
+      const t3 = await r3.text();
+      assert.match(t3, /"cached_tokens":12/);
+    } finally {
+      await bridge.close();
+      upstream.closeAllConnections();
+      await new Promise((r) => upstream.close(r));
+    }
+  });
+
+  it('computes verified linked worktree writableRoots and applies sandboxPolicy only for workspace-write', async () => {
+    const tmp = makeTmpDir('relay-wt-roots-');
+
+    // (a) Valid linked worktree + subdirectory inside it
+    const mainGitDir = path.join(tmp, 'main-repo', '.git');
+    const wtGitDir = path.join(mainGitDir, 'worktrees', 'wt1');
+    const wtDir = path.join(tmp, 'worktree-wt1');
+    const wtSub = path.join(wtDir, 'nested', 'dir');
+    fs.mkdirSync(path.join(mainGitDir, 'objects'), { recursive: true });
+    fs.writeFileSync(path.join(mainGitDir, 'HEAD'), 'ref: refs/heads/main\n');
+    fs.mkdirSync(wtGitDir, { recursive: true });
+    fs.mkdirSync(wtSub, { recursive: true });
+    fs.writeFileSync(path.join(wtDir, '.git'), `gitdir: ${wtGitDir}\n`);
+    fs.writeFileSync(path.join(wtGitDir, 'gitdir'), `${path.join(wtDir, '.git')}\n`);
+    fs.writeFileSync(path.join(wtGitDir, 'commondir'), '../..\n');
+
+    const wtRoots = resolveLinkedWorktreeWritableRoots(wtSub);
+    assert.deepEqual(wtRoots, [
+      fs.realpathSync(wtSub),
+      fs.realpathSync(wtGitDir),
+      fs.realpathSync(mainGitDir),
+    ]);
+
+    // (b) Regular repo (.git dir inside cwd) returns null
+    const regRepo = path.join(tmp, 'regular-repo');
+    fs.mkdirSync(path.join(regRepo, '.git'), { recursive: true });
+    assert.equal(resolveLinkedWorktreeWritableRoots(regRepo), null);
+
+    // (c) Crafted .git file pointing to arbitrary dir without matching back-pointer is rejected
+    const evilTarget = path.join(tmp, 'evil-dir');
+    fs.mkdirSync(evilTarget, { recursive: true });
+    const craftedWt = path.join(tmp, 'crafted-wt');
+    fs.mkdirSync(craftedWt, { recursive: true });
+    fs.writeFileSync(path.join(craftedWt, '.git'), `gitdir: ${evilTarget}\n`);
+    assert.equal(resolveLinkedWorktreeWritableRoots(craftedWt), null);
+
+    // Mismatched back-pointer is also rejected
+    const wrongTarget = path.join(tmp, 'other-wt', '.git');
+    fs.mkdirSync(path.dirname(wrongTarget), { recursive: true });
+    fs.writeFileSync(wrongTarget, 'gitdir: x\n');
+    fs.writeFileSync(path.join(evilTarget, 'gitdir'), `${wrongTarget}\n`);
+    assert.equal(resolveLinkedWorktreeWritableRoots(craftedWt), null);
+
+    // Symlinked .git is rejected
+    const symWt = path.join(tmp, 'sym-wt');
+    fs.mkdirSync(symWt, { recursive: true });
+    fs.symlinkSync(path.join(wtDir, '.git'), path.join(symWt, '.git'));
+    assert.equal(resolveLinkedWorktreeWritableRoots(symWt), null);
+
+    // Verify _startTurn passes sandboxPolicy for workspace-write in valid linked worktree,
+    // and omits it for read-only, danger-full-access, regular repo, and crafted .git.
+    const cfg = resolveConfig({ base_url: 'http://127.0.0.1:1/v1', state_dir: path.join(tmp, 'state') }, { HOME: tmp });
+    const fakeBridge = {
+      port: 1,
+      baseUrl: 'http://127.0.0.1:1',
+      token: 'tok',
+      registerRoute: (id) => `http://127.0.0.1:1/route/${id}/v1`,
+      bindThread() {},
+      unbindThread() {},
+      unregisterRoute() {},
+    };
+    const manager = new RelayJobManager({ config: cfg, bridge: fakeBridge, env: { HOME: tmp } });
+    const turnCalls = [];
+    manager.codex.request = async (method, params) => {
+      if (method === 'turn/start') {
+        turnCalls.push(params);
+        return { turn: { id: `turn_${turnCalls.length}` } };
+      }
+      return {};
+    };
+    try {
+      const makeJob = (id, cwd, sandbox) => ({
+        job_id: id,
+        thread_id: `thr_${id}`,
+        turn_id: null,
+        cwd,
+        sandbox,
+        status: 'running',
+        _cancelRequested: false,
+        _pendingSteers: [],
+        _knownSecrets: new Set(),
+      });
+      await manager._startTurn(makeJob('1', wtDir, 'workspace-write'), 'hi');
+      await manager._startTurn(makeJob('2', wtDir, 'read-only'), 'hi');
+      await manager._startTurn(makeJob('3', wtDir, 'danger-full-access'), 'hi');
+      await manager._startTurn(makeJob('4', regRepo, 'workspace-write'), 'hi');
+      await manager._startTurn(makeJob('5', craftedWt, 'workspace-write'), 'hi');
+
+      assert.deepEqual(turnCalls[0].sandboxPolicy, {
+        type: 'workspaceWrite',
+        writableRoots: [fs.realpathSync(wtDir), fs.realpathSync(wtGitDir), fs.realpathSync(mainGitDir)],
+        networkAccess: false,
+      });
+      assert.equal('sandboxPolicy' in turnCalls[1], false);
+      assert.equal('sandboxPolicy' in turnCalls[2], false);
+      assert.equal('sandboxPolicy' in turnCalls[3], false);
+      assert.equal('sandboxPolicy' in turnCalls[4], false);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it('validates per-model max_concurrent in config.mjs and enforces global ceiling & per-model caps without head-of-line blocking', async () => {
+    const tmp = makeTmpDir('relay-rly09-caps-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true, mode: 0o700 });
+    const cfgFile = path.join(relayHome, 'config.json');
+
+    // Validation of models.<name>.max_concurrent
+    assert.throws(
+      () => normalizeModelsCatalog({ bad: { description: 'x', max_concurrent: 0 } }),
+      /max_concurrent for model "bad"/,
+    );
+    assert.throws(
+      () => normalizeModelsCatalog({ bad: { description: 'x', max_concurrent: 65 } }),
+      /max_concurrent for model "bad"/,
+    );
+    assert.throws(
+      () => normalizeModelsCatalog({ bad: { description: 'x', max_concurrent: 1.5 } }),
+      /max_concurrent for model "bad"/,
+    );
+    assert.throws(
+      () => normalizeModelsCatalog({ bad: { description: 'x', max_concurrent: 'abc' } }),
+      /max_concurrent for model "bad"/,
+    );
+    assert.throws(
+      () => normalizeModelsCatalog({ bad: { description: 'x', max_concurrent: '' } }),
+      /max_concurrent for model "bad"/,
+    );
+    assert.equal(
+      normalizeModelsCatalog({ ok: { description: 'x', max_concurrent: '2' } }).ok.max_concurrent,
+      2,
+    );
+
+    const cat = normalizeModelsCatalog({
+      'deepseek-41-flash': { model: 'raw-ds', description: 'Main model', max_concurrent: 3 },
+      'mistral-nano': { model: 'raw-mn', description: 'Fast model', max_concurrent: 3 },
+    });
+    assert.equal(redactModelsCatalog(cat, 'deepseek-41-flash')[0].max_concurrent, 3);
+    assert.match(formatModelsCatalogForPrompt(cat, 'deepseek-41-flash'), /\(max 3\)/);
+
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        base_url: 'http://127.0.0.1:1/v1',
+        max_concurrent: 6,
+        models: {
+          'deepseek-41-flash': { model: 'raw-ds', description: 'Main model', max_concurrent: 3 },
+          'mistral-nano': { model: 'raw-mn', description: 'Fast model', max_concurrent: 3 },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const env = { HOME: tmp };
+    const cfgDetails = resolveConfigWithDetails({}, env);
+    const fakeBridge = {
+      port: 1,
+      baseUrl: 'http://127.0.0.1:1',
+      token: 'tok',
+      registerRoute: (id) => `http://127.0.0.1:1/route/${id}/v1`,
+      bindThread() {},
+      unbindThread() {},
+      unregisterRoute() {},
+    };
+    const manager = new RelayJobManager({ config: cfgDetails.config, configDetails: cfgDetails, bridge: fakeBridge, env });
+    let tid = 1;
+    let turn = 1;
+    manager.codex.ensureStarted = async () => {};
+    manager.codex.request = async (method) => {
+      if (method === 'thread/start') return { thread: { id: `thr_${tid++}` } };
+      if (method === 'turn/start') return { turn: { id: `turn_${turn++}` } };
+      if (method === 'turn/interrupt') return {};
+      return {};
+    };
+    try {
+      // AC1: Reject overrides > configured ceiling (6) without changing maxConcurrent or queueing a job
+      await assert.rejects(
+        () => manager.start({ prompt: 'Too high', cwd: tmp, read_only: true, max_concurrent: 7 }),
+        /relayctl config set max_concurrent 7/,
+      );
+      assert.equal(manager.maxConcurrent, 6);
+      assert.equal(manager.jobs.size, 0);
+      assert.throws(() => manager.setMaxConcurrent(8), /relayctl config set max_concurrent 8/);
+      assert.equal(manager.maxConcurrent, 6);
+
+      // AC2: Start 3 deepseek jobs via resolved alias + raw ID + model_profile
+      const ds = [];
+      for (let i = 0; i < 4; i += 1) {
+        ds.push(
+          await manager.start({
+            prompt: `DS ${i}`,
+            cwd: tmp,
+            read_only: true,
+            model: 'raw-ds',
+            model_resolved: true,
+            // Even if a caller passes a spoofed model_profile for raw-ds, catalog check must reject the spoof.
+            model_profile: i === 3 ? 'mistral-nano' : 'deepseek-41-flash',
+          }),
+        );
+      }
+      assert.equal(ds[0].status, 'running');
+      assert.equal(ds[1].status, 'running');
+      assert.equal(ds[2].status, 'running');
+      assert.equal(ds[3].status, 'queued');
+
+      // 3 mistral jobs MUST run immediately despite ds[3] sitting at head of waitQueue!
+      const mn = [];
+      for (let i = 0; i < 3; i += 1) {
+        mn.push(
+          await manager.start({
+            prompt: `MN ${i}`,
+            cwd: tmp,
+            read_only: true,
+            model: 'mistral-nano',
+          }),
+        );
+        assert.equal(mn[i].status, 'running');
+      }
+
+      const stats = manager.getStats();
+      assert.equal(stats.active_count, 6);
+      assert.equal(stats.queued_count, 1);
+      assert.equal(stats.max_concurrent, 6);
+      assert.equal(stats.max_concurrent_ceiling, 6);
+      assert.deepEqual(stats.model_concurrency['deepseek-41-flash'], {
+        active_count: 3,
+        queued_count: 1,
+        max_concurrent: 3,
+      });
+      assert.deepEqual(stats.model_concurrency['mistral-nano'], {
+        active_count: 3,
+        queued_count: 0,
+        max_concurrent: 3,
+      });
+
+      // Completing one mistral job must NOT promote queued deepseek[3] while deepseek still has 3 active.
+      const mn0 = manager.jobs.get(mn[0].job_id);
+      manager._handleNotification({
+        method: 'turn/completed',
+        params: { threadId: mn0.thread_id, turn: { id: mn0.turn_id, status: 'completed' } },
+      });
+      assert.equal(manager.status(ds[3].job_id).status, 'queued');
+      assert.equal(manager.activeSlots, 5);
+
+      // Completing one deepseek job immediately promotes deepseek[3].
+      const ds0 = manager.jobs.get(ds[0].job_id);
+      manager._handleNotification({
+        method: 'turn/completed',
+        params: { threadId: ds0.thread_id, turn: { id: ds0.turn_id, status: 'completed' } },
+      });
+      assert.equal(manager.status(ds[3].job_id).status, 'running');
+      assert.equal(manager.activeSlots, 5);
+      assert.equal(manager.modelActiveSlots.get('deepseek-41-flash'), 3);
+
+      // AC3: Lower global max_concurrent live (6 -> 2): in-flight stay running, new start queues.
+      fs.writeFileSync(
+        cfgFile,
+        JSON.stringify({
+          base_url: 'http://127.0.0.1:1/v1',
+          max_concurrent: 2,
+          models: {
+            'deepseek-41-flash': { model: 'raw-ds', description: 'Main model', max_concurrent: 3 },
+            'mistral-nano': { model: 'raw-mn', description: 'Fast model', max_concurrent: 3 },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const reloadLower = manager.reloadConfig({ applyGlobalMax: true });
+      assert.equal(reloadLower.max_concurrent, 2);
+      assert.equal(reloadLower.max_concurrent_ceiling, 2);
+      assert.equal(reloadLower.active_count, 5);
+
+      const extraAfterLower = await manager.start({
+        prompt: 'Extra after lower',
+        cwd: tmp,
+        read_only: true,
+        model: 'mistral-nano',
+      });
+      assert.equal(extraAfterLower.status, 'queued');
+
+      // AC4: Follow-up send on done job queues while active >= lowered max_concurrent.
+      const followDone = await manager.send(ds[0].job_id, 'follow up while over cap');
+      assert.equal(followDone.status, 'queued');
+      assert.equal(followDone.action, 'turn_followup_queued');
+
+      // Cancel mn[1] and follow-up send on cancelled job also queues cleanly without drifting activeSlots.
+      await manager.cancel(mn[1].job_id);
+      assert.equal(manager.activeSlots, 4);
+      const followCancelled = await manager.send(mn[1].job_id, 'follow up after cancel');
+      assert.equal(followCancelled.status, 'queued');
+      assert.equal(followCancelled.action, 'turn_followup_queued');
+      assert.equal(manager.activeSlots, 4);
+
+      // AC3: Raise global max_concurrent live (2 -> 10): queued jobs promote immediately!
+      fs.writeFileSync(
+        cfgFile,
+        JSON.stringify({
+          base_url: 'http://127.0.0.1:1/v1',
+          max_concurrent: 10,
+          models: {
+            'deepseek-41-flash': { model: 'raw-ds', description: 'Main model', max_concurrent: 4 },
+            'mistral-nano': { model: 'raw-mn', description: 'Fast model', max_concurrent: 4 },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const reloadRaise = manager.reloadConfig({ applyGlobalMax: true });
+      assert.equal(reloadRaise.max_concurrent, 10);
+      assert.equal(manager.status(extraAfterLower.job_id).status, 'running');
+      assert.equal(manager.status(ds[0].job_id).status, 'running');
+      assert.equal(manager.status(mn[1].job_id).status, 'running');
+      assert.equal(manager.activeSlots, 7);
+      assert.equal(manager.modelActiveSlots.get('deepseek-41-flash'), 4);
+      assert.equal(manager.modelActiveSlots.get('mistral-nano'), 3);
+
+      // AC3: Unset global max_concurrent when sum of model caps > DEFAULT_MAX_CONCURRENT (5 + 5 = 10).
+      fs.writeFileSync(
+        cfgFile,
+        JSON.stringify({
+          base_url: 'http://127.0.0.1:1/v1',
+          models: {
+            'deepseek-41-flash': { model: 'raw-ds', description: 'Main model', max_concurrent: 5 },
+            'mistral-nano': { model: 'raw-mn', description: 'Fast model', max_concurrent: 5 },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const reloadUnset = manager.reloadConfig({ applyGlobalMax: true });
+      assert.equal(reloadUnset.max_concurrent_ceiling, null);
+      assert.equal(reloadUnset.max_concurrent, 10);
+
+      // Malformed config.json on reload throws without corrupting live limits.
+      fs.writeFileSync(cfgFile, '{bad json', { mode: 0o600 });
+      assert.throws(() => manager.reloadConfig({ applyGlobalMax: true }), /Malformed JSON/);
+      assert.equal(manager.maxConcurrent, 10);
+      assert.equal(manager.modelLimits.get('deepseek-41-flash'), 5);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it('AC1 Operator UX rule + AC4 follow-up send / cancel / mid-await races preserve slot invariants', async () => {
+    const tmp = makeTmpDir('relay-rly09-ux-');
+    const relayHome = path.join(tmp, '.junk-drawer', 'relay');
+    fs.mkdirSync(relayHome, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(relayHome, 'config.json'),
+      JSON.stringify({
+        base_url: 'http://127.0.0.1:1/v1',
+        models: {
+          'deepseek-41-flash': { model: 'raw-ds', description: 'DS', max_concurrent: 2 },
+          'mistral-nano': { model: 'raw-mn', description: 'MN', max_concurrent: 1 },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const env = { HOME: tmp };
+    const cfgDetails = resolveConfigWithDetails({}, env);
+    const fakeBridge = {
+      port: 1,
+      baseUrl: 'http://127.0.0.1:1',
+      token: 'tok',
+      registerRoute: (id) => `http://127.0.0.1:1/route/${id}/v1`,
+      bindThread() {},
+      unbindThread() {},
+      unregisterRoute() {},
+    };
+    const manager = new RelayJobManager({ config: cfgDetails.config, configDetails: cfgDetails, bridge: fakeBridge, env });
+    let tid = 1;
+    let turn = 1;
+    let turnGate = null;
+    manager.codex.ensureStarted = async () => {};
+    manager.codex.request = async (method) => {
+      if (method === 'thread/start') return { thread: { id: `thr_${tid++}` } };
+      if (method === 'turn/start') {
+        if (turnGate) await turnGate;
+        return { turn: { id: `turn_${turn++}` } };
+      }
+      if (method === 'turn/interrupt') return {};
+      return {};
+    };
+    try {
+      // No global max_concurrent in config.json -> 2 DeepSeek + 1 Mistral run concurrently, 3rd DeepSeek & 2nd Mistral queue.
+      const d1 = await manager.start({ prompt: 'd1', cwd: tmp, read_only: true, model: 'deepseek-41-flash' });
+      const d2 = await manager.start({ prompt: 'd2', cwd: tmp, read_only: true, model: 'deepseek-41-flash' });
+      const d3 = await manager.start({ prompt: 'd3', cwd: tmp, read_only: true, model: 'deepseek-41-flash' });
+      const m1 = await manager.start({ prompt: 'm1', cwd: tmp, read_only: true, model: 'mistral-nano' });
+      const m2 = await manager.start({ prompt: 'm2', cwd: tmp, read_only: true, model: 'mistral-nano' });
+      assert.equal(d1.status, 'running');
+      assert.equal(d2.status, 'running');
+      assert.equal(d3.status, 'queued');
+      assert.equal(m1.status, 'running');
+      assert.equal(m2.status, 'queued');
+      assert.equal(manager.activeSlots, 3);
+      assert.equal(manager.modelActiveSlots.get('deepseek-41-flash'), 2);
+      assert.equal(manager.modelActiveSlots.get('mistral-nano'), 1);
+
+      // Per-call max_concurrent override never raises any model's per-model limit (deepseek stays 2).
+      const d4 = await manager.start({
+        prompt: 'd4',
+        cwd: tmp,
+        read_only: true,
+        model: 'deepseek-41-flash',
+        max_concurrent: 16,
+      });
+      assert.equal(d4.status, 'queued');
+      assert.equal(manager.modelActiveSlots.get('deepseek-41-flash'), 2);
+
+      // Cancel queued d3, d4, m2 so only d1, d2, m1 run.
+      await Promise.all([manager.cancel(d3.job_id), manager.cancel(d4.job_id), manager.cancel(m2.job_id)]);
+      assert.equal(manager.activeSlots, 3);
+
+      // Complete m1 -> m1 follow-up starts; concurrently send second follow-up on m1 -> must NOT double-acquire slot.
+      const m1Job = manager.jobs.get(m1.job_id);
+      manager._handleNotification({
+        method: 'turn/completed',
+        params: { threadId: m1Job.thread_id, turn: { id: m1Job.turn_id, status: 'completed' } },
+      });
+      assert.equal(manager.modelActiveSlots.get('mistral-nano') || 0, 0);
+
+      let releaseTurn;
+      turnGate = new Promise((r) => {
+        releaseTurn = r;
+      });
+      const f1Promise = manager.send(m1.job_id, 'followup 1');
+      const f2Promise = manager.send(m1.job_id, 'followup 2');
+      releaseTurn();
+      turnGate = null;
+      const [f1, f2] = await Promise.all([f1Promise, f2Promise]);
+      assert.equal(f1.action, 'turn_followup');
+      assert.ok(f2.action === 'turn_steer' || f2.action === 'queued_steer');
+      assert.equal(manager.activeSlots, 3);
+      assert.equal(manager.modelActiveSlots.get('mistral-nano'), 1);
+
+      // Cancel + complete race on d1 never underflows activeSlots or modelActiveSlots.
+      const d1Job = manager.jobs.get(d1.job_id);
+      await Promise.all([
+        manager.cancel(d1.job_id),
+        Promise.resolve().then(() =>
+          manager._handleNotification({
+            method: 'turn/completed',
+            params: { threadId: d1Job.thread_id, turn: { id: d1Job.turn_id, status: 'completed' } },
+          }),
+        ),
+      ]);
+      assert.equal(manager.activeSlots, 2);
+      assert.equal(manager.modelActiveSlots.get('deepseek-41-flash'), 1);
+
+      // Transition mid-send (completing while awaiting _turnPromise) still obeys per-model cap if another job took the slot.
+      const m1b = manager.jobs.get(m1.job_id);
+      let resolveTurnWait;
+      m1b._turnPromise = new Promise((r) => {
+        resolveTurnWait = r;
+      });
+      const sendMid = manager.send(m1.job_id, 'mid-transition msg');
+      manager._handleNotification({
+        method: 'turn/completed',
+        params: { threadId: m1b.thread_id, turn: { id: m1b.turn_id, status: 'completed' } },
+      });
+      const mNew = await manager.start({ prompt: 'mNew takes slot', cwd: tmp, read_only: true, model: 'mistral-nano' });
+      assert.equal(mNew.status, 'running');
+      resolveTurnWait();
+      const midRes = await sendMid;
+      assert.equal(midRes.status, 'queued');
+      assert.equal(midRes.action, 'turn_followup_queued');
+      assert.equal(manager.modelActiveSlots.get('mistral-nano'), 1);
+      assert.equal(manager.activeSlots, 2);
+    } finally {
+      await manager.shutdown();
+    }
+  });
 });

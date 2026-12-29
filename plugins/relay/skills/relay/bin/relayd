@@ -13,7 +13,12 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { RelayJobManager } from './lib/app-server.mjs';
 import { createBridgeServer } from './lib/bridge.mjs';
-import { LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR, ensureRelayDirs, redactConfig, resolveConfig } from './lib/config.mjs';
+import {
+  LEGACY_LANDLOCK_WORKSPACE_WRITE_ERROR,
+  ensureRelayDirs,
+  redactConfig,
+  resolveConfigWithDetails,
+} from './lib/config.mjs';
 
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -238,7 +243,8 @@ function parseArgs(argv) {
 }
 
 export async function startRelayDaemon(options = {}, env = process.env) {
-  const config = resolveConfig(options, env);
+  const configDetails = resolveConfigWithDetails(options, env);
+  const config = configDetails.config;
   const { stateDir, socketPath, pidPath, lockPath } = config.paths;
 
   ensureRelayDirs(config.paths, { includeState: true });
@@ -288,6 +294,7 @@ export async function startRelayDaemon(options = {}, env = process.env) {
     bridge = await createBridgeServer({ defaultConfig: config, logger });
     manager = new RelayJobManager({
       config,
+      configDetails,
       bridge,
       codexBin: options.codexBin || env.RELAY_CODEX_BIN || 'codex',
       env,
@@ -511,6 +518,13 @@ export async function startRelayDaemon(options = {}, env = process.env) {
           }
           case 'mcp_status': {
             sendLine({ id, result: manager.mcpHub.getStats() });
+            return;
+          }
+          case 'reload_config': {
+            const result = manager.reloadConfig({
+              applyGlobalMax: Boolean(params?.apply_global_max),
+            });
+            sendLine({ id, result });
             return;
           }
           case 'workspace_context': {
