@@ -180,6 +180,8 @@ h2 small{font:inherit;letter-spacing:0;text-transform:none;color:var(--faint);ma
 .tl li.fail::before{background:var(--red)} .tl li.pass::before{background:var(--green)}
 .tl time{font-family:var(--mono);color:var(--faint);font-size:12.5px;flex:0 0 42px}
 .tl li.fail span{color:var(--red)} .tl li.pass span{color:var(--green)}
+.tl li.none{color:var(--faint);font-style:italic}
+.tl li.none::before{display:none}
 @media (max-width:1000px){.board,.abrd{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:700px){.abrd{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:600px){.detail{border-left:0}}
@@ -499,7 +501,8 @@ function render(){
       else{
         r=le>=NOW?Math.max(NOW,ls+est(last.kind).m):NOW;
         if(last.kind!=="verify")r+=est("verify").m}
-    }else{
+    }else if(t.column==="done"){r=NOW}
+    else{
       var s0=NOW,pl=[];
       (t.deps||[]).forEach(function(d){if(byId[d])s0=Math.max(s0,finish(byId[d],depth+1))});
       ["implement","verify"].forEach(function(k){var e=est(k);pl.push({kind:k,start:s0,end:s0+e.m,m:e.m,n:e.n});s0+=e.m});
@@ -734,7 +737,7 @@ function render(){
   document.getElementById("bcnt").textContent=O.tasks.length+" tasks";
 
   clear(ev);
-  if(!O.events.length)ev.appendChild(el("li","none","no events yet"));
+  if(!O.events.length)ev.appendChild(el("li","none",ORCH_UNREACHABLE?"no events recorded":"no events recorded: hooks module not loaded"));
   O.events.forEach(function(e){var li=el("li",e.kind);li.appendChild(el("time",null,hmT(e.t)));li.appendChild(el("span",null,e.text));ev.appendChild(li)});
   renderDetail();
 }
@@ -759,8 +762,9 @@ function poll(){
     if(done||seq!==pollSeq)return;
     done=true;clearTimeout(wd);
     s.onload=s.onerror=null;s.remove();busy=false;
-    if(!ok||!window.ORCH){window.ORCH=cur;mUn.hidden=false;tickAge();return}
+    if(!ok||!window.ORCH){ORCH_UNREACHABLE=true;window.ORCH=cur;mUn.hidden=false;tickAge();return}
     cur=window.ORCH;
+    ORCH_UNREACHABLE=false;
     mUn.hidden=true;tickAge();
     var sig=stateSig(cur);
     if(sig!==lastSig){
