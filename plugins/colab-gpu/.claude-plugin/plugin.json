@@ -1,6 +1,6 @@
 {
   "name": "colab-gpu",
-  "description": "Provision Google Colab GPUs (G4 96GB, H100, A100, L4, T4), deploy OpenAI-compatible models (priority Qwen4-35B-A3B FP8/BF16/GGUF, vLLM, SGLang, llama.cpp, custom) over a private SSH tunnel via google-colab-cli, replay past deployments from history or presets, open an interactive panel (/colab-gpu pane on Claude Code, TUI + offline localhost web panel elsewhere), and auto-sync url, model, and api_key into mutualist or any OpenAI-compatible plugin.",
+  "description": "Provision Google Colab GPUs (G4 96GB, H100, A100, L4, T4), deploy OpenAI-compatible models (priority Qwen4-35B-A3B FP8/BF16/GGUF, vLLM, SGLang, llama.cpp, custom) over a private SSH tunnel via google-colab-cli with on-demand CU/time budget guardrails, replay past deployments from history or presets, open an interactive panel (/colab-gpu pane on Claude Code, TUI + offline localhost web panel elsewhere), and optionally sync url, model, and api_key into relay or any OpenAI-compatible plugin.",
   "version": "0.1.0",
   "author": {
     "name": "Krab00"
@@ -20,11 +20,23 @@
       "options": ["fixed", "ephemeral"],
       "default": "fixed"
     },
-    "mutualist_endpoints_file": {
+    "relay_config_file": {
       "type": "string",
-      "title": "Mutualist endpoints_file path",
-      "description": "Optional path to a mutualist endpoints.json file to keep live colab-* endpoints synced ahead of fallback endpoints.",
+      "title": "Relay config.json path",
+      "description": "Optional path to a relay config.json file for syncing live colab-* model entries (defaults to ~/.junk-drawer/relay/config.json when relay is configured).",
       "default": ""
+    },
+    "max_runtime_min": {
+      "type": "number",
+      "title": "Max runtime budget (minutes)",
+      "description": "Default per-session runtime auto-stop budget in minutes (0-1440; 0 = unlimited).",
+      "default": 120
+    },
+    "max_cu": {
+      "type": "number",
+      "title": "Max Compute Units budget",
+      "description": "Default per-session estimated Compute Units auto-stop budget (0-500; 0 = unlimited).",
+      "default": 20.0
     }
   }
 }

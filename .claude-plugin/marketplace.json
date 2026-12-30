@@ -22,7 +22,7 @@
     {
       "name": "colab-gpu",
       "source": "./plugins/colab-gpu",
-      "description": "Provision Google Colab GPUs (G4 96GB, H100, A100, L4, T4), deploy OpenAI-compatible models (priority Qwen4-35B-A3B FP8/BF16/GGUF, vLLM, SGLang, llama.cpp, custom) over a private SSH tunnel, replay past deployments from history or presets, open an interactive panel (/colab-gpu pane on Claude Code, TUI + offline localhost web panel elsewhere), and sync url, model, and api_key into mutualist or any OpenAI-compatible plugin."
+      "description": "Provision Google Colab GPUs (G4 96GB, H100, A100, L4, T4), deploy OpenAI-compatible models (priority Qwen4-35B-A3B FP8/BF16/GGUF, vLLM, SGLang, llama.cpp, custom) over a private SSH tunnel with on-demand CU/time budget guardrails, replay past deployments from history or presets, open an interactive panel (/colab-gpu pane on Claude Code, TUI + offline localhost web panel elsewhere), and optionally sync url, model, and api_key into relay or any OpenAI-compatible plugin."
     }
   ]
 }
