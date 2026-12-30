@@ -221,9 +221,41 @@ function unwrapCustomToolInput(rawArgs) {
 }
 
 /**
+ * Extract raw reasoning text from a Responses API reasoning input item.
+ */
+function extractReasoningText(item) {
+  if (!item || typeof item !== 'object') return '';
+  if (typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) {
+    return item.encrypted_content;
+  }
+  if (typeof item.content === 'string' && item.content.length > 0) {
+    return item.content;
+  }
+  if (Array.isArray(item.content)) {
+    const parts = [];
+    for (const p of item.content) {
+      if (typeof p?.text === 'string' && p.text.length > 0) {
+        parts.push(p.text);
+      }
+    }
+    if (parts.length > 0) return parts.join('\n');
+  }
+  if (Array.isArray(item.summary)) {
+    const parts = [];
+    for (const p of item.summary) {
+      if (typeof p?.text === 'string' && p.text.length > 0) {
+        parts.push(p.text);
+      }
+    }
+    if (parts.length > 0) return parts.join('\n');
+  }
+  return '';
+}
+
+/**
  * Translate a POST /v1/responses JSON request body into a POST /v1/chat/completions body.
  */
-export function responsesToChatCompletionsBody(reqBody, fallbackModel = '') {
+export function responsesToChatCompletionsBody(reqBody, fallbackModel = '', options = {}) {
   const messages = [];
 
   if (typeof reqBody.instructions === 'string' && reqBody.instructions.trim().length > 0) {
@@ -238,10 +270,27 @@ export function responsesToChatCompletionsBody(reqBody, fallbackModel = '') {
         ? rawInput
         : [];
 
-  for (const item of inputItems) {
+  let lastUserIdx = -1;
+  for (let i = 0; i < inputItems.length; i++) {
+    const item = inputItems[i];
+    if (item && typeof item === 'object' && (item.type === 'message' || item.role) && (item.role || 'user') === 'user') {
+      lastUserIdx = i;
+    }
+  }
+
+  let pendingReasoning = '';
+  for (let i = 0; i < inputItems.length; i++) {
+    const item = inputItems[i];
     if (!item || typeof item !== 'object') continue;
+    const inCurrentUserTurn = i > lastUserIdx;
 
     if (item.type === 'reasoning') {
+      if (inCurrentUserTurn) {
+        const text = extractReasoningText(item);
+        if (text.length > 0) {
+          pendingReasoning = pendingReasoning ? `${pendingReasoning}\n${text}` : text;
+        }
+      }
       continue;
     }
 
@@ -265,19 +314,41 @@ export function responsesToChatCompletionsBody(reqBody, fallbackModel = '') {
           arguments: args,
         },
       };
+      const explicitReasoning = inCurrentUserTurn && pendingReasoning.length > 0 ? pendingReasoning : '';
+      if (explicitReasoning) {
+        pendingReasoning = '';
+      }
+      const cachedReasoning =
+        !explicitReasoning && inCurrentUserTurn && item.call_id && options?.reasoningByCallId
+          ? options.reasoningByCallId.get(item.call_id) || ''
+          : '';
       const prev = messages[messages.length - 1];
       if (prev && prev.role === 'assistant') {
+        if (explicitReasoning) {
+          prev.reasoning_content = prev.reasoning_content
+            ? `${prev.reasoning_content}\n${explicitReasoning}`
+            : explicitReasoning;
+        } else if (cachedReasoning && !prev.reasoning_content) {
+          prev.reasoning_content = cachedReasoning;
+        }
         if (!Array.isArray(prev.tool_calls)) {
           prev.tool_calls = [];
         }
         prev.tool_calls.push(tc);
       } else {
-        messages.push({ role: 'assistant', content: null, tool_calls: [tc] });
+        const reasoning = explicitReasoning || cachedReasoning;
+        messages.push({
+          role: 'assistant',
+          content: null,
+          ...(reasoning ? { reasoning_content: reasoning } : {}),
+          tool_calls: [tc],
+        });
       }
       continue;
     }
 
     if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
+      pendingReasoning = '';
       messages.push({
         role: 'tool',
         tool_call_id: item.call_id || '',
@@ -290,11 +361,33 @@ export function responsesToChatCompletionsBody(reqBody, fallbackModel = '') {
       const rawRole = item.role || 'user';
       const role = rawRole === 'developer' ? 'system' : rawRole;
       const content = convertMessageContent(item.content);
-      messages.push({ role, content });
+      if (role === 'assistant') {
+        const reasoning = inCurrentUserTurn && pendingReasoning.length > 0 ? pendingReasoning : '';
+        pendingReasoning = '';
+        messages.push({
+          role: 'assistant',
+          content,
+          ...(reasoning ? { reasoning_content: reasoning } : {}),
+        });
+      } else {
+        pendingReasoning = '';
+        if (role === 'system') {
+          const prev = messages[messages.length - 1];
+          if (prev && prev.role === 'system' && typeof prev.content === 'string' && typeof content === 'string') {
+            if (content.length > 0) {
+              prev.content = prev.content.length > 0 ? `${prev.content}\n\n${content}` : content;
+            }
+          } else {
+            messages.push({ role, content });
+          }
+        } else {
+          messages.push({ role, content });
+        }
+      }
     }
   }
 
-  const { tools } = translateToolList(reqBody.tools);
+  const { tools, namespaceToolMap } = translateToolList(reqBody.tools);
 
   const out = {
     model: reqBody.model || fallbackModel,
@@ -307,8 +400,34 @@ export function responsesToChatCompletionsBody(reqBody, fallbackModel = '') {
     out.tools = tools;
     if (typeof reqBody.tool_choice === 'string') {
       out.tool_choice = reqBody.tool_choice;
-    } else if (reqBody.tool_choice && typeof reqBody.tool_choice === 'object' && reqBody.tool_choice.name) {
-      out.tool_choice = { type: 'function', function: { name: reqBody.tool_choice.name } };
+    } else if (reqBody.tool_choice && typeof reqBody.tool_choice === 'object') {
+      const tcType = typeof reqBody.tool_choice.type === 'string' ? reqBody.tool_choice.type : '';
+      if (tcType !== 'web_search' && !tcType.startsWith('web_search_')) {
+        const rawName =
+          typeof reqBody.tool_choice.name === 'string' && reqBody.tool_choice.name
+            ? reqBody.tool_choice.name
+            : typeof reqBody.tool_choice.function?.name === 'string' && reqBody.tool_choice.function.name
+              ? reqBody.tool_choice.function.name
+              : '';
+        if (rawName) {
+          const ns = typeof reqBody.tool_choice.namespace === 'string' ? reqBody.tool_choice.namespace.trim() : '';
+          let resolvedName = rawName;
+          if (ns) {
+            resolvedName = `${ns}__${rawName}`;
+          } else if (!tools.some((t) => t.function?.name === rawName)) {
+            const matches = [];
+            for (const [wireName, meta] of namespaceToolMap.entries()) {
+              if (meta.name === rawName) {
+                matches.push(wireName);
+              }
+            }
+            if (matches.length === 1) {
+              resolvedName = matches[0];
+            }
+          }
+          out.tool_choice = { type: 'function', function: { name: resolvedName } };
+        }
+      }
     }
   }
 
@@ -359,13 +478,18 @@ function convertUsage(usage) {
 /**
  * Create a stateful Chat Completions -> Responses API SSE event emitter.
  */
-function createResponsesEmitter(writeEvent, model, { customToolNames = new Set(), namespaceToolMap = new Map() } = {}) {
+function createResponsesEmitter(
+  writeEvent,
+  model,
+  { customToolNames = new Set(), namespaceToolMap = new Map(), onReasoningToolCalls = null } = {},
+) {
   const responseId = randomId('resp', 10);
   const createdAt = Math.floor(Date.now() / 1000);
   let nextOutputIndex = 0;
   const outputItems = [];
   let reasoningItem = null;
   let messageItem = null;
+  let pendingTurnReasoning = '';
   const toolCalls = new Map();
   let lastUsage = null;
   let lastFinishReason = null;
@@ -409,8 +533,12 @@ function createResponsesEmitter(writeEvent, model, { customToolNames = new Set()
       id: item.id,
       type: 'reasoning',
       status: 'completed',
+      ...(item.text.length > 0 ? { encrypted_content: item.text } : {}),
       summary: [{ type: 'summary_text', text: item.text }],
     };
+    if (item.text.length > 0) {
+      pendingTurnReasoning = pendingTurnReasoning ? `${pendingTurnReasoning}\n${item.text}` : item.text;
+    }
     writeEvent({ type: 'response.output_item.done', output_index: item.outputIndex, item: doneItem });
     outputItems.push(doneItem);
   }
@@ -560,6 +688,13 @@ function createResponsesEmitter(writeEvent, model, { customToolNames = new Set()
       writeEvent({ type: 'response.output_item.done', output_index: tc.outputIndex, item: doneItem });
       outputItems.push(doneItem);
     }
+    if (ordered.length > 0 && pendingTurnReasoning.length > 0 && typeof onReasoningToolCalls === 'function') {
+      onReasoningToolCalls(
+        ordered.map((tc) => tc.callId),
+        pendingTurnReasoning,
+      );
+      pendingTurnReasoning = '';
+    }
     toolCalls.clear();
   }
 
@@ -587,9 +722,9 @@ function createResponsesEmitter(writeEvent, model, { customToolNames = new Set()
       const delta = choice.delta || {};
 
       const reasoningDelta =
-        typeof delta.reasoning_content === 'string'
+        typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0
           ? delta.reasoning_content
-          : typeof delta.reasoning === 'string'
+          : typeof delta.reasoning === 'string' && delta.reasoning.length > 0
             ? delta.reasoning
             : '';
 
@@ -721,8 +856,13 @@ function createResponsesEmitter(writeEvent, model, { customToolNames = new Set()
       if (jsonBody.usage) lastUsage = jsonBody.usage;
       const choice = jsonBody.choices?.[0] || {};
       const msg = choice.message || {};
-      const reasoningText = msg.reasoning_content ?? msg.reasoning;
-      if (typeof reasoningText === 'string' && reasoningText.length > 0) {
+      const reasoningText =
+        typeof msg.reasoning_content === 'string' && msg.reasoning_content.length > 0
+          ? msg.reasoning_content
+          : typeof msg.reasoning === 'string' && msg.reasoning.length > 0
+            ? msg.reasoning
+            : '';
+      if (reasoningText.length > 0) {
         this.handleChunk({ choices: [{ delta: { reasoning_content: reasoningText } }] });
       }
       if (typeof msg.content === 'string' && msg.content.length > 0) {
@@ -910,6 +1050,23 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
   const token = crypto.randomBytes(32).toString('hex');
   const routes = new Map();
   const threadRoutes = new Map();
+  const reasoningByCallId = new Map();
+  const MAX_REASONING_CACHE = 1024;
+
+  function rememberReasoningForCalls(callIds, reasoningText) {
+    if (!reasoningText || !Array.isArray(callIds) || callIds.length === 0) return;
+    for (const callId of callIds) {
+      if (typeof callId !== 'string' || !callId) continue;
+      if (reasoningByCallId.has(callId)) {
+        reasoningByCallId.delete(callId);
+      }
+      reasoningByCallId.set(callId, reasoningText);
+      while (reasoningByCallId.size > MAX_REASONING_CACHE) {
+        const oldestKey = reasoningByCallId.keys().next().value;
+        reasoningByCallId.delete(oldestKey);
+      }
+    }
+  }
 
   const server = http.createServer(async (req, res) => {
     if (!constantTimeBearerMatch(req.headers.authorization, token)) {
@@ -1047,7 +1204,15 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
 
       // chat_bridge mode: /v1/responses -> <base_url>/chat/completions
       const toolMeta = translateToolList(reqBody.tools);
-      const chatBody = responsesToChatCompletionsBody(reqBody, routeCfg.model);
+      const chatBody = responsesToChatCompletionsBody(reqBody, routeCfg.model, { reasoningByCallId });
+      if (process.env.RELAY_BRIDGE_DEBUG === '1') {
+        const reasoningLens = chatBody.messages
+          .filter((m) => m.role === 'assistant' && typeof m.reasoning_content === 'string')
+          .map((m) => m.reasoning_content.length);
+        logger(
+          `chat_bridge req model=${chatBody.model} messages=${chatBody.messages.length} assistant_reasoning=${reasoningLens.length} reasoning_chars=[${reasoningLens.join(',')}]`,
+        );
+      }
       const upstreamUrl = `${routeCfg.base_url}/chat/completions`;
       headers.accept = 'text/event-stream';
 
@@ -1085,6 +1250,7 @@ export async function createBridgeServer({ defaultConfig, logger = () => {} }) {
       const emitter = createResponsesEmitter(writeEvent, chatBody.model || routeCfg.model || 'unknown', {
         customToolNames: toolMeta.customToolNames,
         namespaceToolMap: toolMeta.namespaceToolMap,
+        onReasoningToolCalls: rememberReasoningForCalls,
       });
       activeEmitter = emitter;
       const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
