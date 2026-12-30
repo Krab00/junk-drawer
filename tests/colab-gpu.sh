@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end tests for plugins/colab-gpu: CLI lifecycle, Qwen4 recipes, history/replay,
-# presets, mutualist endpoints_file merge/cleanup, config security (chmod 600), and offline web panel.
+# presets, optional relay model sync, budget guardrails (CU/time auto-stop),
+# config security (chmod 600), and offline web panel.
 # Never touches real $HOME or network.
 set -euo pipefail
 
@@ -9,14 +10,38 @@ cli="$root/plugins/colab-gpu/bin/colab-gpu"
 web="$root/plugins/colab-gpu/bin/colab-gpu-web"
 inst="$root/plugins/colab-gpu/scripts/install.sh"
 tmp=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/colab-gpu-test-$$.XXXXXX")" && pwd -P)
-trap 'rm -rf "$tmp"' EXIT
+
+WEB_PID=""
+cleanup() {
+    if [ -n "${WEB_PID:-}" ]; then
+        kill "$WEB_PID" 2>/dev/null || true
+    fi
+    if [ -d "$tmp/state/sessions" ]; then
+        for sf in "$tmp/state/sessions"/*.json; do
+            [ -f "$sf" ] || continue
+            for pf in guard_pid tunnel_pid; do
+                p=$(jq -r ".$pf // empty" "$sf" 2>/dev/null || true)
+                if [ -n "$p" ] && [ "$p" != "null" ]; then
+                    kill "$p" 2>/dev/null || true
+                fi
+            done
+        done
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 
 fail() { echo "colab-gpu tests: $*" >&2; exit 1; }
 
+FAKE_HOME="$tmp/home"
+JD_HOME="$tmp/jd-home"
 CFG="$tmp/cfg"
 STATE="$tmp/state"
 STUB="$tmp/stub"
-mkdir -p "$STUB"
+mkdir -p "$FAKE_HOME" "$STUB"
+export HOME="$FAKE_HOME"
+export JUNK_DRAWER_HOME="$JD_HOME"
+unset RELAY_CONFIG RELAY_HOME RELAY_BIN
 
 # Stub colab CLI recording calls (supports STUB_BUSY_GPUS="G4,A100" to simulate 503 capacity errors)
 cat > "$STUB/colab" <<'EOF'
@@ -189,9 +214,10 @@ recs=$(run_cli recipes --json)
 [ "$(jq -r '.recipes[0].default_gpu' <<<"$recs")" = "G4" ] || fail "qwen4-fp8 default gpu must be G4"
 [ "$(jq -r '.recipes[0].default_model' <<<"$recs")" = "Qwen/Qwen4-35B-A3B-FP8" ] || fail "qwen4-fp8 model mismatch"
 
-# 3. doctor passes against stubbed colab + ssh
+# 3. doctor passes against stubbed colab + ssh (missing relay config never fails doctor)
 doc=$(run_cli doctor --json)
 [ "$(jq -r '.ok' <<<"$doc")" = "true" ] || fail "doctor should be ok: $doc"
+jq -e '.checks[] | select(.name == "relay-sync") | .ok == true and .status == "INFO"' <<<"$doc" >/dev/null || fail "doctor relay-sync check should be ok=true INFO when relay config is missing: $doc"
 
 # 4. dry-run up emits Qwen4 nightly vLLM recipe flags, env vars, GPU-conditional KV cache, and --api-key
 for qrec in qwen4-fp8 qwen4-bf16; do
@@ -248,18 +274,87 @@ if grep -q "wheels.vllm.ai/nightly" <<<"$rscript_std"; then
     fail "standard vllm recipe should not use nightly wheel index"
 fi
 
-# 5. configure user mutualist endpoints file with a foreign fallback endpoint
-USER_MUT="$tmp/user-mutualist.json"
-cat > "$USER_MUT" <<'EOF'
+# 5. Optional non-blocking relay integration: missing config, symlink guard, then direct config.json setup
+# 5a. Missing relay config (no ~/.junk-drawer/relay/config.json): completely non-blocking, never creates file
+USER_RELAY="$JD_HOME/relay/config.json"
+[ ! -e "$USER_RELAY" ] || fail "expected missing relay config at start: $USER_RELAY"
+
+rel_miss_st=$(run_cli relay status --json)
+jq -e --arg p "$USER_RELAY" '.available == false and .enabled == true and .status == "missing" and .config_path == $p and (.warning | length > 0)' <<<"$rel_miss_st" >/dev/null || fail "relay status --json missing check failed: $rel_miss_st"
+
+rel_miss_rh=$(RELAY_HOME="$tmp/missing-rh" run_cli relay status --json)
+jq -e --arg p "$tmp/missing-rh/config.json" '.available == false and .status == "missing" and .config_path == $p' <<<"$rel_miss_rh" >/dev/null || fail "RELAY_HOME resolution failed: $rel_miss_rh"
+
+rel_miss_rc=$(RELAY_CONFIG="$tmp/missing-rc/custom.json" run_cli relay status --json)
+jq -e --arg p "$tmp/missing-rc/custom.json" '.available == false and .status == "missing" and .config_path == $p' <<<"$rel_miss_rc" >/dev/null || fail "RELAY_CONFIG resolution failed: $rel_miss_rc"
+
+rel_miss_sync=$(run_cli relay sync --json)
+jq -e '.synced == false and .status == "missing" and (.warning | length > 0)' <<<"$rel_miss_sync" >/dev/null || fail "relay sync --json should exit 0 with missing status: $rel_miss_sync"
+[ ! -e "$USER_RELAY" ] || fail "relay sync must NOT create missing relay config.json"
+
+up_miss_json=$(run_cli up --recipe qwen4-fp8 --gpu G4 --session miss-rel --port 18089 --no-wait --json)
+jq -e '.relay_sync.status == "missing" and .relay_sync.synced == false and (.relay_sync.warning | length > 0)' <<<"$up_miss_json" >/dev/null || fail "up with missing relay config should report relay_sync.status=missing: $up_miss_json"
+[ ! -e "$USER_RELAY" ] || fail "up must NOT create missing relay config.json"
+run_cli down --all --json >/dev/null
+
+# Non-JSON up prints relay missing warning to stderr and still succeeds (exit 0)
+miss_stderr="$tmp/miss-up.err"
+run_cli up --recipe qwen4-fp8 --gpu G4 --session miss-rel-txt --port 18090 --no-wait >/dev/null 2>"$miss_stderr"
+grep -q "warning:" "$miss_stderr" || fail "non-JSON up should print missing relay warning to stderr: $(cat "$miss_stderr")"
+[ ! -e "$USER_RELAY" ] || fail "non-JSON up must NOT create missing relay config.json"
+run_cli down --all --json >/dev/null
+
+# 5b. Symlink relay config: refuses to write, returns status="warning", non-blocking exit 0
+SYM_TARGET="$tmp/relay-symlink-target.json"
+SYM_LINK="$tmp/relay-symlink.json"
+cat > "$SYM_TARGET" <<'EOF'
 {
-  "endpoints": [
-    { "name": "openrouter-fallback", "runner": "builtin", "base_url": "https://openrouter.ai/api/v1", "model": "qwen/qwen4", "api_key": "or-key" }
-  ]
+  "model": "deepseek-41-flash",
+  "models": {
+    "deepseek-41-flash": { "description": "Foreign model", "model": "deepseek-41-flash", "base_url": "http://127.0.0.1:9000/v1" }
+  }
 }
 EOF
-run_cli config set "mutualist_endpoints_file=$USER_MUT" >/dev/null
+ln -s "$SYM_TARGET" "$SYM_LINK"
+sym_before=$(cat "$SYM_TARGET")
 
-# 6. real up (--no-wait) provisions runtime, starts tunnel, records history, syncs mutualist
+sym_st=$(RELAY_CONFIG="$SYM_LINK" run_cli relay status --json)
+jq -e '.available == false and .status == "warning" and (.warning | contains("symlink"))' <<<"$sym_st" >/dev/null || fail "symlink relay status failed: $sym_st"
+
+sym_sync=$(RELAY_CONFIG="$SYM_LINK" run_cli relay sync --json)
+jq -e '.synced == false and .status == "warning" and (.warning | contains("symlink"))' <<<"$sym_sync" >/dev/null || fail "symlink relay sync should be non-blocking warning: $sym_sync"
+
+sym_doc=$(RELAY_CONFIG="$SYM_LINK" run_cli doctor --json)
+jq -e '.ok == true and (.checks[] | select(.name == "relay-sync") | .ok == true and .status == "WARN")' <<<"$sym_doc" >/dev/null || fail "doctor with symlink relay should stay ok=true with WARN: $sym_doc"
+
+sym_up=$(RELAY_CONFIG="$SYM_LINK" run_cli up --recipe qwen4-fp8 --gpu G4 --session sym-rel --port 18090 --no-wait --json)
+jq -e '.relay_sync.synced == false and .relay_sync.status == "warning" and (.relay_sync.warning | contains("symlink"))' <<<"$sym_up" >/dev/null || fail "up with symlink relay config should warn and succeed: $sym_up"
+[ -L "$SYM_LINK" ] || fail "relay symlink must remain untouched"
+[ "$(cat "$SYM_TARGET")" = "$sym_before" ] || fail "symlink target must NOT be modified!"
+RELAY_CONFIG="$SYM_LINK" run_cli down --all --json >/dev/null
+
+# 5c. Configure user relay config.json with foreign models and top-level default model (no relayctl)
+mkdir -p "$(dirname "$USER_RELAY")"
+cat > "$USER_RELAY" <<'EOF'
+{
+  "model": "deepseek-41-flash",
+  "models": {
+    "deepseek-41-flash": {
+      "description": "DeepSeek 4.1 Flash",
+      "model": "deepseek-41-flash",
+      "base_url": "http://127.0.0.1:9000/v1"
+    },
+    "mistral-nano": {
+      "description": "Mistral Nano",
+      "model": "mistral-nano",
+      "base_url": "http://127.0.0.1:9001/v1"
+    }
+  }
+}
+EOF
+run_cli config set "relay_config_file=$USER_RELAY" >/dev/null
+
+# 6. real up (--no-wait) provisions runtime, starts tunnel, records history, syncs relay config.json directly
 up_json=$(run_cli up --recipe qwen4-fp8 --gpu G4 --port 18091 --no-wait --json)
 url=$(jq -r '.url' <<<"$up_json")
 model=$(jq -r '.served_model' <<<"$up_json")
@@ -267,6 +362,7 @@ key=$(jq -r '.api_key' <<<"$up_json")
 [ "$url" = "http://127.0.0.1:18091/v1" ] || fail "unexpected url: $url"
 [ "$model" = "Qwen/Qwen4-35B-A3B-FP8" ] || fail "unexpected model: $model"
 case "$key" in sk-colab-*) ;; *) fail "unexpected api_key: $key" ;; esac
+jq -e '.relay_sync.synced == true and .relay_sync.status == "synced" and .relay_sync.method == "direct" and .relay_sync.aliases == ["colab-qwen4-fp8-g4"]' <<<"$up_json" >/dev/null || fail "up direct relay_sync unexpected: $up_json"
 
 # Verify colab new --gpu G4 was called (without --high-mem for single-shape large GPUs)
 grep -q "new -s qwen4-fp8-g4 --gpu G4" "$tmp/stub.log" || fail "colab new args missing"
@@ -302,23 +398,41 @@ if grep -q "^ssh -s qwen4-fp8-g4" "$STATUS_LOG"; then
     fail "status/logs must NOT call colab ssh while tunnel is alive (causes HTTP 429): $(cat "$STATUS_LOG")"
 fi
 
-# Verify mutualist file has colab endpoint FIRST and preserves foreign endpoint SECOND
-[ "$(jq -r '.endpoints | length' "$USER_MUT")" = "2" ] || fail "expected 2 mutualist endpoints"
-[ "$(jq -r '.endpoints[0].name' "$USER_MUT")" = "colab-qwen4-fp8-g4" ] || fail "colab endpoint should be first"
-[ "$(jq -r '.endpoints[0].base_url' "$USER_MUT")" = "$url" ] || fail "mutualist base_url mismatch"
-[ "$(jq -r '.endpoints[0].api_key' "$USER_MUT")" = "$key" ] || fail "mutualist api_key mismatch"
-[ "$(jq -r '.endpoints[1].name' "$USER_MUT")" = "openrouter-fallback" ] || fail "foreign endpoint was not preserved"
+# Verify relay config.json has colab-<session> with required schema, preserves foreign models & top-level model, and is chmod 600
+jq -e --arg url "$url" --arg model "$model" --arg key "$key" '
+  .model == "deepseek-41-flash" and
+  .models["deepseek-41-flash"].model == "deepseek-41-flash" and
+  .models["mistral-nano"].model == "mistral-nano" and
+  (.models["colab-qwen4-fp8-g4"].description | type == "string" and length > 0) and
+  .models["colab-qwen4-fp8-g4"].model == $model and
+  .models["colab-qwen4-fp8-g4"].base_url == $url and
+  .models["colab-qwen4-fp8-g4"].api_key == $key and
+  .models["colab-qwen4-fp8-g4"].wire_mode == "chat_bridge" and
+  .models["colab-qwen4-fp8-g4"].max_concurrent == 2
+' "$USER_RELAY" >/dev/null || fail "relay config.json direct sync mismatch: $(cat "$USER_RELAY")"
+relay_perm=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$USER_RELAY")
+[ "$relay_perm" = "600" ] || fail "relay config.json permissions should be 600, got $relay_perm"
 
 # Verify history never leaks api_key
 if grep -q "$key" "$STATE/history.jsonl"; then
     fail "api_key leaked into history.jsonl!"
 fi
 
-# Verify info --json and --env
+# Verify info --json, --env, and --relay
 info_json=$(run_cli info --json)
 [ "$(jq -r '.url' <<<"$info_json")" = "$url" ] || fail "info url mismatch"
 [ "$(jq -r '.model' <<<"$info_json")" = "$model" ] || fail "info model mismatch"
 [ "$(jq -r '.api_key' <<<"$info_json")" = "$key" ] || fail "info api_key mismatch"
+jq -e --arg rp "$USER_RELAY" '.relay_alias == "colab-qwen4-fp8-g4" and .relay_config_path == $rp and .relay_sync == true' <<<"$info_json" >/dev/null || fail "info --json missing relay fields: $info_json"
+info_relay=$(run_cli info --relay)
+jq -e --arg url "$url" --arg model "$model" --arg key "$key" '
+  has("colab-qwen4-fp8-g4") and
+  .["colab-qwen4-fp8-g4"].base_url == $url and
+  .["colab-qwen4-fp8-g4"].model == $model and
+  .["colab-qwen4-fp8-g4"].api_key == $key and
+  .["colab-qwen4-fp8-g4"].wire_mode == "chat_bridge" and
+  .["colab-qwen4-fp8-g4"].max_concurrent == 2
+' <<<"$info_relay" >/dev/null || fail "info --relay output mismatch: $info_relay"
 info_env=$(run_cli info --env)
 grep -q "OPENAI_BASE_URL=" <<<"$info_env" || fail "info --env missing OPENAI_BASE_URL"
 grep -q "OPENAI_MODEL=" <<<"$info_env" || fail "info --env missing OPENAI_MODEL"
@@ -334,12 +448,124 @@ pre_dry=$(run_cli preset run q4g4 --dry-run --json)
 rep_dry=$(run_cli replay last --gpu H100 --dry-run --json)
 [ "$(jq -r '.gpu' <<<"$rep_dry")" = "H100" ] || fail "replay GPU override failed"
 
-# 9. down stops tunnel, calls colab stop, and cleans colab-* from mutualist while keeping fallback
+# 9. down stops tunnel, calls colab stop, and removes ONLY colab-* from relay config.json while preserving foreign models
 down_json=$(run_cli down --all --json)
 [ "$(jq -r '.stopped[0]' <<<"$down_json")" = "qwen4-fp8-g4" ] || fail "down did not report stopped session"
 grep -q "stop -s qwen4-fp8-g4" "$tmp/stub.log" || fail "colab stop not called"
-[ "$(jq -r '.endpoints | length' "$USER_MUT")" = "1" ] || fail "mutualist should only have foreign endpoint after down"
-[ "$(jq -r '.endpoints[0].name' "$USER_MUT")" = "openrouter-fallback" ] || fail "foreign endpoint lost on down"
+jq -e '
+  .model == "deepseek-41-flash" and
+  (.models | has("colab-qwen4-fp8-g4") | not) and
+  (.models | has("deepseek-41-flash")) and
+  (.models | has("mistral-nano"))
+' "$USER_RELAY" >/dev/null || fail "down should remove ONLY colab-qwen4-fp8-g4 and preserve foreign models: $(cat "$USER_RELAY")"
+
+# 9b. Mock relayctl sync (argv/stdin secret hygiene, down rm, failure fallback, and relay_sync=false)
+RELAYCTL_LOG="$tmp/relayctl.log"
+RELAYCTL_STDIN_LOG="$tmp/relayctl-stdin.log"
+cat > "$STUB/relayctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'RELAY_CONFIG=%s ARGS=%s\n' "${RELAY_CONFIG:-}" "$*" >> "$STUB_RELAYCTL_LOG"
+has_stdin_key=0
+for a in "$@"; do
+  if [ "$a" = "--api-key-stdin" ]; then has_stdin_key=1; fi
+done
+stdin_key=""
+if [ "$has_stdin_key" = "1" ]; then
+  IFS= read -r stdin_key || true
+  printf '%s\n' "$stdin_key" >> "$STUB_RELAYCTL_STDIN_LOG"
+fi
+if [ -n "${STUB_RELAYCTL_FAIL:-}" ]; then
+  echo "simulated relayctl failure" >&2
+  exit 1
+fi
+python3 - "${RELAY_CONFIG:-}" "$stdin_key" "$@" <<'PY'
+import json, pathlib, sys
+cfg_path = pathlib.Path(sys.argv[1])
+stdin_key = sys.argv[2]
+argv = sys.argv[3:]
+data = json.loads(cfg_path.read_text(encoding="utf-8"))
+models = data.setdefault("models", {})
+if len(argv) >= 3 and argv[0] == "models" and argv[1] == "add":
+    alias = argv[2]
+    entry = {}
+    i = 3
+    while i < len(argv):
+        if argv[i] == "--description" and i + 1 < len(argv):
+            entry["description"] = argv[i + 1]; i += 2
+        elif argv[i] == "--model" and i + 1 < len(argv):
+            entry["model"] = argv[i + 1]; i += 2
+        elif argv[i] == "--base-url" and i + 1 < len(argv):
+            entry["base_url"] = argv[i + 1]; i += 2
+        elif argv[i] == "--wire-mode" and i + 1 < len(argv):
+            entry["wire_mode"] = argv[i + 1]; i += 2
+        elif argv[i] == "--max-concurrent" and i + 1 < len(argv):
+            entry["max_concurrent"] = int(argv[i + 1]); i += 2
+        else:
+            i += 1
+    if stdin_key:
+        entry["api_key"] = stdin_key
+    models[alias] = entry
+elif len(argv) >= 3 and argv[0] == "models" and argv[1] == "rm":
+    models.pop(argv[2], None)
+cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+echo '{"ok":true}'
+EOF
+chmod +x "$STUB/relayctl"
+
+: > "$RELAYCTL_LOG"
+: > "$RELAYCTL_STDIN_LOG"
+run_cli config set "relay_bin=$STUB/relayctl" >/dev/null
+
+rc_up=$(STUB_RELAYCTL_LOG="$RELAYCTL_LOG" STUB_RELAYCTL_STDIN_LOG="$RELAYCTL_STDIN_LOG" run_cli up --recipe qwen4-fp8 --gpu G4 --session rc-test --port 18091 --no-wait --json)
+rc_key=$(jq -r '.api_key' <<<"$rc_up")
+jq -e '.relay_sync.synced == true and .relay_sync.status == "synced" and .relay_sync.method == "relayctl"' <<<"$rc_up" >/dev/null || fail "relayctl up sync mismatch: $rc_up"
+grep -q "RELAY_CONFIG=$USER_RELAY ARGS=models add colab-rc-test " "$RELAYCTL_LOG" || fail "relayctl add not called with expected RELAY_CONFIG/args: $(cat "$RELAYCTL_LOG")"
+grep -q -- "--api-key-stdin" "$RELAYCTL_LOG" || fail "relayctl add must pass --api-key-stdin: $(cat "$RELAYCTL_LOG")"
+if grep -q "$rc_key" "$RELAYCTL_LOG"; then
+    fail "api_key leaked in relayctl argv!"
+fi
+grep -q "^${rc_key}$" "$RELAYCTL_STDIN_LOG" || fail "relayctl did not receive api_key on stdin!"
+
+rc_down=$(STUB_RELAYCTL_LOG="$RELAYCTL_LOG" STUB_RELAYCTL_STDIN_LOG="$RELAYCTL_STDIN_LOG" run_cli down rc-test --json)
+jq -e '.relay_sync.synced == true and .relay_sync.method == "relayctl"' <<<"$rc_down" >/dev/null || fail "relayctl down sync mismatch: $rc_down"
+grep -q "RELAY_CONFIG=$USER_RELAY ARGS=models rm colab-rc-test" "$RELAYCTL_LOG" || fail "relayctl models rm colab-rc-test not called: $(cat "$RELAYCTL_LOG")"
+jq -e '(.models | has("colab-rc-test") | not) and (.models | has("deepseek-41-flash"))' "$USER_RELAY" >/dev/null || fail "relayctl rm did not preserve foreign models"
+
+# relayctl failure (exit 1) falls back cleanly to direct JSON sync and remains non-blocking (exit 0)
+run_cli config set "relay_bin=" >/dev/null
+rc_fail_up=$(RELAY_BIN="$STUB/relayctl" STUB_RELAYCTL_FAIL=1 STUB_RELAYCTL_LOG="$RELAYCTL_LOG" STUB_RELAYCTL_STDIN_LOG="$RELAYCTL_STDIN_LOG" run_cli up --recipe qwen4-fp8 --gpu G4 --session rc-fb --port 18091 --no-wait --json)
+jq -e '.relay_sync.synced == true and .relay_sync.method == "direct"' <<<"$rc_fail_up" >/dev/null || fail "failing relayctl should fall back to direct sync and exit 0: $rc_fail_up"
+jq -e '.models | has("colab-rc-fb")' "$USER_RELAY" >/dev/null || fail "fallback direct sync did not write colab-rc-fb"
+RELAY_BIN="$STUB/relayctl" STUB_RELAYCTL_FAIL=1 STUB_RELAYCTL_LOG="$RELAYCTL_LOG" STUB_RELAYCTL_STDIN_LOG="$RELAYCTL_STDIN_LOG" run_cli down --all --json >/dev/null
+
+# relayctl failure + corrupt relay config.json still succeeds (exit 0) with warning (non-blocking)
+BAD_RELAY="$tmp/bad-relay.json"
+printf '{not-valid-json\n' > "$BAD_RELAY"
+run_cli config set "relay_config_file=" >/dev/null
+rc_warn_up=$(RELAY_CONFIG="$BAD_RELAY" RELAY_BIN="$STUB/relayctl" STUB_RELAYCTL_FAIL=1 STUB_RELAYCTL_LOG="$RELAYCTL_LOG" STUB_RELAYCTL_STDIN_LOG="$RELAYCTL_STDIN_LOG" run_cli up --recipe qwen4-fp8 --gpu G4 --session rc-warn --port 18091 --no-wait --json)
+jq -e '.relay_sync.synced == false and .relay_sync.status == "warning" and (.relay_sync.warning | length > 0)' <<<"$rc_warn_up" >/dev/null || fail "corrupt relay config + failing relayctl must warn and succeed: $rc_warn_up"
+RELAY_CONFIG="$BAD_RELAY" run_cli down --all --json >/dev/null
+run_cli config set "relay_config_file=$USER_RELAY" >/dev/null
+
+# relay_sync=false skips cleanly without modifying config.json and without warning
+run_cli config set relay_sync=false >/dev/null
+relay_before_off=$(cat "$USER_RELAY")
+off_err="$tmp/relay-off.err"
+off_up=$(run_cli up --recipe qwen4-fp8 --gpu G4 --session rel-off --port 18091 --no-wait --json 2>"$off_err")
+jq -e '.relay_sync.synced == false and .relay_sync.status == "disabled" and .relay_sync.warning == ""' <<<"$off_up" >/dev/null || fail "relay_sync=false should skip cleanly without warning: $off_up"
+[ ! -s "$off_err" ] || fail "relay_sync=false should not emit stderr warning: $(cat "$off_err")"
+[ "$(cat "$USER_RELAY")" = "$relay_before_off" ] || fail "relay_sync=false must NOT modify config.json!"
+off_st=$(run_cli relay status --json)
+jq -e '.enabled == false and .status == "disabled" and .warning == ""' <<<"$off_st" >/dev/null || fail "relay status when disabled mismatch: $off_st"
+off_sync_err="$tmp/relay-off-sync.err"
+run_cli relay sync >/dev/null 2>"$off_sync_err"
+[ ! -s "$off_sync_err" ] || fail "relay sync when disabled should not warn on stderr: $(cat "$off_sync_err")"
+off_doc=$(run_cli doctor --json)
+jq -e '.ok == true and (.checks[] | select(.name == "relay-sync") | .ok == true and .status == "INFO")' <<<"$off_doc" >/dev/null || fail "doctor with relay_sync=false mismatch: $off_doc"
+run_cli down --all --json >/dev/null
+run_cli config set relay_sync=true >/dev/null
 
 # 10. ephemeral key mode rotates key per deploy
 run_cli config set api_key_mode=ephemeral >/dev/null
@@ -359,7 +585,7 @@ auto_json=$(STUB_BUSY_GPUS="G4" run_cli up --recipe qwen4-fp8 --gpu auto --port 
 [ "$(jq -r '.gpu' <<<"$auto_json")" = "H100" ] || fail "AUTO failover expected H100, got: $auto_json"
 [ "$(jq -r '.session' <<<"$auto_json")" = "qwen4-fp8-h100" ] || fail "AUTO failover expected session qwen4-fp8-h100, got: $auto_json"
 [ "$(jq -r '.gpu' "$STATE/active.json")" = "H100" ] || fail "active.json should record winning GPU H100"
-[ "$(jq -r '.endpoints[0].name' "$USER_MUT")" = "colab-qwen4-fp8-h100" ] || fail "mutualist should use winning session colab-qwen4-fp8-h100"
+jq -e '.models | has("colab-qwen4-fp8-h100")' "$USER_RELAY" >/dev/null || fail "relay config.json should use winning session colab-qwen4-fp8-h100: $(cat "$USER_RELAY")"
 [ "$(tail -n 1 "$STATE/history.jsonl" | jq -r '.gpu')" = "H100" ] || fail "history.jsonl should record winning GPU H100"
 
 busy_perm=$(stat -c '%a' "$STATE/gpu-busy.json")
@@ -850,7 +1076,6 @@ STUB_LOG="$tmp/stub.log" \
 STUB_BUSY_GPUS="G4" \
 "$web" --no-open --tab active > "$WEB_OUT" 2>&1 &
 WEB_PID=$!
-trap 'kill "$WEB_PID" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     if grep -q "http://127.0.0.1:" "$WEB_OUT" 2>/dev/null; then break; fi
@@ -863,7 +1088,8 @@ WEB_BASE="${WEB_BASE%/}"
 
 state_resp=$(curl -fsS "$WEB_BASE/api/state")
 [ "$(jq -r '.recipes[0].name' <<<"$state_resp")" = "qwen4-fp8" ] || fail "web /api/state missing recipes"
-jq -e 'has("gpu_busy") and has("last_deploy")' <<<"$state_resp" >/dev/null || fail "web /api/state missing gpu_busy or last_deploy"
+jq -e 'has("gpu_busy") and has("last_deploy") and has("relay_status") and has("relay_models_json")' <<<"$state_resp" >/dev/null || fail "web /api/state missing gpu_busy, last_deploy, relay_status, or relay_models_json"
+jq -e '.relay_status.available == true and .relay_status.status == "configured" and (.relay_models_json | type == "string")' <<<"$state_resp" >/dev/null || fail "web /api/state unexpected relay_status/relay_models_json: $(jq '{relay_status, relay_models_json}' <<<"$state_resp")"
 if grep -q "WebSecretToken" <<<"$state_resp"; then
     fail "web /api/state leaked raw notify_webhook secret!"
 fi
@@ -873,6 +1099,14 @@ run_cli config set "notify_webhook=" >/dev/null
 html_resp=$(curl -fsS "$WEB_BASE/")
 grep -q "AUTO — first free (recommended order)" <<<"$html_resp" || fail "web HTML missing AUTO option"
 grep -q "d-waitgpu" <<<"$html_resp" || fail "web HTML missing Wait until GPU free checkbox"
+grep -q "d-max-runtime" <<<"$html_resp" || fail "web HTML missing Max runtime field"
+grep -q "d-max-cu" <<<"$html_resp" || fail "web HTML missing Max CU field"
+grep -q "c-relay-config" <<<"$html_resp" || fail "web HTML missing Relay config file field"
+grep -q "c-relay-sync" <<<"$html_resp" || fail "web HTML missing Relay auto-sync checkbox"
+grep -q "c-max-runtime" <<<"$html_resp" || fail "web HTML missing Default max runtime field"
+grep -q "c-max-cu" <<<"$html_resp" || fail "web HTML missing Default max CU field"
+grep -q "btn-sync-relay" <<<"$html_resp" || fail "web HTML missing Sync relay button"
+grep -q "relay-box" <<<"$html_resp" || fail "web HTML missing relay-box container"
 grep -q "c-webhook" <<<"$html_resp" || fail "web HTML missing Notification Webhook URL field"
 grep -q "c-clear-webhook" <<<"$html_resp" || fail "web HTML missing Clear webhook checkbox"
 grep -q "c-wait-interval" <<<"$html_resp" || fail "web HTML missing Wait interval field"
@@ -1088,7 +1322,7 @@ jq -e '.ok == false and (.stopped | length == 0)' <<<"$fail_rem" >/dev/null || f
 grep -q "m-s-orphan3" "$STATE/server-state.json" || fail "failed down --remote must preserve m-s-orphan3 in server-state.json!"
 [ -f "$STATE/sessions/qwen4-fp8-g4.json" ] || fail "failed down --remote must not touch local session state!"
 
-# Stopping a managed session via its remote endpoint (`down --remote m-s-managed1`) tears down local session + tunnel + mutualist AND prunes cache!
+# Stopping a managed session via its remote endpoint (`down --remote m-s-managed1`) tears down local session + tunnel + relay entry AND prunes cache!
 managed_tun_pid=$(jq -r '.tunnel_pid' "$STATE/sessions/qwen4-fp8-g4.json")
 down_rem_managed=$(run_cli down --remote m-s-managed1 --json)
 jq -e '.ok == true and .target == "m-s-managed1" and .stopped == ["m-s-managed1"]' <<<"$down_rem_managed" >/dev/null || fail "down --remote managed endpoint failed: $down_rem_managed"
@@ -1096,7 +1330,7 @@ jq -e '.ok == true and .target == "m-s-managed1" and .stopped == ["m-s-managed1"
 if kill -0 "$managed_tun_pid" 2>/dev/null; then
     fail "down --remote <managed-endpoint> left managed tunnel pid $managed_tun_pid alive!"
 fi
-[ "$(jq -r '.endpoints | length' "$USER_MUT")" = "1" ] || fail "down --remote <managed-endpoint> must remove managed mutualist entry (keeping fallback)!"
+jq -e '(.models | has("colab-qwen4-fp8-g4") | not) and (.models | has("deepseek-41-flash")) and (.models | has("mistral-nano"))' "$USER_RELAY" >/dev/null || fail "down --remote <managed-endpoint> must remove managed relay entry (keeping foreign models): $(cat "$USER_RELAY")"
 if grep -q "m-s-managed1" "$STATE/server-state.json"; then
     fail "down --remote <managed-endpoint> must prune m-s-managed1 from server-state.json!"
 fi
@@ -1146,11 +1380,21 @@ sr_403=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: applic
 sr_ok=$(curl -fsS -X POST -H 'Content-Type: application/json' -H "X-CSRF-Token: $WEB_CSRF" -d '{"target":"m-s-web1"}' "$WEB_BASE/api/stop-remote")
 jq -e '.ok == true and .target == "m-s-web1"' <<<"$sr_ok" >/dev/null || fail "web POST /api/stop-remote failed: $sr_ok"
 
-# POST /api/config persists server_poll_idle_s and server_poll_active_s
-cfg_web_ok=$(curl -fsS -X POST -H 'Content-Type: application/json' -H "X-CSRF-Token: $WEB_CSRF" -d '{"server_poll_idle_s":45,"server_poll_active_s":420}' "$WEB_BASE/api/config")
-jq -e '.ok == true' <<<"$cfg_web_ok" >/dev/null || fail "web POST /api/config poll intervals failed: $cfg_web_ok"
+# POST /api/config persists server_poll_idle_s, server_poll_active_s, max_runtime_min, max_cu, and returns relay_sync
+cfg_web_ok=$(curl -fsS -X POST -H 'Content-Type: application/json' -H "X-CSRF-Token: $WEB_CSRF" -d '{"server_poll_idle_s":45,"server_poll_active_s":420,"max_runtime_min":90,"max_cu":15.5}' "$WEB_BASE/api/config")
+jq -e '.ok == true and has("relay_sync")' <<<"$cfg_web_ok" >/dev/null || fail "web POST /api/config failed: $cfg_web_ok"
 [ "$(run_cli config get server_poll_idle_s)" = "45" ] || fail "web POST /api/config did not persist server_poll_idle_s=45"
 [ "$(run_cli config get server_poll_active_s)" = "420" ] || fail "web POST /api/config did not persist server_poll_active_s=420"
+[ "$(run_cli config get max_runtime_min)" = "90" ] || fail "web POST /api/config did not persist max_runtime_min=90"
+[ "$(run_cli config get max_cu)" = "15.5" ] || fail "web POST /api/config did not persist max_cu=15.5"
+run_cli config set max_runtime_min=120 >/dev/null
+run_cli config set max_cu=20.0 >/dev/null
+
+# POST /api/relay/sync enforces CSRF (403 without) and succeeds with CSRF
+rs_403=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$WEB_BASE/api/relay/sync")
+[ "$rs_403" = "403" ] || fail "web POST /api/relay/sync without CSRF returned $rs_403, expected 403"
+rs_ok=$(curl -fsS -X POST -H 'Content-Type: application/json' -H "X-CSRF-Token: $WEB_CSRF" -d '{}' "$WEB_BASE/api/relay/sync")
+jq -e '.synced == true and .status == "synced"' <<<"$rs_ok" >/dev/null || fail "web POST /api/relay/sync failed: $rs_ok"
 
 # HTML contains new server-state UI elements
 grep -q "server-status-bar" <<<"$html_resp" || fail "web HTML missing #server-status-bar"
@@ -1442,5 +1686,201 @@ d6_vllm=$(run_cli up --recipe vllm --gpu G4 --dry-run --json)
 jq -r '.remote_script' <<<"$d6_vllm" | grep -q "HF_HOME=/content/drive" || fail "Defect 6: generic vllm recipe must set HF_HOME=/content/drive when config drive_cache=true"
 
 run_cli config set drive_cache=false >/dev/null
+
+# ============================================================================
+# 14. Budget Guardrails (CU / Time Auto-Stop)
+# ============================================================================
+
+# 14a. Config defaults & clamping (max_runtime_min: 0..1440, default 120; max_cu: 0..500, default 20.0)
+[ "$(run_cli config get max_runtime_min)" = "120" ] || fail "default max_runtime_min should be 120"
+[ "$(run_cli config get max_cu)" = "20.0" ] || fail "default max_cu should be 20.0"
+
+run_cli config set max_runtime_min=-5 >/dev/null
+[ "$(run_cli config get max_runtime_min)" = "0" ] || fail "max_runtime_min should clamp min to 0"
+run_cli config set max_runtime_min=9999 >/dev/null
+[ "$(run_cli config get max_runtime_min)" = "1440" ] || fail "max_runtime_min should clamp max to 1440"
+for bad_rt in notanumber nan inf; do
+    if run_cli config set "max_runtime_min=$bad_rt" >/dev/null 2>&1; then
+        fail "max_runtime_min should reject invalid value: $bad_rt"
+    fi
+done
+
+run_cli config set max_cu=-5 >/dev/null
+[ "$(run_cli config get max_cu)" = "0.0" ] || fail "max_cu should clamp min to 0.0"
+run_cli config set max_cu=9999 >/dev/null
+[ "$(run_cli config get max_cu)" = "500.0" ] || fail "max_cu should clamp max to 500.0"
+for bad_cu in notanumber nan inf; do
+    if run_cli config set "max_cu=$bad_cu" >/dev/null 2>&1; then
+        fail "max_cu should reject invalid value: $bad_cu"
+    fi
+done
+
+run_cli config set max_runtime_min=120 >/dev/null
+run_cli config set max_cu=20.0 >/dev/null
+
+# 14b. up --dry-run --json with budget flags vs unlimited (0)
+bg_dry=$(run_cli up --recipe qwen4-fp8 --gpu G4 --max-runtime-min 30 --max-cu 5 --dry-run --json)
+jq -e '.max_runtime_min == 30 and .max_cu == 5.0' <<<"$bg_dry" >/dev/null || fail "dry-run budget fields mismatch: $bg_dry"
+bg_rscript=$(jq -r '.remote_script' <<<"$bg_dry")
+printf '%s\n' "$bg_rscript" > "$tmp/bg-dry.sh"
+bash -n "$tmp/bg-dry.sh" || fail "budget dry-run remote_script failed bash -n"
+grep -q "sleep 1860" <<<"$bg_rscript" || fail "dry-run --max-runtime-min 30 remote_script must contain 'sleep 1860' (30*60+60)"
+grep -q 'SERVER_PID=\$\$' <<<"$bg_rscript" || fail "dry-run --max-runtime-min 30 remote_script missing SERVER_PID safety timer"
+
+bg_zero_dry=$(run_cli up --recipe qwen4-fp8 --gpu G4 --max-runtime-min 0 --max-cu 0 --dry-run --json)
+jq -e '.max_runtime_min == 0 and .max_cu == 0.0' <<<"$bg_zero_dry" >/dev/null || fail "dry-run unlimited budget fields mismatch: $bg_zero_dry"
+bg_zero_script=$(jq -r '.remote_script' <<<"$bg_zero_dry")
+if grep -q 'SERVER_PID=\$\$' <<<"$bg_zero_script" || grep -q "sleep [0-9]" <<<"$bg_zero_script"; then
+    fail "unlimited (--max-runtime-min 0 --max-cu 0) remote_script must NOT emit safety timer"
+fi
+
+# Live up with --max-runtime-min 0 --max-cu 0 spawns NO _guard process
+bg_zero_up=$(run_cli up --recipe qwen4-fp8 --gpu G4 --session guard-off --port 18119 --max-runtime-min 0 --max-cu 0 --no-wait --json)
+jq -e '.max_runtime_min == 0 and .max_cu == 0.0 and .guard_pid == null' <<<"$bg_zero_up" >/dev/null || fail "unlimited up must not spawn _guard: $bg_zero_up"
+bg_zero_st=$(run_cli status guard-off --local --json)
+jq -e '.active[0].max_runtime_min == 0 and .active[0].remaining_min == null and .active[0].max_cu == 0.0 and .active[0].remaining_cu == null and .active[0].guard_pid == null and .active[0].guard_alive == false' <<<"$bg_zero_st" >/dev/null || fail "status --json for unlimited session mismatch: $bg_zero_st"
+run_cli down guard-off --json >/dev/null
+
+# 14c. status --json exposes budget fields & manual down kills guard_pid (no orphan process)
+bg_life_up=$(run_cli up --recipe qwen4-fp8 --gpu G4 --session guard-life --port 18120 --max-runtime-min 45 --max-cu 12.5 --no-wait --json)
+life_gpid=$(jq -r '.guard_pid' <<<"$bg_life_up")
+[ -n "$life_gpid" ] && [ "$life_gpid" != "null" ] && [ "$life_gpid" -gt 0 ] || fail "up with budget limits must spawn _guard: $bg_life_up"
+kill -0 "$life_gpid" 2>/dev/null || fail "guard_pid $life_gpid is not alive right after up"
+
+bg_life_st=$(run_cli status guard-life --local --json)
+jq -e --argjson gpid "$life_gpid" '
+  .active[0].elapsed_min >= 0 and
+  .active[0].max_runtime_min == 45 and
+  (.active[0].remaining_min > 0 and .active[0].remaining_min <= 45) and
+  .active[0].max_cu == 12.5 and
+  .active[0].est_cu_spent >= 0 and
+  (.active[0].remaining_cu >= 0 and .active[0].remaining_cu <= 12.5) and
+  .active[0].guard_pid == $gpid and
+  .active[0].guard_alive == true
+' <<<"$bg_life_st" >/dev/null || fail "status --json budget fields mismatch: $bg_life_st"
+
+run_cli down guard-life --json >/dev/null
+sleep 0.1
+if kill -0 "$life_gpid" 2>/dev/null; then
+    fail "manual down left orphan guard_pid $life_gpid alive!"
+fi
+
+# 14d. _guard auto-stop on max_runtime_min
+rt_up=$(run_cli up --recipe qwen4-fp8 --gpu G4 --session guard-rt --port 18121 --max-runtime-min 0 --max-cu 0 --no-wait --json)
+rt_tun_pid=$(jq -r '.tunnel_pid' <<<"$rt_up")
+jq -e '.models | has("colab-guard-rt")' "$USER_RELAY" >/dev/null || fail "expected colab-guard-rt in relay config before guard auto-stop"
+
+# Backdate started_at and set max_runtime_min=1 on guard-rt session state
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STATE/sessions/guard-rt.json" "$STATE/active.json" <<'PY'
+import json, pathlib, sys
+for p_str in sys.argv[1:]:
+    p = pathlib.Path(p_str)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["started_at"] = "2020-01-01T00:00:00Z"
+    data["max_runtime_min"] = 1
+    data["max_cu"] = 0.0
+    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+
+GUARD_RT_LOG="$tmp/guard-rt-stub.log"
+: > "$GUARD_RT_LOG"
+STUB_LOG="$GUARD_RT_LOG" \
+COLAB_GPU_CONFIG_DIR="$CFG" \
+COLAB_GPU_STATE_DIR="$STATE" \
+COLAB_GPU_COLAB_BIN="$STUB/colab" \
+COLAB_GPU_SSH_BIN="$STUB/ssh" \
+"$cli" _guard --session guard-rt --poll-interval 0.2 || fail "_guard max_runtime_min exited non-zero"
+
+grep -q "stop -s guard-rt" "$GUARD_RT_LOG" || fail "_guard max_runtime_min did not call colab stop -s guard-rt: $(cat "$GUARD_RT_LOG")"
+if kill -0 "$rt_tun_pid" 2>/dev/null; then
+    fail "_guard max_runtime_min left tunnel pid $rt_tun_pid alive"
+fi
+[ ! -e "$STATE/sessions/guard-rt.json" ] || fail "_guard max_runtime_min did not remove session state"
+jq -e '(.models | has("colab-guard-rt") | not) and (.models | has("deepseek-41-flash")) and (.models | has("mistral-nano"))' "$USER_RELAY" >/dev/null || fail "_guard max_runtime_min did not clean colab-guard-rt from relay config: $(cat "$USER_RELAY")"
+[ -f "$STATE/logs/guard-rt-guard.log" ] || fail "_guard max_runtime_min did not write guard log"
+grep -q "max_runtime_min reached" "$STATE/logs/guard-rt-guard.log" || fail "guard-rt log missing max_runtime_min reached: $(cat "$STATE/logs/guard-rt-guard.log")"
+jq -s -e '[.[] | select(.session == "guard-rt")] | last | .status == "stopped" and (.stop_reason | contains("max_runtime_min reached"))' "$STATE/history.jsonl" >/dev/null || fail "history.jsonl missing max_runtime_min stop_reason: $(tail -n 3 "$STATE/history.jsonl")"
+
+# 14e. _guard auto-stop on max_cu (balance drop exceeding max_cu)
+cu_up=$(run_cli up --recipe qwen4-fp8 --gpu G4 --session guard-cu --port 18122 --max-runtime-min 0 --max-cu 0 --no-wait --json)
+cu_tun_pid=$(jq -r '.tunnel_pid' <<<"$cu_up")
+jq -e '.models | has("colab-guard-cu")' "$USER_RELAY" >/dev/null || fail "expected colab-guard-cu in relay config before guard auto-stop"
+
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STATE/sessions/guard-cu.json" "$STATE/active.json" <<'PY'
+import json, pathlib, sys
+for p_str in sys.argv[1:]:
+    p = pathlib.Path(p_str)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["max_runtime_min"] = 0
+    data["max_cu"] = 5.0
+    data["start_balance_cu"] = 2000.0
+    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+
+GUARD_CU_USAGE="$tmp/guard-cu-usage.txt"
+cat > "$GUARD_CU_USAGE" <<'EOF'
+Current balance: 1990.00 compute units
+Usage rate: 10.00/hr
+Active assignments: 1
+EOF
+
+GUARD_CU_LOG="$tmp/guard-cu-stub.log"
+: > "$GUARD_CU_LOG"
+STUB_LOG="$GUARD_CU_LOG" \
+STUB_USAGE_STDOUT_FILE="$GUARD_CU_USAGE" \
+COLAB_GPU_CONFIG_DIR="$CFG" \
+COLAB_GPU_STATE_DIR="$STATE" \
+COLAB_GPU_COLAB_BIN="$STUB/colab" \
+COLAB_GPU_SSH_BIN="$STUB/ssh" \
+"$cli" _guard --session guard-cu --poll-interval 0.2 || fail "_guard max_cu (balance drop) exited non-zero"
+
+grep -q "stop -s guard-cu" "$GUARD_CU_LOG" || fail "_guard max_cu did not call colab stop -s guard-cu: $(cat "$GUARD_CU_LOG")"
+if kill -0 "$cu_tun_pid" 2>/dev/null; then
+    fail "_guard max_cu left tunnel pid $cu_tun_pid alive"
+fi
+[ ! -e "$STATE/sessions/guard-cu.json" ] || fail "_guard max_cu did not remove session state"
+jq -e '(.models | has("colab-guard-cu") | not) and (.models | has("deepseek-41-flash")) and (.models | has("mistral-nano"))' "$USER_RELAY" >/dev/null || fail "_guard max_cu did not clean colab-guard-cu from relay config: $(cat "$USER_RELAY")"
+[ -f "$STATE/logs/guard-cu-guard.log" ] || fail "_guard max_cu did not write guard log"
+grep -q "max_cu reached" "$STATE/logs/guard-cu-guard.log" || fail "guard-cu log missing max_cu reached: $(cat "$STATE/logs/guard-cu-guard.log")"
+jq -s -e '[.[] | select(.session == "guard-cu")] | last | .status == "stopped" and (.stop_reason | contains("max_cu reached"))' "$STATE/history.jsonl" >/dev/null || fail "history.jsonl missing max_cu stop_reason: $(tail -n 3 "$STATE/history.jsonl")"
+
+# 14f. _guard auto-stop on max_cu via burn-rate estimate (balance unchanged / multi-assignment)
+rate_up=$(run_cli up --recipe qwen4-fp8 --gpu H100 --session guard-rate --port 18123 --max-runtime-min 0 --max-cu 0 --no-wait --json)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STATE/sessions/guard-rate.json" "$STATE/active.json" <<'PY'
+import json, pathlib, sys
+from datetime import datetime, timedelta, timezone
+backdated = (datetime.now(timezone.utc) - timedelta(minutes=35)).strftime("%Y-%m-%dT%H:%M:%SZ")
+for p_str in sys.argv[1:]:
+    p = pathlib.Path(p_str)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["started_at"] = backdated
+    data["max_runtime_min"] = 0
+    data["max_cu"] = 5.0
+    data["start_balance_cu"] = 2000.0
+    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+
+GUARD_RATE_USAGE="$tmp/guard-rate-usage.txt"
+cat > "$GUARD_RATE_USAGE" <<'EOF'
+Current balance: 2000.00 compute units
+Usage rate: 12.00/hr
+Active assignments: 2
+EOF
+
+GUARD_RATE_LOG="$tmp/guard-rate-stub.log"
+: > "$GUARD_RATE_LOG"
+STUB_LOG="$GUARD_RATE_LOG" \
+STUB_USAGE_STDOUT_FILE="$GUARD_RATE_USAGE" \
+COLAB_GPU_CONFIG_DIR="$CFG" \
+COLAB_GPU_STATE_DIR="$STATE" \
+COLAB_GPU_COLAB_BIN="$STUB/colab" \
+COLAB_GPU_SSH_BIN="$STUB/ssh" \
+"$cli" _guard --session guard-rate --poll-interval 0.2 || fail "_guard max_cu (burn rate) exited non-zero"
+
+grep -q "stop -s guard-rate" "$GUARD_RATE_LOG" || fail "_guard burn-rate max_cu did not call colab stop: $(cat "$GUARD_RATE_LOG")"
+[ ! -e "$STATE/sessions/guard-rate.json" ] || fail "_guard burn-rate max_cu did not remove session state"
+jq -e '(.models | has("colab-guard-rate") | not) and (.models | has("deepseek-41-flash"))' "$USER_RELAY" >/dev/null || fail "_guard burn-rate max_cu did not clean relay config"
+grep -q "max_cu reached" "$STATE/logs/guard-rate-guard.log" || fail "guard-rate log missing max_cu reached"
+jq -s -e '[.[] | select(.session == "guard-rate")] | last | .status == "stopped" and (.stop_reason | contains("max_cu reached"))' "$STATE/history.jsonl" >/dev/null || fail "history.jsonl missing burn-rate max_cu stop_reason"
 
 echo "colab-gpu tests: PASS"

@@ -147,6 +147,12 @@ HTML_TEMPLATE = """<!doctype html>
         <label>Extra Args (space-separated)
           <input id="d-extra" type="text" placeholder="--max-model-len 65536" />
         </label>
+        <label>Max runtime (min, 0=off)
+          <input id="d-max-runtime" type="number" min="0" max="1440" step="1" value="120" />
+        </label>
+        <label>Max CU (0=off)
+          <input id="d-max-cu" type="number" min="0" max="500" step="0.5" value="20" />
+        </label>
       </div>
       <div class="row">
         <label style="flex-direction:row;align-items:center;gap:6px;"><input id="d-highmem" type="checkbox" checked /> High-RAM</label>
@@ -186,8 +192,11 @@ HTML_TEMPLATE = """<!doctype html>
       <div id="server-sessions-list" style="margin-top:12px;"></div>
     </div>
     <div class="card">
-      <h2>Mutualist endpoints_file</h2>
-      <div id="mutualist-box" class="mono"></div>
+      <div class="row" style="justify-content:space-between;margin-top:0;">
+        <h2 style="margin:0;">Relay Sync</h2>
+        <button id="btn-sync-relay">Sync relay</button>
+      </div>
+      <div id="relay-box" style="margin-top:12px;"></div>
     </div>
   </section>
 
@@ -236,8 +245,14 @@ HTML_TEMPLATE = """<!doctype html>
         <label>Default Port
           <input id="c-port" type="number" value="8000" />
         </label>
-        <label>Mutualist endpoints_file (optional merge target)
-          <input id="c-mutualist" type="text" placeholder="/path/to/mutualist-endpoints.json" />
+        <label>Relay config file (optional)
+          <input id="c-relay-config" type="text" placeholder="~/.config/relay/config.json (auto)" />
+        </label>
+        <label>Default max runtime (min, 0=off)
+          <input id="c-max-runtime" type="number" min="0" max="1440" step="1" value="120" />
+        </label>
+        <label>Default max CU (0=off)
+          <input id="c-max-cu" type="number" min="0" max="500" step="0.5" value="20" />
         </label>
         <label>HF_TOKEN (leave blank to keep current)
           <input id="c-hf" type="password" placeholder="hf_..." />
@@ -259,6 +274,7 @@ HTML_TEMPLATE = """<!doctype html>
         </label>
       </div>
       <div class="row">
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input id="c-relay-sync" type="checkbox" checked /> Auto-sync active sessions to relay</label>
         <label style="flex-direction:row;align-items:center;gap:6px;"><input id="c-clear-webhook" type="checkbox" /> Clear saved webhook</label>
       </div>
       <div class="row">
@@ -499,7 +515,53 @@ function populateSelects() {
   rSel.value = STATE.config.default_recipe || "qwen4-fp8";
   syncRecipeDefaults();
   document.getElementById("d-port").value = STATE.config.default_port || 8000;
+  document.getElementById("d-max-runtime").value = STATE.config.max_runtime_min ?? 120;
+  document.getElementById("d-max-cu").value = STATE.config.max_cu ?? 20;
   renderGpuTable();
+}
+
+function renderBudgetLine(s) {
+  const elapsed = Number(s.elapsed_min ?? 0).toFixed(1);
+  const maxRt = Number(s.max_runtime_min ?? 0);
+  const rtText = maxRt > 0
+    ? `${elapsed} / ${maxRt} min` + (s.remaining_min !== null && s.remaining_min !== undefined ? ` (${Number(s.remaining_min).toFixed(1)}m left)` : "")
+    : `${elapsed} min (off)`;
+  const estCu = Number(s.est_cu_spent ?? 0).toFixed(2);
+  const maxCu = Number(s.max_cu ?? 0);
+  const cuText = maxCu > 0
+    ? `~${estCu} / ${maxCu} CU` + (s.remaining_cu !== null && s.remaining_cu !== undefined ? ` (${Number(s.remaining_cu).toFixed(2)} left)` : "")
+    : `~${estCu} CU (off)`;
+  const hasLimit = maxRt > 0 || maxCu > 0;
+  const guardBadge = !hasLimit
+    ? `<span class="badge INFO">guard off</span>`
+    : s.guard_alive
+      ? `<span class="badge PASS">guard active</span>`
+      : `<span class="badge WARN">guard inactive</span>`;
+  return `<div style="margin-top:6px;font-size:12px;" class="muted">Budget: <b>${esc(rtText)}</b> · <b>${esc(cuText)}</b> · ${guardBadge}</div>`;
+}
+
+function renderRelayBox() {
+  const box = document.getElementById("relay-box");
+  if (!box) return;
+  const rs = (STATE && STATE.relay_status) || {};
+  const status = String(rs.status || "missing");
+  const statusClass = status === "configured" ? "PASS" : (status === "disabled" ? "INFO" : "WARN");
+  const aliases = Array.isArray(rs.synced_aliases) ? rs.synced_aliases : [];
+  const cfgPath = rs.config_path ? ` <span class="muted">· ${esc(rs.config_path)}</span>` : "";
+  const aliasLine = aliases.length
+    ? `<div class="muted" style="margin-top:4px;font-size:12px;">Synced aliases: <b>${esc(aliases.join(", "))}</b></div>`
+    : "";
+  const warnLine = rs.warning
+    ? `<div style="margin-top:6px;font-size:12px;"><span class="badge WARN">WARNING</span> <span style="color:var(--warn);">${esc(rs.warning)}</span></div>`
+    : "";
+  const snippet = (STATE && typeof STATE.relay_models_json === "string")
+    ? STATE.relay_models_json
+    : JSON.stringify({ models: {} }, null, 2);
+  box.innerHTML =
+    `<div><span class="badge ${statusClass}">${esc(status.toUpperCase())}</span>${cfgPath}</div>` +
+    aliasLine +
+    warnLine +
+    `<div class="mono" style="margin-top:8px;">${esc(snippet)}</div>`;
 }
 
 function renderActive() {
@@ -513,10 +575,11 @@ function renderActive() {
           <div><b>${esc(s.session)}</b> · <span class="badge ${s.http_ready ? 'ready' : 'starting'}">${s.http_ready ? 'READY' : esc(s.http_status)}</span> · ${esc(s.gpu)}</div>
           <button class="danger" onclick="stopOne('${esc(s.session)}')">Stop</button>
         </div>
+        ${renderBudgetLine(s)}
         <div class="mono" style="margin-top:8px;">URL     : ${esc(s.url)}
 Model   : ${esc(s.model)}
 API Key : ${esc(s.api_key_masked)}</div>
-        ${(STATE.remote_logs && STATE.remote_logs[s.session] && STATE.remote_logs[s.session].length) ? `<div class="mono" style="margin-top:8px;border-color:var(--warn);"><b>Live Server Progress:</b>\n${esc(STATE.remote_logs[s.session].join("\n"))}</div>` : ""}
+        ${(STATE.remote_logs && STATE.remote_logs[s.session] && STATE.remote_logs[s.session].length) ? `<div class="mono" style="margin-top:8px;border-color:var(--warn);"><b>Live Server Progress:</b>\n${esc(STATE.remote_logs[s.session].join("\\n"))}</div>` : ""}
         <div class="row">
           <button onclick="copyField('${esc(s.session)}','url')">Copy URL</button>
           <button onclick="copyField('${esc(s.session)}','model')">Copy Model</button>
@@ -524,7 +587,7 @@ API Key : ${esc(s.api_key_masked)}</div>
         </div>
       </div>`).join("");
   }
-  document.getElementById("mutualist-box").textContent = "Path: " + STATE.mutualist_path + "\n" + JSON.stringify(STATE.mutualist_json, null, 2);
+  renderRelayBox();
 }
 
 function renderHistory() {
@@ -570,7 +633,10 @@ function renderAuth() {
   document.getElementById("c-gpu").value = STATE.config.default_gpu || "G4";
   document.getElementById("c-keymode").value = STATE.config.api_key_mode || "fixed";
   document.getElementById("c-port").value = STATE.config.default_port || 8000;
-  document.getElementById("c-mutualist").value = STATE.config.mutualist_endpoints_file || "";
+  document.getElementById("c-relay-sync").checked = STATE.config.relay_sync !== false;
+  document.getElementById("c-relay-config").value = STATE.config.relay_config_file || "";
+  document.getElementById("c-max-runtime").value = STATE.config.max_runtime_min ?? 120;
+  document.getElementById("c-max-cu").value = STATE.config.max_cu ?? 20;
   const whInput = document.getElementById("c-webhook");
   whInput.placeholder = STATE.config.notify_webhook
     ? "Configured (" + STATE.config.notify_webhook + ") — leave blank to keep"
@@ -639,7 +705,9 @@ async function rmPreset(name) {
 
 function gatherDeploy(dryRun) {
   const extraRaw = document.getElementById("d-extra").value.trim();
-  return {
+  const maxRtRaw = document.getElementById("d-max-runtime").value.trim();
+  const maxCuRaw = document.getElementById("d-max-cu").value.trim();
+  const payload = {
     recipe: document.getElementById("d-recipe").value,
     gpu: document.getElementById("d-gpu").value,
     model: document.getElementById("d-model").value.trim(),
@@ -652,6 +720,13 @@ function gatherDeploy(dryRun) {
     extra_args: extraRaw ? extraRaw.split(/\\s+/) : [],
     dry_run: dryRun,
   };
+  if (maxRtRaw !== "" && Number.isFinite(Number(maxRtRaw))) {
+    payload.max_runtime_min = parseInt(maxRtRaw, 10);
+  }
+  if (maxCuRaw !== "" && Number.isFinite(Number(maxCuRaw))) {
+    payload.max_cu = parseFloat(maxCuRaw);
+  }
+  return payload;
 }
 document.getElementById("btn-deploy").onclick = async () => {
   if (DEPLOYING) return;
@@ -757,15 +832,34 @@ document.getElementById("btn-usage").onclick = async () => {
     box.classList.remove("hidden");
   } catch (e) { toast("Usage failed: " + e.message); }
 };
+document.getElementById("btn-sync-relay").onclick = async () => {
+  try {
+    const r = await api("/api/relay/sync", {});
+    if (r.warning) {
+      toast("Relay sync warning: " + r.warning);
+    } else if (r.status === "disabled") {
+      toast("Relay sync is disabled in Auth & Config");
+    } else {
+      const n = Array.isArray(r.aliases) ? r.aliases.length : 0;
+      toast("Relay synced (" + n + " model" + (n === 1 ? "" : "s") + ")");
+    }
+    await refresh();
+  } catch (e) { toast("Relay sync failed: " + e.message); }
+};
 document.getElementById("btn-save-cfg").onclick = async () => {
   try {
     const clearWh = document.getElementById("c-clear-webhook").checked;
     const rawWh = document.getElementById("c-webhook").value.trim();
-    await api("/api/config", {
+    const rawRt = document.getElementById("c-max-runtime").value.trim();
+    const rawCu = document.getElementById("c-max-cu").value.trim();
+    const res = await api("/api/config", {
       default_gpu: document.getElementById("c-gpu").value,
       api_key_mode: document.getElementById("c-keymode").value,
       default_port: parseInt(document.getElementById("c-port").value, 10) || 8000,
-      mutualist_endpoints_file: document.getElementById("c-mutualist").value.trim(),
+      relay_sync: document.getElementById("c-relay-sync").checked,
+      relay_config_file: document.getElementById("c-relay-config").value.trim(),
+      max_runtime_min: rawRt === "" ? 0 : parseInt(rawRt, 10),
+      max_cu: rawCu === "" ? 0 : parseFloat(rawCu),
       hf_token: document.getElementById("c-hf").value.trim() || undefined,
       notify_webhook: rawWh || undefined,
       clear_webhook: clearWh,
@@ -777,7 +871,8 @@ document.getElementById("btn-save-cfg").onclick = async () => {
     document.getElementById("c-hf").value = "";
     document.getElementById("c-webhook").value = "";
     document.getElementById("c-clear-webhook").checked = false;
-    toast("Configuration saved (chmod 600)");
+    const rw = res && res.relay_sync && res.relay_sync.warning;
+    toast(rw ? ("Configuration saved (chmod 600) — " + rw) : "Configuration saved (chmod 600)");
     await refresh();
   } catch (e) { toast("Save failed: " + e.message); }
 };
@@ -901,16 +996,14 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                 masked_cfg["api_key"] = CLI.mask_secret(str(cfg.get("api_key", "")))
                 masked_cfg["hf_token"] = CLI.mask_secret(str(cfg.get("hf_token", "")))
                 masked_cfg["notify_webhook"] = CLI.mask_webhook(str(cfg.get("notify_webhook", "")))
-                m_path = pathlib.Path(cfg.get("mutualist_endpoints_file") or CLI.default_mutualist_path()).expanduser()
-                m_json = CLI.load_json_file(m_path, {"endpoints": []})
-                # Redact api_key in initial state view (explicit Copy calls /api/secret)
-                redacted_eps = []
-                for ep in (m_json.get("endpoints") or []):
-                    if isinstance(ep, dict):
-                        c = dict(ep)
-                        if c.get("api_key"):
-                            c["api_key"] = CLI.mask_secret(str(c["api_key"]))
-                        redacted_eps.append(c)
+                relay_models: Dict[str, Any] = {}
+                for rec in CLI.list_sessions_state():
+                    alias = CLI.relay_model_alias(rec["session"])
+                    entry = dict(CLI.relay_model_entry(rec))
+                    if entry.get("api_key"):
+                        entry["api_key"] = CLI.mask_secret(str(entry["api_key"]))
+                    relay_models[alias] = entry
+                relay_models_json = json.dumps({"models": relay_models}, indent=2)
                 self._send_json(200, {
                     "version": CLI.VERSION,
                     "config": masked_cfg,
@@ -923,8 +1016,8 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                     "history": list(reversed(CLI.read_history()[-30:])),
                     "presets": CLI.load_presets(),
                     "doctor": CLI.check_doctor(local_only=True),
-                    "mutualist_path": str(m_path),
-                    "mutualist_json": {"endpoints": redacted_eps},
+                    "relay_status": CLI.relay_status_summary(cfg),
+                    "relay_models_json": relay_models_json,
                     "server_state": CLI.read_server_state_enriched(),
                 })
                 return
@@ -990,6 +1083,16 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
             try:
                 body = self._read_json()
                 if path == "/api/up":
+                    max_rt = (
+                        CLI.clamp_max_runtime_min(body["max_runtime_min"])
+                        if body.get("max_runtime_min") not in (None, "")
+                        else None
+                    )
+                    max_c = (
+                        CLI.clamp_max_cu(body["max_cu"])
+                        if body.get("max_cu") not in (None, "")
+                        else None
+                    )
                     if bool(body.get("dry_run", False)):
                         res = CLI.deploy_up(
                             recipe_name=body.get("recipe", "qwen4-fp8"),
@@ -1002,6 +1105,8 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                             extra_args=body.get("extra_args") or [],
                             wait_ready=not bool(body.get("no_wait", True)),
                             wait_gpu=bool(body.get("wait_gpu", False)),
+                            max_runtime_min=max_rt,
+                            max_cu=max_c,
                             dry_run=True,
                         )
                         safe = dict(res)
@@ -1037,6 +1142,10 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                         argv += ["--wait-interval", str(body["wait_interval"])]
                     if body.get("wait_max_min") is not None:
                         argv += ["--wait-max-min", str(body["wait_max_min"])]
+                    if max_rt is not None:
+                        argv += ["--max-runtime-min", str(max_rt)]
+                    if max_c is not None:
+                        argv += ["--max-cu", str(max_c)]
 
                     r_det = CLI.run_cmd(argv, check=False, timeout=15)
                     parsed = {}
@@ -1148,8 +1257,16 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                         cfg["api_key_mode"] = body["api_key_mode"]
                     if body.get("default_port"):
                         cfg["default_port"] = int(body["default_port"])
-                    if "mutualist_endpoints_file" in body:
-                        cfg["mutualist_endpoints_file"] = str(body["mutualist_endpoints_file"] or "").strip()
+                    if "relay_sync" in body and body.get("relay_sync") is not None:
+                        cfg["relay_sync"] = bool(body["relay_sync"])
+                    if "relay_config_file" in body:
+                        cfg["relay_config_file"] = str(body["relay_config_file"] or "").strip()
+                    if "relay_bin" in body:
+                        cfg["relay_bin"] = str(body["relay_bin"] or "").strip()
+                    if "max_runtime_min" in body and body.get("max_runtime_min") is not None:
+                        cfg["max_runtime_min"] = CLI.clamp_max_runtime_min(body["max_runtime_min"])
+                    if "max_cu" in body and body.get("max_cu") is not None:
+                        cfg["max_cu"] = CLI.clamp_max_cu(body["max_cu"])
                     if body.get("hf_token"):
                         cfg["hf_token"] = str(body["hf_token"]).strip()
                     if bool(body.get("clear_webhook", False)):
@@ -1165,8 +1282,12 @@ def make_handler(csrf_token: str, initial_tab: str, bound_port_ref: Dict[str, in
                     if "server_poll_active_s" in body and body.get("server_poll_active_s") is not None:
                         cfg["server_poll_active_s"] = CLI.clamp_server_poll_active_s(body["server_poll_active_s"])
                     CLI.save_config(cfg)
-                    CLI.sync_mutualist(cfg)
-                    self._send_json(200, {"ok": True})
+                    relay_sync_res = CLI.sync_relay(cfg)
+                    self._send_json(200, {"ok": True, "relay_sync": relay_sync_res})
+                    return
+                if path == "/api/relay/sync":
+                    cfg = CLI.load_config()
+                    self._send_json(200, CLI.sync_relay(cfg))
                     return
                 if path == "/api/notify-test":
                     cfg = CLI.load_config()

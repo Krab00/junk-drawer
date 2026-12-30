@@ -1,5 +1,5 @@
 // colab-gpu Claude Code hooks module: native list-driven interactive pane (/colab-gpu) + PromptHint badge.
-// Delegates all provisioning, install, 2-step OAuth2 login, SSH tunneling, history/presets, and mutualist sync to `bin/colab-gpu`.
+// Delegates all provisioning, install, 2-step OAuth2 login, SSH tunneling, history/presets, and optional relay sync to `bin/colab-gpu`.
 import type { Register, RenderInput } from 'claude-code'
 import {
   AUTH_ACTIONS,
@@ -20,6 +20,7 @@ import {
   sanitizeHistory,
   sanitizePresets,
   sanitizeRecipes,
+  sanitizeRelayStatus,
   sanitizeServerState,
   type ActiveSession,
   type AuthActionId,
@@ -49,7 +50,7 @@ type SnapshotPayload = {
   doctor?: { checks?: DoctorCheck[] }
   recipes?: RecipeInfo[]
   config?: Partial<ConfigSnapshot>
-  mutualist_path?: string
+  relay_status?: unknown
   gpu_busy?: GpuBusyMap
   server_state?: unknown
 }
@@ -270,7 +271,9 @@ async function refreshAll($: $): Promise<void> {
       const curRec = S.recipes.find(r => r.name === S.draft.recipe)
       S.draft = { ...S.draft, driveCache: defaultDriveCacheForRecipe(curRec, Boolean(S.config.drive_cache)) }
     }
-    if (snap.mutualist_path) S.mutualistPath = snap.mutualist_path
+    if (snap.relay_status !== undefined) {
+      S.relayStatus = sanitizeRelayStatus(snap.relay_status)
+    }
     if (snap.gpu_busy && typeof snap.gpu_busy === 'object') S.gpuBusy = snap.gpu_busy
     if (snap.server_state !== undefined) {
       const parsedServer = sanitizeServerState(snap.server_state)
@@ -477,12 +480,32 @@ async function doRevealToggle($: $): Promise<void> {
   void redraw($)
 }
 
-async function doSyncMutualist($: $): Promise<void> {
+async function doSyncRelay($: $): Promise<void> {
   try {
-    const r = await runCli($, ['mutualist', 'sync'])
-    S.note = r.exitCode === 0 ? '✓ synced mutualist endpoints_file' : `✗ ${(r.stderr || r.stdout).trim()}`
+    const r = await runCli($, ['relay', 'sync', '--json'])
+    const d = safeJsonParse<{ synced?: boolean; status?: string; aliases?: string[]; warning?: string }>(r.stdout)
+    if (d?.synced) {
+      const aliases = Array.isArray(d.aliases) ? d.aliases.filter(Boolean) : []
+      const detail = aliases.length > 0 ? ` (${aliases.join(', ')})` : ''
+      S.note = `✓ synced relay models${detail}`
+    } else if (d?.status === 'disabled') {
+      S.note = '⚠ relay sync is disabled (optional — toggle in [4:auth])'
+      $.ui.toast('colab-gpu: relay sync is disabled')
+    } else if (d?.status === 'missing' || d?.warning) {
+      const warn = d?.warning || 'relay not configured (optional)'
+      S.note = `⚠ ${warn}`
+      $.ui.toast(`colab-gpu: ${warn}`)
+    } else if (r.exitCode === 0) {
+      S.note = '✓ synced relay'
+    } else {
+      const warn = (r.stderr || r.stdout || 'relay sync warning').trim()
+      S.note = `⚠ ${warn}`
+      $.ui.toast(`colab-gpu: ${warn}`)
+    }
   } catch (err) {
-    S.note = `✗ ${reason(err)}`
+    const msg = reason(err)
+    S.note = `⚠ relay sync skipped: ${msg}`
+    $.ui.toast(`colab-gpu: relay sync skipped — ${msg}`)
   }
   await refreshAll($)
 }
@@ -633,6 +656,10 @@ async function doAuthAction($: $, action: AuthActionId, idx?: number): Promise<v
       const nextVal = !S.config.drive_cache
       const r = await runCli($, ['config', 'set', `drive_cache=${nextVal}`])
       S.note = r.exitCode === 0 ? `✓ drive_cache = ${nextVal ? 'ON' : 'off'}` : `✗ ${(r.stderr || r.stdout).trim()}`
+    } else if (action === 'toggle-relay') {
+      const nextVal = !S.config.relay_sync
+      const r = await runCli($, ['config', 'set', `relay_sync=${nextVal}`])
+      S.note = r.exitCode === 0 ? `✓ relay_sync = ${nextVal ? 'ON' : 'off'}` : `✗ ${(r.stderr || r.stdout).trim()}`
     } else if (action === 'test-notify') {
       const r = await runCli($, ['notify-test', '--json'], 10_000)
       const d = safeJsonParse<{ ok?: boolean; webhook?: boolean; webhook_configured?: boolean; webhook_error?: string }>(r.stdout)
@@ -789,6 +816,8 @@ export const register: Register = (on, _options) => {
       },
       setModel: model => { S.draft = { ...S.draft, model }; void redraw($) },
       setPort: port => { S.draft = { ...S.draft, port }; void redraw($) },
+      setMaxRuntimeMin: maxRuntimeMin => { S.draft = { ...S.draft, maxRuntimeMin }; void redraw($) },
+      setMaxCu: maxCu => { S.draft = { ...S.draft, maxCu }; void redraw($) },
       toggleEditFields: () => { S.showEditFields = !S.showEditFields; void redraw($) },
       toggleHighMem: () => { S.draft = { ...S.draft, highMem: !S.draft.highMem }; void redraw($) },
       toggleDriveCache: () => {
@@ -829,7 +858,7 @@ export const register: Register = (on, _options) => {
         if (S.showLogs) void pollProgress($)
         else void redraw($)
       },
-      syncMutualist: () => void doSyncMutualist($),
+      syncRelay: () => void doSyncRelay($),
       moveSel: delta => {
         if (S.tab === 'deploy') {
           if (S.deployFocus === 'recipes') {

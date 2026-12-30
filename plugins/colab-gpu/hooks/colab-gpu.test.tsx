@@ -10,7 +10,10 @@ import {
   computeServerPollMs,
   defaultDriveCacheForRecipe,
   fit,
+  formatActiveBudget,
   formatAge,
+  formatDeployBudgetSummary,
+  formatRelayStatusLine,
   initialState,
   isLargeCheckpointRecipe,
   maskSecret,
@@ -21,6 +24,7 @@ import {
   parseStatusJson,
   progressBar,
   recipeAutoGpus,
+  sanitizeRelayStatus,
   sanitizeServerState,
 } from './state'
 
@@ -74,6 +78,16 @@ test('state helpers: recipe selection, AUTO failover preservation, argv builder,
   expect(waitArgv).toContain('--wait-gpu')
   expect(waitArgv).toContain('--detach')
 
+  const budgetArgv = buildDeployArgv('/p/bin/colab-gpu', { ...s.draft, maxRuntimeMin: '90', maxCu: '12.5' })
+  expect(budgetArgv).toContain('--max-runtime-min')
+  expect(budgetArgv[budgetArgv.indexOf('--max-runtime-min') + 1]).toBe('90')
+  expect(budgetArgv).toContain('--max-cu')
+  expect(budgetArgv[budgetArgv.indexOf('--max-cu') + 1]).toBe('12.5')
+
+  const zeroBudgetArgv = buildDeployArgv('/p/bin/colab-gpu', { ...s.draft, maxRuntimeMin: '0', maxCu: '0' })
+  expect(zeroBudgetArgv[zeroBudgetArgv.indexOf('--max-runtime-min') + 1]).toBe('0')
+  expect(zeroBudgetArgv[zeroBudgetArgv.indexOf('--max-cu') + 1]).toBe('0')
+
   expect(maskSecret('')).toBe('(unset)')
   expect(maskSecret(null)).toBe('(unset)')
   expect(maskSecret('sk-colab-1234567890abcdef')).toBe('sk-colab-...cdef')
@@ -101,6 +115,12 @@ function stubCli(
     pollIdleS?: number
     pollActiveS?: number
     driveCache?: boolean
+    relaySync?: boolean
+    relayStatus?: Record<string, unknown>
+    relaySyncResult?: Record<string, unknown>
+    maxRuntimeMin?: number
+    maxCu?: number
+    activeExtra?: Record<string, unknown>
   },
 ) {
   mock.store(on)
@@ -110,6 +130,7 @@ function stubCli(
   const opened: string[] = []
   const toasts: string[] = []
   let deployed = false
+  let relaySyncEnabled = opts?.relaySync ?? true
   let detachedProgress: Record<string, unknown> | null = null
   let lastDeploy: Record<string, unknown> | null = null
   let serverState: Record<string, unknown> | null = opts?.serverState === undefined ? {
@@ -172,7 +193,25 @@ function stubCli(
       tunnel_alive: true,
       http_ready: true,
       http_status: 'HTTP 200',
+      elapsed_min: 42,
+      max_runtime_min: opts?.maxRuntimeMin ?? 120,
+      remaining_min: 78,
+      max_cu: opts?.maxCu ?? 20,
+      est_cu_spent: 1.4,
+      remaining_cu: 18.6,
+      guard_pid: 4321,
+      guard_alive: true,
+      ...(opts?.activeExtra ?? {}),
     }] : []
+    const defaultRelayStatus = opts?.relayStatus ?? {
+      available: true,
+      enabled: relaySyncEnabled,
+      status: relaySyncEnabled ? 'configured' : 'disabled',
+      config_path: '/tmp/relay-config.json',
+      relayctl: '/usr/local/bin/relayctl',
+      synced_aliases: deployed ? ['colab-qwen4-fp8-g4'] : [],
+      warning: '',
+    }
     if (sub === 'snapshot') {
       return ok(JSON.stringify({
         progress: detachedProgress,
@@ -190,14 +229,18 @@ function stubCli(
           api_key: 'sk-colab-...beef',
           hf_token: '(unset)',
           drive_cache: Boolean(opts?.driveCache),
-          mutualist_endpoints_file: '',
+          relay_sync: relaySyncEnabled,
+          relay_config_file: '',
+          relay_bin: '',
+          max_runtime_min: opts?.maxRuntimeMin ?? 120,
+          max_cu: opts?.maxCu ?? 20,
           notify_webhook: 'https://ntfy.sh/...opic',
           wait_interval_s: 60,
           wait_max_min: 30,
           server_poll_idle_s: opts?.pollIdleS ?? 60,
           server_poll_active_s: opts?.pollActiveS ?? 300,
         },
-        mutualist_path: '/tmp/mutualist-endpoints.json',
+        relay_status: defaultRelayStatus,
         gpu_busy: { G4: { ts: '2026-12-11T23:45:00Z', epoch: Math.floor(Date.now() / 1000), reason: '503' } },
         server_state: serverState,
       }))
@@ -310,10 +353,34 @@ function stubCli(
       return ok(JSON.stringify({ recipes: FALLBACK_RECIPES }))
     }
     if (sub === 'config') {
-      return ok(JSON.stringify({ default_gpu: 'G4', default_recipe: 'qwen4-fp8', default_port: 8000, api_key_mode: 'fixed', api_key: 'sk-colab-...beef', hf_token: '(unset)', drive_cache: false, mutualist_endpoints_file: '' }))
+      const setArg = argv.find(a => a.startsWith('relay_sync='))
+      if (setArg) relaySyncEnabled = setArg.endsWith('true')
+      return ok(JSON.stringify({
+        default_gpu: 'G4',
+        default_recipe: 'qwen4-fp8',
+        default_port: 8000,
+        api_key_mode: 'fixed',
+        api_key: 'sk-colab-...beef',
+        hf_token: '(unset)',
+        drive_cache: false,
+        relay_sync: relaySyncEnabled,
+        relay_config_file: '',
+        relay_bin: '',
+        max_runtime_min: opts?.maxRuntimeMin ?? 120,
+        max_cu: opts?.maxCu ?? 20,
+      }))
     }
-    if (sub === 'mutualist') {
-      return ok('/tmp/mutualist-endpoints.json\n')
+    if (sub === 'relay') {
+      const res = opts?.relaySyncResult ?? {
+        synced: true,
+        status: 'synced',
+        available: true,
+        warning: '',
+        config_path: '/tmp/relay-config.json',
+        relayctl: '/usr/local/bin/relayctl',
+        aliases: deployed ? ['colab-qwen4-fp8-g4'] : [],
+      }
+      return ok(JSON.stringify(res))
     }
     if (sub === 'install') {
       return ok(JSON.stringify({ ok: true, stdout: 'Installed colab-gpu', stderr: '' }))
@@ -927,5 +994,167 @@ test('Defect 6 drive_cache guard: qwen4-fp8 skips global drive_cache=true, vllm 
   // Toggle back OFF and close pane cleanly
   await ui.press({ key: 'cg-drv' })
   await new Promise(r => setTimeout(r, 10))
+  await runCmd($, 'colab-gpu')
+})
+
+test('relay sync & budget guardrails: helpers, configured vs missing warning, active budget display, deploy overrides, auth config', async ($, on) => {
+  // Pure helpers
+  const configured = sanitizeRelayStatus({
+    available: true,
+    enabled: true,
+    status: 'configured',
+    config_path: '/home/u/.config/relay/config.json',
+    relayctl: '/usr/local/bin/relayctl',
+    synced_aliases: ['colab-qwen4-fp8-g4'],
+    warning: '',
+  })
+  expect(formatRelayStatusLine(configured)).toEqual({ text: 'relay: synced (colab-qwen4-fp8-g4)', tone: 'ok' })
+
+  const missing = sanitizeRelayStatus({
+    available: false,
+    enabled: true,
+    status: 'missing',
+    config_path: '/home/u/.config/relay/config.json',
+    relayctl: '',
+    synced_aliases: [],
+    warning: 'relay config not found (/home/u/.config/relay/config.json) — skipping relay sync',
+  })
+  expect(formatRelayStatusLine(missing)).toEqual({ text: 'relay: not configured (optional)', tone: 'secondary' })
+
+  const warned = sanitizeRelayStatus({
+    available: false,
+    enabled: true,
+    status: 'warning',
+    config_path: '/tmp/bad',
+    relayctl: '',
+    synced_aliases: [],
+    warning: 'relay config path is a symlink — skipping relay sync',
+  })
+  expect(formatRelayStatusLine(warned).tone).toBe('warn')
+  expect(formatRelayStatusLine(warned).text).toContain('symlink')
+
+  expect(formatActiveBudget({
+    session: 's', recipe: 'qwen4-fp8', model: 'm', gpu: 'G4', url: 'u', api_key_masked: 'k',
+    tunnel_alive: true, http_ready: true, http_status: 'HTTP 200',
+    elapsed_min: 42, max_runtime_min: 120, est_cu_spent: 1.4, max_cu: 20,
+  })).toBe('42m / 120m · ~1.4 / 20 CU')
+  expect(formatActiveBudget({
+    session: 's', recipe: 'qwen4-fp8', model: 'm', gpu: 'G4', url: 'u', api_key_masked: 'k',
+    tunnel_alive: true, http_ready: true, http_status: 'HTTP 200',
+    elapsed_min: 15, max_runtime_min: 0, max_cu: 0,
+  })).toBe('15m · no limit')
+
+  const base = initialState()
+  expect(formatDeployBudgetSummary(base.draft, base.config)).toBe('auto-stop: 120m / 20 CU')
+  expect(formatDeployBudgetSummary({ ...base.draft, maxRuntimeMin: '0', maxCu: '0' }, base.config)).toBe('auto-stop: off')
+  expect(formatDeployBudgetSummary({ ...base.draft, maxRuntimeMin: '45', maxCu: '5' }, base.config)).toBe('auto-stop: 45m / 5 CU')
+
+  // 1) Configured relay + deploy override + active budget rendering + syncRelay
+  const rec = stubCli(on)
+  await startSession($)
+  await runCmd($, 'colab-gpu', 'deploy')
+  const ui = await mountPane($)
+  await new Promise(r => setTimeout(r, 25))
+
+  let txt = await allText(ui)
+  expect(txt).toContain('auto-stop: 120m / 20 CU')
+
+  // Open override inputs, set maxRuntimeMin & maxCu, deploy -> passes --max-runtime-min & --max-cu
+  await ui.press({ key: 'cg-edit' })
+  await new Promise(r => setTimeout(r, 10))
+  await ui.input({ key: 'cg-maxrt-in', text: '60', kind: 'change' })
+  await ui.input({ key: 'cg-maxcu-in', text: '8', kind: 'change' })
+  await ui.press({ key: 'cg-edit' })
+  await new Promise(r => setTimeout(r, 10))
+  txt = await allText(ui)
+  expect(txt).toContain('auto-stop: 60m / 8 CU')
+
+  await ui.press({ key: 'cg-deploy' })
+  await new Promise(r => setTimeout(r, 25))
+  const upCall = rec.calls.find(argv => argv.includes('up'))
+  expect(upCall).toContain('--max-runtime-min')
+  expect(upCall![upCall!.indexOf('--max-runtime-min') + 1]).toBe('60')
+  expect(upCall).toContain('--max-cu')
+  expect(upCall![upCall!.indexOf('--max-cu') + 1]).toBe('8')
+
+  // Active tab renders budget limit and configured relay status + [m] sync relay
+  txt = await allText(ui)
+  expect(txt).toContain('42m / 120m · ~1.4 / 20 CU')
+  expect(txt).toContain('relay: synced (colab-qwen4-fp8-g4)')
+  expect(txt).toContain('[m] sync relay')
+
+  await ui.press({ key: 'cg-sync' })
+  await new Promise(r => setTimeout(r, 25))
+  expect(rec.calls.some(argv => argv.includes('relay') && argv.includes('sync') && argv.includes('--json'))).toBe(true)
+  txt = await allText(ui)
+  expect(txt).toContain('synced relay models (colab-qwen4-fp8-g4)')
+
+  // Auth tab displays relay_sync and max_runtime_min / max_cu config values and allows toggling relay_sync
+  await ui.press({ key: 'tab-auth' })
+  await new Promise(r => setTimeout(r, 20))
+  txt = await allText(ui)
+  expect(txt).toContain('relay_sync')
+  expect(txt).toContain('max_runtime_min=120m')
+  expect(txt).toContain('max_cu=20 CU')
+  await ui.press({ key: 'auth-toggle-relay' })
+  await new Promise(r => setTimeout(r, 20))
+  expect(rec.calls.some(argv => argv.includes('config') && argv.includes('relay_sync=false'))).toBe(true)
+
+  // Reset override fields cleanly and close pane
+  await ui.press({ key: 'tab-deploy' })
+  await ui.press({ key: 'cg-edit' })
+  await ui.input({ key: 'cg-maxrt-in', text: '', kind: 'change' })
+  await ui.input({ key: 'cg-maxcu-in', text: '', kind: 'change' })
+  await ui.press({ key: 'cg-edit' })
+  await runCmd($, 'colab-gpu')
+})
+
+test('missing relay: shows optional status and non-blocking warning toast on [m] sync relay', async ($, on) => {
+  const rec = stubCli(on, {
+    maxRuntimeMin: 0,
+    maxCu: 0,
+    relayStatus: {
+      available: false,
+      enabled: true,
+      status: 'missing',
+      config_path: '/tmp/missing-relay.json',
+      relayctl: '',
+      synced_aliases: [],
+      warning: 'relay config not found (/tmp/missing-relay.json) — skipping relay sync',
+    },
+    relaySyncResult: {
+      synced: false,
+      status: 'missing',
+      available: false,
+      warning: 'relay config not found (/tmp/missing-relay.json) — skipping relay sync',
+      config_path: '/tmp/missing-relay.json',
+      relayctl: '',
+      aliases: [],
+    },
+  })
+  await startSession($)
+  await runCmd($, 'colab-gpu', 'deploy')
+  const ui = await mountPane($)
+  await new Promise(r => setTimeout(r, 25))
+
+  // Deploy tab shows auto-stop: off when config limits are 0
+  let txt = await allText(ui)
+  expect(txt).toContain('auto-stop: off')
+
+  // Deploy -> Active tab shows `no limit` and `relay: not configured (optional)`
+  await ui.press({ key: 'cg-deploy' })
+  await new Promise(r => setTimeout(r, 25))
+  txt = await allText(ui)
+  expect(txt).toContain('no limit')
+  expect(txt).toContain('relay: not configured (optional)')
+
+  // Sync relay when relay is missing -> non-blocking warning note + toast (never hard error `✗`)
+  await ui.press({ key: 'cg-sync' })
+  await new Promise(r => setTimeout(r, 25))
+  txt = await allText(ui)
+  expect(txt).toContain('relay config not found')
+  expect(txt).not.toContain('✗')
+  expect(rec.toasts.some(t => t.includes('relay config not found'))).toBe(true)
+
   await runCmd($, 'colab-gpu')
 })

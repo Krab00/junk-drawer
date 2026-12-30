@@ -38,6 +38,7 @@ export const AUTH_ACTIONS = [
   'toggle-key-mode',
   'rotate-key',
   'toggle-drive',
+  'toggle-relay',
   'test-notify',
   'logout',
 ] as const
@@ -70,6 +71,14 @@ export type ActiveSession = {
   nvidia_smi?: string
   started_at?: string
   history_id?: number
+  elapsed_min?: number
+  max_runtime_min?: number
+  remaining_min?: number | null
+  max_cu?: number
+  est_cu_spent?: number
+  remaining_cu?: number | null
+  guard_pid?: number | null
+  guard_alive?: boolean
 }
 
 export type HistoryEntry = {
@@ -97,6 +106,16 @@ export type DoctorCheck = {
   detail: string
 }
 
+export type RelayStatus = {
+  available: boolean
+  enabled: boolean
+  status: 'configured' | 'missing' | 'disabled' | 'warning'
+  config_path: string
+  relayctl: string
+  synced_aliases: string[]
+  warning: string
+}
+
 export type ConfigSnapshot = {
   default_gpu: string
   default_recipe: string
@@ -105,7 +124,11 @@ export type ConfigSnapshot = {
   api_key: string
   hf_token: string
   drive_cache: boolean
-  mutualist_endpoints_file: string
+  relay_sync: boolean
+  relay_config_file: string
+  relay_bin: string
+  max_runtime_min: number
+  max_cu: number
   notify_webhook: string
   wait_interval_s: number
   wait_max_min: number
@@ -159,6 +182,8 @@ export type DeployDraft = {
   highMem: boolean
   driveCache: boolean
   waitGpu: boolean
+  maxRuntimeMin?: string
+  maxCu?: string
 }
 
 export type ProgressInfo = {
@@ -236,7 +261,7 @@ export type PaneState = {
   presets: PresetEntry[]
   checks: DoctorCheck[]
   usageText: string
-  mutualistPath: string
+  relayStatus: RelayStatus | null
   config: ConfigSnapshot
   draft: DeployDraft
 }
@@ -294,7 +319,7 @@ export function initialState(): PaneState {
     presets: [],
     checks: [],
     usageText: '',
-    mutualistPath: '~/.local/state/colab-gpu/mutualist-endpoints.json',
+    relayStatus: null,
     config: {
       default_gpu: 'G4',
       default_recipe: 'qwen4-fp8',
@@ -303,7 +328,11 @@ export function initialState(): PaneState {
       api_key: '',
       hf_token: '',
       drive_cache: false,
-      mutualist_endpoints_file: '',
+      relay_sync: true,
+      relay_config_file: '',
+      relay_bin: '',
+      max_runtime_min: 120,
+      max_cu: 20,
       notify_webhook: '',
       wait_interval_s: 60,
       wait_max_min: 30,
@@ -318,6 +347,8 @@ export function initialState(): PaneState {
       highMem: false,
       driveCache: false,
       waitGpu: false,
+      maxRuntimeMin: '',
+      maxCu: '',
     },
   }
 }
@@ -391,6 +422,13 @@ const toOptionalNum = (v: unknown): number | undefined => {
   return Number.isFinite(n) ? n : undefined
 }
 
+const toNullableNum = (v: unknown): number | null | undefined => {
+  if (v === undefined) return undefined
+  if (v === null || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+
 const toPort = (v: unknown, fallback = 8000): number => {
   const n = toOptionalNum(v)
   return n !== undefined && n > 0 ? Math.floor(n) : fallback
@@ -412,7 +450,100 @@ export function sanitizeActive(items: unknown): ActiveSession[] {
     nvidia_smi: typeof a.nvidia_smi === 'string' ? a.nvidia_smi : undefined,
     started_at: typeof a.started_at === 'string' ? a.started_at : undefined,
     history_id: toOptionalNum(a.history_id),
+    elapsed_min: toOptionalNum(a.elapsed_min),
+    max_runtime_min: toOptionalNum(a.max_runtime_min),
+    remaining_min: toNullableNum(a.remaining_min),
+    max_cu: toOptionalNum(a.max_cu),
+    est_cu_spent: toOptionalNum(a.est_cu_spent),
+    remaining_cu: toNullableNum(a.remaining_cu),
+    guard_pid: toNullableNum(a.guard_pid),
+    guard_alive: typeof a.guard_alive === 'boolean' ? a.guard_alive : undefined,
   }))
+}
+
+export function sanitizeRelayStatus(raw: unknown): RelayStatus | null {
+  if (!isRecord(raw)) return null
+  const valid = new Set(['configured', 'missing', 'disabled', 'warning'])
+  const st = String(raw.status ?? 'missing')
+  return {
+    available: Boolean(raw.available),
+    enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+    status: (valid.has(st) ? st : 'missing') as RelayStatus['status'],
+    config_path: String(raw.config_path ?? ''),
+    relayctl: String(raw.relayctl ?? ''),
+    synced_aliases: Array.isArray(raw.synced_aliases)
+      ? raw.synced_aliases.map(x => String(x ?? '')).filter(Boolean)
+      : [],
+    warning: String(raw.warning ?? ''),
+  }
+}
+
+const formatNum = (n: number, decimals: number): string => String(Number(n.toFixed(decimals)))
+
+export function formatActiveBudget(a: ActiveSession): string {
+  const hasRt = a.max_runtime_min !== undefined
+  const hasCu = a.max_cu !== undefined
+  if (!hasRt && !hasCu) {
+    return a.elapsed_min !== undefined ? `${formatNum(a.elapsed_min, 1)}m` : ''
+  }
+  const parts: string[] = []
+  if ((a.max_runtime_min ?? 0) > 0) {
+    parts.push(`${formatNum(a.elapsed_min ?? 0, 1)}m / ${a.max_runtime_min}m`)
+  }
+  if ((a.max_cu ?? 0) > 0) {
+    parts.push(`~${formatNum(a.est_cu_spent ?? 0, 2)} / ${a.max_cu} CU`)
+  }
+  if (parts.length === 0) {
+    return a.elapsed_min !== undefined ? `${formatNum(a.elapsed_min, 1)}m · no limit` : 'no limit'
+  }
+  return parts.join(' · ')
+}
+
+function parseNonNegDraftNum(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  const n = Number(trimmed)
+  return Number.isFinite(n) && n >= 0 ? n : undefined
+}
+
+export function formatDeployBudgetSummary(draft: DeployDraft, config: ConfigSnapshot): string {
+  const rtOverride = parseNonNegDraftNum(draft.maxRuntimeMin)
+  const cuOverride = parseNonNegDraftNum(draft.maxCu)
+  const rt = rtOverride !== undefined ? Math.floor(rtOverride) : Math.max(0, Math.floor(Number(config.max_runtime_min) || 0))
+  const cu = cuOverride !== undefined ? cuOverride : Math.max(0, Number(config.max_cu) || 0)
+  const parts: string[] = []
+  if (rt > 0) parts.push(`${rt}m`)
+  if (cu > 0) parts.push(`${cu} CU`)
+  return parts.length > 0 ? `auto-stop: ${parts.join(' / ')}` : 'auto-stop: off'
+}
+
+export function formatRelayStatusLine(
+  rs: RelayStatus | null,
+  enabledFallback = true,
+): { text: string; tone: 'ok' | 'warn' | 'secondary' } {
+  if (!rs) {
+    return {
+      text: enabledFallback ? 'relay: not configured (optional)' : 'relay: disabled (optional)',
+      tone: 'secondary',
+    }
+  }
+  if (!rs.enabled || rs.status === 'disabled') {
+    return { text: 'relay: disabled (optional)', tone: 'secondary' }
+  }
+  if (rs.status === 'warning') {
+    return { text: `relay: ⚠ ${rs.warning || 'config warning (optional)'}`, tone: 'warn' }
+  }
+  if (rs.status === 'missing' || !rs.available) {
+    return { text: 'relay: not configured (optional)', tone: 'secondary' }
+  }
+  const base = rs.synced_aliases.length > 0
+    ? `relay: synced (${rs.synced_aliases.join(', ')})`
+    : `relay: configured${rs.config_path ? ` (${rs.config_path})` : ''}`
+  if (rs.warning) {
+    return { text: `${base} · ⚠ ${rs.warning}`, tone: 'warn' }
+  }
+  return { text: base, tone: rs.synced_aliases.length > 0 ? 'ok' : 'secondary' }
 }
 
 export function sanitizeHistory(items: unknown): HistoryEntry[] {
@@ -598,6 +729,10 @@ export function buildDeployArgv(bin: string, draft: DeployDraft): string[] {
     draft.highMem ? '--high-mem' : '--no-high-mem',
     draft.driveCache ? '--drive-cache' : '--no-drive-cache',
   ]
+  const maxRt = parseNonNegDraftNum(draft.maxRuntimeMin)
+  if (maxRt !== undefined) argv.push('--max-runtime-min', String(Math.floor(maxRt)))
+  const maxCu = parseNonNegDraftNum(draft.maxCu)
+  if (maxCu !== undefined) argv.push('--max-cu', String(maxCu))
   if (draft.waitGpu) argv.push('--wait-gpu', '--detach')
   argv.push('--no-wait', '--json')
   return argv

@@ -3,7 +3,7 @@
 // Note: Claude Code compiles TSX with classic jsxFactory `h` and jsxFragmentFactory `Fragment`;
 // never name a local variable/parameter `h` or `Fragment` inside functions containing JSX.
 import type { ElementTable, RenderInput } from 'claude-code'
-import { GPU_SPECS, SPINNER, TABS, fit, formatAge, isLargeCheckpointRecipe, pad, progressBar, recipeAutoGpus, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
+import { GPU_SPECS, SPINNER, TABS, fit, formatActiveBudget, formatAge, formatDeployBudgetSummary, formatRelayStatusLine, isLargeCheckpointRecipe, pad, progressBar, recipeAutoGpus, type AuthActionId, type GpuId, type PaneState, type Tab } from './state'
 
 export type Els = Pick<ElementTable<'terminal'>, 'Box' | 'Text' | 'Button' | 'Input'>
 
@@ -17,6 +17,8 @@ export type PaneActs = {
   pickGpu(gpu: GpuId, idx: number): void
   setModel(model: string): void
   setPort(port: string): void
+  setMaxRuntimeMin(val: string): void
+  setMaxCu(val: string): void
   toggleEditFields(): void
   toggleHighMem(): void
   toggleDriveCache(): void
@@ -31,7 +33,7 @@ export type PaneActs = {
   stopAll(): void
   toggleReveal(): void
   toggleLogs(): void
-  syncMutualist(): void
+  syncRelay(): void
   moveSel(delta: number): void
   toggleHistoryFocus(): void
   replayHistory(idx: number): void
@@ -200,6 +202,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
     const autoOrder = recipeAutoGpus(S.recipes, S.draft.recipe).join('→')
     const activeRecipe = S.recipes.find(r => r.name === S.draft.recipe)
     const showDriveWarn = Boolean(S.draft.driveCache && isLargeCheckpointRecipe(activeRecipe))
+    const budgetSummary = formatDeployBudgetSummary(S.draft, S.config)
     body = (
       <Box key="body-deploy" flexDirection="column">
         {!S.showEditFields && hidden('cg-dep-down', 'j', () => act.moveSel(1))}
@@ -277,7 +280,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
         <Box flexDirection="row" columnGap={2}>
           <Button key="cg-hm" plain hotkey={S.showEditFields ? undefined : 'h'} label={`[h] high-mem:${S.draft.highMem ? 'ON' : 'off'}`} onPress={act.toggleHighMem} />
           <Button key="cg-drv" plain hotkey={S.showEditFields ? undefined : 'm'} label={`[m] drive:${S.draft.driveCache ? 'ON' : 'off'}`} onPress={act.toggleDriveCache} />
-          <Button key="cg-edit" plain hotkey={S.showEditFields ? undefined : 'o'} label={S.showEditFields ? 'done editing' : '[o] override model/port'} onPress={act.toggleEditFields} />
+          <Button key="cg-edit" plain hotkey={S.showEditFields ? undefined : 'o'} label={S.showEditFields ? 'done editing' : '[o] override model/port/limits'} onPress={act.toggleEditFields} />
         </Box>
         {showDriveWarn ? (
           <Box key="cg-drive-warn" marginTop={1}>
@@ -295,18 +298,34 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
                 <Input key="cg-model-in" value={S.draft.model} onInput={act.setModel} onSubmit={act.setModel} placeholder="Qwen/Qwen4-35B-A3B-FP8" />
               </Box>
             </Box>
-            <Box flexDirection="row" columnGap={1}>
-              <Text bold color={P.secondary}>Port: </Text>
-              <Box width={12} borderStyle="single" borderColor={S.focused === 'cg-port-in' ? P.accent : P.dim} paddingX={1}>
-                <Input key="cg-port-in" value={S.draft.port} onInput={act.setPort} onSubmit={act.setPort} placeholder="8000" />
+            <Box flexDirection="row" columnGap={2}>
+              <Box flexDirection="row" columnGap={1}>
+                <Text bold color={P.secondary}>Port: </Text>
+                <Box width={10} borderStyle="single" borderColor={S.focused === 'cg-port-in' ? P.accent : P.dim} paddingX={1}>
+                  <Input key="cg-port-in" value={S.draft.port} onInput={act.setPort} onSubmit={act.setPort} placeholder="8000" />
+                </Box>
+              </Box>
+              <Box flexDirection="row" columnGap={1}>
+                <Text bold color={P.secondary}>Max min:</Text>
+                <Box width={10} borderStyle="single" borderColor={S.focused === 'cg-maxrt-in' ? P.accent : P.dim} paddingX={1}>
+                  <Input key="cg-maxrt-in" value={S.draft.maxRuntimeMin ?? ''} onInput={act.setMaxRuntimeMin} onSubmit={act.setMaxRuntimeMin} placeholder={String(S.config.max_runtime_min)} />
+                </Box>
+              </Box>
+              <Box flexDirection="row" columnGap={1}>
+                <Text bold color={P.secondary}>Max CU:</Text>
+                <Box width={10} borderStyle="single" borderColor={S.focused === 'cg-maxcu-in' ? P.accent : P.dim} paddingX={1}>
+                  <Input key="cg-maxcu-in" value={S.draft.maxCu ?? ''} onInput={act.setMaxCu} onSubmit={act.setMaxCu} placeholder={String(S.config.max_cu)} />
+                </Box>
               </Box>
             </Box>
+            <Text color={P.secondary} wrap="truncate-end">{`Effective ${budgetSummary} (0 = off, blank = config default)`}</Text>
           </Box>
         ) : (
-          <Box marginTop={1}>
+          <Box flexDirection="column" marginTop={1}>
             <Text color={P.secondary} wrap="truncate-end">
               {`Ready to deploy: ${S.draft.model} on ${S.draft.gpu === 'AUTO' ? `AUTO (${autoOrder})` : S.draft.gpu}${S.draft.waitGpu ? ' [wait-gpu]' : ''} -> http://127.0.0.1:${S.draft.port}/v1`}
             </Text>
+            <Text color={P.secondary} wrap="truncate-end">{`Guardrail: ${budgetSummary}`}</Text>
           </Box>
         )}
       </Box>
@@ -318,11 +337,12 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
     const selSrv = serverSessions[S.selServer]
     const selLogs = sel && Array.isArray(S.remoteLogs[sel.session]) ? S.remoteLogs[sel.session]! : []
     const showLogBox = Boolean(sel && (!sel.http_ready || S.showLogs))
+    const relayInfo = formatRelayStatusLine(S.relayStatus, S.config.relay_sync)
     keys = [
       '1-4 tabs',
       'j/k select',
       ...(S.active.length > 0 && serverSessions.length > 0 ? ['t switch section'] : []),
-      ...(S.active.length > 0 ? ['l logs', 'v reveal key', 'm sync mutualist', 'x stop', 'a stop all managed'] : []),
+      ...(S.active.length > 0 ? ['l logs', 'v reveal key', 'm sync relay', 'x stop', 'a stop all managed'] : []),
       ...(selSrv ? ['s stop on Colab'] : []),
       'r refresh',
       'q close',
@@ -350,6 +370,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
                 const btnKey = `act-btn:${idx}:${a.session}`
                 const on = S.focused === btnKey || (!focusServer && idx === S.selActive)
                 const badge = a.http_ready ? 'READY' : `${spin} STARTING (${a.http_status || 'pending'})`
+                const budgetLine = formatActiveBudget(a)
                 return (
                   <Box key={`act-row:${idx}`} flexDirection="column" backgroundColor={on ? P.bg : undefined}>
                     <Box flexDirection="row" height={1} overflow="hidden">
@@ -370,6 +391,9 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
                     <Text color={P.secondary} wrap="truncate-end">
                       {`   key   : ${S.revealKey && a.api_key_plain ? a.api_key_plain : a.api_key_masked}`}
                     </Text>
+                    {budgetLine ? (
+                      <Text color={P.secondary} wrap="truncate-end">{`   limit : ${budgetLine}`}</Text>
+                    ) : null}
                   </Box>
                 )
               }),
@@ -390,7 +414,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
               <Box key="cg-active-actions" flexDirection="row" columnGap={2} marginTop={1}>
                 <Button key="cg-logs" plain hotkey="l" label={S.showLogs ? '[l] hide logs' : '[l] logs'} onPress={act.toggleLogs} />
                 <Button key="cg-reveal" plain hotkey="v" label={S.revealKey ? '[v] hide key' : '[v] reveal key'} onPress={act.toggleReveal} />
-                <Button key="cg-sync" plain hotkey="m" label="[m] sync mutualist" onPress={act.syncMutualist} />
+                <Button key="cg-sync" plain hotkey="m" label="[m] sync relay" onPress={act.syncRelay} />
                 {sel ? <Button key="cg-stop1" plain hotkey="x" label={`[x] stop ${sel.session}`} onPress={() => act.stopOne(sel.session)} /> : null}
                 <Button key="cg-stopall" plain hotkey="a" label="[a] stop all managed" onPress={act.stopAll} />
               </Box>,
@@ -440,7 +464,12 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
           )}
         </Box>
 
-        <Text color={P.secondary} wrap="truncate-end">{`mutualist endpoints_file: ${S.config.mutualist_endpoints_file || S.mutualistPath}`}</Text>
+        <Text
+          color={relayInfo.tone === 'ok' ? P.ok : relayInfo.tone === 'warn' ? P.warn : P.secondary}
+          wrap="truncate-end"
+        >
+          {relayInfo.text}
+        </Text>
       </Box>
     )
   } else if (S.tab === 'history') {
@@ -515,8 +544,11 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
     const inOauth = Boolean(S.oauthUrl)
     keys = inOauth
       ? ['paste code + Enter', 'z cancel', 'q close']
-      : ['1-4 tabs', 'i install', 'l login', 'u CU balance', 'm key mode', 'n rotate key', 'g drive', 'b notify', 'o logout', 'q close']
+      : ['1-4 tabs', 'i install', 'l login', 'u CU balance', 'm key mode', 'n rotate key', 'g drive', 'y relay', 'b notify', 'o logout', 'q close']
     const webhookState = S.config.notify_webhook ? 'webhook: configured' : 'webhook: unset'
+    const authRelayInfo = formatRelayStatusLine(S.relayStatus, S.config.relay_sync)
+    const maxRtLabel = S.config.max_runtime_min > 0 ? `${S.config.max_runtime_min}m` : 'off'
+    const maxCuLabel = S.config.max_cu > 0 ? `${S.config.max_cu} CU` : 'off'
     const authRows: { id: AuthActionId; label: string; hotkey: string }[] = [
       { id: 'install', label: '[i] Install / update google-colab-cli (isolated venv)', hotkey: 'i' },
       { id: 'login', label: '[l] Login to Google Colab (OAuth2 — generates link right here)', hotkey: 'l' },
@@ -524,6 +556,7 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
       { id: 'toggle-key-mode', label: `[m] Toggle API key mode (current: ${S.config.api_key_mode})`, hotkey: 'm' },
       { id: 'rotate-key', label: '[n] Rotate fixed API key', hotkey: 'n' },
       { id: 'toggle-drive', label: `[g] Toggle Google Drive HF cache (current: ${S.config.drive_cache ? 'ON' : 'off'})`, hotkey: 'g' },
+      { id: 'toggle-relay', label: `[y] Toggle optional relay sync (current: ${S.config.relay_sync ? 'ON' : 'off'})`, hotkey: 'y' },
       { id: 'test-notify', label: `[b] Test notification (${webhookState})`, hotkey: 'b' },
       { id: 'logout', label: '[o] Logout of Google Colab', hotkey: 'o' },
     ]
@@ -543,6 +576,18 @@ export function colabView(els: Els, props: RenderInput<'Pane'>['props'], S: Pane
             </Box>
           ))
         )}
+        <Box key="cg-auth-cfg" flexDirection="column" marginTop={1}>
+          <Text bold color={P.secondary}>Config &amp; Guardrails</Text>
+          <Text
+            color={authRelayInfo.tone === 'ok' ? P.ok : authRelayInfo.tone === 'warn' ? P.warn : P.secondary}
+            wrap="truncate-end"
+          >
+            {`  relay_sync      : ${S.config.relay_sync ? 'ON' : 'off'} (${authRelayInfo.text.replace(/^relay:\s*/, '')})`}
+          </Text>
+          <Text color={P.secondary} wrap="truncate-end">
+            {`  auto-stop       : max_runtime_min=${maxRtLabel} · max_cu=${maxCuLabel}`}
+          </Text>
+        </Box>
 
         {inOauth ? (
           <Box key="cg-oauth-box" flexDirection="column" marginTop={1} borderStyle="single" borderColor={P.accent} paddingX={1}>

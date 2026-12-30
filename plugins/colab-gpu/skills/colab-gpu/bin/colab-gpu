@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """colab-gpu: Provision Google Colab GPUs, deploy OpenAI-compatible models (Qwen4, vLLM,
-SGLang, llama.cpp, custom), tunnel securely over SSH, track history/presets, and sync
-url + model + api_key into mutualist or any OpenAI-compatible plugin.
+SGLang, llama.cpp, custom), tunnel securely over SSH, track history/presets, enforce
+budget guardrails, and optionally sync url + model + api_key into relay or any
+OpenAI-compatible plugin.
 
 Standard library only. Wraps the official `google-colab-cli` (`colab`).
 """
@@ -48,6 +49,14 @@ GPUS: List[Dict[str, Any]] = [
 VALID_GPUS = {g["id"] for g in GPUS}
 VALID_GPU_CHOICES = VALID_GPUS | {"AUTO"}
 FALLBACK_AUTO_GPUS = ["G4", "H100", "A100", "L4", "T4"]
+GPU_NOMINAL_CU_HR: Dict[str, float] = {
+    "T4": 1.2,
+    "L4": 2.5,
+    "G4": 2.0,
+    "A100": 7.0,
+    "H100": 12.0,
+    "TPU": 2.0,
+}
 GPU_BUSY_TTL_S = 600
 REMOTE_HEALTH_CHECK_INTERVAL_S = 10.0
 ASSIGN_REQUEST_TIMEOUT_AUTO_S = 60
@@ -71,7 +80,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "api_key": "",
     "hf_token": "",
     "drive_cache": False,
-    "mutualist_endpoints_file": "",
+    "relay_sync": True,
+    "relay_config_file": "",
+    "relay_bin": "",
+    "max_runtime_min": 120,
+    "max_cu": 20.0,
     "colab_bin": "",
     "notify_webhook": "",
     "wait_interval_s": 60,
@@ -319,6 +332,83 @@ def clamp_server_poll_active_s(val: Any) -> int:
     except (TypeError, ValueError, OverflowError):
         raise ValueError("server_poll_active_s must be a number (30-7200)") from None
     return max(30, min(n, 7200))
+
+
+def clamp_max_runtime_min(val: Any) -> int:
+    try:
+        f = float(val)
+        if not math.isfinite(f):
+            raise ValueError("not finite")
+        n = int(round(f))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("max_runtime_min must be a number (0-1440; 0=unlimited)") from None
+    return max(0, min(n, 1440))
+
+
+def clamp_max_cu(val: Any) -> float:
+    try:
+        f = float(val)
+        if not math.isfinite(f):
+            raise ValueError("not finite")
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("max_cu must be a number (0-500; 0=unlimited)") from None
+    return round(max(0.0, min(f, 500.0)), 2)
+
+
+def guard_log_path(session_name: str) -> pathlib.Path:
+    return logs_dir() / f"{sanitize_session_name(session_name)}-guard.log"
+
+
+def parse_iso_utc(ts: Optional[str]) -> Optional[float]:
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def session_elapsed_min(rec: Dict[str, Any], now_ts: Optional[float] = None) -> float:
+    start_ep = parse_iso_utc(rec.get("started_at"))
+    if start_ep is None:
+        return 0.0
+    cur = time.time() if now_ts is None else float(now_ts)
+    return max(0.0, (cur - start_ep) / 60.0)
+
+
+def estimate_session_cu(
+    rec: Dict[str, Any],
+    elapsed_min: float,
+    usage_info: Optional[Dict[str, Any]] = None,
+) -> float:
+    elapsed_h = max(0.0, float(elapsed_min)) / 60.0
+    u = usage_info if isinstance(usage_info, dict) else {}
+    rate = _safe_float(u.get("rate_cu_hr"), None)
+    if not rate or rate <= 0:
+        rate = _safe_float(rec.get("start_rate_cu_hr"), None)
+    if not rate or rate <= 0:
+        gpu_key = str(rec.get("gpu") or "").strip().upper()
+        if gpu_key in GPU_NOMINAL_CU_HR:
+            rate = GPU_NOMINAL_CU_HR[gpu_key]
+        elif rec.get("tpu"):
+            rate = GPU_NOMINAL_CU_HR["TPU"]
+        else:
+            rate = 2.0
+    rate_est = elapsed_h * rate
+    start_bal = _safe_float(rec.get("start_balance_cu"), None)
+    cur_bal = _safe_float(u.get("balance_cu"), None)
+    assigns = _safe_int(u.get("assignments_count"), None)
+    if start_bal is not None and cur_bal is not None and (assigns is None or assigns <= 1):
+        bal_delta = max(0.0, start_bal - cur_bal)
+        if bal_delta > 0:
+            return max(bal_delta, rate_est)
+    return rate_est
 
 
 def send_notification(
@@ -825,10 +915,6 @@ def tail_remote_log(colab_bin: Optional[str], session_name: str, lines: int = 6)
     return clean_log_lines(r.stdout, max_lines=lines)
 
 
-def default_mutualist_path() -> pathlib.Path:
-    return state_dir() / "mutualist-endpoints.json"
-
-
 def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -886,9 +972,28 @@ def load_config() -> Dict[str, Any]:
     raw = load_json_file(config_path(), {})
     cfg = dict(DEFAULT_CONFIG)
     if isinstance(raw, dict):
-        cfg.update(raw)
+        for k, v in raw.items():
+            if k in DEFAULT_CONFIG:
+                cfg[k] = v
     if cfg.get("api_key_mode") not in ("fixed", "ephemeral"):
         cfg["api_key_mode"] = "fixed"
+    raw_rs = cfg.get("relay_sync", True)
+    if isinstance(raw_rs, bool):
+        cfg["relay_sync"] = raw_rs
+    elif isinstance(raw_rs, str):
+        cfg["relay_sync"] = raw_rs.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        cfg["relay_sync"] = bool(raw_rs)
+    cfg["relay_config_file"] = str(cfg.get("relay_config_file") or "").strip()
+    cfg["relay_bin"] = str(cfg.get("relay_bin") or "").strip()
+    try:
+        cfg["max_runtime_min"] = clamp_max_runtime_min(cfg.get("max_runtime_min", 120))
+    except ValueError:
+        cfg["max_runtime_min"] = 120
+    try:
+        cfg["max_cu"] = clamp_max_cu(cfg.get("max_cu", 20.0))
+    except ValueError:
+        cfg["max_cu"] = 20.0
     try:
         cfg["wait_interval_s"] = clamp_wait_interval_cfg(cfg.get("wait_interval_s", 60))
     except ValueError:
@@ -1157,7 +1262,7 @@ def append_history(entry: Dict[str, Any]) -> Dict[str, Any]:
     return safe
 
 
-def mark_history_stopped(history_id: Optional[int], session_name: str) -> None:
+def mark_history_stopped(history_id: Optional[int], session_name: str, reason: str = "") -> None:
     items = read_history()
     changed = False
     for item in reversed(items):
@@ -1166,6 +1271,8 @@ def mark_history_stopped(history_id: Optional[int], session_name: str) -> None:
         ):
             item["stopped_at"] = now_iso()
             item["status"] = "stopped"
+            if reason:
+                item["stop_reason"] = reason
             changed = True
             break
     if changed:
@@ -1203,7 +1310,7 @@ def save_presets(data: Dict[str, Dict[str, Any]]) -> None:
     atomic_write_json(presets_path(), data, mode=0o600)
 
 
-# --------------------------------------------------------------------------- sessions & mutualist sync
+# --------------------------------------------------------------------------- sessions & optional relay sync
 
 def list_sessions_state() -> List[Dict[str, Any]]:
     d = sessions_dir()
@@ -1248,47 +1355,336 @@ def delete_session_state(session_name: str) -> None:
         active_path().unlink()
 
 
-def mutualist_endpoint_entry(rec: Dict[str, Any]) -> Dict[str, Any]:
+def resolve_relay_config_path(cfg: Optional[Dict[str, Any]] = None) -> pathlib.Path:
+    cfg_val = str((cfg or {}).get("relay_config_file") or "").strip()
+    if cfg_val:
+        return pathlib.Path(cfg_val).expanduser()
+    env_cfg = os.environ.get("RELAY_CONFIG", "").strip()
+    if env_cfg:
+        return pathlib.Path(env_cfg).expanduser()
+    relay_home = os.environ.get("RELAY_HOME", "").strip()
+    if relay_home:
+        return pathlib.Path(relay_home).expanduser() / "config.json"
+    jd_home = os.environ.get("JUNK_DRAWER_HOME", "").strip()
+    jd_base = pathlib.Path(jd_home).expanduser() if jd_home else (pathlib.Path.home() / ".junk-drawer")
+    return jd_base / "relay" / "config.json"
+
+
+def find_relayctl(cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    cfg_bin = str((cfg or {}).get("relay_bin") or "").strip()
+    if cfg_bin:
+        p = pathlib.Path(cfg_bin).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    env_bin = os.environ.get("RELAY_BIN", "").strip()
+    if env_bin:
+        p = pathlib.Path(env_bin).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    found = shutil.which("relayctl")
+    if found:
+        return found
+    home = pathlib.Path.home()
+    candidates = [
+        home / ".gemini" / "config" / "plugins" / "relay" / "skills" / "relay:relay" / "bin" / "relayctl",
+        home / ".gemini" / "config" / "plugins" / "relay" / "skills" / "relay" / "bin" / "relayctl",
+        home / ".agents" / "skills" / "relay" / "bin" / "relayctl",
+    ]
+    claude_cache = home / ".claude" / "plugins" / "cache"
+    if claude_cache.is_dir():
+        try:
+            for fp in sorted(claude_cache.glob("*/relay/*/skills/relay/bin/relayctl"), reverse=True):
+                candidates.append(fp)
+        except OSError:
+            pass
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def relay_model_alias(session_name: str) -> str:
+    return f"colab-{session_name}"
+
+
+def relay_model_entry(rec: Dict[str, Any]) -> Dict[str, Any]:
+    gpu_lbl = str(rec.get("gpu") or rec.get("tpu") or "GPU")
+    recipe_lbl = str(rec.get("recipe") or "custom")
+    served = str(rec.get("served_model") or rec.get("model") or "")
+    raw_desc = f"Colab {gpu_lbl} ({recipe_lbl}) — {served} [colab-gpu]"
+    desc = re.sub(r"[\x00-\x1f\x7f]+", " ", raw_desc).strip()[:512]
     entry: Dict[str, Any] = {
-        "name": f"colab-{rec['session']}",
-        "runner": "builtin",
-        "base_url": rec["url"],
-        "model": rec["served_model"],
+        "description": desc,
+        "model": served,
+        "base_url": str(rec["url"]),
+        "wire_mode": "chat_bridge",
+        "max_concurrent": 2,
     }
-    if rec.get("api_key"):
-        entry["api_key"] = rec["api_key"]
+    api_key = str(rec.get("api_key") or "").strip()
+    if api_key:
+        entry["api_key"] = api_key
     return entry
 
 
-def _sync_single_mutualist_file(target: pathlib.Path, active_sessions: List[Dict[str, Any]], preserve_foreign: bool) -> None:
-    managed_prefix = "colab-"
-    foreign: List[Dict[str, Any]] = []
-    if preserve_foreign and target.exists():
-        existing = load_json_file(target, {})
-        if isinstance(existing, dict) and isinstance(existing.get("endpoints"), list):
-            for ep in existing["endpoints"]:
-                if isinstance(ep, dict) and not str(ep.get("name", "")).startswith(managed_prefix):
-                    foreign.append(ep)
-    managed = [mutualist_endpoint_entry(s) for s in active_sessions]
-    # Put live Colab endpoints first (highest priority) and preserve all user fallback endpoints behind them.
-    payload = {"endpoints": managed + foreign}
-    atomic_write_json(target, payload, mode=0o600)
+def _atomic_write_json_in_place(path: pathlib.Path, data: Any, mode: int = 0o600) -> None:
+    """Atomically replace an existing file without changing its parent directory permissions."""
+    content = json.dumps(data, indent=2, sort_keys=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.chmod(tmp_name, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
-def sync_mutualist(cfg: Dict[str, Any]) -> List[str]:
+def relay_status_summary(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    c = cfg if isinstance(cfg, dict) else load_config()
+    enabled = bool(c.get("relay_sync", True))
+    cfg_path = resolve_relay_config_path(c)
+    relayctl_path = find_relayctl(c)
+    if cfg_path.is_symlink():
+        return {
+            "available": False,
+            "enabled": enabled,
+            "status": "warning",
+            "config_path": str(cfg_path),
+            "relayctl": relayctl_path or "",
+            "synced_aliases": [],
+            "warning": f"relay config path is a symlink ({cfg_path}) — refusing to write; skipping relay sync",
+        }
+    if not cfg_path.exists():
+        return {
+            "available": False,
+            "enabled": enabled,
+            "status": "disabled" if not enabled else "missing",
+            "config_path": str(cfg_path),
+            "relayctl": relayctl_path or "",
+            "synced_aliases": [],
+            "warning": "" if not enabled else f"relay config not found ({cfg_path}) — skipping relay sync",
+        }
+    if not cfg_path.is_file():
+        return {
+            "available": False,
+            "enabled": enabled,
+            "status": "warning",
+            "config_path": str(cfg_path),
+            "relayctl": relayctl_path or "",
+            "synced_aliases": [],
+            "warning": f"relay config path is not a regular file ({cfg_path}) — skipping relay sync",
+        }
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+    except Exception as e:
+        return {
+            "available": False,
+            "enabled": enabled,
+            "status": "warning",
+            "config_path": str(cfg_path),
+            "relayctl": relayctl_path or "",
+            "synced_aliases": [],
+            "warning": f"failed to read relay config ({cfg_path}): {e}",
+        }
+    models_obj = data.get("models")
+    synced_aliases = (
+        sorted(k for k in models_obj.keys() if isinstance(k, str) and k.startswith("colab-"))
+        if isinstance(models_obj, dict)
+        else []
+    )
+    return {
+        "available": True,
+        "enabled": enabled,
+        "status": "disabled" if not enabled else "configured",
+        "config_path": str(cfg_path),
+        "relayctl": relayctl_path or "",
+        "synced_aliases": synced_aliases,
+        "warning": "",
+    }
+
+
+def _sync_relay_direct_json(
+    cfg_path: pathlib.Path,
+    desired: Dict[str, Dict[str, Any]],
+    stale_aliases: List[str],
+) -> None:
+    if cfg_path.is_symlink():
+        raise ValueError(f"relay config path is a symlink ({cfg_path})")
+    existing = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(existing, dict):
+        raise ValueError("relay config is not a JSON object")
+    next_data = dict(existing)
+    prev_models = existing.get("models")
+    next_models: Dict[str, Any] = {}
+    if isinstance(prev_models, dict):
+        for k, v in prev_models.items():
+            if not (isinstance(k, str) and k.startswith("colab-")):
+                next_models[k] = v
+    for alias, entry in desired.items():
+        next_models[alias] = entry
+    if next_models:
+        next_data["models"] = next_models
+    else:
+        next_data.pop("models", None)
+    stale_set = set(stale_aliases)
+    if isinstance(next_data.get("model"), str) and next_data["model"] in stale_set:
+        next_data.pop("model", None)
+    _atomic_write_json_in_place(cfg_path, next_data, mode=0o600)
+
+
+def sync_relay(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    cfg_path = resolve_relay_config_path(cfg)
+    relayctl_path = find_relayctl(cfg)
+    is_symlink = cfg_path.is_symlink()
+    exists_regular = (not is_symlink) and cfg_path.exists() and cfg_path.is_file()
+
+    if not cfg.get("relay_sync", True):
+        return {
+            "synced": False,
+            "status": "disabled",
+            "available": exists_regular,
+            "warning": "",
+            "config_path": str(cfg_path),
+            "relayctl": relayctl_path or "",
+            "aliases": [],
+        }
+    if is_symlink:
+        return {
+            "synced": False,
+            "status": "warning",
+            "available": False,
+            "warning": f"relay config path is a symlink ({cfg_path}) — refusing to write; skipping relay sync",
+            "config_path": str(cfg_path),
+            "relayctl": relayctl_path or "",
+            "aliases": [],
+        }
+    if not cfg_path.exists():
+        return {
+            "synced": False,
+            "status": "missing",
+            "available": False,
+            "warning": f"relay config not found ({cfg_path}) — skipping relay sync",
+            "config_path": str(cfg_path),
+            "relayctl": relayctl_path or "",
+            "aliases": [],
+        }
+    if not cfg_path.is_file():
+        return {
+            "synced": False,
+            "status": "warning",
+            "available": False,
+            "warning": f"relay config path is not a regular file ({cfg_path}) — skipping relay sync",
+            "config_path": str(cfg_path),
+            "relayctl": relayctl_path or "",
+            "aliases": [],
+        }
+
+    try:
+        existing_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(existing_data, dict):
+            raise ValueError("expected a JSON object")
+    except Exception as e:
+        return {
+            "synced": False,
+            "status": "warning",
+            "available": False,
+            "warning": f"failed to read relay config ({cfg_path}): {e} — skipping relay sync",
+            "config_path": str(cfg_path),
+            "relayctl": relayctl_path or "",
+            "aliases": [],
+        }
+
     sessions = list_sessions_state()
-    written: List[str] = []
-    default_fp = default_mutualist_path()
-    _sync_single_mutualist_file(default_fp, sessions, preserve_foreign=False)
-    written.append(str(default_fp))
+    desired: Dict[str, Dict[str, Any]] = {}
+    for s in sessions:
+        desired[relay_model_alias(s["session"])] = relay_model_entry(s)
 
-    custom = str(cfg.get("mutualist_endpoints_file", "")).strip()
-    if custom:
-        custom_fp = pathlib.Path(custom).expanduser()
-        if custom_fp.resolve() != default_fp.resolve():
-            _sync_single_mutualist_file(custom_fp, sessions, preserve_foreign=True)
-            written.append(str(custom_fp))
-    return written
+    existing_models = existing_data.get("models")
+    existing_colab = (
+        [k for k in existing_models.keys() if isinstance(k, str) and k.startswith("colab-")]
+        if isinstance(existing_models, dict)
+        else []
+    )
+    stale_aliases = [k for k in existing_colab if k not in desired]
+
+    used_relayctl = False
+    if relayctl_path:
+        relayctl_ok = True
+        relay_env = dict(os.environ)
+        relay_env["RELAY_CONFIG"] = str(cfg_path)
+        try:
+            for alias, entry in desired.items():
+                argv = [
+                    relayctl_path,
+                    "models",
+                    "add",
+                    alias,
+                    "--description",
+                    entry["description"],
+                    "--model",
+                    entry["model"],
+                    "--base-url",
+                    entry["base_url"],
+                    "--wire-mode",
+                    str(entry["wire_mode"]),
+                    "--max-concurrent",
+                    str(entry["max_concurrent"]),
+                    "--json",
+                ]
+                stdin_text: Optional[str] = None
+                if entry.get("api_key"):
+                    argv.append("--api-key-stdin")
+                    stdin_text = entry["api_key"] + "\n"
+                r = run_cmd(argv, input_text=stdin_text, check=False, timeout=10.0, env=relay_env)
+                if r.returncode != 0:
+                    relayctl_ok = False
+                    break
+            if relayctl_ok:
+                for stale in stale_aliases:
+                    r = run_cmd(
+                        [relayctl_path, "models", "rm", stale, "--json"],
+                        check=False,
+                        timeout=10.0,
+                        env=relay_env,
+                    )
+                    if r.returncode != 0:
+                        relayctl_ok = False
+                        break
+        except Exception:
+            relayctl_ok = False
+        used_relayctl = relayctl_ok
+
+    if not used_relayctl:
+        try:
+            _sync_relay_direct_json(cfg_path, desired, stale_aliases)
+        except Exception as e:
+            return {
+                "synced": False,
+                "status": "warning",
+                "available": True,
+                "warning": f"relay sync failed ({cfg_path}): {e}",
+                "config_path": str(cfg_path),
+                "relayctl": relayctl_path or "",
+                "aliases": [],
+            }
+
+    return {
+        "synced": True,
+        "status": "synced",
+        "available": True,
+        "method": "relayctl" if used_relayctl else "direct",
+        "warning": "",
+        "config_path": str(cfg_path),
+        "relayctl": relayctl_path or "",
+        "aliases": sorted(desired.keys()),
+        "removed": sorted(stale_aliases),
+    }
 
 
 # --------------------------------------------------------------------------- remote bootstrap builder
@@ -1362,6 +1758,7 @@ def build_remote_script(
     drive_cache: bool,
     session_name: str,
     custom_cmd: str = "",
+    max_runtime_min: int = 0,
 ) -> str:
     backend = recipe.get("backend", "vllm")
     packages = list(recipe.get("packages") or [])
@@ -1682,6 +2079,14 @@ def build_remote_script(
             if not _ENV_NAME_RE.match(k_str):
                 raise ValueError(f"Invalid env var name in recipe: {k_str!r}")
             lines.append(f"export {k_str}={shlex.quote(str(env_v))}")
+    safety_timer_lines: List[str] = []
+    eff_rt_min = max(0, int(max_runtime_min or 0))
+    if eff_rt_min > 0:
+        safety_secs = eff_rt_min * 60 + 60
+        safety_timer_lines = [
+            "SERVER_PID=$$",
+            f'(sleep {safety_secs}; kill "$SERVER_PID" 2>/dev/null || true) </dev/null >/dev/null 2>&1 &',
+        ]
     lines += [
         "__COLAB_GPU_ENV__",
         f"chmod 600 {shlex.quote(env_file)}",
@@ -1693,6 +2098,7 @@ def build_remote_script(
         f"echo '[stage] GPU check:' && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || true",
         *install_block,
         f"echo '[stage] Starting {backend} for {model} on port {remote_port}...'",
+        *safety_timer_lines,
         f"exec {cmd_str}",
         "__COLAB_GPU_RUNNER__",
         f"chmod 700 {shlex.quote(runner_file)}",
@@ -2282,7 +2688,7 @@ def stop_remote_session(target: str) -> Dict[str, Any]:
             "target": cleaned,
             "stopped": [],
             "warnings": warnings,
-            "mutualist_files": [],
+            "relay_sync": None,
         }
 
     # Resolve candidate local session names from both `cleaned` and cached server-state entries matching `cleaned`
@@ -2309,6 +2715,12 @@ def stop_remote_session(target: str) -> Dict[str, Any]:
         sname = str(rec.get("session") or "")
         if sname and sname in candidates:
             matched_any = True
+            gpid = _safe_int(rec.get("guard_pid"), None)
+            if gpid and gpid != os.getpid() and pid_alive(gpid):
+                try:
+                    terminate_process_group(gpid, wait_s=0.4)
+                except OSError as e:
+                    warnings.append(f"kill guard {gpid}: {e}")
             pid = rec.get("tunnel_pid")
             if pid_alive(pid):
                 try:
@@ -2321,14 +2733,14 @@ def stop_remote_session(target: str) -> Dict[str, Any]:
     if not matched_any:
         cleanup_ssh_control_socket(cleaned)
 
-    synced = sync_mutualist(cfg)
+    relay_res = sync_relay(cfg)
     prune_server_state_targets(candidates)
     return {
         "ok": True,
         "target": cleaned,
         "stopped": [cleaned],
         "warnings": warnings,
-        "mutualist_files": synced,
+        "relay_sync": relay_res,
     }
 
 
@@ -2432,6 +2844,179 @@ def run_cmd(
     return subprocess.CompletedProcess(argv, returncode=proc.returncode, stdout=stdout, stderr=stderr)
 
 
+def _capture_usage_best_effort(colab_bin: Optional[str], timeout: float = 6.0) -> Dict[str, Any]:
+    if colab_bin:
+        try:
+            r = run_cmd([colab_bin, "usage"], check=False, timeout=timeout, env=colab_env(force_file_token=True))
+            if r.returncode == 0:
+                parsed = parse_usage_output(r.stdout)
+                if parsed.get("balance_cu") is not None or parsed.get("rate_cu_hr") is not None:
+                    return parsed
+        except Exception:
+            pass
+    try:
+        ss = read_server_state_enriched()
+        if isinstance(ss, dict) and isinstance(ss.get("usage"), dict):
+            u = ss["usage"]
+            if u.get("balance_cu") is not None or u.get("rate_cu_hr") is not None:
+                return dict(u)
+    except Exception:
+        pass
+    return _empty_usage()
+
+
+def spawn_session_guard(session_name: str, poll_interval: Optional[float] = None) -> Optional[int]:
+    ensure_private_dir(logs_dir())
+    glog = guard_log_path(session_name)
+    argv = [sys.executable, str(SCRIPT_PATH), "_guard", "--session", session_name]
+    if poll_interval is not None:
+        argv += ["--poll-interval", str(poll_interval)]
+    try:
+        fd = os.open(str(glog), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.chmod(glog, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "ab") as log_fh:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                env=dict(os.environ),
+                start_new_session=True,
+            )
+        return proc.pid
+    except OSError:
+        return None
+
+
+def _guard_log_append(glog: pathlib.Path, msg: str) -> None:
+    try:
+        ensure_private_dir(glog.parent)
+        fd = os.open(str(glog), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(f"[{now_iso()}] {msg}\n")
+    except OSError:
+        pass
+
+
+def cmd_guard(args: argparse.Namespace) -> int:
+    """Lightweight per-session watchdog for runtime & CU budget guardrails (exits on stop)."""
+    session_name = sanitize_session_name(args.session)
+    glog = guard_log_path(session_name)
+    if args.poll_interval is not None:
+        poll_interval = max(0.2, float(args.poll_interval))
+    else:
+        env_poll = _safe_float(os.environ.get("COLAB_GPU_GUARD_POLL_INTERVAL"), None)
+        poll_interval = max(0.2, env_poll if env_poll is not None else 60.0)
+
+    stop_requested = False
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            pass
+
+    _guard_log_append(glog, f"guard started for session={session_name} pid={os.getpid()} poll={poll_interval:g}s")
+
+    while not stop_requested:
+        rec = get_session_state(session_name)
+        if not rec:
+            _guard_log_append(glog, f"session {session_name} missing from state; guard exiting.")
+            return 0
+
+        try:
+            max_rt = clamp_max_runtime_min(rec.get("max_runtime_min", 0))
+        except ValueError:
+            max_rt = 0
+        try:
+            max_cu = clamp_max_cu(rec.get("max_cu", 0.0))
+        except ValueError:
+            max_cu = 0.0
+
+        if max_rt <= 0 and max_cu <= 0.0:
+            _guard_log_append(glog, f"session {session_name} has no active limits; guard exiting.")
+            return 0
+
+        cfg = load_config()
+        colab_bin = resolve_colab_bin(cfg)
+        elapsed_min = session_elapsed_min(rec)
+
+        trigger_reason = ""
+        if max_rt > 0 and elapsed_min >= max_rt:
+            trigger_reason = f"auto-stop: max_runtime_min reached ({elapsed_min:.1f}/{max_rt} min)"
+        elif max_cu > 0:
+            usage_info = _capture_usage_best_effort(colab_bin, timeout=8.0)
+            est_cu = estimate_session_cu(rec, elapsed_min, usage_info)
+            if est_cu >= max_cu:
+                trigger_reason = f"auto-stop: max_cu reached ({est_cu:.2f}/{max_cu:.2f} CU)"
+
+        if trigger_reason:
+            _guard_log_append(glog, trigger_reason)
+            try:
+                send_notification(
+                    title=f"colab-gpu: auto-stopped {session_name}",
+                    message=trigger_reason,
+                    cfg=cfg,
+                    meta={
+                        "session": session_name,
+                        "gpu": str(rec.get("gpu") or rec.get("tpu") or ""),
+                        "model": str(rec.get("served_model") or rec.get("model") or ""),
+                        "url": str(rec.get("url") or ""),
+                    },
+                )
+            except Exception:
+                pass
+            try:
+                deploy_down(
+                    session_name=session_name,
+                    stop_all=False,
+                    include_remote=False,
+                    stop_reason=trigger_reason,
+                )
+            except Exception as e:
+                _guard_log_append(glog, f"deploy_down error: {e}")
+            return 0
+
+        if not pid_alive(rec.get("tunnel_pid")) and colab_bin:
+            try:
+                r_sess = run_cmd([colab_bin, "sessions"], check=False, timeout=10.0, env=colab_env(force_file_token=True))
+                if r_sess.returncode == 0:
+                    remote_list = parse_colab_sessions(r_sess.stdout, [rec])
+                    if not any(s.get("name") == session_name for s in remote_list):
+                        _guard_log_append(glog, f"tunnel dead and remote session {session_name} gone; cleaning up.")
+                        cleanup_ssh_control_socket(session_name)
+                        delete_session_state(session_name)
+                        mark_history_stopped(rec.get("history_id"), session_name, reason="remote session disappeared")
+                        sync_relay(cfg)
+                        invalidate_server_state_cache()
+                        return 0
+            except Exception:
+                pass
+
+        sleep_s = poll_interval
+        if max_rt > 0:
+            rem_s = max(0.0, (max_rt - elapsed_min) * 60.0)
+            sleep_s = min(sleep_s, rem_s)
+        sleep_s = max(0.2, sleep_s)
+
+        sleep_deadline = time.monotonic() + sleep_s
+        while not stop_requested:
+            left = sleep_deadline - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(0.5, left))
+
+    _guard_log_append(glog, f"guard received signal; exiting for session={session_name}.")
+    return 0
+
+
 # --------------------------------------------------------------------------- core actions
 
 def deploy_up(
@@ -2454,10 +3039,23 @@ def deploy_up(
     wait_gpu: bool = False,
     wait_interval_s: Optional[float] = None,
     wait_max_min: Optional[float] = None,
+    max_runtime_min: Optional[int] = None,
+    max_cu: Optional[float] = None,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     cfg = load_config()
     recipe = load_recipe(recipe_name)
+
+    eff_max_runtime_min = (
+        clamp_max_runtime_min(max_runtime_min)
+        if max_runtime_min is not None
+        else clamp_max_runtime_min(cfg.get("max_runtime_min", 120))
+    )
+    eff_max_cu = (
+        clamp_max_cu(max_cu)
+        if max_cu is not None
+        else clamp_max_cu(cfg.get("max_cu", 20.0))
+    )
 
     if wait_interval_s is not None:
         eff_wait_interval = max(0.1, min(float(wait_interval_s), 600.0))
@@ -2527,6 +3125,7 @@ def deploy_up(
             drive_cache=resolved_drive,
             session_name=resolved_session,
             custom_cmd=custom_cmd,
+            max_runtime_min=eff_max_runtime_min,
         )
         plan: Dict[str, Any] = {
             "dry_run": True,
@@ -2544,6 +3143,8 @@ def deploy_up(
             "url": base_url,
             "api_key": resolved_key,
             "extra_args": merged_extra,
+            "max_runtime_min": eff_max_runtime_min,
+            "max_cu": eff_max_cu,
             "remote_script": remote_script,
         }
         if drive_cache_notice:
@@ -2772,6 +3373,7 @@ def deploy_up(
             drive_cache=resolved_drive,
             session_name=resolved_session,
             custom_cmd=custom_cmd,
+            max_runtime_min=eff_max_runtime_min,
         )
 
         # 2. Optional Google Drive mount
@@ -2987,7 +3589,8 @@ def deploy_up(
                 pass
         clear_progress()
 
-    # 6. Persist history, active state, and mutualist endpoints
+    # 6. Persist history, active state, optional per-session budget guard, and optional relay sync
+    start_usage = _capture_usage_best_effort(colab_bin, timeout=5.0)
     hist = append_history({
         "session": resolved_session,
         "preset": preset_name or "",
@@ -3003,10 +3606,12 @@ def deploy_up(
         "remote_port": resolved_rport,
         "extra_args": list(extra_args or []),
         "custom_cmd": custom_cmd,
+        "max_runtime_min": eff_max_runtime_min,
+        "max_cu": eff_max_cu,
         "status": "ready" if ready else "starting",
     })
 
-    rec = {
+    rec: Dict[str, Any] = {
         "session": resolved_session,
         "history_id": hist["id"],
         "recipe": recipe["name"],
@@ -3026,15 +3631,26 @@ def deploy_up(
         "ready": ready,
         "last_probe": last_probe,
         "started_at": now_iso(),
+        "max_runtime_min": eff_max_runtime_min,
+        "max_cu": eff_max_cu,
+        "start_balance_cu": start_usage.get("balance_cu"),
+        "start_rate_cu_hr": start_usage.get("rate_cu_hr"),
+        "guard_pid": None,
+        "guard_log": str(guard_log_path(resolved_session)),
     }
     if wait_gpu:
         rec["waited_rounds"] = wait_round
     if drive_cache_notice:
         rec["drive_cache_notice"] = drive_cache_notice
     save_session_state(rec)
+    if eff_max_runtime_min > 0 or eff_max_cu > 0:
+        gpid = spawn_session_guard(resolved_session)
+        if gpid:
+            rec["guard_pid"] = gpid
+            save_session_state(rec)
     invalidate_server_state_cache()
-    synced = sync_mutualist(cfg)
-    rec["mutualist_files"] = synced
+    relay_res = sync_relay(cfg)
+    rec["relay_sync"] = relay_res
     write_last_deploy(
         status="ok",
         session=resolved_session,
@@ -3056,6 +3672,7 @@ def deploy_down(
     session_name: Optional[str] = None,
     stop_all: bool = False,
     include_remote: bool = False,
+    stop_reason: str = "",
 ) -> Dict[str, Any]:
     cfg = load_config()
     colab_bin = resolve_colab_bin(cfg)
@@ -3080,12 +3697,18 @@ def deploy_down(
                 stopped.append(session_name)
             else:
                 warnings.append((r.stderr or r.stdout).strip())
-        synced = sync_mutualist(cfg)
+        relay_res = sync_relay(cfg)
         invalidate_server_state_cache()
-        return {"stopped": stopped, "stopped_remote": stopped_remote, "warnings": warnings, "mutualist_files": synced}
+        return {"stopped": stopped, "stopped_remote": stopped_remote, "warnings": warnings, "relay_sync": relay_res}
 
     for rec in targets:
         sname = rec["session"]
+        gpid = _safe_int(rec.get("guard_pid"), None)
+        if gpid and gpid != os.getpid() and pid_alive(gpid):
+            try:
+                terminate_process_group(gpid, wait_s=0.4)
+            except OSError as e:
+                warnings.append(f"kill guard {gpid}: {e}")
         pid = rec.get("tunnel_pid")
         if pid_alive(pid):
             try:
@@ -3098,7 +3721,7 @@ def deploy_down(
             if r.returncode != 0:
                 warnings.append(f"colab stop {sname}: {(r.stderr or r.stdout).strip()}")
         delete_session_state(sname)
-        mark_history_stopped(rec.get("history_id"), sname)
+        mark_history_stopped(rec.get("history_id"), sname, reason=stop_reason)
         stopped.append(sname)
 
     if stop_all and include_remote and colab_bin:
@@ -3125,9 +3748,9 @@ def deploy_down(
             err_txt = strip_keyring_warnings(r_list.stderr or r_list.stdout)
             warnings.append(f"colab sessions: {err_txt or f'exit {r_list.returncode}'}")
 
-    synced = sync_mutualist(cfg)
+    relay_res = sync_relay(cfg)
     invalidate_server_state_cache()
-    return {"stopped": stopped, "stopped_remote": stopped_remote, "warnings": warnings, "mutualist_files": synced}
+    return {"stopped": stopped, "stopped_remote": stopped_remote, "warnings": warnings, "relay_sync": relay_res}
 
 
 def cancel_deploy() -> Dict[str, Any]:
@@ -3209,6 +3832,12 @@ def collect_status(session_name: Optional[str] = None, local_only: bool = False)
     colab_bin = resolve_colab_bin(cfg)
     sessions = [get_session_state(session_name)] if session_name else list_sessions_state()
     sessions = [s for s in sessions if s]
+    cached_ss = read_server_state_enriched()
+    cached_usage = (
+        cached_ss.get("usage")
+        if isinstance(cached_ss, dict) and isinstance(cached_ss.get("usage"), dict)
+        else None
+    )
 
     rows: List[Dict[str, Any]] = []
     for rec in sessions:
@@ -3230,6 +3859,22 @@ def collect_status(session_name: Optional[str] = None, local_only: bool = False)
             )
             if r.returncode == 0:
                 gpu_info = r.stdout.strip()
+        elapsed_raw = session_elapsed_min(rec)
+        elapsed_min = round(elapsed_raw, 1)
+        try:
+            max_rt = clamp_max_runtime_min(rec.get("max_runtime_min", 0))
+        except ValueError:
+            max_rt = 0
+        remaining_min = round(max(0.0, max_rt - elapsed_raw), 1) if max_rt > 0 else None
+        try:
+            max_c = clamp_max_cu(rec.get("max_cu", 0.0))
+        except ValueError:
+            max_c = 0.0
+        est_cu_raw = estimate_session_cu(rec, elapsed_raw, cached_usage)
+        est_cu_spent = round(est_cu_raw, 2)
+        remaining_cu = round(max(0.0, max_c - est_cu_raw), 2) if max_c > 0 else None
+        gpid = _safe_int(rec.get("guard_pid"), None)
+        guard_alive = bool(gpid and pid_alive(gpid))
         rows.append({
             "session": rec["session"],
             "recipe": rec.get("recipe"),
@@ -3244,6 +3889,14 @@ def collect_status(session_name: Optional[str] = None, local_only: bool = False)
             "nvidia_smi": gpu_info,
             "started_at": rec.get("started_at"),
             "history_id": rec.get("history_id"),
+            "elapsed_min": elapsed_min,
+            "max_runtime_min": max_rt,
+            "remaining_min": remaining_min,
+            "max_cu": max_c,
+            "est_cu_spent": est_cu_spent,
+            "remaining_cu": remaining_cu,
+            "guard_pid": gpid,
+            "guard_alive": guard_alive,
         })
     return {"active": rows, "count": len(rows)}
 
@@ -3304,10 +3957,24 @@ def check_doctor(local_only: bool = False) -> Dict[str, Any]:
         "status": "PASS" if (os.environ.get("HF_TOKEN") or cfg.get("hf_token")) else "INFO",
         "detail": "configured" if (os.environ.get("HF_TOKEN") or cfg.get("hf_token")) else "not set (optional; needed for gated HF models)",
     })
+    rs = relay_status_summary(cfg)
+    if not rs["enabled"]:
+        relay_chk_status = "INFO"
+        relay_chk_detail = "disabled"
+    elif rs["status"] == "configured":
+        relay_chk_status = "PASS"
+        relay_chk_detail = f"configured ({rs['config_path']})"
+    elif rs["status"] == "warning":
+        relay_chk_status = "WARN"
+        relay_chk_detail = rs["warning"]
+    else:
+        relay_chk_status = "INFO"
+        relay_chk_detail = f"not configured (optional; {rs['config_path']})"
     checks.append({
-        "name": "mutualist-endpoints",
-        "status": "PASS",
-        "detail": str(cfg.get("mutualist_endpoints_file") or default_mutualist_path()),
+        "name": "relay-sync",
+        "status": relay_chk_status,
+        "ok": True,
+        "detail": relay_chk_detail,
     })
 
     ok = all(c["status"] != "FAIL" for c in checks)
@@ -3324,8 +3991,22 @@ def print_connection_summary(rec: Dict[str, Any], reveal: bool = True) -> None:
     print(f"Model   : {rec.get('served_model') or rec.get('model')}")
     print(f"API Key : {key_show}")
     print(f"Ready   : {'yes' if rec.get('ready') else 'starting (' + str(rec.get('last_probe', '')) + ')'}")
-    if rec.get("mutualist_files"):
-        print(f"Mutualist endpoints_file: {rec['mutualist_files'][-1]}")
+    max_rt = _safe_int(rec.get("max_runtime_min"), 0) or 0
+    max_c = _safe_float(rec.get("max_cu"), 0.0) or 0.0
+    if max_rt > 0 or max_c > 0:
+        bparts = []
+        if max_rt > 0:
+            bparts.append(f"{max_rt} min")
+        if max_c > 0:
+            bparts.append(f"{max_c:g} CU")
+        gpid = rec.get("guard_pid")
+        gtag = f" (guard pid {gpid})" if gpid else ""
+        print(f"Budget  : auto-stop at {' / '.join(bparts)}{gtag}")
+    else:
+        print("Budget  : unlimited")
+    rs = rec.get("relay_sync")
+    if isinstance(rs, dict) and rs.get("synced"):
+        print(f"Relay   : {relay_model_alias(rec['session'])} ({rs.get('config_path', '')})")
 
 
 def cmd_progress(args: argparse.Namespace) -> int:
@@ -3374,7 +4055,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         "doctor": check_doctor(local_only=True),
         "recipes": list_recipes(),
         "config": masked_cfg,
-        "mutualist_path": str(cfg.get("mutualist_endpoints_file") or default_mutualist_path()),
+        "relay_status": relay_status_summary(cfg),
         "gpu_busy": read_gpu_busy(),
         "server_state": read_server_state_enriched(),
     }
@@ -3616,8 +4297,8 @@ def cmd_login(args: argparse.Namespace) -> int:
             print(f"error: invalid GPU {g}", file=sys.stderr)
             return 2
         cfg["default_gpu"] = g
-    if args.mutualist_endpoints is not None:
-        cfg["mutualist_endpoints_file"] = args.mutualist_endpoints.strip()
+    if args.relay_config is not None:
+        cfg["relay_config_file"] = args.relay_config.strip()
     if args.drive_cache is not None:
         cfg["drive_cache"] = args.drive_cache
     save_config(cfg)
@@ -3644,7 +4325,7 @@ def cmd_login(args: argparse.Namespace) -> int:
     print(f"  default_gpu     : {cfg['default_gpu']}")
     print(f"  api_key_mode    : {cfg['api_key_mode']} ({mask_secret(cfg.get('api_key', ''))})")
     print(f"  hf_token        : {mask_secret(cfg.get('hf_token', ''))}")
-    print(f"  mutualist_file  : {cfg.get('mutualist_endpoints_file') or default_mutualist_path()}")
+    print(f"  relay_sync      : {cfg.get('relay_sync', True)} ({resolve_relay_config_path(cfg)})")
     return 0
 
 
@@ -3684,6 +4365,8 @@ def spawn_detached_deploy(args: argparse.Namespace, high_mem: Optional[bool], dr
         wait_gpu=bool(getattr(args, "wait_gpu", False)),
         wait_interval_s=getattr(args, "wait_interval", None),
         wait_max_min=getattr(args, "wait_max_min", None),
+        max_runtime_min=getattr(args, "max_runtime_min", None),
+        max_cu=getattr(args, "max_cu", None),
         dry_run=True,
     )
 
@@ -3725,6 +4408,10 @@ def spawn_detached_deploy(args: argparse.Namespace, high_mem: Optional[bool], dr
         child_argv += ["--wait-interval", str(args.wait_interval)]
     if getattr(args, "wait_max_min", None) is not None:
         child_argv += ["--wait-max-min", str(args.wait_max_min)]
+    if getattr(args, "max_runtime_min", None) is not None:
+        child_argv += ["--max-runtime-min", str(args.max_runtime_min)]
+    if getattr(args, "max_cu", None) is not None:
+        child_argv += ["--max-cu", str(args.max_cu)]
 
     ensure_private_dir(logs_dir())
     worker_log = logs_dir() / "deploy-worker.log"
@@ -3821,6 +4508,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         wait_gpu=bool(getattr(args, "wait_gpu", False)),
         wait_interval_s=getattr(args, "wait_interval", None),
         wait_max_min=getattr(args, "wait_max_min", None),
+        max_runtime_min=getattr(args, "max_runtime_min", None),
+        max_cu=getattr(args, "max_cu", None),
         dry_run=args.dry_run,
     )
     is_detached_worker = os.environ.get("COLAB_GPU_DETACHED_WORKER") == "1"
@@ -3839,6 +4528,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         if rec.get("drive_cache_notice"):
             sys.stderr.write(f"colab-gpu: {rec['drive_cache_notice']}\n")
         print_connection_summary(rec, reveal=not is_detached_worker)
+        rs = rec.get("relay_sync")
+        if isinstance(rs, dict) and rs.get("warning"):
+            print(f"warning: {rs['warning']}", file=sys.stderr)
     return 0
 
 
@@ -3882,6 +4574,18 @@ def cmd_status(args: argparse.Namespace) -> int:
         tun = "up" if row["tunnel_alive"] else "DOWN"
         http = "ready" if row["http_ready"] else row["http_status"]
         print(f"{row['session']}  [{row['gpu']}]  model={row['model']}  url={row['url']}  tunnel={tun}  api={http}")
+        bparts = []
+        if row.get("max_runtime_min", 0) > 0:
+            bparts.append(f"time {row['elapsed_min']:.1f}/{row['max_runtime_min']}m ({row['remaining_min']:.1f}m left)")
+        else:
+            bparts.append(f"elapsed {row['elapsed_min']:.1f}m")
+        if row.get("max_cu", 0.0) > 0:
+            bparts.append(f"CU ~{row['est_cu_spent']:.2f}/{row['max_cu']:g} ({row['remaining_cu']:.2f} left)")
+        else:
+            bparts.append(f"CU ~{row['est_cu_spent']:.2f}")
+        if row.get("max_runtime_min", 0) > 0 or row.get("max_cu", 0.0) > 0:
+            bparts.append("guard=on" if row.get("guard_alive") else "guard=off")
+        print(f"  budget: {' · '.join(bparts)}")
         if row.get("nvidia_smi"):
             print(f"  nvidia-smi: {row['nvidia_smi']}")
     return 0
@@ -3928,19 +4632,23 @@ def cmd_info(args: argparse.Namespace) -> int:
         else:
             print("No active deployment.", file=sys.stderr)
         return 1
+    cfg = load_config()
+    alias = relay_model_alias(rec["session"])
     payload = {
         "session": rec["session"],
         "url": rec["url"],
         "base_url": rec["url"],
         "model": rec.get("served_model") or rec.get("model"),
-        "api_key": rec.get("api_key", "") if (args.reveal or args.json or args.env or args.mutualist) else mask_secret(str(rec.get("api_key", ""))),
+        "api_key": rec.get("api_key", "") if (args.reveal or args.json or args.env or args.relay) else mask_secret(str(rec.get("api_key", ""))),
         "gpu": rec.get("gpu") or rec.get("tpu"),
         "recipe": rec.get("recipe"),
         "local_port": rec.get("local_port"),
-        "mutualist_endpoints_file": str(load_config().get("mutualist_endpoints_file") or default_mutualist_path()),
+        "relay_alias": alias,
+        "relay_config_path": str(resolve_relay_config_path(cfg)),
+        "relay_sync": bool(cfg.get("relay_sync", True)),
     }
-    if args.mutualist:
-        print(json.dumps({"endpoints": [mutualist_endpoint_entry(rec)]}, indent=2))
+    if args.relay:
+        print(json.dumps({alias: relay_model_entry(rec)}, indent=2))
         return 0
     if args.env:
         print(f"export OPENAI_BASE_URL={shlex.quote(payload['url'])}")
@@ -3969,6 +4677,9 @@ def cmd_down(args: argparse.Namespace) -> int:
                 print(f"Stopped on Colab: {res['target']}")
             for w in res["warnings"]:
                 print(f"warning: {w}", file=sys.stderr)
+            rs = res.get("relay_sync")
+            if isinstance(rs, dict) and rs.get("warning"):
+                print(f"warning: {rs['warning']}", file=sys.stderr)
         return 0 if res["ok"] else 1
 
     res = deploy_down(
@@ -3985,6 +4696,9 @@ def cmd_down(args: argparse.Namespace) -> int:
             print("No active deployments to stop.")
         for w in res["warnings"]:
             print(f"warning: {w}", file=sys.stderr)
+        rs = res.get("relay_sync")
+        if isinstance(rs, dict) and rs.get("warning"):
+            print(f"warning: {rs['warning']}", file=sys.stderr)
     return 0
 
 
@@ -4061,6 +4775,9 @@ def cmd_replay(args: argparse.Namespace) -> int:
         print(f"[dry-run replay #{item['id']}] session={rec['session']} recipe={rec['recipe']} gpu={rec['gpu'] or rec['tpu']} model={rec['model']} url={rec['url']}")
     else:
         print_connection_summary(rec, reveal=True)
+        rs = rec.get("relay_sync")
+        if isinstance(rs, dict) and rs.get("warning"):
+            print(f"warning: {rs['warning']}", file=sys.stderr)
     return 0
 
 
@@ -4165,6 +4882,9 @@ def cmd_preset(args: argparse.Namespace) -> int:
             print(f"[dry-run preset {args.name}] session={rec['session']} gpu={rec['gpu']} model={rec['model']} url={rec['url']}")
         else:
             print_connection_summary(rec, reveal=True)
+            rs = rec.get("relay_sync")
+            if isinstance(rs, dict) and rs.get("warning"):
+                print(f"warning: {rs['warning']}", file=sys.stderr)
         return 0
     return 1
 
@@ -4209,8 +4929,22 @@ def cmd_config(args: argparse.Namespace) -> int:
             return 2
         if k == "default_port":
             cfg[k] = int(v)
-        elif k == "drive_cache":
-            cfg[k] = v.lower() in ("1", "true", "yes", "on")
+        elif k in ("drive_cache", "relay_sync"):
+            cfg[k] = v.strip().lower() in ("1", "true", "yes", "on")
+        elif k in ("relay_config_file", "relay_bin"):
+            cfg[k] = v.strip()
+        elif k == "max_runtime_min":
+            try:
+                cfg[k] = clamp_max_runtime_min(v)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+        elif k == "max_cu":
+            try:
+                cfg[k] = clamp_max_cu(v)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
         elif k == "default_gpu":
             g = v.strip().upper()
             if g not in VALID_GPU_CHOICES:
@@ -4255,8 +4989,10 @@ def cmd_config(args: argparse.Namespace) -> int:
         else:
             cfg[k] = v
         save_config(cfg)
-        if k == "mutualist_endpoints_file":
-            sync_mutualist(cfg)
+        if k in ("relay_config_file", "relay_sync", "relay_bin") and cfg.get("relay_sync"):
+            rs = sync_relay(cfg)
+            if rs.get("warning"):
+                print(f"warning: {rs['warning']}", file=sys.stderr)
         if k in ("api_key", "hf_token"):
             shown_v: Any = mask_secret(str(cfg[k]))
         elif k == "notify_webhook":
@@ -4273,25 +5009,51 @@ def cmd_config(args: argparse.Namespace) -> int:
     return 1
 
 
-def cmd_mutualist(args: argparse.Namespace) -> int:
+def cmd_relay(args: argparse.Namespace) -> int:
     cfg = load_config()
-    if args.m_action == "path":
-        print(cfg.get("mutualist_endpoints_file") or default_mutualist_path())
-        return 0
-    if args.m_action == "sync":
-        if args.file:
-            cfg["mutualist_endpoints_file"] = str(pathlib.Path(args.file).expanduser())
-            save_config(cfg)
-        files = sync_mutualist(cfg)
-        print(json.dumps({"synced": files}, indent=2))
-        return 0
-    if args.m_action == "show":
-        target = pathlib.Path(cfg.get("mutualist_endpoints_file") or default_mutualist_path()).expanduser()
-        if not target.exists():
-            print(json.dumps({"endpoints": []}, indent=2))
+    action = getattr(args, "r_action", None) or "status"
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "status":
+        summary = relay_status_summary(cfg)
+        if as_json:
+            print(json.dumps(summary, indent=2))
         else:
-            print(target.read_text(encoding="utf-8").rstrip())
+            print(f"Relay sync  : {'enabled' if summary['enabled'] else 'disabled'} ({summary['status']})")
+            print(f"Available   : {'yes' if summary['available'] else 'no'}")
+            print(f"Config path : {summary['config_path']}")
+            print(f"relayctl    : {summary['relayctl'] or '(not found)'}")
+            print(f"Aliases     : {', '.join(summary['synced_aliases']) if summary['synced_aliases'] else '(none)'}")
+            if summary.get("warning"):
+                print(f"warning: {summary['warning']}", file=sys.stderr)
         return 0
+
+    if action == "show":
+        models = {
+            relay_model_alias(s["session"]): relay_model_entry(s)
+            for s in list_sessions_state()
+        }
+        print(json.dumps({"models": models}, indent=2))
+        return 0
+
+    if action == "sync":
+        cfg_override = getattr(args, "config", None)
+        if cfg_override:
+            cfg["relay_config_file"] = str(pathlib.Path(cfg_override).expanduser())
+            save_config(cfg)
+        res = sync_relay(cfg)
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            if res["synced"]:
+                aliases_str = f" ({', '.join(res['aliases'])})" if res["aliases"] else ""
+                print(f"Synced {len(res['aliases'])} model(s) to {res['config_path']}{aliases_str}")
+            elif res["status"] == "disabled":
+                print("Relay sync is disabled (set relay_sync=true to enable).")
+            if res.get("warning"):
+                print(f"warning: {res['warning']}", file=sys.stderr)
+        return 0
+
     return 1
 
 
@@ -4432,7 +5194,7 @@ def cmd_ui(_args: argparse.Namespace) -> int:
             ("refresh_server", "Refresh Colab server status (CU balance & server sessions)"),
             ("history", "Replay from deployment history"),
             ("presets", "Run or save named presets"),
-            ("setup", "Setup & Auth (Google login, CU balance, HF token, API key mode, mutualist)"),
+            ("setup", "Setup & Auth (Google login, CU balance, HF token, API key mode, relay sync)"),
             ("web", "Open offline localhost Web Panel (127.0.0.1)"),
             ("quit", "Quit"),
         ]
@@ -4529,7 +5291,7 @@ def cmd_ui(_args: argparse.Namespace) -> int:
                     print(f"stop remote failed: {e}")
             else:
                 sub_act = pick_from_list(f"Session: {picked}", [
-                    ("info", "Show full connection (url, model, api_key + mutualist path)"),
+                    ("info", "Show full connection (url, model, api_key, budget, relay)"),
                     ("env", "Print shell export lines (OPENAI_BASE_URL / MODEL / API_KEY)"),
                     ("logs", "Show recent server logs"),
                     ("stop", f"Stop {picked} (terminate Colab VM)"),
@@ -4539,7 +5301,7 @@ def cmd_ui(_args: argparse.Namespace) -> int:
                     if rec_s:
                         print_connection_summary(rec_s, reveal=True)
                 elif sub_act == "env":
-                    cmd_info(argparse.Namespace(session=picked, json=False, env=True, mutualist=False, reveal=True))
+                    cmd_info(argparse.Namespace(session=picked, json=False, env=True, relay=False, reveal=True))
                 elif sub_act == "logs":
                     cmd_logs(argparse.Namespace(session=picked, lines=40, tunnel=False))
                 elif sub_act == "stop":
@@ -4626,6 +5388,7 @@ def cmd_ui(_args: argparse.Namespace) -> int:
                 input("\nPress Enter to continue...")
 
         elif choice == "setup":
+            rs = relay_status_summary(cfg)
             setup_items = [
                 ("install", "Install / update google-colab-cli (isolated venv)"),
                 ("login", "Login to Google Colab (OAuth2 browser flow)"),
@@ -4634,14 +5397,15 @@ def cmd_ui(_args: argparse.Namespace) -> int:
                 ("rotate", "Rotate fixed API key"),
                 ("drive", f"Toggle Google Drive HF cache (current: {'ON' if cfg.get('drive_cache') else 'off'})"),
                 ("hf", f"Set HF_TOKEN (current: {mask_secret(cfg.get('hf_token', ''))})"),
-                ("mutualist", f"Set mutualist endpoints_file ({cfg.get('mutualist_endpoints_file') or default_mutualist_path()})"),
+                ("relay_toggle", f"Toggle optional relay sync (current: {'ON' if cfg.get('relay_sync', True) else 'off'} · {rs['status']})"),
+                ("relay_config", f"Set relay config path ({rs['config_path']})"),
                 ("logout", "Logout of Google Colab"),
             ]
             s_act = pick_from_list("Setup & Auth", setup_items)
             if s_act == "install":
                 cmd_install(argparse.Namespace(dry_run=False, json=False))
             elif s_act == "login":
-                cmd_login(argparse.Namespace(hf_token=None, api_key_mode=None, api_key=None, default_gpu=None, mutualist_endpoints=None, drive_cache=None, no_browser=False))
+                cmd_login(argparse.Namespace(hf_token=None, api_key_mode=None, api_key=None, default_gpu=None, relay_config=None, drive_cache=None, no_browser=False))
             elif s_act == "usage":
                 cmd_usage(argparse.Namespace(json=False))
             elif s_act == "keymode":
@@ -4662,12 +5426,22 @@ def cmd_ui(_args: argparse.Namespace) -> int:
                     cfg["hf_token"] = hf
                     save_config(cfg)
                     print("Saved HF_TOKEN (chmod 600).")
-            elif s_act == "mutualist":
-                mf = input("Path to mutualist endpoints.json (blank = managed default): ").strip()
-                cfg["mutualist_endpoints_file"] = mf
+            elif s_act == "relay_toggle":
+                cfg["relay_sync"] = not bool(cfg.get("relay_sync", True))
                 save_config(cfg)
-                sync_mutualist(cfg)
-                print(f"mutualist_endpoints_file = {mf or default_mutualist_path()}")
+                print(f"relay_sync = {cfg['relay_sync']}")
+                if cfg["relay_sync"]:
+                    res_r = sync_relay(cfg)
+                    if res_r.get("warning"):
+                        print(f"warning: {res_r['warning']}")
+            elif s_act == "relay_config":
+                rf = input("Path to relay config.json (blank = default): ").strip()
+                cfg["relay_config_file"] = rf
+                save_config(cfg)
+                res_r = sync_relay(cfg)
+                print(f"relay_config_file = {rf or resolve_relay_config_path(cfg)}")
+                if res_r.get("warning"):
+                    print(f"warning: {res_r['warning']}")
             elif s_act == "logout":
                 cmd_logout(argparse.Namespace())
             if s_act and sys.stdin.isatty():
@@ -4700,7 +5474,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_snapshot)
 
-    sp = sub.add_parser("doctor", help="Check colab CLI, ssh, OAuth status, HF token and mutualist sync")
+    sp = sub.add_parser("doctor", help="Check colab CLI, ssh, OAuth status, HF token and optional relay sync")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_doctor)
 
@@ -4738,7 +5512,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--api-key-mode", choices=("fixed", "ephemeral"), default=None)
     sp.add_argument("--api-key", default=None)
     sp.add_argument("--default-gpu", default=None)
-    sp.add_argument("--mutualist-endpoints", default=None)
+    sp.add_argument("--relay-config", default=None)
     sp.add_argument("--drive-cache", action=argparse.BooleanOptionalAction, default=None)
     sp.add_argument("--no-browser", action="store_true")
     sp.set_defaults(func=cmd_login)
@@ -4767,11 +5541,13 @@ def build_parser() -> argparse.ArgumentParser:
         sp_up.add_argument("--wait-gpu", action="store_true", help="Retry until a candidate GPU frees up (503/timeout/busy)")
         sp_up.add_argument("--wait-interval", type=float, default=None, help="Seconds between GPU retry rounds")
         sp_up.add_argument("--wait-max-min", type=float, default=None, help="Max minutes to wait for a free GPU (1-240)")
+        sp_up.add_argument("--max-runtime-min", type=int, default=None, help="Auto-stop after N minutes (0=unlimited; default from config)")
+        sp_up.add_argument("--max-cu", type=float, default=None, help="Auto-stop after spending N CU (0=unlimited; default from config)")
         sp_up.add_argument("--detach", action="store_true", help="Spawn deploy in a detached background worker and return immediately")
         sp_up.add_argument("--dry-run", action="store_true")
         sp_up.add_argument("--json", action="store_true")
 
-    sp = sub.add_parser("up", help="Provision Colab GPU, deploy model, start SSH tunnel, and sync mutualist")
+    sp = sub.add_parser("up", help="Provision Colab GPU, deploy model, start SSH tunnel, and sync relay (optional)")
     _add_deploy_flags(sp)
     sp.set_defaults(func=cmd_up)
 
@@ -4799,7 +5575,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("session", nargs="?", default=None)
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--env", action="store_true")
-    sp.add_argument("--mutualist", action="store_true")
+    sp.add_argument("--relay", action="store_true")
     sp.add_argument("--reveal", action="store_true")
     sp.set_defaults(func=cmd_info)
 
@@ -4880,13 +5656,22 @@ def build_parser() -> argparse.ArgumentParser:
     csub.add_parser("rotate-key")
     sp.set_defaults(func=cmd_config)
 
-    sp = sub.add_parser("mutualist", help="Inspect or sync mutualist endpoints_file")
-    msub = sp.add_subparsers(dest="m_action", required=True)
-    msub.add_parser("path")
-    msub.add_parser("show")
-    m_sync = msub.add_parser("sync")
-    m_sync.add_argument("--file", default=None)
-    sp.set_defaults(func=cmd_mutualist)
+    sp = sub.add_parser("relay", help="Inspect or sync optional relay model catalog integration")
+    sp.add_argument("--json", action="store_true", default=False)
+    rsub = sp.add_subparsers(dest="r_action")
+    r_st = rsub.add_parser("status", help="Show relay integration status")
+    r_st.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    r_sh = rsub.add_parser("show", help="Show relay models JSON snippet for active sessions")
+    r_sh.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    r_sy = rsub.add_parser("sync", help="Sync active sessions to relay config.json")
+    r_sy.add_argument("--config", default=None, help="Override relay_config_file before syncing")
+    r_sy.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    sp.set_defaults(func=cmd_relay)
+
+    sp = sub.add_parser("_guard", help=argparse.SUPPRESS)
+    sp.add_argument("--session", required=True)
+    sp.add_argument("--poll-interval", type=float, default=None)
+    sp.set_defaults(func=cmd_guard)
 
     sp = sub.add_parser("ui", help="Interactive terminal menu")
     sp.set_defaults(func=cmd_ui)

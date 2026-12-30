@@ -1,6 +1,6 @@
 # colab-gpu
 
-Multi-host `junk-drawer` plugin (Claude Code, Antigravity CLI, Codex, Kimi Code, OpenCode) that wraps Google's official [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) to provision Colab GPUs (`G4` 96 GB, `H100`, `A100`, `L4`, `T4`), serve OpenAI-compatible models over a private local SSH tunnel (`127.0.0.1`), replay past runs from history/presets, and automatically sync `url`, `model`, and `api_key` into `mutualist` or any external plugin.
+Multi-host `junk-drawer` plugin (Claude Code, Antigravity CLI, Codex, Kimi Code, OpenCode) that wraps Google's official [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) to provision Colab GPUs (`G4` 96 GB, `H100`, `A100`, `L4`, `T4`), serve OpenAI-compatible models over a private local SSH tunnel (`127.0.0.1`), enforce on-demand CU/time budget guardrails, replay past runs from history/presets, and optionally sync `url`, `model`, and `api_key` into `relay` (completely optional and non-blocking) or any external OpenAI-compatible client.
 
 ## Quick Start
 
@@ -8,23 +8,33 @@ Multi-host `junk-drawer` plugin (Claude Code, Antigravity CLI, Codex, Kimi Code,
 # 1. Install google-colab-cli into an isolated venv + link colab-gpu into ~/.local/bin
 bash plugins/colab-gpu/scripts/install.sh
 
-# 2. Authenticate with Google Colab (OAuth2) and optionally save HF_TOKEN / mutualist path
+# 2. Authenticate with Google Colab (OAuth2) and optionally save HF_TOKEN / relay config path
 colab-gpu login
 
-# 3. Deploy Qwen4-35B-A3B FP8 on G4 (96 GB VRAM)
+# 3. Deploy Qwen4-35B-A3B FP8 on G4 (96 GB VRAM; defaults to 120 min / 20 CU auto-stop)
 colab-gpu up --recipe qwen4-fp8 --gpu G4
 
-# 4. Get url, model, api_key (or eval env vars)
+# 4. Get url, model, api_key (or eval env vars / inspect relay entry)
 colab-gpu info --json
 eval "$(colab-gpu info --env)"
+colab-gpu info --relay
 
-# 5. Replay last deployment or save as a named preset
+# 5. Inspect or manually sync optional relay integration
+colab-gpu relay status
+colab-gpu relay sync
+
+# 6. Replay last deployment or save as a named preset
 colab-gpu preset save qwen4 last
 colab-gpu replay last
 
-# 6. Stop runtime and tunnel (stops Compute Unit burn)
+# 7. Stop runtime and tunnel (stops Compute Unit burn and removes relay entry)
 colab-gpu down
 ```
+
+## On-Demand Budget Guardrails & Optional `relay` Sync
+
+- **Strictly on-demand budget guardrails (no permanent system daemon):** deployments default to `max_runtime_min=120` and `max_cu=20` (`--max-runtime-min <N>` / `--max-cu <N>` on `up`/`wait`, `0` = unlimited). When either limit is active, `colab-gpu` spawns a lightweight per-session `_guard` watchdog that exits as soon as the session stops, plus a remote safety timer on the VM. Hitting either limit logs the reason, triggers `notify_webhook` (if configured), stops the Colab VM (`colab stop`), kills the tunnel, and cleans up the `colab-<session>` entry in `relay`. Active status shows elapsed/remaining runtime and estimated/remaining CU.
+- **Loose, optional `relay` integration:** `colab-gpu` and `relay` are completely independent. If `relay` is configured (`~/.junk-drawer/relay/config.json`, `RELAY_CONFIG`/`RELAY_HOME`/`JUNK_DRAWER_HOME`, or `relay_config_file`) and `relay_sync=true`, `colab-gpu up` registers `colab-<session>` (via `relayctl models add --api-key-stdin` or atomic `0600` JSON update preserving foreign models) and `down` / `down --remote` / auto-stop removes it. If `relay` is not configured or `relay_sync=false`, `colab-gpu` skips sync with a non-blocking warning without creating any `relay` config file. Config keys: `max_runtime_min`, `max_cu`, `relay_sync`, `relay_config_file`, `relay_bin`.
 
 ## Interactive Interfaces
 
