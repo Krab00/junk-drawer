@@ -868,7 +868,7 @@ class CodexAppServerProcess extends EventEmitter {
     });
 
     await this.request('initialize', {
-      clientInfo: { name: 'relayd', version: '0.3.5' },
+      clientInfo: { name: 'relayd', version: '0.3.6' },
       capabilities: { experimentalApi: true },
     });
     this.notify('initialized', {});

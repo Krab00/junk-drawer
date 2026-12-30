@@ -316,7 +316,7 @@ describe('bridge.mjs', () => {
         input: [
           { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Dev rule' }] },
           { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Run check' }] },
-          { type: 'reasoning', summary: [{ type: 'summary_text', text: 'skip me' }] },
+          { type: 'reasoning', summary: [{ type: 'summary_text', text: 'check tools first' }] },
           { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Calling tools' }] },
           { type: 'function_call', call_id: 'c1', name: 'tool_a', arguments: '{"x":1}' },
           { type: 'function_call', call_id: 'c2', name: 'tool_b', arguments: '{"y":2}' },
@@ -344,12 +344,12 @@ describe('bridge.mjs', () => {
     assert.equal(translated.tools[0].function.name, 'tool_a');
 
     assert.deepEqual(translated.messages, [
-      { role: 'system', content: 'System directive' },
-      { role: 'system', content: 'Dev rule' },
+      { role: 'system', content: 'System directive\n\nDev rule' },
       { role: 'user', content: 'Run check' },
       {
         role: 'assistant',
         content: 'Calling tools',
+        reasoning_content: 'check tools first',
         tool_calls: [
           { id: 'c1', type: 'function', function: { name: 'tool_a', arguments: '{"x":1}' } },
           { id: 'c2', type: 'function', function: { name: 'tool_b', arguments: '{"y":2}' } },
@@ -358,6 +358,430 @@ describe('bridge.mjs', () => {
       { role: 'tool', tool_call_id: 'c1', content: 'res1' },
       { role: 'tool', tool_call_id: 'c2', content: 'res2' },
     ]);
+  });
+
+  it('preserves exact reasoning_content across multi-step tool loops in the current user turn', () => {
+    const rawStep1 = '  Step 1:\n  check config file\n';
+    const rawStep2 = '\nStep 2: verify diff  ';
+    const translated = responsesToChatCompletionsBody(
+      {
+        model: 'deepseek-chat',
+        input: [
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Inspect repo' }] },
+          {
+            type: 'reasoning',
+            encrypted_content: rawStep1,
+            summary: [{ type: 'summary_text', text: 'trimmed summary should not win' }],
+          },
+          { type: 'function_call', call_id: 'call_1', name: 'read_file', arguments: '{"path":"a.js"}' },
+          { type: 'function_call_output', call_id: 'call_1', output: 'file contents' },
+          {
+            type: 'reasoning',
+            encrypted_content: rawStep2,
+            summary: [{ type: 'summary_text', text: 'ignored when encrypted_content present' }],
+          },
+          { type: 'function_call', call_id: 'call_2', name: 'run_test', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'call_2', output: 'ok' },
+        ],
+      },
+      'fallback',
+    );
+
+    assert.deepEqual(translated.messages, [
+      { role: 'user', content: 'Inspect repo' },
+      {
+        role: 'assistant',
+        content: null,
+        reasoning_content: rawStep1,
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: 'file contents' },
+      {
+        role: 'assistant',
+        content: null,
+        reasoning_content: rawStep2,
+        tool_calls: [{ id: 'call_2', type: 'function', function: { name: 'run_test', arguments: '{}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call_2', content: 'ok' },
+    ]);
+  });
+
+  it('clears prior-turn reasoning_content on subsequent user turn while preserving current-turn reasoning', () => {
+    const reasoningByCallId = new Map([
+      ['old_call_cached', 'cached old thought'],
+      ['new_call_cached', 'cached new thought'],
+    ]);
+
+    const translated = responsesToChatCompletionsBody(
+      {
+        model: 'deepseek-chat',
+        input: [
+          { type: 'message', role: 'user', content: 'Turn 1 question' },
+          { type: 'reasoning', encrypted_content: 'explicit old thought' },
+          { type: 'function_call', call_id: 'old_call_explicit', name: 'tool_1', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'old_call_explicit', output: 'out1' },
+          { type: 'function_call', call_id: 'old_call_cached', name: 'tool_2', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'old_call_cached', output: 'out2' },
+          { type: 'reasoning', encrypted_content: 'old final thought' },
+          { type: 'message', role: 'assistant', content: 'Turn 1 answer' },
+          { type: 'message', role: 'user', content: 'Turn 2 follow-up' },
+          { type: 'reasoning', encrypted_content: 'current turn explicit thought' },
+          { type: 'function_call', call_id: 'new_call_explicit', name: 'tool_3', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'new_call_explicit', output: 'out3' },
+          { type: 'function_call', call_id: 'new_call_cached', name: 'tool_4', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'new_call_cached', output: 'out4' },
+        ],
+      },
+      'fallback',
+      { reasoningByCallId },
+    );
+
+    // Prior-turn assistant messages must NOT have reasoning_content
+    const oldAsst1 = translated.messages[1];
+    const oldAsst2 = translated.messages[3];
+    const oldAsstFinal = translated.messages[5];
+    assert.equal(oldAsst1.role, 'assistant');
+    assert.equal('reasoning_content' in oldAsst1, false);
+    assert.equal(oldAsst2.role, 'assistant');
+    assert.equal('reasoning_content' in oldAsst2, false);
+    assert.equal(oldAsstFinal.role, 'assistant');
+    assert.equal('reasoning_content' in oldAsstFinal, false);
+
+    // Current-turn assistant messages MUST preserve reasoning_content (explicit + cache fallback)
+    const newAsstExplicit = translated.messages[7];
+    const newAsstCached = translated.messages[9];
+    assert.equal(newAsstExplicit.role, 'assistant');
+    assert.equal(newAsstExplicit.reasoning_content, 'current turn explicit thought');
+    assert.equal(newAsstCached.role, 'assistant');
+    assert.equal(newAsstCached.reasoning_content, 'cached new thought');
+  });
+
+  it('merges instructions and consecutive developer messages into a single leading system message', () => {
+    const translated = responsesToChatCompletionsBody(
+      {
+        model: 'deepseek-chat',
+        instructions: 'Base instructions',
+        input: [
+          { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Dev rule 1' }] },
+          { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Dev rule 2' }] },
+          { type: 'message', role: 'user', content: 'Hello' },
+        ],
+      },
+      'fallback',
+    );
+
+    assert.deepEqual(translated.messages, [
+      { role: 'system', content: 'Base instructions\n\nDev rule 1\n\nDev rule 2' },
+      { role: 'user', content: 'Hello' },
+    ]);
+  });
+
+  it('remaps namespaced tool_choice and safely omits web_search tool_choice', () => {
+    const tools = [
+      { type: 'function', name: 'plain_tool', parameters: { type: 'object' } },
+      {
+        type: 'namespace',
+        name: 'okf',
+        tools: [{ type: 'function', name: 'knowledge_search', parameters: { type: 'object' } }],
+      },
+      { type: 'web_search' },
+    ];
+
+    const explicitNs = responsesToChatCompletionsBody(
+      {
+        model: 'm1',
+        input: 'hi',
+        tools,
+        tool_choice: { type: 'function', name: 'knowledge_search', namespace: 'okf' },
+      },
+      'fallback',
+    );
+    assert.deepEqual(explicitNs.tool_choice, {
+      type: 'function',
+      function: { name: 'okf__knowledge_search' },
+    });
+    assert.equal(
+      explicitNs.tools.some((t) => t.function?.name === 'web_search'),
+      false,
+    );
+
+    const implicitUniqueNs = responsesToChatCompletionsBody(
+      {
+        model: 'm1',
+        input: 'hi',
+        tools,
+        tool_choice: { type: 'function', name: 'knowledge_search' },
+      },
+      'fallback',
+    );
+    assert.deepEqual(implicitUniqueNs.tool_choice, {
+      type: 'function',
+      function: { name: 'okf__knowledge_search' },
+    });
+
+    const webSearchChoice = responsesToChatCompletionsBody(
+      {
+        model: 'm1',
+        input: 'hi',
+        tools,
+        tool_choice: { type: 'web_search' },
+      },
+      'fallback',
+    );
+    assert.equal('tool_choice' in webSearchChoice, false);
+
+    const webSearchPreviewChoice = responsesToChatCompletionsBody(
+      {
+        model: 'm1',
+        input: 'hi',
+        tools,
+        tool_choice: { type: 'web_search_preview' },
+      },
+      'fallback',
+    );
+    assert.equal('tool_choice' in webSearchPreviewChoice, false);
+  });
+
+  it('produces no reasoning item and no reasoning_content when upstream omits or sends empty reasoning_content', async () => {
+    const upstreamRequests = [];
+    const upstream = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        upstreamRequests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const sse = [
+          { choices: [{ delta: { reasoning_content: '' } }] },
+          { choices: [{ delta: { reasoning: '' } }] },
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [{ index: 0, id: 'call_empty_r', type: 'function', function: { name: 'ping', arguments: '{}' } }],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          },
+        ]
+          .map((c) => `data: ${JSON.stringify(c)}\n\n`)
+          .join('') + 'data: [DONE]\n\n';
+        res.end(sse);
+      });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const upstreamPort = upstream.address().port;
+
+    const bridge = await createBridgeServer({
+      defaultConfig: {
+        base_url: `http://127.0.0.1:${upstreamPort}/v1`,
+        api_key: '',
+        model: 'm1',
+        wire_mode: 'chat_bridge',
+      },
+    });
+
+    try {
+      const r1 = await fetch(`${bridge.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.token}` },
+        body: JSON.stringify({ model: 'm1', input: 'ping' }),
+      });
+      const events1 = (await r1.text())
+        .split('\n\n')
+        .filter((b) => b.trim())
+        .map((b) => JSON.parse(b.split('\n').find((l) => l.startsWith('data:')).slice(5).trim()));
+      const completed1 = events1.find((e) => e.type === 'response.completed');
+      assert.ok(completed1);
+      assert.equal(completed1.response.output.some((item) => item.type === 'reasoning'), false);
+
+      // Replay output + tool result
+      const r2 = await fetch(`${bridge.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.token}` },
+        body: JSON.stringify({
+          model: 'm1',
+          input: [
+            { type: 'message', role: 'user', content: 'ping' },
+            ...completed1.response.output,
+            { type: 'function_call_output', call_id: 'call_empty_r', output: 'pong' },
+          ],
+        }),
+      });
+      await r2.text();
+
+      assert.equal(upstreamRequests.length, 2);
+      const assistantMsg = upstreamRequests[1].messages.find((m) => m.role === 'assistant');
+      assert.ok(assistantMsg);
+      assert.equal('reasoning_content' in assistantMsg, false);
+    } finally {
+      await bridge.close();
+      upstream.closeAllConnections();
+      await new Promise((r) => upstream.close(r));
+    }
+  });
+
+  it('round-trips reasoning_content via encrypted_content, fallback call_id cache, and non-streaming JSON responses', async () => {
+    const upstreamRequests = [];
+    const exactReasoning = '  Deep thought:\n1. Call lookup\n2. Inspect result  ';
+    const nonStreamReasoning = 'Non-stream\n  exact reasoning  ';
+    let callCount = 0;
+
+    const upstream = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        upstreamRequests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        callCount += 1;
+
+        if (callCount === 1) {
+          // Streaming reasoning_content + tool_call
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          const parts = [
+            { choices: [{ delta: { reasoning_content: exactReasoning.slice(0, 15) } }] },
+            { choices: [{ delta: { reasoning_content: exactReasoning.slice(15) } }] },
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [{ index: 0, id: 'call_rt_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"a"}' } }],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+            },
+          ];
+          res.end(parts.map((c) => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n');
+          return;
+        }
+
+        if (callCount === 5) {
+          // Non-streaming JSON response with reasoning_content
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    reasoning_content: nonStreamReasoning,
+                    content: 'Done!',
+                  },
+                  finish_reason: 'stop',
+                },
+              ],
+              usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 },
+            }),
+          );
+          return;
+        }
+
+        // Subsequent calls return simple assistant text
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
+        );
+      });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const upstreamPort = upstream.address().port;
+
+    const bridge = await createBridgeServer({
+      defaultConfig: {
+        base_url: `http://127.0.0.1:${upstreamPort}/v1`,
+        api_key: '',
+        model: 'deepseek-chat',
+        wire_mode: 'chat_bridge',
+      },
+    });
+
+    const parseSse = (raw) =>
+      raw
+        .split('\n\n')
+        .filter((b) => b.trim())
+        .map((b) => JSON.parse(b.split('\n').find((l) => l.startsWith('data:')).slice(5).trim()));
+
+    try {
+      // 1. Initial call streams reasoning_content + tool_call
+      const res1 = await fetch(`${bridge.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.token}` },
+        body: JSON.stringify({ model: 'deepseek-chat', input: 'Find a' }),
+      });
+      const events1 = parseSse(await res1.text());
+      const completed1 = events1.find((e) => e.type === 'response.completed');
+      assert.ok(completed1);
+      const reasoningItem = completed1.response.output.find((o) => o.type === 'reasoning');
+      assert.ok(reasoningItem);
+      assert.equal(reasoningItem.encrypted_content, exactReasoning);
+
+      // 2. Client replays full output (including reasoning item) + function_call_output
+      const res2 = await fetch(`${bridge.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.token}` },
+        body: JSON.stringify({
+          model: 'deepseek-chat',
+          input: [
+            { type: 'message', role: 'user', content: 'Find a' },
+            ...completed1.response.output,
+            { type: 'function_call_output', call_id: 'call_rt_1', output: 'found' },
+          ],
+        }),
+      });
+      await res2.text();
+      assert.equal(upstreamRequests[1].messages[1].reasoning_content, exactReasoning);
+
+      // 3. Fallback cache: client omits reasoning item when replaying function_call + output
+      const onlyToolCalls = completed1.response.output.filter((o) => o.type !== 'reasoning');
+      const res3 = await fetch(`${bridge.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.token}` },
+        body: JSON.stringify({
+          model: 'deepseek-chat',
+          input: [
+            { type: 'message', role: 'user', content: 'Find a' },
+            ...onlyToolCalls,
+            { type: 'function_call_output', call_id: 'call_rt_1', output: 'found' },
+          ],
+        }),
+      });
+      await res3.text();
+      assert.equal(upstreamRequests[2].messages[1].reasoning_content, exactReasoning);
+
+      // 4. New user turn clears cached reasoning_content from prior turn
+      const res4 = await fetch(`${bridge.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.token}` },
+        body: JSON.stringify({
+          model: 'deepseek-chat',
+          input: [
+            { type: 'message', role: 'user', content: 'Find a' },
+            ...onlyToolCalls,
+            { type: 'function_call_output', call_id: 'call_rt_1', output: 'found' },
+            { type: 'message', role: 'assistant', content: 'Here is a' },
+            { type: 'message', role: 'user', content: 'Now find b' },
+          ],
+        }),
+      });
+      await res4.text();
+      assert.equal('reasoning_content' in upstreamRequests[3].messages[1], false);
+
+      // 5. Non-streaming JSON upstream response preserves encrypted_content
+      const res5 = await fetch(`${bridge.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.token}` },
+        body: JSON.stringify({ model: 'deepseek-chat', input: 'Summarize' }),
+      });
+      const events5 = parseSse(await res5.text());
+      const completed5 = events5.find((e) => e.type === 'response.completed');
+      assert.ok(completed5);
+      const nsReasoning = completed5.response.output.find((o) => o.type === 'reasoning');
+      assert.ok(nsReasoning);
+      assert.equal(nsReasoning.encrypted_content, nonStreamReasoning);
+    } finally {
+      await bridge.close();
+      upstream.closeAllConnections();
+      await new Promise((r) => upstream.close(r));
+    }
   });
 
   it('streams Chat Completions SSE chunks into Responses API SSE events and enforces ephemeral bearer auth', async () => {
