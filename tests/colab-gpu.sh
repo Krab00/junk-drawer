@@ -274,6 +274,21 @@ if grep -q "wheels.vllm.ai/nightly" <<<"$rscript_std"; then
     fail "standard vllm recipe should not use nightly wheel index"
 fi
 
+# Low-vCPU T4/L4 VMs disable hf_xet by default (with user override preserved); G4/H100/A100 keep default hf_xet
+for xet_gpu in T4 L4; do
+    dry_xet=$(run_cli up --recipe vllm --gpu "$xet_gpu" --dry-run --json)
+    rscript_xet=$(jq -r '.remote_script' <<<"$dry_xet")
+    grep -qF 'export HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"' <<<"$rscript_xet" || fail "$xet_gpu remote_script missing HF_HUB_DISABLE_XET default"
+    bash -n <<<"$rscript_xet" || fail "$xet_gpu remote_script failed bash -n"
+done
+for fast_gpu in G4 H100 A100; do
+    dry_fast=$(run_cli up --recipe vllm --gpu "$fast_gpu" --dry-run --json)
+    rscript_fast=$(jq -r '.remote_script' <<<"$dry_fast")
+    if grep -q "HF_HUB_DISABLE_XET" <<<"$rscript_fast"; then
+        fail "$fast_gpu remote_script must NOT emit HF_HUB_DISABLE_XET"
+    fi
+done
+
 # 5. Optional non-blocking relay integration: missing config, symlink guard, then direct config.json setup
 # 5a. Missing relay config (no ~/.junk-drawer/relay/config.json): completely non-blocking, never creates file
 USER_RELAY="$JD_HOME/relay/config.json"

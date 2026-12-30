@@ -1759,6 +1759,7 @@ def build_remote_script(
     session_name: str,
     custom_cmd: str = "",
     max_runtime_min: int = 0,
+    gpu: Optional[str] = None,
 ) -> str:
     backend = recipe.get("backend", "vllm")
     packages = list(recipe.get("packages") or [])
@@ -2072,6 +2073,9 @@ def build_remote_script(
     if drive_cache:
         lines.append("export HF_HOME=/content/drive/MyDrive/.cache/huggingface")
         lines.append("mkdir -p /content/drive/MyDrive/.cache/huggingface")
+    if str(gpu or "").upper() in ("T4", "L4"):
+        lines.append("# 2-vCPU T4/L4 VMs bottleneck on hf_xet chunk rehydration (27 vs 105 MiB/s HTTP); preserves user override")
+        lines.append('export HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"')
     recipe_env = recipe.get("env")
     if isinstance(recipe_env, dict):
         for env_k, env_v in recipe_env.items():
@@ -3126,6 +3130,7 @@ def deploy_up(
             session_name=resolved_session,
             custom_cmd=custom_cmd,
             max_runtime_min=eff_max_runtime_min,
+            gpu=resolved_gpu,
         )
         plan: Dict[str, Any] = {
             "dry_run": True,
@@ -3374,6 +3379,7 @@ def deploy_up(
             session_name=resolved_session,
             custom_cmd=custom_cmd,
             max_runtime_min=eff_max_runtime_min,
+            gpu=resolved_gpu,
         )
 
         # 2. Optional Google Drive mount
