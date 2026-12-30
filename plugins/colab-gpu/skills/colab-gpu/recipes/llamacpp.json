@@ -1,0 +1,23 @@
+{
+  "name": "llamacpp",
+  "title": "Generic llama.cpp (GGUF · OpenAI API)",
+  "description": "Serve any GGUF model from Hugging Face via llama-server with an OpenAI-compatible /v1 API.",
+  "backend": "llamacpp",
+  "default_model": "unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M",
+  "recommended_gpus": ["L4", "T4", "G4"],
+  "default_gpu": "L4",
+  "default_high_mem": false,
+  "remote_port": 8000,
+  "api_path": "/v1",
+  "health_path": "/v1/models",
+  "min_vram_gb": 15,
+  "packages": ["huggingface-hub"],
+  "extra_args": [
+    "--jinja",
+    "--flash-attn",
+    "on",
+    "-ngl",
+    "99"
+  ],
+  "notes": "Pass --model <owner/repo:quant> (e.g. Q4_K_M)."
+}

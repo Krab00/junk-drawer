@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build and install native Antigravity CLI (agy) plugin packages for junkd, junk-drawer, and relay.
+# Build and install native Antigravity CLI (agy) plugin packages for junkd, junk-drawer, relay, and colab-gpu.
 #
 # Usage:
-#   bin/agy-plugin.sh [install] [--out <dir>] [--plugin <junkd|junk-drawer|relay|all>] [--validate]
-#   bin/agy-plugin.sh --uninstall [--out <dir>] [--plugin <junkd|junk-drawer|relay|all>]
+#   bin/agy-plugin.sh [install] [--out <dir>] [--plugin <junkd|junk-drawer|relay|colab-gpu|all>] [--validate]
+#   bin/agy-plugin.sh --uninstall [--out <dir>] [--plugin <junkd|junk-drawer|relay|colab-gpu|all>]
 #   (--dest <dir> is accepted as an alias for --out <dir>.)
 #
 # Default target directory: ${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}
@@ -14,13 +14,13 @@ usage() {
     cat <<'EOF'
 Usage: agy-plugin.sh [install|uninstall] [options]
 
-Build and install native Antigravity CLI (agy) plugin packages for junkd, junk-drawer, and relay.
+Build and install native Antigravity CLI (agy) plugin packages for junkd, junk-drawer, relay, and colab-gpu.
 
 Options:
-  --out <dir>                             Write packages into <dir> instead of
-                                          ${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}
-                                          (alias: --dest <dir>)
-  --plugin <junkd|junk-drawer|relay|all>  Select package(s) to build or remove (default: all)
+  --out <dir>                                       Write packages into <dir> instead of
+                                                    ${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}
+                                                    (alias: --dest <dir>)
+  --plugin <junkd|junk-drawer|relay|colab-gpu|all>  Select package(s) to build or remove (default: all)
   --validate                        Run `agy plugin validate --strict` on built package(s)
   --uninstall, --clean              Remove selected package(s) from target directory
   -h, --help                        Show this help
@@ -60,7 +60,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --plugin)
-            [ $# -ge 2 ] || die "--plugin requires junkd, junk-drawer, relay, or all"
+            [ $# -ge 2 ] || die "--plugin requires junkd, junk-drawer, relay, colab-gpu, or all"
             PLUGIN_SEL="$2"
             shift 2
             ;;
@@ -83,8 +83,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$PLUGIN_SEL" in
-    junkd|junk-drawer|relay|all) ;;
-    *) die "invalid --plugin '$PLUGIN_SEL' (expected junkd, junk-drawer, relay, or all)" ;;
+    junkd|junk-drawer|relay|colab-gpu|all) ;;
+    *) die "invalid --plugin '$PLUGIN_SEL' (expected junkd, junk-drawer, relay, colab-gpu, or all)" ;;
 esac
 
 [ -n "$OUT_DIR" ] || die "target directory must not be empty"
@@ -95,7 +95,7 @@ done
 [ "$OUT_DIR" != "/" ] || die "refusing to target /"
 
 if [ "$MODE" = "uninstall" ]; then
-    for pkg in junkd junk-drawer relay; do
+    for pkg in junkd junk-drawer relay colab-gpu; do
         case "$PLUGIN_SEL" in
             all|"$pkg") ;;
             *) continue ;;
@@ -455,13 +455,38 @@ def build_relay(stage_pkg: pathlib.Path) -> None:
     write_json(stage_pkg / "hooks.json", hooks_cfg)
 
 
+def build_colab_gpu(stage_pkg: pathlib.Path) -> None:
+    src_pkg = repo_root / "plugins" / "colab-gpu"
+    claude_manifest = json.loads((src_pkg / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    codex_manifest_path = src_pkg / ".codex-plugin" / "plugin.json"
+    codex_manifest = (
+        json.loads(codex_manifest_path.read_text(encoding="utf-8"))
+        if codex_manifest_path.exists()
+        else {}
+    )
+
+    manifest = {
+        "name": claude_manifest["name"],
+        "version": claude_manifest["version"],
+        "description": claude_manifest["description"],
+        "author": claude_manifest.get("author", {"name": "Krab00"}),
+        "license": "MIT",
+        "repository": codex_manifest.get("repository", "https://github.com/Krab00/junk-drawer"),
+        "homepage": codex_manifest.get("repository", "https://github.com/Krab00/junk-drawer"),
+        "keywords": codex_manifest.get("keywords", ["colab", "gpu", "qwen4", "vllm"]),
+    }
+    write_json(stage_pkg / ".antigravity-plugin" / "plugin.json", manifest)
+    copy_skills_namespaced(src_pkg / "skills", stage_pkg / "skills", "colab-gpu")
+
+
 BUILDERS = {
     "junkd": build_junkd,
     "junk-drawer": build_junk_drawer,
     "relay": build_relay,
+    "colab-gpu": build_colab_gpu,
 }
 
-selected = ["junkd", "junk-drawer", "relay"] if plugin_sel == "all" else [plugin_sel]
+selected = ["junkd", "junk-drawer", "relay", "colab-gpu"] if plugin_sel == "all" else [plugin_sel]
 
 stage_parent = pathlib.Path(tempfile.mkdtemp(prefix=".agy-plugin-stage-", dir=str(out_dir)))
 try:

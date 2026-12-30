@@ -1,0 +1,17 @@
+{
+  "name": "custom",
+  "title": "Custom HTTP Server",
+  "description": "Run a custom launch command inside Colab and tunnel its HTTP port back to 127.0.0.1.",
+  "backend": "custom",
+  "default_model": "custom",
+  "recommended_gpus": ["G4", "L4", "T4", "A100", "H100"],
+  "default_gpu": "L4",
+  "default_high_mem": false,
+  "remote_port": 8000,
+  "api_path": "",
+  "health_path": "/health",
+  "min_vram_gb": 15,
+  "packages": [],
+  "extra_args": [],
+  "notes": "Pass --cmd '<shell command>' (can use $PORT, $MODEL, $API_KEY, $HF_TOKEN)."
+}

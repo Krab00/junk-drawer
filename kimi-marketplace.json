@@ -2,6 +2,7 @@
   "version": "2",
   "plugins": [
     { "id": "junk-drawer", "displayName": "Junk Drawer", "source": "./plugins/junk-drawer" },
-    { "id": "junkd", "displayName": "junkd", "source": "./plugins/junkd" }
+    { "id": "junkd", "displayName": "junkd", "source": "./plugins/junkd" },
+    { "id": "colab-gpu", "displayName": "colab-gpu", "source": "./plugins/colab-gpu" }
   ]
 }
