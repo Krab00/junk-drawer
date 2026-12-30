@@ -38,9 +38,14 @@ JD_HOME="$tmp/jd-home"
 CFG="$tmp/cfg"
 STATE="$tmp/state"
 STUB="$tmp/stub"
-mkdir -p "$FAKE_HOME" "$STUB"
+COLAB_CLI_CFG="$tmp/colab-cli-cfg"
+mkdir -p "$FAKE_HOME" "$STUB" "$COLAB_CLI_CFG"
 export HOME="$FAKE_HOME"
 export JUNK_DRAWER_HOME="$JD_HOME"
+export COLAB_CLI_CONFIG_DIR="$COLAB_CLI_CFG"
+export COLAB_GPU_TEST_MOCK_CLI=1
+export COLAB_GPU_RECONCILE_DELAY_S=0
+export COLAB_GPU_TEST_NO_BACKOFF=1
 unset RELAY_CONFIG RELAY_HOME RELAY_BIN
 
 # Stub colab CLI recording calls (supports STUB_BUSY_GPUS="G4,A100" to simulate 503 capacity errors)
@@ -79,10 +84,27 @@ case "${1:-}" in
     ;;
   new)
     printf 'NEW_ENV retries=%s req_timeout=%s args=%s\n' "${COLAB_CLI_ASSIGN_RETRIES:-}" "${COLAB_CLI_REQUEST_TIMEOUT:-}" "$*" >> "$STUB_LOG"
+    if [ -n "${STUB_NEW_COUNT_FILE:-}" ]; then
+      nc=0
+      if [ -f "$STUB_NEW_COUNT_FILE" ]; then nc=$(cat "$STUB_NEW_COUNT_FILE"); fi
+      nc=$((nc + 1))
+      echo "$nc" > "$STUB_NEW_COUNT_FILE"
+    fi
+    if [ -n "${STUB_NEW_APPEND_LOG:-}" ] && [ -n "${COLAB_CLI_CONFIG_DIR:-}" ]; then
+      mkdir -p "$COLAB_CLI_CONFIG_DIR"
+      printf '%s\n' "$STUB_NEW_APPEND_LOG" >> "$COLAB_CLI_CONFIG_DIR/colab.log"
+    fi
+    if [ -n "${STUB_NEW_WRITE_SESSIONS_LINE:-}" ] && [ -n "${STUB_SESSIONS_STDOUT_FILE:-}" ]; then
+      printf '%s\n' "$STUB_NEW_WRITE_SESSIONS_LINE" > "$STUB_SESSIONS_STDOUT_FILE"
+    fi
     if [ -n "${STUB_SLOW_NEW:-}" ]; then
       sleep 30 &
       wait $!
       exit 0
+    fi
+    if [ -n "${STUB_NEW_ERR_TEXT:-}" ]; then
+      printf '%s\n' "$STUB_NEW_ERR_TEXT" >&2
+      exit "${STUB_NEW_RC:-1}"
     fi
     if [ -n "${STUB_HTTP_400:-}" ]; then
       echo "HTTP 400 Bad Request: invalid machine shape" >&2
@@ -164,6 +186,10 @@ case "${1:-}" in
       exit 0
     fi
     cat >/dev/null
+    if [ -n "${STUB_SSH_RC:-}" ] && [ "${STUB_SSH_RC}" != "0" ]; then
+      printf '%s\n' "${STUB_SSH_STDERR:-remote ssh launch failed}" >&2
+      exit "${STUB_SSH_RC}"
+    fi
     if [ -n "${STUB_SSH_STDOUT:-}" ]; then
       printf '%s\n' "$STUB_SSH_STDOUT"
     else
@@ -723,14 +749,26 @@ fi
 run_cli config set "notify_webhook=" >/dev/null
 [ "$(run_cli config list --json | jq -r '.notify_webhook')" = "" ] || fail "empty notify_webhook should remain empty string"
 
+[ "$(run_cli config get wait_interval_s)" = "180" ] || fail "default wait_interval_s should be 180"
 run_cli config set wait_interval_s=5 >/dev/null
 [ "$(run_cli config get wait_interval_s)" = "10" ] || fail "wait_interval_s should clamp min to 10"
 run_cli config set wait_interval_s=9999 >/dev/null
-[ "$(run_cli config get wait_interval_s)" = "600" ] || fail "wait_interval_s should clamp max to 600"
-run_cli config set wait_interval_s=60 >/dev/null
+[ "$(run_cli config get wait_interval_s)" = "1800" ] || fail "wait_interval_s should clamp max to 1800"
+run_cli config set wait_interval_s=180 >/dev/null
 run_cli config set wait_max_min=999 >/dev/null
 [ "$(run_cli config get wait_max_min)" = "240" ] || fail "wait_max_min should clamp max to 240"
 run_cli config set wait_max_min=30 >/dev/null
+[ "$(run_cli config get wait_max_attempts)" = "24" ] || fail "default wait_max_attempts should be 24"
+run_cli config set wait_max_attempts=-5 >/dev/null
+[ "$(run_cli config get wait_max_attempts)" = "0" ] || fail "wait_max_attempts should clamp min to 0"
+run_cli config set wait_max_attempts=999 >/dev/null
+[ "$(run_cli config get wait_max_attempts)" = "200" ] || fail "wait_max_attempts should clamp max to 200"
+for bad_att in notanumber nan inf; do
+    if run_cli config set "wait_max_attempts=$bad_att" >/dev/null 2>&1; then
+        fail "wait_max_attempts should reject invalid value: $bad_att"
+    fi
+done
+run_cli config set wait_max_attempts=24 >/dev/null
 
 wait_dry=$(run_cli wait --recipe qwen4-fp8 --gpu G4 --dry-run --json)
 [ "$(jq -r '.wait_gpu' <<<"$wait_dry")" = "true" ] || fail "wait alias should set wait_gpu=true: $wait_dry"
@@ -1897,5 +1935,277 @@ grep -q "stop -s guard-rate" "$GUARD_RATE_LOG" || fail "_guard burn-rate max_cu 
 jq -e '(.models | has("colab-guard-rate") | not) and (.models | has("deepseek-41-flash"))' "$USER_RELAY" >/dev/null || fail "_guard burn-rate max_cu did not clean relay config"
 grep -q "max_cu reached" "$STATE/logs/guard-rate-guard.log" || fail "guard-rate log missing max_cu reached"
 jq -s -e '[.[] | select(.session == "guard-rate")] | last | .status == "stopped" and (.stop_reason | contains("max_cu reached"))' "$STATE/history.jsonl" >/dev/null || fail "history.jsonl missing burn-rate max_cu stop_reason"
+
+# ============================================================================
+# 15. Anti-Abuse Hard-Stop, Safe Retry Limits, Backoff, 412, Orphan Recovery, Attach
+# ============================================================================
+
+# 15a. Anti-abuse immediate hard-stop (Case A: outcome: 5 in colab.log + generic 503 on stderr)
+ABUSE_CNT="$tmp/abuse-a.cnt"
+rm -f "$ABUSE_CNT" "$COLAB_CLI_CFG/colab.log"
+printf 'prior benign log line\n' > "$COLAB_CLI_CFG/colab.log"
+if abuse_a_out=$(
+    STUB_NEW_COUNT_FILE="$ABUSE_CNT" \
+    STUB_NEW_APPEND_LOG='{"outcome": 5, "reason": "blocked"}' \
+    STUB_NEW_ERR_TEXT="HTTP 503 Service Unavailable: capacity busy" \
+    run_cli up --recipe qwen4-fp8 --gpu G4 --port 18130 --wait-gpu --wait-interval 1 --wait-max-min 1 --no-wait --json 2>&1
+); then
+    fail "15a Case A: expected anti-abuse outcome=5 to abort immediately, got: $abuse_a_out"
+fi
+[ "$(cat "$ABUSE_CNT")" = "1" ] || fail "15a Case A: expected exactly 1 assign attempt (zero second attempt), got $(cat "$ABUSE_CNT" 2>/dev/null || echo missing)"
+grep -qi "anti-abuse" <<<"$abuse_a_out" || fail "15a Case A: expected anti-abuse error message, got: $abuse_a_out"
+grep -q "outcome=5" <<<"$abuse_a_out" || fail "15a Case A: expected outcome=5 in error message, got: $abuse_a_out"
+rm -f "$COLAB_CLI_CFG/colab.log"
+
+# 15a Case B: DENYLISTED / usage limits / 429 on stderr -> immediate abort after 1 attempt
+for abuse_err in \
+    "HTTP 503 Service Unavailable: DENYLISTED" \
+    "Cannot connect to GPU backend due to usage limits in Colab." \
+    "HTTP 429 Too Many Requests"
+do
+    ABUSE_B_CNT="$tmp/abuse-b.cnt"
+    rm -f "$ABUSE_B_CNT"
+    if abuse_b_out=$(
+        STUB_NEW_COUNT_FILE="$ABUSE_B_CNT" \
+        STUB_NEW_ERR_TEXT="$abuse_err" \
+        run_cli up --recipe qwen4-fp8 --gpu G4 --port 18130 --wait-gpu --wait-interval 1 --wait-max-min 1 --no-wait --json 2>&1
+    ); then
+        fail "15a Case B: expected immediate abort for '$abuse_err', got: $abuse_b_out"
+    fi
+    [ "$(cat "$ABUSE_B_CNT")" = "1" ] || fail "15a Case B: expected 1 attempt for '$abuse_err', got $(cat "$ABUSE_B_CNT" 2>/dev/null || echo missing)"
+    grep -q "do NOT retry" <<<"$abuse_b_out" || fail "15a Case B: expected clear anti-abuse/do-not-retry message for '$abuse_err', got: $abuse_b_out"
+done
+
+# 15b. wait_max_attempts cap: always-503 stops after exact 3 attempts with attach/anti-abuse message
+CAP_CNT="$tmp/cap-attempts.cnt"
+rm -f "$CAP_CNT"
+if cap_out=$(
+    STUB_NEW_COUNT_FILE="$CAP_CNT" \
+    STUB_NEW_ERR_TEXT="HTTP 503 Service Unavailable: no free G4 capacity" \
+    run_cli up --recipe qwen4-fp8 --gpu G4 --port 18131 --wait-gpu --wait-interval 0.1 --wait-max-min 5 --wait-max-attempts 3 --no-wait --json 2>&1
+); then
+    fail "15b: expected --wait-max-attempts 3 to abort after 3 attempts, got: $cap_out"
+fi
+[ "$(cat "$CAP_CNT")" = "3" ] || fail "15b: expected exact assign call count 3, got $(cat "$CAP_CNT" 2>/dev/null || echo missing)"
+grep -q "attach" <<<"$cap_out" || fail "15b: abort message must mention attach: $cap_out"
+grep -qi "anti-abuse" <<<"$cap_out" || fail "15b: abort message must mention anti-abuse: $cap_out"
+
+# 15c. Progressive backoff (compute_wait_backoff_s) with COLAB_GPU_TEST_NO_BACKOFF unset
+env -u COLAB_GPU_TEST_NO_BACKOFF PYTHONDONTWRITEBYTECODE=1 python3 - "$cli" <<'PY'
+import importlib.machinery, importlib.util, os, sys
+
+assert "COLAB_GPU_TEST_NO_BACKOFF" not in os.environ
+loader = importlib.machinery.SourceFileLoader("colab_gpu_backoff", sys.argv[1])
+spec = importlib.util.spec_from_loader("colab_gpu_backoff", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+# Deterministic scaling verification (jitter fixed to 1.0)
+orig_uniform = mod.random.uniform
+mod.random.uniform = lambda a, b: 1.0
+try:
+    assert mod.compute_wait_backoff_s(180, 1) == 180.0
+    assert mod.compute_wait_backoff_s(180, 2) == 270.0
+    assert mod.compute_wait_backoff_s(180, 3) == 360.0
+    assert mod.compute_wait_backoff_s(180, 5) == 540.0
+    # 600s cap verified (300 * 2.0 = 600, 300 * 3.0 = 900 -> capped at 600)
+    assert mod.compute_wait_backoff_s(300, 1) == 300.0
+    assert mod.compute_wait_backoff_s(300, 2) == 450.0
+    assert mod.compute_wait_backoff_s(300, 3) == 600.0
+    assert mod.compute_wait_backoff_s(300, 5) == 600.0
+finally:
+    mod.random.uniform = orig_uniform
+
+# Live jitter bounds (±20%) across multiple samples
+expected_scaled = {1: 180.0, 2: 270.0, 3: 360.0, 5: 540.0}
+for rnd, sc in expected_scaled.items():
+    for _ in range(10):
+        v = mod.compute_wait_backoff_s(180, rnd)
+        assert sc * 0.8 - 1e-6 <= v <= sc * 1.2 + 1e-6, (rnd, v, sc)
+for _ in range(10):
+    v_cap = mod.compute_wait_backoff_s(300, 5)
+    assert 600.0 * 0.8 - 1e-6 <= v_cap <= 600.0 * 1.2 + 1e-6, v_cap
+
+# Also confirm 412 is never classified as a retryable capacity error
+assert mod.classify_capacity_error(1, "HTTP 412 Precondition Failed: too many assignments") is None
+PY
+
+# 15d. 412 Precondition Failed: no blind retry when no late-booted orphan appears
+CNT_412="$tmp/err412.cnt"
+rm -f "$CNT_412"
+if out_412=$(
+    STUB_NEW_COUNT_FILE="$CNT_412" \
+    STUB_NEW_ERR_TEXT="HTTP 412 Precondition Failed: too many assignments" \
+    STUB_SESSIONS_STDOUT="No active sessions" \
+    run_cli up --recipe qwen4-fp8 --gpu G4 --port 18132 --wait-gpu --wait-interval 1 --wait-max-min 1 --no-wait --json 2>&1
+); then
+    fail "15d: expected HTTP 412 to fail without retrying, got: $out_412"
+fi
+[ "$(cat "$CNT_412")" = "1" ] || fail "15d: HTTP 412 must NOT blindly retry (expected 1 attempt, got $(cat "$CNT_412" 2>/dev/null || echo missing))"
+grep -q "412" <<<"$out_412" || fail "15d: expected 412 in error output: $out_412"
+grep -q "attach" <<<"$out_412" || fail "15d: expected attach hint in 412 error output: $out_412"
+
+# 15e. Post-503 [?] orphan reconciliation: claims late-booted G4, writes sessions.json (0600), no 2nd colab new, syncs relay
+ORPHAN_CNT="$tmp/orphan-rec.cnt"
+ORPHAN_SESS_FILE="$tmp/orphan-rec-sessions.txt"
+rm -f "$ORPHAN_CNT" "$COLAB_CLI_CFG/sessions.json"
+printf 'No active sessions\n' > "$ORPHAN_SESS_FILE"
+
+orphan_up=$(
+    STUB_NEW_COUNT_FILE="$ORPHAN_CNT" \
+    STUB_NEW_ERR_TEXT="HTTP 503 Service Unavailable: backend transient error" \
+    STUB_SESSIONS_STDOUT_FILE="$ORPHAN_SESS_FILE" \
+    STUB_NEW_WRITE_SESSIONS_LINE="[?] gpu-g4-s-late123 | Hardware: G4 | Shape: Standard | Variant: GPU | Status: running" \
+    run_cli up --recipe qwen4-fp8 --gpu G4 --port 18133 --no-wait --json
+)
+jq -e '.recovered_orphan == true and .endpoint == "gpu-g4-s-late123" and .gpu == "G4" and .session == "qwen4-fp8-g4" and .relay_sync.synced == true' <<<"$orphan_up" >/dev/null || fail "15e: post-503 orphan recovery JSON mismatch: $orphan_up"
+[ "$(cat "$ORPHAN_CNT")" = "1" ] || fail "15e: must NOT call colab new a second time (expected 1, got $(cat "$ORPHAN_CNT" 2>/dev/null || echo missing))"
+[ -f "$COLAB_CLI_CFG/sessions.json" ] || fail "15e: expected $COLAB_CLI_CFG/sessions.json to be written"
+sess_perm=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$COLAB_CLI_CFG/sessions.json")
+[ "$sess_perm" = "600" ] || fail "15e: sessions.json permissions must be 600, got $sess_perm"
+jq -e '.["qwen4-fp8-g4"].endpoint == "gpu-g4-s-late123" and .["qwen4-fp8-g4"].accelerator == "G4"' "$COLAB_CLI_CFG/sessions.json" >/dev/null || fail "15e: sessions.json entry mismatch: $(cat "$COLAB_CLI_CFG/sessions.json")"
+jq -e '.models | has("colab-qwen4-fp8-g4")' "$USER_RELAY" >/dev/null || fail "15e: relay config not synced after orphan recovery: $(cat "$USER_RELAY")"
+run_cli down --all --json >/dev/null
+
+# 15f. colab-gpu attach: 0 unmanaged, 2 unmanaged, 1 auto-picked, explicit <endpoint>, pre-ready failure keeps VM alive, symlink refusal
+# 15f-1. 0 unmanaged sessions -> non-zero with colab.research.google.com instructions, zero colab new calls
+ATT0_CNT="$tmp/att0.cnt"
+rm -f "$ATT0_CNT"
+if att0_out=$(
+    STUB_NEW_COUNT_FILE="$ATT0_CNT" \
+    STUB_SESSIONS_STDOUT="No active sessions" \
+    run_cli attach --recipe qwen4-fp8 --port 18134 --no-wait --json 2>&1
+); then
+    fail "15f-1: expected attach with 0 unmanaged sessions to fail, got: $att0_out"
+fi
+[ ! -f "$ATT0_CNT" ] || fail "15f-1: attach must NEVER call colab new (got $(cat "$ATT0_CNT"))"
+grep -q "colab.research.google.com" <<<"$att0_out" || fail "15f-1: error must mention colab.research.google.com: $att0_out"
+
+# 15f-2. 2 unmanaged sessions -> non-zero listing both endpoints, zero colab new calls
+ATT2_SESS="$tmp/att2-sessions.txt"
+cat > "$ATT2_SESS" <<'EOF'
+[?] gpu-g4-s-aaa111 | Hardware: G4 | Shape: Standard | Variant: GPU | Status: running
+[?] gpu-h100-s-bbb222 | Hardware: H100 | Shape: Standard | Variant: GPU | Status: running
+EOF
+ATT2_CNT="$tmp/att2.cnt"
+rm -f "$ATT2_CNT"
+if att2_out=$(
+    STUB_NEW_COUNT_FILE="$ATT2_CNT" \
+    STUB_SESSIONS_STDOUT_FILE="$ATT2_SESS" \
+    run_cli attach --recipe qwen4-fp8 --port 18134 --no-wait --json 2>&1
+); then
+    fail "15f-2: expected attach with 2 unmanaged sessions to fail, got: $att2_out"
+fi
+[ ! -f "$ATT2_CNT" ] || fail "15f-2: attach must NEVER call colab new (got $(cat "$ATT2_CNT"))"
+grep -q "gpu-g4-s-aaa111" <<<"$att2_out" || fail "15f-2: error must list first endpoint gpu-g4-s-aaa111: $att2_out"
+grep -q "gpu-h100-s-bbb222" <<<"$att2_out" || fail "15f-2: error must list second endpoint gpu-h100-s-bbb222: $att2_out"
+
+# 15f-3. 1 unmanaged [?] GPU session (auto-picked without positional arg)
+ATT1_CNT="$tmp/att1.cnt"
+rm -f "$ATT1_CNT" "$COLAB_CLI_CFG/sessions.json"
+att1_json=$(
+    STUB_NEW_COUNT_FILE="$ATT1_CNT" \
+    STUB_SESSIONS_STDOUT="[?] gpu-g4-s-auto777 | Hardware: G4 | Shape: Standard | Variant: GPU | Status: running" \
+    run_cli attach --recipe qwen4-fp8 --port 18134 --no-wait --json
+)
+[ ! -f "$ATT1_CNT" ] || fail "15f-3: attach auto-pick must NEVER call colab new (got $(cat "$ATT1_CNT"))"
+jq -e '.attached == true and .endpoint == "gpu-g4-s-auto777" and .gpu == "G4" and .session == "qwen4-fp8-g4" and .relay_sync.synced == true' <<<"$att1_json" >/dev/null || fail "15f-3: attach auto-pick JSON mismatch: $att1_json"
+att1_perm=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$COLAB_CLI_CFG/sessions.json")
+[ "$att1_perm" = "600" ] || fail "15f-3: sessions.json permissions must be 600, got $att1_perm"
+jq -e '.["qwen4-fp8-g4"].endpoint == "gpu-g4-s-auto777"' "$COLAB_CLI_CFG/sessions.json" >/dev/null || fail "15f-3: sessions.json missing gpu-g4-s-auto777: $(cat "$COLAB_CLI_CFG/sessions.json")"
+jq -e '.models | has("colab-qwen4-fp8-g4")' "$USER_RELAY" >/dev/null || fail "15f-3: relay not synced after attach auto-pick: $(cat "$USER_RELAY")"
+run_cli down --all --json >/dev/null
+
+# 15f-4. Explicit <endpoint> arg picks target out of 2 unmanaged sessions
+ATT_EXP_CNT="$tmp/att-exp.cnt"
+rm -f "$ATT_EXP_CNT" "$COLAB_CLI_CFG/sessions.json"
+att_exp_json=$(
+    STUB_NEW_COUNT_FILE="$ATT_EXP_CNT" \
+    STUB_SESSIONS_STDOUT_FILE="$ATT2_SESS" \
+    run_cli attach gpu-h100-s-bbb222 --recipe qwen4-fp8 --port 18135 --no-wait --json
+)
+[ ! -f "$ATT_EXP_CNT" ] || fail "15f-4: explicit attach must NEVER call colab new (got $(cat "$ATT_EXP_CNT"))"
+jq -e '.attached == true and .endpoint == "gpu-h100-s-bbb222" and .gpu == "H100" and .session == "qwen4-fp8-h100" and .relay_sync.synced == true' <<<"$att_exp_json" >/dev/null || fail "15f-4: explicit attach JSON mismatch: $att_exp_json"
+att_exp_perm=$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$COLAB_CLI_CFG/sessions.json")
+[ "$att_exp_perm" = "600" ] || fail "15f-4: sessions.json permissions must be 600, got $att_exp_perm"
+jq -e '.["qwen4-fp8-h100"].endpoint == "gpu-h100-s-bbb222" and .["qwen4-fp8-h100"].accelerator == "H100"' "$COLAB_CLI_CFG/sessions.json" >/dev/null || fail "15f-4: sessions.json entry mismatch: $(cat "$COLAB_CLI_CFG/sessions.json")"
+jq -e '.models | has("colab-qwen4-fp8-h100")' "$USER_RELAY" >/dev/null || fail "15f-4: relay not synced after explicit attach: $(cat "$USER_RELAY")"
+run_cli down --all --json >/dev/null
+
+# 15f-5. Pre-ready failure during attach must NOT call colab stop on the user's browser-allocated VM
+#   (a) Remote bootstrap script failure (colab ssh rc=1)
+ATT_FAIL_SSH_LOG="$tmp/att-fail-ssh.log"
+: > "$ATT_FAIL_SSH_LOG"
+if att_ssh_err=$(
+    STUB_LOG="$ATT_FAIL_SSH_LOG" \
+    STUB_SESSIONS_STDOUT="[?] gpu-g4-s-keepvm1 | Hardware: G4 | Shape: Standard | Variant: GPU | Status: running" \
+    STUB_SSH_RC=1 \
+    STUB_SSH_STDERR="simulated remote bootstrap failure" \
+    COLAB_GPU_CONFIG_DIR="$CFG" \
+    COLAB_GPU_STATE_DIR="$STATE" \
+    COLAB_GPU_COLAB_BIN="$STUB/colab" \
+    COLAB_GPU_SSH_BIN="$STUB/ssh" \
+    "$cli" attach --recipe qwen4-fp8 --session att-keep-ssh --port 18136 --no-wait --json 2>&1
+); then
+    fail "15f-5a: expected attach remote launch failure to exit non-zero, got: $att_ssh_err"
+fi
+if grep -q "^stop " "$ATT_FAIL_SSH_LOG"; then
+    fail "15f-5a: attach pre-ready remote failure MUST NOT call colab stop: $(cat "$ATT_FAIL_SSH_LOG")"
+fi
+grep -q "kept attached remote Colab VM alive" <<<"$att_ssh_err" || fail "15f-5a: expected warning that attached VM was kept alive: $att_ssh_err"
+
+#   (b) Healthcheck crash (__ALIVE__=0) during attach
+ATT_FAIL_HC_LOG="$tmp/att-fail-hc.log"
+ATT_FAIL_HC_OUT="$tmp/att-fail-hc.out"
+ATT_FAIL_TUN_PID="$tmp/att-fail-tun.pid"
+: > "$ATT_FAIL_HC_LOG"
+rm -f "$ATT_FAIL_TUN_PID"
+cat > "$ATT_FAIL_HC_OUT" <<'EOF'
+__ALIVE__=0
+RuntimeError: simulated vLLM crash during attach
+EOF
+if att_hc_err=$(
+    STUB_LOG="$ATT_FAIL_HC_LOG" \
+    STUB_SESSIONS_STDOUT="[?] gpu-g4-s-keepvm2 | Hardware: G4 | Shape: Standard | Variant: GPU | Status: running" \
+    STUB_FF_TUN_PID="$ATT_FAIL_TUN_PID" \
+    STUB_EXEC_STDOUT_FILE="$ATT_FAIL_HC_OUT" \
+    COLAB_GPU_CONFIG_DIR="$CFG" \
+    COLAB_GPU_STATE_DIR="$STATE" \
+    COLAB_GPU_COLAB_BIN="$STUB/colab" \
+    COLAB_GPU_SSH_BIN="$STUB/ssh-ff" \
+    "$cli" attach --recipe qwen4-fp8 --session att-keep-hc --port 18137 --timeout 60 --json 2>&1
+); then
+    fail "15f-5b: expected attach healthcheck crash to exit non-zero, got: $att_hc_err"
+fi
+if grep -q "^stop " "$ATT_FAIL_HC_LOG"; then
+    fail "15f-5b: attach healthcheck crash MUST NOT call colab stop: $(cat "$ATT_FAIL_HC_LOG")"
+fi
+grep -q "exited before becoming ready" <<<"$att_hc_err" || fail "15f-5b: expected exited-before-ready crash error: $att_hc_err"
+if [ -s "$ATT_FAIL_TUN_PID" ]; then
+    att_tpid=$(cat "$ATT_FAIL_TUN_PID")
+    if kill -0 "$att_tpid" 2>/dev/null; then
+        fail "15f-5b: attach healthcheck crash left local tunnel pid $att_tpid alive"
+    fi
+fi
+
+# 15f-6. Symlink refusal on $COLAB_CLI_CONFIG_DIR/sessions.json
+SESS_SYM_TARGET="$tmp/sessions-sym-target.json"
+printf '{"keep":"untouched"}\n' > "$SESS_SYM_TARGET"
+rm -f "$COLAB_CLI_CFG/sessions.json"
+ln -s "$SESS_SYM_TARGET" "$COLAB_CLI_CFG/sessions.json"
+ATT_SYM_CNT="$tmp/att-sym.cnt"
+rm -f "$ATT_SYM_CNT"
+if att_sym_out=$(
+    STUB_NEW_COUNT_FILE="$ATT_SYM_CNT" \
+    STUB_SESSIONS_STDOUT="[?] gpu-g4-s-auto777 | Hardware: G4 | Shape: Standard | Variant: GPU | Status: running" \
+    run_cli attach --recipe qwen4-fp8 --port 18138 --no-wait --json 2>&1
+); then
+    fail "15f-6: expected symlink sessions.json to be refused, got: $att_sym_out"
+fi
+[ ! -f "$ATT_SYM_CNT" ] || fail "15f-6: attach must NEVER call colab new"
+grep -qi "symlink" <<<"$att_sym_out" || fail "15f-6: expected symlink refusal message: $att_sym_out"
+[ -L "$COLAB_CLI_CFG/sessions.json" ] || fail "15f-6: sessions.json symlink must remain untouched"
+[ "$(cat "$SESS_SYM_TARGET")" = '{"keep":"untouched"}' ] || fail "15f-6: symlink target must NOT be modified!"
+rm -f "$COLAB_CLI_CFG/sessions.json"
 
 echo "colab-gpu tests: PASS"

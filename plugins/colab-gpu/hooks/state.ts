@@ -132,6 +132,7 @@ export type ConfigSnapshot = {
   notify_webhook: string
   wait_interval_s: number
   wait_max_min: number
+  wait_max_attempts?: number
   server_poll_idle_s: number
   server_poll_active_s: number
 }
@@ -334,8 +335,9 @@ export function initialState(): PaneState {
       max_runtime_min: 120,
       max_cu: 20,
       notify_webhook: '',
-      wait_interval_s: 60,
+      wait_interval_s: 180,
       wait_max_min: 30,
+      wait_max_attempts: 24,
       server_poll_idle_s: 60,
       server_poll_active_s: 300,
     },

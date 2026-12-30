@@ -29,7 +29,16 @@ colab-gpu replay last
 
 # 7. Stop runtime and tunnel (stops Compute Unit burn and removes relay entry)
 colab-gpu down
+
+# Optional zero-risk fallback if CLI GPU allocation hits 30s 503s:
+# Connect a GPU once at https://colab.research.google.com/, then attach without /tun/m/assign:
+colab-gpu attach
 ```
+
+## 503 Recovery, `attach`, & Anti-Abuse `--wait-gpu` Defaults
+
+- **Recommended zero-risk `attach` workflow (`colab-gpu attach [endpoint]`):** when Colab CLI `new` hits 30s `503`s (`G4`/`H100`/`A100`), connect a GPU runtime once in [`https://colab.research.google.com/`](https://colab.research.google.com/) and run `colab-gpu attach` (auto-selects the sole unmanaged `[?]` GPU session, or pass `<endpoint>`). `attach` makes zero `/tun/m/assign` calls and preserves the browser VM on pre-ready errors.
+- **Anti-abuse-safe `--wait-gpu` & post-503 recovery:** defaults to `wait_interval_s=180` (with progressive backoff up to `3×` / `600s` and `±20%` jitter), `wait_max_min=30`, and `wait_max_attempts=24` (`0` = unlimited). Detects and hard-stops immediately without retrying on `outcome: 5` / `DENYLISTED` / `suspected abusive activity` / `account has been blocked` / `usage limits` / HTTP `429` (and `412` active-assignment limits). After a `503` or timeout, `up` automatically checks for late-booted `[?]` server sessions and recovers them instead of re-assigning.
 
 ## On-Demand Budget Guardrails & Optional `relay` Sync
 
